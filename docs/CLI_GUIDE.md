@@ -58,17 +58,39 @@ While the model writes an action, such as a large edit after a line of prose, th
 
 Configure `auto_compact = false` to disable automatic summaries, or `compact_at_percent = 75` (50–90) to change the threshold in a model profile. Status shows the setting. These defaults also apply to existing profiles missing the new fields. Compaction uses the same endpoint without tools and adds model requests; it does not make inference faster. Its generation budget follows `max_output_tokens` up to 16,384. The accepted handoff allowance scales with the material being replaced and the context window, from 4,096 to 16,384 estimated tokens; it can use at most one quarter of the older context and one tenth of the full window. Hidden reasoning is stored in the transcript but excluded from prompt estimates and handoff sizing because it is not sent back, unless the profile sets `reasoning_history = "send"`; then the threshold check, the status percentage and the retained tail count it. If a fragment hits the output limit, Builder discards that partial summary and retries it once with twice the allowance (up to 32,768), reserving room in the context beforehand. A genuinely oversized visible handoff gets one separate shortening retry from the original evidence. Empty, tool-bearing, and oversized results report distinct errors; none replace saved history.
 
-Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 32,768 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
+Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/clear`, `/cancel`, `/rewind`, `/attach PATH`, `/exit`.
+Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
-Use `/cancel` after pausing to end the pending response without sending another request. Use `/rewind` to archive the latest user message and everything after it, then restore that message as an editable draft. Edit it and press Enter to restart from that point; repeat `/rewind` to move back another user turn. The restored original draft survives restarting Builder. Prompts over 16 KiB are folded as paste blocks; small prompts remain directly editable. In `--plain` mode, Enter resends the displayed draft and typing replaces it.
+Use `/cancel` after pausing to end the pending response without sending another request. Use `/rewind` to archive the latest user message and everything after it, then restore that message as an editable draft. By default it also restores the workspace files that turn changed (see below); `--keep-files` leaves the files as they are. Edit the message and press Enter to restart from that point; repeat `/rewind` to move back another user turn. `/undo [N]` archives the last N turns (default 1) and restores their files without restoring a draft. The restored original draft survives restarting Builder. Prompts over 16 KiB are folded as paste blocks; small prompts remain directly editable. In `--plain` mode, Enter resends the displayed draft and typing replaces it.
 
-Rewind changes conversation context only: **file edits and other tool side effects remain**. The original transcript is retained in `/history archived`, and old tool IDs remain reserved. An interrupted tool with an uncertain outcome still stops for inspection—even with `--auto`. When a follow-up discovers that condition, the new message is saved; inspect the workspace and use `/retry` to continue.
+`/undo` and `/rewind` restore files from per-turn checkpoints that Builder records when its file tools edit, write or create a file: edited files return to their content before the turn, files the turn created are deleted, and a warning names any file that was changed outside Builder since. **Shell commands, files changed by other processes, and other tool side effects are not rolled back**, and `/rewind --keep-files` skips the restore. The original transcript is retained in `/history archived`, and old tool IDs remain reserved. An interrupted tool with an uncertain outcome still stops for inspection—even with `--auto`. When a follow-up discovers that condition, the new message is saved; inspect the workspace and use `/retry` to continue.
 
-`/attach` sends small files (up to 200 lines and 12 KiB of formatted output) through the workspace read tool into the conversation. For larger files, send the path and describe the relevant question so the agent can search and read a targeted range. The workspace's root `AGENTS.md` is captured in the system message when the session is created. The model is instructed to respect additional applicable instructions it discovers.
+`/attach` sends small files (up to 200 lines and 12 KiB of formatted output) through the workspace read tool into the conversation. For larger files, send the path and describe the relevant question so the agent can search and read a targeted range. Project instructions and rules are loaded separately; see [Instructions and rules](#instructions-and-rules).
+
+## Instructions and rules
+
+Builder reads project instructions into two layers.
+
+- **At session start**, into the system prompt (so the server's prompt cache is reused every round): the user-global `AGENTS.md` in the config directory (`~/.config/builder/AGENTS.md`), then the workspace root's `AGENTS.md`, `CLAUDE.md` and `.builder/AGENTS.md`, in that order. A link that leaves the workspace is skipped with a warning. A resumed session keeps the system prompt it was created with.
+- **For each request**, as trailing runtime context that never changes the cached prefix, based on the files the session has read or edited: the `AGENTS.md` and `CLAUDE.md` in each parent directory of those files, shallowest first, and every `.builder/rules/*.md` rule that matches them. Vendor, build and version-control directories (`.git`, `node_modules`, `vendor`, `target`, `dist`, `build`, `.venv`, `venv`, `__pycache__`, `.tox`), matched by whole directory name at any depth (so `.github` is searched), are never searched, because their `AGENTS.md` files belong to dependencies.
+
+A rule is a Markdown file with optional YAML frontmatter:
+
+```markdown
+---
+globs: ["src/**/*.rs", "crates/**/*.rs"]   # or `paths:`; inline, block list or one string
+always_apply: false                         # or `alwaysApply`
+description: Rust conventions
+---
+Return `Result`; never `unwrap()` in library code.
+```
+
+A rule applies when a touched file matches one of its globs (`*`, `**`, `?`, `[a-z]`, `{a,b}`; a pattern without `/` also matches the file name, and a leading `/` or `./` anchors it at the workspace root), or when `always_apply` is true. Other frontmatter keys are ignored, whatever their shape. A rule with neither globs nor `always_apply`, including a file without frontmatter, would never apply, so Builder reports it instead of silently ignoring it.
+
+Each file may be at most 64 KiB; static instructions together at most 128 KiB, dynamic ones 24 KiB across at most 16 sections, and at most 64 rule files are read. Secrets in instruction files are redacted. A file that is oversized, unreadable, malformed or over budget is skipped with a warning (on stderr at session start, or a notice during a run, shown once per run); it never prevents a session from starting. When the dynamic sections exceed their budget, the shallowest are shortened or dropped first, so the most specific directory's instructions survive. Remote chats and scheduled runs load instructions the same way.
 
 ## Persistence and recovery
 
@@ -121,6 +143,18 @@ Consecutive reads, searches, file listings and subagent calls in one model respo
 
 The approval prompt shows the full proposed content, exact replacement, or shell command. A shell command runs until it exits, however long a build or test suite takes; the model sets `timeout_secs` only for a command that may never exit, such as a server, and `pipeline.command_timeout_secs` (default 0, no cap) caps every command when set. Cancelling the turn kills the command's process group. Edits require an unambiguous old-text match. Replacements use a temporary file plus rename; existing files are backed up under `.builder/backups/`. Parent directories must already exist. Search and listing respect ignore files. File tools reject workspace escape paths and symlinks pointing outside the workspace, and protect `.git` and `.builder` internals.
 
+**Allowlists.** `[permissions]` in `config.toml` lets chosen actions skip the prompt under `--approval ask` in interactive chat and `run`:
+
+```toml
+[permissions]
+allow_tools = ["edit_file"]
+allow_shell_prefixes = ["cargo test", "git status"]
+```
+
+`allow_tools` names tools approved at every risk level. A shell prefix matches whole tokens (`cargo test` allows `cargo test --workspace`, not `cargo test_evil`), and a command containing `;`, `&&`, `||`, `|`, `&`, backticks, `$(`, a redirection or a newline never matches one. The allowlists never override `--approval read-only`, which denies every write and command, and `--auto` approves everything anyway. Unknown fields in the table are rejected.
+
+The approval prompt also offers session grants. For a tool other than a shell command, `[a]lways` approves every later call of that tool at the same risk level (a grant for a verification run does not cover applying a patch). A shell command never offers `[a]lways`: it offers `[p]`, which names exactly what it grants. For an ordinary command that is the program with any arguments (`` `ls` with any arguments ``); for a subcommand tool it is the subcommand (`` `cargo test` with any arguments ``). Everything that could approve more than you saw grants only that exact command, compared as written (trimmed at both ends, never with whitespace inside it collapsed): shells (`sh`, `bash`, `zsh`, `busybox`, ...), interpreters (`python*`, `node*`, `ruby*`, `perl*`, `java`, ...), wrappers and launchers (`env`, `sudo`, `nice`, `timeout`, `xargs`, `ssh`, ...), `awk`, `sed`, `tar`, shell builtins (`eval`, `exec`, `source`), `make` and `just`, downloaders (`curl`, `wget`), destructive binaries (`rm`, `dd`, `mkfs*`, `chmod`, `chown`), subcommand tools given a leading flag (`git -C . push`), and the subcommands that run code (`npm`/`yarn`/`pnpm` `run`, `exec`, `x`, `dlx`; `npx`, `bunx`, `uvx`, `pipx` `run`; `cargo run`, `go run`, `docker`/`podman` `run` and `exec`, `kubectl exec`). The program name ignores quotes, backslashes and the directory, so `"sh"` and `/bin/sh` count as `sh`; a command whose first word is an expansion, glob or assignment (`$SHELL`, `FOO=1 cmd`) and compound commands offer no `[p]`. Session grants end on `/profile`, `/escalate`, an automatic profile switch and `/clear`, and `/status` lists them. Remote chats and scheduled runs do not use these allowlists.
+
 Shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace. On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
 
 Hooks and MCP servers run commands, so a workspace's own `.builder/hooks.toml` and `.builder/mcp.json` are ignored until you list its canonical path in `trusted_workspaces = ["/path/to/repo"]` in your user `config.toml`; an untrusted workspace that has either file prints a one-line notice at startup and in `builder doctor`. Your user-global `hooks.toml` and `mcp.json` always apply. A hooks file that fails to load blocks every tool call with the reason. `PreToolUse` hooks run for every tool call and receive its raw, unredacted arguments. With `BUILDER_SANDBOX=1`, shell commands run in a Linux `bwrap` sandbox and are refused, never run unsandboxed, when `bwrap` is unavailable.
@@ -142,15 +176,17 @@ model = "qwen3:8b"
 # api_key_env = "MY_MODEL_API_KEY"
 stream = true
 tools = true
-context_tokens = 32768
-max_output_tokens = 4096
+context_tokens = 65536
+max_output_tokens = 16384
 max_attempts = 5
 connect_timeout_secs = 10
-idle_timeout_secs = 90
+idle_timeout_secs = 300
 request_timeout_secs = 900
 # "strip" (default) | "send" — see below
 reasoning_history = "strip"
 ```
+
+These are the built-in defaults. Earlier versions defaulted to `context_tokens = 32768`, `max_output_tokens = 4096` and `idle_timeout_secs = 90`; a profile that omits a field now gets the values shown, while a value written in `config.toml` is always kept.
 
 `reasoning_history` decides whether an assistant turn's reasoning
 (`reasoning_content`) goes back to the server with the history. Thinking stays

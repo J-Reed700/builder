@@ -26,15 +26,22 @@ The workspace follows an inward dependency rule: adapters and orchestration may 
 builder (application + adapters)
 ├── main.rs                 composition root only
 ├── commands/               one-shot CLI command handlers and optimistic config writers
-├── interactive/            session loop, compaction, maintenance, runtime overrides, driver
-├── agent/                  public contract, rounds, request context, tools, compaction, delegation
-├── memory/                 evidence validation, retrieval, extraction, memory tool policy
+├── cli.rs                  command-line grammar and global flags
+├── interactive/            session loop, session commands (/profile, /plan, /escalate, /undo, /rewind, /status),
+│                           permission policy, compaction worker, maintenance, runtime overrides, driver
+├── agent/                  public contract, rounds, request context, tools, compaction, delegation,
+│                           macro-phase routing, turn file undo, worktree subagents, calibration
+├── memory/                 evidence validation, retrieval, extraction, consolidation, idle guard, memory tool policy
 ├── embedding.rs            shared embedding backend, fingerprints, deadlines, query cache
 ├── research/               evidence freshness, workflow projections, operation policy
 ├── code_index/             query policy, index maintenance, filesystem watcher
 ├── scheduler/              durable local daemon, slash/CLI commands, OS service templates
 ├── remote/                 host API, authentication, catalog, run execution
 │   └── connection/         resilient outbound gateway connection and private credential storage
+├── instructions.rs         InstructionLoader: AGENTS.md / CLAUDE.md hierarchy and .builder/rules
+├── mcp_bridge.rs           MCP server and skill runtime that supplies agent extensions
+├── completion.rs, doctor.rs, retrieval_eval.rs
+│                           completion assessment, endpoint conformance probes, retrieval evaluation harness
 ├── presentation.rs         plain activity, model/gate, and session formatters shared by adapters
 ├── input/                  editable buffer, layout, screen, pure interactive model picker
 └── ui/                     terminal prompts, help, renderer, panels, streams, theme
@@ -80,8 +87,10 @@ depending on the memory runtime. Memory schemas live with other schemas in
 
 Agent context assembly lives in `agent/request.rs`, separate from the round loop.
 Compaction, instruction memory, and child-agent execution live beneath the agent
-that owns them. The earlier `subagent` and `remote_connect` public module paths
-remain compatibility re-exports.
+that owns them. `remote_connect` remains a compatibility re-export of
+`remote::connection`; the earlier `subagent` path is gone (use `agent::subagent`).
+Agents started by `builder remote` and by the scheduler have no extensions
+(`extensions: None`): they start no MCP servers and load no skills.
 
 The organization applies SOLID principles pragmatically:
 
@@ -219,8 +228,16 @@ The provider resolves credentials once per process and builds one sensitive HTTP
 
 Ctrl+C drops the active future and marks running attempt audit rows interrupted without altering the retry context. Interactive resume opens the composer instead of automatically driving unfinished work. `/retry` explicitly continues; a new instruction transactionally closes pending calls, records cancellation, and appends the new user message. Completed tool results remain intact. Calls without claims receive cancelled results; calls with claims but no results receive uncertain results. Discovering uncertainty returns an error after saving the follow-up, so the UI stops before generation and asks for inspection and explicit `/retry`. `/cancel` closes the pending turn without a new user message or provider request.
 
-`/rewind` transactionally archives the last active user turn using `messages.active=0` and stores the original prompt in `composer_drafts`. No transcript rows or tool claims are deleted. Active context excludes archived rows; `/history archived` reads them explicitly. A runtime note tells the model to inspect current workspace state when a rewound turn contained tools. Rewind does not roll back side effects. The next submitted user message clears the durable draft in its persistence transaction. Ordinary edits to an unsent draft remain in memory as before; the original rewound prompt stays durable until submission. Tool IDs are checked against active and archived history to prevent reuse.
+`/rewind` transactionally archives the last active user turn using `messages.active=0` and stores the original prompt in `composer_drafts`. No transcript rows or tool claims are deleted. Active context excludes archived rows; `/history archived` reads them explicitly. A runtime note tells the model to inspect current workspace state when a rewound turn contained tools. By default `/rewind` (and `/undo [n]`) also restores the workspace files the archived turns changed, from `turn_file_checkpoints` recorded when Builder's file tools write them: edited files return to their pre-turn content, created files are deleted, and a warning names files changed externally since. `/rewind --keep-files` skips the restore. Shell commands and other side effects are never rolled back. The next submitted user message clears the durable draft in its persistence transaction. Ordinary edits to an unsent draft remain in memory as before; the original rewound prompt stays durable until submission. Tool IDs are checked against active and archived history to prevent reuse.
 
+
+## Instructions, rules and permissions
+
+`instructions::InstructionLoader` is the one reader of project instructions. The static layer (user-global `AGENTS.md`, then workspace-root `AGENTS.md`, `CLAUDE.md` and `.builder/AGENTS.md`) is appended to the system message when a session is created, so the cached prompt prefix stays identical for the life of the session. The dynamic layer is recomputed for each request from the files the session has touched and returned as one trailing system message: `AGENTS.md`/`CLAUDE.md` in the ancestors of touched files (shallowest first, never inside vendor or build directories) and matching `.builder/rules/*.md`. Loading never fails: an oversized, unreadable, malformed or over-budget file is skipped with a warning, surfaced on stderr at session start and as an `AgentEvent::MemoryNotice`, once per run (each run holds its own set of reported warnings, so concurrent remote and scheduled runs do not share it), and over the dynamic budget the shallowest sections are shortened first. Remote and scheduler agents use the same loader and have no other extensions (`extensions: None`). The user-facing format is in [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md#instructions-and-rules).
+
+Interactive approval is a `PermissionPolicy` in `interactive/permissions.rs`. `--approval read-only` is an absolute ceiling and `--approval trust` allows everything; under `ask`, the config `[permissions]` allowlists (`allow_tools`, `allow_shell_prefixes`) and session grants decide before prompting. `[a]lways` grants are keyed on tool and risk level and are never offered for shell commands; a shell command offers `[p]`, whose prefix grant is refused for shells, interpreters, wrappers, privilege tools, exec-capable editors, run-style subcommands and destructive binaries (an exact-command grant, compared as written, is offered instead, and none at all when the program name is an expansion), and every grant is cleared when `SessionState::adopt_profile` or a new conversation resets the session.
+
+Memory maintenance has two deterministic parts beside LLM extraction (see [docs/MEMORY.md](docs/MEMORY.md#maintenance)): `memory::consolidation` merges, prunes and caps notes, and `memory::guard` decides whether idle extraction may run without evicting the foreground KV cache or triggering a `llama-gate` swap.
 
 ## Automatic context compaction (schema v3)
 
