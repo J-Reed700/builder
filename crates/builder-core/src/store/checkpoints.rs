@@ -1,4 +1,4 @@
-//! Turn-linked file checkpoints for atomic `/undo` and file-restoring `/rewind`.
+//! Turn-linked file checkpoints backing `/undo` and file-restoring `/rewind`.
 //!
 //! Only the earliest pre-turn state per `(session_id, turn_id, path)` is stored
 //! in `existed` / `backup_path` / `before_sha256` so multiple edits to the same
@@ -181,6 +181,14 @@ impl Store {
         )?;
         let rows = stmt.query_map([workspace_str.as_ref()], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+    }
+
+    /// Sequence ID of the oldest of the last `turns` active user turns: the
+    /// `min_turn_id` that `rewind_turns` would archive from.
+    pub fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64> {
+        let active = self.active_user_turn_seqs(session_id)?;
+        super::recovery::ensure_turn_count(turns, active.len())?;
+        Ok(active[active.len() - turns])
     }
 
     /// Return active user message `seq` IDs for `session_id` in ascending order.
