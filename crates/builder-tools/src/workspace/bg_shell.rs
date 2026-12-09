@@ -261,7 +261,7 @@ impl BgShellManager {
             prune_finished(&mut jobs);
         }
 
-        let (mut process, _sandboxed) = sandbox::wrap_shell_command(root, command, sandbox);
+        let (mut process, _sandboxed) = sandbox::wrap_shell_command(root, command, sandbox)?;
         #[cfg(unix)]
         process.process_group(0);
         let mut child = process
