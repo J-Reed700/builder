@@ -294,7 +294,20 @@ pub(super) fn encode(
     for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
-    if options.suppress_thinking
+    // With extended thinking on, the API requires the signed `thinking` block
+    // to be passed back for the last assistant message of a tool-use loop;
+    // earlier turns' blocks may be omitted. The durable `Message` keeps only
+    // reasoning text, never the signature, so that block cannot be replayed
+    // and the continuation would be rejected with a 400. Thinking is
+    // therefore off while the last assistant message made a tool call, that
+    // is for the rest of the loop. It is back on for the first request after
+    // a final answer (a new user turn), whose history needs no signature.
+    let mid_tool_loop = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .is_some_and(|m| !m.tool_calls.is_empty());
+    if (options.suppress_thinking || mid_tool_loop)
         && let Some(object) = body.as_object_mut()
     {
         object.remove("thinking");
@@ -632,6 +645,39 @@ mod tests {
             .unwrap()
             .body;
         assert_eq!(plain["system"][0]["text"], "policy");
+    }
+
+    #[test]
+    fn thinking_is_dropped_only_while_the_last_assistant_message_made_a_tool_call() {
+        let mut profile = Profile::default();
+        profile.extra_body.insert(
+            "thinking".into(),
+            json!({"type": "enabled", "budget_tokens": 1024}),
+        );
+        let runtime = SessionRuntimeConfig::from(&profile);
+        let mut with_call = Message::text(Role::Assistant, "");
+        with_call.tool_calls = vec![call("call_1", "{}")];
+        let mut history = vec![Message::text(Role::User, "hi")];
+        let thinking = |messages: &[Message]| {
+            encode(&runtime, messages, &[], &options(), false)
+                .unwrap()
+                .body
+                .get("thinking")
+                .cloned()
+        };
+        // First request of a turn: no assistant message yet.
+        assert_eq!(thinking(&history).unwrap()["budget_tokens"], 1024);
+        // Mid-loop: the last assistant message made a tool call.
+        history.push(with_call.clone());
+        history.push(Message::tool("call_1", "out".into()));
+        assert!(thinking(&history).is_none());
+        history.push(with_call);
+        history.push(Message::tool("call_1", "out".into()));
+        assert!(thinking(&history).is_none());
+        // The loop ends with a final answer, and a new user turn follows.
+        history.push(Message::text(Role::Assistant, "done"));
+        history.push(Message::text(Role::User, "again"));
+        assert_eq!(thinking(&history).unwrap()["budget_tokens"], 1024);
     }
 
     fn options() -> Options {

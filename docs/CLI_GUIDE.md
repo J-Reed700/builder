@@ -220,7 +220,7 @@ Two credential kinds are accepted:
 - **API key** (`sk-ant-api…`, from the Anthropic Console): sent as `x-api-key`.
 - **Claude Pro/Max OAuth token** (`sk-ant-oat…`, e.g. from `claude setup-token`): sent as `Authorization: Bearer`, with the `oauth-2025-04-20` and `claude-code-20250219` betas and the Claude Code identity, which the subscription endpoint requires.
 
-Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`extra_body.thinking`) is not yet supported in tool loops because Builder does not persist thinking signatures.
+Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`extra_body.thinking`) works for a turn that answers without calling a tool. Builder does not persist thinking signatures, and Anthropic requires the signed thinking block to be passed back for the last assistant message of a tool-use loop, so `thinking` is left out of any request whose last assistant message made a tool call (the rest of that loop runs without it). It is sent again on the first request after a final answer, such as the next user message.
 
 ### Authentication and advanced settings
 
