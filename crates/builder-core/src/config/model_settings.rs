@@ -2,6 +2,7 @@
 //! ([`ModelSettings`], under `[profiles.<name>.models."<id>"]`) and what the
 //! model costs ([`ModelPricing`]).
 use super::{Api, CompletionOptions, Profile, ReasoningEffort, ReasoningHistory};
+use crate::protocol::Usage;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,15 +43,27 @@ impl ModelPricing {
         Ok(())
     }
 
-    /// The cost in USD of a request that sent `prompt` tokens (of which
-    /// `cached` were read from the provider's cache) and received `output`.
-    pub fn cost_usd(&self, prompt: u64, cached: u64, output: u64) -> f64 {
-        let cached = cached.min(prompt);
-        let cache_rate = self
+    /// The cost in USD of one response, from what the server reported. A
+    /// provider's prompt count includes its cached and cache-written tokens;
+    /// each is charged at its own rate, which is the plain input price when
+    /// the pricing does not set one. Counts the server left out cost nothing.
+    pub fn cost_of(&self, usage: &Usage) -> f64 {
+        let prompt = usage.effective_prompt_tokens().unwrap_or(0);
+        let cached = usage.effective_cached_tokens().unwrap_or(0).min(prompt);
+        let written = usage
+            .cache_creation_tokens
+            .unwrap_or(0)
+            .min(prompt - cached);
+        let output = usage.effective_completion_tokens().unwrap_or(0);
+        let read_rate = self
             .cache_read_per_million
             .unwrap_or(self.input_per_million);
-        ((prompt - cached) as f64 * self.input_per_million
-            + cached as f64 * cache_rate
+        let write_rate = self
+            .cache_write_per_million
+            .unwrap_or(self.input_per_million);
+        ((prompt - cached - written) as f64 * self.input_per_million
+            + cached as f64 * read_rate
+            + written as f64 * write_rate
             + output as f64 * self.output_per_million)
             / 1_000_000.0
     }
@@ -294,25 +307,38 @@ output_per_million = 1.6
         assert!(profile.validate().is_err());
     }
 
+    fn usage(prompt: u64, cached: u64, written: u64, output: u64) -> Usage {
+        Usage {
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(output),
+            cached_tokens: Some(cached),
+            cache_creation_tokens: Some(written),
+            timings: None,
+        }
+    }
+
     #[test]
-    fn pricing_costs_cached_prompt_tokens_at_the_cache_rate() {
+    fn pricing_costs_each_kind_of_token_at_its_own_rate() {
         let pricing = ModelPricing {
             input_per_million: 2.0,
             output_per_million: 8.0,
             cache_read_per_million: Some(0.5),
-            cache_write_per_million: None,
+            cache_write_per_million: Some(2.5),
         };
-        // 600k uncached at $2 + 400k cached at $0.5 + 250k out at $8.
-        let usd = pricing.cost_usd(1_000_000, 400_000, 250_000);
-        assert!((usd - 3.4).abs() < 1e-9, "{usd}");
-        // Without a cache price cached tokens cost the input price.
+        // 500k uncached at $2 + 400k cached at $0.5 + 100k written at $2.5 + 250k out at $8.
+        let usd = pricing.cost_of(&usage(1_000_000, 400_000, 100_000, 250_000));
+        assert!((usd - 3.45).abs() < 1e-9, "{usd}");
+        // Without cache prices every prompt token costs the input price.
         let plain = ModelPricing {
             cache_read_per_million: None,
+            cache_write_per_million: None,
             ..pricing.clone()
         };
-        assert!((plain.cost_usd(1_000_000, 400_000, 0) - 2.0).abs() < 1e-9);
-        // A cached count above the prompt cannot make the cost negative.
-        assert!(pricing.cost_usd(100, 5_000, 0) >= 0.0);
+        assert!((plain.cost_of(&usage(1_000_000, 400_000, 100_000, 0)) - 2.0).abs() < 1e-9);
+        // Counts that exceed the prompt cannot make the cost negative.
+        assert!(pricing.cost_of(&usage(100, 5_000, 5_000, 0)) >= 0.0);
+        // What the server did not report costs nothing.
+        assert_eq!(pricing.cost_of(&Usage::default()), 0.0);
         pricing.validate().unwrap();
         for bad in [f64::NAN, f64::INFINITY, -0.01] {
             let invalid = ModelPricing {

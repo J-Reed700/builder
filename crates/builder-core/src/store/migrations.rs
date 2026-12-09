@@ -1,15 +1,15 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{checkpoints, memory, schedules, subagents, usage};
+use super::{checkpoints, cost, memory, schedules, subagents, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version <= 18,
+        version <= 19,
         "Session database was created by a newer Builder version; upgrade Builder"
     );
-    if version < 18 {
+    if version < 19 {
         // WAL mode is persistent. Only migrations may change it or acquire
         // a write lock; opening a current journal is a read-only fast path.
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -20,7 +20,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // connection waited for the writer lock.
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 18,
+            version <= 19,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
@@ -135,6 +135,9 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         }
         if version < 18 {
             tx.execute_batch(usage::SCHEMA)?;
+        }
+        if version < 19 {
+            tx.execute_batch(cost::SCHEMA)?;
         }
         tx.commit()?;
     }
