@@ -349,6 +349,11 @@ fn finish(
     usage: Option<Usage>,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
+    // Reported even when the reply is then rejected: the agent sizes the retry
+    // of a response cut off at the output limit from this prompt size.
+    if let Some(u) = &usage {
+        emit(Event::Usage(u.clone()));
+    }
     check_stop(reason)?;
     message.tool_calls = calls
         .into_values()
@@ -364,9 +369,6 @@ fn finish(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     validate(&message, thinking).map_err(Failure::validation)?;
-    if let Some(u) = &usage {
-        emit(Event::Usage(u.clone()));
-    }
     Ok(Reply { message, usage })
 }
 
@@ -728,5 +730,20 @@ mod tests {
 
         let limit = json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"x"}]});
         assert!(parse(&limit, &mut |_| {}).unwrap_err().output_limit);
+    }
+
+    #[test]
+    fn usage_counts_cached_prompt_tokens_even_when_the_reply_is_cut_off() {
+        let value = json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":12,"cache_creation_input_tokens":300,
+                "cache_read_input_tokens":40000,"output_tokens":9}});
+        let mut usage = vec![];
+        let result = parse(&value, &mut |event| {
+            if let Event::Usage(u) = event {
+                usage.push(u.effective_prompt_tokens());
+            }
+        });
+        assert!(result.unwrap_err().output_limit);
+        assert_eq!(usage, [Some(40_312)]);
     }
 }
