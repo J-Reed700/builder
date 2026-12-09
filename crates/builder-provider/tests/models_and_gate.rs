@@ -727,3 +727,38 @@ async fn transient_props_timeout_is_not_cached_permanently() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     server.abort();
 }
+
+#[tokio::test]
+async fn transport_reuse_compares_resolved_credentials_not_their_config() {
+    // The process environment cannot be mutated here, so the resolved value
+    // is varied through which env var the profile names. Cargo sets both.
+    let name = std::env::var("CARGO_PKG_NAME").unwrap();
+    let by_env = |var: &str| Profile {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        api_key_env: Some(var.into()),
+        ..Profile::default()
+    };
+    let ep = Endpoint::new(by_env("CARGO_PKG_NAME")).unwrap();
+
+    // Same config: reusable. Different config resolving to the same secret:
+    // reusable, because the credential on the wire is unchanged.
+    assert!(ep.can_reuse_transport(&by_env("CARGO_PKG_NAME")));
+    assert!(ep.can_reuse_transport(&Profile {
+        api_key: Some(Secret::Literal(name.clone())),
+        api_key_env: None,
+        ..by_env("")
+    }));
+    // A different resolved credential is not, nor is a header secret change.
+    assert!(!ep.can_reuse_transport(&by_env("CARGO_PKG_VERSION")));
+    let header = |var: &str| Profile {
+        headers: [(
+            "x-team".to_string(),
+            Secret::Environment { env: var.into() },
+        )]
+        .into(),
+        ..by_env("CARGO_PKG_NAME")
+    };
+    let with_header = Endpoint::new(header("CARGO_PKG_NAME")).unwrap();
+    assert!(with_header.can_reuse_transport(&header("CARGO_PKG_NAME")));
+    assert!(!with_header.can_reuse_transport(&header("CARGO_PKG_VERSION")));
+}
