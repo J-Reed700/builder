@@ -454,8 +454,17 @@ mod tests {
         assert!(task.is_none());
     }
 
-    #[tokio::test]
-    async fn idle_worker_defers_llm_extraction_on_single_slot_server_and_still_consolidates() {
+    /// What an idle memory worker did against a `/props` server.
+    struct IdleRun {
+        status: String,
+        chat_calls: usize,
+        notes: usize,
+    }
+
+    /// Run the idle memory worker, with an unextracted read and two
+    /// near-duplicate notes, against a server that advertises `total_slots`.
+    /// Returns once it either deferred extraction or called the model.
+    async fn idle_worker_against_props_server(total_slots: usize) -> IdleRun {
         use axum::{
             Json, Router,
             routing::{get, post},
@@ -483,7 +492,7 @@ mod tests {
         let app = Router::new()
             .route(
                 "/props",
-                get(|| async { Json(json!({"total_slots": 1, "default_generation_settings": {"n_ctx": 65536}})) }),
+                get(move || async move { Json(json!({"total_slots": total_slots, "default_generation_settings": {"n_ctx": 65536}})) }),
             )
             .route(
                 "/v1/chat/completions",
@@ -507,7 +516,7 @@ mod tests {
         let workspace = Workspace::new(root.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
-            .create("single-slot guard", "local", root.path(), SYSTEM)
+            .create("slot guard", "local", root.path(), SYSTEM)
             .unwrap();
 
         // Add a read that would otherwise trigger extraction, plus two near-duplicate notes to verify consolidation still runs.
@@ -590,10 +599,11 @@ mod tests {
         let mut task = start_memory_task(&agent, home.path(), &config);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if let Some(status) = task.as_ref().and_then(MemoryTask::memory_status)
-                    && status.contains("deferred")
+                let status = task.as_ref().and_then(MemoryTask::memory_status);
+                if chat_calls.load(Ordering::SeqCst) > 0
+                    || status.as_deref().is_some_and(|s| s.contains("deferred"))
                 {
-                    break status;
+                    break status.unwrap_or_default();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -602,18 +612,35 @@ mod tests {
         stop_memory_task(&mut task).await;
         server.abort();
 
-        let status = outcome.expect("worker should report deferred extraction");
-        assert!(status.contains("single-slot"), "{status}");
+        IdleRun {
+            status: outcome.expect("worker should either defer or extract"),
+            chat_calls: chat_calls.load(Ordering::SeqCst),
+            notes: store.memory_list(&scope).unwrap().len(),
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_worker_defers_llm_extraction_on_single_slot_server_and_still_consolidates() {
+        let run = idle_worker_against_props_server(1).await;
+        assert!(run.status.contains("single-slot"), "{}", run.status);
         assert_eq!(
-            chat_calls.load(Ordering::SeqCst),
-            0,
+            run.chat_calls, 0,
             "single-slot KV-cache guard must block idle LLM extraction"
         );
         assert_eq!(
-            store.memory_list(&scope).unwrap().len(),
-            1,
+            run.notes, 1,
             "deterministic consolidation must still run when LLM extraction is deferred"
         );
+    }
+
+    /// The control for the test above: the same worker, scenario and server
+    /// with room for a second request does extract, so the single-slot test
+    /// proves the guard and not a worker that never gets that far.
+    #[tokio::test]
+    async fn idle_worker_extracts_on_a_multi_slot_server() {
+        let run = idle_worker_against_props_server(4).await;
+        assert!(!run.status.contains("deferred"), "{}", run.status);
+        assert!(run.chat_calls > 0, "a multi-slot server permits extraction");
     }
 
     #[tokio::test]
