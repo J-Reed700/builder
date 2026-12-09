@@ -19,7 +19,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{Api, Config, OverrideAction, PipelineSettings, Profile, ProfileOverrides},
+    config::{Api, Config, PipelineSettings, Profile, ProfileOverrides},
     store::Store,
 };
 use builder_provider::Endpoint;
@@ -705,10 +705,7 @@ pub(super) async fn print_status_panel(
         let list: Vec<String> = state
             .overrides
             .iter()
-            .map(|(k, action)| match action {
-                OverrideAction::Set(v) => format!("{k}={v}"),
-                OverrideAction::Unset => format!("{k}=unset"),
-            })
+            .map(|(key, action)| builder_core::config::describe_override(&key, &action))
             .collect();
         rows.push(ui::panel::field("Overrides", ui::safe(&list.join(", "))));
     }

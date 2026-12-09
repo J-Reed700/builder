@@ -103,6 +103,44 @@ impl ModelSettings {
         Ok(())
     }
 
+    /// The override keys (`context_tokens`, `completion.top_p`, ...) this
+    /// entry sets, for saying where an effective value came from.
+    pub(super) fn set_keys(&self) -> Vec<String> {
+        let flags = [
+            ("context_tokens", self.context_tokens.is_some()),
+            ("max_output_tokens", self.max_output_tokens.is_some()),
+            ("reasoning_history", self.reasoning_history.is_some()),
+            ("stream", self.stream.is_some()),
+            ("tools", self.tools.is_some()),
+            (
+                "completion.temperature",
+                self.completion.temperature.is_some(),
+            ),
+            ("completion.top_p", self.completion.top_p.is_some()),
+            ("completion.top_k", self.completion.top_k.is_some()),
+            ("completion.min_p", self.completion.min_p.is_some()),
+            (
+                "completion.presence_penalty",
+                self.completion.presence_penalty.is_some(),
+            ),
+            (
+                "completion.frequency_penalty",
+                self.completion.frequency_penalty.is_some(),
+            ),
+            ("completion.stop", !self.completion.stop.is_empty()),
+        ];
+        flags
+            .into_iter()
+            .filter(|(_, set)| *set)
+            .map(|(key, _)| key.to_owned())
+            .chain(
+                self.extra_body
+                    .keys()
+                    .map(|key| format!("extra_body.{key}")),
+            )
+            .collect()
+    }
+
     /// Put every setting this entry makes onto `profile`.
     pub(super) fn apply_to(&self, profile: &mut Profile) {
         if let Some(value) = self.context_tokens {

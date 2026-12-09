@@ -5,7 +5,7 @@
 //! [`Config::check_references`] is the gate where an agent starts and follows
 //! only what that run reads; [`Config::validate_all`] audits the whole file for
 //! `builder config validate`. Both walk the same references.
-use super::{Config, EmbeddingBackend, Profile, Secret};
+use super::{Config, EmbeddingBackend, Profile, RoleTarget, Secret};
 use serde::{Deserialize, Serialize};
 
 /// A setting that names a profile, and the name it gives.
@@ -103,18 +103,58 @@ impl Config {
     /// is not selected) never blocks it. The error names the setting and how
     /// to fix it.
     pub fn check_references(&self, profile_name: &str) -> anyhow::Result<()> {
-        let own = self
-            .profiles
-            .get(profile_name)
-            .into_iter()
-            .flat_map(|profile| profile_references(profile_name, profile));
-        match own
+        match self.profiles.get(profile_name) {
+            Some(profile) => self.check_profile_references(profile_name, profile),
+            None => self.check_profile_references(profile_name, &Profile::default()),
+        }
+    }
+
+    /// [`Config::check_references`] for a profile as it will run, which is not
+    /// the stored one once a project, the session or a flag has changed its
+    /// routing.
+    pub fn check_profile_references(
+        &self,
+        profile_name: &str,
+        profile: &Profile,
+    ) -> anyhow::Result<()> {
+        match profile_references(profile_name, profile)
             .chain(self.memory_references())
             .find_map(|reference| self.dangling(&reference))
         {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// The settings that name `profile`, so that removing it can say what
+    /// would be left dangling.
+    pub fn references_to(&self, profile: &str) -> Vec<String> {
+        let profiles = self
+            .profiles
+            .iter()
+            .flat_map(|(name, own)| profile_references(name, own))
+            .chain(self.memory_references());
+        let aliases = self.aliases.iter().filter_map(|(alias, target)| {
+            let target = RoleTarget::parse(target).ok()?;
+            (target.profile.as_deref() == Some(profile)).then(|| format!("aliases.{alias}"))
+        });
+        let favorites = self
+            .favorites
+            .iter()
+            .any(|favorite| {
+                favorite
+                    .split_once('/')
+                    .is_some_and(|(name, _)| name == profile)
+            })
+            .then(|| "favorites".to_owned());
+        let default = (self.default_profile == profile).then(|| "default_profile".to_owned());
+        profiles
+            .filter(|reference| reference.profile == profile)
+            .map(|reference| reference.setting)
+            .chain(aliases)
+            .chain(favorites)
+            .chain(default)
+            .collect()
     }
 
     /// Audit the whole file: everything [`Config::check_references`] follows,
