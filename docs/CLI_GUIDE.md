@@ -234,11 +234,12 @@ renders an empty think block for every earlier turn. Add `preserve_thinking =
 false` to the profile's `extra_body.chat_template_kwargs` to render earlier
 turns as visible output only.
 
-`stream_usage = true`, the default, asks streamed OpenAI-compatible responses
-to include token usage (`stream_options.include_usage`), which calibrates the
-context estimate. Set it to `false` for a server that rejects the
-`stream_options` field. Claude profiles always report usage, so it does not
-apply there. With it off the estimate stays uncalibrated at Builder's
+`stream_usage = true`, the default, asks streamed Chat Completions responses
+(`api = "openai"`) to include token usage (`stream_options.include_usage`),
+which calibrates the context estimate. Set it to `false` for a server that
+rejects the `stream_options` field. It applies to Chat Completions only: the
+Responses API, Claude and Gemini always report usage in the stream and have no
+such switch. With it off the estimate stays uncalibrated at Builder's
 conservative byte count, roughly twice the real prompt, so automatic
 compaction starts earlier.
 
@@ -386,7 +387,7 @@ The base URL defaults to `https://api.anthropic.com/v1`. Credentials are resolve
 
 1. An explicit `Authorization` or `x-api-key` entry in the profile's `[headers]` (for proxies).
 2. The profile override: `api_key` (set with `builder config token`) or `api_key_env`.
-3. `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`.
+3. `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`, only when the base URL is `https://api.anthropic.com` (see [Ambient API keys](#ambient-api-keys)).
 
 `builder config token` reads the credential from stdin with echo off (or from a pipe, e.g. `pbpaste | builder config token`), so it never appears in shell history. It stores the token in the 0600 config file. `builder config token --clear` removes the override.
 
@@ -395,7 +396,131 @@ Two credential kinds are accepted:
 - **API key** (`sk-ant-api…`, from the Anthropic Console): sent as `x-api-key`.
 - **Claude Pro/Max OAuth token** (`sk-ant-oat…`, e.g. from `claude setup-token`): sent as `Authorization: Bearer`, with the `oauth-2025-04-20` and `claude-code-20250219` betas and the Claude Code identity, which the subscription endpoint requires.
 
-Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`extra_body.thinking`) works for a turn that answers without calling a tool. Builder does not persist thinking signatures, and Anthropic requires the signed thinking block to be passed back for the last assistant message of a tool-use loop, so `thinking` is left out of any request whose last assistant message made a tool call (the rest of that loop runs without it). It is sent again on the first request after a final answer, such as the next user message.
+Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`reasoning_effort`, or `extra_body.thinking` for a budget of your own) works for a turn that answers without calling a tool. Builder does not persist thinking signatures, and Anthropic requires the signed thinking block to be passed back for the last assistant message of a tool-use loop, so `thinking` is left out of any request whose last assistant message made a tool call (the rest of that loop runs without it). It is sent again on the first request after a final answer, such as the next user message.
+
+### OpenAI Responses API and Gemini
+
+Two more wire formats are selected by `api`:
+
+| `api` | Endpoint | Credential |
+|---|---|---|
+| `"openai"` (default) | `{base_url}/chat/completions` | bearer token |
+| `"openai-responses"` | `{base_url}/responses` | bearer token |
+| `"anthropic"` | `{base_url}/messages` | `x-api-key`, or an OAuth bearer token |
+| `"gemini"` | `{base_url}/models/{model}:generateContent` (`:streamGenerateContent?alt=sse` when streaming) | `x-goog-api-key` |
+
+```toml
+[profiles.o3]
+api = "openai-responses"
+base_url = "https://api.openai.com/v1"
+model = "o3"
+reasoning_effort = "medium"
+
+[profiles.gemini]
+api = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-2.5-pro"
+```
+
+**Responses.** Requests send `store: false`, so OpenAI keeps no copy of the conversation, and ask for `reasoning.encrypted_content`. The model's reasoning items come back encrypted and are saved with the assistant turn, then sent again with the history so the model continues from its own reasoning. They are never shown or interpreted; `provider_state` below explains how they are kept. A model that does not reason (`gpt-4*`, `gpt-3*`) is sent none of this. A response that stops at the output limit still reports its usage, so the retry with a larger allowance is sized from the real prompt.
+
+**Gemini.** The conversation becomes `contents`, the leading system messages `systemInstruction`, and each tool result a `functionResponse` named after the call it answers. Gemini 3 refuses a replayed function call without the `thoughtSignature` the model attached to it, so signatures are saved with the turn and sent back on the same parts. History that has none (a session from another API) is sent to Gemini 3 with Google's documented `skip_thought_signature_validator` stand-in on its first call. Tool-call ids Gemini does not supply are generated, random per call, so they never repeat across turns or sessions. The model list (`GET /models`) offers only models that can `generateContent`, with their input and output token limits as the window and output budget. A prompt Gemini refuses (`promptFeedback.blockReason`) and a finish reason such as `SAFETY` fail the request without retrying.
+
+**Opaque provider state.** Assistant messages carry an optional `provider_state`: Gemini's signatures, or the Responses API's encrypted reasoning items. It is saved with the transcript and survives `resume`, is replayed only to the same `api` that produced it (a session that switches profile to another API simply stops sending it), counts toward prompt-size estimates because it is sent on every request, and is not shown to the model that writes a compaction summary or kept in the summary. Messages that compaction leaves in place keep it.
+
+**Token usage.** Both APIs report usage in every response, so the context estimate calibrates without `stream_usage` (which is for Chat Completions only). Gemini's output count includes its thinking tokens. A calibration sample belongs to the `api`, base URL and model that counted it, so changing any of the three starts uncalibrated.
+
+**Reserved `extra_body` keys.** `extra_body` is merged over the request, so each API refuses the top-level keys it sets itself, at config load and again when the request is built:
+
+| `api` | Reserved |
+|---|---|
+| `openai` | `model`, `messages`, `stream`, `stream_options`, `tools`, `tool_choice`, `max_tokens`, `max_completion_tokens`, `n`, `system` |
+| `openai-responses` | `model`, `input`, `instructions`, `stream`, `tools`, `tool_choice`, `max_output_tokens`, `store`, `previous_response_id`, `include` |
+| `anthropic` | `model`, `messages`, `system`, `stream`, `tools`, `tool_choice`, `max_tokens` |
+| `gemini` | `contents`, `systemInstruction`, `tools`, `toolConfig`, `generationConfig` |
+
+`thinking`, `reasoning`, `safetySettings` and the like stay yours. Gemini's `generationConfig` is reserved whole, so `extra_body` cannot override the output allowance or the thinking settings; use `reasoning_effort` and `max_output_tokens`.
+
+When a run withholds tools for a forced conclusion, the tool definitions stay in the request, so the server's cached prefix survives, and each API says not to call them: `tool_choice: "none"` (Chat Completions, Responses), `{"type": "none"}` (Anthropic), `toolConfig.functionCallingConfig.mode = "NONE"` (Gemini). It is only ever sent beside tools.
+
+### Reasoning effort
+
+`reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset (the default) leaves the model's own behavior. One table in `builder-provider` translates a level for each API; a level the API or model cannot express clamps to the nearest one it can:
+
+| API | `none` | `minimal` … `high` | `xhigh` / `max` |
+|---|---|---|---|
+| Chat Completions | `reasoning_effort: "none"`, or `chat_template_kwargs.enable_thinking = false` on a llama.cpp server | the level | `xhigh` |
+| Responses | `reasoning.effort: "none"`: reasoning really is off | the level | `xhigh` |
+| Anthropic | no `thinking` block | `budget_tokens` 1024, 4096, 10240, 24576 | 32768 / 49152 |
+| Gemini 2.5 | thinking budget 0 on Flash and Flash-Lite; 128, the minimum, on Pro, which cannot be switched off | budget 1024, 4096, 10240, 24576, within the model's range | 32768 (Flash: 24576) |
+| Gemini 3 | `thinkingLevel` `low` (Flash: `minimal`) | `low`, `medium` (Flash only), `high` | `high` |
+
+The o-series takes only `low`..`high` and the original `gpt-5` only `minimal`..`high`, so `none`, `minimal` and `xhigh` clamp for them (to `low`, `minimal`, `high`). A thinking budget is kept 1024 tokens below the request's output allowance (Anthropic requires it below `max_tokens`; on Gemini thinking counts toward `maxOutputTokens`), and Builder never raises `max_tokens` to make room: with less than 2048 tokens there is no thinking at all. A Claude request that drops thinking because the last assistant message made a tool call drops it entirely and keeps your sampling settings.
+
+Chat Completions gets `reasoning_effort` only when you set a level, because most servers speaking that API do not know the field. An `extra_body.reasoning_effort` (or `extra_body.thinking`, `extra_body.reasoning`) you write yourself replaces Builder's translation.
+
+**Sampling.** A request that reasons takes no `temperature`, `top_p` or `top_k`, so Builder leaves them out of the final request body whenever thinking or reasoning is on in it (Anthropic thinking enabled, Responses `reasoning.effort` other than `none`, a Gemini `thinkingConfig` that thinks, Chat Completions with a level you set). Turning reasoning off, or a model that does not reason, keeps them. Where you wrote the reasoning field in `extra_body` yourself for Chat Completions, your sampling stays too.
+
+Requests that must not spend their small budget on hidden reasoning (memory extraction) run with reasoning off, in the same table.
+
+### Ambient API keys
+
+When a profile names no credential, Builder may still send an environment variable, but only to the vendor it belongs to: the base URL must be `https` and its host the vendor's domain or a subdomain of it.
+
+| Domain | Wire formats | Variables, in order |
+|---|---|---|
+| `openai.com` | `openai`, `openai-responses` | `OPENAI_API_KEY` |
+| `openrouter.ai` | `openai`, `openai-responses` | `OPENROUTER_API_KEY` |
+| `deepseek.com` | `openai`, `openai-responses` | `DEEPSEEK_API_KEY` |
+| `x.ai` | `openai`, `openai-responses` | `XAI_API_KEY` |
+| `googleapis.com` | `gemini`, `openai`, `openai-responses` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| `anthropic.com` | `anthropic`, `openai`, `openai-responses` | `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` |
+
+`evilopenai.com`, `openai.com.evil.io`, an `http://` URL, a loopback or private address, a tunnel and any other gateway get no ambient key; give those profiles `api_key` or `api_key_env`. Every host the vendor runs under its domain counts, such as any `*.googleapis.com`.
+
+### Built-in presets
+
+Builder knows eleven ready-made profiles. Each is a starting point to copy into `config.toml`:
+
+| Preset (aliases) | `api` | Base URL | Model | Key variable |
+|---|---|---|---|---|
+| `openai` | `openai` | `https://api.openai.com/v1` | `gpt-4.1` | `OPENAI_API_KEY` |
+| `openai-responses` (`responses`) | `openai-responses` | `https://api.openai.com/v1` | `o3` | `OPENAI_API_KEY` |
+| `anthropic` (`claude`) | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` |
+| `gemini` (`google`) | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.5-pro` | `GEMINI_API_KEY` |
+| `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
+| `deepseek` | `openai` | `https://api.deepseek.com/v1` | `deepseek-chat` | `DEEPSEEK_API_KEY` |
+| `xai` (`grok`) | `openai` | `https://api.x.ai/v1` | `grok-3` | `XAI_API_KEY` |
+| `ollama` | `openai` | `http://localhost:11434/v1` | `qwen3:8b` | none |
+| `vllm` | `openai` | `http://127.0.0.1:8000/v1` | `default` | none |
+| `llama-gate` (`llama.cpp`) | `openai` | `http://127.0.0.1:8080/v1` | `default` | none |
+| `lmstudio` | `openai` | `http://127.0.0.1:1234/v1` | `local-model` | none |
+
+A preset also sets its models' context and output sizes (200,000 and up for the hosted ones, 1,000,000 for Gemini; 65,536 and 16,384 for the local ones). A preset is "local" when its URL is: loopback, a private or link-local address, `localhost`, or a `.local` or `.internal` name. That one test also decides whether a profile is listed as local in model discovery.
+
+### Headers from the environment, proxy and CA certificate
+
+```toml
+[profiles.corp]
+base_url = "https://llm.corp.example/v1"
+model = "internal-model"
+
+[profiles.corp.headers]
+Authorization = "Bearer ${CORP_TOKEN}"   # or "env:CORP_TOKEN" for the whole value
+
+[profiles.corp.env_headers]
+X-Tenant = "TENANT_ID"                   # header name = environment variable name
+
+[profiles.corp.transport]
+proxy_url = "http://user:password@proxy.corp.example:3128"
+ca_cert_path = "/etc/ssl/corp-root.pem"
+```
+
+A literal secret (an `api_key` or a `headers` value) may reference the environment: `env:NAME` takes the whole value from `NAME`, and `${NAME}` anywhere inside it is replaced by `NAME`'s value. A malformed or unclosed reference, or a missing variable, fails when the profile is used, naming the variable. `env_headers` maps a header to a variable the same way and is rejected if it duplicates a `headers` entry (names compare case-insensitively). Resolved values are held in memory only and marked sensitive. Only your own `config.toml` may use these: a repository's files are never allowed to read variables.
+
+`proxy_url` must be `http://` or `https://` (SOCKS is not supported) and applies to every request of the profile, including model discovery. `ca_cert_path` adds the certificates in a PEM file to the roots Builder trusts for that profile; a file with no certificate is an error. A changed credential, header value, environment variable, proxy or certificate file (its bytes, not only its path) rebuilds the HTTP client on the next profile change; nothing else does.
+
+Everything that shows a profile hides these secrets: `config show` and `Debug` print `[redacted]` for a literal secret and `<env:NAME>` for any secret that reads the environment (a single convention, for `env:` and `${}` alike), and a proxy URL's user and password are replaced by `redacted`. Errors never include a proxy URL or a header value.
 
 ### Authentication and advanced settings
 
@@ -430,7 +555,7 @@ frequency_penalty = 0.0
 enable_thinking = false
 ```
 
-**An explicit `Authorization` header wins over the API key**, case-insensitively. Builder sends exactly one authorization value on discovery and every generation attempt. Without that header, `api_key` or the legacy `api_key_env` becomes bearer auth. Redirects remain disabled. Headers cannot override HTTP routing or message framing, and extra body properties cannot replace messages, model, tools, stream mode, or output limits.
+**An explicit `Authorization` header wins over the API key**, case-insensitively. Builder sends exactly one authorization value on discovery and every generation attempt. Without that header, `api_key` or the legacy `api_key_env` becomes bearer auth. Redirects remain disabled. Headers cannot override HTTP routing or message framing, and extra body properties cannot replace the keys each API reserves (see [OpenAI Responses API and Gemini](#openai-responses-api-and-gemini)).
 
 Imports recognize whole-value `{env:NAME}` and `${{ secrets.NAME }}` references as local environment variables. Continue's remote secret service is not contacted. Embedded templates and `{file:...}` references are rejected; use a literal or whole-value environment reference instead.
 
