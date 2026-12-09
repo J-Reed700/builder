@@ -1,12 +1,13 @@
 use crate::{
     Action,
     hooks::{HookContext, HookRunner, PreToolDecision},
+    permission_rules::{PermissionRules, filesystem_ignores_case},
     redact,
     sandbox::SandboxPolicy,
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::config::{SandboxConfig, TrustState, TrustedWorkspace, trust};
+use builder_core::config::{PermissionsConfig, SandboxConfig, TrustState, TrustedWorkspace, trust};
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -66,6 +67,7 @@ pub struct Workspace {
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
     trust: TrustState,
+    permissions: PermissionRules,
     /// Builder's user configuration directory, as resolved by the caller (see
     /// [`builder_core::config::location::directory`]). File tools refuse it
     /// and the sandbox hides it.
@@ -117,19 +119,21 @@ impl Workspace {
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
             trust,
+            permissions: PermissionRules::default(),
             config_dir,
         })
     }
 
     /// A workspace rooted at `root` (a worktree or scratch copy) that runs
-    /// under this workspace's rules: the same hooks, sandbox policy and user
-    /// configuration directory. Its observed-file and undo state is its own,
+    /// under this workspace's rules: the same hooks, permission rules, sandbox
+    /// policy and user configuration directory. Its observed-file and undo state is its own,
     /// and its own `.builder` configuration is never honored, so only what
     /// this workspace already enforces applies.
     pub fn child_at(&self, root: &Path) -> Result<Self> {
         Ok(
             Self::open(root, &[], &self.config_dir, &SandboxConfig::default())?
                 .with_hooks(self.hooks.clone())
+                .with_permission_rules(self.permissions.clone())
                 .with_sandbox(self.sandbox.clone()),
         )
     }
@@ -368,6 +372,26 @@ impl Workspace {
 
     pub fn hooks(&self) -> &HookRunner {
         &self.hooks
+    }
+
+    /// Enforce the `[permissions]` deny and ask lists in `config`. Whether
+    /// program names compare without regard to case is asked of this
+    /// workspace's filesystem.
+    pub fn with_permissions(self, config: &PermissionsConfig) -> Self {
+        let case_insensitive = filesystem_ignores_case(&self.root);
+        self.with_permission_rules(PermissionRules::new(config, case_insensitive))
+    }
+
+    /// Enforce rules that were already built, as for a workspace that runs
+    /// under another's.
+    pub fn with_permission_rules(mut self, rules: PermissionRules) -> Self {
+        self.permissions = rules;
+        self
+    }
+
+    /// The deny and ask rules every tool call in this workspace answers to.
+    pub fn permissions(&self) -> &PermissionRules {
+        &self.permissions
     }
 
     /// Access the workspace's bounded background shell manager.

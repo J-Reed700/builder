@@ -284,7 +284,8 @@ async fn app(cli: Cli) -> Result<()> {
         &config.trusted_workspaces,
         &config_home,
         &stack.config().sandbox,
-    )?;
+    )?
+    .with_permissions(&stack.config().permissions);
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
     }
