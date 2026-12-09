@@ -7,6 +7,14 @@
 
 use std::ffi::{OsStr, OsString};
 
+/// Variables passed through to every child process.
+///
+/// The proxy variables are passed unchanged, userinfo included
+/// (`http://user:pass@proxy:3128`): builds behind an authenticated proxy fail
+/// without it. This is a decided trade-off, not an oversight. The credential
+/// is masked wherever tool output shows it, because the URL-userinfo pattern in
+/// [`crate::redact`] redacts the password; a command that deliberately encodes
+/// the variable before printing it can still leak it.
 const ALLOWED_EXACT: &[&str] = &[
     "PATH",
     "HOME",
@@ -21,7 +29,10 @@ const ALLOWED_EXACT: &[&str] = &[
     "TMP",
     "TEMP",
     "CARGO_HOME",
+    "CARGO_TARGET_DIR",
     "RUSTUP_HOME",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
     "RUST_BACKTRACE",
     "RUST_LOG",
     "GOPATH",
@@ -33,6 +44,19 @@ const ALLOWED_EXACT: &[&str] = &[
     "PYTHONPATH",
     "NODE_PATH",
     "NVM_DIR",
+    "JAVA_HOME",
+    // C/C++ toolchain
+    "CC",
+    "CXX",
+    "AR",
+    "PKG_CONFIG_PATH",
+    // Network: proxies and CA bundles (matching is case-insensitive, so the
+    // lowercase `http_proxy` forms are covered too)
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "NPM_CONFIG_CACHE",
     "PNPM_HOME",
     "PWD",
@@ -172,6 +196,13 @@ mod tests {
             ("VIRTUAL_ENV", "/venv"),
             ("GOPATH", "/go"),
             ("NO_COLOR", "1"),
+            ("RUSTFLAGS", "-C target-cpu=native"),
+            ("CARGO_TARGET_DIR", "/tmp/target"),
+            ("CC", "clang"),
+            ("https_proxy", "http://proxy:3128"),
+            ("NO_PROXY", "localhost"),
+            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
+            ("JAVA_HOME", "/jdk"),
             ("ANTHROPIC_API_KEY", "sk-ant-secret"),
             ("OPENAI_API_KEY", "sk-secret"),
             ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
@@ -205,6 +236,13 @@ mod tests {
             "VIRTUAL_ENV",
             "GOPATH",
             "NO_COLOR",
+            "RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+            "CC",
+            "https_proxy",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "JAVA_HOME",
         ] {
             assert!(keys.contains(&expected), "missing {expected} in {keys:?}");
         }
