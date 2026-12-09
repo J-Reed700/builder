@@ -1,4 +1,5 @@
 //! Explicit, durable context checkpoints and zero-LLM deterministic micro-compaction.
+//! No tools execute while summarizing.
 use super::allowance::OutputAllowance;
 use crate::agent::{
     Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_tokens, estimate_tokens,
@@ -664,6 +665,7 @@ fn find_tail_boundary(
     let mut tail_tokens = 0;
     while boundary > 0 {
         let mut start = boundary - 1;
+        // A tool result always stays with its assistant request.
         while start > 0 && original[start].role == Role::Tool {
             start -= 1;
         }
@@ -844,6 +846,41 @@ fn assemble_checkpoint_context(
     context
 }
 
+/// The stage a summary is in after `event`. Bytes accumulate across the
+/// events of one attempt; a provider retry replays the request from the start
+/// and discards what the failed attempt streamed, so a new attempt resets the
+/// stage, or the bar would count the same handoff twice.
+fn next_stage(stage: SummaryStage, event: &Event, expected: usize) -> SummaryStage {
+    match event {
+        Event::Attempt { .. } => SummaryStage::Waiting,
+        Event::PromptProgress { processed, total } => SummaryStage::Reading {
+            processed: *processed,
+            total: *total,
+        },
+        Event::Delta(text) | Event::Reasoning(text) => {
+            let (mut summary_bytes, mut reasoning_bytes) = match stage {
+                SummaryStage::Writing {
+                    summary_bytes,
+                    reasoning_bytes,
+                    ..
+                } => (summary_bytes, reasoning_bytes),
+                _ => (0, 0),
+            };
+            if matches!(event, Event::Delta(_)) {
+                summary_bytes += text.len();
+            } else {
+                reasoning_bytes += text.len();
+            }
+            SummaryStage::Writing {
+                summary_bytes,
+                reasoning_bytes,
+                expected,
+            }
+        }
+        _ => stage,
+    }
+}
+
 struct FragmentSummaryParams<'a> {
     /// The window the fragment must fit with its reserved output.
     context_tokens: usize,
@@ -879,6 +916,8 @@ impl<P: Provider> Agent<P> {
         let Some(latest_user) = original.iter().rposition(|m| m.role == Role::User) else {
             return Ok(false);
         };
+        // Measured as sent: the retained tail goes back with its reasoning
+        // when the profile sends reasoning.
         let sent = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
         let before = sent(&original);
         // The same server count the request budget uses, so these notices
@@ -898,6 +937,9 @@ impl<P: Provider> Agent<P> {
         }
 
         let systems = collect_preserved_systems(&original, &older)?;
+        // Generation includes hidden reasoning on some providers. Give that
+        // generation room without forcing every stored handoff into the same
+        // fixed cap. The final projection must still shrink below `before`.
         let initial_budget = self
             .profile
             .max_output_tokens
@@ -956,6 +998,7 @@ impl<P: Provider> Agent<P> {
             .await?;
 
         let handoff = format_handoff_message(&notes, &inventory);
+        // Measured against the handoff actually written, not its ceiling.
         let working_budget = working_budget(
             before,
             sent(&retained) + estimate_tokens(std::slice::from_ref(&handoff)),
@@ -1026,6 +1069,8 @@ impl<P: Provider> Agent<P> {
             })
             .collect();
         let serialized = serde_json::to_string(&stripped)?;
+        // Very large restored histories are handled in bounded fragments. No
+        // prefix is discarded: every byte is either summarized or retained.
         let mut remaining = serialized.as_str();
         let mut notes = String::new();
         let mut chunks = 0;
@@ -1068,6 +1113,7 @@ impl<P: Provider> Agent<P> {
             notes = self
                 .summarize_fragment(store, request, params, emit)
                 .await?;
+            // A completed fragment measures how long this model's handoffs run.
             measured = Some(notes.len());
             remaining = &remaining[end..];
         }
@@ -1091,40 +1137,16 @@ impl<P: Provider> Agent<P> {
             let result = self
                 .provider
                 .complete_with_budget(&request, &[], allowance.tokens(), &mut |event| {
-                    match &event {
-                        Event::PromptProgress { processed, total } => {
-                            prefill_reported = true;
-                            stage = SummaryStage::Reading {
-                                processed: *processed,
-                                total: *total,
-                            };
-                        }
-                        Event::Delta(text) | Event::Reasoning(text) => {
-                            let (mut summary_bytes, mut reasoning_bytes) = match stage {
-                                SummaryStage::Writing {
-                                    summary_bytes,
-                                    reasoning_bytes,
-                                    ..
-                                } => (summary_bytes, reasoning_bytes),
-                                _ => (0, 0),
-                            };
-                            if matches!(event, Event::Delta(_)) {
-                                summary_bytes += text.len();
-                            } else {
-                                reasoning_bytes += text.len();
-                            }
-                            stage = SummaryStage::Writing {
-                                summary_bytes,
-                                reasoning_bytes,
-                                expected: params.expected,
-                            };
-                        }
-                        _ => {}
-                    }
-                    if matches!(
-                        event,
-                        Event::PromptProgress { .. } | Event::Delta(_) | Event::Reasoning(_)
-                    ) {
+                    let before = stage;
+                    stage = next_stage(stage, &event, params.expected);
+                    // A new attempt reads the prompt again; whether the server
+                    // reports that is learned afresh.
+                    prefill_reported = match event {
+                        Event::Attempt { .. } => false,
+                        Event::PromptProgress { .. } => true,
+                        _ => prefill_reported,
+                    };
+                    if stage != before {
                         emit(params.progress.event(stage, prefill_reported));
                     }
                     // Summary text is checkpoint data, not a user-facing answer.
@@ -1141,6 +1163,10 @@ impl<P: Provider> Agent<P> {
                         anyhow::bail!("{reason}; original context is intact");
                     }
                     let content = message.content.as_deref().unwrap_or_default();
+                    // Hidden reasoning helps the model produce the handoff,
+                    // but it is neither stored nor sent back later. Measuring
+                    // the whole provider message here made thinking models
+                    // reject a short visible handoff as oversized.
                     let size = estimate_tokens(&[Message::text(Role::Assistant, content)]);
                     if size > params.summary_limit {
                         let reason = format!(
@@ -1153,6 +1179,9 @@ impl<P: Provider> Agent<P> {
                                 "{reason} after one shortening retry; original context is intact"
                             );
                         }
+                        // Regenerate from the original evidence, not from a
+                        // lossy or possibly enormous rejected draft. Never
+                        // truncate facts or include provisional output.
                         request[0] = Message::text(
                             Role::System,
                             format!(
@@ -1268,6 +1297,56 @@ mod tests {
         assert_eq!(fraction(&only, writing(9_999, 0), false), 0.97);
         // Hidden reasoning advances the estimate, at a quarter of its weight.
         assert!((fraction(&only, writing(0, 1000), false) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_provider_retry_restarts_the_stage_instead_of_counting_the_handoff_twice() {
+        use super::next_stage;
+        use builder_provider::Event;
+        let whole = SummaryProgress {
+            done: 0,
+            share: 1000,
+            total: 1000,
+            fragment: 1,
+        };
+        let write = |stage, text: &str| next_stage(stage, &Event::Delta(text.into()), 1000);
+        let mut stage = SummaryStage::Waiting;
+        stage = next_stage(
+            stage,
+            &Event::Attempt {
+                number: 1,
+                maximum: 3,
+            },
+            1000,
+        );
+        stage = write(stage, &"x".repeat(600));
+        stage = next_stage(stage, &Event::Reasoning("r".repeat(400)), 1000);
+        let failed = fraction(&whole, stage, false);
+        assert!((failed - 0.7).abs() < 1e-9, "{failed}");
+        // The failed attempt is retried: Retry, then Attempt.
+        let retry = Event::Retry {
+            delay_ms: 0,
+            reason: "reset".into(),
+        };
+        assert_eq!(
+            next_stage(stage, &retry, 1000),
+            stage,
+            "a retry notice alone changes nothing"
+        );
+        stage = next_stage(
+            stage,
+            &Event::Attempt {
+                number: 2,
+                maximum: 3,
+            },
+            1000,
+        );
+        assert_eq!(stage, SummaryStage::Waiting);
+        stage = write(stage, &"x".repeat(100));
+        assert!(
+            (fraction(&whole, stage, false) - 0.1).abs() < 1e-9,
+            "the retry starts from zero, not from the failed attempt's 700"
+        );
     }
 
     #[test]
