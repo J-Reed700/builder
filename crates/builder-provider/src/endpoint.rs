@@ -10,7 +10,7 @@ use crate::gate::{
 use crate::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
 use crate::protocol::{Options, Protocol};
 use crate::reply::Reply;
-use crate::{Event, OutputLimit, Provider};
+use crate::{Event, OutputLimit, Provider, TransientFailure};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::{
     config::{
@@ -890,11 +890,15 @@ impl Endpoint {
                         {
                             return Err(ToolChoiceRejected(failure.reason).into());
                         }
-                        bail!(
+                        let message = format!(
                             "{} (attempt {number}/{}). Conversation saved; resume to retry.",
-                            failure.reason,
-                            runtime.max_attempts
+                            failure.reason, runtime.max_attempts
                         );
+                        return Err(if failure.retry {
+                            TransientFailure(message).into()
+                        } else {
+                            anyhow::anyhow!(message)
+                        });
                     }
                     let ceiling = (500u64 * 2u64.pow(number - 1)).min(30_000);
                     let jitter = rand::random_range(ceiling / 2..=ceiling);
