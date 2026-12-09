@@ -523,7 +523,7 @@ async fn drive(
         }
     }
     if maintenance && let Some(memory) = &agent.memory {
-        let (extraction_profile, is_dedicated_profile) =
+        let (extraction_profile, separate_endpoint) =
             crate::memory::resolve_extraction_profile(&config, &agent.profile)?;
         let extraction_profile = extraction_profile.clone();
         let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
@@ -534,7 +534,7 @@ async fn drive(
                 let guard = crate::memory::check_idle_extraction_guard(
                     &extraction_provider,
                     &extraction_profile,
-                    is_dedicated_profile,
+                    separate_endpoint,
                 )
                 .await;
                 if guard.should_extract() {
