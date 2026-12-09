@@ -48,9 +48,10 @@ pub struct ConnectOptions {
     pub pair_only: bool,
 }
 
-/// The gateway refused this computer and retrying cannot change that: the
-/// pairing code is invalid, the saved credential was revoked, or the two sides
-/// are incompatible. The process should exit with [`EXIT_REJECTED`] so a
+/// The connector stopped because retrying cannot change the outcome: the
+/// gateway refused this computer (an invalid pairing code, a revoked
+/// credential), the two sides are incompatible, or a local fault such as an
+/// unsavable credential. The process should exit with [`EXIT_REJECTED`] so a
 /// service manager stops restarting it until someone re-pairs.
 #[derive(Debug)]
 pub struct Rejected(anyhow::Error);
@@ -141,7 +142,7 @@ pub async fn serve(control: &RemoteControl, options: ConnectOptions) -> Result<(
         {
             health.enter(
                 Duration::from_secs(60),
-                "Rejected by the gateway; re-pair this computer",
+                &stop_status(&failure, options.pair_only, rejections),
             );
             return Err(Rejected(failure.error).into());
         }
@@ -159,6 +160,20 @@ pub async fn serve(control: &RemoteControl, options: ConnectOptions) -> Result<(
             &format!("{summary}; retrying in {seconds}s: {:#}", failure.error),
         );
         tokio::time::sleep(delay).await;
+    }
+}
+
+/// What the service manager's status line says when the connector stops for
+/// good: only a revoked device calls for re-pairing, so every other cause
+/// names itself.
+fn stop_status(failure: &Failure, pair_only: bool, rejections: u32) -> String {
+    let error = &failure.error;
+    if failure.disposition == Disposition::Rejected && rejections >= REJECTIONS_BEFORE_GIVING_UP {
+        format!("Rejected by the gateway; re-pair this computer: {error:#}")
+    } else if pair_only {
+        format!("Pairing did not complete: {error:#}")
+    } else {
+        format!("Stopped, retrying cannot help: {error:#}")
     }
 }
 
@@ -241,6 +256,23 @@ fn device_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stop_status_names_the_actual_cause() {
+        let failure = |disposition, text: &str| Failure {
+            disposition,
+            error: anyhow!("{text}"),
+            retry_after: None,
+        };
+        let revoked = failure(Disposition::Rejected, "Device credential was rejected");
+        assert!(stop_status(&revoked, false, 3).contains("re-pair this computer"));
+        let saving = failure(Disposition::Fatal, "Could not save the device credential");
+        let status = stop_status(&saving, false, 0);
+        assert!(!status.contains("re-pair"), "{status}");
+        assert!(status.contains("Could not save the device credential"));
+        let pairing = failure(Disposition::Misconfigured, "proxy login page");
+        assert!(stop_status(&pairing, true, 0).starts_with("Pairing did not complete"));
+    }
 
     #[test]
     fn gateway_url_is_restricted_to_an_origin() {

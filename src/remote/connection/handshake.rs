@@ -109,6 +109,53 @@ fn rotate(identity: &mut Identity, token: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Why a gateway text frame did not decode.
+enum Undecodable {
+    /// Not JSON at all: what a proxy or tunnel injects while it is failing.
+    Malformed(Failure),
+    /// JSON of a shape this version does not know.
+    Unknown(Failure),
+}
+
+fn decode(text: &str) -> Result<GatewayMessage, Undecodable> {
+    serde_json::from_str(text).map_err(|error| {
+        if error.is_data() {
+            Undecodable::Unknown(Failure::misconfigured(anyhow!(
+                "Gateway sent a message this version does not understand ({error}); upgrade Builder or the gateway"
+            )))
+        } else {
+            Undecodable::Malformed(Failure::transient(anyhow!(
+                "Gateway sent a malformed message ({error}); a proxy in front of it may be failing"
+            )))
+        }
+    })
+}
+
+/// Decodes a gateway text frame during the handshake, where every surprise is
+/// a failure. A frame that is not JSON at all is what a proxy or tunnel
+/// injects while it is failing, so it is retried like any other outage. JSON
+/// of a shape this version does not know comes from a gateway speaking a
+/// different protocol: retrying quickly cannot help, but upgrading either side
+/// takes effect without a restart, so it is retried slowly.
+pub(super) fn parse_gateway_message(text: &str) -> Result<GatewayMessage, Failure> {
+    decode(text).map_err(|undecodable| match undecodable {
+        Undecodable::Malformed(failure) | Undecodable::Unknown(failure) => failure,
+    })
+}
+
+/// Decodes a gateway text frame on an established link. A frame that is not
+/// JSON still fails the link, as a proxy that is failing. Valid JSON of an
+/// unknown shape, such as a message a newer gateway added, is `Ok(None)`: the
+/// link has proven the protocol works, and dropping it would cancel every
+/// request in flight. There is no debug log to note it in, so it is skipped.
+pub(super) fn parse_live_message(text: &str) -> Result<Option<GatewayMessage>, Failure> {
+    match decode(text) {
+        Ok(message) => Ok(Some(message)),
+        Err(Undecodable::Unknown(_)) => Ok(None),
+        Err(Undecodable::Malformed(failure)) => Err(failure),
+    }
+}
+
 /// The next protocol message, answering keepalive traffic on the way.
 async fn next_message(socket: &mut Socket) -> Result<GatewayMessage, Failure> {
     loop {
@@ -119,9 +166,7 @@ async fn next_message(socket: &mut Socket) -> Result<GatewayMessage, Failure> {
                         "Gateway message exceeds the wire limit"
                     )));
                 }
-                return serde_json::from_str(&text)
-                    .context("Invalid gateway message")
-                    .map_err(Failure::fatal);
+                return parse_gateway_message(&text);
             }
             Some(Ok(Message::Ping(value))) => {
                 socket
@@ -137,5 +182,59 @@ async fn next_message(socket: &mut Socket) -> Result<GatewayMessage, Failure> {
             Some(Err(error)) => return Err(Failure::transient(error)),
             Some(Ok(_)) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::connection::failure::Disposition;
+
+    #[test]
+    fn proxy_noise_is_transient_and_foreign_messages_are_configuration() {
+        for noise in [
+            "<html>502 Bad Gateway</html>",
+            "",
+            "{\"type\":\"ready\"",
+            "not json",
+        ] {
+            let failure = parse_gateway_message(noise).unwrap_err();
+            assert_eq!(failure.disposition, Disposition::Transient, "{noise:?}");
+        }
+        for foreign in [
+            "{\"type\":\"from_the_future\"}",
+            "{\"error\":\"bad gateway\"}",
+            "[1]",
+        ] {
+            let failure = parse_gateway_message(foreign).unwrap_err();
+            assert_eq!(
+                failure.disposition,
+                Disposition::Misconfigured,
+                "{foreign:?}"
+            );
+        }
+        // On a live link only malformed frames fail; unknown shapes are skipped.
+        for foreign in [
+            "{\"type\":\"from_the_future\"}",
+            "{\"error\":\"bad gateway\"}",
+            "[1]",
+        ] {
+            assert!(
+                matches!(parse_live_message(foreign), Ok(None)),
+                "{foreign:?}"
+            );
+        }
+        for noise in ["<html>502 Bad Gateway</html>", "", "{\"type\":\"ready\""] {
+            let failure = parse_live_message(noise).unwrap_err();
+            assert_eq!(failure.disposition, Disposition::Transient, "{noise:?}");
+        }
+        let ready = serde_json::to_string(&GatewayMessage::Error {
+            message: "no".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            parse_gateway_message(&ready),
+            Ok(GatewayMessage::Error { .. })
+        ));
     }
 }
