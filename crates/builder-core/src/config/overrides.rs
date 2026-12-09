@@ -30,6 +30,7 @@ pub struct ProfilePatch {
     pub base_url: Option<String>,
     pub api: Option<Api>,
     pub stream: Option<bool>,
+    pub stream_usage: Option<bool>,
     pub tools: Option<bool>,
     pub context_tokens: Option<usize>,
     pub max_output_tokens: Option<usize>,
@@ -205,6 +206,7 @@ const FIELD_SPECS: &[FieldSpec] = &[
     scalar_spec!("base_url", "Endpoint base HTTP(S) URL", base_url, parse_required_string),
     scalar_spec!("api", "Wire protocol: openai or anthropic", api, parse_api, format_api),
     scalar_spec!("stream", "Stream responses via SSE (true or false)", stream, parse_bool),
+    scalar_spec!("stream_usage", "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
     scalar_spec!("tools", "Send workspace tool schemas (true or false)", tools, parse_bool),
     scalar_spec!("context_tokens", "Per-request context window token limit", context_tokens, parse_int::<usize>),
     scalar_spec!("max_output_tokens", "Reserved output token budget", max_output_tokens, parse_int::<usize>),
@@ -833,6 +835,28 @@ mod tests {
             },
             ..Profile::default()
         }
+    }
+
+    #[test]
+    fn stream_usage_override_round_trips_through_set_get_apply_and_reset() {
+        let base = sample_profile();
+        assert!(base.stream_usage);
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["stream-usage=FALSE".into()])
+            .unwrap();
+        assert_eq!(
+            overrides.get("stream_usage"),
+            Some(&OverrideAction::Set("false".into()))
+        );
+        let effective = overrides.apply_to(&base).unwrap();
+        assert!(!effective.stream_usage);
+        assert_eq!(
+            describe_profile_setting(&effective, "stream_usage").as_deref(),
+            Some("false")
+        );
+        assert!(overrides.reset_key("stream_usage").unwrap());
+        assert!(overrides.apply_to(&base).unwrap().stream_usage);
     }
 
     #[test]

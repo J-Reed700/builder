@@ -91,6 +91,7 @@ pub(crate) async fn run(
         &profile.base_url,
         &profile.model,
         profile.stream,
+        profile.stream_usage,
         profile.tools,
         profile.context_tokens,
         profile.max_output_tokens,
