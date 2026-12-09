@@ -461,6 +461,7 @@ async fn drive(
             &workspace,
             &config.trusted_workspaces,
             &shared.options.config_home,
+            &config.sandbox,
         )?,
         session: session.clone(),
         approval,
