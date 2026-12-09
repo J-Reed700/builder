@@ -106,6 +106,8 @@ pub enum Action {
     },
     ReadSkill {
         name: String,
+        #[serde(default)]
+        file: Option<String>,
     },
     McpTool {
         name: String,
@@ -343,7 +345,10 @@ impl Action {
                 None => format!("shell logs · {id}"),
             },
             Self::ShellStop { id } => format!("shell stop · {id}"),
-            Self::ReadSkill { name } => format!("skill · {name}"),
+            Self::ReadSkill { name, file } => match file {
+                Some(file) => format!("skill · {name} · {file}"),
+                None => format!("skill · {name}"),
+            },
             Self::McpTool { name, arguments } => format!("mcp · {name}\n{arguments}"),
         }
     }

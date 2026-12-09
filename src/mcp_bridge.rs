@@ -136,10 +136,13 @@ impl ExtensionRuntime {
         self.skills.render_catalog()
     }
 
-    /// Load and render a skill's full `SKILL.md` body and companion files on demand.
-    pub fn read_skill(&self, name: &str) -> Result<String> {
-        let loaded = self.skills.load_skill(name)?;
-        Ok(loaded.render())
+    /// Load and render a skill's full `SKILL.md` body and companion file list on
+    /// demand, or, with `file`, the content of one listed companion file.
+    pub fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
+        match file {
+            Some(file) => self.skills.read_companion(name, file),
+            None => Ok(self.skills.load_skill(name)?.render()),
+        }
     }
 
     /// Return the `read_skill` tool definition when at least one skill is available.

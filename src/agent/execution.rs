@@ -526,8 +526,8 @@ impl<P: Provider> Agent<P> {
                 };
                 self.workspace.execute(&shell).await
             }
-            Action::ReadSkill { name } => match &self.extensions {
-                Some(extensions) => extensions.read_skill(name),
+            Action::ReadSkill { name, file } => match &self.extensions {
+                Some(extensions) => extensions.read_skill(name, file.as_deref()),
                 None => Err(anyhow::anyhow!("No skills are configured")),
             },
             Action::McpTool { name, arguments } => match &self.extensions {
