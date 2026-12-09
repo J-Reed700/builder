@@ -845,8 +845,8 @@ fn concurrent_isolated_worktrees_are_independent_and_clean_up_cleanly() {
     assert!(!repo.path().join(".builder/worktrees").exists());
 }
 
-#[test]
-fn apply_to_parent_refuses_sensitive_paths_atomically() {
+#[tokio::test]
+async fn apply_to_parent_refuses_sensitive_paths_atomically() {
     let repo = tempfile::tempdir().unwrap();
     init_git_repo(repo.path());
 
@@ -866,12 +866,12 @@ fn apply_to_parent_refuses_sensitive_paths_atomically() {
         fs::write(&target, "SECRET=top-secret\n").unwrap();
 
         let workspace = Workspace::new(repo.path()).unwrap();
-        let outcome = wt.apply_to_parent(&workspace);
+        let outcome = wt.apply_to_parent(&workspace, &mut |_| Ok(())).await;
         let err = outcome
             .error
             .expect("sensitive path must be refused")
             .to_string();
-        assert!(outcome.applied.is_empty() && outcome.checkpoints.is_empty());
+        assert!(outcome.applied.is_empty());
         assert!(
             err.contains("unsafe worktree path") && err.contains("secret/credential"),
             "expected sensitive path refusal for {sensitive}, got: {err}"
@@ -888,8 +888,8 @@ fn apply_to_parent_refuses_sensitive_paths_atomically() {
 }
 
 #[cfg(unix)]
-#[test]
-fn apply_to_parent_refuses_parent_symlink_directory_and_target() {
+#[tokio::test]
+async fn apply_to_parent_refuses_parent_symlink_directory_and_target() {
     use std::os::unix::fs::symlink;
 
     let repo = tempfile::tempdir().unwrap();
@@ -905,7 +905,8 @@ fn apply_to_parent_refuses_parent_symlink_directory_and_target() {
 
     let workspace = Workspace::new(repo.path()).unwrap();
     let err = wt
-        .apply_to_parent(&workspace)
+        .apply_to_parent(&workspace, &mut |_| Ok(()))
+        .await
         .error
         .expect("symlink must be refused")
         .to_string();
@@ -1150,19 +1151,31 @@ async fn the_parent_model_is_restored_when_a_subagent_fails_before_it_starts() {
     );
 }
 
-#[tokio::test]
-async fn partial_apply_reports_applied_files_and_keeps_their_undo_records() {
-    use builder::agent::undo::UndoManager;
-
-    let mut f = Fixture::new_git();
-    let prompt = "Add a small file and an oversize file.";
-    let router = WorktreeRouter::new(
+/// A worktree child that adds a root file and a file under `src/`, plus whatever
+/// else `shell` does.
+fn adding_router(prompt: &str, call: &str, shell: Option<&str>) -> WorktreeRouter {
+    let mut tools = vec![
+        (
+            "w1",
+            "write_file",
+            json!({"path": "a_small.txt", "content": "small\n"}),
+        ),
+        (
+            "w2",
+            "write_file",
+            json!({"path": "src/z_new.txt", "content": "second\n"}),
+        ),
+    ];
+    if let Some(command) = shell {
+        tools.push(("s1", "shell", json!({"command": command})));
+    }
+    WorktreeRouter::new(
         vec![
             calls(&[(
-                "wt-partial",
+                call,
                 "subagent",
                 json!({
-                    "description": "partial",
+                    "description": "apply",
                     "prompt": prompt,
                     "isolation": "worktree",
                     "apply_patch": true
@@ -1172,21 +1185,76 @@ async fn partial_apply_reports_applied_files_and_keeps_their_undo_records() {
         ],
         vec![(
             prompt,
-            vec![
-                calls(&[
-                    (
-                        "w1",
-                        "write_file",
-                        json!({"path": "a_small.txt", "content": "small\n"}),
-                    ),
-                    (
-                        "s1",
-                        "shell",
-                        json!({"command": "head -c 3145728 /dev/zero > z_big.bin"}),
-                    ),
-                ]),
-                Message::text(Role::Assistant, "Wrote both."),
-            ],
+            vec![calls(&tools), Message::text(Role::Assistant, "Wrote them.")],
+        )],
+    )
+}
+
+#[tokio::test]
+async fn an_oversize_file_refuses_the_whole_apply_and_keeps_the_report_and_diff() {
+    let mut f = Fixture::new_git();
+    let prompt = "Add small files and an oversize one.";
+    let router = adding_router(
+        prompt,
+        "wt-big",
+        Some("head -c 3145728 /dev/zero > z_big.bin"),
+    );
+
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
+    agent
+        .run(&mut f.store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    let result = f.store.tool_result(&f.session, "wt-big").unwrap().unwrap();
+    assert!(result.contains("Wrote them."), "{result}");
+    assert!(
+        result.contains("NO. Refused or failed") && result.contains("z_big.bin"),
+        "{result}"
+    );
+    assert!(result.contains("+small"), "the diff is kept: {result}");
+    assert_eq!(
+        f.store.tool_outcomes(&f.session).unwrap()["wt-big"],
+        ToolOutcome::Failed
+    );
+    // Nothing was written, so there is nothing to undo.
+    assert!(!f.root.path().join("a_small.txt").exists());
+    assert!(!f.root.path().join("src/z_new.txt").exists());
+    assert!(
+        f.store
+            .turn_file_checkpoints_for_session(&f.session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_child_that_never_reported_is_not_applied() {
+    let mut f = Fixture::new_git();
+    let prompt = "Write a file, then die.";
+    // The script ends after the write, so the child's next request, and the
+    // report that follows it, both fail.
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[(
+                "wt-dead",
+                "subagent",
+                json!({
+                    "description": "dies",
+                    "prompt": prompt,
+                    "isolation": "worktree",
+                    "apply_patch": true
+                }),
+            )]),
+            Message::text(Role::Assistant, "Handled."),
+        ],
+        vec![(
+            prompt,
+            vec![calls(&[(
+                "w1",
+                "write_file",
+                json!({"path": "half_done.txt", "content": "unfinished\n"}),
+            )])],
         )],
     );
 
@@ -1196,24 +1264,66 @@ async fn partial_apply_reports_applied_files_and_keeps_their_undo_records() {
         .await
         .unwrap();
 
+    let result = f.store.tool_result(&f.session, "wt-dead").unwrap().unwrap();
+    assert!(
+        result.contains("stopped before reporting") && result.contains("A half_done.txt"),
+        "{result}"
+    );
+    assert!(!f.root.path().join("half_done.txt").exists());
+    assert_eq!(
+        f.store.tool_outcomes(&f.session).unwrap()["wt-dead"],
+        ToolOutcome::Failed
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_io_failure_midway_reports_the_files_applied_and_keeps_their_undo_records() {
+    use builder::agent::undo::UndoManager;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = Fixture::new_git();
+    let prompt = "Add a file at the root and one under src.";
+    let router = adding_router(prompt, "wt-partial", None);
+    // Validation cannot see this: the second file's temp file cannot be created.
+    let src = f.root.path().join("src");
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(src.join("probe"), "").is_ok() {
+        // Running as a user the permission bits do not bind (root).
+        return;
+    }
+
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
+    let run = agent.run(&mut f.store, &mut |_| {}, &mut |_| true).await;
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    run.unwrap();
+
     let result = f
         .store
         .tool_result(&f.session, "wt-partial")
         .unwrap()
         .unwrap();
-    assert!(result.contains("Wrote both."), "{result}");
+    assert!(result.contains("Wrote them."), "{result}");
     assert!(result.contains("PARTIAL"), "{result}");
     assert!(result.contains("A a_small.txt"), "{result}");
-    assert!(result.contains("z_big.bin"), "{result}");
+    assert!(result.contains("src/z_new.txt"), "{result}");
     assert!(result.contains("+small"), "the diff is kept: {result}");
     assert_eq!(
         f.store.tool_outcomes(&f.session).unwrap()["wt-partial"],
         ToolOutcome::Changed
     );
     assert!(f.root.path().join("a_small.txt").exists());
-    assert!(!f.root.path().join("z_big.bin").exists());
+    assert!(!f.root.path().join("src/z_new.txt").exists());
 
-    // The applied file is covered by /undo.
+    // The record of the applied file was saved, and /undo covers it.
+    let saved = f
+        .store
+        .turn_file_checkpoints_for_session(&f.session)
+        .unwrap();
+    assert_eq!(
+        saved.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+        ["a_small.txt"]
+    );
     let undo = UndoManager::new(&agent.workspace)
         .undo_turns(&mut f.store, &f.session, 1, true, false)
         .unwrap();
