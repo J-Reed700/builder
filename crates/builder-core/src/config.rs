@@ -495,6 +495,12 @@ impl Default for Config {
         }
     }
 }
+/// Holds the advisory lock from [`Config::lock`]; dropping it closes the file,
+/// which releases the lock.
+#[derive(Debug)]
+pub struct ConfigLock {
+    _file: std::fs::File,
+}
 impl Config {
     pub fn load(home: &Path) -> Result<Self> {
         let path = home.join("config.toml");
@@ -504,6 +510,56 @@ impl Config {
         let source = location::read_source(&path)?;
         // Parser diagnostics can quote credential-bearing source lines.
         toml::from_str(&source).map_err(|_| anyhow::anyhow!("Invalid config: {} (TOML syntax or unsupported field/type; source hidden to protect credentials)", path.display()))
+    }
+    /// SHA-256 digest of the exact bytes of `config.toml`, or `None` when the
+    /// file does not exist. Two reads that return the same digest saw the same
+    /// file, comments and formatting included.
+    pub fn source_digest(home: &Path) -> Result<Option<String>> {
+        match location::read_source(&home.join("config.toml")) {
+            Ok(source) => Ok(Some(crate::memory::digest(source.as_bytes()))),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// Take the exclusive advisory lock that serializes read-modify-write
+    /// cycles of `config.toml` across processes. A plain [`Config::save`] is
+    /// atomic but does not take it; hold the lock from the read you compare
+    /// against until the save. Waits briefly, then fails rather than hang.
+    pub fn lock(home: &Path) -> Result<ConfigLock> {
+        use fs2::FileExt;
+        ensure_home(home)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(home.join("config.lock"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match file.try_lock_exclusive() {
+                Ok(()) => return Ok(ConfigLock { _file: file }),
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    bail!("Another Builder process is updating config.toml; retry the command")
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     pub fn save(&self, home: &Path) -> Result<()> {
         let source = toml::to_string_pretty(self)?;

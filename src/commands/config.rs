@@ -4,26 +4,38 @@ use builder::ui;
 use builder_core::config::{self, Config, Profile};
 use std::path::Path;
 
-/// Reload `config.toml`, verify it has not been modified externally since
-/// `config` was loaded, apply `mutate`, persist atomically, and update the
-/// caller's in-memory [`Config`].
+/// The exact bytes of `config.toml` a command started from, as a digest. A
+/// later write that finds different bytes on disk was made by someone else.
+pub(crate) struct ConfigBaseline(Option<String>);
+
+impl ConfigBaseline {
+    pub(crate) fn capture(config_home: &Path) -> Result<Self> {
+        Config::source_digest(config_home).map(Self)
+    }
+}
+
+/// Under an exclusive lock, verify `config.toml` is byte-for-byte what
+/// `baseline` captured, apply `mutate` to a fresh load, persist atomically, and
+/// replace the caller's in-memory [`Config`]. The save rewrites the file from
+/// the parsed config, so comments and formatting in it are not preserved.
 pub(crate) fn update_config_optimistically<T, F>(
     config_home: &Path,
+    baseline: &mut ConfigBaseline,
     config: &mut Config,
     mutate: F,
 ) -> Result<T>
 where
     F: FnOnce(&mut Config) -> Result<T>,
 {
-    let expected = serde_json::to_value(&*config)?;
-    let mut latest = Config::load(config_home)?;
-    let actual = serde_json::to_value(&latest)?;
+    let _lock = Config::lock(config_home)?;
     ensure!(
-        actual == expected,
+        Config::source_digest(config_home)? == baseline.0,
         "config.toml changed elsewhere; retry the command"
     );
+    let mut latest = Config::load(config_home)?;
     let output = mutate(&mut latest)?;
     latest.save(config_home)?;
+    baseline.0 = Config::source_digest(config_home)?;
     *config = latest;
     Ok(output)
 }
@@ -32,6 +44,7 @@ where
 /// (defaulting to `config.default_profile`).
 pub(crate) fn update_profile_optimistically<T, F>(
     config_home: &Path,
+    baseline: &mut ConfigBaseline,
     config: &mut Config,
     requested_profile: Option<&str>,
     mutate: F,
@@ -39,7 +52,7 @@ pub(crate) fn update_profile_optimistically<T, F>(
 where
     F: FnOnce(&mut Profile) -> Result<T>,
 {
-    update_config_optimistically(config_home, config, |latest| {
+    update_config_optimistically(config_home, baseline, config, |latest| {
         let name = requested_profile
             .unwrap_or(&latest.default_profile)
             .to_owned();
@@ -125,6 +138,7 @@ pub(crate) fn run(
     config: &mut Config,
     config_home: &Path,
 ) -> Result<()> {
+    let mut baseline = ConfigBaseline::capture(config_home)?;
     match command {
         ConfigCommand::Pipeline { command } => match command {
             PipelineCommand::Show => {
@@ -155,6 +169,7 @@ pub(crate) fn run(
                 );
                 let (name, ()) = update_profile_optimistically(
                     config_home,
+                    &mut baseline,
                     config,
                     cli.profile.as_deref(),
                     |profile| {
@@ -171,6 +186,7 @@ pub(crate) fn run(
                 );
                 let (name, ()) = update_profile_optimistically(
                     config_home,
+                    &mut baseline,
                     config,
                     cli.profile.as_deref(),
                     |profile| {
@@ -196,9 +212,10 @@ pub(crate) fn run(
         } => {
             let imported = config::import::read(path, (*format).into())?;
             let names: Vec<_> = imported.config.profiles.keys().cloned().collect();
-            let warnings = update_config_optimistically(config_home, config, |latest| {
-                imported.merge(latest, *replace, *activate)
-            })?;
+            let warnings =
+                update_config_optimistically(config_home, &mut baseline, config, |latest| {
+                    imported.merge(latest, *replace, *activate)
+                })?;
             for name in names {
                 println!("Imported profile: {}", ui::safe(&name));
             }
@@ -210,6 +227,7 @@ pub(crate) fn run(
         ConfigCommand::Model { model } => {
             let (name, ()) = update_profile_optimistically(
                 config_home,
+                &mut baseline,
                 config,
                 cli.profile.as_deref(),
                 |profile| {
@@ -220,7 +238,7 @@ pub(crate) fn run(
             println!("Updated {} model: {}", ui::safe(&name), ui::safe(model));
         }
         ConfigCommand::Use { name } => {
-            update_config_optimistically(config_home, config, |latest| {
+            update_config_optimistically(config_home, &mut baseline, config, |latest| {
                 latest.profile(Some(name))?;
                 latest.default_profile = name.clone();
                 Ok(())
@@ -239,6 +257,7 @@ pub(crate) fn run(
             };
             let (name, ()) = update_profile_optimistically(
                 config_home,
+                &mut baseline,
                 config,
                 cli.profile.as_deref(),
                 |profile| {
@@ -290,7 +309,7 @@ pub(crate) fn run(
                 ..Profile::default()
             };
             profile.validate()?;
-            update_config_optimistically(config_home, config, |latest| {
+            update_config_optimistically(config_home, &mut baseline, config, |latest| {
                 latest.profiles.insert(name.clone(), profile);
                 Ok(())
             })?;
@@ -401,11 +420,18 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.save(home.path()).unwrap();
+        let mut baseline = ConfigBaseline::capture(home.path()).unwrap();
 
-        let (name, ()) = update_profile_optimistically(home.path(), &mut config, None, |profile| {
-            profile.model = "qwen4-35b".into();
-            Ok(())
-        })
+        let (name, ()) = update_profile_optimistically(
+            home.path(),
+            &mut baseline,
+            &mut config,
+            None,
+            |profile| {
+                profile.model = "qwen4-35b".into();
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(name, "local");
         assert_eq!(config.profiles["local"].model, "qwen4-35b");
@@ -415,10 +441,16 @@ mod tests {
         );
 
         // Invalid profile updates fail validation without modifying disk.
-        let invalid = update_profile_optimistically(home.path(), &mut config, None, |profile| {
-            profile.model.clear();
-            Ok(())
-        });
+        let invalid = update_profile_optimistically(
+            home.path(),
+            &mut baseline,
+            &mut config,
+            None,
+            |profile| {
+                profile.model.clear();
+                Ok(())
+            },
+        );
         assert!(invalid.is_err());
         assert_eq!(
             Config::load(home.path()).unwrap().profiles["local"].model,
@@ -431,10 +463,16 @@ mod tests {
             Some(config::Secret::Literal("super-secret-token".into()));
         external.save(home.path()).unwrap();
 
-        let err = update_profile_optimistically(home.path(), &mut config, None, |profile| {
-            profile.model = "stale-overwrite".into();
-            Ok(())
-        })
+        let err = update_profile_optimistically(
+            home.path(),
+            &mut baseline,
+            &mut config,
+            None,
+            |profile| {
+                profile.model = "stale-overwrite".into();
+                Ok(())
+            },
+        )
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("changed elsewhere"), "{msg}");
@@ -443,5 +481,64 @@ mod tests {
             Config::load(home.path()).unwrap().profiles["local"].model,
             "qwen4-35b"
         );
+    }
+
+    #[test]
+    fn a_comment_only_edit_is_still_a_concurrent_change() {
+        // Parsed values are identical, but the bytes are not.
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.save(home.path()).unwrap();
+        let mut baseline = ConfigBaseline::capture(home.path()).unwrap();
+        let path = home.path().join("config.toml");
+        let source = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("# edited by hand\n{source}")).unwrap();
+
+        let err = update_config_optimistically(home.path(), &mut baseline, &mut config, |_| Ok(()))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("changed elsewhere"), "{err:#}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("# edited by hand")
+        );
+    }
+
+    #[test]
+    fn concurrent_updates_cannot_both_read_the_same_config_and_overwrite_each_other() {
+        let home = tempfile::tempdir().unwrap();
+        Config::default().save(home.path()).unwrap();
+        let baseline = ConfigBaseline::capture(home.path()).unwrap().0;
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+
+        let first = {
+            let path = home.path().to_owned();
+            let baseline = ConfigBaseline(baseline.clone());
+            std::thread::spawn(move || {
+                let (mut baseline, mut config) = (baseline, Config::default());
+                update_config_optimistically(&path, &mut baseline, &mut config, |latest| {
+                    inside_tx.send(()).unwrap();
+                    // Hold the lock long enough for the second writer to arrive.
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    latest.profiles.insert("first".into(), Profile::default());
+                    Ok(())
+                })
+            })
+        };
+        inside_rx.recv().unwrap();
+        let mut baseline = ConfigBaseline(baseline);
+        let mut config = Config::default();
+        let second =
+            update_config_optimistically(home.path(), &mut baseline, &mut config, |latest| {
+                latest.profiles.insert("second".into(), Profile::default());
+                Ok(())
+            });
+
+        first.join().unwrap().unwrap();
+        let err = second.unwrap_err();
+        assert!(format!("{err:#}").contains("changed elsewhere"), "{err:#}");
+        let saved = Config::load(home.path()).unwrap();
+        assert!(saved.profiles.contains_key("first"));
+        assert!(!saved.profiles.contains_key("second"), "no lost update");
     }
 }
