@@ -1,9 +1,14 @@
-//! Reconnect schedule: capped exponential growth with full jitter.
+//! Reconnect schedule: capped exponential growth with jitter.
+//!
+//! Each delay is drawn uniformly between the schedule's base and its current
+//! ceiling, so the base is also a floor. A server's `Retry-After` is honoured
+//! as sent, without jitter: the server chose that moment, and the floor still
+//! stops a hint of zero from becoming a redial loop.
 //!
 //! Jitter matters even for one host: a tunnel restart drops every connector
 //! behind it at once, and identical schedules would then reconnect in
 //! lockstep against a proxy that is still coming up.
-use super::failure::Disposition;
+use super::failure::{Disposition, Failure};
 use std::{
     hash::{BuildHasher, RandomState},
     time::Duration,
@@ -35,17 +40,34 @@ pub(super) struct Backoff {
     attempt: u32,
 }
 
-impl Backoff {
-    /// The delay before the next attempt, drawn uniformly from
-    /// `[base, min(cap, base * 2^attempt)]`. The floor keeps a single host
-    /// from retrying in a tight loop when the draw lands near zero.
-    pub(super) fn next(&mut self, disposition: Disposition, random: u64) -> Duration {
-        let schedule = match disposition {
+impl Schedule {
+    fn of(disposition: Disposition) -> Self {
+        match disposition {
             Disposition::Transient => TRANSIENT,
             Disposition::Misconfigured | Disposition::Rejected | Disposition::Fatal => {
                 MISCONFIGURED
             }
-        };
+        }
+    }
+}
+
+impl Backoff {
+    /// The delay after `failure`: the server's `Retry-After` when it sent one,
+    /// otherwise the scheduled delay. Either way the attempt counts, and the
+    /// result never drops below the schedule's base, so `Retry-After: 0`
+    /// cannot turn the supervisor into a redial loop.
+    pub(super) fn after(&mut self, failure: &Failure, random: u64) -> Duration {
+        let scheduled = self.next(failure.disposition, random);
+        failure.retry_after.map_or(scheduled, |hint| {
+            hint.max(Schedule::of(failure.disposition).base)
+        })
+    }
+
+    /// The delay before the next attempt, drawn uniformly from
+    /// `[base, min(cap, base * 2^attempt)]`. The floor keeps a single host
+    /// from retrying in a tight loop when the draw lands near zero.
+    fn next(&mut self, disposition: Disposition, random: u64) -> Duration {
+        let schedule = Schedule::of(disposition);
         let ceiling = schedule
             .base
             .saturating_mul(1u32 << self.attempt.min(20))
@@ -105,9 +127,21 @@ mod tests {
         for _ in 0..8 {
             backoff.next(Disposition::Transient, 0);
         }
+        let widest = (TRANSIENT.cap - TRANSIENT.base).as_millis() as u64;
+        let grown = Backoff {
+            attempt: backoff.attempt,
+        }
+        .next(Disposition::Transient, widest);
+        assert_eq!(
+            grown, TRANSIENT.cap,
+            "without a reset the delay keeps growing"
+        );
         backoff.reset();
-        let spread = TRANSIENT.base.as_millis() as u64;
-        assert!(backoff.next(Disposition::Transient, spread) <= TRANSIENT.base * 2);
+        assert_eq!(
+            backoff.next(Disposition::Transient, u64::MAX),
+            TRANSIENT.base,
+            "the first delay after a reset has no spread"
+        );
     }
 
     #[test]
@@ -119,6 +153,28 @@ mod tests {
         for _ in 0..30 {
             assert!(backoff.next(Disposition::Misconfigured, u64::MAX) <= MISCONFIGURED.cap);
         }
+    }
+
+    #[test]
+    fn retry_after_replaces_the_schedule_but_never_below_its_base() {
+        let hinted = |seconds: Option<u64>| Failure {
+            retry_after: seconds.map(Duration::from_secs),
+            ..Failure::transient(anyhow::anyhow!("proxy down"))
+        };
+        let mut backoff = Backoff::default();
+        assert_eq!(
+            backoff.after(&hinted(Some(0)), 0),
+            TRANSIENT.base,
+            "Retry-After: 0 must not mean an immediate redial"
+        );
+        assert_eq!(
+            backoff.attempt, 1,
+            "a hinted failure still advances the schedule"
+        );
+        assert_eq!(backoff.after(&hinted(Some(30)), 0), Duration::from_secs(30));
+        assert_eq!(backoff.attempt, 2);
+        assert!(backoff.after(&hinted(None), 0) >= TRANSIENT.base);
+        assert_eq!(backoff.attempt, 3);
     }
 
     #[test]
