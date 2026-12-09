@@ -40,6 +40,9 @@ pub enum WorktreeError {
     ParentDrift { path: String, reason: String },
     /// A changed path in the worktree failed safety validation (e.g. traversal or `.git`).
     UnsafePath { path: String, reason: String },
+    /// Validation refused these files, so nothing was written. Every refused
+    /// file is listed, each with the reason it alone would have been refused.
+    Refused(Vec<(String, anyhow::Error)>),
     /// Filesystem I/O failure.
     Io(std::io::Error),
 }
@@ -73,6 +76,13 @@ impl fmt::Display for WorktreeError {
             ),
             Self::UnsafePath { path, reason } => {
                 write!(f, "Refused unsafe worktree path `{path}`: {reason}")
+            }
+            Self::Refused(files) => {
+                f.write_str("Refused to apply worktree changes; nothing was written. Refused:")?;
+                for (path, error) in files {
+                    write!(f, "\n- `{path}`: {error:#}")?;
+                }
+                Ok(())
             }
             Self::Io(err) => write!(f, "Worktree I/O error: {err}"),
         }
@@ -143,17 +153,18 @@ pub struct WorktreeFileCheckpoint {
 }
 
 /// What [`IsolatedWorktree::apply_to_parent`] did, including when it stopped
-/// early. A failure never discards the files already applied or their undo
-/// records, so the caller can always report and checkpoint exactly what changed.
+/// early. A failure never discards what was already applied, so the caller can
+/// always report exactly what changed.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
-    /// Files fully applied to the parent, in order.
+    /// Files fully applied to the parent, in order. Each one's undo record was
+    /// handed to the apply's `record` callback before the next file started.
     pub applied: Vec<ChangedFile>,
-    /// One undo record per file in `applied`.
-    pub checkpoints: Vec<WorktreeFileCheckpoint>,
+    /// Things that went wrong with a file that was applied nonetheless.
+    pub warnings: Vec<String>,
     /// Why the apply stopped. When set, `applied` lists what happened first:
-    /// empty after a pre-flight refusal, a prefix of the changes after a
-    /// failure partway through.
+    /// empty after a refusal, a prefix of the changes after a failure partway
+    /// through.
     pub error: Option<anyhow::Error>,
 }
 
@@ -408,14 +419,23 @@ impl IsolatedWorktree {
     /// Apply all changes captured in this worktree back to the parent
     /// repository through `workspace`, which must be the parent workspace.
     ///
-    /// Drift, safety and containment validation covers *all* touched files
-    /// before any parent file is modified, so a refusal leaves the parent
-    /// untouched. Each file is then applied on its own: its pre-apply backup is
-    /// taken, its new content is written through temp-and-rename, and its undo
-    /// record is returned in the [`ApplyOutcome`] before the next file starts.
-    /// A failure partway therefore leaves every file either fully applied with
-    /// a record or untouched; nothing is rolled back.
-    pub fn apply_to_parent(&self, workspace: &builder_tools::Workspace) -> ApplyOutcome {
+    /// The apply has two phases. First every touched file is validated, and
+    /// nothing is written until all of them pass: drift, path confinement
+    /// (symlinks, `..`, absolute and protected paths), the workspace's own
+    /// policy and size cap, and the `PreToolUse` hooks, which see each file as
+    /// the `write_file` call it amounts to. Any refusal leaves the parent
+    /// untouched and the error lists every file refused.
+    ///
+    /// Then each file is written on its own: its pre-apply backup is taken,
+    /// its content is written through temp-and-rename, and its undo record is
+    /// passed to `record` before the next file starts, so a crash partway
+    /// leaves a record for every file already changed. If a write or `record`
+    /// fails the apply stops there; nothing is rolled back.
+    pub async fn apply_to_parent(
+        &self,
+        workspace: &builder_tools::Workspace,
+        record: &mut dyn FnMut(&WorktreeFileCheckpoint) -> Result<()>,
+    ) -> ApplyOutcome {
         let mut outcome = ApplyOutcome::default();
         let changes = match self.changed_files() {
             Ok(changes) => changes,
@@ -427,7 +447,7 @@ impl IsolatedWorktree {
         if changes.is_empty() {
             return outcome;
         }
-        let planned = match self.preflight(&changes, workspace) {
+        let planned = match self.validate_all(&changes, workspace).await {
             Ok(planned) => planned,
             Err(error) => {
                 outcome.error = Some(error);
@@ -435,28 +455,37 @@ impl IsolatedWorktree {
             }
         };
         for (file, workspace_path) in changes.into_iter().zip(planned) {
-            match self.apply_file(&file, &workspace_path, workspace) {
-                Ok(checkpoint) => {
-                    outcome.checkpoints.push(checkpoint);
-                    outcome.applied.push(file);
-                }
-                Err(error) => {
-                    outcome.error = Some(error.context(format!("Failed to apply `{}`", file.path)));
-                    break;
-                }
+            let checkpoint =
+                match self.apply_file(&file, &workspace_path, workspace, &mut outcome.warnings) {
+                    Ok(checkpoint) => checkpoint,
+                    Err(error) => {
+                        outcome.error =
+                            Some(error.context(format!("Failed to apply `{}`", file.path)));
+                        break;
+                    }
+                };
+            let recorded = record(&checkpoint);
+            let path = file.path.clone();
+            outcome.applied.push(file);
+            if let Err(error) = recorded {
+                outcome.error = Some(error.context(format!(
+                    "`{path}` was applied but its undo record could not be saved, so /undo will not restore it"
+                )));
+                break;
             }
         }
         outcome
     }
 
-    /// Verify every change can be applied and return each file's path relative
-    /// to the parent workspace root, which is the path its undo record uses.
-    fn preflight(
+    /// Check every change before any is applied, and return each file's path
+    /// relative to the parent workspace root, which is the path its undo
+    /// record uses. A moved parent `HEAD` refuses everything at once; any
+    /// other refusal is collected per file so all of them are reported.
+    async fn validate_all(
         &self,
         changes: &[ChangedFile],
         workspace: &builder_tools::Workspace,
     ) -> Result<Vec<String>> {
-        // Verify parent HEAD has not moved since worktree creation.
         let parent_head = resolve_head(&self.repo_root)?;
         if parent_head != self.base_commit {
             return Err(WorktreeError::ParentDrift {
@@ -471,41 +500,74 @@ impl IsolatedWorktree {
         }
 
         let mut workspace_paths = Vec::with_capacity(changes.len());
+        let mut refused = Vec::new();
         for file in changes {
-            validate_safe_relative_path(&file.path)?;
-            validate_path_no_symlinks(&self.repo_root, &file.path, "parent")?;
-            let parent_file = self.repo_root.join(&file.path);
-            // A change outside the workspace root could not be undone.
-            let workspace_path = parent_file
-                .strip_prefix(workspace.root())
-                .map_err(|_| WorktreeError::UnsafePath {
-                    path: file.path.clone(),
-                    reason: "outside the parent workspace, so /undo could not cover it".into(),
-                })?
-                .to_string_lossy()
-                .replace('\\', "/");
-            workspace_paths.push(workspace_path);
-
-            match file.kind {
-                FileChangeKind::Added => {
-                    if parent_file.symlink_metadata().is_ok() {
-                        return Err(WorktreeError::ParentDrift {
-                            path: file.path.clone(),
-                            reason: "file already exists in parent workspace".into(),
-                        }
-                        .into());
-                    }
-                    validate_worktree_regular_file(&self.worktree_path, &file.path)?;
-                }
-                FileChangeKind::Modified | FileChangeKind::Deleted => {
-                    if file.kind == FileChangeKind::Modified {
-                        validate_worktree_regular_file(&self.worktree_path, &file.path)?;
-                    }
-                    self.verify_parent_matches_baseline(&file.path, &parent_file)?;
-                }
+            match self.validate_file(file, workspace).await {
+                Ok(workspace_path) => workspace_paths.push(workspace_path),
+                Err(error) => refused.push((file.path.clone(), error)),
             }
         }
-        Ok(workspace_paths)
+        if refused.is_empty() {
+            Ok(workspace_paths)
+        } else {
+            Err(WorktreeError::Refused(refused).into())
+        }
+    }
+
+    /// Everything that can be known about one change before it is applied.
+    /// Returns the file's path relative to the parent workspace root.
+    async fn validate_file(
+        &self,
+        file: &ChangedFile,
+        workspace: &builder_tools::Workspace,
+    ) -> Result<String> {
+        validate_safe_relative_path(&file.path)?;
+        validate_path_no_symlinks(&self.repo_root, &file.path, "parent")?;
+        let parent_file = self.repo_root.join(&file.path);
+        // A change outside the workspace root could not be undone.
+        let workspace_path = parent_file
+            .strip_prefix(workspace.root())
+            .map_err(|_| WorktreeError::UnsafePath {
+                path: file.path.clone(),
+                reason: "outside the parent workspace, so /undo could not cover it".into(),
+            })?
+            .to_string_lossy()
+            .replace('\\', "/");
+        // The workspace's own containment and protected-path policy.
+        workspace.validate_restore_target(&workspace_path)?;
+
+        let mut hook_content = String::new();
+        match file.kind {
+            FileChangeKind::Added => {
+                if parent_file.symlink_metadata().is_ok() {
+                    return Err(WorktreeError::ParentDrift {
+                        path: file.path.clone(),
+                        reason: "file already exists in parent workspace".into(),
+                    }
+                    .into());
+                }
+            }
+            FileChangeKind::Modified | FileChangeKind::Deleted => {
+                self.verify_parent_matches_baseline(&file.path, &parent_file)?;
+                // The backup that precedes the change is bounded.
+                ensure_within_size_cap(&parent_file, "parent file")?;
+            }
+        }
+        if file.kind != FileChangeKind::Deleted {
+            validate_worktree_regular_file(&self.worktree_path, &file.path)?;
+            let source = self.worktree_path.join(&file.path);
+            ensure_within_size_cap(&source, "worktree file")?;
+            hook_content = String::from_utf8_lossy(&fs::read(&source).map_err(WorktreeError::Io)?)
+                .into_owned();
+        }
+        // A deletion is gated as the write that empties the file.
+        workspace
+            .gate(&builder_tools::Action::WriteFile {
+                path: workspace_path.clone(),
+                content: hook_content,
+            })
+            .await?;
+        Ok(workspace_path)
     }
 
     /// Refuse when the parent has staged changes at `path` or its working-tree
@@ -563,13 +625,16 @@ impl IsolatedWorktree {
         Ok(())
     }
 
-    /// Apply one verified change to the parent and return its undo record.
+    /// Apply one validated change to the parent and return its undo record.
     /// Fails without changing the file when the backup or the write fails.
+    /// Matching the child's file mode is best effort: when it cannot be set the
+    /// content is still applied and the failure is added to `warnings`.
     fn apply_file(
         &self,
         file: &ChangedFile,
         workspace_path: &str,
         workspace: &builder_tools::Workspace,
+        warnings: &mut Vec<String>,
     ) -> Result<WorktreeFileCheckpoint> {
         // Re-verify parent symlink invariants immediately before mutation.
         validate_path_no_symlinks(&self.repo_root, &file.path, "parent")?;
@@ -585,8 +650,14 @@ impl IsolatedWorktree {
             FileChangeKind::Added | FileChangeKind::Modified => {
                 let bytes = fs::read(&worktree_file).map_err(WorktreeError::Io)?;
                 workspace.restore_file_bytes(workspace_path, &bytes)?;
-                if let Ok(meta) = fs::metadata(&worktree_file) {
-                    let _ = fs::set_permissions(&parent_file, meta.permissions());
+                let permissions = fs::metadata(&worktree_file).map(|meta| meta.permissions());
+                if let Err(error) =
+                    permissions.and_then(|mode| fs::set_permissions(&parent_file, mode))
+                {
+                    warnings.push(format!(
+                        "`{}` was applied but its file mode could not be matched to the worktree's: {error}",
+                        file.path
+                    ));
                 }
                 Some(builder_core::memory::digest(&bytes))
             }
@@ -831,6 +902,18 @@ fn validate_safe_relative_path(rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// A file the apply reads or backs up must fit the workspace's file size cap,
+/// so an oversize one is refused before anything is written.
+fn ensure_within_size_cap(path: &Path, what: &str) -> Result<()> {
+    let len = fs::metadata(path).map_err(WorktreeError::Io)?.len();
+    anyhow::ensure!(
+        len <= builder_tools::MAX_FILE,
+        "{what} is {len} bytes, over the {} byte file size cap",
+        builder_tools::MAX_FILE
+    );
+    Ok(())
+}
+
 /// The worktree-side source of an applied file must be a regular file reached
 /// without a symlink.
 fn validate_worktree_regular_file(worktree: &Path, rel: &str) -> Result<()> {
@@ -1063,29 +1146,48 @@ mod tests {
         builder_tools::Workspace::new(repo).unwrap()
     }
 
-    #[test]
-    fn apply_to_parent_copies_clean_changes_and_refuses_drift_atomically() {
+    /// Apply, collecting the undo records in the order they were handed over.
+    async fn apply(
+        wt: &IsolatedWorktree,
+        workspace: &builder_tools::Workspace,
+    ) -> (ApplyOutcome, Vec<WorktreeFileCheckpoint>) {
+        let mut records = Vec::new();
+        let outcome = wt
+            .apply_to_parent(workspace, &mut |checkpoint| {
+                records.push(checkpoint.clone());
+                Ok(())
+            })
+            .await;
+        (outcome, records)
+    }
+
+    /// The files an apply refused, each with the error that refused it.
+    fn refusals(error: &anyhow::Error) -> &[(String, anyhow::Error)] {
+        match error.downcast_ref::<WorktreeError>() {
+            Some(WorktreeError::Refused(files)) => files,
+            other => panic!("expected a refusal, got {other:?}: {error:#}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_to_parent_copies_clean_changes_and_refuses_drift_atomically() {
         let repo = init_git_repo();
         let workspace = parent_workspace(repo.path());
 
-        // Clean apply succeeds and returns one undo record per file.
+        // Clean apply succeeds and hands over one undo record per file.
         {
             let wt = IsolatedWorktree::create(repo.path()).unwrap();
             fs::write(wt.path().join("hello.txt"), "updated cleanly\n").unwrap();
             fs::create_dir_all(wt.path().join("sub")).unwrap();
             fs::write(wt.path().join("sub/new.txt"), "nested file\n").unwrap();
-            let outcome = wt.apply_to_parent(&workspace);
+            let (outcome, records) = apply(&wt, &workspace).await;
             assert!(outcome.error.is_none(), "{:?}", outcome.error);
             assert_eq!(outcome.applied.len(), 2);
-            let paths: Vec<_> = outcome
-                .checkpoints
-                .iter()
-                .map(|c| c.path.as_str())
-                .collect();
+            let paths: Vec<_> = records.iter().map(|c| c.path.as_str()).collect();
             assert_eq!(paths, ["hello.txt", "sub/new.txt"]);
-            assert!(outcome.checkpoints[0].existed);
-            assert!(outcome.checkpoints[0].backup_path.is_some());
-            assert!(!outcome.checkpoints[1].existed);
+            assert!(records[0].existed);
+            assert!(records[0].backup_path.is_some());
+            assert!(!records[1].existed);
         }
         assert_eq!(
             fs::read_to_string(repo.path().join("hello.txt")).unwrap(),
@@ -1103,14 +1205,20 @@ mod tests {
             fs::write(wt.path().join("second.txt"), "must not be applied\n").unwrap();
 
             // Parent hello.txt already has uncommitted changes vs HEAD!
-            let outcome = wt.apply_to_parent(&workspace);
+            let (outcome, records) = apply(&wt, &workspace).await;
             let err = outcome.error.expect("drift must be refused");
-            let typed = err.downcast_ref::<WorktreeError>().unwrap();
+            let [(path, reason)] = refusals(&err) else {
+                panic!("{err:#}");
+            };
+            assert_eq!(path, "hello.txt");
             assert!(
-                matches!(typed, WorktreeError::ParentDrift { .. }),
-                "{err:#}"
+                matches!(
+                    reason.downcast_ref::<WorktreeError>(),
+                    Some(WorktreeError::ParentDrift { .. })
+                ),
+                "{reason:#}"
             );
-            assert!(outcome.applied.is_empty() && outcome.checkpoints.is_empty());
+            assert!(outcome.applied.is_empty() && records.is_empty());
         }
         assert!(
             !repo.path().join("second.txt").exists(),
@@ -1118,36 +1226,259 @@ mod tests {
         );
     }
 
-    #[test]
-    fn apply_failure_midway_keeps_checkpoints_for_files_already_applied() {
+    #[tokio::test]
+    async fn an_oversize_file_refuses_the_whole_apply_before_anything_is_written() {
         let repo = init_git_repo();
         let workspace = parent_workspace(repo.path());
         let wt = IsolatedWorktree::create(repo.path()).unwrap();
-        fs::write(wt.path().join("a_small.txt"), "applied first\n").unwrap();
-        // Over the workspace's 2 MiB file bound: passes pre-flight, fails on write.
+        fs::write(wt.path().join("a_small.txt"), "fine\n").unwrap();
+        // Over the workspace's file size cap.
         fs::write(wt.path().join("z_big.bin"), vec![b'x'; 3 * 1024 * 1024]).unwrap();
 
-        let outcome = wt.apply_to_parent(&workspace);
+        let (outcome, records) = apply(&wt, &workspace).await;
 
-        let err = outcome
-            .error
-            .expect("the oversize file must fail the apply");
-        assert!(format!("{err:#}").contains("z_big.bin"), "{err:#}");
+        let err = outcome.error.expect("the oversize file must be refused");
+        let [(path, reason)] = refusals(&err) else {
+            panic!("{err:#}");
+        };
+        assert_eq!(path, "z_big.bin");
+        assert!(
+            format!("{reason:#}").contains("file size cap"),
+            "{reason:#}"
+        );
+        assert!(outcome.applied.is_empty() && records.is_empty());
+        assert!(!repo.path().join("a_small.txt").exists());
+        assert!(!repo.path().join("z_big.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn an_oversize_parent_file_is_refused_because_it_cannot_be_backed_up() {
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let big = vec![b'x'; 3 * 1024 * 1024];
+        fs::write(repo.path().join("hello.txt"), &big).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(repo.path())
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        run(&["commit", "-qam", "big"]);
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("hello.txt"), "small now\n").unwrap();
+
+        let (outcome, _) = apply(&wt, &workspace).await;
+
+        let err = outcome.error.expect("an unbackable file must be refused");
+        assert!(format!("{err:#}").contains("parent file"), "{err:#}");
+        assert_eq!(fs::read(repo.path().join("hello.txt")).unwrap(), big);
+    }
+
+    #[tokio::test]
+    async fn a_path_the_workspace_policy_refuses_is_refused_before_anything_is_written() {
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a_fine.txt"), "fine\n").unwrap();
+        // Only the workspace itself knows a nested `.builder` is reserved.
+        fs::create_dir_all(wt.path().join("sub/.builder")).unwrap();
+        fs::write(wt.path().join("sub/.builder/x.txt"), "reserved\n").unwrap();
+
+        let (outcome, records) = apply(&wt, &workspace).await;
+
+        let err = outcome.error.expect("the workspace must refuse the path");
+        let [(path, _)] = refusals(&err) else {
+            panic!("{err:#}");
+        };
+        assert_eq!(path, "sub/.builder/x.txt");
+        assert!(outcome.applied.is_empty() && records.is_empty());
+        assert!(!repo.path().join("a_fine.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_that_blocks_one_file_refuses_the_apply_and_names_it() {
+        let repo = init_git_repo();
+        let hooks = builder_tools::HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "no-blocked-dir"
+            tools = ["write_file"]
+            path_globs = ["blocked/**"]
+            command = 'echo "writes to blocked/ need review" >&2; exit 2'
+            "#,
+        )
+        .unwrap();
+        let workspace = parent_workspace(repo.path()).with_hooks(hooks);
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a_fine.txt"), "fine\n").unwrap();
+        fs::create_dir_all(wt.path().join("blocked")).unwrap();
+        fs::write(wt.path().join("blocked/x.txt"), "denied\n").unwrap();
+
+        let (outcome, records) = apply(&wt, &workspace).await;
+
+        let err = outcome.error.expect("the hook must refuse");
+        let [(path, reason)] = refusals(&err) else {
+            panic!("{err:#}");
+        };
+        assert_eq!(path, "blocked/x.txt");
+        let reason = format!("{reason:#}");
+        assert!(
+            reason.contains("no-blocked-dir") && reason.contains("need review"),
+            "{reason}"
+        );
+        assert!(outcome.applied.is_empty() && records.is_empty());
+        assert!(
+            !repo.path().join("a_fine.txt").exists(),
+            "nothing is written"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_also_gates_the_deletion_of_a_file() {
+        let repo = init_git_repo();
+        let hooks = builder_tools::HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "keep-keep"
+            tools = ["write_file"]
+            path_globs = ["keep.txt"]
+            command = 'echo "keep.txt is protected" >&2; exit 2'
+            "#,
+        )
+        .unwrap();
+        let workspace = parent_workspace(repo.path()).with_hooks(hooks);
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::remove_file(wt.path().join("keep.txt")).unwrap();
+
+        let (outcome, _) = apply(&wt, &workspace).await;
+
+        assert!(format!("{:#}", outcome.error.unwrap()).contains("keep.txt is protected"));
+        assert!(repo.path().join("keep.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn each_undo_record_is_handed_over_before_the_next_file_is_written() {
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a.txt"), "a\n").unwrap();
+        fs::write(wt.path().join("b.txt"), "b\n").unwrap();
+        fs::write(wt.path().join("c.txt"), "c\n").unwrap();
+
+        let mut seen = Vec::new();
+        let outcome = wt
+            .apply_to_parent(&workspace, &mut |checkpoint| {
+                // What exists on disk at the moment this record is saved.
+                let on_disk: Vec<_> = ["a.txt", "b.txt", "c.txt"]
+                    .into_iter()
+                    .filter(|name| repo.path().join(name).exists())
+                    .collect();
+                seen.push((checkpoint.path.clone(), on_disk.len()));
+                Ok(())
+            })
+            .await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(
+            seen,
+            [
+                ("a.txt".into(), 1),
+                ("b.txt".into(), 2),
+                ("c.txt".into(), 3)
+            ],
+            "a crash after any record must leave no unrecorded file behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_saved_stops_the_apply_and_says_so() {
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a.txt"), "a\n").unwrap();
+        fs::write(wt.path().join("b.txt"), "b\n").unwrap();
+
+        let outcome = wt
+            .apply_to_parent(&workspace, &mut |_| anyhow::bail!("journal is full"))
+            .await;
+
+        let err = format!("{:#}", outcome.error.unwrap());
+        assert!(
+            err.contains("`a.txt` was applied but its undo record could not be saved")
+                && err.contains("journal is full"),
+            "{err}"
+        );
+        // The file that was written is reported as applied; the next is untouched.
+        assert_eq!(outcome.applied.len(), 1);
+        assert!(repo.path().join("a.txt").exists());
+        assert!(!repo.path().join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_io_failure_midway_keeps_the_records_of_the_files_already_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = init_git_repo();
+        fs::create_dir(repo.path().join("sub")).unwrap();
+        fs::write(repo.path().join("sub/keep.txt"), "k\n").unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(repo.path())
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        git(&["add", "."]);
+        git(&["commit", "-qm", "sub"]);
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a_first.txt"), "first\n").unwrap();
+        fs::write(wt.path().join("sub/z_second.txt"), "second\n").unwrap();
+        // Validation cannot see this, and the second write cannot create its temp file.
+        let locked = repo.path().join("sub");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(locked.join("probe"), "").is_ok() {
+            // Running as a user the permission bits do not bind (root).
+            return;
+        }
+
+        let (outcome, records) = apply(&wt, &workspace).await;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = format!("{:#}", outcome.error.expect("the second write must fail"));
+        assert!(err.contains("sub/z_second.txt"), "{err}");
         assert_eq!(
             outcome.applied,
             vec![ChangedFile {
-                path: "a_small.txt".into(),
+                path: "a_first.txt".into(),
                 kind: FileChangeKind::Added
             }]
         );
-        assert_eq!(outcome.checkpoints.len(), 1);
-        assert_eq!(outcome.checkpoints[0].path, "a_small.txt");
         assert_eq!(
-            fs::read_to_string(repo.path().join("a_small.txt")).unwrap(),
-            "applied first\n"
+            records.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["a_first.txt"],
+            "the record of the file already written was handed over"
         );
-        assert!(!repo.path().join("z_big.bin").exists());
-        let stray: Vec<_> = fs::read_dir(repo.path())
+        assert!(repo.path().join("a_first.txt").exists());
+        assert!(!repo.path().join("sub/z_second.txt").exists());
+        let stray: Vec<_> = fs::read_dir(&locked)
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
@@ -1156,8 +1487,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn untracked_file_diff_and_apply_use_the_real_file_mode() {
+    #[tokio::test]
+    async fn untracked_file_diff_and_apply_use_the_real_file_mode() {
         use std::os::unix::fs::PermissionsExt;
         let repo = init_git_repo();
         let workspace = parent_workspace(repo.path());
@@ -1169,8 +1500,9 @@ mod tests {
         let diff = wt.diff().unwrap();
         assert!(diff.contains("new file mode 100755"), "{diff}");
 
-        let outcome = wt.apply_to_parent(&workspace);
+        let (outcome, _) = apply(&wt, &workspace).await;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
         let mode = fs::metadata(repo.path().join("run.sh"))
             .unwrap()
             .permissions()

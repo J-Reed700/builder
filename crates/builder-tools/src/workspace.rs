@@ -37,7 +37,8 @@ pub use shell::{ShellFailure, ShellFailureKind};
 pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 
-const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// Largest file the file tools read, write, back up or restore.
+pub const MAX_FILE: u64 = 2 * 1024 * 1024;
 /// Most files [`Workspace::files`] visits.
 const MAX_WALKED_FILES: usize = 20_000;
 const MAX_OUTPUT: usize = 32 * 1024;

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     protocol::{Message, Role, ToolCall},
-    store::{Store, ToolOutcome},
+    store::{Store, ToolOutcome, TurnFileCheckpointInput},
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
 use serde_json::Value;
@@ -235,9 +235,6 @@ pub(crate) struct WorktreeSubagentRequest<'a> {
 /// Structured outcome of a completed worktree-isolated subagent execution.
 pub(crate) struct WorktreeSubagentResult {
     pub report: String,
-    /// An undo record for each file applied to the parent, which may be fewer
-    /// than the child changed when applying was refused or stopped partway.
-    pub checkpoints: Vec<WorktreeFileCheckpoint>,
     /// `Changed` when any file was applied, `Failed` when an apply that was
     /// requested applied nothing, otherwise `Succeeded`.
     pub outcome: ToolOutcome,
@@ -464,7 +461,7 @@ impl<P: Provider> Agent<P> {
             written,
             calls,
             session,
-            store: child_store,
+            store: mut child_store,
         } = self
             .with_child_model(req.model, async |profile| {
                 let mut child_store = store.reopen()?;
@@ -549,6 +546,7 @@ impl<P: Provider> Agent<P> {
         let raw_diff = worktree.diff()?;
         let redacted_diff = builder_tools::redact::redact_secrets(&raw_diff);
 
+        let finished = written.is_ok();
         let (prefix, summary_body) = match written {
             Ok(report) => ("Subagent report", clip(report.trim(), MAX_REPORT_BYTES)),
             Err(error) if calls > 0 || !changed_files.is_empty() => (
@@ -564,14 +562,23 @@ impl<P: Provider> Agent<P> {
             Err(error) => return Err(error.context("Worktree subagent stopped before reporting")),
         };
 
-        // From here nothing returns early: a refused or failed apply or cleanup
-        // is reported next to the child's own report, diff and undo records.
-        let apply = if req.apply_patch && !changed_files.is_empty() {
-            worktree.apply_to_parent(&self.workspace)
-        } else {
+        // From here on nothing returns early: a refused or failed apply or
+        // cleanup is reported next to the child's own report and diff. A child
+        // that never produced a report is unfinished, so its changes are only
+        // shown, never applied.
+        let apply = if !req.apply_patch || changed_files.is_empty() {
             ApplyOutcome::default()
+        } else if finished {
+            self.apply_worktree(&mut child_store, &worktree).await
+        } else {
+            ApplyOutcome {
+                error: Some(anyhow::anyhow!(
+                    "the subagent stopped before reporting, so its unfinished changes were not applied"
+                )),
+                ..ApplyOutcome::default()
+            }
         };
-        let mut warnings = Vec::new();
+        let mut warnings = apply.warnings.clone();
         if let Err(error) = worktree.cleanup() {
             warnings.push(format!(
                 "Worktree cleanup failed ({error:#}); remove {} manually.",
@@ -597,9 +604,47 @@ impl<P: Provider> Agent<P> {
         };
         Ok(WorktreeSubagentResult {
             report: clip(&report.render(), MAX_WORKTREE_REPORT_BYTES),
-            checkpoints: apply.checkpoints,
             outcome,
         })
+    }
+
+    /// Apply the worktree to the parent workspace, saving each file's undo
+    /// record as soon as that file is written. A file's record is therefore
+    /// durable before the next one is touched, and `/undo` covers whatever a
+    /// crash or failure leaves behind.
+    async fn apply_worktree(&self, store: &mut Store, worktree: &IsolatedWorktree) -> ApplyOutcome {
+        let refuse = |reason: String| ApplyOutcome {
+            error: Some(anyhow::anyhow!(
+                "no undo records can be saved ({reason}), so nothing was applied"
+            )),
+            ..ApplyOutcome::default()
+        };
+        // Tools only run in answer to a user message, so this is not expected.
+        let turn_id = match store.latest_user_seq(&self.session) {
+            Ok(turn_id) if turn_id > 0 => turn_id,
+            Ok(_) => return refuse("the session has no user turn".into()),
+            Err(error) => return refuse(format!("{error:#}")),
+        };
+        let mut record = |checkpoint: &WorktreeFileCheckpoint| -> Result<()> {
+            store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &self.session,
+                turn_id,
+                path: &checkpoint.path,
+                existed: checkpoint.existed,
+                backup_path: checkpoint.backup_path.as_deref(),
+                before_sha256: checkpoint.before_sha256.as_deref(),
+                after_sha256: checkpoint.after_sha256.as_deref(),
+            })?;
+            // The backup is referenced now, so no prune may take it.
+            let referenced = store.referenced_backup_paths_for_workspace(self.workspace.root())?;
+            self.workspace.set_protected_backups(referenced);
+            Ok(())
+        };
+        let outcome = worktree.apply_to_parent(&self.workspace, &mut record).await;
+        if let Ok(referenced) = store.referenced_backup_paths_for_workspace(self.workspace.root()) {
+            let _ = self.workspace.prune_backups(&referenced);
+        }
+        outcome
     }
 
     /// The tool-free request for the child's report, after its tool rounds,
@@ -745,10 +790,10 @@ fn describe_apply(requested: bool, changed: &[ChangedFile], apply: &ApplyOutcome
         } else {
             let applied: Vec<String> = apply.applied.iter().map(ToString::to_string).collect();
             format!(
-                "PARTIAL. The apply stopped: {error:#}. Only these {} file(s) were applied (covered by /undo): {}. The other {} change(s) were not applied.",
+                "PARTIAL. The apply stopped: {error:#}. Only these {} file(s) were applied (covered by /undo unless the error says a record could not be saved): {}. The other {} change(s) were not applied.",
                 applied.len(),
                 applied.join(", "),
-                changed.len() - applied.len()
+                changed.len().saturating_sub(applied.len())
             )
         };
     }

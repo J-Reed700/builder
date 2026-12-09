@@ -470,7 +470,6 @@ impl<P: Provider> Agent<P> {
             }
         }
         let mut worktree_outcome = ToolOutcome::Succeeded;
-        let mut worktree_checkpoints = Vec::new();
         let execution = match action {
             Action::Research { request } => {
                 if self.memory.is_none()
@@ -550,7 +549,6 @@ impl<P: Provider> Agent<P> {
                     {
                         Ok(outcome) => {
                             worktree_outcome = outcome.outcome;
-                            worktree_checkpoints = outcome.checkpoints;
                             Ok(outcome.report)
                         }
                         Err(error) => Err(error),
@@ -595,9 +593,6 @@ impl<P: Provider> Agent<P> {
             let mutations = self.workspace.take_mutations();
             warnings.extend(self.record_checkpoints(store, mutations.iter().map(FileEdit::from)));
         }
-        warnings.extend(
-            self.record_checkpoints(store, worktree_checkpoints.iter().map(FileEdit::from)),
-        );
         match execution {
             Ok(result) => {
                 let mut outcome = worktree_outcome;
@@ -730,8 +725,7 @@ impl<P: Provider> Agent<P> {
     }
 }
 
-/// One file edit to record as an undo checkpoint. Both file tools and applied
-/// worktree changes convert into it.
+/// One file edit to record as an undo checkpoint.
 struct FileEdit<'a> {
     path: &'a str,
     existed: bool,
@@ -748,18 +742,6 @@ impl<'a> From<&'a builder_tools::FileMutationRecord> for FileEdit<'a> {
             backup_path: record.backup_path.as_deref(),
             before_sha256: record.before_sha256.as_deref(),
             after_sha256: Some(&record.after_sha256),
-        }
-    }
-}
-
-impl<'a> From<&'a super::worktree::WorktreeFileCheckpoint> for FileEdit<'a> {
-    fn from(record: &'a super::worktree::WorktreeFileCheckpoint) -> Self {
-        Self {
-            path: &record.path,
-            existed: record.existed,
-            backup_path: record.backup_path.as_deref(),
-            before_sha256: record.before_sha256.as_deref(),
-            after_sha256: record.after_sha256.as_deref(),
         }
     }
 }
