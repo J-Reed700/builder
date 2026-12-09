@@ -94,7 +94,7 @@ impl ApprovalError {
     fn into_response(self) -> Response {
         match self {
             Self::Unknown(other) => problem(
-                StatusCode::CONFLICT,
+                StatusCode::BAD_REQUEST,
                 &format!("Unknown approval mode {other:?}; use ask, read-only, or trust"),
             ),
             Self::Escalation { requested, ceiling } => problem(

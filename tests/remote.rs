@@ -52,11 +52,11 @@ async fn invalid_run_inputs_never_create_sessions_or_reach_the_model() {
         body["operation"] = json!({"action":action});
         cases.push((body, 409));
     }
-    for (field, value) in [
-        ("profile", "missing"),
-        ("approval", "superuser"),
-        ("workspace", "missing-directory"),
-    ] {
+    // An approval mode that does not exist is malformed input, not a conflict.
+    let mut body = valid();
+    body["approval"] = json!("superuser");
+    cases.push((body, 400));
+    for (field, value) in [("profile", "missing"), ("workspace", "missing-directory")] {
         let mut body = valid();
         body[field] = json!(value);
         cases.push((body, 409));
@@ -1318,7 +1318,8 @@ async fn host_approval_mode_is_a_hard_ceiling_that_runs_can_only_keep_or_tighten
             }),
         )
         .await;
-    assert_eq!(bogus.status(), 409);
+    // A malformed request is the client's error, not a conflict with host state.
+    assert_eq!(bogus.status(), 400);
     ask_host.control.shutdown().await;
 
     // A host started with `--approval trust` permits `trust`, `ask`, and `read-only`.
