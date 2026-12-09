@@ -4,8 +4,15 @@
 //! `(workspace_root, server, args)`, with `didOpen`/`didChange` document
 //! synchronization, auto-detection of installed language servers from workspace
 //! markers, scrubbed child environments, request deadlines, idle eviction with
-//! graceful `shutdown`+`exit`, automatic restart on crash, and immediate
-//! process-group cleanup if a request is cancelled mid-flight.
+//! graceful `shutdown`+`exit` (idle timeout enforced on every access, with the
+//! shutdowns running detached so they never delay an unrelated request, and
+//! [`shutdown_global_pool`] at application exit awaiting any still running),
+//! automatic restart on crash, and immediate process-group cleanup if a request
+//! is cancelled mid-flight.
+//!
+//! The pool never holds more than its session cap. When every slot is held by a
+//! running query, a query for a further server fails with an error (reported to
+//! the model like any other failed tool call) instead of growing the pool.
 //!
 //! Starting a language server remains an `Execute` action and never runs as an
 //! implicit read-only subprocess.
@@ -25,6 +32,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout},
     sync::Mutex,
+    task::JoinSet,
 };
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -276,6 +284,9 @@ type SessionSlot = Arc<Mutex<Option<LspSession>>>;
 /// Pool of warm, initialized LSP sessions keyed by `(workspace_root, server, args)`.
 pub struct LspPool {
     slots: Mutex<HashMap<LspKey, SessionSlot>>,
+    /// Graceful shutdowns of evicted sessions, running detached from the
+    /// request that evicted them. [`LspPool::shutdown_all`] awaits them.
+    shutdowns: std::sync::Mutex<JoinSet<()>>,
     idle_timeout: Duration,
     max_sessions: usize,
 }
@@ -291,6 +302,7 @@ impl LspPool {
     pub fn new(idle_timeout: Duration, max_sessions: usize) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            shutdowns: std::sync::Mutex::new(JoinSet::new()),
             idle_timeout,
             max_sessions: max_sessions.max(1),
         }
@@ -310,59 +322,61 @@ impl LspPool {
         count
     }
 
-    /// Evict and gracefully shut down any idle sessions older than `idle_timeout`.
+    /// Evict any dead or idle (older than `idle_timeout`) sessions, forget empty
+    /// slots, and shut the evicted sessions down in the background. Returns how
+    /// many sessions were evicted.
     pub async fn evict_idle(&self) -> usize {
-        let now = Instant::now();
-        let entries: Vec<(LspKey, SessionSlot)> = {
-            let map = self.slots.lock().await;
-            map.iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
-        };
-        let mut evicted = 0usize;
-        let mut to_shutdown = Vec::new();
-        let mut empty_keys = Vec::new();
-
-        for (key, slot) in entries {
-            if let Ok(mut guard) = slot.try_lock() {
-                let stale = match guard.as_mut() {
-                    Some(session) => {
-                        !session.is_alive()
-                            || now.duration_since(session.last_used) >= self.idle_timeout
-                    }
-                    None => {
-                        empty_keys.push(key);
-                        continue;
-                    }
-                };
-                if stale && let Some(session) = guard.take() {
-                    to_shutdown.push(session);
-                    empty_keys.push(key);
-                    evicted += 1;
-                }
-            }
-        }
-
-        if !empty_keys.is_empty() {
-            let mut map = self.slots.lock().await;
-            for key in empty_keys {
-                let removable = map
-                    .get(&key)
-                    .and_then(|slot| slot.try_lock().ok())
-                    .is_some_and(|guard| guard.is_none());
-                if removable {
-                    map.remove(&key);
-                }
-            }
-        }
-
-        for session in to_shutdown {
-            session.graceful_shutdown().await;
-        }
-        evicted
+        let evicted = self.retire_idle(&mut *self.slots.lock().await);
+        let count = evicted.len();
+        self.shut_down_detached(evicted);
+        count
     }
 
-    /// Gracefully shut down every session currently in the pool.
+    /// Remove from `map` every slot that is empty, or whose session is dead or
+    /// idle, and return the sessions to shut down.
+    ///
+    /// Slots a task currently holds are never touched: the map owns one `Arc` per
+    /// slot and a task clones another while it works, so `strong_count > 1`
+    /// means in use. Tasks clone under the map lock, which the caller holds, so
+    /// a slot cannot become held between the check and its removal.
+    fn retire_idle(&self, map: &mut HashMap<LspKey, SessionSlot>) -> Vec<LspSession> {
+        let now = Instant::now();
+        let mut retired = Vec::new();
+        map.retain(|_, slot| {
+            if Arc::strong_count(slot) > 1 {
+                return true;
+            }
+            let Ok(mut guard) = slot.try_lock() else {
+                return true;
+            };
+            let Some(session) = guard.as_mut() else {
+                return false;
+            };
+            if session.is_alive() && now.duration_since(session.last_used) < self.idle_timeout {
+                return true;
+            }
+            retired.extend(guard.take());
+            false
+        });
+        retired
+    }
+
+    /// Gracefully shut `sessions` down on their own tasks, so the request that
+    /// evicted them does not wait up to [`SHUTDOWN_GRACE`] per session.
+    fn shut_down_detached(&self, sessions: Vec<LspSession>) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut shutdowns = self.shutdowns.lock().unwrap_or_else(|e| e.into_inner());
+        // Collect finished shutdowns so the set does not grow with every eviction.
+        while shutdowns.try_join_next().is_some() {}
+        for session in sessions {
+            shutdowns.spawn(session.graceful_shutdown());
+        }
+    }
+
+    /// Gracefully shut down every session currently in the pool, and wait for
+    /// the background shutdowns of sessions evicted earlier.
     pub async fn shutdown_all(&self) {
         let drained: Vec<SessionSlot> = {
             let mut map = self.slots.lock().await;
@@ -374,6 +388,9 @@ impl LspPool {
                 session.graceful_shutdown().await;
             }
         }
+        let mut outstanding =
+            std::mem::take(&mut *self.shutdowns.lock().unwrap_or_else(|e| e.into_inner()));
+        while outstanding.join_next().await.is_some() {}
     }
 
     /// Execute a semantic query using a warm pooled server (spawning or
@@ -435,7 +452,7 @@ impl LspPool {
             args: resolved_args,
         };
 
-        let slot = self.get_or_create_slot(&key).await;
+        let slot = self.get_or_create_slot(&key).await?;
         let deadline = Duration::from_secs(settings.semantic_timeout_secs);
         let diag_wait = settings
             .diagnostic_wait_secs
@@ -522,58 +539,66 @@ impl LspPool {
         Ok(val)
     }
 
-    async fn get_or_create_slot(&self, key: &LspKey) -> SessionSlot {
-        {
-            let map = self.slots.lock().await;
-            if let Some(slot) = map.get(key) {
-                return Arc::clone(slot);
-            }
-        }
-        // Evict idle sessions before potentially exceeding `max_sessions`.
-        self.evict_idle().await;
-        self.evict_lru_if_full().await;
-
+    /// Slot for `key`, after enforcing the idle timeout and, for a new key, the
+    /// session cap, so an expired warm session is never reused.
+    ///
+    /// At the cap the least recently used idle session makes room. If every
+    /// slot is held by a running query there is none to evict, and the cap is
+    /// kept: the caller gets an error rather than a slot beyond it. Evicted
+    /// sessions are shut down in the background.
+    async fn get_or_create_slot(&self, key: &LspKey) -> Result<SessionSlot> {
         let mut map = self.slots.lock().await;
-        Arc::clone(
-            map.entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
-        )
-    }
-
-    async fn evict_lru_if_full(&self) {
-        let candidate: Option<LspSession> = {
-            let mut map = self.slots.lock().await;
-            if map.len() < self.max_sessions {
-                return;
-            }
-            let mut oldest: Option<(LspKey, Instant)> = None;
-            for (k, slot) in map.iter() {
-                if let Ok(guard) = slot.try_lock()
-                    && let Some(session) = guard.as_ref()
-                    && oldest.as_ref().is_none_or(|(_, t)| session.last_used < *t)
-                {
-                    oldest = Some((k.clone(), session.last_used));
+        let mut retired = self.retire_idle(&mut map);
+        let slot = match map.get(key) {
+            Some(slot) => Ok(Arc::clone(slot)),
+            None => {
+                if map.len() >= self.max_sessions {
+                    retired.extend(take_least_recently_used(&mut map));
+                }
+                if map.len() < self.max_sessions {
+                    let slot = Arc::new(Mutex::new(None));
+                    map.insert(key.clone(), Arc::clone(&slot));
+                    Ok(slot)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "All {} language server slots are in use by running queries; retry when one finishes",
+                        self.max_sessions
+                    ))
                 }
             }
-            if let Some((key, _)) = oldest
-                && let Some(slot) = map.remove(&key)
-                && let Ok(mut guard) = slot.try_lock()
-            {
-                guard.take()
-            } else {
-                None
-            }
         };
-        if let Some(session) = candidate {
-            session.graceful_shutdown().await;
-        }
+        drop(map);
+        self.shut_down_detached(retired);
+        slot
     }
+}
+
+/// Remove the unheld slot with the least recently used live session and return
+/// that session. Held slots are skipped (see [`LspPool::evict_idle`]).
+fn take_least_recently_used(map: &mut HashMap<LspKey, SessionSlot>) -> Option<LspSession> {
+    let oldest = map
+        .iter()
+        .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+        .filter_map(|(key, slot)| {
+            let guard = slot.try_lock().ok()?;
+            Some((key.clone(), guard.as_ref()?.last_used))
+        })
+        .min_by_key(|(_, last_used)| *last_used)?
+        .0;
+    map.remove(&oldest)?.try_lock().ok()?.take()
 }
 
 /// Process-wide persistent workspace LSP pool used by [`query`] and [`query_with_settings`].
 pub fn global_pool() -> &'static LspPool {
     static POOL: OnceLock<LspPool> = OnceLock::new();
     POOL.get_or_init(LspPool::default)
+}
+
+/// Gracefully shut down every session in [`global_pool`]. Statics are never
+/// dropped, so the application must call this before it exits or the warm
+/// servers outlive it.
+pub async fn shutdown_global_pool() {
+    global_pool().shutdown_all().await;
 }
 
 /// Auto-detect an installed language server for `workspace_root` and optional target `path`.
@@ -837,21 +862,28 @@ mod tests {
         assert_eq!(go.server, "gopls");
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pool_reuses_warm_server_syncs_did_change_and_restarts_on_crash() {
-        let dir = tempfile::tempdir().unwrap();
-        let script_dir = tempfile::tempdir().unwrap();
-        let spawn_log = script_dir.path().join("spawns.log");
-        let events_log = script_dir.path().join("events.log");
-        let crash_flag = script_dir.path().join("crash_next");
-        let script = script_dir.path().join("mock_lsp.py");
+    /// A scripted stdio language server plus the logs it writes.
+    struct MockLsp {
+        _dir: tempfile::TempDir,
+        script: PathBuf,
+        spawn_log: PathBuf,
+        events_log: PathBuf,
+        crash_flag: PathBuf,
+        /// While this file exists the server stalls instead of answering `shutdown`.
+        stall_shutdown: PathBuf,
+    }
 
-        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+    fn write_mock_lsp() -> MockLsp {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn_log = dir.path().join("spawns.log");
+        let events_log = dir.path().join("events.log");
+        let crash_flag = dir.path().join("crash_next");
+        let stall_shutdown = dir.path().join("stall_shutdown");
+        let script = dir.path().join("mock_lsp.py");
         std::fs::write(
             &script,
             format!(
-                r#"import json, os, sys
+                r#"import json, os, sys, time
 
 with open({spawn_log:?}, "a") as f:
     f.write("spawn\n")
@@ -889,6 +921,8 @@ while True:
             sys.exit(1)
         send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"range": {{"start": {{"line": 0, "character": 0}}}}}}]}})
     elif method == "shutdown":
+        if os.path.exists({stall_shutdown:?}):
+            time.sleep(30)
         send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": None}})
     elif method == "exit":
         break
@@ -896,18 +930,44 @@ while True:
             ),
         )
         .unwrap();
+        MockLsp {
+            _dir: dir,
+            script,
+            spawn_log,
+            events_log,
+            crash_flag,
+            stall_shutdown,
+        }
+    }
 
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let pool = LspPool::new(Duration::from_secs(60), 4);
-        let settings = builder_core::config::PipelineSettings::default();
-        let req = builder_core::research::Request::Semantic {
+    fn spawn_count(mock: &MockLsp) -> usize {
+        std::fs::read_to_string(&mock.spawn_log).map_or(0, |log| log.lines().count())
+    }
+
+    fn definition_request(mock: &MockLsp) -> builder_core::research::Request {
+        builder_core::research::Request::Semantic {
             server: "python3".into(),
-            args: vec![script.to_string_lossy().into_owned()],
+            args: vec![mock.script.to_string_lossy().into_owned()],
             path: "lib.rs".into(),
             line: 0,
             character: 3,
             feature: SymbolFeature::Definition,
-        };
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_reuses_warm_server_syncs_did_change_and_restarts_on_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let (spawn_log, events_log, crash_flag) =
+            (&mock.spawn_log, &mock.events_log, &mock.crash_flag);
+
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_secs(60), 4);
+        let settings = builder_core::config::PipelineSettings::default();
+        let req = definition_request(&mock);
 
         // Call 1: spawns server, sends initialize + didOpen + definition.
         let r1 = pool
@@ -923,7 +983,7 @@ while True:
             .await
             .unwrap();
         assert_eq!(r2["fresh"], true);
-        let spawns = std::fs::read_to_string(&spawn_log).unwrap();
+        let spawns = std::fs::read_to_string(spawn_log).unwrap();
         assert_eq!(
             spawns.lines().count(),
             1,
@@ -937,30 +997,140 @@ while True:
             .await
             .unwrap();
         assert_eq!(r3["fresh"], true);
-        let events = std::fs::read_to_string(&events_log).unwrap();
+        let events = std::fs::read_to_string(events_log).unwrap();
         assert!(events.contains("textDocument/didOpen"), "{events}");
         assert!(events.contains("textDocument/didChange"), "{events}");
         assert_eq!(
-            std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
+            std::fs::read_to_string(spawn_log).unwrap().lines().count(),
             1
         );
 
         // Call 4 (simulated server crash): automatically restarts and succeeds!
-        std::fs::write(&crash_flag, "1").unwrap();
+        std::fs::write(crash_flag, "1").unwrap();
         let r4 = pool
             .query_with_settings(&workspace, &req, &settings)
             .await
             .unwrap();
         assert_eq!(r4["fresh"], true);
         assert_eq!(
-            std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
+            std::fs::read_to_string(spawn_log).unwrap().lines().count(),
             2
         );
 
         // Graceful shutdown drains pool and sends shutdown + exit.
         pool.shutdown_all().await;
         assert_eq!(pool.active_count().await, 0);
-        let events_after = std::fs::read_to_string(&events_log).unwrap();
+        let events_after = std::fs::read_to_string(events_log).unwrap();
         assert!(events_after.contains("shutdown"), "{events_after}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_timeout_is_enforced_when_a_session_is_accessed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_millis(100), 4);
+        let settings = builder_core::config::PipelineSettings::default();
+        let req = definition_request(&mock);
+
+        pool.query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        pool.query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&mock), 1, "fresh session must be reused");
+
+        // The same key is accessed again after the idle timeout: the stale
+        // session is replaced rather than reused.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        pool.query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&mock), 2, "idle session was reused");
+        pool.shutdown_all().await;
+    }
+
+    fn key(name: &str) -> LspKey {
+        LspKey {
+            workspace_root: PathBuf::from("/ws"),
+            server: name.into(),
+            args: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn eviction_never_removes_a_slot_a_task_holds_and_the_cap_is_never_exceeded() {
+        let pool = LspPool::new(Duration::from_secs(60), 1);
+
+        let held = pool.get_or_create_slot(&key("a")).await.unwrap();
+        pool.evict_idle().await;
+        assert_eq!(pool.slots.lock().await.len(), 1, "held slot was evicted");
+
+        // At capacity with every slot held, a new key is refused rather than
+        // given a slot beyond the cap, and the held slot is untouched.
+        let err = pool
+            .get_or_create_slot(&key("b"))
+            .await
+            .err()
+            .expect("a slot beyond the cap");
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert_eq!(pool.slots.lock().await.len(), 1);
+        assert!(Arc::ptr_eq(
+            &held,
+            pool.slots.lock().await.get(&key("a")).unwrap()
+        ));
+        // The held key itself is still served.
+        let again = pool.get_or_create_slot(&key("a")).await.unwrap();
+        assert!(Arc::ptr_eq(&held, &again));
+
+        drop((held, again));
+        pool.evict_idle().await;
+        assert!(pool.slots.lock().await.is_empty(), "empty slots linger");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_sessions_shut_down_in_the_background_and_exit_waits_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_millis(50), 4);
+        let settings = builder_core::config::PipelineSettings::default();
+
+        pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
+            .await
+            .unwrap();
+        // The idle session will not answer `shutdown`, so shutting it down takes
+        // the whole grace period.
+        std::fs::write(&mock.stall_shutdown, "1").unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // A request for an unrelated server evicts it without waiting for that.
+        let unrelated = LspKey {
+            workspace_root: dir.path().to_path_buf(),
+            server: "python3".into(),
+            args: vec!["unrelated".into()],
+        };
+        let started = Instant::now();
+        tokio::time::timeout(SHUTDOWN_GRACE / 2, pool.get_or_create_slot(&unrelated))
+            .await
+            .expect("an unrelated request waited on an idle session's shutdown")
+            .unwrap();
+        assert!(started.elapsed() < SHUTDOWN_GRACE / 2);
+        assert_eq!(
+            pool.slots.lock().await.len(),
+            1,
+            "idle slot was not evicted"
+        );
+
+        // Exit still waits for the shutdown that was running in the background.
+        pool.shutdown_all().await;
+        let events = std::fs::read_to_string(&mock.events_log).unwrap();
+        assert!(events.contains("shutdown"), "{events}");
+        assert!(pool.shutdowns.lock().unwrap().is_empty());
     }
 }
