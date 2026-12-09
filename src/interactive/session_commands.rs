@@ -78,6 +78,7 @@ impl SessionState {
         let active_name = self.router.active_profile_name().to_owned();
         if active_name != self.profile_name {
             self.profile_name = active_name.clone();
+            self.permissions.clear_session_grants();
             if let Some(profile) = self.config.profiles.get(&active_name) {
                 self.base_profile = profile.clone();
             }
@@ -127,6 +128,7 @@ pub(super) async fn handle_profile_command(
     let fit = agent.reconfigure_endpoint(target_profile.clone()).await?;
     state.profile_name = target_name.clone();
     state.base_profile = target_profile;
+    state.permissions.clear_session_grants();
     if !state.overrides.is_empty() {
         state.overrides.clear();
         store.save_session_overrides(&agent.session, &state.overrides)?;
@@ -286,6 +288,7 @@ async fn apply_interactive_transition(
     transition: &RouteTransition,
 ) -> Result<()> {
     if transition.local_vram_swap {
+        state.permissions.clear_session_grants();
         let gate = agent.provider.gate_status().await;
         prewarm_gate_if_needed(&agent.provider, gate.as_ref(), &transition.to_model).await?;
         let _ = agent
@@ -297,6 +300,7 @@ async fn apply_interactive_transition(
             .reconfigure_endpoint(transition.target_profile.clone())
             .await?;
         state.profile_name = transition.to_profile.clone();
+        state.permissions.clear_session_grants();
         if let Some(profile) = state.config.profiles.get(&transition.to_profile) {
             state.base_profile = profile.clone();
         }

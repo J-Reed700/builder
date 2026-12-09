@@ -1278,8 +1278,12 @@ sys.exit(proc.wait())
     let output = reader.await.unwrap();
     assert!(status.success(), "PTY exit failed:\n{output}");
     assert!(
-        output.contains("[p]refix (printf)"),
+        output.contains("[p]refix (`printf` with any arguments)"),
         "expected granular prefix prompt:\n{output}"
+    );
+    assert!(
+        !output.contains("[a]lways"),
+        "a shell command never offers [a]lways:\n{output}"
     );
     assert_eq!(
         output.matches("approval required").count(),
