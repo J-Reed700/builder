@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use builder::ui;
+use builder::{input::model::format_context_compact, ui};
 use builder_core::{config::Profile, store::Store};
-use builder_provider::Endpoint;
+use builder_provider::{Endpoint, models::merge_model_catalog};
 use std::path::Path;
 
 pub(crate) async fn run(
@@ -20,27 +20,71 @@ pub(crate) async fn run(
             profile.base_url
         );
     }
-    let models = provider.models().await.context(
+    let (models_result, gate) = tokio::join!(provider.models(), provider.gate_status());
+    let models_json = models_result.context(
         "Model discovery failed. Check the URL (usually ending in /v1), credentials, and whether the server exposes GET /models",
     )?;
-    let Some(models) = models["data"].as_array() else {
-        println!("{}", ui::safe(&serde_json::to_string_pretty(&models)?));
+    let Some(_) = models_json["data"].as_array() else {
+        println!("{}", ui::safe(&serde_json::to_string_pretty(&models_json)?));
         return Ok(());
     };
 
-    for model in models {
-        if let Some(id) = model["id"].as_str() {
-            println!("{}", ui::safe(id));
+    let catalog = merge_model_catalog(&models_json, gate);
+    if !doctor && catalog.gate.is_none() {
+        for entry in &catalog.models {
+            println!("{}", ui::safe(&entry.id));
+        }
+        return Ok(());
+    }
+
+    if let Some(gate) = &catalog.gate {
+        let active = gate.active_model.as_deref().unwrap_or("none");
+        let slots = gate
+            .total_slots
+            .map_or_else(String::new, |s| format!(" · {s} slots"));
+        let ctx = gate
+            .per_slot_context
+            .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)));
+        let switching = gate
+            .switching_to
+            .as_deref()
+            .map_or_else(String::new, |t| format!(" · switching -> {t}"));
+        println!(
+            "llama-gate: active {}{switching}{slots}{ctx}",
+            ui::safe(active)
+        );
+    }
+
+    for entry in &catalog.models {
+        let mut tags = Vec::new();
+        if entry.active {
+            tags.push("[loaded]".to_owned());
+        }
+        if entry.switching {
+            tags.push("[switching]".to_owned());
+        }
+        if entry.id.eq_ignore_ascii_case(&profile.model) {
+            tags.push("(current)".to_owned());
+        }
+        if let Some(ctx) = entry.context_tokens {
+            tags.push(format_context_compact(ctx));
+        }
+        if tags.is_empty() {
+            println!("{}", ui::safe(&entry.id));
+        } else {
+            println!("{}  {}", ui::safe(&entry.id), ui::safe(&tags.join(" ")));
         }
     }
     if !doctor {
         return Ok(());
     }
 
-    if models
+    let advertised = catalog
+        .models
         .iter()
-        .any(|model| model["id"].as_str() == Some(&profile.model))
-    {
+        .any(|entry| entry.id.eq_ignore_ascii_case(&profile.model))
+        || provider.resolve_model(&profile.model).await.is_some();
+    if advertised {
         println!("✓ configured model is advertised");
     } else {
         println!(

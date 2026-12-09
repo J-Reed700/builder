@@ -1,22 +1,29 @@
 mod compaction;
 mod driver;
 mod maintenance;
+mod overrides;
 
 pub(crate) use driver::drive;
+pub(crate) use overrides::prewarm_gate_if_needed;
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
     driver::drive_foreground,
-    maintenance::{MemoryTask, configured_index_update_mode, start_memory_task, stop_memory_task},
+    maintenance::{
+        MemoryTask, configured_index_update_mode, reap_memory_task, start_memory_task,
+        stop_memory_task,
+    },
+    overrides::{handle_model_command, handle_set_command},
 };
 use crate::commands;
 use anyhow::{Context, Result, ensure};
 use builder::{
     agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
+    input::model::format_context_compact,
     ui,
 };
 use builder_core::{
-    config::{self, Config},
+    config::{self, Config, OverrideAction, Profile, ProfileOverrides},
     protocol::{Message, Role},
     store::Store,
 };
@@ -32,6 +39,8 @@ pub(crate) struct SessionOptions {
     pub(crate) home: PathBuf,
     pub(crate) config_home: PathBuf,
     pub(crate) config: Config,
+    pub(crate) base_profile: Profile,
+    pub(crate) overrides: ProfileOverrides,
     pub(crate) plain_requested: bool,
 }
 
@@ -46,6 +55,8 @@ pub(crate) async fn run(
         home,
         config_home,
         mut config,
+        mut base_profile,
+        mut overrides,
         plain_requested,
     } = options;
     ui::banner(
@@ -97,6 +108,7 @@ pub(crate) async fn run(
         || std::env::var("TERM").is_ok_and(|term| term == "dumb")
         || !io::stdout().is_terminal();
     loop {
+        reap_memory_task(&mut memory_task);
         let messages = store.messages(&agent.session)?;
         if memory_task.is_none() && compaction_task.is_none() && !pending(&messages) {
             memory_task = start_memory_task(agent, &home, &config);
@@ -266,7 +278,15 @@ pub(crate) async fn run(
                 );
                 match changed {
                     Ok(Some(settings)) => {
-                        agent.profile.pipeline = settings;
+                        sync_pipeline_settings(
+                            settings,
+                            &profile_name,
+                            &mut config,
+                            &mut base_profile,
+                            &mut overrides,
+                            agent,
+                        )
+                        .await;
                         println!(
                             "Pipeline settings saved for {} and applied to this session.",
                             ui::safe(&profile_name)
@@ -276,8 +296,44 @@ pub(crate) async fn run(
                     Err(error) => report(&error.into()),
                 }
             }
+            command if command == "/model" || command.starts_with("/model ") => {
+                stop_memory_task(&mut memory_task).await;
+                let arg_str = command.strip_prefix("/model").unwrap_or("");
+                if let Err(error) = handle_model_command(
+                    arg_str,
+                    plain,
+                    agent,
+                    &config_home,
+                    &profile_name,
+                    &mut config,
+                    &mut base_profile,
+                    &mut overrides,
+                )
+                .await
+                {
+                    report(&error);
+                }
+            }
+            command if command == "/set" || command.starts_with("/set ") => {
+                stop_memory_task(&mut memory_task).await;
+                let arg_str = command.strip_prefix("/set").unwrap_or("");
+                if let Err(error) = handle_set_command(
+                    arg_str,
+                    agent,
+                    &config_home,
+                    &profile_name,
+                    &mut config,
+                    &mut base_profile,
+                    &mut overrides,
+                )
+                .await
+                {
+                    report(&error);
+                }
+            }
             "/status" => {
                 let messages = store.messages(&agent.session)?;
+                let gate_status = agent.provider.gate_status().await;
                 let index_status = builder::code_index::status(store, &agent.workspace)?;
                 let coverage = builder::code_index::coverage(
                     store,
@@ -344,11 +400,20 @@ pub(crate) async fn run(
                     ui::panel::section("Session"),
                     ui::panel::field(
                         "Profile",
-                        format!(
-                            "{} · {}",
-                            ui::safe(&profile_name),
-                            ui::safe(&agent.profile.model)
-                        ),
+                        if overrides.get("model").is_some() {
+                            format!(
+                                "{} · {} (override; config: {})",
+                                ui::safe(&profile_name),
+                                ui::safe(&agent.profile.model),
+                                ui::safe(&base_profile.model),
+                            )
+                        } else {
+                            format!(
+                                "{} · {}",
+                                ui::safe(&profile_name),
+                                ui::safe(&agent.profile.model)
+                            )
+                        },
                     ),
                     ui::panel::field(
                         "Approval",
@@ -366,8 +431,48 @@ pub(crate) async fn run(
                     ),
                     ui::panel::field("Workspace", ui::short_path(agent.workspace.root())),
                     ui::panel::field("Storage", ui::short_path(&home)),
-                    ui::panel::section("Code index"),
                 ];
+                if !overrides.is_empty() {
+                    let list: Vec<String> = overrides
+                        .iter()
+                        .map(|(k, action)| match action {
+                            OverrideAction::Set(v) => format!("{k}={v}"),
+                            OverrideAction::Unset => format!("{k}=unset"),
+                        })
+                        .collect();
+                    rows.push(ui::panel::field("Overrides", ui::safe(&list.join(", "))));
+                }
+                if let Some(gate) = &gate_status
+                    && (!gate.switcher_models.is_empty() || gate.active_model.is_some())
+                {
+                    let mut parts = Vec::new();
+                    if let Some(active) = &gate.active_model {
+                        parts.push(format!("active: {}", ui::safe(active)));
+                    }
+                    if let Some(target) = &gate.switching_to {
+                        parts.push(format!("switching -> {}", ui::safe(target)));
+                    }
+                    if !gate.switcher_models.is_empty() {
+                        parts.push(format!("{} switchable", gate.switcher_models.len()));
+                    }
+                    if let Some(slots) = gate.total_slots {
+                        parts.push(format!("{slots} slot{}", if slots == 1 { "" } else { "s" }));
+                    }
+                    if let Some(ctx) = gate.per_slot_context {
+                        parts.push(format_context_compact(ctx));
+                    }
+                    rows.push(ui::panel::field("llama-gate", parts.join(" · ")));
+                    if !gate.switcher_models.is_empty() && agent.profile.idle_timeout_secs < 240 {
+                        rows.push(ui::panel::field(
+                            "Timeout tip",
+                            format!(
+                                "idle_timeout_secs={}s (< 240s); /set idle_timeout_secs=300 avoids cold-swap timeouts",
+                                agent.profile.idle_timeout_secs
+                            ),
+                        ));
+                    }
+                }
+                rows.push(ui::panel::section("Code index"));
                 match index_status {
                     None => rows.push(ui::panel::field("Build", "not built yet")),
                     Some(status) => {
@@ -630,9 +735,100 @@ fn report(error: &anyhow::Error) {
     );
 }
 
+async fn sync_pipeline_settings(
+    settings: builder_core::config::PipelineSettings,
+    profile_name: &str,
+    config: &mut Config,
+    base_profile: &mut Profile,
+    overrides: &mut ProfileOverrides,
+    agent: &mut Agent<Endpoint>,
+) {
+    base_profile.pipeline = settings.clone();
+    if let Some(profile) = config.profiles.get_mut(profile_name) {
+        profile.pipeline = settings.clone();
+    }
+    let _ = overrides.reset_key("pipeline");
+    if let Ok(effective) = overrides.apply_to(base_profile) {
+        agent.profile = effective;
+        let _ = agent.fit_context().await;
+    } else {
+        agent.profile.pipeline = settings;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn settings_sync_preserves_server_fitted_context_window() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new().route(
+            "/props",
+            get(|| async {
+                Json(serde_json::json!({
+                    "total_slots": 2,
+                    "default_generation_settings": {"n_ctx": 16_384}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut base_profile = Profile {
+            base_url: format!("http://{addr}/v1"),
+            context_tokens: 196_608,
+            max_output_tokens: 8_192,
+            ..Profile::default()
+        };
+        let mut config = Config {
+            memory: Default::default(),
+            default_profile: "local".into(),
+            profiles: std::collections::BTreeMap::from([("local".into(), base_profile.clone())]),
+        };
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_pipeline_assignments(&["subagents=false".into()])
+            .unwrap();
+        let effective = overrides.apply_to(&base_profile).unwrap();
+        let mut agent = Agent {
+            provider: Endpoint::new(effective.clone()).unwrap(),
+            memory: None,
+            profile: effective,
+            workspace: builder_tools::Workspace::new(workspace.path()).unwrap(),
+            session: Store::open(home.path())
+                .unwrap()
+                .create("test", "local", workspace.path(), "sys")
+                .unwrap(),
+            approval: ApprovalMode::ReadOnly,
+            max_rounds: None,
+        };
+
+        let fit = agent.fit_context().await.expect("server props should fit");
+        assert_eq!(fit.server, 16_384);
+        assert_eq!(agent.profile.context_tokens, 16_384);
+
+        let mut updated_pipeline = base_profile.pipeline.clone();
+        updated_pipeline.planning = false;
+        sync_pipeline_settings(
+            updated_pipeline,
+            "local",
+            &mut config,
+            &mut base_profile,
+            &mut overrides,
+            &mut agent,
+        )
+        .await;
+
+        assert_eq!(agent.profile.context_tokens, 16_384);
+        assert!(!agent.profile.pipeline.planning);
+        assert!(overrides.get("pipeline.subagents").is_none());
+        server.abort();
+    }
 
     #[test]
     fn restore_never_presents_an_older_answer_as_the_pending_turn() {

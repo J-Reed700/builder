@@ -18,6 +18,18 @@ pub struct Cli {
     pub home: Option<PathBuf>,
     #[arg(short, long, global = true, help = "Endpoint profile")]
     pub profile: Option<String>,
+    /// Override the configured model for this run without modifying config.toml.
+    #[arg(short = 'm', long, global = true)]
+    pub model: Option<String>,
+    /// Query the server for available models and choose one interactively before starting.
+    #[arg(long, global = true)]
+    pub pick_model: bool,
+    /// Override the configured API base URL for this run without modifying config.toml.
+    #[arg(long, global = true, value_name = "URL")]
+    pub base_url: Option<String>,
+    /// Override a profile, completion, extra_body, or pipeline setting for this run.
+    #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
+    pub set: Vec<String>,
     /// Override a pipeline setting for this invocation; repeat for multiple settings.
     #[arg(long = "pipeline", global = true, value_name = "KEY=VALUE")]
     pub pipeline: Vec<String>,
@@ -146,7 +158,10 @@ pub enum ConfigCommand {
         activate: bool,
     },
     /// Update the selected profile's server model ID, preserving all other settings.
-    Model { model: String },
+    Model {
+        #[arg(id = "profile_model", value_name = "MODEL")]
+        model: String,
+    },
     /// Print configuration with API keys and header values redacted.
     Show,
     /// Add or replace a profile. URL includes /v1 if required by your server.
@@ -272,6 +287,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn runtime_override_flags_parse_with_short_model_and_repeatable_set() {
+        let cli = Cli::try_parse_from([
+            "builder",
+            "-m",
+            "qwen4",
+            "--base-url",
+            "http://127.0.0.1:11435/v1",
+            "--set",
+            "completion=auto",
+            "--set",
+            "reasoning_effort=none",
+            "--pick-model",
+            "run",
+            "hello",
+        ])
+        .unwrap();
+        assert_eq!(cli.model.as_deref(), Some("qwen4"));
+        assert_eq!(cli.base_url.as_deref(), Some("http://127.0.0.1:11435/v1"));
+        assert_eq!(cli.set, vec!["completion=auto", "reasoning_effort=none"]);
+        assert!(cli.pick_model);
     }
 }
 

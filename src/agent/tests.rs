@@ -1447,3 +1447,60 @@ fn tool_phase_ranks_typed_activity_and_never_falls_back() {
         "a later read never lowers the phase"
     );
 }
+
+struct MockCapProvider(Option<usize>);
+
+impl builder_provider::Provider for MockCapProvider {
+    async fn context_capacity(&self) -> Option<usize> {
+        self.0
+    }
+    async fn complete(
+        &self,
+        _messages: &[builder_core::protocol::Message],
+        _tools: &[serde_json::Value],
+        _emit: &mut dyn FnMut(builder_provider::Event),
+    ) -> anyhow::Result<builder_core::protocol::Message> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let initial = Profile::default();
+    let mut agent = super::Agent {
+        provider: MockCapProvider(None),
+        memory: None,
+        profile: initial.clone(),
+        workspace: builder_tools::Workspace::new(workspace.path()).unwrap(),
+        session: builder_core::store::Store::open(home.path())
+            .unwrap()
+            .create("test", "local", workspace.path(), "sys")
+            .unwrap(),
+        approval: super::ApprovalMode::ReadOnly,
+        max_rounds: None,
+    };
+
+    let mut invalid = initial.clone();
+    invalid.model = "   ".into();
+    assert!(
+        agent
+            .reconfigure(invalid, MockCapProvider(Some(8192)))
+            .await
+            .is_err()
+    );
+    assert_eq!(agent.profile.model, initial.model);
+
+    let mut next = initial;
+    next.model = "qwen4-35b-a3b-ud-q6_k_xl".into();
+    next.context_tokens = 262_144;
+    let fit = agent
+        .reconfigure(next, MockCapProvider(Some(131_072)))
+        .await
+        .unwrap()
+        .expect("smaller server window should refit");
+    assert_eq!(fit.server, 131_072);
+    assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
+    assert_eq!(agent.profile.context_tokens, 131_072);
+}

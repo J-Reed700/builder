@@ -5,6 +5,7 @@ mod clipboard;
 pub mod layout;
 pub mod memory;
 pub mod menu;
+pub mod model;
 pub mod pipeline;
 
 use crate::ui::{safe, theme};
@@ -31,6 +32,8 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts and commands"),
     ("/status", "Context usage and session details"),
     ("/settings", "Pipeline features and budgets"),
+    ("/model", "Switch model or view server models"),
+    ("/set", "Override profile, sampling, or pipeline settings"),
     ("/schedule", "Persistent automations and execution history"),
     ("/memory", "Local memory settings and model setup"),
     ("/history", "Show the saved conversation"),
