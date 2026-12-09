@@ -527,7 +527,10 @@ pub(super) async fn handle_set_command(
             ensure!(args.len() == 1, "Usage: /set save");
             let snapshot = overrides.clone();
             persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
-                *profile = snapshot.apply_to(profile)?;
+                // The session's own overrides only: not a model's entry, the
+                // project's values or this run's flags, none of which belong in
+                // the stored profile.
+                *profile = snapshot.apply_to_stored(profile)?;
                 Ok(())
             })?;
             overrides.clear();
@@ -535,7 +538,7 @@ pub(super) async fn handle_set_command(
             agent.reconfigure_endpoint(effective).await?;
             store.save_session_overrides(&agent.session, overrides)?;
             println!(
-                "Saved effective settings for '{}' to config.toml and cleared runtime overrides.",
+                "Saved the session overrides for '{}' to config.toml and cleared them.",
                 ui::safe(profile_name)
             );
             return Ok(());
