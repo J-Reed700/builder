@@ -346,7 +346,7 @@ async fn episodic_extraction_learns_from_user_corrections_shell_fixes_and_ranks_
             &session,
             &workspace,
             false,
-            (65536, &mut |_| {}),
+            (&window(65536), &mut |_| {}),
         )
         .await
         .unwrap();
@@ -727,4 +727,11 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
             .await
             .should_extract()
     );
+}
+
+fn window(context_tokens: usize) -> Profile {
+    Profile {
+        context_tokens,
+        ..Profile::default()
+    }
 }

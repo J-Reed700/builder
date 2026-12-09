@@ -3,6 +3,7 @@ mod allowance;
 mod calibration;
 mod compaction;
 mod context_memory;
+pub(crate) mod cost;
 mod events;
 mod execution;
 mod guard;

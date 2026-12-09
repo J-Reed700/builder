@@ -148,6 +148,12 @@ pub struct Record {
     pub result: serde_json::Value,
 }
 impl Request {
+    /// Whether carrying this out sends a request to the model, which is
+    /// billed and held to the session's cost cap.
+    pub fn calls_model(&self) -> bool {
+        matches!(self, Self::Review { .. } | Self::Analyze { .. })
+    }
+
     pub fn operation(&self) -> &'static str {
         match self {
             Self::Plan { .. } => "plan",

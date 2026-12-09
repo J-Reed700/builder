@@ -220,7 +220,7 @@ pub(super) fn start_memory_task(
                                         &mut store,
                                         &session,
                                         &workspace,
-                                        extraction_profile.context_tokens,
+                                        &extraction_profile,
                                     )
                                     .await
                                 {

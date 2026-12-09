@@ -549,7 +549,7 @@ async fn drive(
                             &mut store,
                             &session,
                             &agent.workspace,
-                            extraction_profile.context_tokens,
+                            &extraction_profile,
                         )
                         .await;
                 } else {

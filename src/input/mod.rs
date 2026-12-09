@@ -31,6 +31,7 @@ use std::{
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts and commands"),
     ("/status", "Context usage and session details"),
+    ("/cost", "What this session has spent on model calls"),
     ("/settings", "Pipeline features and budgets"),
     ("/model", "Switch model or view server models"),
     ("/profile", "List or switch profiles mid-session"),

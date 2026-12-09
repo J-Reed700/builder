@@ -1,4 +1,5 @@
 //! Model-round orchestration. Persist only complete, validated responses.
+use super::cost;
 use super::guard::{
     failed_tool_streak, invalid_tool_call_id, no_progress_streak, step_focus,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
@@ -436,8 +437,10 @@ async fn run_loop<P: Provider>(
                 emit,
             )
             .await?;
+        cost::ensure_within_cap(store, &access.agent().session, &access.agent().profile)?;
         let attempt = store.begin_attempt(&access.agent().session)?;
         let mut reported = None;
+        let mut tally = cost::Tally::default();
         let force_conclusion = round_plan.force_conclusion;
         // A forced conclusion keeps the tool definitions, so the definitions
         // part of the prompt stays as it was, and tells the server not to call
@@ -456,6 +459,7 @@ async fn run_loop<P: Provider>(
                 &setup.definitions,
                 allowance.tokens(),
                 &mut |event| {
+                    tally.observe(&event);
                     // A later report without prompt tokens, such as an
                     // output-only delta, must not erase an earlier count.
                     if let Event::Usage(usage) = &event
@@ -474,6 +478,17 @@ async fn run_loop<P: Provider>(
                 },
             )
             .await;
+        // A response is billed even when it is then rejected or cut off.
+        if let Err(error) = cost::charge(
+            store,
+            &access.agent().session,
+            &access.agent().profile,
+            tally,
+        ) {
+            emit(AgentEvent::MemoryNotice(format!(
+                "Model cost not recorded: {error:#}"
+            )));
+        }
         // Even a response cut off at the output limit reports its prompt.
         // Calibration is advisory: failing to save it must not lose the
         // response.

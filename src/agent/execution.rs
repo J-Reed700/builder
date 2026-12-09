@@ -1,5 +1,5 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode,
+    Agent, AgentEvent, ApprovalMode, cost,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
@@ -513,9 +513,14 @@ impl<P: Provider> Agent<P> {
                     Err(anyhow::anyhow!(
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
+                } else if request.calls_model()
+                    && let Err(error) = cost::ensure_within_cap(store, &self.session, &self.profile)
+                {
+                    Err(error)
                 } else {
-                    crate::research::execute_with_settings(
-                        &self.provider,
+                    let metered = cost::Metered::new(&self.provider);
+                    let result = crate::research::execute_with_settings(
+                        &metered,
                         store,
                         &self.session,
                         &self.workspace,
@@ -523,7 +528,12 @@ impl<P: Provider> Agent<P> {
                         self.effective_context().await,
                         &self.profile.pipeline,
                     )
-                    .await
+                    .await;
+                    // Billed even when the analysis was then rejected.
+                    match cost::charge(store, &self.session, &self.profile, metered.into_tally()) {
+                        Ok(()) => result,
+                        Err(error) => result.and(Err(error)),
+                    }
                 }
             }
             Action::CodeSearch { query, limit } => {

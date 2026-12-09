@@ -163,7 +163,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .is_err()
@@ -186,7 +186,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -204,7 +204,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -257,7 +257,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .is_err()
@@ -280,7 +280,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -712,7 +712,7 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
                 &session,
                 &workspace,
                 false,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -976,13 +976,13 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
     let memory = MemoryRuntime::lexical();
     assert!(
         memory
-            .maintain(&provider, &mut store, &session, &workspace, 32768)
+            .maintain(&provider, &mut store, &session, &workspace, &window(32768))
             .await
             .is_err()
     );
     assert_eq!(store.memory_extraction_cursor(&session).unwrap(), 0);
     memory
-        .maintain(&provider, &mut store, &session, &workspace, 32768)
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
     assert_eq!(
@@ -993,7 +993,7 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
         1
     );
     memory
-        .maintain(&provider, &mut store, &session, &workspace, 32768)
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
     assert_eq!(
@@ -1025,7 +1025,7 @@ async fn automatic_extraction_revises_stale_findings_instead_of_conflicting() {
         requests: Mutex::new(vec![]),
     };
     memory
-        .maintain(&provider, &mut store, &session, &workspace, 32768)
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
     let finding = store
@@ -1108,4 +1108,11 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
             .any(|s| s.contains("Builder code-index reference")),
         "derived context must not pollute durable history"
     );
+}
+
+fn window(context_tokens: usize) -> Profile {
+    Profile {
+        context_tokens,
+        ..Profile::default()
+    }
 }

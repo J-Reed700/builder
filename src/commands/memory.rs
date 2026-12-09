@@ -123,7 +123,7 @@ pub(crate) async fn run(
                     &saved.id,
                     &workspace,
                     true,
-                    (profile.context_tokens, &mut |_| {}),
+                    (&profile, &mut |_| {}),
                 )
                 .await?;
             runtime.index_pending(store, &workspace).await?;
