@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS memory_extraction (
  status TEXT NOT NULL);
 PRAGMA user_version=4;";
 
+/// The most rows any memory query returns, however many a caller asks for.
+/// Extraction runs over a session's newest unprocessed events and its prompt
+/// has to stay small, so this ceiling is deliberate rather than a tuned limit.
+const MEMORY_QUERY_ROWS: usize = 64;
+
 impl Store {
     /// Select source reads independently of intervening shell results and prose.
     /// Both halves of the tool exchange must still be active and durable.
@@ -37,38 +42,7 @@ impl Store {
         call_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(i64, Message, ToolCall)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT r.seq,r.body,c.value FROM messages r
-             JOIN tool_runs t ON t.session_id=r.session_id
-                AND t.call_id=json_extract(r.body,'$.tool_call_id') AND t.state='finished'
-             JOIN messages a ON a.session_id=r.session_id AND a.active=1 AND a.seq<r.seq
-             JOIN json_each(a.body,'$.tool_calls') c
-                ON json_extract(c.value,'$.id')=t.call_id
-             WHERE r.session_id=?1 AND r.active=1 AND r.seq>?2
-                AND json_extract(r.body,'$.role')='tool'
-                AND json_extract(c.value,'$.function.name')='read_file'
-                AND (?3 IS NULL OR t.call_id=?3)
-             ORDER BY r.seq DESC LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(params![session, after, call_id, limit.min(64)], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut reads = rows
-            .map(|row| {
-                let (seq, result, call) = row?;
-                Ok((
-                    seq,
-                    serde_json::from_str(&result)?,
-                    serde_json::from_str(&call)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        reads.reverse();
-        Ok(reads)
+        self.memory_tool_exchanges("read_file", session, after, call_id, limit)
     }
     /// Select active finished shell executions in chronological order so episodic
     /// memory can learn from failure → passing fix sequences.
@@ -79,27 +53,50 @@ impl Store {
         call_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(i64, Message, ToolCall)>> {
+        self.memory_tool_exchanges("shell", session, after, call_id, limit)
+    }
+    /// The newest `limit` active, finished exchanges of tool `tool` after
+    /// sequence `after`, oldest first, as `(result seq, result, request)`.
+    ///
+    /// Requests are gathered in one pass over the session's active assistant
+    /// messages and joined to results by call id, so the cost grows with the
+    /// transcript, not with its square as a per-result scan of earlier messages
+    /// would.
+    fn memory_tool_exchanges(
+        &self,
+        tool: &str,
+        session: &str,
+        after: i64,
+        call_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message, ToolCall)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT r.seq,r.body,c.value FROM messages r
-             JOIN tool_runs t ON t.session_id=r.session_id
-                AND t.call_id=json_extract(r.body,'$.tool_call_id') AND t.state='finished'
-             JOIN messages a ON a.session_id=r.session_id AND a.active=1 AND a.seq<r.seq
-             JOIN json_each(a.body,'$.tool_calls') c
-                ON json_extract(c.value,'$.id')=t.call_id
-             WHERE r.session_id=?1 AND r.active=1 AND r.seq>?2
+            "WITH requests AS MATERIALIZED (
+                SELECT a.seq AS seq, json_extract(c.value,'$.id') AS call_id, c.value AS call
+                FROM messages a, json_each(a.body,'$.tool_calls') c
+                WHERE a.session_id=?1 AND a.active=1
+                  AND json_extract(c.value,'$.function.name')=?2
+             )
+             SELECT r.seq,r.body,q.call FROM messages r
+             JOIN requests q ON q.call_id=json_extract(r.body,'$.tool_call_id') AND q.seq<r.seq
+             JOIN tool_runs t ON t.session_id=r.session_id AND t.call_id=q.call_id
+                AND t.state='finished'
+             WHERE r.session_id=?1 AND r.active=1 AND r.seq>?3
                 AND json_extract(r.body,'$.role')='tool'
-                AND json_extract(c.value,'$.function.name')='shell'
-                AND (?3 IS NULL OR t.call_id=?3)
-             ORDER BY r.seq DESC LIMIT ?4",
+                AND (?4 IS NULL OR q.call_id=?4)
+             ORDER BY r.seq DESC LIMIT ?5",
         )?;
-        let rows = stmt.query_map(params![session, after, call_id, limit.min(64)], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut runs = rows
+        let rows = stmt.query_map(
+            params![session, tool, after, call_id, limit.min(MEMORY_QUERY_ROWS)],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut exchanges = rows
             .map(|row| {
                 let (seq, result, call) = row?;
                 Ok((
@@ -109,8 +106,8 @@ impl Store {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        runs.reverse();
-        Ok(runs)
+        exchanges.reverse();
+        Ok(exchanges)
     }
     /// Select active user messages after `after` in chronological order for
     /// capturing explicit user corrections and persistent preferences.
@@ -126,7 +123,7 @@ impl Store {
                AND json_extract(body,'$.role')='user'
              ORDER BY seq DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![session, after, limit.min(64)], |r| {
+        let rows = stmt.query_map(params![session, after, limit.min(MEMORY_QUERY_ROWS)], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
         let mut messages = rows
@@ -150,7 +147,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<(i64, Message)>> {
         let mut stmt=self.conn.prepare("SELECT seq,body FROM messages WHERE session_id=?1 AND active=1 AND seq>?2 ORDER BY seq DESC LIMIT ?3")?;
-        let rows = stmt.query_map(params![session, after, limit.min(64)], |r| {
+        let rows = stmt.query_map(params![session, after, limit.min(MEMORY_QUERY_ROWS)], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
         let mut result = rows
