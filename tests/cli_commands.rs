@@ -261,6 +261,118 @@ async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
 }
 
 #[tokio::test]
+async fn no_command_prints_a_profiles_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    let local = config.profiles.get_mut("local").unwrap();
+    local.base_url = "http://127.0.0.1:9/v1".into();
+    local.api_key = Some(Secret::Literal("sk-stored-secret".into()));
+    local
+        .headers
+        .insert("X-Org".into(), Secret::Literal("org-stored-secret".into()));
+    local
+        .env_headers
+        .insert("X-Team".into(), "BUILDER_TEST_TEAM_VAR".into());
+    local.transport.proxy_url = Some("http://proxyuser:proxy-stored-secret@127.0.0.1:9".into());
+    config.save(home.path()).unwrap();
+
+    let with_flags = |command: &[&'static str]| -> Vec<&'static str> {
+        let mut args = vec![
+            "--set",
+            "headers.X-Extra=flag-header-secret",
+            "--set",
+            "env_headers.X-Flag=BUILDER_TEST_FLAG_VAR",
+        ];
+        args.extend_from_slice(command);
+        args
+    };
+    let mut printed = String::new();
+    for args in [
+        vec!["config", "show"],
+        with_flags(&["config", "show", "--effective"]),
+        with_flags(&["config", "validate"]),
+        // Every probe of the unreachable endpoint fails, and its error is shown too.
+        with_flags(&["doctor"]),
+        with_flags(&["models"]),
+    ] {
+        let output = builder(home.path(), workspace.path(), &args).await;
+        printed.push_str(&stdout(&output));
+        printed.push_str(&stderr(&output));
+    }
+    for secret in [
+        "sk-stored-secret",
+        "org-stored-secret",
+        "proxy-stored-secret",
+        "proxyuser",
+        "flag-header-secret",
+    ] {
+        assert!(!printed.contains(secret), "{secret} printed in {printed}");
+    }
+    // Variable names are not credentials, and are what tells the user where one comes from.
+    assert!(printed.contains("BUILDER_TEST_TEAM_VAR"), "{printed}");
+    assert!(printed.contains("BUILDER_TEST_FLAG_VAR"), "{printed}");
+}
+
+#[tokio::test]
+async fn model_flag_follows_the_grammar_across_profiles_aliases_and_slashed_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.profiles.get_mut("local").unwrap().model = "qwen".into();
+    config.profiles.insert(
+        "anthropic".into(),
+        Profile {
+            base_url: "https://api.anthropic.example/v1".into(),
+            model: "claude-home".into(),
+            ..Profile::default()
+        },
+    );
+    config
+        .aliases
+        .insert("deep".into(), "anthropic/claude-deep".into());
+    config.save(home.path()).unwrap();
+
+    let effective = |model: &str| {
+        let home = home.path().to_owned();
+        let workspace = workspace.path().to_owned();
+        let model = model.to_owned();
+        async move {
+            let output = builder(
+                &home,
+                &workspace,
+                &["--model", &model, "config", "show", "--effective"],
+            )
+            .await;
+            ok(&output)
+        }
+    };
+    // A configured profile before the slash selects it.
+    let text = effective("anthropic/claude-x").await;
+    assert!(
+        text.contains("Effective profile 'anthropic'") && text.contains("claude-x"),
+        "{text}"
+    );
+    // So does an alias to one.
+    let text = effective("deep").await;
+    assert!(
+        text.contains("Effective profile 'anthropic'") && text.contains("claude-deep"),
+        "{text}"
+    );
+    // A prefix that is no profile is part of the id, on the current profile.
+    let text = effective("meta-llama/llama-3").await;
+    assert!(
+        text.contains("Effective profile 'local'") && text.contains("meta-llama/llama-3"),
+        "{text}"
+    );
+    // A known id on the current profile wins over reading its slash as a profile.
+    config.profiles.get_mut("local").unwrap().model = "anthropic/odd".into();
+    config.save(home.path()).unwrap();
+    let text = effective("anthropic/odd").await;
+    assert!(text.contains("Effective profile 'local'"), "{text}");
+}
+
+#[tokio::test]
 async fn doctor_fails_on_required_tool_probes_and_warns_about_an_unadvertised_model() {
     let server = serve(
         Tools::Prose,

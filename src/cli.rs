@@ -278,16 +278,15 @@ impl Cli {
     }
 
     /// Build validated runtime profile overrides from CLI flags
-    /// (`--pipeline`, `--set`, `--base-url`, `--model`, `--effort`).
+    /// (`--pipeline`, `--set`, `--base-url`, `--effort`). `--model` is not
+    /// among them: its text is resolved against the config first (see
+    /// `commands::config::open_selected_stack`).
     pub fn profile_overrides(&self) -> anyhow::Result<builder_core::config::ProfileOverrides> {
         let mut overrides = builder_core::config::ProfileOverrides::default();
         overrides.apply_pipeline_assignments(&self.pipeline)?;
         overrides.apply_assignments(&self.set)?;
         if let Some(url) = &self.base_url {
             overrides.set_base_url(url)?;
-        }
-        if let Some(model) = &self.model {
-            overrides.set_model(model)?;
         }
         if let Some(effort) = self.effort {
             overrides.parse_and_apply(&format!("reasoning_effort={effort}"))?;
