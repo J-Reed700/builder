@@ -6,6 +6,7 @@ mod model_settings;
 pub mod overrides;
 pub mod pipeline;
 pub mod presets;
+pub mod trust;
 mod validate;
 pub use layers::{
     PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, Source, Stack, load_project,
@@ -17,6 +18,7 @@ pub use overrides::{
 };
 pub use pipeline::PipelineSettings;
 pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile, find_preset};
+pub use trust::{TrustChange, TrustState, TrustedWorkspace};
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
 pub use secret::Secret;
@@ -1000,12 +1002,12 @@ pub struct Config {
     pub permissions: PermissionsConfig,
     #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
     pub sandbox: SandboxConfig,
-    /// Canonical workspace roots whose `.builder/hooks.toml` and
-    /// `.builder/mcp.json` Builder may honor. Both files run commands, so a
-    /// cloned repository's copies are ignored until the user lists it here.
-    /// Only this user-global file can grant trust.
+    /// Workspaces whose gated files (see [`trust::gated_files`]) Builder may
+    /// honor: hooks and MCP servers run commands, and project settings choose
+    /// a profile, so a cloned repository's copies are ignored until the user
+    /// lists it here. Only this user-global file can grant trust.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_workspaces: Vec<PathBuf>,
+    pub trusted_workspaces: Vec<TrustedWorkspace>,
     pub default_profile: String,
     pub profiles: BTreeMap<String, Profile>,
     /// Short names for models: `fast = "openai/gpt-4.1-mini"`. The target is
@@ -1338,7 +1340,10 @@ roles = ["chat"]
             "trusted_workspaces = [\"/work/repo\"]\ndefault_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n",
         )
         .unwrap();
-        assert_eq!(parsed.trusted_workspaces, [PathBuf::from("/work/repo")]);
+        assert_eq!(
+            parsed.trusted_workspaces,
+            [TrustedWorkspace::Path("/work/repo".into())]
+        );
         assert!(
             toml::to_string_pretty(&parsed)
                 .unwrap()

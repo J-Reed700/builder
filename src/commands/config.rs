@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use builder::ui;
 use builder_core::config::{
     self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Profile, ProfileOverrides,
-    Resolved, Stack, load_project,
+    Resolved, Stack, load_project, trust,
 };
 use std::path::Path;
 
@@ -11,7 +11,7 @@ use std::path::Path;
 /// when the workspace is trusted, its project settings. `requested` is an
 /// explicit profile choice (`--profile`, or the profile a saved session used).
 ///
-/// Trust is the one check hooks and MCP servers use (`builder_tools::trust`),
+/// Trust is the one check hooks and MCP servers use (`config::trust`),
 /// decided from the user's config alone. The second value is the notice for
 /// project files an untrusted workspace has, which `Workspace::notices` also
 /// reports, so a caller that opens the workspace afterwards can drop it.
@@ -23,11 +23,12 @@ pub(crate) fn open_stack(
     let root = workspace
         .canonicalize()
         .context("Workspace does not exist")?;
-    if builder_tools::trust::is_trusted(&root, &config.trusted_workspaces) {
+    let state = trust::trust_state(&root, &config.trusted_workspaces);
+    if state.is_trusted() {
         let project = load_project(&root)?;
         Ok((Stack::open(config, &project, requested)?, None))
     } else {
-        let notice = builder_tools::trust::untrusted_notice(&root);
+        let notice = trust::untrusted_notice(&root, state);
         Ok((Stack::open(config, &[], requested)?, notice))
     }
 }

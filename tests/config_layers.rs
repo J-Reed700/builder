@@ -72,7 +72,9 @@ impl Env {
 
     fn trust_workspace(&self) {
         let mut config = Config::load(self.home.path()).unwrap();
-        config.trusted_workspaces = vec![self.workspace.path().canonicalize().unwrap()];
+        config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+            self.workspace.path().canonicalize().unwrap(),
+        )];
         config.save(self.home.path()).unwrap();
     }
 
@@ -126,7 +128,7 @@ fn an_untrusted_workspace_has_no_project_layer_and_says_what_it_ignored() {
     ] {
         assert!(err.contains(file), "{file} missing from: {err}");
     }
-    assert!(err.contains("trusted_workspaces"), "{err}");
+    assert!(err.contains("builder trust"), "{err}");
 }
 
 #[test]

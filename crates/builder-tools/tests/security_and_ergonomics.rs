@@ -1,6 +1,7 @@
 //! End-to-end integration tests for Wave 1–3 security hardening, frontier
 //! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
 
+use builder_core::config::{TrustedWorkspace, trust};
 use builder_tools::{Action, LineEdit, Risk, SandboxPolicy, Workspace, definitions, env, redact};
 
 #[tokio::test]
@@ -599,17 +600,20 @@ fn write_hooks(dir: &std::path::Path, source: &str) -> Workspace {
     trusted_workspace(dir)
 }
 
+/// The trust entry `builder trust` would write for `dir` as it is now.
+#[cfg(unix)]
+fn pinned(dir: &std::path::Path) -> TrustedWorkspace {
+    TrustedWorkspace::Pinned {
+        path: dir.to_owned(),
+        fingerprint: trust::fingerprint(dir),
+    }
+}
+
 /// A workspace trusted to run its own `.builder/hooks.toml`, with no user
 /// configuration directory to load.
 #[cfg(unix)]
 fn trusted_workspace(dir: &std::path::Path) -> Workspace {
-    Workspace::open(
-        dir,
-        &[dir.to_owned()],
-        &no_user_config(),
-        &Default::default(),
-    )
-    .unwrap()
+    Workspace::open(dir, &[pinned(dir)], &no_user_config(), &Default::default()).unwrap()
 }
 
 #[cfg(unix)]
@@ -744,7 +748,7 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
     let notices = untrusted.notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains(".builder/hooks.toml"), "{notices:?}");
-    assert!(notices[0].contains("trusted_workspaces"), "{notices:?}");
+    assert!(notices[0].contains("builder trust"), "{notices:?}");
     untrusted
         .execute(&Action::WriteFile {
             path: "secrets/a.txt".into(),
@@ -752,6 +756,33 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
         })
         .await
         .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hooks_file_edited_after_it_was_trusted_is_ignored_with_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    write_hooks(dir.path(), GUARD_SECRETS);
+    let entry = pinned(dir.path());
+    let open = || {
+        Workspace::open(
+            dir.path(),
+            std::slice::from_ref(&entry),
+            &no_user_config(),
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    assert!(open().config_trusted());
+    std::fs::write(dir.path().join(".builder/hooks.toml"), "# edited\n").unwrap();
+    let edited = open();
+    assert!(!edited.config_trusted());
+    assert!(edited.hooks().is_empty());
+    let notices = edited.notices();
+    assert!(
+        notices[0].contains("changed since you trusted it"),
+        "{notices:?}"
+    );
 }
 
 #[cfg(unix)]

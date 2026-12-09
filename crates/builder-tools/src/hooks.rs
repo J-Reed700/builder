@@ -2,7 +2,7 @@
 //!
 //! Loads optional hook definitions from `hooks.toml` in Builder's user
 //! configuration directory (`~/.config/builder` by default) and, for
-//! a trusted workspace only (see [`crate::trust`]), `<workspace>/.builder/hooks.toml`.
+//! a trusted workspace only (see [`builder_core::config::trust`]), `<workspace>/.builder/hooks.toml`.
 //! Absent files are skipped so default execution is a zero-overhead no-op. A
 //! configured file that cannot be read, parsed, or validated fails closed: every
 //! tool call is blocked with the reason until it is fixed.
@@ -23,8 +23,9 @@
 //! Hook output is untrusted text bound for the model, so it is redacted before
 //! it leaves this module.
 
-use crate::{env, redact, text::truncate_bytes, trust::WORKSPACE_HOOKS_FILE};
+use crate::{env, redact, text::truncate_bytes};
 use anyhow::{Context, Result, ensure};
+use builder_core::config::trust::HOOKS_FILE as WORKSPACE_HOOKS_FILE;
 use globset::Glob;
 use serde::Deserialize;
 use serde_json::{Value, json};
