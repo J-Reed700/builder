@@ -91,10 +91,27 @@ enum Group {
     CompletionStop,
 }
 
+/// What an override describes, which decides where it may be applied beyond
+/// the profile it was given for. Every [`FieldSpec`] declares one, so a new key
+/// has to be placed deliberately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// One particular model or server: the model, its endpoint, wire protocol
+    /// and window, the capabilities of that server, and the sampling and
+    /// request fields tuned for that model. Applied to another profile it
+    /// would send that profile's requests to the wrong server (with the wrong
+    /// credentials), or with settings the model never saw.
+    Endpoint,
+    /// How the host drives any model: streaming, tools, compaction, timeouts
+    /// and retries. Safe for every profile.
+    Host,
+}
+
 struct FieldSpec {
     key: &'static str,
     alias: Option<&'static str>,
     description: &'static str,
+    scope: Scope,
     group: Group,
     parse_into: fn(&mut ProfilePatch, &str) -> Result<OverrideAction>,
     unset: Option<fn(&mut ProfilePatch)>,
@@ -106,14 +123,15 @@ struct FieldSpec {
 }
 
 macro_rules! scalar_spec {
-    ($key:literal, $desc:literal, $f:ident, $parse:expr) => {
-        scalar_spec!($key, $desc, $f, $parse, ToString::to_string)
+    ($key:literal, $scope:ident, $desc:literal, $f:ident, $parse:expr) => {
+        scalar_spec!($key, $scope, $desc, $f, $parse, ToString::to_string)
     };
-    ($key:literal, $desc:literal, $f:ident, $parse:expr, $fmt:expr) => {
+    ($key:literal, $scope:ident, $desc:literal, $f:ident, $parse:expr, $fmt:expr) => {
         FieldSpec {
             key: $key,
             alias: None,
             description: $desc,
+            scope: Scope::$scope,
             group: Group::Scalar,
             parse_into: |patch, raw| {
                 let val = ($parse)($key, raw)?;
@@ -141,11 +159,12 @@ macro_rules! scalar_spec {
 }
 
 macro_rules! completion_spec {
-    ($key:literal, $alias:literal, $desc:literal, $f:ident, $parse:expr) => {
+    ($key:literal, $alias:literal, $scope:ident, $desc:literal, $f:ident, $parse:expr) => {
         FieldSpec {
             key: $key,
             alias: Some($alias),
             description: $desc,
+            scope: Scope::$scope,
             group: Group::CompletionNumeric,
             parse_into: |patch, raw| {
                 if is_clear_sampling_token(raw) {
@@ -185,31 +204,32 @@ macro_rules! completion_spec {
 
 #[rustfmt::skip]
 const FIELD_SPECS: &[FieldSpec] = &[
-    scalar_spec!("model", "Model identifier or alias for requests", model, parse_required_string),
-    scalar_spec!("base_url", "Endpoint base HTTP(S) URL", base_url, parse_required_string),
-    scalar_spec!("api", "Wire protocol: openai or anthropic", api, parse_api, format_api),
-    scalar_spec!("stream", "Stream responses via SSE (true or false)", stream, parse_bool),
-    scalar_spec!("stream_usage", "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
-    scalar_spec!("tools", "Send workspace tool schemas (true or false)", tools, parse_bool),
-    scalar_spec!("context_tokens", "Per-request context window token limit", context_tokens, parse_int::<usize>),
-    scalar_spec!("max_output_tokens", "Reserved output token budget", max_output_tokens, parse_int::<usize>),
-    scalar_spec!("auto_compact", "Automatically compact history near threshold (true or false)", auto_compact, parse_bool),
-    scalar_spec!("compact_at_percent", "Auto-compaction trigger threshold (50..=90)", compact_at_percent, parse_int::<u8>),
-    scalar_spec!("max_attempts", "Maximum request attempts on transient errors (1..=20)", max_attempts, parse_int::<u32>),
-    scalar_spec!("connect_timeout_secs", "HTTP connect timeout in seconds", connect_timeout_secs, parse_int::<u64>),
-    scalar_spec!("idle_timeout_secs", "HTTP stream/read idle timeout in seconds", idle_timeout_secs, parse_int::<u64>),
-    scalar_spec!("request_timeout_secs", "Total HTTP request timeout in seconds", request_timeout_secs, parse_int::<u64>),
-    scalar_spec!("reasoning_history", "Include prior assistant reasoning in prompts: send or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
-    completion_spec!("completion.temperature", "temperature", "Sampling temperature (0.0..=2.0, or auto/unset/none; alias: temperature)", temperature, parse_finite_f64),
-    completion_spec!("completion.top_p", "top_p", "Nucleus sampling top_p (0.0..=1.0, or auto/unset/none; alias: top_p)", top_p, parse_finite_f64),
-    completion_spec!("completion.top_k", "top_k", "Top-K sampling integer (or auto/unset/none; alias: top_k)", top_k, parse_int::<u32>),
-    completion_spec!("completion.min_p", "min_p", "Min-P sampling threshold (0.0..=1.0, or auto/unset/none; alias: min_p)", min_p, parse_finite_f64),
-    completion_spec!("completion.presence_penalty", "presence_penalty", "Presence penalty (-2.0..=2.0, or auto/unset/none; alias: presence_penalty)", presence_penalty, parse_finite_f64),
-    completion_spec!("completion.frequency_penalty", "frequency_penalty", "Frequency penalty (-2.0..=2.0, or auto/unset/none; alias: frequency_penalty)", frequency_penalty, parse_finite_f64),
+    scalar_spec!("model", Endpoint, "Model identifier or alias for requests", model, parse_required_string),
+    scalar_spec!("base_url", Endpoint, "Endpoint base HTTP(S) URL", base_url, parse_required_string),
+    scalar_spec!("api", Endpoint, "Wire protocol: openai or anthropic", api, parse_api, format_api),
+    scalar_spec!("stream", Host, "Stream responses via SSE (true or false)", stream, parse_bool),
+    scalar_spec!("stream_usage", Endpoint, "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
+    scalar_spec!("tools", Host, "Send workspace tool schemas (true or false)", tools, parse_bool),
+    scalar_spec!("context_tokens", Endpoint, "Per-request context window token limit", context_tokens, parse_int::<usize>),
+    scalar_spec!("max_output_tokens", Endpoint, "Reserved output token budget", max_output_tokens, parse_int::<usize>),
+    scalar_spec!("auto_compact", Host, "Automatically compact history near threshold (true or false)", auto_compact, parse_bool),
+    scalar_spec!("compact_at_percent", Host, "Auto-compaction trigger threshold (50..=90)", compact_at_percent, parse_int::<u8>),
+    scalar_spec!("max_attempts", Host, "Maximum request attempts on transient errors (1..=20)", max_attempts, parse_int::<u32>),
+    scalar_spec!("connect_timeout_secs", Host, "HTTP connect timeout in seconds", connect_timeout_secs, parse_int::<u64>),
+    scalar_spec!("idle_timeout_secs", Host, "HTTP stream/read idle timeout in seconds", idle_timeout_secs, parse_int::<u64>),
+    scalar_spec!("request_timeout_secs", Host, "Total HTTP request timeout in seconds", request_timeout_secs, parse_int::<u64>),
+    scalar_spec!("reasoning_history", Endpoint, "Include prior assistant reasoning in prompts: send or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
+    completion_spec!("completion.temperature", "temperature", Endpoint, "Sampling temperature (0.0..=2.0, or auto/unset/none; alias: temperature)", temperature, parse_finite_f64),
+    completion_spec!("completion.top_p", "top_p", Endpoint, "Nucleus sampling top_p (0.0..=1.0, or auto/unset/none; alias: top_p)", top_p, parse_finite_f64),
+    completion_spec!("completion.top_k", "top_k", Endpoint, "Top-K sampling integer (or auto/unset/none; alias: top_k)", top_k, parse_int::<u32>),
+    completion_spec!("completion.min_p", "min_p", Endpoint, "Min-P sampling threshold (0.0..=1.0, or auto/unset/none; alias: min_p)", min_p, parse_finite_f64),
+    completion_spec!("completion.presence_penalty", "presence_penalty", Endpoint, "Presence penalty (-2.0..=2.0, or auto/unset/none; alias: presence_penalty)", presence_penalty, parse_finite_f64),
+    completion_spec!("completion.frequency_penalty", "frequency_penalty", Endpoint, "Frequency penalty (-2.0..=2.0, or auto/unset/none; alias: frequency_penalty)", frequency_penalty, parse_finite_f64),
     FieldSpec {
         key: "completion.stop",
         alias: Some("stop"),
         description: "Stop sequences as CSV or JSON string array (or auto/unset/none; alias: stop)",
+        scope: Scope::Endpoint,
         group: Group::CompletionStop,
         parse_into: parse_stop_into,
         unset: Some(|patch| patch.stop = Some(FieldPatch::Unset)),
@@ -421,6 +441,24 @@ impl ProfileOverrides {
     }
     pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> {
         describe_profile_setting(profile, key)
+    }
+    /// Whether `key` describes one particular model or server (see [`Scope`]),
+    /// so it must not reach a profile on another endpoint. Request-body fields
+    /// are model-specific; `pipeline.*` settings and the host-driving specs are
+    /// not. A key that names nothing known is treated as bound.
+    pub fn is_endpoint_bound(key: &str) -> bool {
+        let Ok(canonical) = canonicalize_key(key) else {
+            return true;
+        };
+        match canonical.split_once('.') {
+            Some(("extra_body", _)) => true,
+            Some(("pipeline", _)) => false,
+            _ => match canonical.as_str() {
+                "completion" | "extra_body" => true,
+                "pipeline" => false,
+                _ => find_spec(&canonical).is_none_or(|spec| spec.scope == Scope::Endpoint),
+            },
+        }
     }
     /// Rebuild overrides persisted as wire JSON on top of `base`. This is the
     /// only way saved overrides are read back, and it never depends on the
@@ -1350,6 +1388,51 @@ mod tests {
         let (restored, dropped) = ProfileOverrides::restore(stored, &profile).unwrap();
         assert!(restored.is_empty());
         assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    #[test]
+    fn every_key_declares_whether_it_is_bound_to_an_endpoint() {
+        // A new `FieldSpec` fails this test until its scope is decided here.
+        let decided: &[(&str, bool)] = &[
+            ("model", true),
+            ("base_url", true),
+            ("api", true),
+            ("stream", false),
+            ("stream_usage", true),
+            ("tools", false),
+            ("context_tokens", true),
+            ("max_output_tokens", true),
+            ("auto_compact", false),
+            ("compact_at_percent", false),
+            ("max_attempts", false),
+            ("connect_timeout_secs", false),
+            ("idle_timeout_secs", false),
+            ("request_timeout_secs", false),
+            ("reasoning_history", true),
+            ("completion.temperature", true),
+            ("completion.top_p", true),
+            ("completion.top_k", true),
+            ("completion.min_p", true),
+            ("completion.presence_penalty", true),
+            ("completion.frequency_penalty", true),
+            ("completion.stop", true),
+        ];
+        let mut specs: Vec<&str> = FIELD_SPECS.iter().map(|s| s.key).collect();
+        let mut listed: Vec<&str> = decided.iter().map(|(key, _)| *key).collect();
+        specs.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(specs, listed);
+        for (key, bound) in decided {
+            assert_eq!(ProfileOverrides::is_endpoint_bound(key), *bound, "{key}");
+        }
+        // Aliases and the group shortcut resolve to their spec.
+        assert!(ProfileOverrides::is_endpoint_bound("temperature"));
+        assert!(ProfileOverrides::is_endpoint_bound("completion"));
+        assert!(ProfileOverrides::is_endpoint_bound("extra_body.custom"));
+        assert!(ProfileOverrides::is_endpoint_bound("reasoning_effort"));
+        assert!(!ProfileOverrides::is_endpoint_bound("pipeline.enabled"));
+        // Unknown keys are not applied to other profiles.
+        assert!(ProfileOverrides::is_endpoint_bound("no_such_setting"));
     }
 
     /// Entries that are valid only together must survive in either key order.
