@@ -70,11 +70,13 @@ struct TransportConfig {
     connect_timeout_secs: u64,
     idle_timeout_secs: u64,
     request_timeout_secs: u64,
-    auth_digest: String,
 }
 
 impl TransportConfig {
-    fn from_profile(profile: &Profile) -> Result<Self> {
+    /// The request headers and protocol `profile` produces, with every
+    /// credential resolved: custom header secrets, the API key, its env var,
+    /// and any protocol fallback variables.
+    fn resolve_auth(profile: &Profile) -> Result<(HeaderMap, Protocol)> {
         let mut headers = HeaderMap::new();
         for (name, secret) in &profile.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
@@ -90,13 +92,17 @@ impl TransportConfig {
             headers.insert(name, value);
         }
         let protocol = Protocol::connect(profile, &mut headers)?;
+        Ok((headers, protocol))
+    }
+
+    fn from_profile(profile: &Profile) -> Result<Self> {
+        let (headers, protocol) = Self::resolve_auth(profile)?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(profile.connect_timeout_secs))
             .read_timeout(Duration::from_secs(profile.idle_timeout_secs))
             .timeout(Duration::from_secs(profile.request_timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let auth_digest = Self::compute_auth_digest(profile)?;
         Ok(Self {
             client,
             api: profile.api,
@@ -106,26 +112,23 @@ impl TransportConfig {
             connect_timeout_secs: profile.connect_timeout_secs,
             idle_timeout_secs: profile.idle_timeout_secs,
             request_timeout_secs: profile.request_timeout_secs,
-            auth_digest,
         })
     }
 
-    fn compute_auth_digest(profile: &Profile) -> Result<String> {
-        let bytes =
-            serde_json::to_vec(&(&profile.api_key, &profile.api_key_env, &profile.headers))?;
-        Ok(builder_core::memory::digest(&bytes))
-    }
-
+    /// Whether `profile` yields the same transport. Credentials are compared
+    /// by their resolved values, held in memory only, so a rotated env var or
+    /// token file forces a rebuild even though the profile text is unchanged.
     fn is_compatible_with(&self, profile: &Profile) -> bool {
-        let auth_matches = Self::compute_auth_digest(profile)
-            .map(|digest| digest == self.auth_digest)
-            .unwrap_or(false);
+        let Ok((headers, protocol)) = Self::resolve_auth(profile) else {
+            return false;
+        };
         self.api == profile.api
             && self.base_url == profile.base_url
             && self.connect_timeout_secs == profile.connect_timeout_secs
             && self.idle_timeout_secs == profile.idle_timeout_secs
             && self.request_timeout_secs == profile.request_timeout_secs
-            && auth_matches
+            && self.protocol == protocol
+            && self.headers == headers
     }
 
     fn endpoint(&self, suffix: &str) -> String {
