@@ -618,6 +618,7 @@ impl<P: Provider> Agent<P> {
         store.interrupt_turn(&self.session, Some(CONCLUDE))?;
         let messages = store.messages(&self.session)?;
         let runtime = SessionRuntimeConfig::from_profile(&self.profile);
+        let context_tokens = self.effective_context().await;
         // The report is a new response, even after a run that stopped on a
         // retried one.
         allowance.next_response();
@@ -648,7 +649,7 @@ impl<P: Provider> Agent<P> {
                     if error.is::<builder_provider::OutputLimit>()
                         && allowance
                             .grow(
-                                self.profile.context_tokens.saturating_sub(
+                                context_tokens.saturating_sub(
                                     self.tool_free_tokens(store, &messages)
                                         .saturating_add(CONTEXT_HEADROOM),
                                 ),

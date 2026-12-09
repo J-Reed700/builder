@@ -241,7 +241,8 @@ impl<P: Provider> Agent<P> {
                     threshold,
                     context_tokens: effective_context_tokens,
                 });
-                self.compact(store, emit).await?;
+                self.checkpoint_context(store, emit, effective_context_tokens)
+                    .await?;
                 messages = store.messages(&self.session)?;
             }
         }

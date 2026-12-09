@@ -14,6 +14,7 @@ pub mod subagent;
 pub mod undo;
 pub mod worktree;
 
+use allowance::fit_output;
 use anyhow::{Result, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
@@ -128,24 +129,38 @@ pub struct ContextFit {
 const MIN_PROBED_CONTEXT: usize = 4096;
 
 impl<P: Provider> Agent<P> {
-    /// Lower the profile's context window to what the server reports, when
-    /// the server reports one and it is smaller. The configured value stays
-    /// the ceiling: a probe never raises it, so a deliberately short window
-    /// (kept short for speed) is respected, and an unreachable or silent
-    /// server changes nothing. Call once before the first run; subagents
-    /// clone the fitted profile.
-    pub async fn fit_context(&mut self) -> Option<ContextFit> {
-        let server = self.provider.context_capacity().await?;
+    /// The context window a request may use now: the configured
+    /// `context_tokens`, lowered to what the server reports when that is
+    /// smaller and plausible. The configured value stays the ceiling, so a
+    /// probe never raises it, a deliberately short window is respected, and an
+    /// unreachable or silent server changes nothing.
+    ///
+    /// This is the one place the server is asked. A run resolves it every
+    /// round, since a model swapped behind a gate may have a different window,
+    /// and hands the answer to everything that sizes that round's request;
+    /// compaction and a subagent's report resolve it on entry.
+    pub(super) async fn effective_context(&self) -> usize {
         let configured = self.profile.context_tokens;
-        if server < MIN_PROBED_CONTEXT || server >= configured {
+        match self.provider.context_capacity().await {
+            Some(server) if (MIN_PROBED_CONTEXT..configured).contains(&server) => server,
+            _ => configured,
+        }
+    }
+
+    /// Lower the profile's context window to what the server reports, when
+    /// the server reports one and it is smaller (see
+    /// [`Self::effective_context`]). Call once before the first run;
+    /// subagents clone the fitted profile.
+    pub async fn fit_context(&mut self) -> Option<ContextFit> {
+        let configured = self.profile.context_tokens;
+        let server = self.effective_context().await;
+        if server >= configured {
             return None;
         }
         self.profile.context_tokens = server;
-        let mut max_output_tokens = None;
-        if server.saturating_sub(self.profile.max_output_tokens) <= 1024 {
-            self.profile.max_output_tokens = server / 4;
-            max_output_tokens = Some(self.profile.max_output_tokens);
-        }
+        let fitted = fit_output(server, self.profile.max_output_tokens);
+        let max_output_tokens = (fitted != self.profile.max_output_tokens).then_some(fitted);
+        self.profile.max_output_tokens = fitted;
         self.provider
             .sync_runtime(&SessionRuntimeConfig::from_profile(&self.profile));
         Some(ContextFit {
