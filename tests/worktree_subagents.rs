@@ -27,6 +27,8 @@ struct WorktreeRouter {
     children: Mutex<HashMap<String, Vec<Message>>>,
     requests: Mutex<Vec<RecordedRequest>>,
     switches: Mutex<Vec<String>>,
+    /// Ordered log of child requests, their replies and model switches.
+    events: Mutex<Vec<String>>,
     switch_returns_true: bool,
 }
 
@@ -42,6 +44,7 @@ impl WorktreeRouter {
             ),
             requests: Mutex::new(Vec::new()),
             switches: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
             switch_returns_true: false,
         }
     }
@@ -64,11 +67,16 @@ impl WorktreeRouter {
     fn switches(&self) -> Vec<String> {
         self.switches.lock().unwrap().clone()
     }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
 }
 
 impl Provider for WorktreeRouter {
     async fn switch_model(&self, model: &str) -> anyhow::Result<bool> {
         self.switches.lock().unwrap().push(model.to_owned());
+        self.events.lock().unwrap().push(format!("switch:{model}"));
         Ok(self.switch_returns_true)
     }
 
@@ -99,6 +107,10 @@ impl Provider for WorktreeRouter {
             tools: tools.to_vec(),
         });
         if is_child {
+            self.events.lock().unwrap().push(format!("req:{prompt}"));
+            // Let concurrent children interleave.
+            tokio::task::yield_now().await;
+            self.events.lock().unwrap().push(format!("reply:{prompt}"));
             let mut children = self.children.lock().unwrap();
             let script = children
                 .get_mut(&prompt)
@@ -503,8 +515,12 @@ async fn worktree_apply_patch_refuses_drifted_parent_and_still_cleans_up() {
         .tool_result(&f.session, "wt-drift")
         .unwrap()
         .unwrap();
-    assert!(result.contains("ERROR:"), "{result}");
+    // The refusal keeps the child's work: its report, changed files and diff.
+    assert!(result.contains("Edited in worktree."), "{result}");
     assert!(result.contains("parent drifted"), "{result}");
+    assert!(result.contains("Nothing was applied"), "{result}");
+    assert!(result.contains("+    42"), "the diff is kept: {result}");
+    assert!(result.contains("extra.txt"), "{result}");
     assert_eq!(
         f.store.tool_outcomes(&f.session).unwrap()["wt-drift"],
         ToolOutcome::Failed
@@ -843,7 +859,13 @@ fn apply_to_parent_refuses_sensitive_paths_atomically() {
         }
         fs::write(&target, "SECRET=top-secret\n").unwrap();
 
-        let err = wt.apply_to_parent().unwrap_err().to_string();
+        let workspace = Workspace::new(repo.path()).unwrap();
+        let outcome = wt.apply_to_parent(&workspace);
+        let err = outcome
+            .error
+            .expect("sensitive path must be refused")
+            .to_string();
+        assert!(outcome.applied.is_empty() && outcome.checkpoints.is_empty());
         assert!(
             err.contains("unsafe worktree path") && err.contains("secret/credential"),
             "expected sensitive path refusal for {sensitive}, got: {err}"
@@ -875,7 +897,12 @@ fn apply_to_parent_refuses_parent_symlink_directory_and_target() {
     fs::create_dir_all(wt.path().join("linked_dir")).unwrap();
     fs::write(wt.path().join("linked_dir/pwned.txt"), "escaped!\n").unwrap();
 
-    let err = wt.apply_to_parent().unwrap_err().to_string();
+    let workspace = Workspace::new(repo.path()).unwrap();
+    let err = wt
+        .apply_to_parent(&workspace)
+        .error
+        .expect("symlink must be refused")
+        .to_string();
     assert!(
         err.contains("symlink"),
         "expected symlink refusal, got: {err}"
@@ -1016,4 +1043,297 @@ async fn undo_reverts_worktree_applied_modified_added_and_deleted_files() {
         "# Test Repo\n"
     );
     assert!(!f.root.path().join("created.txt").exists());
+}
+
+#[tokio::test]
+async fn a_subagent_that_switches_the_model_never_runs_beside_other_subagents() {
+    let mut f = Fixture::new_git();
+    let profile = Profile {
+        model: "parent-model".into(),
+        ..Profile::default()
+    };
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[
+                (
+                    "plain",
+                    "subagent",
+                    json!({"description": "plain", "prompt": "plain-task"}),
+                ),
+                (
+                    "switching",
+                    "subagent",
+                    json!({"description": "other model", "prompt": "switching-task", "model": "other-model"}),
+                ),
+            ]),
+            Message::text(Role::Assistant, "Both done."),
+        ],
+        vec![
+            ("plain-task", vec![Message::text(Role::Assistant, "plain report")]),
+            (
+                "switching-task",
+                vec![Message::text(Role::Assistant, "switched report")],
+            ),
+        ],
+    )
+    .with_active_switcher();
+
+    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    agent
+        .run(&mut f.store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    // Concurrent children would reach the model-switch before the plain
+    // child's reply; serialized, the plain child finishes first.
+    assert_eq!(
+        agent.provider.events(),
+        [
+            "req:plain-task",
+            "reply:plain-task",
+            "switch:other-model",
+            "req:switching-task",
+            "reply:switching-task",
+            "switch:parent-model",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_parent_model_is_restored_when_a_subagent_fails_before_it_starts() {
+    let mut f = Fixture::new_git();
+    // A subagent session cannot start another subagent, so `create_subagent`
+    // fails after the model has already been switched for the child.
+    let nested = f
+        .store
+        .create_subagent(&f.session, "seed", "nested", SYSTEM)
+        .unwrap();
+    f.store
+        .append(&nested, &Message::text(Role::User, "delegate"))
+        .unwrap();
+    f.session = nested;
+    let profile = Profile {
+        model: "parent-model".into(),
+        ..Profile::default()
+    };
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[(
+                "doomed",
+                "subagent",
+                json!({"description": "x", "prompt": "never runs", "model": "other-model"}),
+            )]),
+            Message::text(Role::Assistant, "It failed."),
+        ],
+        Vec::new(),
+    )
+    .with_active_switcher();
+
+    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    agent
+        .run(&mut f.store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    let result = f.store.tool_result(&f.session, "doomed").unwrap().unwrap();
+    assert!(result.contains("cannot start another subagent"), "{result}");
+    assert_eq!(
+        agent.provider.switches(),
+        ["other-model", "parent-model"],
+        "the early failure must still switch back"
+    );
+}
+
+#[tokio::test]
+async fn partial_apply_reports_applied_files_and_keeps_their_undo_records() {
+    use builder::agent::undo::UndoManager;
+
+    let mut f = Fixture::new_git();
+    let prompt = "Add a small file and an oversize file.";
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[(
+                "wt-partial",
+                "subagent",
+                json!({
+                    "description": "partial",
+                    "prompt": prompt,
+                    "isolation": "worktree",
+                    "apply_patch": true
+                }),
+            )]),
+            Message::text(Role::Assistant, "Handled."),
+        ],
+        vec![(
+            prompt,
+            vec![
+                calls(&[
+                    (
+                        "w1",
+                        "write_file",
+                        json!({"path": "a_small.txt", "content": "small\n"}),
+                    ),
+                    (
+                        "s1",
+                        "shell",
+                        json!({"command": "head -c 3145728 /dev/zero > z_big.bin"}),
+                    ),
+                ]),
+                Message::text(Role::Assistant, "Wrote both."),
+            ],
+        )],
+    );
+
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
+    agent
+        .run(&mut f.store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    let result = f
+        .store
+        .tool_result(&f.session, "wt-partial")
+        .unwrap()
+        .unwrap();
+    assert!(result.contains("Wrote both."), "{result}");
+    assert!(result.contains("PARTIAL"), "{result}");
+    assert!(result.contains("A a_small.txt"), "{result}");
+    assert!(result.contains("z_big.bin"), "{result}");
+    assert!(result.contains("+small"), "the diff is kept: {result}");
+    assert_eq!(
+        f.store.tool_outcomes(&f.session).unwrap()["wt-partial"],
+        ToolOutcome::Changed
+    );
+    assert!(f.root.path().join("a_small.txt").exists());
+    assert!(!f.root.path().join("z_big.bin").exists());
+
+    // The applied file is covered by /undo.
+    let undo = UndoManager::new(&agent.workspace)
+        .undo_turns(&mut f.store, &f.session, 1, true, false)
+        .unwrap();
+    assert_eq!(undo.files.deleted, vec!["a_small.txt"]);
+    assert!(!f.root.path().join("a_small.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cleanup_failure_after_apply_is_a_warning_and_keeps_the_checkpoints() {
+    use builder::agent::undo::UndoManager;
+    use std::os::unix::fs::PermissionsExt;
+
+    // A read-only directory the worktree cannot delete; root ignores that.
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let mut f = Fixture::new_git();
+    let prompt = "Add a file, then make the worktree undeletable.";
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[(
+                "wt-clean",
+                "subagent",
+                json!({
+                    "description": "cleanup",
+                    "prompt": prompt,
+                    "isolation": "worktree",
+                    "apply_patch": true
+                }),
+            )]),
+            Message::text(Role::Assistant, "Done."),
+        ],
+        vec![(
+            prompt,
+            vec![
+                calls(&[
+                    (
+                        "w1",
+                        "write_file",
+                        json!({"path": "kept.txt", "content": "kept\n"}),
+                    ),
+                    (
+                        "s1",
+                        "shell",
+                        json!({"command": "mkdir -p .builder/locked && touch .builder/locked/x && chmod 555 .builder/locked"}),
+                    ),
+                ]),
+                Message::text(Role::Assistant, "Finished."),
+            ],
+        )],
+    );
+
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
+    let run = agent.run(&mut f.store, &mut |_| {}, &mut |_| true).await;
+    // Let the temporary directory be removed whatever the assertions find.
+    let unlock = || {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(f.root.path().join(".builder"))
+            .status();
+        let _ = fs::set_permissions(
+            f.root.path().join(".builder/worktrees"),
+            fs::Permissions::from_mode(0o755),
+        );
+    };
+    let result = f
+        .store
+        .tool_result(&f.session, "wt-clean")
+        .unwrap()
+        .unwrap();
+    let outcome = f.store.tool_outcomes(&f.session).unwrap()["wt-clean"];
+    let undo =
+        UndoManager::new(&agent.workspace).undo_turns(&mut f.store, &f.session, 1, true, false);
+    unlock();
+    run.unwrap();
+
+    assert!(
+        result.contains("Warning: Worktree cleanup failed"),
+        "{result}"
+    );
+    assert!(result.contains("yes (1 files applied"), "{result}");
+    assert_eq!(outcome, ToolOutcome::Changed);
+    assert_eq!(undo.unwrap().files.deleted, vec!["kept.txt"]);
+}
+
+#[tokio::test]
+async fn an_unrecordable_checkpoint_is_reported_instead_of_swallowed() {
+    let mut f = Fixture::new_git();
+    // Make recording any checkpoint fail, as a full disk or locked journal would.
+    rusqlite::Connection::open(f._home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_checkpoint BEFORE INSERT ON turn_file_checkpoints
+             BEGIN SELECT RAISE(ABORT, 'journal is full'); END;",
+        )
+        .unwrap();
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[("r1", "read_file", json!({"path": "src/lib.rs"}))]),
+            calls(&[(
+                "e1",
+                "edit_file",
+                json!({"path": "src/lib.rs", "old": "41", "new": "42"}),
+            )]),
+            Message::text(Role::Assistant, "Edited."),
+        ],
+        Vec::new(),
+    );
+
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
+    agent
+        .run(&mut f.store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    assert!(
+        fs::read_to_string(f.root.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("42")
+    );
+    let result = f.store.tool_result(&f.session, "e1").unwrap().unwrap();
+    assert!(
+        result.contains("WARNING: /undo will not restore src/lib.rs")
+            && result.contains("journal is full"),
+        "{result}"
+    );
 }

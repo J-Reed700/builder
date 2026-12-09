@@ -236,6 +236,18 @@ impl<P: Provider> Agent<P> {
         }
     }
 
+    /// Whether a side-effect-free call may run beside others. A subagent that
+    /// switches the host model changes what every concurrent request talks to,
+    /// so it runs alone.
+    fn parallel_safe(&self, action: &Result<Action>) -> bool {
+        self.side_effect_free(action)
+            && !matches!(
+                action,
+                Ok(Action::Subagent { model, .. })
+                    if self.child_model_switch(model.as_deref()).is_some()
+            )
+    }
+
     /// Claim the next call, or a run of consecutive side-effect-free calls
     /// that execute together. Admission reads durable state; the first call
     /// keeps the original stop-and-explain semantics, and a later call that
@@ -256,8 +268,8 @@ impl<P: Provider> Agent<P> {
             let action = Action::from_call(call);
             let side_effect_free = self.side_effect_free(&action);
             if let Some(first) = admitted.first() {
-                let group_open = self.side_effect_free(&first.action)
-                    && side_effect_free
+                let group_open = self.parallel_safe(&first.action)
+                    && self.parallel_safe(&action)
                     && admitted.len() < self.profile.pipeline.parallel_tools
                     && no_progress + admitted.len() < max_no_progress_calls;
                 if !group_open {
@@ -440,7 +452,7 @@ impl<P: Provider> Agent<P> {
                 self.workspace.set_protected_backups(referenced);
             }
         }
-        let mut worktree_applied_changes = false;
+        let mut worktree_outcome = ToolOutcome::Succeeded;
         let mut worktree_checkpoints = Vec::new();
         let execution = match action {
             Action::Research { request } => {
@@ -521,7 +533,7 @@ impl<P: Provider> Agent<P> {
                         .await
                     {
                         Ok(outcome) => {
-                            worktree_applied_changes = !outcome.applied_files.is_empty();
+                            worktree_outcome = outcome.outcome;
                             worktree_checkpoints = outcome.checkpoints;
                             Ok(outcome.report)
                         }
@@ -563,79 +575,37 @@ impl<P: Provider> Agent<P> {
             },
             action => self.workspace.execute_gated(action).await,
         };
+        // Record undo checkpoints before reporting, on success and failure
+        // alike: a tool that errors after writing still changed the file.
+        let mut warnings = Vec::new();
+        if mutation_path.is_some() {
+            let mutations = self.workspace.take_mutations();
+            warnings.extend(self.record_checkpoints(store, mutations.iter().map(FileEdit::from)));
+        }
+        warnings.extend(
+            self.record_checkpoints(store, worktree_checkpoints.iter().map(FileEdit::from)),
+        );
         match execution {
             Ok(result) => {
-                let mut outcome = ToolOutcome::Succeeded;
-                if worktree_applied_changes
-                    || matches!(
-                        action,
-                        Action::Research {
-                            request: builder_core::research::Request::CandidateApply { .. }
-                        }
-                    )
-                {
-                    // Candidate application and applied worktree patches validate
-                    // nonempty, changing patches.
+                let mut outcome = worktree_outcome;
+                if matches!(
+                    action,
+                    Action::Research {
+                        request: builder_core::research::Request::CandidateApply { .. }
+                    }
+                ) {
+                    // Candidate application validates nonempty, changing patches.
                     outcome = ToolOutcome::Changed;
                 }
-                if !worktree_checkpoints.is_empty() {
-                    let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
-                    if turn_id > 0 {
-                        for record in &worktree_checkpoints {
-                            let _ = store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
-                                session_id: &self.session,
-                                turn_id,
-                                path: &record.path,
-                                existed: record.existed,
-                                backup_path: record.backup_path.as_deref(),
-                                before_sha256: record.before_sha256.as_deref(),
-                                after_sha256: record.after_sha256.as_deref(),
-                            });
-                        }
-                    }
-                    if let Ok(referenced) =
-                        store.referenced_backup_paths_for_workspace(self.workspace.root())
-                    {
-                        self.workspace.set_protected_backups(referenced.clone());
-                        let _ = self.workspace.prune_backups(&referenced);
-                    }
-                }
                 if let Some(path) = mutation_path {
-                    let mutations = self.workspace.take_mutations();
-                    if !mutations.is_empty() {
-                        let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
-                        if turn_id > 0 {
-                            for record in &mutations {
-                                let _ =
-                                    store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
-                                        session_id: &self.session,
-                                        turn_id,
-                                        path: &record.relative_path,
-                                        existed: record.existed,
-                                        backup_path: record.backup_path.as_deref(),
-                                        before_sha256: record.before_sha256.as_deref(),
-                                        after_sha256: Some(&record.after_sha256),
-                                    });
-                            }
-                        }
-                        if let Ok(referenced) =
-                            store.referenced_backup_paths_for_workspace(self.workspace.root())
-                        {
-                            self.workspace.set_protected_backups(referenced.clone());
-                            let _ = self.workspace.prune_backups(&referenced);
-                        }
-                    }
                     let after = self.workspace.source_hash(path).ok();
                     if after.is_some() && after != before {
                         outcome = ToolOutcome::Changed;
                     }
                 }
-                (result, outcome)
+                (with_warnings(result, &warnings), outcome)
             }
             Err(error) => {
-                if mutation_path.is_some() {
-                    let _ = self.workspace.take_mutations();
-                }
                 let outcome = match error.downcast_ref::<builder_tools::ShellFailure>() {
                     Some(failure)
                         if failure.kind != builder_tools::ShellFailureKind::NonZeroExit =>
@@ -644,9 +614,58 @@ impl<P: Provider> Agent<P> {
                     }
                     _ => ToolOutcome::Failed,
                 };
-                (format!("ERROR: {error:#}"), outcome)
+                (
+                    with_warnings(format!("ERROR: {error:#}"), &warnings),
+                    outcome,
+                )
             }
         }
+    }
+
+    /// Record `edits` as undo checkpoints of the latest user turn and protect
+    /// their backups from pruning. Returns a warning naming every edit that
+    /// `/undo` will not cover, so a failure to record is never silent.
+    fn record_checkpoints<'a>(
+        &self,
+        store: &mut Store,
+        edits: impl Iterator<Item = FileEdit<'a>>,
+    ) -> Option<String> {
+        let edits: Vec<_> = edits.collect();
+        if edits.is_empty() {
+            return None;
+        }
+        let turn_id = match store.latest_user_seq(&self.session) {
+            Ok(turn_id) if turn_id > 0 => turn_id,
+            // Tools only run in answer to a user message, so this is not
+            // expected; if it ever happens the edits are uncovered, not hidden.
+            Ok(_) => return Some(uncovered_all(&edits, "the session has no user turn")),
+            Err(error) => return Some(uncovered_all(&edits, &format!("{error:#}"))),
+        };
+        let mut failures = Vec::new();
+        for edit in &edits {
+            if let Err(error) = store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &self.session,
+                turn_id,
+                path: edit.path,
+                existed: edit.existed,
+                backup_path: edit.backup_path,
+                before_sha256: edit.before_sha256,
+                after_sha256: edit.after_sha256,
+            }) {
+                failures.push((edit.path, format!("{error:#}")));
+            }
+        }
+        if let Ok(referenced) = store.referenced_backup_paths_for_workspace(self.workspace.root()) {
+            self.workspace.set_protected_backups(referenced.clone());
+            let _ = self.workspace.prune_backups(&referenced);
+        }
+        (!failures.is_empty()).then(|| {
+            failures
+                .iter()
+                .map(|(path, reason)| uncovered(path, reason))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     }
 
     /// Durably record one result, in call order, then report it.
@@ -695,6 +714,63 @@ impl<P: Provider> Agent<P> {
             emit(AgentEvent::TodosUpdated(todos));
         }
         Ok(())
+    }
+}
+
+/// One file edit to record as an undo checkpoint. Both file tools and applied
+/// worktree changes convert into it.
+struct FileEdit<'a> {
+    path: &'a str,
+    existed: bool,
+    backup_path: Option<&'a str>,
+    before_sha256: Option<&'a str>,
+    after_sha256: Option<&'a str>,
+}
+
+impl<'a> From<&'a builder_tools::FileMutationRecord> for FileEdit<'a> {
+    fn from(record: &'a builder_tools::FileMutationRecord) -> Self {
+        Self {
+            path: &record.relative_path,
+            existed: record.existed,
+            backup_path: record.backup_path.as_deref(),
+            before_sha256: record.before_sha256.as_deref(),
+            after_sha256: Some(&record.after_sha256),
+        }
+    }
+}
+
+impl<'a> From<&'a super::worktree::WorktreeFileCheckpoint> for FileEdit<'a> {
+    fn from(record: &'a super::worktree::WorktreeFileCheckpoint) -> Self {
+        Self {
+            path: &record.path,
+            existed: record.existed,
+            backup_path: record.backup_path.as_deref(),
+            before_sha256: record.before_sha256.as_deref(),
+            after_sha256: record.after_sha256.as_deref(),
+        }
+    }
+}
+
+fn uncovered(path: &str, reason: &str) -> String {
+    format!(
+        "WARNING: /undo will not restore {path}: its checkpoint could not be recorded ({reason})."
+    )
+}
+
+fn uncovered_all(edits: &[FileEdit<'_>], reason: &str) -> String {
+    edits
+        .iter()
+        .map(|edit| uncovered(edit.path, reason))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A tool result followed by any warnings about its side effects.
+fn with_warnings(result: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        result
+    } else {
+        format!("{result}\n\n{}", warnings.join("\n"))
     }
 }
 
