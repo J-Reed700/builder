@@ -187,13 +187,15 @@ impl Snapshot {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
+            let relative = entry.path().strip_prefix(workspace.root())?;
+            if crate::is_sensitive_path(relative) {
+                continue;
+            }
             ensure!(
                 files.len() < settings.snapshot_max_files,
                 "Source snapshot exceeds configured file limit"
             );
-            let path = entry
-                .path()
-                .strip_prefix(workspace.root())?
+            let path = relative
                 .to_str()
                 .context("Non-UTF8 source path")?
                 .to_owned();

@@ -5,14 +5,21 @@
 //! profile's `api` and implemented in `protocol`.
 mod endpoint;
 mod failure;
+pub mod gate;
 pub mod models;
 mod protocol;
 mod reply;
 mod sse;
+
 use anyhow::Result;
-use builder_core::protocol::Message;
+use builder_core::{
+    config::{Profile, SessionRuntimeConfig},
+    protocol::{Message, Usage},
+};
 pub use endpoint::Endpoint;
-pub use models::{GateStatus, GateSwitchResult, ModelCatalog, ModelEntry};
+pub use gate::{GateStatus, GateSwitchError, GateSwitchResult};
+pub use models::{ModelCatalog, ModelEntry};
+pub use reply::Reply;
 use serde_json::Value;
 pub use sse::SseDecoder;
 use std::{future::Future, pin::Pin};
@@ -56,10 +63,33 @@ pub enum Event {
         calls: usize,
         bytes: usize,
     },
+    /// Real token usage and optional llama.cpp/Strata inference timings reported
+    /// by the model server for a completed generation.
+    Usage(Usage),
 }
 
 /// A successful response is complete and validated, never a partial generation.
 pub trait Provider {
+    /// Synchronize request-scoped runtime settings (e.g. after `fit_context` or
+    /// `/settings`) so provider probes and defaults never diverge from the agent.
+    fn sync_runtime(&self, _runtime: &SessionRuntimeConfig) {}
+
+    /// Request an explicit model swap on a dynamic switcher backend (such as
+    /// `llama-gate`'s `POST /gate/switch`) when supported. Returns `Ok(true)` if
+    /// an active backend model swap was executed, or `Ok(false)` when no host
+    /// swap was needed or the backend does not expose a switcher.
+    fn switch_model(&self, _model: &str) -> impl Future<Output = Result<bool>> {
+        async { Ok(false) }
+    }
+
+    /// Replace this provider's transport and runtime settings from another
+    /// configured [`Profile`] (e.g. mid-session `/profile claude` or zero-VRAM
+    /// cloud stall escalation). Default implementation updates runtime settings only.
+    fn switch_profile(&mut self, profile: &Profile) -> impl Future<Output = Result<()>> {
+        self.sync_runtime(&SessionRuntimeConfig::from_profile(profile));
+        async { Ok(()) }
+    }
+
     /// Advertised simultaneous inference requests, if the server exposes them.
     /// Unknown capacity must never prevent normal generation.
     fn parallel_capacity(&self) -> impl Future<Output = Option<usize>> {
@@ -80,6 +110,20 @@ pub trait Provider {
     ) -> impl Future<Output = Result<Message>> {
         self.complete(messages, tools, emit)
     }
+
+    /// Complete using an explicit request-scoped [`SessionRuntimeConfig`] as the
+    /// single source of truth for model, sampling, extra_body, and retry limits.
+    fn complete_with_runtime(
+        &self,
+        _runtime: &SessionRuntimeConfig,
+        messages: &[Message],
+        tools: &[Value],
+        max_output_tokens: usize,
+        emit: &mut dyn FnMut(Event),
+    ) -> impl Future<Output = Result<Message>> {
+        self.complete_with_budget(messages, tools, max_output_tokens, emit)
+    }
+
     /// A tool-free response constrained to one JSON object when the endpoint
     /// supports response_format; otherwise an ordinary completion.
     fn complete_json(

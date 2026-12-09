@@ -70,6 +70,74 @@ impl Store {
         reads.reverse();
         Ok(reads)
     }
+    /// Select active finished shell executions in chronological order so episodic
+    /// memory can learn from failure → passing fix sequences.
+    pub fn memory_shell_runs(
+        &self,
+        session: &str,
+        after: i64,
+        call_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message, ToolCall)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.seq,r.body,c.value FROM messages r
+             JOIN tool_runs t ON t.session_id=r.session_id
+                AND t.call_id=json_extract(r.body,'$.tool_call_id') AND t.state='finished'
+             JOIN messages a ON a.session_id=r.session_id AND a.active=1 AND a.seq<r.seq
+             JOIN json_each(a.body,'$.tool_calls') c
+                ON json_extract(c.value,'$.id')=t.call_id
+             WHERE r.session_id=?1 AND r.active=1 AND r.seq>?2
+                AND json_extract(r.body,'$.role')='tool'
+                AND json_extract(c.value,'$.function.name')='shell'
+                AND (?3 IS NULL OR t.call_id=?3)
+             ORDER BY r.seq DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![session, after, call_id, limit.min(64)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut runs = rows
+            .map(|row| {
+                let (seq, result, call) = row?;
+                Ok((
+                    seq,
+                    serde_json::from_str(&result)?,
+                    serde_json::from_str(&call)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        runs.reverse();
+        Ok(runs)
+    }
+    /// Select active user messages after `after` in chronological order for
+    /// capturing explicit user corrections and persistent preferences.
+    pub fn memory_user_messages(
+        &self,
+        session: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,body FROM messages
+             WHERE session_id=?1 AND active=1 AND seq>?2
+               AND json_extract(body,'$.role')='user'
+             ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![session, after, limit.min(64)], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut messages = rows
+            .map(|row| {
+                let (seq, body) = row?;
+                Ok((seq, serde_json::from_str(&body)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        messages.reverse();
+        Ok(messages)
+    }
     pub fn memory_latest_user(&self, session: &str) -> Result<Option<(i64, Message)>> {
         let row: Option<(i64, String)> = self.conn.query_row("SELECT seq,body FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user' ORDER BY seq DESC LIMIT 1", [session], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         row.map(|(seq, body)| Ok((seq, serde_json::from_str(&body)?)))

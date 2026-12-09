@@ -4,12 +4,13 @@ use super::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
     },
+    subagent::WorktreeSubagentRequest,
     subagent_slots,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     protocol::{Role, ToolCall},
-    store::{Store, ToolOutcome, ToolRunState},
+    store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
 use builder_tools::{Action, Risk};
@@ -20,6 +21,7 @@ impl<P: Provider> Agent<P> {
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
+        plan_mode: bool,
     ) -> Result<()> {
         // An interrupted side-effect-free call (an inspection or a subagent)
         // changed nothing, so it closes as a retryable failure, never as an
@@ -155,7 +157,7 @@ impl<P: Provider> Agent<P> {
                 } else {
                     let mut results = Vec::with_capacity(admitted.len());
                     for entry in &admitted {
-                        results.push(self.execute(store, entry, approve).await);
+                        results.push(self.execute(store, entry, emit, approve, plan_mode).await);
                     }
                     results
                 };
@@ -200,7 +202,15 @@ impl<P: Provider> Agent<P> {
     fn side_effect_free(&self, action: &Result<Action>) -> bool {
         match action {
             Ok(action) if action.is_inspection() => true,
-            Ok(Action::Subagent { .. }) => self.profile.pipeline.subagents,
+            Ok(Action::Subagent {
+                isolation,
+                apply_patch,
+                ..
+            }) => {
+                self.profile.pipeline.subagents
+                    && isolation.as_deref() != Some("worktree")
+                    && !*apply_patch
+            }
             _ => false,
         }
     }
@@ -320,10 +330,19 @@ impl<P: Provider> Agent<P> {
                 Ok(Action::Subagent {
                     description,
                     prompt,
+                    model,
+                    ..
                 }) => match slots.acquire().await {
                     Ok(_slot) => {
-                        self.delegate(store, entry.call, description, prompt, &emit)
-                            .await
+                        self.delegate(
+                            store,
+                            entry.call,
+                            description,
+                            prompt,
+                            model.as_deref(),
+                            &emit,
+                        )
+                        .await
                     }
                     Err(error) => Err(error.into()),
                 },
@@ -351,7 +370,9 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         entry: &Admitted<'_>,
+        emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
+        plan_mode: bool,
     ) -> (String, ToolOutcome) {
         let action = match &entry.action {
             Ok(action) => action,
@@ -362,6 +383,9 @@ impl<P: Provider> Agent<P> {
                 );
             }
         };
+        if plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
+            return (super::PLAN_MODE_REFUSAL.into(), ToolOutcome::Failed);
+        }
         let allowed = match (action.risk(), self.approval) {
             (Risk::Read, _) | (_, ApprovalMode::Trust) => true,
             (_, ApprovalMode::ReadOnly) => false,
@@ -376,10 +400,21 @@ impl<P: Provider> Agent<P> {
         let mutation_path = match action {
             Action::WriteFile { path, .. }
             | Action::EditFile { path, .. }
-            | Action::MultiEdit { path, .. } => Some(path.as_str()),
+            | Action::MultiEdit { path, .. }
+            | Action::ApplyPatch { path, .. } => Some(path.as_str()),
             _ => None,
         };
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
+        if mutation_path.is_some() {
+            let _ = self.workspace.take_mutations();
+            if let Ok(referenced) =
+                store.referenced_backup_paths_for_workspace(self.workspace.root())
+            {
+                self.workspace.set_protected_backups(referenced);
+            }
+        }
+        let mut worktree_applied_changes = false;
+        let mut worktree_checkpoints = Vec::new();
         let execution = match action {
             Action::Research { request } => {
                 if self.memory.is_none()
@@ -420,9 +455,53 @@ impl<P: Provider> Agent<P> {
             Action::TodoWrite { .. } if !self.profile.pipeline.todos => Err(anyhow::anyhow!(
                 "The todo list is disabled by pipeline configuration"
             )),
-            Action::Subagent { .. } => Err(anyhow::anyhow!(
-                "Subagents are disabled by pipeline configuration"
-            )),
+            Action::Subagent {
+                description,
+                prompt,
+                isolation,
+                apply_patch,
+                model,
+            } => {
+                if !self.profile.pipeline.subagents {
+                    Err(anyhow::anyhow!(
+                        "Subagents are disabled by pipeline configuration"
+                    ))
+                } else if isolation.as_deref() != Some("worktree") {
+                    Err(anyhow::anyhow!(
+                        "apply_patch is only supported when isolation is \"worktree\""
+                    ))
+                } else {
+                    if *apply_patch
+                        && let Ok(referenced) =
+                            store.referenced_backup_paths_for_workspace(self.workspace.root())
+                    {
+                        self.workspace.set_protected_backups(referenced);
+                    }
+                    let emit_cell = std::cell::RefCell::new(emit);
+                    match self
+                        .delegate_worktree(
+                            store,
+                            entry.call,
+                            WorktreeSubagentRequest {
+                                description,
+                                prompt,
+                                apply_patch: *apply_patch,
+                                model: model.as_deref(),
+                                plan_mode,
+                            },
+                            &emit_cell,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            worktree_applied_changes = !outcome.applied_files.is_empty();
+                            worktree_checkpoints = outcome.checkpoints;
+                            Ok(outcome.report)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
             action if crate::memory::is_memory(action) => match &self.memory {
                 Some(memory) => {
                     memory
@@ -447,21 +526,78 @@ impl<P: Provider> Agent<P> {
                 };
                 self.workspace.execute(&shell).await
             }
+            Action::ReadSkill { name } => match &self.extensions {
+                Some(extensions) => extensions.read_skill(name),
+                None => Err(anyhow::anyhow!("No skills are configured")),
+            },
+            Action::McpTool { name, arguments } => match &self.extensions {
+                Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
+                None => Err(anyhow::anyhow!("No MCP servers are configured")),
+            },
             action => self.workspace.execute(action).await,
         };
         match execution {
             Ok(result) => {
                 let mut outcome = ToolOutcome::Succeeded;
-                if matches!(
-                    action,
-                    Action::Research {
-                        request: builder_core::research::Request::CandidateApply { .. }
-                    }
-                ) {
-                    // Candidate application validates nonempty, changing patches.
+                if worktree_applied_changes
+                    || matches!(
+                        action,
+                        Action::Research {
+                            request: builder_core::research::Request::CandidateApply { .. }
+                        }
+                    )
+                {
+                    // Candidate application and applied worktree patches validate
+                    // nonempty, changing patches.
                     outcome = ToolOutcome::Changed;
                 }
+                if !worktree_checkpoints.is_empty() {
+                    let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
+                    if turn_id > 0 {
+                        for record in &worktree_checkpoints {
+                            let _ = store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                                session_id: &self.session,
+                                turn_id,
+                                path: &record.path,
+                                existed: record.existed,
+                                backup_path: record.backup_path.as_deref(),
+                                before_sha256: record.before_sha256.as_deref(),
+                                after_sha256: record.after_sha256.as_deref(),
+                            });
+                        }
+                    }
+                    if let Ok(referenced) =
+                        store.referenced_backup_paths_for_workspace(self.workspace.root())
+                    {
+                        self.workspace.set_protected_backups(referenced.clone());
+                        let _ = self.workspace.prune_backups(&referenced);
+                    }
+                }
                 if let Some(path) = mutation_path {
+                    let mutations = self.workspace.take_mutations();
+                    if !mutations.is_empty() {
+                        let turn_id = store.latest_user_seq(&self.session).unwrap_or(0);
+                        if turn_id > 0 {
+                            for record in &mutations {
+                                let _ =
+                                    store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                                        session_id: &self.session,
+                                        turn_id,
+                                        path: &record.relative_path,
+                                        existed: record.existed,
+                                        backup_path: record.backup_path.as_deref(),
+                                        before_sha256: record.before_sha256.as_deref(),
+                                        after_sha256: Some(&record.after_sha256),
+                                    });
+                            }
+                        }
+                        if let Ok(referenced) =
+                            store.referenced_backup_paths_for_workspace(self.workspace.root())
+                        {
+                            self.workspace.set_protected_backups(referenced.clone());
+                            let _ = self.workspace.prune_backups(&referenced);
+                        }
+                    }
                     let after = self.workspace.source_hash(path).ok();
                     if after.is_some() && after != before {
                         outcome = ToolOutcome::Changed;
@@ -470,6 +606,9 @@ impl<P: Provider> Agent<P> {
                 (result, outcome)
             }
             Err(error) => {
+                if mutation_path.is_some() {
+                    let _ = self.workspace.take_mutations();
+                }
                 let outcome = match error.downcast_ref::<builder_tools::ShellFailure>() {
                     Some(failure)
                         if failure.kind != builder_tools::ShellFailureKind::NonZeroExit =>

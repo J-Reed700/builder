@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        15
+        17
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -787,4 +787,101 @@ fn legacy_shared_index_is_removed_on_open() {
                 .exists()
         );
     }
+}
+
+#[test]
+fn v15_upgrade_and_session_overrides_roundtrip() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("v15 session", "local", home.path(), "system")
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE session_overrides; PRAGMA user_version=15;")
+        .unwrap();
+    drop(conn);
+
+    let mut migrated = Store::open(home.path()).unwrap();
+    assert_eq!(migrated.session(&session).unwrap().title, "v15 session");
+    assert!(migrated.session_overrides(&session).unwrap().is_empty());
+
+    let mut overrides = builder_core::config::ProfileOverrides::default();
+    overrides.set_model("qwen4-35b-a3b-ud-q6_k_xl").unwrap();
+    overrides
+        .apply_assignments(&["temperature=0.3".into(), "reasoning_effort=high".into()])
+        .unwrap();
+    migrated
+        .save_session_overrides(&session, &overrides)
+        .unwrap();
+    drop(migrated);
+
+    let mut reopened = Store::open(home.path()).unwrap();
+    assert_eq!(reopened.session_overrides(&session).unwrap(), overrides);
+    reopened
+        .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
+        .unwrap();
+    assert!(reopened.session_overrides(&session).unwrap().is_empty());
+}
+
+#[test]
+fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
+    use builder_core::store::TurnFileCheckpointInput;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("v16 session", "local", home.path(), "system")
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE turn_file_checkpoints; PRAGMA user_version=16;")
+        .unwrap();
+    drop(conn);
+
+    let mut migrated = Store::open(home.path()).unwrap();
+    assert!(
+        migrated
+            .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &session,
+                turn_id: 2,
+                path: "src/lib.rs",
+                existed: true,
+                backup_path: Some(".builder/backups/first"),
+                before_sha256: Some("hash0"),
+                after_sha256: Some("hash1"),
+            })
+            .unwrap()
+    );
+    // Second edit in the same turn preserves earliest backup/before_sha256 and updates after_sha256.
+    assert!(
+        !migrated
+            .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &session,
+                turn_id: 2,
+                path: "src/lib.rs",
+                existed: true,
+                backup_path: Some(".builder/backups/second"),
+                before_sha256: Some("hash1"),
+                after_sha256: Some("hash2"),
+            })
+            .unwrap()
+    );
+
+    let cps = migrated.turn_file_checkpoints_from(&session, 2).unwrap();
+    assert_eq!(cps.len(), 1);
+    assert!(cps[0].existed);
+    assert_eq!(
+        cps[0].backup_path.as_deref(),
+        Some(".builder/backups/first")
+    );
+    assert_eq!(cps[0].before_sha256.as_deref(), Some("hash0"));
+    assert_eq!(cps[0].after_sha256.as_deref(), Some("hash2"));
+    let refs = migrated
+        .referenced_backup_paths_for_workspace(home.path())
+        .unwrap();
+    assert!(refs.contains(".builder/backups/first"));
+    assert!(!refs.contains(".builder/backups/second"));
 }

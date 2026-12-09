@@ -5,11 +5,13 @@ pub mod completion;
 pub mod doctor;
 pub mod embedding;
 pub mod input;
+pub mod instructions;
+pub mod mcp_bridge;
 pub mod scheduler;
 pub mod ui;
 
 pub mod memory;
-mod presentation;
+pub mod presentation;
 
 pub mod remote;
 // Compatibility facade for the outbound remote adapter.

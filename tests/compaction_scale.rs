@@ -106,6 +106,7 @@ async fn many_user_turns_keep_active_context_bounded() -> Result<()> {
         seed(&mut store, &session, rounds)?;
         let before = store.messages(&session)?;
         let agent = Agent {
+            extensions: None,
             provider: SmallSummary,
             memory: None,
             profile: Profile {
@@ -162,6 +163,7 @@ async fn live_many_turns_preserve_early_middle_and_recent_findings() -> Result<(
     let expected = seed(&mut store, &session, rounds)?;
     let before = store.messages(&session)?;
     let agent = Agent {
+        extensions: None,
         provider: Endpoint::new(profile.clone())?,
         memory: None,
         profile,

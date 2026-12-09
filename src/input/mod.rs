@@ -33,6 +33,12 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/status", "Context usage and session details"),
     ("/settings", "Pipeline features and budgets"),
     ("/model", "Switch model or view server models"),
+    ("/profile", "List or switch profiles mid-session"),
+    ("/plan", "Toggle plan mode (inspect & design without edits)"),
+    (
+        "/escalate",
+        "Escalate to reviewer profile with zero local swaps",
+    ),
     ("/set", "Override profile, sampling, or pipeline settings"),
     ("/schedule", "Persistent automations and execution history"),
     ("/memory", "Local memory settings and model setup"),
@@ -41,7 +47,11 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/retry", "Continue an unfinished turn"),
     ("/compact", "Summarize context; preserve original history"),
     ("/cancel", "Cancel pending work and keep the conversation"),
-    ("/rewind", "Edit the previous message; archive its turn"),
+    ("/undo", "Undo the last turn(s) and restore workspace files"),
+    (
+        "/rewind",
+        "Edit the previous message and restore its files (--keep-files to keep)",
+    ),
     (
         "/clear",
         "Start a fresh conversation; archive the current one",

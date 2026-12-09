@@ -1,13 +1,13 @@
 //! Wire protocols. Each one owns exactly three concerns for its API: how a
 //! credential becomes request headers, how the conversation becomes a request
-//! body, and how a response (streamed or not) becomes a validated [`Message`].
+//! body, and how a response (streamed or not) becomes a validated [`Reply`].
 //! Transport, retries, and capability probes stay in [`crate::Endpoint`].
 mod anthropic;
 mod openai;
 
-use crate::{Event, failure::Failure};
+use crate::{Event, failure::Failure, reply::Reply};
 use anyhow::Result;
-use builder_core::config::{Api, Profile};
+use builder_core::config::{Api, Profile, SessionRuntimeConfig};
 use builder_core::protocol::Message;
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
@@ -72,15 +72,15 @@ impl Protocol {
 
     pub(crate) fn encode(
         self,
-        profile: &Profile,
+        runtime: &SessionRuntimeConfig,
         messages: &[Message],
         tools: &[Value],
         options: &Options,
     ) -> Result<Request> {
         match self {
-            Self::OpenAi => openai::encode(profile, messages, tools, options),
+            Self::OpenAi => openai::encode(runtime, messages, tools, options),
             Self::Anthropic { oauth } => {
-                anthropic::encode(profile, messages, tools, options, oauth)
+                anthropic::encode(runtime, messages, tools, options, oauth)
             }
         }
     }
@@ -90,7 +90,7 @@ impl Protocol {
         response: reqwest::Response,
         stream: bool,
         emit: &mut dyn FnMut(Event),
-    ) -> std::result::Result<Message, Failure> {
+    ) -> std::result::Result<Reply, Failure> {
         match (self, stream) {
             (Self::OpenAi, true) => openai::stream(response, emit).await,
             (Self::Anthropic { .. }, true) => anthropic::stream(response, emit).await,

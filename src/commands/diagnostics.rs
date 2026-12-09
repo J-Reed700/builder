@@ -1,12 +1,15 @@
 use anyhow::{Context, Result, ensure};
-use builder::{input::model::format_context_compact, ui};
+use builder::{presentation, ui};
 use builder_core::{config::Profile, store::Store};
 use builder_provider::{Endpoint, models::merge_model_catalog};
 use std::path::Path;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     doctor: bool,
     home: &Path,
+    config_home: &Path,
+    workspace: &Path,
     profile_name: &str,
     profile: &Profile,
     provider: &Endpoint,
@@ -19,15 +22,29 @@ pub(crate) async fn run(
             ui::safe(profile_name),
             profile.base_url
         );
+        match builder::mcp_bridge::ExtensionRuntime::load(Some(config_home), workspace) {
+            Ok(extensions) => {
+                let status = extensions.list_status().await;
+                if !status.is_empty() {
+                    println!("✓ extensions:\n{}", ui::safe(&status.render()));
+                }
+            }
+            Err(error) => {
+                println!(
+                    "! extensions configuration error: {}",
+                    ui::safe(&format!("{error:#}"))
+                );
+            }
+        }
     }
     let (models_result, gate) = tokio::join!(provider.models(), provider.gate_status());
     let models_json = models_result.context(
         "Model discovery failed. Check the URL (usually ending in /v1), credentials, and whether the server exposes GET /models",
     )?;
-    let Some(_) = models_json["data"].as_array() else {
+    if !models_json["data"].is_array() {
         println!("{}", ui::safe(&serde_json::to_string_pretty(&models_json)?));
         return Ok(());
-    };
+    }
 
     let catalog = merge_model_catalog(&models_json, gate);
     if !doctor && catalog.gate.is_none() {
@@ -38,42 +55,17 @@ pub(crate) async fn run(
     }
 
     if let Some(gate) = &catalog.gate {
-        let active = gate.active_model.as_deref().unwrap_or("none");
-        let slots = gate
-            .total_slots
-            .map_or_else(String::new, |s| format!(" · {s} slots"));
-        let ctx = gate
-            .per_slot_context
-            .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)));
-        let switching = gate
-            .switching_to
-            .as_deref()
-            .map_or_else(String::new, |t| format!(" · switching -> {t}"));
-        println!(
-            "llama-gate: active {}{switching}{slots}{ctx}",
-            ui::safe(active)
-        );
+        println!("{}", ui::safe(&presentation::format_gate_status_line(gate)));
     }
 
     for entry in &catalog.models {
-        let mut tags = Vec::new();
-        if entry.active {
-            tags.push("[loaded]".to_owned());
-        }
-        if entry.switching {
-            tags.push("[switching]".to_owned());
-        }
-        if entry.id.eq_ignore_ascii_case(&profile.model) {
-            tags.push("(current)".to_owned());
-        }
-        if let Some(ctx) = entry.context_tokens {
-            tags.push(format_context_compact(ctx));
-        }
-        if tags.is_empty() {
-            println!("{}", ui::safe(&entry.id));
-        } else {
-            println!("{}  {}", ui::safe(&entry.id), ui::safe(&tags.join(" ")));
-        }
+        println!(
+            "{}",
+            ui::safe(&presentation::format_model_entry_line(
+                entry,
+                &profile.model
+            ))
+        );
     }
     if !doctor {
         return Ok(());

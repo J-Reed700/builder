@@ -8,16 +8,19 @@ use axum::{
 };
 use builder_core::config::{CompletionOptions, Config, Profile};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     path::Path,
     process::{Output, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(unix)]
 const PTY_BRIDGE_PY: &str = r#"
 import os, pty, select, subprocess, sys, termios
 
@@ -383,6 +386,7 @@ async fn run_cli(home: &Path, workspace: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 struct PtySession {
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
@@ -391,6 +395,7 @@ struct PtySession {
     prompt_count: usize,
 }
 
+#[cfg(unix)]
 impl PtySession {
     async fn spawn(home: &Path, workspace: &Path, args: &[&str]) -> Self {
         let mut child = tokio::process::Command::new("python3")
@@ -519,6 +524,7 @@ async fn builder_models_and_pick_model_plain_against_mock_llama_gate() {
     assert!(pick_stderr.contains("pass --model <ID> instead"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn interactive_model_and_set_overrides_never_mutate_config_toml() {
     let server = spawn_gate(default_gate_state()).await;
@@ -615,6 +621,7 @@ async fn interactive_model_and_set_overrides_never_mutate_config_toml() {
     assert!(req3.get("reasoning_effort").is_none(), "req3: {req3}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn set_save_persists_and_respects_optimistic_baseline_check() {
     let server = spawn_gate(default_gate_state()).await;
@@ -668,6 +675,7 @@ async fn set_save_persists_and_respects_optimistic_baseline_check() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn context_fit_unratchets_when_switching_from_small_to_large_model() {
     let mut state = default_gate_state();
@@ -732,4 +740,68 @@ async fn retries_cold_swap_429_and_503_before_succeeding() {
     assert!(stdout.contains("OK."), "stdout:\n{stdout}");
     let guard = server.state.lock().unwrap();
     assert_eq!(guard.chat_requests.len(), 3);
+}
+
+#[tokio::test]
+async fn session_overrides_persist_and_restore_on_resume() {
+    let server = spawn_gate(default_gate_state()).await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    write_config(
+        home.path(),
+        &server.base_url,
+        "qwen3.8-flash-next",
+        262144,
+        300,
+        Some(0.6),
+        Some(0.85),
+    );
+
+    // Start a session with dynamic --model and --set overrides.
+    let first = run_cli(
+        home.path(),
+        workspace.path(),
+        &[
+            "--model",
+            "qwen4",
+            "--set",
+            "temperature=0.25",
+            "--set",
+            "reasoning_effort=high",
+            "run",
+            "first turn",
+        ],
+    )
+    .await;
+    assert!(
+        first.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let store = builder_core::store::Store::open(home.path()).unwrap();
+    let session_id = store.sessions().unwrap()[0].id.clone();
+
+    // Resume the session WITHOUT passing --model or --set: saved overrides must restore!
+    let second = run_cli(
+        home.path(),
+        workspace.path(),
+        &["run", "--session", &session_id, "second turn"],
+    )
+    .await;
+    assert!(
+        second.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let guard = server.state.lock().unwrap();
+    assert_eq!(guard.chat_requests.len(), 2);
+    for (idx, req) in guard.chat_requests.iter().enumerate() {
+        assert_eq!(
+            req["model"], "qwen4-35b-a3b-ud-q6_k_xl",
+            "turn {idx} reverted to config default: {req}"
+        );
+        assert_eq!(req["temperature"], 0.25, "turn {idx}: {req}");
+        assert_eq!(req["reasoning_effort"], "high", "turn {idx}: {req}");
+    }
 }

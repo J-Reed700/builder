@@ -94,7 +94,10 @@ pub(crate) async fn run(
                     evidence: vec![],
                     origin_session: String::new(),
                     origin_seq: 0,
-                    created_at: String::new()
+                    created_at: String::new(),
+                    pinned: true,
+                    confidence: Some(1.0),
+                    last_verified_at: None,
                 }
             )?)
         }

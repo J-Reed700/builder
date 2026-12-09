@@ -49,7 +49,59 @@ fn every_tool_name_decodes_to_its_typed_action() {
     ));
     assert!(matches!(
         action("search", json!({"query":"needle"})),
-        Action::Search { query, glob: None } if query == "needle"
+        Action::Search {
+            query,
+            glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0
+        } if query == "needle"
+    ));
+    assert!(matches!(
+        action(
+            "search",
+            json!({"query":"foo.*bar","regex":true,"case_insensitive":true,"context_lines":2})
+        ),
+        Action::Search {
+            regex: true,
+            case_insensitive: true,
+            context_lines: 2,
+            ..
+        }
+    ));
+    assert!(matches!(
+        action(
+            "apply_patch",
+            json!({"path":"a.rs","patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"})
+        ),
+        Action::ApplyPatch {
+            path,
+            patch: Some(_),
+            edits: None
+        } if path == "a.rs"
+    ));
+    assert!(matches!(
+        action(
+            "apply_patch",
+            json!({"path":"a.rs","edits":[{"start_line":1,"end_line":2,"new_text":"x"}]})
+        ),
+        Action::ApplyPatch {
+            path,
+            patch: None,
+            edits: Some(edits)
+        } if path == "a.rs" && edits.len() == 1
+    ));
+    assert!(matches!(
+        action("shell_bg", json!({"command":"sleep 10"})),
+        Action::ShellBg { command } if command == "sleep 10"
+    ));
+    assert!(matches!(
+        action("shell_logs", json!({"id":"bg-1","tail_lines":50})),
+        Action::ShellLogs { id, tail_lines: Some(50) } if id == "bg-1"
+    ));
+    assert!(matches!(
+        action("shell_stop", json!({"id":"bg-1"})),
+        Action::ShellStop { id } if id == "bg-1"
     ));
     assert!(matches!(
         action("code_search", json!({"query":"needle","limit":5})),
@@ -208,6 +260,7 @@ fn risk_follows_what_the_action_can_change() {
         ),
         ("todo_write", json!({"todos":[]})),
         ("subagent", json!({"description":"d","prompt":"p"})),
+        ("shell_logs", json!({"id":"bg-1"})),
     ] {
         assert_eq!(action(name, arguments).risk(), Risk::Read, "{name}");
     }
@@ -218,14 +271,21 @@ fn risk_follows_what_the_action_can_change() {
             "multi_edit",
             json!({"path":"a","edits":[{"old":"x","new":"y"}]}),
         ),
+        (
+            "apply_patch",
+            json!({"path":"a","patch":"@@ -1,1 +1,1 @@\n-x\n+y\n"}),
+        ),
         ("memory_forget", json!({"key":"k","expected_revision":1})),
     ] {
         assert_eq!(action(name, arguments).risk(), Risk::Write, "{name}");
     }
-    assert_eq!(
-        action("shell", json!({"command":"ls"})).risk(),
-        Risk::Execute
-    );
+    for (name, arguments) in [
+        ("shell", json!({"command":"ls"})),
+        ("shell_bg", json!({"command":"sleep 1"})),
+        ("shell_stop", json!({"id":"bg-1"})),
+    ] {
+        assert_eq!(action(name, arguments).risk(), Risk::Execute, "{name}");
+    }
 }
 
 #[test]
@@ -361,4 +421,95 @@ fn replacements_default_to_one_match_and_reject_unknown_fields() {
     );
     assert_eq!(MAX_EDITS, 50);
     assert_eq!(SUBAGENT_TOOL, "subagent");
+}
+
+#[test]
+fn subagent_isolation_apply_patch_and_model_decode_and_scale_risk() {
+    // Backward-compatible default (omitted optional fields) stays Risk::Read.
+    let default_sub = action(SUBAGENT_TOOL, json!({"description":"map","prompt":"find"}));
+    assert_eq!(default_sub.risk(), Risk::Read);
+    assert!(!default_sub.is_worktree_subagent());
+    assert_eq!(default_sub.description(), "subagent · map\nfind");
+
+    // Explicit readonly isolation stays Risk::Read.
+    let ro_sub = action(
+        SUBAGENT_TOOL,
+        json!({"description":"map","prompt":"find","isolation":"readonly"}),
+    );
+    assert_eq!(ro_sub.risk(), Risk::Read);
+    assert!(!ro_sub.is_worktree_subagent());
+
+    // Worktree isolation always scales to Risk::Execute because the child runs
+    // WORKTREE_TOOLS (including `shell`) regardless of `apply_patch`.
+    let wt_sub = action(
+        SUBAGENT_TOOL,
+        json!({"description":"refactor","prompt":"fix bug","isolation":"worktree"}),
+    );
+    assert_eq!(wt_sub.risk(), Risk::Execute);
+    assert!(wt_sub.is_worktree_subagent());
+    assert_eq!(
+        wt_sub.description(),
+        "subagent [worktree] · refactor\nfix bug"
+    );
+
+    // Worktree + apply_patch scales to Risk::Execute.
+    let wt_apply = action(
+        SUBAGENT_TOOL,
+        json!({
+            "description": "refactor",
+            "prompt": "fix bug",
+            "isolation": "worktree",
+            "apply_patch": true,
+            "model": "qwen4-35b"
+        }),
+    );
+    assert_eq!(wt_apply.risk(), Risk::Execute);
+    assert!(wt_apply.is_worktree_subagent());
+    assert_eq!(
+        wt_apply.description(),
+        "subagent [worktree, apply_patch, model=qwen4-35b] · refactor\nfix bug"
+    );
+
+    // Unknown isolation mode is rejected strictly.
+    assert!(
+        Action::from_call(&call(
+            SUBAGENT_TOOL,
+            r#"{"description":"d","prompt":"p","isolation":"container"}"#,
+        ))
+        .is_err()
+    );
+
+    // Registry schema preserves required fields and exposes optional parameters.
+    let defs = builder_tools::definitions();
+    let sub_def = defs
+        .iter()
+        .find(|tool| tool["function"]["name"] == SUBAGENT_TOOL)
+        .expect("subagent tool definition missing");
+    let params = &sub_def["function"]["parameters"];
+    assert_eq!(params["required"], json!(["description", "prompt"]));
+    assert_eq!(
+        params["properties"]["isolation"]["enum"],
+        json!(["readonly", "worktree"])
+    );
+    assert_eq!(params["properties"]["apply_patch"]["type"], "boolean");
+    assert_eq!(params["properties"]["model"]["type"], "string");
+}
+
+#[test]
+fn read_skill_and_mcp_tools_decode_with_expected_risk_and_names() {
+    let skill = action("read_skill", json!({"name": "deploy"}));
+    assert_eq!(skill.risk(), Risk::Read);
+    assert_eq!(skill.tool_name(), "read_skill");
+    assert_eq!(skill.description(), "skill · deploy");
+    assert!(!skill.is_inspection());
+
+    let mcp = action("mcp__demo__greet", json!({"who": "builder"}));
+    assert_eq!(mcp.risk(), Risk::Execute);
+    assert_eq!(mcp.tool_name(), "mcp__demo__greet");
+    assert!(mcp.description().starts_with("mcp · mcp__demo__greet\n"));
+    assert!(!mcp.is_inspection());
+
+    // Non-object MCP arguments and literal `mcp_tool` must be rejected.
+    assert!(Action::from_call(&call("mcp__demo__greet", "[]")).is_err());
+    assert!(Action::from_call(&call("mcp_tool", r#"{"name":"x","arguments":{}}"#)).is_err());
 }

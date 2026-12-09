@@ -1,5 +1,5 @@
 //! Bounded request relay. Ambiguous mutations are never replayed.
-use super::security::{identity, problem, require_origin};
+use super::security::{identity, peer_ip, problem, require_origin};
 use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, Shared};
 use axum::{
     body::{Body, to_bytes},
@@ -27,7 +27,7 @@ impl Drop for PendingResponse<'_> {
 }
 
 pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    let owner = match identity(request.headers(), &shared) {
+    let owner = match identity(request.headers(), peer_ip(request.extensions()), &shared) {
         Ok(owner) => owner,
         Err(response) => return *response,
     };

@@ -72,6 +72,7 @@ fn agent(
     replies: Vec<Message>,
 ) -> Agent<Replies> {
     Agent {
+        extensions: None,
         provider: Replies(Mutex::new(replies)),
         memory: None,
         profile,

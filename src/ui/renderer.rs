@@ -360,6 +360,27 @@ impl Renderer {
                     print_todos(&list);
                 }
             }
+            AgentEvent::PhaseRouted {
+                phase,
+                profile,
+                model,
+                local_vram_swap,
+                reason,
+            } => {
+                self.finish_stream();
+                self.clear_spinner();
+                let swap_note = if local_vram_swap {
+                    "1 local VRAM swap"
+                } else {
+                    "0 local VRAM swaps"
+                };
+                eprintln!(
+                    "\n  {}",
+                    theme::accent(&format!(
+                        "⇄ macro-phase [{phase}] → {profile} · {model} ({swap_note}; {reason})"
+                    ))
+                );
+            }
         }
     }
     /// The status line for running tools. A redraw keeps the group's elapsed
@@ -665,6 +686,13 @@ impl Renderer {
                     spinner.set_message(self.fit(&message, 14));
                 }
                 self.record_model_activity();
+            }
+            Event::Usage(usage) => {
+                if let Some(tokens) = usage.effective_prompt_tokens()
+                    && let Ok(tokens) = usize::try_from(tokens)
+                {
+                    self.prompt_tokens = tokens;
+                }
             }
             Event::Retry { delay_ms, reason } => {
                 self.finish_stream();

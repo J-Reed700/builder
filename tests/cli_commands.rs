@@ -425,22 +425,23 @@ async fn sessions_and_markdown_export_render_saved_conversations() {
 }
 
 #[tokio::test]
-async fn remote_refuses_transient_overrides_and_invalid_gateways() {
+async fn remote_accepts_runtime_overrides_and_refuses_pick_model_and_invalid_gateways() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
+    let output = builder(home.path(), workspace.path(), &["--pick-model", "remote"]).await;
+    let text = failed(&output);
+    assert!(
+        text.contains("--pick-model only applies to chat, run, or resume sessions."),
+        "{text}"
+    );
     let output = builder(
         home.path(),
         workspace.path(),
-        &["--pipeline", "subagents=false", "remote"],
+        &["--set", "stream=notabool", "remote"],
     )
     .await;
     let text = failed(&output);
-    assert!(
-        text.contains(
-            "Save pipeline settings with config pipeline set before starting remote control"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("stream"), "{text}");
     let output = builder(
         home.path(),
         workspace.path(),
@@ -452,12 +453,22 @@ async fn remote_refuses_transient_overrides_and_invalid_gateways() {
         text.contains("Origin must start with http:// or https://"),
         "{text}"
     );
-    // An origin the remote control accepts but that is not a parseable URL
-    // fails when the outbound connector is built, after the workspace is shown.
+    // Valid runtime overrides (--model, --set, --pipeline) are accepted by
+    // `builder remote` and reach connector startup (where the malformed port fails).
     let output = builder(
         home.path(),
         workspace.path(),
-        &["remote", "connect", "https://gateway.example.com:notaport"],
+        &[
+            "--model",
+            "qwen4-remote",
+            "--set",
+            "temperature=0.2",
+            "--pipeline",
+            "subagents=false",
+            "remote",
+            "connect",
+            "https://gateway.example.com:notaport",
+        ],
     )
     .await;
     let text = failed(&output);
@@ -696,7 +707,7 @@ async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_promp
     let notes = stderr(&output);
     assert!(notes.contains("Session saved:"), "{notes}");
     assert!(
-        notes.contains("Context window: the server reports 20480 tokens per request; using that instead of the profile's 32768. Output budget lowered to 5120."),
+        notes.contains("Context window: the server reports 20480 tokens per request; using that instead of the profile's 65536. Output budget lowered to 5120."),
         "{notes}"
     );
     let store = Store::open(home.path()).unwrap();
@@ -1139,7 +1150,7 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
         .await,
     );
     assert!(
-        config_err.contains("only apply to chat/run/resume or doctor/models"),
+        config_err.contains("only apply to chat/run/resume, remote, or doctor/models"),
         "{config_err}"
     );
     let pick_models_err =

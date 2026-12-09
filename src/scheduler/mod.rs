@@ -99,18 +99,8 @@ async fn execute(
         "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
         workspace.root().display()
     );
-    let instructions = workspace.root().join("AGENTS.md");
-    if instructions.is_file() {
-        ensure!(
-            std::fs::metadata(&instructions)?.len() <= 65536,
-            "Workspace AGENTS.md exceeds 64 KiB"
-        );
-        let content = std::fs::read_to_string(instructions)?;
-        ensure!(content.len() <= 65536, "Workspace AGENTS.md exceeds 64 KiB");
-        system.push_str(&format!(
-            "\n\nWorkspace instructions (AGENTS.md):\n{content}"
-        ));
-    }
+    crate::instructions::InstructionLoader::new(workspace.root(), Some(config_home))
+        .append_static_instructions(&mut system)?;
     let session = store.create(
         &definition.name,
         &definition.profile,
@@ -122,6 +112,7 @@ async fn execute(
     let mut agent = Agent {
         provider: Endpoint::new(profile.clone())?,
         memory: MemoryRuntime::from_config(&config)?,
+        extensions: None,
         profile,
         workspace,
         session,

@@ -6,9 +6,19 @@ Description=Builder remote control host (workspace + model endpoint + SQLite)
 Documentation=https://github.com/J-Reed700/builder/blob/main/docs/REMOTE_CONTROL.md
 After=network-online.target
 Wants=network-online.target
+# Never stop restarting: the connector retries outages itself, so a restart
+# here means a crash or a watchdog kill, and giving up would leave the host
+# offline until someone notices.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# The connector reports readiness, a one-line STATUS= (visible in
+# `systemctl --user status builder-remote`), and watchdog pings while every
+# connection phase stays within its own deadline. A hang that escapes those
+# deadlines is killed and restarted within WatchdogSec.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
 # BUILDER_REMOTE_WORKSPACE, BUILDER_REMOTE_GATEWAY,
 # optional BUILDER_REMOTE_ARGS / BUILDER_HOME / BUILDER_BASIC_AUTH.
 EnvironmentFile=@ENV_FILE@
@@ -16,8 +26,11 @@ ExecStart=@BUILDER_BIN@ -C ${BUILDER_REMOTE_WORKSPACE} remote connect ${BUILDER_
 # Builder shuts down cleanly on SIGINT (same as Ctrl+C in a terminal).
 KillSignal=SIGINT
 TimeoutStopSec=20
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=5
+# 78 (EX_CONFIG): the gateway refused this computer's credential. Restarting
+# cannot fix that; re-pair from the gateway dashboard instead.
+RestartPreventExitStatus=78
 NoNewPrivileges=true
 
 [Install]

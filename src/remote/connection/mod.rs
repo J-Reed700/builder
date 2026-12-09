@@ -1,29 +1,43 @@
 //! Outbound connector from the workspace-owning Builder process to a gateway.
+//!
+//! The connector is a supervisor over three single-purpose stages, each under
+//! its own deadline:
+//!
+//! ```text
+//!   dial ──▶ handshake ──▶ link ──▶ (ends with a Failure)
+//!    │           │           │
+//!    └───────────┴───────────┴──▶ supervisor: classify → back off → retry
+//!                                              └─▶ or stop when only a person can fix it
+//! ```
+//!
+//! - [`dial`] opens the socket; it never waits without a deadline.
+//! - [`handshake`] authenticates and rotates the saved credential.
+//! - [`link`] relays requests concurrently and detects a silent peer.
+//! - [`failure`] says what each failure means; only the supervisor acts on it.
+//! - [`backoff`] decides how long to wait; [`health`] tells systemd.
 
+mod backoff;
 mod credentials;
+mod dial;
+mod dispatch;
+mod failure;
+mod handshake;
+mod health;
+mod link;
+
 use crate::remote::RemoteControl;
 use anyhow::{Context, Result, anyhow, ensure};
-use axum::{
-    body::{Body, to_bytes},
-    http::{Method, Request},
-};
-use builder_remote_protocol::{
-    Credential, GatewayMessage, HostMessage, MAX_REQUEST_BODY, MAX_RESPONSE_BODY, MAX_WIRE_MESSAGE,
-    PROTOCOL_VERSION,
-};
-use credentials::{
-    SavedCredential, credential_path, is_hex_secret, load_credential, save_credential,
-};
-use futures_util::{SinkExt, StreamExt};
+use backoff::Backoff;
+use builder_remote_protocol::Credential;
+use credentials::{credential_path, is_hex_secret, load_credential};
+use dispatch::Authority;
+use failure::{Disposition, Failure};
+use handshake::Identity;
+use health::Health;
 use std::{
-    path::{Path, PathBuf},
-    time::Duration,
+    path::PathBuf,
+    time::{Duration, Instant},
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{Error as WebSocketError, Message, protocol::WebSocketConfig},
-};
-use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 
@@ -34,28 +48,130 @@ pub struct ConnectOptions {
     pub pair_only: bool,
 }
 
-enum AttemptError {
-    Disconnected(anyhow::Error),
-    Rejected(anyhow::Error),
+/// The gateway refused this computer and retrying cannot change that: the
+/// pairing code is invalid, the saved credential was revoked, or the two sides
+/// are incompatible. The process should exit with [`EXIT_REJECTED`] so a
+/// service manager stops restarting it until someone re-pairs.
+#[derive(Debug)]
+pub struct Rejected(anyhow::Error);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
 }
+
+impl std::error::Error for Rejected {}
+
+/// `EX_CONFIG` from sysexits(3). The systemd unit lists it in
+/// `RestartPreventExitStatus=`, so a rejected host stays stopped and visible
+/// in `systemctl --user status` instead of restarting forever.
+pub const EXIT_REJECTED: i32 = 78;
+
+/// A link that stayed up this long has proven the path works; the next drop
+/// retries on the shortest delay instead of inheriting earlier growth.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+
+/// One refusal right after a gateway restart can be a race; this many in a
+/// row, with no successful authentication between them, is a revoked device.
+const REJECTIONS_BEFORE_GIVING_UP: u32 = 3;
 
 pub async fn serve(control: &RemoteControl, options: ConnectOptions) -> Result<()> {
     let (gateway, websocket) = gateway_urls(&options.gateway)?;
-    let credential_path = credential_path(&options.home, &gateway);
+    let mut identity = identity(&options, &gateway)?;
+    let router = control.router();
+    let authority = Authority {
+        token: control.token().to_owned(),
+        origin: gateway.clone(),
+    };
+    let health = Health::from_environment();
+    let _watchdog = health.watchdog();
+    let mut backoff = Backoff::default();
+    let mut rejections = 0u32;
+
+    loop {
+        health.enter(
+            dial::DIAL.connect + dial::DIAL.upgrade + Duration::from_secs(20),
+            &format!("Connecting to {gateway}"),
+        );
+        let attempt = async {
+            let mut socket = dial::dial(&websocket, dial::DIAL).await?;
+            handshake::authenticate(&mut socket, &mut identity).await?;
+            Ok::<_, Failure>(socket)
+        }
+        .await;
+        let (failure, connected_for) = match attempt {
+            Ok(_) if options.pair_only => {
+                eprintln!("Paired {} with {gateway}.", identity.device_name);
+                return Ok(());
+            }
+            Ok(socket) => {
+                rejections = 0;
+                eprintln!(
+                    "Connected to {gateway} as {}. Keep this process running.",
+                    identity.device_name
+                );
+                health.enter(
+                    link::LINK.silence,
+                    &format!("Connected to {gateway} as {}", identity.device_name),
+                );
+                let connected = Instant::now();
+                let failure = link::run(
+                    socket,
+                    router.clone(),
+                    authority.clone(),
+                    link::LINK,
+                    &health,
+                )
+                .await;
+                (failure, Some(connected.elapsed()))
+            }
+            Err(failure) => (failure, None),
+        };
+
+        if connected_for.is_some_and(|elapsed| elapsed >= STABLE_CONNECTION) {
+            backoff.reset();
+        }
+        if failure.disposition == Disposition::Rejected {
+            rejections += 1;
+        }
+        if failure.disposition == Disposition::Fatal
+            || rejections >= REJECTIONS_BEFORE_GIVING_UP
+            || (options.pair_only && failure.disposition != Disposition::Transient)
+        {
+            health.enter(
+                Duration::from_secs(60),
+                "Rejected by the gateway; re-pair this computer",
+            );
+            return Err(Rejected(failure.error).into());
+        }
+
+        let delay = failure
+            .retry_after
+            .unwrap_or_else(|| backoff.next(failure.disposition, backoff::random()));
+        let summary = match failure.disposition {
+            Disposition::Misconfigured => "Gateway is misconfigured",
+            Disposition::Rejected => "Gateway refused this computer",
+            Disposition::Transient | Disposition::Fatal => "Gateway unavailable",
+        };
+        let seconds = delay.as_secs_f32().ceil() as u64;
+        eprintln!("{summary}: {:#}. Retrying in {seconds}s.", failure.error);
+        health.enter(
+            delay + Duration::from_secs(5),
+            &format!("{summary}; retrying in {seconds}s: {:#}", failure.error),
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+fn identity(options: &ConnectOptions, gateway: &str) -> Result<Identity> {
+    let credential_path = credential_path(&options.home, gateway);
     let saved = load_credential(&credential_path)?;
     ensure!(
         saved.as_ref().is_none_or(|saved| saved.gateway == gateway),
         "Saved gateway credential belongs to another origin"
     );
-    let device_id = saved
-        .as_ref()
-        .map(|saved| saved.device_id.clone())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let device_name = saved
-        .as_ref()
-        .map(|saved| saved.device_name.clone())
-        .unwrap_or_else(device_name);
-    let mut credential = match (&options.code, saved.as_ref()) {
+    let credential = match (&options.code, saved.as_ref()) {
         (Some(code), _) => {
             ensure!(
                 is_hex_secret(code),
@@ -70,356 +186,19 @@ pub async fn serve(control: &RemoteControl, options: ConnectOptions) -> Result<(
             "This computer is not paired with {gateway}. Open the gateway dashboard and run its connect command."
         ),
     };
-    let router = control.router();
-    let origin = gateway.clone();
-    let token = control.token().to_owned();
-    let mut delay = Duration::from_secs(1);
-    loop {
-        let attempt_started = std::time::Instant::now();
-        match connect_once(
-            &websocket,
-            &gateway,
-            &credential_path,
-            &device_id,
-            &device_name,
-            &mut credential,
-            &origin,
-            &token,
-            router.clone(),
-            options.pair_only,
-        )
-        .await
-        {
-            Ok(()) => {
-                if options.pair_only {
-                    return Ok(());
-                }
-                eprintln!("Gateway connection closed; reconnecting without replaying any request.");
-                delay = Duration::from_secs(1);
-            }
-            Err(AttemptError::Disconnected(error)) => {
-                // Only a link that never stabilised should back off further;
-                // otherwise a nightly proxy restart compounds the delay day
-                // after day (observed: 1s, 2s, 4s, 8s, 16s on consecutive days).
-                if attempt_started.elapsed() >= STABLE_CONNECTION {
-                    delay = Duration::from_secs(1);
-                }
-                eprintln!(
-                    "Gateway unavailable: {error:#}. Retrying in {}s.",
-                    delay.as_secs()
-                );
-            }
-            Err(AttemptError::Rejected(error)) => return Err(error),
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(30));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn connect_once(
-    websocket: &str,
-    gateway: &str,
-    credential_path: &Path,
-    device_id: &str,
-    device_name: &str,
-    credential: &mut Credential,
-    origin: &str,
-    token: &str,
-    router: axum::Router,
-    pair_only: bool,
-) -> std::result::Result<(), AttemptError> {
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_WIRE_MESSAGE))
-        .max_frame_size(Some(MAX_WIRE_MESSAGE));
-    let (mut socket, _) = connect_async_with_config(websocket, Some(config), false)
-        .await
-        .map_err(classify_connection_error)?;
-    let hello = HostMessage::Hello {
-        protocol: PROTOCOL_VERSION,
-        device_id: device_id.into(),
-        device_name: device_name.into(),
-        credential: match credential {
-            Credential::Enroll { code } => Credential::Enroll { code: code.clone() },
-            Credential::Device { token } => Credential::Device {
-                token: token.clone(),
-            },
-        },
-    };
-    send(&mut socket, &hello)
-        .await
-        .map_err(AttemptError::Disconnected)?;
-    let ready = tokio::time::timeout(Duration::from_secs(10), receive(&mut socket))
-        .await
-        .map_err(|_| AttemptError::Disconnected(anyhow!("gateway handshake timed out")))?
-        .map_err(AttemptError::Disconnected)?;
-    match ready {
-        GatewayMessage::Ready {
-            protocol,
-            device_id: accepted_id,
-            device_token,
-        } => {
-            if protocol != PROTOCOL_VERSION || accepted_id != device_id {
-                return Err(AttemptError::Rejected(anyhow!(
-                    "Gateway returned an incompatible host identity"
-                )));
-            }
-            if let Some(device_token) = device_token {
-                if !is_hex_secret(&device_token) {
-                    return Err(AttemptError::Rejected(anyhow!(
-                        "Gateway returned an invalid device credential"
-                    )));
-                }
-                let saved = SavedCredential {
-                    version: 1,
-                    gateway: gateway.into(),
-                    device_id: device_id.into(),
-                    device_name: device_name.into(),
-                    token: device_token.clone(),
-                };
-                save_credential(credential_path, &saved).map_err(AttemptError::Rejected)?;
-                *credential = Credential::Device {
-                    token: device_token,
-                };
-            }
-        }
-        GatewayMessage::Error { message } => {
-            return Err(AttemptError::Rejected(anyhow!(
-                "Gateway rejected this computer: {message}"
-            )));
-        }
-        GatewayMessage::Request { .. } => {
-            return Err(AttemptError::Rejected(anyhow!(
-                "Gateway sent a request before completing authentication"
-            )));
-        }
-    }
-    if pair_only {
-        eprintln!("Paired {device_name} with {gateway}.");
-        return Ok(());
-    }
-    eprintln!("Connected to {gateway} as {device_name}. Keep this process running.");
-
-    let mut strikes = 0u32;
-    loop {
-        // Bounded wait: any frame (including a pong) proves the link is alive.
-        let message = match tokio::time::timeout(HEARTBEAT_IDLE, receive_frame(&mut socket)).await {
-            Ok(frame) => match frame.map_err(AttemptError::Disconnected)? {
-                Incoming::Message(message) => {
-                    strikes = 0;
-                    message
-                }
-                Incoming::Liveness => {
-                    strikes = 0;
-                    continue;
-                }
-            },
-            Err(_) => {
-                strikes += 1;
-                if strikes > HEARTBEAT_STRIKES {
-                    return Err(AttemptError::Disconnected(anyhow!(
-                        "gateway stopped answering heartbeats after {}s",
-                        HEARTBEAT_IDLE.as_secs() * u64::from(strikes)
-                    )));
-                }
-                socket
-                    .send(Message::Ping(Vec::new().into()))
-                    .await
-                    .map_err(|error| AttemptError::Disconnected(error.into()))?;
-                continue;
-            }
-        };
-        match message {
-            GatewayMessage::Request {
-                request_id,
-                method,
-                path,
-                body,
-            } => {
-                let response = dispatch(
-                    router.clone(),
-                    token,
-                    origin,
-                    &request_id,
-                    &method,
-                    &path,
-                    body,
-                )
-                .await;
-                send(&mut socket, &response)
-                    .await
-                    .map_err(AttemptError::Disconnected)?;
-            }
-            GatewayMessage::Error { message } => {
-                return Err(AttemptError::Rejected(anyhow!(
-                    "Gateway closed the connection: {message}"
-                )));
-            }
-            GatewayMessage::Ready { .. } => {
-                return Err(AttemptError::Rejected(anyhow!(
-                    "Gateway repeated its authentication response"
-                )));
-            }
-        }
-    }
-}
-
-fn classify_connection_error(error: WebSocketError) -> AttemptError {
-    match error {
-        WebSocketError::Http(response) => AttemptError::Rejected(anyhow!(
-            "Gateway WebSocket returned HTTP {}. Verify that Pangolin bypasses authentication only for /api/gateway/connect",
-            response.status()
-        )),
-        WebSocketError::Tls(error) => {
-            AttemptError::Rejected(anyhow!("Gateway TLS validation failed: {error}"))
-        }
-        error => AttemptError::Disconnected(error.into()),
-    }
-}
-
-async fn dispatch(
-    router: axum::Router,
-    token: &str,
-    origin: &str,
-    request_id: &str,
-    method: &str,
-    path: &str,
-    body: String,
-) -> HostMessage {
-    let response = async {
-        ensure!(
-            Uuid::parse_str(request_id).is_ok(),
-            "Invalid gateway request ID"
-        );
-        ensure!(
-            body.len() <= MAX_REQUEST_BODY,
-            "Gateway request body is too large"
-        );
-        ensure!(
-            path.starts_with("/api/") && !path.starts_with("/api/gateway/") && path.len() <= 2048,
-            "Gateway request path is outside the remote API"
-        );
-        let method: Method = method.parse().context("Invalid gateway request method")?;
-        ensure!(
-            method == Method::GET || method == Method::POST,
-            "Unsupported gateway request method"
-        );
-        let mut request = Request::builder()
-            .method(method.clone())
-            .uri(path)
-            .header("x-builder-token", token);
-        if method == Method::POST {
-            request = request
-                .header("origin", origin)
-                .header("content-type", "application/json");
-        }
-        let response = router
-            .oneshot(request.body(Body::from(body))?)
-            .await
-            .context("Remote API failed")?;
-        let status = response.status().as_u16();
-        let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BODY)
-            .await
-            .context("Remote API response exceeded the gateway limit")?;
-        let body =
-            String::from_utf8(bytes.to_vec()).context("Remote API returned non-UTF-8 data")?;
-        Ok::<_, anyhow::Error>((status, body))
-    }
-    .await;
-    let (status, body) = match response {
-        Ok(response) => response,
-        Err(error) => (
-            502,
-            json_error(&format!("Host rejected the gateway request: {error:#}")),
-        ),
-    };
-    HostMessage::Response {
-        request_id: request_id.into(),
-        status,
-        body,
-    }
-}
-
-fn json_error(message: &str) -> String {
-    serde_json::to_string(&serde_json::json!({"error":message}))
-        .unwrap_or_else(|_| "{\"error\":\"Host request failed\"}".into())
-}
-
-/// How long the host waits for any frame before probing the gateway.
-///
-/// Without this the serve loop sat in `socket.next().await` forever: a proxy
-/// restart or NAT timeout kills the TCP connection without a close frame, so
-/// the host kept reporting "Connected" while the gateway had already marked it
-/// offline. That is what made the dashboard ask for a new connect command even
-/// though pairing was intact — and re-pairing then invalidated the credential
-/// the still-running service was holding, which is the loop we are breaking.
-const HEARTBEAT_IDLE: Duration = Duration::from_secs(30);
-/// Unanswered probes tolerated before declaring the connection dead.
-const HEARTBEAT_STRIKES: u32 = 2;
-/// A connection that survived this long is treated as healthy, so the next
-/// drop retries immediately instead of inheriting a grown backoff.
-const STABLE_CONNECTION: Duration = Duration::from_secs(60);
-
-/// A frame from the gateway: either a protocol message, or mere evidence that
-/// the peer is still alive (pong/ping). Liveness must be visible to the serve
-/// loop, otherwise an idle-but-healthy link looks identical to a dead one.
-enum Incoming {
-    Message(GatewayMessage),
-    Liveness,
-}
-
-async fn send(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    message: &HostMessage,
-) -> Result<()> {
-    let text = serde_json::to_string(message)?;
-    ensure!(
-        text.len() <= MAX_WIRE_MESSAGE,
-        "Host message exceeds the wire limit"
-    );
-    socket.send(Message::Text(text.into())).await?;
-    Ok(())
-}
-
-async fn receive(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> Result<GatewayMessage> {
-    loop {
-        match receive_frame(socket).await? {
-            Incoming::Message(message) => return Ok(message),
-            Incoming::Liveness => {}
-        }
-    }
-}
-
-/// Reads exactly one frame, reporting keepalive traffic instead of hiding it.
-async fn receive_frame(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> Result<Incoming> {
-    match socket.next().await {
-        Some(Ok(Message::Text(text))) => {
-            ensure!(
-                text.len() <= MAX_WIRE_MESSAGE,
-                "Gateway message exceeds the wire limit"
-            );
-            Ok(Incoming::Message(
-                serde_json::from_str(&text).context("Invalid gateway message")?,
-            ))
-        }
-        Some(Ok(Message::Ping(value))) => {
-            socket.send(Message::Pong(value)).await?;
-            Ok(Incoming::Liveness)
-        }
-        Some(Ok(Message::Close(_))) | None => anyhow::bail!("gateway disconnected"),
-        Some(Err(error)) => Err(error.into()),
-        Some(Ok(_)) => Ok(Incoming::Liveness),
-    }
+    Ok(Identity {
+        gateway: gateway.to_owned(),
+        device_id: saved
+            .as_ref()
+            .map(|saved| saved.device_id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        device_name: saved
+            .as_ref()
+            .map(|saved| saved.device_name.clone())
+            .unwrap_or_else(device_name),
+        credential,
+        credential_path,
+    })
 }
 
 fn gateway_urls(value: &str) -> Result<(String, String)> {

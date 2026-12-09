@@ -98,6 +98,7 @@ impl Fixture {
 
     fn agent(&self, profile: Profile, replies: Vec<Message>) -> Agent<Replies> {
         Agent {
+            extensions: None,
             provider: Replies {
                 replies: Mutex::new(replies),
                 requests: Mutex::new(vec![]),

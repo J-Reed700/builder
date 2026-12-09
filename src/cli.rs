@@ -183,9 +183,9 @@ pub enum ConfigCommand {
         no_stream: bool,
         #[arg(long)]
         no_tools: bool,
-        #[arg(long, default_value_t = 32768)]
+        #[arg(long, default_value_t = 65536)]
         context_tokens: usize,
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 16384)]
         max_output_tokens: usize,
     },
     /// Choose the default endpoint profile.
@@ -236,6 +236,21 @@ impl Cli {
         } else {
             self.approval.into()
         }
+    }
+
+    /// Build validated runtime profile overrides from CLI flags
+    /// (`--pipeline`, `--set`, `--base-url`, `--model`).
+    pub fn profile_overrides(&self) -> anyhow::Result<builder_core::config::ProfileOverrides> {
+        let mut overrides = builder_core::config::ProfileOverrides::default();
+        overrides.apply_pipeline_assignments(&self.pipeline)?;
+        overrides.apply_assignments(&self.set)?;
+        if let Some(url) = &self.base_url {
+            overrides.set_base_url(url)?;
+        }
+        if let Some(model) = &self.model {
+            overrides.set_model(model)?;
+        }
+        Ok(overrides)
     }
 }
 

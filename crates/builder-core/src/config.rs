@@ -28,6 +28,10 @@ pub struct Profile {
     pub api_key: Option<Secret>,
     pub headers: BTreeMap<String, Secret>,
     pub roles: Vec<ModelRole>,
+    /// Optional swap-minimizing macro-phase model/profile routing
+    /// (`planner` → single swap → `implementer`, plus optional cloud `reviewer`).
+    #[serde(default, skip_serializing_if = "RoleRouting::is_empty")]
+    pub routing: RoleRouting,
     pub completion: CompletionOptions,
     pub extra_body: BTreeMap<String, serde_json::Value>,
     pub stream: bool,
@@ -55,17 +59,18 @@ impl Default for Profile {
             api_key: None,
             headers: BTreeMap::new(),
             roles: vec![ModelRole::Chat],
+            routing: RoleRouting::default(),
             completion: CompletionOptions::default(),
             extra_body: BTreeMap::new(),
             stream: true,
             tools: true,
-            context_tokens: 32768,
-            max_output_tokens: 4096,
+            context_tokens: 65536,
+            max_output_tokens: 16384,
             auto_compact: true,
             compact_at_percent: 75,
             max_attempts: 5,
             connect_timeout_secs: 10,
-            idle_timeout_secs: 90,
+            idle_timeout_secs: 300,
             request_timeout_secs: 900,
             reasoning_history: ReasoningHistory::Strip,
         }
@@ -125,7 +130,113 @@ pub enum ModelRole {
     Rerank,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Target profile and/or model for a macro-phase orchestration role.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleTarget {
+    /// Optional profile name from `config.profiles` (e.g. `"claude"` for cloud escalation).
+    /// When `None`, stays on the active profile's endpoint and switches only `model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional model override for this role. When `None` and `profile` is set,
+    /// uses that target profile's configured `model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl RoleTarget {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none() && self.model.is_none()
+    }
+
+    pub fn validate(&self, role_name: &str) -> Result<()> {
+        ensure!(
+            !self.is_empty(),
+            "routing.{role_name} must specify at least one of profile or model"
+        );
+        if let Some(profile) = &self.profile {
+            ensure!(
+                !profile.trim().is_empty(),
+                "routing.{role_name}.profile cannot be empty"
+            );
+        }
+        if let Some(model) = &self.model {
+            ensure!(
+                !model.trim().is_empty(),
+                "routing.{role_name}.model cannot be empty"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Optional swap-minimizing macro-phase routing configuration for a [`Profile`].
+///
+/// Existing configs without `[profiles.<name>.routing]` default to empty and
+/// preserve single-model behavior identically.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleRouting {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planner: Option<RoleTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implementer: Option<RoleTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<RoleTarget>,
+    /// Automatically escalate to `reviewer` (typically a cloud profile with
+    /// zero local VRAM swaps) when repeated stall recovery triggers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub escalate_on_stall: bool,
+}
+
+impl RoleRouting {
+    pub fn is_empty(&self) -> bool {
+        self.planner.is_none()
+            && self.implementer.is_none()
+            && self.reviewer.is_none()
+            && !self.escalate_on_stall
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.planner.is_some() || self.implementer.is_some() || self.reviewer.is_some()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(target) = &self.planner {
+            target.validate("planner")?;
+        }
+        if let Some(target) = &self.implementer {
+            target.validate("implementer")?;
+        }
+        if let Some(target) = &self.reviewer {
+            target.validate("reviewer")?;
+        }
+        Ok(())
+    }
+}
+
+/// Config-level tool and shell command prefix allowlists.
+///
+/// Never overrides `ApprovalMode::ReadOnly`; only auto-approves matching
+/// actions when interactive confirmation (`ApprovalMode::Ask`) would prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionsConfig {
+    /// Shell command prefixes allowed without prompting (e.g. `["cargo test", "git status"]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_shell_prefixes: Vec<String>,
+    /// Canonical tool names allowed without prompting (e.g. `["edit_file", "write_file"]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+}
+
+impl PermissionsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.allow_shell_prefixes.is_empty() && self.allow_tools.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompletionOptions {
     pub temperature: Option<f64>,
@@ -136,6 +247,51 @@ pub struct CompletionOptions {
     pub frequency_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
+}
+
+/// Request-scoped runtime configuration separated from immutable HTTP transport
+/// settings (`api`, `base_url`, credentials, headers, and client timeouts).
+///
+/// Keeping these separate gives `Agent` and `Endpoint` a single source of truth
+/// for per-request model/budget/sampling choices without rebuilding
+/// `reqwest::Client` on `/model`, `/set`, `/settings`, or `fit_context`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRuntimeConfig {
+    pub model: String,
+    pub stream: bool,
+    pub tools: bool,
+    pub context_tokens: usize,
+    pub max_output_tokens: usize,
+    pub max_attempts: u32,
+    pub reasoning_history: ReasoningHistory,
+    pub completion: CompletionOptions,
+    pub extra_body: BTreeMap<String, serde_json::Value>,
+}
+
+impl SessionRuntimeConfig {
+    pub fn from_profile(profile: &Profile) -> Self {
+        Self {
+            model: profile.model.clone(),
+            stream: profile.stream,
+            tools: profile.tools,
+            context_tokens: profile.context_tokens,
+            max_output_tokens: profile.max_output_tokens,
+            max_attempts: profile.max_attempts,
+            reasoning_history: profile.reasoning_history,
+            completion: profile.completion.clone(),
+            extra_body: profile.extra_body.clone(),
+        }
+    }
+
+    pub fn sends_reasoning(&self) -> bool {
+        self.reasoning_history == ReasoningHistory::Send
+    }
+}
+
+impl From<&Profile> for SessionRuntimeConfig {
+    fn from(profile: &Profile) -> Self {
+        Self::from_profile(profile)
+    }
 }
 impl Profile {
     pub fn supports_chat(&self) -> bool {
@@ -150,6 +306,7 @@ impl Profile {
 
     pub fn validate(&self) -> Result<()> {
         self.pipeline.validate()?;
+        self.routing.validate()?;
         validate_base_url(&self.base_url)?;
         ensure!(!self.model.trim().is_empty(), "Model cannot be empty");
         ensure!(
@@ -289,6 +446,10 @@ pub enum EmbeddingBackend {
 pub struct MemorySettings {
     pub enabled: bool,
     pub embedding_profile: Option<String>,
+    /// Optional dedicated profile for background memory extraction (avoids sharing
+    /// a single-slot local GPU KV cache or triggering `llama-gate` swaps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_profile: Option<String>,
     pub embedding_backend: EmbeddingBackend,
     pub local_model_dir: Option<std::path::PathBuf>,
     pub query_prefix: String,
@@ -302,6 +463,8 @@ pub struct MemorySettings {
 pub struct Config {
     #[serde(default)]
     pub memory: MemorySettings,
+    #[serde(default, skip_serializing_if = "PermissionsConfig::is_empty")]
+    pub permissions: PermissionsConfig,
     pub default_profile: String,
     pub profiles: BTreeMap<String, Profile>,
 }
@@ -309,6 +472,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             memory: MemorySettings::default(),
+            permissions: PermissionsConfig::default(),
             default_profile: "local".into(),
             profiles: BTreeMap::from([("local".into(), Profile::default())]),
         }
@@ -393,4 +557,91 @@ pub fn home(override_path: Option<PathBuf>) -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("dev", "builder", "builder")
         .context("Cannot find data directory; set BUILDER_HOME")?;
     Ok(dirs.data_local_dir().to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_without_routing_or_permissions_remains_compatible() {
+        let legacy = r#"
+default_profile = "local"
+
+[profiles.local]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen4-27b"
+roles = ["chat"]
+"#;
+        let parsed: Config = toml::from_str(legacy).expect("legacy config should parse");
+        assert!(parsed.permissions.is_empty());
+        assert!(parsed.profiles["local"].routing.is_empty());
+        parsed.profiles["local"].validate().unwrap();
+        let rendered = toml::to_string_pretty(&parsed).unwrap();
+        assert!(!rendered.contains("[permissions]"));
+        assert!(!rendered.contains(".routing]"));
+    }
+
+    #[test]
+    fn routing_and_permissions_toml_round_trip_and_validate() {
+        let toml_src = r#"
+default_profile = "local"
+
+[permissions]
+allow_shell_prefixes = ["cargo test", "git status"]
+allow_tools = ["edit_file"]
+
+[profiles.local]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen4-27b"
+roles = ["chat"]
+
+[profiles.local.routing]
+escalate_on_stall = true
+
+[profiles.local.routing.planner]
+model = "qwen4-27b"
+
+[profiles.local.routing.implementer]
+model = "qwen4-35b-a3b"
+
+[profiles.local.routing.reviewer]
+profile = "claude"
+
+[profiles.claude]
+api = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+model = "claude-sonnet-4-5"
+roles = ["chat"]
+"#;
+        let parsed: Config = toml::from_str(toml_src).expect("routing+permissions should parse");
+        assert_eq!(
+            parsed.permissions.allow_shell_prefixes,
+            vec!["cargo test", "git status"]
+        );
+        assert_eq!(parsed.permissions.allow_tools, vec!["edit_file"]);
+        let routing = &parsed.profiles["local"].routing;
+        assert!(routing.escalate_on_stall);
+        assert_eq!(
+            routing.planner.as_ref().and_then(|t| t.model.as_deref()),
+            Some("qwen4-27b")
+        );
+        assert_eq!(
+            routing
+                .implementer
+                .as_ref()
+                .and_then(|t| t.model.as_deref()),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(
+            routing.reviewer.as_ref().and_then(|t| t.profile.as_deref()),
+            Some("claude")
+        );
+        parsed.profiles["local"].validate().unwrap();
+
+        // Empty RoleTarget fails validation.
+        let mut invalid = parsed.profiles["local"].clone();
+        invalid.routing.planner = Some(RoleTarget::default());
+        assert!(invalid.validate().is_err());
+    }
 }

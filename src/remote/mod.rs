@@ -9,7 +9,7 @@ use self::auth::{authenticate, headers, load_token};
 use crate::agent::ApprovalMode;
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
-use builder_core::config::Config;
+use builder_core::config::{Config, ProfileOverrides};
 use builder_tools::Workspace;
 use serde::Serialize;
 use std::{
@@ -29,6 +29,7 @@ pub struct RemoteOptions {
     pub config_home: PathBuf,
     pub workspace: PathBuf,
     pub profile: Option<String>,
+    pub overrides: ProfileOverrides,
     pub approval: ApprovalMode,
     pub max_rounds: Option<usize>,
     pub origin: String,
@@ -138,7 +139,8 @@ impl RemoteControl {
         );
         HeaderValue::from_str(&options.origin).context("Invalid origin")?;
         let config = Config::load(&options.config_home)?;
-        config.profile(options.profile.as_deref())?;
+        let (_, base_profile) = config.profile(options.profile.as_deref())?;
+        options.overrides.apply_to(&base_profile)?;
         let token = load_token(&options.home)?;
         Ok(Self {
             shared: Arc::new(Shared {
