@@ -32,7 +32,8 @@ pub(super) enum Disposition {
 pub(super) struct Failure {
     pub(super) disposition: Disposition,
     pub(super) error: anyhow::Error,
-    /// A server-provided delay (`Retry-After`) that overrides the backoff.
+    /// A server-provided delay (`Retry-After`) that replaces the scheduled
+    /// backoff, though never below the schedule's base.
     pub(super) retry_after: Option<Duration>,
 }
 

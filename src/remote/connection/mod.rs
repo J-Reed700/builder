@@ -146,9 +146,7 @@ pub async fn serve(control: &RemoteControl, options: ConnectOptions) -> Result<(
             return Err(Rejected(failure.error).into());
         }
 
-        let delay = failure
-            .retry_after
-            .unwrap_or_else(|| backoff.next(failure.disposition, backoff::random()));
+        let delay = backoff.after(&failure, backoff::random());
         let summary = match failure.disposition {
             Disposition::Misconfigured => "Gateway is misconfigured",
             Disposition::Rejected => "Gateway refused this computer",
@@ -252,11 +250,6 @@ mod tests {
         assert!(gateway_urls("https://builder.example.com/path").is_err());
         assert!(gateway_urls("file:///tmp/socket").is_err());
     }
-}
-
-#[cfg(test)]
-mod url_tests {
-    use super::gateway_urls;
 
     #[test]
     fn gateway_url_rejects_credentials_queries_fragments_and_missing_hosts() {
