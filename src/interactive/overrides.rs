@@ -1,4 +1,5 @@
 //! Interactive `/model` and `/set` runtime handlers and `llama-gate` pre-warm helpers.
+use super::session_commands::SessionState;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::Agent,
@@ -14,12 +15,14 @@ use builder_core::{
     store::Store,
 };
 use builder_provider::{
-    Endpoint, ModelCatalog, ModelEntry,
+    Endpoint, ModelCatalog, ModelEntry, Provider,
     gate::{GateStatus, GateSwitchError},
 };
 use console::style;
+use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::time::Instant;
 
 fn picker_option(entry: &ModelEntry) -> ModelOption {
     ModelOption {
@@ -146,69 +149,68 @@ pub(crate) fn split_args(input: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-/// Pre-warm `llama-gate` for `chosen` when `gate` advertises it in its switcher
-/// and it is not already active. Ctrl+C cancels waiting and leaves the session
-/// override intact for lazy switching on the next request.
+/// Await `swap`, the load of `model` on a `llama-gate`, telling the user it is
+/// under way. Ctrl+C abandons the wait: `None`, with the swap dropped. That is
+/// safe, because the endpoint does not know which model the host serves after
+/// a swap that did not finish and checks before its next request.
+pub(crate) async fn await_gate_swap<T>(
+    model: &str,
+    swap: impl Future<Output = T>,
+) -> Result<Option<T>> {
+    eprintln!(
+        "  Switching llama-gate to {} (this can take ~1-2 min; Ctrl+C to skip)...",
+        ui::safe(model)
+    );
+    tokio::select! {
+        result = swap => Ok(Some(result)),
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            Ok(None)
+        }
+    }
+}
+
+/// Pre-warm `llama-gate` for `chosen` when `gate` says a swap would load it.
+/// Ctrl+C cancels waiting and leaves the session override intact for lazy
+/// switching on the next request.
 pub(crate) async fn prewarm_gate_if_needed(
     endpoint: &Endpoint,
     gate: Option<&GateStatus>,
     chosen: &str,
 ) -> Result<()> {
-    let Some(gate) = gate else {
-        return Ok(());
-    };
-    let is_switchable = gate
-        .switcher_models
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(chosen));
-    if !is_switchable {
+    if !gate.is_some_and(|gate| gate.would_load(chosen)) {
         return Ok(());
     }
-    let already_active = gate
-        .active_model
-        .as_deref()
-        .is_some_and(|active| active.eq_ignore_ascii_case(chosen));
-    if already_active {
-        return Ok(());
-    }
-
-    eprintln!(
-        "  Switching llama-gate to {} (this can take ~1-2 min; Ctrl+C to skip pre-warm)...",
-        ui::safe(chosen)
-    );
-    tokio::select! {
-        result = endpoint.switch_gate_model(chosen) => match result {
-            Ok(Some(res)) => {
-                if res.status == "already_active" {
-                    println!("  Model '{}' is already loaded.", ui::safe(&res.model));
-                } else {
-                    println!(
-                        "  Switched llama-gate to '{}' in {:.1}s.",
-                        ui::safe(&res.model),
-                        res.elapsed_s
-                    );
-                }
+    let started = Instant::now();
+    match await_gate_swap(chosen, endpoint.switch_model(chosen)).await? {
+        Some(Ok(true)) => {
+            println!(
+                "  Switched llama-gate to '{}' in {:.1}s.",
+                ui::safe(chosen),
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        Some(Ok(false)) => {
+            println!("  Model '{}' is already loaded.", ui::safe(chosen));
+            Ok(())
+        }
+        Some(Err(err)) => {
+            if matches!(
+                err.downcast_ref::<GateSwitchError>(),
+                Some(GateSwitchError::InvalidModel { .. })
+            ) {
+                Err(err)
+            } else {
+                eprintln!(
+                    "  {} llama-gate switch failed: {} (continuing with session selection)",
+                    style("!").yellow(),
+                    ui::safe(&format!("{err:#}"))
+                );
                 Ok(())
             }
-            Ok(None) => Ok(()),
-            Err(err) => {
-                if matches!(
-                    err.downcast_ref::<GateSwitchError>(),
-                    Some(GateSwitchError::InvalidModel { .. })
-                ) {
-                    Err(err)
-                } else {
-                    eprintln!(
-                        "  {} llama-gate switch failed: {} (continuing with session selection)",
-                        style("!").yellow(),
-                        ui::safe(&format!("{err:#}"))
-                    );
-                    Ok(())
-                }
-            }
-        },
-        signal = tokio::signal::ctrl_c() => {
-            signal?;
+        }
+        None => {
             println!(
                 "  Pre-warm cancelled; {} is selected for this session (llama-gate will switch on next request).",
                 ui::safe(chosen)
@@ -251,25 +253,21 @@ fn write_model_catalog(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_model_command(
     arg_str: &str,
     plain: bool,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    config_home: &Path,
-    profile_name: &str,
-    config: &mut Config,
-    base_profile: &mut Profile,
-    overrides: &mut ProfileOverrides,
+    state: &mut SessionState,
 ) -> Result<()> {
     let args = split_args(arg_str)?;
     if args.is_empty() {
         let catalog = agent.provider.discover_models().await?;
-        let config_model = overrides
+        let config_model = state
+            .overrides
             .get("model")
             .is_some()
-            .then_some(base_profile.model.as_str());
+            .then_some(state.base_profile.model.as_str());
         if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() {
             let picker = picker_catalog(&catalog);
             match choose(&picker, &agent.profile.model, config_model)? {
@@ -281,16 +279,12 @@ pub(crate) async fn handle_model_command(
                         false,
                         agent,
                         store,
-                        config_home,
-                        profile_name,
-                        config,
-                        base_profile,
-                        overrides,
+                        state,
                     )
                     .await?;
                 }
                 ModelPick::ResetToConfig => {
-                    reset_model_override(agent, store, base_profile, overrides).await?;
+                    reset_model_override(agent, store, state).await?;
                 }
                 ModelPick::Cancelled => {
                     println!("Model unchanged ({}).", ui::safe(&agent.profile.model));
@@ -304,22 +298,19 @@ pub(crate) async fn handle_model_command(
 
     if args[0].eq_ignore_ascii_case("reset") {
         ensure!(args.len() == 1, "Usage: /model reset");
-        reset_model_override(agent, store, base_profile, overrides).await?;
+        reset_model_override(agent, store, state).await?;
         return Ok(());
     }
     if args[0].eq_ignore_ascii_case("save") {
         ensure!(args.len() == 1, "Usage: /model save");
         let target_model = agent.profile.model.clone();
-        persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
-            profile.model = target_model.clone();
-            Ok(())
-        })?;
-        let _ = overrides.reset_key("model");
-        store.save_session_overrides(&agent.session, overrides)?;
+        persist_model(&target_model, state)?;
+        let _ = state.overrides.reset_key("model");
+        store.save_session_overrides(&agent.session, &state.overrides)?;
         println!(
             "Saved model '{}' for profile '{}' to config.toml.",
-            ui::safe(&base_profile.model),
-            ui::safe(profile_name)
+            ui::safe(&state.base_profile.model),
+            ui::safe(&state.profile_name)
         );
         return Ok(());
     }
@@ -353,11 +344,7 @@ pub(crate) async fn handle_model_command(
         save,
         agent,
         store,
-        config_home,
-        profile_name,
-        config,
-        base_profile,
-        overrides,
+        state,
     )
     .await
 }
@@ -386,7 +373,6 @@ async fn resolve_candidate_model(
     query.to_owned()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply_model_selection(
     chosen: &str,
     catalog: Option<&ModelCatalog>,
@@ -394,15 +380,11 @@ async fn apply_model_selection(
     save: bool,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    config_home: &Path,
-    profile_name: &str,
-    config: &mut Config,
-    base_profile: &mut Profile,
-    overrides: &mut ProfileOverrides,
+    state: &mut SessionState,
 ) -> Result<()> {
-    let mut candidate = overrides.clone();
+    let mut candidate = state.overrides.clone();
     candidate.set_model(chosen)?;
-    let effective = candidate.apply_to(base_profile)?;
+    let effective = candidate.apply_to(&state.base_profile)?;
 
     let gate = match catalog.and_then(|c| c.gate.as_ref()) {
         Some(g) => Some(g.clone()),
@@ -412,22 +394,19 @@ async fn apply_model_selection(
         prewarm_gate_if_needed(&agent.provider, gate.as_ref(), chosen).await?;
     }
 
-    let fit = agent.reconfigure_endpoint(effective).await?;
-    *overrides = candidate;
+    agent.reconfigure_endpoint(effective).await?;
+    let fit = agent.context_fit().await;
+    state.overrides = candidate;
 
-    let mut saved_label = if overrides.get("model").is_some() {
+    let mut saved_label = if state.overrides.get("model").is_some() {
         "session override"
     } else {
         "matches config.toml"
     };
     if save {
-        let model_to_save = agent.profile.model.clone();
-        match persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
-            profile.model = model_to_save.clone();
-            Ok(())
-        }) {
+        match persist_model(&agent.profile.model, state) {
             Ok(()) => {
-                let _ = overrides.reset_key("model");
+                let _ = state.overrides.reset_key("model");
                 saved_label = "saved to config.toml";
             }
             Err(err) => {
@@ -439,9 +418,9 @@ async fn apply_model_selection(
             }
         }
     }
-    store.save_session_overrides(&agent.session, overrides)?;
+    store.save_session_overrides(&agent.session, &state.overrides)?;
 
-    print_model_switch_summary(agent, saved_label, fit.is_some(), gate.as_ref());
+    print_model_switch_summary(agent, saved_label, fit.is_some(), gate.as_ref()).await;
     if let Some(gate) = &gate
         && !gate.switcher_models.is_empty()
         && !gate
@@ -460,39 +439,40 @@ async fn apply_model_selection(
 async fn reset_model_override(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    base_profile: &Profile,
-    overrides: &mut ProfileOverrides,
+    state: &mut SessionState,
 ) -> Result<()> {
-    let mut candidate = overrides.clone();
+    let mut candidate = state.overrides.clone();
     let changed = candidate.reset_key("model")?;
     if !changed {
         println!(
             "Model is already using config.toml ({}).",
-            ui::safe(&base_profile.model)
+            ui::safe(&state.base_profile.model)
         );
         return Ok(());
     }
-    let effective = candidate.apply_to(base_profile)?;
-    let fit = agent.reconfigure_endpoint(effective).await?;
-    *overrides = candidate;
-    store.save_session_overrides(&agent.session, overrides)?;
+    let effective = candidate.apply_to(&state.base_profile)?;
+    agent.reconfigure_endpoint(effective).await?;
+    let fit = agent.context_fit().await;
+    state.overrides = candidate;
+    store.save_session_overrides(&agent.session, &state.overrides)?;
     let gate = agent.provider.gate_status().await;
-    print_model_switch_summary(agent, "reset to config.toml", fit.is_some(), gate.as_ref());
+    print_model_switch_summary(agent, "reset to config.toml", fit.is_some(), gate.as_ref()).await;
     Ok(())
 }
 
-fn print_model_switch_summary(
+async fn print_model_switch_summary(
     agent: &Agent<Endpoint>,
     origin_label: &str,
     fitted: bool,
     gate: Option<&GateStatus>,
 ) {
     let fitted_note = if fitted { " (server-fitted)" } else { "" };
+    let window = agent.effective_context().await;
     println!(
         "\n  Model: {} ({origin_label}) · {} ctx{fitted_note} · {} max output",
         ui::safe(&agent.profile.model),
-        ui::panel::count(agent.profile.context_tokens),
-        ui::panel::count(agent.profile.max_output_tokens),
+        ui::panel::count(window),
+        ui::panel::count(agent.fitted_output(window)),
     );
     if has_pinned_completion(&agent.profile) {
         println!("  Tip: /set completion=auto to use model server defaults");
@@ -519,17 +499,23 @@ fn has_pinned_completion(profile: &Profile) -> bool {
         || !c.stop.is_empty()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_set_command(
+pub(super) async fn handle_set_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    config_home: &Path,
-    profile_name: &str,
-    config: &mut Config,
-    base_profile: &mut Profile,
-    overrides: &mut ProfileOverrides,
+    state: &mut SessionState,
 ) -> Result<()> {
+    let SessionState {
+        config_home,
+        profile_name,
+        config,
+        base_profile,
+        overrides,
+        router,
+        ..
+    } = state;
+    let (config_home, profile_name) = (config_home.as_path(), profile_name.as_str());
+    let routed_model = router.active_model();
     let args = split_args(arg_str)?;
     if args.is_empty() {
         print_effective_settings(agent, profile_name, overrides);
@@ -545,7 +531,7 @@ pub(crate) async fn handle_set_command(
                 Ok(())
             })?;
             overrides.clear();
-            let effective = base_profile.clone();
+            let effective = effective_profile(base_profile, overrides, routed_model)?;
             agent.reconfigure_endpoint(effective).await?;
             store.save_session_overrides(&agent.session, overrides)?;
             println!(
@@ -576,7 +562,15 @@ pub(crate) async fn handle_set_command(
                 }
                 reset_keys.join(", ")
             };
-            apply_override_candidate(candidate, agent, store, base_profile, overrides).await?;
+            apply_override_candidate(
+                candidate,
+                agent,
+                store,
+                base_profile,
+                overrides,
+                routed_model,
+            )
+            .await?;
             println!("Reset {summary} to config.toml defaults.");
             return Ok(());
         }
@@ -587,7 +581,15 @@ pub(crate) async fn handle_set_command(
             for key in &args[1..] {
                 affected.extend(candidate.unset_field(key)?);
             }
-            apply_override_candidate(candidate, agent, store, base_profile, overrides).await?;
+            apply_override_candidate(
+                candidate,
+                agent,
+                store,
+                base_profile,
+                overrides,
+                routed_model,
+            )
+            .await?;
             println!(
                 "Unset {} (server defaults now apply for this session).",
                 ui::safe(&affected.join(", "))
@@ -599,7 +601,15 @@ pub(crate) async fn handle_set_command(
 
     let mut candidate = overrides.clone();
     candidate.apply_assignments(&args)?;
-    apply_override_candidate(candidate, agent, store, base_profile, overrides).await?;
+    apply_override_candidate(
+        candidate,
+        agent,
+        store,
+        base_profile,
+        overrides,
+        routed_model,
+    )
+    .await?;
     println!(
         "\n  Updated runtime settings for '{}' ({} active override{}):",
         ui::safe(profile_name),
@@ -613,12 +623,30 @@ pub(crate) async fn handle_set_command(
         };
         println!("    {}", ui::safe(&rendered));
     }
+    let window = agent.effective_context().await;
     println!(
         "  Context: {} · max output: {}\n",
-        ui::panel::count(agent.profile.context_tokens),
-        ui::panel::count(agent.profile.max_output_tokens)
+        ui::panel::count(window),
+        ui::panel::count(agent.fitted_output(window))
     );
     Ok(())
+}
+
+/// The profile the session runs for `overrides` over `base`. One rule decides
+/// its model: the user's explicit model override if there is one, else the
+/// model routing has put the session on, `routed_model` (an automatic swap is
+/// never stored as an override, and rebuilding the profile for another setting
+/// must not undo it), which is the base's until routing moves it.
+pub(crate) fn effective_profile(
+    base: &Profile,
+    overrides: &ProfileOverrides,
+    routed_model: &str,
+) -> Result<Profile> {
+    let mut profile = overrides.apply_to(base)?;
+    if overrides.get("model").is_none() {
+        profile.model = routed_model.to_owned();
+    }
+    Ok(profile)
 }
 
 async fn apply_override_candidate(
@@ -627,8 +655,16 @@ async fn apply_override_candidate(
     store: &mut Store,
     base_profile: &Profile,
     overrides: &mut ProfileOverrides,
+    routed_model: &str,
 ) -> Result<()> {
-    let effective = candidate.apply_to(base_profile)?;
+    // Removing the model override returns the session to the base's model, not
+    // to the one that override had chosen.
+    let routed_model = if overrides.get("model").is_some() && candidate.get("model").is_none() {
+        base_profile.model.as_str()
+    } else {
+        routed_model
+    };
+    let effective = effective_profile(base_profile, &candidate, routed_model)?;
     agent.reconfigure_endpoint(effective).await?;
     *overrides = candidate;
     store.save_session_overrides(&agent.session, overrides)?;
@@ -716,6 +752,20 @@ fn print_effective_settings(
             ui::panel::width(),
         )
     );
+}
+
+/// Save `model` as the session profile's model in `config.toml`.
+fn persist_model(model: &str, state: &mut SessionState) -> Result<()> {
+    persist_profile_update(
+        &state.config_home,
+        &state.profile_name,
+        &mut state.config,
+        &mut state.base_profile,
+        |profile| {
+            profile.model = model.to_owned();
+            Ok(())
+        },
+    )
 }
 
 fn persist_profile_update<F>(
@@ -807,7 +857,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let base_profile = Profile::default();
-        let mut config = Config {
+        let config = Config {
             memory: Default::default(),
             permissions: Default::default(),
             trusted_workspaces: Default::default(),
@@ -816,10 +866,18 @@ mod tests {
         };
         config.save(home.path()).unwrap();
 
-        let mut base = base_profile.clone();
         let mut overrides = ProfileOverrides::default();
         overrides.set_model("qwen4-35b-a3b-ud-q6_k_xl").unwrap();
-        let effective = overrides.apply_to(&base).unwrap();
+        let effective = overrides.apply_to(&base_profile).unwrap();
+        let mut state = SessionState::new(
+            "local".into(),
+            home.path().into(),
+            home.path().into(),
+            config,
+            base_profile.clone(),
+            overrides,
+            &effective.model,
+        );
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("test", "local", workspace.path(), "sys")
@@ -839,23 +897,13 @@ mod tests {
             ("reset --save", "Usage: /model reset"),
             ("save --lazy", "Usage: /model save"),
         ] {
-            let err = handle_model_command(
-                bad_args,
-                true,
-                &mut agent,
-                &mut store,
-                home.path(),
-                "local",
-                &mut config,
-                &mut base,
-                &mut overrides,
-            )
-            .await
-            .unwrap_err();
+            let err = handle_model_command(bad_args, true, &mut agent, &mut store, &mut state)
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
             assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
-            assert_eq!(base.model, base_profile.model);
-            assert!(overrides.get("model").is_some());
+            assert_eq!(state.base_profile.model, base_profile.model);
+            assert!(state.overrides.get("model").is_some());
         }
     }
 
@@ -899,5 +947,37 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("llama-gate"), "{text}");
         assert!(text.contains("No models advertised by server."), "{text}");
+    }
+
+    #[test]
+    fn a_rebuilt_profile_keeps_the_routed_model_unless_the_user_chose_one() {
+        let base = Profile {
+            model: "base-model".into(),
+            ..Profile::default()
+        };
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["temperature=0.2".to_owned()])
+            .unwrap();
+        // Routing put the session on the implementer; `/set temperature` must
+        // not send it back to the base's model.
+        let profile = effective_profile(&base, &overrides, "implementer").unwrap();
+        assert_eq!(profile.model, "implementer");
+        assert_eq!(profile.completion.temperature, Some(0.2));
+        // Before routing has moved it, the routed model is the base's.
+        assert_eq!(
+            effective_profile(&base, &overrides, "base-model")
+                .unwrap()
+                .model,
+            "base-model"
+        );
+        // An explicit model override wins over routing.
+        overrides.set_model("mine").unwrap();
+        assert_eq!(
+            effective_profile(&base, &overrides, "implementer")
+                .unwrap()
+                .model,
+            "mine"
+        );
     }
 }

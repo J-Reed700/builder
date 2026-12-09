@@ -31,6 +31,9 @@ pub(super) struct RequestContext<'a> {
     pub reported_warnings: &'a mut ReportedWarnings,
 }
 
+/// Picks one optional packet out of a [`RuntimeBlock`].
+type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
+
 /// The request-only packets that trail the durable history. They travel as
 /// ONE labelled user message, so their size is measured on that message:
 /// every decision about the request and the estimate recorded for it use the
@@ -248,7 +251,7 @@ impl<P: Provider> Agent<P> {
         }
         // Optional packets are omitted in this order until the request fits or
         // none is left.
-        let omissions: [(fn(&mut RuntimeBlock) -> &mut Option<Message>, &str); 4] = [
+        let omissions: [(Slot, &str); 4] = [
             (
                 |block| &mut block.code_packet,
                 "Automatic code-index reference omitted for this request to fit the configured context budget; the index and code_search tool remain available",

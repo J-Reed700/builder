@@ -664,6 +664,13 @@ async fn plan_mode_blocks_worktree_subagents_while_allowing_readonly_subagents()
         )],
     );
 
+    let mut plan_router = builder::agent::MacroPhaseRouter::new(
+        "local".into(),
+        Profile::default(),
+        Default::default(),
+    );
+    let proposal = plan_router.propose_plan_mode(true).unwrap();
+    plan_router.commit(proposal).unwrap();
     let mut agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run_with_options(
@@ -671,8 +678,7 @@ async fn plan_mode_blocks_worktree_subagents_while_allowing_readonly_subagents()
             &mut |_| {},
             &mut |_| true,
             RunOptions {
-                plan_mode: true,
-                router: None,
+                router: Some(&mut plan_router),
             },
         )
         .await

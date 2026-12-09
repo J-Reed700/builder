@@ -91,11 +91,13 @@ pub enum AgentEvent {
     TodosUpdated(builder_core::todo::List),
     /// Swap-minimizing macro-phase router switched active model or profile.
     PhaseRouted {
-        phase: String,
+        phase: super::MacroPhase,
         profile: String,
         model: String,
-        local_vram_swap: bool,
-        reason: String,
+        /// Only the model changed on the endpoint already in use; otherwise
+        /// the agent moved to another profile or endpoint.
+        same_endpoint: bool,
+        reason: super::TransitionReason,
     },
     /// What a running subagent is doing now. Streamed model data is reported
     /// at most about once a second; finished tool calls always are.

@@ -13,7 +13,10 @@ use builder::agent::{
     PLAN_MODE_REFUSAL_PREFIX, RunOptions,
 };
 use builder_core::{
-    config::{Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig},
+    config::{
+        Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig,
+        ToolChoice,
+    },
     protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
@@ -33,6 +36,14 @@ struct ScriptedState {
     messages_seen: Vec<Vec<Message>>,
     switch_model_calls: Vec<String>,
     switch_profile_calls: Vec<String>,
+    tool_choices_seen: Vec<ToolChoice>,
+    /// Profile switches that fail before one succeeds.
+    failing_profile_switches: usize,
+    /// Model calls (counted from 0, failed ones included) cut off at the
+    /// output limit.
+    output_limit_on_calls: Vec<usize>,
+    /// After a profile switch the capacity probe never answers.
+    hang_capacity_after_switch: bool,
 }
 
 struct RecordingProvider {
@@ -64,12 +75,24 @@ impl Provider for RecordingProvider {
         Ok(true)
     }
 
+    async fn parallel_capacity(&self) -> Option<usize> {
+        let hang = {
+            let state = self.state.lock().unwrap();
+            state.hang_capacity_after_switch && !state.switch_profile_calls.is_empty()
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
+        None
+    }
+
     async fn switch_profile(&mut self, profile: &Profile) -> anyhow::Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .switch_profile_calls
-            .push(profile.model.clone());
+        let mut state = self.state.lock().unwrap();
+        if state.failing_profile_switches > 0 {
+            state.failing_profile_switches -= 1;
+            anyhow::bail!("the endpoint refused the switch");
+        }
+        state.switch_profile_calls.push(profile.model.clone());
         Ok(())
     }
 
@@ -82,7 +105,12 @@ impl Provider for RecordingProvider {
         _emit: &mut dyn FnMut(Event),
     ) -> anyhow::Result<Message> {
         let mut state = self.state.lock().unwrap();
+        let call = state.models_seen.len();
         state.models_seen.push(runtime.model.clone());
+        if state.output_limit_on_calls.contains(&call) {
+            return Err(builder_provider::OutputLimit.into());
+        }
+        state.tool_choices_seen.push(runtime.tool_choice);
         state.tool_schemas_seen.push(tools.to_vec());
         state.messages_seen.push(messages.to_vec());
         state
@@ -213,11 +241,11 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             phase,
             profile,
             model,
-            local_vram_swap,
+            same_endpoint,
             ..
         } = event
         {
-            routed_events.push((phase, profile, model, local_vram_swap));
+            routed_events.push((phase, profile, model, same_endpoint));
         }
     };
     let mut approve = |_: &builder_tools::Action| true;
@@ -228,7 +256,6 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             &mut emit,
             &mut approve,
             RunOptions {
-                plan_mode: false,
                 router: Some(&mut router),
             },
         )
@@ -248,14 +275,16 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         ]
     );
     assert_eq!(recorded.switch_model_calls, vec!["qwen4-35b-a3b"]);
-    assert!(recorded.switch_profile_calls.is_empty());
-    assert_eq!(router.local_swaps(), 1);
-    assert_eq!(router.cloud_switches(), 0);
+    // The host swaps its model, then the agent adopts the profile through the
+    // same validated swap every profile change uses.
+    assert_eq!(recorded.switch_profile_calls, vec!["qwen4-35b-a3b"]);
+    assert_eq!(router.model_swaps(), 1);
+    assert_eq!(router.profile_switches(), 0);
     assert_eq!(router.phase(), MacroPhase::Implement);
     assert_eq!(
         routed_events,
         vec![(
-            "implement".into(),
+            MacroPhase::Implement,
             "local".into(),
             "qwen4-35b-a3b".into(),
             true
@@ -277,7 +306,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
 }
 
 #[tokio::test]
-async fn stall_escalation_switches_to_cloud_profile_with_zero_local_vram_swaps() {
+async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
     let dir = tempfile::tempdir().unwrap();
     let ws_dir = dir.path().join("ws");
     std::fs::create_dir_all(&ws_dir).unwrap();
@@ -361,11 +390,11 @@ async fn stall_escalation_switches_to_cloud_profile_with_zero_local_vram_swaps()
             phase,
             profile,
             model,
-            local_vram_swap,
+            same_endpoint,
             ..
         } = event
         {
-            routed_events.push((phase, profile, model, local_vram_swap));
+            routed_events.push((phase, profile, model, same_endpoint));
         }
     };
     let mut approve = |_: &builder_tools::Action| true;
@@ -376,7 +405,6 @@ async fn stall_escalation_switches_to_cloud_profile_with_zero_local_vram_swaps()
             &mut emit,
             &mut approve,
             RunOptions {
-                plan_mode: false,
                 router: Some(&mut router),
             },
         )
@@ -395,16 +423,16 @@ async fn stall_escalation_switches_to_cloud_profile_with_zero_local_vram_swaps()
             "claude-sonnet-4-5",
         ]
     );
-    // ZERO local VRAM swaps!
+    // No model swap on the local host.
     assert!(recorded.switch_model_calls.is_empty());
     assert_eq!(recorded.switch_profile_calls, vec!["claude-sonnet-4-5"]);
-    assert_eq!(router.local_swaps(), 0);
-    assert_eq!(router.cloud_switches(), 1);
+    assert_eq!(router.model_swaps(), 0);
+    assert_eq!(router.profile_switches(), 1);
     assert_eq!(router.phase(), MacroPhase::Review);
     assert_eq!(
         routed_events,
         vec![(
-            "review".into(),
+            MacroPhase::Review,
             "claude".into(),
             "claude-sonnet-4-5".into(),
             false
@@ -446,7 +474,8 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
     };
     let profiles = BTreeMap::from([("local".into(), local.clone())]);
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
-    router.set_plan_mode(true).unwrap();
+    let proposal = router.propose_plan_mode(true).unwrap();
+    router.commit(proposal).unwrap();
 
     let (provider, state) = RecordingProvider::new(vec![
         // Turn 1 (plan_mode = true):
@@ -515,7 +544,6 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             &mut emit,
             &mut approve,
             RunOptions {
-                plan_mode: true,
                 router: Some(&mut router),
             },
         )
@@ -567,12 +595,14 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
     }
 
     // Transition: /plan off -> transitions router to MacroPhase::Implement!
-    let transition = router
-        .set_plan_mode(false)
-        .unwrap()
+    let proposal = router.propose_plan_mode(false).unwrap();
+    let transition = proposal
+        .transition()
+        .cloned()
         .expect("exiting plan mode should transition to implementer");
     assert_eq!(transition.to_model, "qwen4-35b-a3b");
     agent.profile = transition.target_profile;
+    router.commit(proposal).unwrap();
 
     // Turn 2: /plan off (execute)
     agent.submit(&mut store, "Execute the plan").unwrap();
@@ -582,7 +612,6 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             &mut emit,
             &mut approve,
             RunOptions {
-                plan_mode: false,
                 router: Some(&mut router),
             },
         )
@@ -1116,12 +1145,12 @@ sys.exit(proc.wait())
     // 2) /plan on blocked shell execution
     assert!(output.contains("Plan mode ON"), "{output}");
     assert!(!ws.path().join("blocked_in_plan").exists());
-    // 3) /plan off transitioned to implementer with 1 local swap
+    // 3) /plan off transitioned to implementer with a model swap
     assert!(output.contains("Plan mode OFF"), "{output}");
     assert!(output.contains("qwen4-35b-a3b"), "{output}");
-    // 4) /escalate switched to cloud with 0 local VRAM swaps and preserved history!
+    // 4) /escalate switched to the cloud profile and preserved history!
     assert!(output.contains("Escalated to reviewer"), "{output}");
-    assert!(output.contains("0 local VRAM swaps"), "{output}");
+    assert!(output.contains("profile switch"), "{output}");
     // 5) /profile local switched back cleanly
     assert!(
         output.contains("Switched profile: cloud → local"),
@@ -1295,4 +1324,481 @@ sys.exit(proc.wait())
     assert!(requests[2]["messages"].to_string().contains("second-run"));
 
     task.abort();
+}
+
+fn routed_local_profile() -> Profile {
+    Profile {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        model: "qwen4-27b".into(),
+        routing: RoleRouting {
+            planner: Some(RoleTarget {
+                profile: None,
+                model: Some("qwen4-27b".into()),
+            }),
+            implementer: Some(RoleTarget {
+                profile: None,
+                model: Some("qwen4-35b-a3b".into()),
+            }),
+            reviewer: Some(RoleTarget {
+                profile: Some("claude".into()),
+                model: None,
+            }),
+            escalate_on_stall: true,
+        },
+        ..Profile::default()
+    }
+}
+
+fn routed_profiles(local: &Profile) -> BTreeMap<String, Profile> {
+    let claude = Profile {
+        base_url: "https://api.anthropic.com/v1".into(),
+        model: "claude-sonnet-4-5".into(),
+        ..Profile::default()
+    };
+    BTreeMap::from([("local".into(), local.clone()), ("claude".into(), claude)])
+}
+
+struct RoutedFixture {
+    _dir: tempfile::TempDir,
+    store: Store,
+    agent: Agent<RecordingProvider>,
+    state: Arc<Mutex<ScriptedState>>,
+}
+
+fn routed_fixture(profile: Profile, replies: Vec<Message>) -> RoutedFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("a.txt"), "alpha\n").unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let session = store.create("routed", "local", &ws_dir, "system").unwrap();
+    let (provider, state) = RecordingProvider::new(replies);
+    let agent = Agent {
+        extensions: None,
+        provider,
+        memory: None,
+        profile,
+        workspace: Workspace::new(&ws_dir).unwrap(),
+        session,
+        approval: ApprovalMode::Trust,
+        max_rounds: Some(12),
+    };
+    agent.submit(&mut store, "work").unwrap();
+    RoutedFixture {
+        _dir: dir,
+        store,
+        agent,
+        state,
+    }
+}
+
+impl RoutedFixture {
+    async fn run(&mut self, router: &mut MacroPhaseRouter) -> anyhow::Result<Vec<AgentEvent>> {
+        let mut events = Vec::new();
+        self.agent
+            .run_with_options(
+                &mut self.store,
+                &mut |event| events.push(event),
+                &mut |_| true,
+                RunOptions {
+                    router: Some(router),
+                },
+            )
+            .await?;
+        Ok(events)
+    }
+}
+
+fn read_a() -> Value {
+    json!({"path": "a.txt"})
+}
+
+#[tokio::test]
+async fn a_failed_route_switch_leaves_the_router_unchanged_and_is_retried() {
+    let local = routed_local_profile();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut fixture = routed_fixture(
+        local,
+        vec![
+            tool_call_msg("c1", "read_file", read_a()),
+            tool_call_msg(
+                "c2",
+                "todo_write",
+                json!({"todos": [{"content": "Do it", "status": "in_progress"}]}),
+            ),
+            answer_msg("done"),
+        ],
+    );
+    fixture.state.lock().unwrap().failing_profile_switches = 1;
+
+    let error = fixture.run(&mut router).await.unwrap_err();
+    assert!(
+        error.to_string().contains("refused the switch"),
+        "{error:#}"
+    );
+    // The router did not believe a swap happened that did not.
+    assert_eq!(router.phase(), MacroPhase::Plan);
+    assert_eq!(router.active_model(), "qwen4-27b");
+    assert_eq!(router.model_swaps(), 0);
+    assert_eq!(fixture.agent.profile.model, "qwen4-27b");
+
+    // The next run proposes the switch again and this time completes it.
+    let events = fixture.run(&mut router).await.unwrap();
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    assert_eq!(router.active_model(), "qwen4-35b-a3b");
+    assert_eq!(router.model_swaps(), 1);
+    assert_eq!(fixture.agent.profile.model, "qwen4-35b-a3b");
+    let routed = events
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::PhaseRouted { .. }))
+        .count();
+    assert_eq!(routed, 1);
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.models_seen.last().unwrap(), "qwen4-35b-a3b");
+}
+
+#[tokio::test]
+async fn an_escalation_chosen_in_plan_mode_is_not_undone_by_the_next_round() {
+    let local = routed_local_profile();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let proposal = router.propose_plan_mode(true).unwrap();
+    router.commit(proposal).unwrap();
+    // `/escalate`, as the interactive layer carries it out.
+    let proposal = router.propose_escalation(None).unwrap();
+    let target = proposal.transition().unwrap().target_profile.clone();
+    router.commit(proposal).unwrap();
+    let mut fixture = routed_fixture(
+        target,
+        vec![
+            tool_call_msg("c1", "read_file", read_a()),
+            tool_call_msg("c2", "list_files", json!({})),
+            answer_msg("plan"),
+        ],
+    );
+    let events = fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.models_seen, vec!["claude-sonnet-4-5"; 3]);
+    assert!(state.switch_profile_calls.is_empty());
+    assert_eq!(router.active_profile_name(), "claude");
+    assert_eq!(router.profile_switches(), 1);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::PhaseRouted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_model_in_implement_is_not_reverted_by_routing() {
+    let local = routed_local_profile();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut fixture = routed_fixture(
+        local,
+        vec![
+            tool_call_msg("c1", "read_file", read_a()),
+            tool_call_msg(
+                "c2",
+                "todo_write",
+                json!({"todos": [{"content": "Do it", "status": "in_progress"}]}),
+            ),
+            tool_call_msg("c3", "read_file", read_a()),
+            answer_msg("done"),
+        ],
+    );
+    // The run reaches Implement on the implementer; the user then picks a
+    // model of their own with /model and keeps working.
+    fixture.state.lock().unwrap().replies.truncate(2);
+    // The script ends there, which is how this run stops.
+    let error = fixture.run(&mut router).await.unwrap_err();
+    assert!(
+        error.to_string().contains("no scripted reply remaining"),
+        "{error:#}"
+    );
+    assert_eq!(router.active_model(), "qwen4-35b-a3b");
+    fixture.agent.profile.model = "my-own-model".into();
+    router.sync_external_model("my-own-model".into());
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.models_seen.clear();
+        state.replies.extend([
+            tool_call_msg("c3", "read_file", read_a()),
+            answer_msg("done"),
+        ]);
+    }
+    fixture
+        .agent
+        .submit(&mut fixture.store, "keep going")
+        .unwrap();
+    fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.models_seen, vec!["my-own-model"; 2]);
+    assert_eq!(router.model_swaps(), 1, "no swap back to the implementer");
+}
+
+#[tokio::test]
+async fn a_stall_escalation_gives_the_reviewer_a_fresh_prompt_with_tools() {
+    let mut local = routed_local_profile();
+    local.routing.planner = None;
+    local.routing.implementer = None;
+    local.pipeline.progress_check_calls = 2;
+    local.pipeline.progress_recovery_rounds = 2;
+    let reads = (1..=4).map(|n| tool_call_msg(&format!("r{n}"), "read_file", read_a()));
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut fixture = routed_fixture(local, reads.chain([answer_msg("reviewed")]).collect());
+    fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(
+        state.models_seen,
+        [
+            "qwen4-27b",
+            "qwen4-27b",
+            "qwen4-27b",
+            "qwen4-27b",
+            "claude-sonnet-4-5"
+        ]
+    );
+    // The second stall round withheld tools from the local model and told it
+    // so. The reviewer, brought in by that stall, is not told tools are
+    // unavailable, and may use them.
+    let conclusion = "Tools are unavailable";
+    let text = |round: usize| {
+        state.messages_seen[round]
+            .iter()
+            .filter_map(|message| message.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        !text(3).contains(conclusion),
+        "the local model still had tools"
+    );
+    assert!(!text(4).contains(conclusion), "{}", text(4));
+    assert_eq!(state.tool_choices_seen[4], ToolChoice::Auto);
+}
+
+#[tokio::test]
+async fn a_reviewer_brought_in_by_a_batched_stall_is_not_forced_to_conclude() {
+    // One response pushes the stalled model's streak to the hard stop, and
+    // the next round escalates to a reviewer whose own hard stop is as low. It
+    // inherits the history, not the stall: it may use tools, and its own tool
+    // calls are not refused for the streak the stalled model built.
+    let local = stalling_profile();
+    let mut profiles = routed_profiles(&local);
+    // The reviewer's thresholds are as tight as the local model's.
+    profiles.get_mut("claude").unwrap().pipeline = local.pipeline.clone();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
+    let mut batch = tool_call_msg("b0", "read_file", read_a());
+    for n in 1..2 {
+        batch
+            .tool_calls
+            .extend(tool_call_msg(&format!("b{n}"), "read_file", read_a()).tool_calls);
+    }
+    let mut replies = identical_read_replies(3);
+    replies.extend([
+        batch,
+        tool_call_msg("reviewer", "list_files", json!({})),
+        answer_msg("reviewed"),
+    ]);
+    let mut fixture = routed_fixture(local, replies);
+    fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(
+        state.models_seen,
+        [
+            "qwen4-27b",
+            "qwen4-27b",
+            "qwen4-27b",
+            "qwen4-27b",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5"
+        ]
+    );
+    assert_eq!(state.tool_choices_seen[4], ToolChoice::Auto);
+    assert_eq!(router.profile_switches(), 1);
+}
+
+#[tokio::test]
+async fn an_interrupted_reviewer_that_is_retried_still_does_not_inherit_the_stall() {
+    // The reviewer came in on a batched stall and its run stops at a round
+    // limit, as an interrupt would stop it. The retry is a new run on the same
+    // session and router: the reviewer still inherits the history, not the
+    // stall, so it keeps its tools and may call them.
+    let local = stalling_profile();
+    let mut profiles = routed_profiles(&local);
+    profiles.get_mut("claude").unwrap().pipeline = local.pipeline.clone();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
+    let mut batch = tool_call_msg("b0", "read_file", read_a());
+    batch
+        .tool_calls
+        .extend(tool_call_msg("b1", "read_file", read_a()).tool_calls);
+    let mut replies = identical_read_replies(3);
+    replies.extend([
+        batch,
+        tool_call_msg("reviewer", "list_files", json!({})),
+        tool_call_msg("reviewer2", "list_files", json!({"path": "."})),
+        answer_msg("reviewed"),
+    ]);
+    let mut fixture = routed_fixture(local, replies);
+    // Four local rounds, then the reviewer's first.
+    fixture.agent.max_rounds = Some(5);
+    assert!(
+        fixture.run(&mut router).await.is_err(),
+        "stopped at the limit"
+    );
+    assert_eq!(router.profile_switches(), 1);
+
+    fixture.agent.max_rounds = Some(12);
+    fixture.run(&mut router).await.unwrap();
+
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(
+        state.models_seen[5..],
+        ["claude-sonnet-4-5", "claude-sonnet-4-5"]
+    );
+    assert_eq!(
+        state.tool_choices_seen[5..],
+        [ToolChoice::Auto, ToolChoice::Auto]
+    );
+    let journal = fixture.store.messages(&fixture.agent.session).unwrap();
+    assert!(
+        journal.iter().all(|message| !message
+            .content
+            .as_deref()
+            .is_some_and(|text| text.starts_with("NOT RUN"))),
+        "the reviewer's calls ran"
+    );
+}
+
+#[tokio::test]
+async fn a_forced_conclusion_withholds_tool_use_with_tool_choice_none() {
+    let mut local = routed_local_profile();
+    local.routing = RoleRouting::default();
+    local.pipeline.progress_check_calls = 1;
+    local.pipeline.progress_recovery_rounds = 3;
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut batch = tool_call_msg("b0", "read_file", read_a());
+    for n in 1..5 {
+        batch
+            .tool_calls
+            .extend(tool_call_msg(&format!("b{n}"), "read_file", read_a()).tool_calls);
+    }
+    let mut fixture = routed_fixture(local, vec![batch, answer_msg("concluded")]);
+    fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(
+        state.tool_choices_seen,
+        [ToolChoice::Auto, ToolChoice::None]
+    );
+}
+
+#[tokio::test]
+async fn a_hard_stop_is_one_stall_round_not_a_pile_of_them() {
+    // Five identical reads in one response reach the hard stop in a single
+    // round. That must count as one stall recovery for routing, not as the
+    // whole recovery budget, so it does not by itself escalate to the cloud.
+    let mut local = routed_local_profile();
+    local.routing.planner = None;
+    local.routing.implementer = None;
+    local.pipeline.progress_check_calls = 1;
+    local.pipeline.progress_recovery_rounds = 3;
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut batch = tool_call_msg("b0", "read_file", read_a());
+    for n in 1..5 {
+        batch
+            .tool_calls
+            .extend(tool_call_msg(&format!("b{n}"), "read_file", read_a()).tool_calls);
+    }
+    let mut fixture = routed_fixture(local, vec![batch, answer_msg("concluded")]);
+    fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.models_seen, ["qwen4-27b", "qwen4-27b"]);
+    assert_eq!(router.profile_switches(), 0);
+}
+
+/// The profile of the stall tests: only a reviewer is routed, and two stall
+/// rounds ask for it.
+fn stalling_profile() -> Profile {
+    let mut local = routed_local_profile();
+    local.routing.planner = None;
+    local.routing.implementer = None;
+    local.pipeline.progress_check_calls = 2;
+    local.pipeline.progress_recovery_rounds = 2;
+    local
+}
+
+fn identical_read_replies(count: usize) -> Vec<Message> {
+    (1..=count)
+        .map(|n| tool_call_msg(&format!("r{n}"), "read_file", read_a()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stall_round_that_retries_at_the_output_limit_counts_once() {
+    let local = stalling_profile();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut replies = identical_read_replies(3);
+    replies.push(answer_msg("concluded"));
+    let mut fixture = routed_fixture(local, replies);
+    // The fourth model call is the first stall round's; it is cut off and
+    // retried, which is the same round and not a second stall.
+    fixture.state.lock().unwrap().output_limit_on_calls = vec![3];
+    fixture.run(&mut router).await.unwrap();
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.models_seen, ["qwen4-27b"; 5]);
+    assert_eq!(router.profile_switches(), 0);
+}
+
+#[tokio::test]
+async fn a_reviewer_that_cannot_be_resolved_at_a_stall_does_not_abort_the_run() {
+    let local = stalling_profile();
+    // The reviewer's profile is not in the config the router was given.
+    let profiles = BTreeMap::from([("local".to_owned(), local.clone())]);
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
+    let mut replies = identical_read_replies(4);
+    replies.push(answer_msg("concluded without the reviewer"));
+    let mut fixture = routed_fixture(local, replies);
+    let events = fixture.run(&mut router).await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::MemoryNotice(text)
+                if text.contains("Escalation to the reviewer was skipped")
+                    && text.contains("'claude' does not exist")
+        )),
+        "the skipped escalation is reported"
+    );
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.models_seen, ["qwen4-27b"; 5]);
+    assert_eq!(router.profile_switches(), 0);
+}
+
+#[tokio::test]
+async fn a_run_cancelled_after_its_switch_leaves_the_router_with_the_agent() {
+    let local = routed_local_profile();
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
+    let mut fixture = routed_fixture(
+        local,
+        vec![
+            tool_call_msg("c1", "read_file", read_a()),
+            tool_call_msg(
+                "c2",
+                "todo_write",
+                json!({"todos": [{"content": "Do it", "status": "in_progress"}]}),
+            ),
+            answer_msg("done"),
+        ],
+    );
+    // Once the agent has switched, the probe that follows never answers: the
+    // run is cancelled there, as Ctrl-C does.
+    fixture.state.lock().unwrap().hang_capacity_after_switch = true;
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        fixture.run(&mut router),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the run was cancelled mid-switch");
+    assert_eq!(fixture.agent.profile.model, "qwen4-35b-a3b");
+    assert_eq!(router.active_model(), "qwen4-35b-a3b");
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    assert_eq!(router.model_swaps(), 1);
 }

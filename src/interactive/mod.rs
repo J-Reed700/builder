@@ -1,5 +1,8 @@
 mod compaction;
 mod driver;
+#[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod gate_support;
 mod maintenance;
 mod overrides;
 mod permissions;
@@ -68,6 +71,7 @@ pub(crate) async fn run(
         config,
         base_profile,
         overrides,
+        &agent.profile.model,
     );
     ui::banner(
         &state.profile_name,
@@ -118,7 +122,8 @@ pub(crate) async fn run(
         if memory_task.is_none() && compaction_task.is_none() && !pending(&messages) {
             memory_task = start_memory_task(agent, &state.home, &state.config);
         }
-        let status = composer_status(agent, &state, &messages, compaction_task.as_ref());
+        let window = agent.effective_context().await;
+        let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());
         let input = if plain {
             editor.read_plain()?
         } else if compaction_task.is_some() {
@@ -200,24 +205,13 @@ pub(crate) async fn run(
             command if command == "/model" || command.starts_with("/model ") => {
                 stop_memory_task(&mut memory_task).await;
                 let arg_str = command.strip_prefix("/model").unwrap_or("");
-                if let Err(error) = handle_model_command(
-                    arg_str,
-                    plain,
-                    agent,
-                    store,
-                    &state.config_home,
-                    &state.profile_name,
-                    &mut state.config,
-                    &mut state.base_profile,
-                    &mut state.overrides,
-                )
-                .await
+                let model_before = agent.profile.model.clone();
+                if let Err(error) =
+                    handle_model_command(arg_str, plain, agent, store, &mut state).await
                 {
                     report(&error);
                 } else {
-                    state
-                        .router
-                        .sync_external_model(agent.profile.model.clone());
+                    state.note_model_choice(&model_before, &agent.profile.model);
                 }
             }
             command if command == "/profile" || command.starts_with("/profile ") => {
@@ -246,23 +240,11 @@ pub(crate) async fn run(
             command if command == "/set" || command.starts_with("/set ") => {
                 stop_memory_task(&mut memory_task).await;
                 let arg_str = command.strip_prefix("/set").unwrap_or("");
-                if let Err(error) = handle_set_command(
-                    arg_str,
-                    agent,
-                    store,
-                    &state.config_home,
-                    &state.profile_name,
-                    &mut state.config,
-                    &mut state.base_profile,
-                    &mut state.overrides,
-                )
-                .await
-                {
+                let model_before = agent.profile.model.clone();
+                if let Err(error) = handle_set_command(arg_str, agent, store, &mut state).await {
                     report(&error);
                 } else {
-                    state
-                        .router
-                        .sync_external_model(agent.profile.model.clone());
+                    state.note_model_choice(&model_before, &agent.profile.model);
                 }
             }
             "/status" => {
@@ -439,6 +421,7 @@ fn approval_label(mode: ApprovalMode) -> &'static str {
 fn composer_status(
     agent: &Agent<Endpoint>,
     state: &SessionState,
+    window: usize,
     messages: &[Message],
     compaction_task: Option<&CompactionTask>,
 ) -> String {
@@ -446,13 +429,17 @@ fn composer_status(
         return task.status();
     }
     let used = estimate_history_tokens(messages, &agent.profile);
-    let percent = used.saturating_mul(100) / agent.profile.context_tokens.max(1);
+    let percent = used.saturating_mul(100) / window.max(1);
     let state_label = if pending(messages) {
         "Paused: send a follow-up or /retry"
     } else {
         "Saved"
     };
-    let mode_prefix = if state.plan_mode { "PLAN · " } else { "" };
+    let mode_prefix = if state.router.plan_mode() {
+        "PLAN · "
+    } else {
+        ""
+    };
     format!(
         "{mode_prefix}{state_label} · {} · {} · {percent}% context",
         state.profile_name,
@@ -539,16 +526,11 @@ async fn handle_settings_command(
     );
     match changed {
         Ok(Some(settings)) => {
-            sync_pipeline_settings(
-                settings,
-                &state.profile_name,
-                &mut state.config,
-                &mut state.base_profile,
-                &mut state.overrides,
-                agent,
-                store,
-            )
-            .await;
+            // Saved already: failing to apply them is reported as such.
+            state
+                .apply_pipeline(settings, agent, store)
+                .await
+                .context("Pipeline settings were saved but could not be applied to this session")?;
             println!(
                 "Pipeline settings saved for {} and applied to this session.",
                 ui::safe(&state.profile_name)
@@ -578,37 +560,12 @@ fn report(error: &anyhow::Error) {
     );
 }
 
-async fn sync_pipeline_settings(
-    settings: builder_core::config::PipelineSettings,
-    profile_name: &str,
-    config: &mut Config,
-    base_profile: &mut Profile,
-    overrides: &mut ProfileOverrides,
-    agent: &mut Agent<Endpoint>,
-    store: &mut Store,
-) {
-    base_profile.pipeline = settings.clone();
-    if let Some(profile) = config.profiles.get_mut(profile_name) {
-        profile.pipeline = settings.clone();
-    }
-    let _ = overrides.reset_key("pipeline");
-    let _ = store.save_session_overrides(&agent.session, overrides);
-    if let Ok(effective) = overrides.apply_to(base_profile) {
-        if agent.reconfigure_endpoint(effective.clone()).await.is_err() {
-            agent.profile = effective;
-            let _ = agent.fit_context().await;
-        }
-    } else {
-        agent.profile.pipeline = settings;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn settings_sync_preserves_server_fitted_context_window() {
+    async fn settings_sync_keeps_applying_the_servers_context_window() {
         use axum::{Json, Router, routing::get};
 
         let app = Router::new().route(
@@ -626,13 +583,13 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let mut base_profile = Profile {
+        let base_profile = Profile {
             base_url: format!("http://{addr}/v1"),
             context_tokens: 196_608,
             max_output_tokens: 8_192,
             ..Profile::default()
         };
-        let mut config = Config {
+        let config = Config {
             memory: Default::default(),
             permissions: Default::default(),
             trusted_workspaces: Default::default(),
@@ -659,28 +616,33 @@ mod tests {
             max_rounds: None,
         };
 
-        let fit = agent.fit_context().await.expect("server props should fit");
+        let fit = agent.context_fit().await.expect("server props should fit");
         assert_eq!(fit.server, 16_384);
-        assert_eq!(agent.profile.context_tokens, 16_384);
-        assert_eq!(agent.provider.runtime().context_tokens, 16_384);
+        assert_eq!(agent.effective_context().await, 16_384);
 
         let mut updated_pipeline = base_profile.pipeline.clone();
         updated_pipeline.planning = false;
-        sync_pipeline_settings(
-            updated_pipeline,
-            "local",
-            &mut config,
-            &mut base_profile,
-            &mut overrides,
-            &mut agent,
-            &mut store,
-        )
-        .await;
+        let mut state = SessionState::new(
+            "local".into(),
+            home.path().into(),
+            home.path().into(),
+            config,
+            base_profile,
+            overrides,
+            &agent.profile.model,
+        );
+        state
+            .apply_pipeline(updated_pipeline, &mut agent, &mut store)
+            .await
+            .unwrap();
 
-        assert_eq!(agent.profile.context_tokens, 16_384);
-        assert_eq!(agent.provider.runtime().context_tokens, 16_384);
+        // The profile keeps the configured window; the server's is applied on
+        // top of it however the profile is rebuilt.
+        assert_eq!(agent.profile.context_tokens, 196_608);
+        assert_eq!(agent.effective_context().await, 16_384);
         assert!(!agent.profile.pipeline.planning);
-        assert!(overrides.get("pipeline.subagents").is_none());
+        assert!(state.overrides.get("pipeline.subagents").is_none());
+        assert!(!state.base_profile.pipeline.planning);
         server.abort();
     }
 

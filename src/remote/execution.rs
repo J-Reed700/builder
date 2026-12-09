@@ -451,7 +451,7 @@ async fn drive(
     if profile.tools && profile.pipeline.todos {
         run.snapshot.lock().unwrap().todos = store.todos(&session)?;
     }
-    let mut agent = Agent {
+    let agent = Agent {
         memory: MemoryRuntime::from_config(&config)?,
         extensions: None,
         provider: Endpoint::new(profile.clone())?,
@@ -463,7 +463,6 @@ async fn drive(
     };
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
-    agent.fit_context().await;
     if let RunAction::Message { prompt } = &request.operation
         && let Err(error) = agent.submit(&mut store, prompt)
     {
@@ -665,15 +664,11 @@ fn event_update(run: &Run, event: AgentEvent) {
                     phase,
                     profile,
                     model,
-                    local_vram_swap,
+                    same_endpoint,
                     ..
                 } => {
-                    let swap_note = if local_vram_swap {
-                        "1 local VRAM swap"
-                    } else {
-                        "0 local VRAM swaps"
-                    };
-                    format!("Macro-phase [{phase}] → {profile} · {model} ({swap_note})")
+                    let kind = crate::agent::switch_kind(same_endpoint);
+                    format!("Macro-phase [{phase}] → {profile} · {model} ({kind})")
                 }
                 // Finished calls only: streamed phases would push every other
                 // notice out of the bounded list.

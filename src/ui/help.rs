@@ -50,7 +50,7 @@ pub fn help(width: usize) -> String {
         ),
         panel::field(
             "/escalate",
-            "Switch to configured reviewer profile (0 local VRAM swaps for cloud profiles)",
+            "Switch to the configured reviewer profile (the local model stays loaded)",
         ),
         panel::field(
             "/set",

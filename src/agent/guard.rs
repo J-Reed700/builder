@@ -37,10 +37,16 @@ pub(super) fn failed_tool_streak(
     failures
 }
 
+/// Consecutive tool calls without new inspection evidence or a file change,
+/// counted over `history[since..]`. A run that hands the conversation to a
+/// fresh model (a stall escalation) passes the journal length at the handoff
+/// as `since`, so the new model starts a budget of its own.
 pub(super) fn no_progress_streak(
     history: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
+    since: usize,
 ) -> usize {
+    let history = &history[since.min(history.len())..];
     let mut calls = std::collections::HashMap::new();
     let mut seen_evidence = std::collections::HashSet::new();
     let mut count = 0;

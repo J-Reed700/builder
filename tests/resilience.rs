@@ -5169,6 +5169,104 @@ async fn the_recorded_estimate_describes_the_request_that_was_sent() {
 }
 
 #[tokio::test]
+async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allowance() {
+    use builder::agent::{AgentEvent, MacroPhaseRouter, RunOptions};
+    use builder_core::config::{RoleRouting, RoleTarget};
+    let todo = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"plan","type":"function","function":{
+                "name":"todo_write",
+                "arguments":json!({"todos":[{"content":"Do it","status":"in_progress"}]}).to_string()
+            }}]})
+        ),
+        finish("tool_calls")
+    );
+    let server = server(vec![
+        // The planner's first answer is cut off but reports its prompt, so the
+        // planner is calibrated and its allowance grows for the retry.
+        cut_off_with_usage(FIRST_REPORT),
+        (StatusCode::OK, todo),
+        text_reply("done"),
+    ])
+    .await;
+    let mut profile = calibration_profile(&server);
+    profile.tools = true;
+    profile.pipeline.enabled = false;
+    profile.model = "planner-model".into();
+    profile.routing = RoleRouting {
+        planner: Some(RoleTarget {
+            profile: None,
+            model: Some("planner-model".into()),
+        }),
+        implementer: Some(RoleTarget {
+            profile: None,
+            model: Some("implementer-model".into()),
+        }),
+        reviewer: None,
+        escalate_on_stall: false,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("transition", "local", home.path(), "system")
+        .unwrap();
+    let mut agent = session_agent(&profile, home.path(), &session, 6);
+    agent.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let mut router = MacroPhaseRouter::new(
+        "local".into(),
+        profile.clone(),
+        [("local".to_owned(), profile.clone())].into(),
+    );
+    let mut sizes = Vec::new();
+    agent
+        .run_with_options(
+            &mut store,
+            &mut |event| {
+                if let AgentEvent::PromptSize { tokens } = event {
+                    sizes.push(tokens);
+                }
+            },
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(router.active_model(), "implementer-model");
+    let requests = server.mock.requests.lock().unwrap();
+    let models: Vec<_> = requests
+        .iter()
+        .map(|request| request["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        models,
+        ["planner-model", "planner-model", "implementer-model"]
+    );
+    // (b) The planner's allowance doubled for its retry; the implementer
+    // starts from its own profile's.
+    let budgets: Vec<_> = requests
+        .iter()
+        .map(|request| request["max_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(budgets, [1_000, 2_000, 1_000]);
+    // (a) The planner's retry is sized by its own report; the implementer has
+    // reported nothing, so its request is the raw estimate of what was saved
+    // (before the final reply), not the planner's lighter count.
+    let mut saved = store.messages(&session).unwrap();
+    saved.pop();
+    let raw = builder::agent::estimate_tokens(&saved);
+    assert_eq!(sizes.len(), 3);
+    assert!(
+        sizes[1] < raw,
+        "premise: calibrated {} vs raw {raw}",
+        sizes[1]
+    );
+    assert!(sizes[2] >= raw, "uncalibrated {} vs raw {raw}", sizes[2]);
+}
+
+#[tokio::test]
 async fn a_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
     let server = server(vec![
         text_reply_with_usage("noted", FIRST_REPORT),
