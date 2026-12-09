@@ -35,6 +35,13 @@ pub struct Profile {
     pub completion: CompletionOptions,
     pub extra_body: BTreeMap<String, serde_json::Value>,
     pub stream: bool,
+    /// Ask streamed OpenAI-compatible responses to include token usage
+    /// (`stream_options.include_usage`), which calibrates the context budget.
+    /// Set false for servers that reject `stream_options`. Anthropic always
+    /// reports usage, so this does not apply there. Turning it off leaves the
+    /// estimate uncalibrated at the conservative byte count (about twice the
+    /// real prompt), so automatic compaction starts earlier.
+    pub stream_usage: bool,
     pub tools: bool,
     pub context_tokens: usize,
     pub max_output_tokens: usize,
@@ -63,6 +70,7 @@ impl Default for Profile {
             completion: CompletionOptions::default(),
             extra_body: BTreeMap::new(),
             stream: true,
+            stream_usage: true,
             tools: true,
             context_tokens: 65536,
             max_output_tokens: 16384,
@@ -259,6 +267,7 @@ pub struct CompletionOptions {
 pub struct SessionRuntimeConfig {
     pub model: String,
     pub stream: bool,
+    pub stream_usage: bool,
     pub tools: bool,
     pub context_tokens: usize,
     pub max_output_tokens: usize,
@@ -273,6 +282,7 @@ impl SessionRuntimeConfig {
         Self {
             model: profile.model.clone(),
             stream: profile.stream,
+            stream_usage: profile.stream_usage,
             tools: profile.tools,
             context_tokens: profile.context_tokens,
             max_output_tokens: profile.max_output_tokens,

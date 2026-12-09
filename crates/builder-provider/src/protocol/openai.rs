@@ -95,7 +95,7 @@ pub(super) fn encode(
         "stream": runtime.stream,
         "max_tokens": options.max_output_tokens,
     });
-    if runtime.stream {
+    if runtime.stream && runtime.stream_usage {
         // Streams carry usage only on request; it calibrates the context budget.
         body["stream_options"] = json!({"include_usage": true});
     }
@@ -613,7 +613,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_includes_stream_options_when_streaming() {
+    fn encode_asks_for_usage_only_on_streams_unless_the_profile_declines() {
         let mut profile = Profile {
             stream: true,
             ..Default::default()
@@ -638,6 +638,19 @@ mod tests {
         )
         .unwrap();
         assert!(req_non_stream.body.get("stream_options").is_none());
+
+        profile.stream = true;
+        profile.stream_usage = false;
+        let runtime_declined = SessionRuntimeConfig::from(&profile);
+        let req_declined = encode(
+            &runtime_declined,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert_eq!(req_declined.body["stream"], true);
+        assert!(req_declined.body.get("stream_options").is_none());
     }
 
     #[test]

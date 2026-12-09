@@ -668,6 +668,7 @@ fn print_effective_settings(
         "base_url",
         "api",
         "stream",
+        "stream_usage",
         "tools",
         "context_tokens",
         "max_output_tokens",
