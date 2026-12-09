@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        18
+        19
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1118,7 +1118,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
         .unwrap();
     drop(store);
     let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
-    db.execute_batch("DROP TABLE usage_samples; PRAGMA user_version=17;")
+    db.execute_batch("DROP TABLE model_costs; DROP TABLE usage_samples; PRAGMA user_version=17;")
         .unwrap();
     drop(db);
     let mut store = Store::open(home.path()).unwrap();
@@ -1130,7 +1130,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
 }
 
 #[test]
@@ -1230,4 +1230,70 @@ fn provider_state_survives_the_journal_and_a_checkpoint() {
         store.checkpoint_messages(&id).unwrap().unwrap().last(),
         Some(&assistant)
     );
+}
+
+fn billed(prompt: u64, output: u64) -> builder_core::protocol::Usage {
+    builder_core::protocol::Usage {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(output),
+        cached_tokens: Some(10),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_cost_ledger_adds_each_response_to_its_model() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("t", "p", home.path(), "s").unwrap();
+    assert!(store.session_costs(&id).unwrap().is_empty());
+    assert_eq!(store.session_spend(&id).unwrap(), 0.0);
+    store
+        .record_cost(&id, "big", &billed(100, 5), Some(0.25))
+        .unwrap();
+    store
+        .record_cost(&id, "big", &billed(200, 7), Some(0.5))
+        .unwrap();
+    store
+        .record_cost(&id, "local", &billed(50, 1), None)
+        .unwrap();
+    let costs = store.session_costs(&id).unwrap();
+    let big = costs.iter().find(|c| c.model == "big").unwrap();
+    assert_eq!(
+        (
+            big.calls,
+            big.unpriced_calls,
+            big.prompt_tokens,
+            big.cached_tokens,
+            big.output_tokens
+        ),
+        (2, 0, 300, 20, 12)
+    );
+    assert!((big.usd - 0.75).abs() < 1e-12);
+    let local = costs.iter().find(|c| c.model == "local").unwrap();
+    assert_eq!((local.calls, local.unpriced_calls, local.usd), (1, 1, 0.0));
+    assert!((store.session_spend(&id).unwrap() - 0.75).abs() < 1e-12);
+}
+
+#[test]
+fn a_subagent_spends_from_its_parents_ledger_and_survives_reopening() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let parent = store.create("t", "p", home.path(), "s").unwrap();
+    let child = store
+        .create_subagent(&parent, "call-1", "child", "s")
+        .unwrap();
+    store
+        .record_cost(&parent, "m", &billed(1, 1), Some(1.0))
+        .unwrap();
+    let mut other_connection = store.reopen().unwrap();
+    other_connection
+        .record_cost(&child, "m", &billed(1, 1), Some(2.0))
+        .unwrap();
+    drop(other_connection);
+    drop(store);
+    let store = Store::open(home.path()).unwrap();
+    assert!((store.session_spend(&parent).unwrap() - 3.0).abs() < 1e-12);
+    assert!((store.session_spend(&child).unwrap() - 3.0).abs() < 1e-12);
+    assert_eq!(store.session_costs(&parent).unwrap()[0].calls, 2);
 }
