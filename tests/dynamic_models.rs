@@ -561,7 +561,7 @@ async fn interactive_model_and_set_overrides_never_mutate_config_toml() {
 
     // /model listed loaded/current models, and /model qwen4 resolved + switched + warned on timeout.
     assert!(
-        output.contains("llama-gate · active: qwen3.8-flash-next · 3 slots · 254k ctx"),
+        output.contains("llama-gate: active qwen3.8-flash-next · 3 slots · 254k ctx"),
         "output:\n{output}"
     );
     assert!(

@@ -16,7 +16,6 @@ use builder::{
         Agent, ApprovalMode, MacroPhaseRouter, RouteTransition, estimate_history_tokens, pending,
         undo::UndoManager,
     },
-    input::model::format_context_compact,
     ui,
 };
 use builder_core::{
@@ -605,25 +604,9 @@ pub(super) async fn print_status_panel(
         rows.push(ui::panel::field("Overrides", ui::safe(&list.join(", "))));
     }
     if let Some(gate) = &gate_status
-        && (!gate.switcher_models.is_empty() || gate.active_model.is_some())
+        && let Some(row) = builder::presentation::format_gate_status_row(gate)
     {
-        let mut parts = Vec::new();
-        if let Some(active) = &gate.active_model {
-            parts.push(format!("active: {}", ui::safe(active)));
-        }
-        if let Some(target) = &gate.switching_to {
-            parts.push(format!("switching -> {}", ui::safe(target)));
-        }
-        if !gate.switcher_models.is_empty() {
-            parts.push(format!("{} switchable", gate.switcher_models.len()));
-        }
-        if let Some(slots) = gate.total_slots {
-            parts.push(format!("{slots} slot{}", if slots == 1 { "" } else { "s" }));
-        }
-        if let Some(ctx) = gate.per_slot_context {
-            parts.push(format_context_compact(ctx));
-        }
-        rows.push(ui::panel::field("llama-gate", parts.join(" · ")));
+        rows.push(ui::panel::field("llama-gate", ui::safe(&row)));
         if !gate.switcher_models.is_empty() && agent.profile.idle_timeout_secs < 240 {
             rows.push(ui::panel::field(
                 "Timeout tip",

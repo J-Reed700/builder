@@ -2,9 +2,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::Agent,
-    input::model::{
-        ModelOption, ModelPick, ModelPickerCatalog, choose, format_context_compact, model_badges,
-    },
+    input::model::{ModelOption, ModelPick, ModelPickerCatalog, choose},
+    presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
 use builder_core::{
@@ -19,10 +18,10 @@ use builder_provider::{
     gate::{GateStatus, GateSwitchError},
 };
 use console::style;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
-pub(crate) fn picker_option(entry: &ModelEntry) -> ModelOption {
+fn picker_option(entry: &ModelEntry) -> ModelOption {
     ModelOption {
         id: entry.id.clone(),
         owned_by: entry.owned_by.clone(),
@@ -34,30 +33,12 @@ pub(crate) fn picker_option(entry: &ModelEntry) -> ModelOption {
     }
 }
 
-pub(crate) fn gate_subtitle(gate: &GateStatus) -> String {
-    let mut parts = Vec::new();
-    if let Some(active) = &gate.active_model {
-        parts.push(format!("active: {active}"));
-    }
-    if let Some(target) = &gate.switching_to {
-        parts.push(format!("switching -> {target}"));
-    }
-    if let Some(slots) = gate.total_slots {
-        parts.push(format!("{slots} slot{}", if slots == 1 { "" } else { "s" }));
-    }
-    if let Some(ctx) = gate.per_slot_context {
-        parts.push(format_context_compact(ctx));
-    }
-    if parts.is_empty() {
-        "llama-gate".into()
-    } else {
-        format!("llama-gate · {}", parts.join(" · "))
-    }
-}
-
 pub(crate) fn picker_catalog(catalog: &ModelCatalog) -> ModelPickerCatalog {
     ModelPickerCatalog {
-        subtitle: catalog.gate.as_ref().map(gate_subtitle),
+        subtitle: catalog
+            .gate
+            .as_ref()
+            .map(builder::presentation::format_gate_subtitle),
         models: catalog.models.iter().map(picker_option).collect(),
     }
 }
@@ -238,40 +219,36 @@ pub(crate) async fn prewarm_gate_if_needed(
 }
 
 pub(crate) fn print_model_catalog(catalog: &ModelCatalog, current_model: &str) {
+    // A closed stdout has nobody to show the catalog to.
+    let _ = write_model_catalog(&mut io::stdout().lock(), catalog, current_model);
+}
+
+/// The `/model` listing: the `llama-gate` status line and one line per model,
+/// both from the shared presenters, then the usage hint.
+fn write_model_catalog(
+    out: &mut impl Write,
+    catalog: &ModelCatalog,
+    current_model: &str,
+) -> io::Result<()> {
     if let Some(gate) = &catalog.gate {
-        let active = gate.active_model.as_deref().unwrap_or("none");
-        let slots = gate
-            .total_slots
-            .map_or_else(String::new, |s| format!(" · {s} slots"));
-        let ctx = gate
-            .per_slot_context
-            .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)));
-        let switching = gate
-            .switching_to
-            .as_deref()
-            .map_or_else(String::new, |t| format!(" · switching -> {t}"));
-        println!(
-            "\n  llama-gate · active: {}{switching}{slots}{ctx}",
-            ui::safe(active)
-        );
+        writeln!(out, "\n  {}", ui::safe(&format_gate_status_line(gate)))?;
     }
     if catalog.models.is_empty() {
-        println!("\n  No models advertised by server.");
+        writeln!(out, "\n  No models advertised by server.")?;
     } else {
-        println!();
+        writeln!(out)?;
         for entry in &catalog.models {
-            let option = picker_option(entry);
-            let badges = model_badges(&option, current_model);
-            if badges.is_empty() {
-                println!("  {}", ui::safe(&entry.id));
-            } else {
-                println!("  {}  {}", ui::safe(&entry.id), ui::safe(&badges));
-            }
+            writeln!(
+                out,
+                "  {}",
+                ui::safe(&format_model_entry_line(entry, current_model))
+            )?;
         }
     }
-    println!(
+    writeln!(
+        out,
         "\n  Usage: /model <id-or-alias> [--no-switch|--lazy] [--save] | /model reset | /model save\n"
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -880,5 +857,47 @@ mod tests {
             assert_eq!(base.model, base_profile.model);
             assert!(overrides.get("model").is_some());
         }
+    }
+
+    #[test]
+    fn the_model_listing_uses_the_shared_presenters() {
+        let entry = |id: &str, active: bool| ModelEntry {
+            id: id.into(),
+            owned_by: None,
+            active,
+            switching: false,
+            switchable: true,
+            context_tokens: Some(131_072),
+            max_output_tokens: None,
+        };
+        let mut catalog = ModelCatalog {
+            models: vec![entry("qwen-a", true), entry("qwen-b", false)],
+            gate: Some(builder_provider::GateStatus {
+                active_model: Some("qwen-a".into()),
+                switching_to: None,
+                switcher_models: vec![],
+                per_slot_context: None,
+                total_slots: Some(1),
+                backend_aliases: vec![],
+            }),
+        };
+        let mut out = Vec::new();
+        write_model_catalog(&mut out, &catalog, "qwen-b").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("\n  llama-gate: active qwen-a · 1 slot\n"),
+            "{text}"
+        );
+        assert!(!text.contains("1 slots"), "{text}");
+        assert!(text.contains("\n  qwen-a  [loaded] 128k ctx\n"), "{text}");
+        assert!(text.contains("\n  qwen-b  (current) 128k ctx\n"), "{text}");
+
+        catalog.gate = None;
+        catalog.models.clear();
+        let mut out = Vec::new();
+        write_model_catalog(&mut out, &catalog, "x").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("llama-gate"), "{text}");
+        assert!(text.contains("No models advertised by server."), "{text}");
     }
 }
