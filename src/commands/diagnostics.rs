@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use builder::{presentation, ui};
 use builder_core::{
-    config::{Profile, SandboxConfig},
+    config::{Config, Resolved, Stack},
     store::Store,
 };
 use builder_provider::{Endpoint, models::merge_model_catalog};
 use builder_tools::Workspace;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
@@ -15,13 +15,12 @@ pub(crate) async fn run(
     home: &Path,
     config_home: &Path,
     workspace: &Path,
-    trusted_workspaces: &[PathBuf],
-    sandbox: &SandboxConfig,
-    profile_name: &str,
-    profile: &Profile,
+    config: &Config,
+    (stack, resolved): (&Stack, &Resolved),
     provider: &Endpoint,
     store: &mut Store,
 ) -> Result<()> {
+    let (profile_name, profile) = (stack.name(), &resolved.profile);
     if doctor {
         match references {
             Some(error) => println!(
@@ -36,7 +35,13 @@ pub(crate) async fn run(
             ui::safe(profile_name),
             profile.base_url
         );
-        let workspace = Workspace::open(workspace, trusted_workspaces, config_home, sandbox)?;
+        super::config::print_effective(stack, resolved)?;
+        let workspace = Workspace::open(
+            workspace,
+            &config.trusted_workspaces,
+            config_home,
+            &stack.config().sandbox,
+        )?;
         for notice in workspace.notices() {
             println!("! {}", ui::safe(&notice));
         }

@@ -28,7 +28,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{self, Config, Profile, ProfileOverrides},
+    config::{self, Config, PermissionsConfig, Profile, ProfileOverrides},
     protocol::{Message, Role},
     store::Store,
 };
@@ -44,6 +44,9 @@ pub(crate) struct SessionOptions {
     pub(crate) home: PathBuf,
     pub(crate) config_home: PathBuf,
     pub(crate) config: Config,
+    /// The permissions in effect: the user's, as a trusted project may have
+    /// tightened them (see `builder_core::config::Stack`).
+    pub(crate) permissions: PermissionsConfig,
     pub(crate) base_profile: Profile,
     pub(crate) overrides: ProfileOverrides,
     pub(crate) plain_requested: bool,
@@ -60,6 +63,7 @@ pub(crate) async fn run(
         home,
         config_home,
         config,
+        permissions,
         base_profile,
         overrides,
         plain_requested,
@@ -69,6 +73,7 @@ pub(crate) async fn run(
         home,
         config_home,
         config,
+        &permissions,
         base_profile,
         overrides,
         &agent.profile.model,
@@ -629,6 +634,7 @@ mod tests {
             home.path().into(),
             home.path().into(),
             config,
+            &PermissionsConfig::default(),
             base_profile,
             overrides,
             &agent.profile.model,

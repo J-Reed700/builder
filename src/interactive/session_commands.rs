@@ -19,7 +19,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{Api, Config, PipelineSettings, Profile, ProfileOverrides},
+    config::{Api, Config, PermissionsConfig, PipelineSettings, Profile, ProfileOverrides},
     store::Store,
 };
 use builder_provider::Endpoint;
@@ -39,11 +39,14 @@ pub(super) struct SessionState {
 
 impl SessionState {
     /// `effective_model` is the model the session's agent started on.
+    // TEMPORARY: removed when the session takes its config stack whole.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         profile_name: String,
         home: PathBuf,
         config_home: PathBuf,
         config: Config,
+        permissions: &PermissionsConfig,
         base_profile: Profile,
         overrides: ProfileOverrides,
         effective_model: &str,
@@ -54,7 +57,7 @@ impl SessionState {
             config.profiles.clone(),
         )
         .starting_on_chosen_model(&overrides, effective_model);
-        let permissions = PermissionPolicy::from_config(&config.permissions);
+        let permissions = PermissionPolicy::from_config(permissions);
         Self {
             profile_name,
             home,
@@ -881,6 +884,7 @@ mod tests {
             home.path().into(),
             home.path().into(),
             config,
+            &PermissionsConfig::default(),
             local.clone(),
             ProfileOverrides::default(),
             "local-model",
@@ -1289,6 +1293,7 @@ mod tests {
             planned.home.clone(),
             planned.config_home.clone(),
             planned.config.clone(),
+            &planned.config.permissions,
             planned.base_profile.clone(),
             overrides,
             "my-own-model",

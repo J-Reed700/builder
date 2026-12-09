@@ -141,19 +141,23 @@ async fn app(cli: Cli) -> Result<()> {
         }) => Some(store.resolve(id)?),
         _ => None,
     };
-    let profile_name = cli
+    let workspace_dir = resume
+        .as_ref()
+        .map(|s| s.workspace.as_path())
+        .unwrap_or(&cli.workspace);
+    // The user's config decides whether this workspace is trusted; a trusted
+    // workspace's project settings join the stack, an untrusted one's are
+    // ignored (and `Workspace::notices` says so below).
+    let requested = cli
         .profile
         .as_deref()
         .or_else(|| resume.as_ref().map(|s| s.profile.as_str()));
     let diagnosing = matches!(cli.command, Some(Command::Models | Command::Doctor));
-    // Diagnostics report a profile's broken references instead of refusing to
-    // start on them; every other command starts an agent on the profile.
-    let (profile_name, base_profile) = if diagnosing {
-        config.profile(profile_name)?
-    } else {
-        config.profile_for_run(profile_name)?
-    };
-    let mut overrides = match &resume {
+    let (stack, _) = commands::config::open_stack(&config, workspace_dir, requested)?;
+    let (profile_name, base_profile) = (stack.name().to_owned(), stack.base().clone());
+    // Only the session's own overrides are saved; the project's values and
+    // this run's flags are layered over them by `stack.resolve`.
+    let mut session_overrides = match &resume {
         Some(saved)
             if cli.profile.is_none() || cli.profile.as_deref() == Some(saved.profile.as_str()) =>
         {
@@ -168,30 +172,35 @@ async fn app(cli: Cli) -> Result<()> {
         }
         _ => ProfileOverrides::default(),
     };
-    overrides.merge_from(&cli.profile_overrides()?);
-    let mut profile = overrides.apply_to(&base_profile)?;
+    let mut flags = cli.profile_overrides()?;
+    let mut resolved = stack.resolve(session_overrides.clone(), &flags)?;
+    let mut profile = resolved.profile.clone();
+    // Diagnostics report what the profile would trip over; every other command
+    // refuses to start on it, before asking the server anything.
+    let references = match stack.config().check_run(&profile_name, &profile) {
+        Err(error) if diagnosing => Some(error),
+        checked => checked.map(|()| None)?,
+    };
     let mut provider = Endpoint::new(profile.clone())?;
     if cli.model.is_some()
         && !cli.pick_model
         && let Some(canonical) = provider.resolve_model(&profile.model).await
         && canonical != profile.model
     {
-        overrides.set_model(&canonical)?;
-        profile = overrides.apply_to(&base_profile)?;
+        flags.set_model(&canonical)?;
+        resolved = stack.resolve(session_overrides.clone(), &flags)?;
+        profile = resolved.profile.clone();
         provider.reconfigure_in_place(&profile).await?;
     }
     if diagnosing {
-        let references = config.check_references(&profile_name);
         return commands::diagnostics::run(
             matches!(cli.command, Some(Command::Doctor)),
-            references.as_ref().err(),
+            references.as_ref(),
             &home,
             &config_home,
-            &cli.workspace,
-            &config.trusted_workspaces,
-            &config.sandbox,
-            &profile_name,
-            &profile,
+            workspace_dir,
+            &config,
+            (&stack, &resolved),
             &provider,
             &mut store,
         )
@@ -219,32 +228,34 @@ async fn app(cli: Cli) -> Result<()> {
             }
             bail!("Interactive terminal required for --pick-model; pass --model <ID> instead");
         }
-        let config_model = overrides.get("model").map(|_| base_profile.model.as_str());
+        let config_model = resolved
+            .overrides
+            .get("model")
+            .map(|_| base_profile.model.as_str());
         let picker = interactive::picker_catalog(&catalog);
         match choose(&picker, &profile.model, config_model)? {
             ModelPick::Selected(chosen) => {
-                overrides.set_model(&chosen)?;
-                profile = overrides.apply_to(&base_profile)?;
+                session_overrides.set_model(&chosen)?;
+                resolved = stack.resolve(session_overrides.clone(), &flags)?;
+                profile = resolved.profile.clone();
                 provider.reconfigure_in_place(&profile).await?;
                 interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
                     .await?;
             }
             ModelPick::ResetToConfig => {
-                let _ = overrides.reset_key("model");
-                profile = overrides.apply_to(&base_profile)?;
+                let _ = session_overrides.reset_key("model");
+                resolved = stack.resolve(session_overrides.clone(), &flags)?;
+                profile = resolved.profile.clone();
                 provider.reconfigure_in_place(&profile).await?;
             }
             ModelPick::Cancelled => return Ok(()),
         }
     }
     let workspace = Workspace::open(
-        resume
-            .as_ref()
-            .map(|s| s.workspace.as_path())
-            .unwrap_or(&cli.workspace),
+        workspace_dir,
         &config.trusted_workspaces,
         &config_home,
-        &config.sandbox,
+        &stack.config().sandbox,
     )?;
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
@@ -276,8 +287,8 @@ async fn app(cli: Cli) -> Result<()> {
         )?
     };
     let _guard = store.lock(&session)?;
-    if !overrides.is_empty() {
-        store.save_session_overrides(&session, &overrides)?;
+    if !session_overrides.is_empty() {
+        store.save_session_overrides(&session, &session_overrides)?;
     }
     let interactive = !matches!(cli.command, Some(Command::Run { .. }));
     if interactive {
@@ -328,13 +339,13 @@ async fn app(cli: Cli) -> Result<()> {
             agent.profile.clone(),
             config.profiles.clone(),
         )
-        .starting_on_chosen_model(&overrides, &agent.profile.model);
+        .starting_on_chosen_model(&resolved.overrides, &agent.profile.model);
         let router_opt = router.is_configured().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,
             &mut store,
             false,
-            &config.permissions,
+            &stack.config().permissions,
             router_opt,
         )
         .await;
@@ -357,8 +368,9 @@ async fn app(cli: Cli) -> Result<()> {
             home,
             config_home,
             config,
+            permissions: stack.config().permissions.clone(),
             base_profile,
-            overrides,
+            overrides: resolved.overrides,
             plain_requested: cli.plain,
         },
     )

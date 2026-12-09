@@ -628,9 +628,8 @@ impl Profile {
         effective
     }
 
-    /// A cost cap can only be enforced against a known price. Check it where
-    /// an agent starts, with the profile it starts on, beside
-    /// [`Config::check_references`].
+    /// A cost cap can only be enforced against a known price. Checked where an
+    /// agent starts, by [`Config::check_run`].
     pub fn check_cost_cap(&self) -> Result<()> {
         ensure!(
             self.max_cost_usd.is_none() || self.pricing.is_some(),
@@ -971,15 +970,6 @@ impl Config {
         }
         result
     }
-    /// The profile an agent starts on, resolved by `name` (the default when
-    /// `None`) with every reference it will follow checked: the one way every
-    /// start (a run, a schedule, a remote run, `/profile`) gets its profile.
-    pub fn profile_for_run(&self, name: Option<&str>) -> Result<(String, Profile)> {
-        let (name, profile) = self.profile(name)?;
-        self.check_references(&name)?;
-        Ok((name, profile))
-    }
-
     /// Add `profile` as `name`, refusing to replace one that exists: a profile
     /// carries credentials, headers and tuning that a fresh one would silently
     /// discard. This is the one way a profile is created, whether by
@@ -1009,6 +999,16 @@ impl Config {
         }
         Ok(name.to_owned())
     }
+
+    /// The profile an agent starts on, resolved by `name` (the default when
+    /// `None`) with every reference it will follow checked: the one way every
+    /// start (a run, a schedule, a remote run, `/profile`) gets its profile.
+    pub fn profile_for_run(&self, name: Option<&str>) -> Result<(String, Profile)> {
+        let (name, profile) = self.profile(name)?;
+        self.check_run(&name, &profile)?;
+        Ok((name, profile))
+    }
+
     pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {
         let name = name.unwrap_or(&self.default_profile);
         match self.profiles.get(name) {
