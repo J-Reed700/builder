@@ -162,9 +162,28 @@ pub enum ConfigCommand {
         #[arg(id = "profile_model", value_name = "MODEL")]
         model: String,
     },
-    /// Print configuration with API keys and header values redacted.
-    Show,
-    /// Add or replace a profile. URL includes /v1 if required by your server.
+    /// Print configuration with API keys and header values redacted. With
+    /// `--effective`, print the profile a session would run instead.
+    Show {
+        /// Print the effective profile and where each setting came from: your
+        /// profile, the trusted project's files, and this command's flags.
+        #[arg(long)]
+        effective: bool,
+    },
+    /// Check the whole configuration, project files included, for settings
+    /// that name profiles that do not exist, invalid values and unset
+    /// credential variables.
+    Validate,
+    /// Save one or more KEY=VALUE settings (the keys `--set` takes) into the
+    /// selected profile in config.toml.
+    Set {
+        #[arg(required = true, value_name = "KEY=VALUE")]
+        assignments: Vec<String>,
+    },
+    /// Remove a profile, unless it is the default or something still uses it.
+    Remove { name: String },
+    /// Add a profile; an existing one is never replaced. URL includes /v1 if
+    /// required by your server.
     /// `--api anthropic` talks to Claude directly (base URL defaults to
     /// https://api.anthropic.com/v1).
     Add {

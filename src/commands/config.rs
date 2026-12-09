@@ -1,8 +1,64 @@
 use crate::cli::{Cli, ConfigCommand, PipelineCommand};
 use anyhow::{Context, Result, ensure};
 use builder::ui;
-use builder_core::config::{self, Config, ConfigBaseline, Profile};
+use builder_core::config::{
+    self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Profile, ProfileOverrides,
+    Resolved, Stack, load_project,
+};
 use std::path::Path;
+
+/// The config stack for a session in `workspace`: the user's `config` plus,
+/// when the workspace is trusted, its project settings. `requested` is an
+/// explicit profile choice (`--profile`, or the profile a saved session used).
+///
+/// Trust is the one check hooks and MCP servers use (`builder_tools::trust`),
+/// decided from the user's config alone. The second value is the notice for
+/// project files an untrusted workspace has, which `Workspace::notices` also
+/// reports, so a caller that opens the workspace afterwards can drop it.
+pub(crate) fn open_stack(
+    config: &Config,
+    workspace: &Path,
+    requested: Option<&str>,
+) -> Result<(Stack, Option<String>)> {
+    let root = workspace
+        .canonicalize()
+        .context("Workspace does not exist")?;
+    if builder_tools::trust::is_trusted(&root, &config.trusted_workspaces) {
+        let project = load_project(&root)?;
+        Ok((Stack::open(config, &project, requested)?, None))
+    } else {
+        let notice = builder_tools::trust::untrusted_notice(&root);
+        Ok((Stack::open(config, &[], requested)?, notice))
+    }
+}
+
+/// Print the profile a session would run, with credentials hidden, and which
+/// settings did not come from the user's own profile and from where. `config
+/// show --effective` and `doctor` print it, so they cannot disagree.
+pub(crate) fn print_effective(stack: &Stack, resolved: &Resolved) -> Result<()> {
+    println!(
+        "Effective profile '{}':\n{}",
+        ui::safe(stack.name()),
+        ui::safe(&toml::to_string_pretty(&resolved.profile.redacted())?)
+    );
+    if stack.project_files().is_empty() {
+        println!("Project settings: none in effect");
+    } else {
+        println!("Project settings:");
+        for path in stack.project_files() {
+            println!("  {}", ui::safe(&path.display().to_string()));
+        }
+    }
+    if resolved.provenance.is_empty() {
+        println!("Every setting is from your own profile.");
+    } else {
+        println!("Settings not from your own profile:");
+        for (key, source) in resolved.provenance.iter() {
+            println!("  {}: {}", ui::safe(key), ui::safe(&source.to_string()));
+        }
+    }
+    Ok(())
+}
 
 /// Mutate, validate and save one named profile (defaulting to
 /// `config.default_profile`) through [`Config::update`].
@@ -64,9 +120,13 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                         | crate::cli::Command::Remote { .. }
                         | crate::cli::Command::Doctor
                         | crate::cli::Command::Models
+                        | crate::cli::Command::Config {
+                            command: ConfigCommand::Show { effective: true }
+                                | ConfigCommand::Validate
+                        }
                 )
             ),
-            "Transient --model, --base-url, and --set overrides only apply to chat/run/resume, remote, or doctor/models."
+            "Transient --model, --base-url, and --set overrides only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate."
         );
     }
     if cli.pipeline.is_empty() {
@@ -166,7 +226,98 @@ pub(crate) fn run(
             config.update(config_home, Some(baseline), |_| Ok(()))?;
             println!("{}", config_home.join("config.toml").display());
         }
-        ConfigCommand::Show => println!("{}", toml::to_string_pretty(&config.redacted())?),
+        ConfigCommand::Show { effective: false } => {
+            println!("{}", toml::to_string_pretty(&config.redacted())?)
+        }
+        ConfigCommand::Show { effective: true } => {
+            let (stack, notice) = open_stack(config, &cli.workspace, cli.profile.as_deref())?;
+            notice
+                .iter()
+                .for_each(|notice| eprintln!("{}", ui::safe(notice)));
+            let resolved = stack.resolve(ProfileOverrides::default(), &cli.profile_overrides()?)?;
+            print_effective(&stack, &resolved)?;
+        }
+        ConfigCommand::Validate => {
+            let (stack, notice) = open_stack(config, &cli.workspace, cli.profile.as_deref())?;
+            notice
+                .iter()
+                .for_each(|notice| eprintln!("{}", ui::safe(notice)));
+            let mut issues = stack.config().validate_all();
+            let mut report_error = |scope: &str, error: anyhow::Error| {
+                issues.push(ConfigIssue {
+                    severity: ConfigIssueSeverity::Error,
+                    scope: scope.to_owned(),
+                    message: format!("{error:#}"),
+                });
+            };
+            match stack.resolve(ProfileOverrides::default(), &cli.profile_overrides()?) {
+                Err(error) => report_error("effective profile", error),
+                Ok(resolved) => {
+                    if let Err(error) = stack.config().check_run(stack.name(), &resolved.profile) {
+                        report_error("effective profile", error);
+                    }
+                }
+            }
+            let mut errors = 0;
+            for issue in &issues {
+                let label = match issue.severity {
+                    ConfigIssueSeverity::Warning => "warning",
+                    ConfigIssueSeverity::Error => {
+                        errors += 1;
+                        "error"
+                    }
+                };
+                println!(
+                    "  [{label}] {}: {}",
+                    ui::safe(&issue.scope),
+                    ui::safe(&issue.message)
+                );
+            }
+            ensure!(
+                errors == 0,
+                "Configuration validation failed with {errors} error(s)"
+            );
+            println!(
+                "✓ configuration valid ({} warning(s))",
+                issues.len() - errors
+            );
+        }
+        ConfigCommand::Set { assignments } => {
+            let mut overrides = ProfileOverrides::default();
+            overrides.apply_assignments(assignments)?;
+            let (name, ()) = update_profile(
+                config_home,
+                baseline,
+                config,
+                cli.profile.as_deref(),
+                |profile| {
+                    *profile = overrides.apply_to_stored(profile)?;
+                    Ok(())
+                },
+            )?;
+            println!(
+                "Updated profile {} ({} setting(s))",
+                ui::safe(&name),
+                overrides.len()
+            );
+        }
+        ConfigCommand::Remove { name } => {
+            config.update(config_home, Some(baseline), |latest| {
+                ensure!(
+                    latest.profiles.contains_key(name),
+                    "Unknown profile '{name}'"
+                );
+                latest.profiles.remove(name);
+                let dangling = latest.references_to(name);
+                ensure!(
+                    dangling.is_empty(),
+                    "Profile '{name}' is still used by {}; change those first",
+                    dangling.join(", ")
+                );
+                Ok(())
+            })?;
+            println!("Removed profile {}", ui::safe(name));
+        }
         ConfigCommand::Import {
             path,
             format,
@@ -250,7 +401,6 @@ pub(crate) fn run(
             context_tokens,
             max_output_tokens,
         } => {
-            ensure!(!name.trim().is_empty(), "Profile name cannot be empty");
             let api: config::Api = (*api).into();
             let base_url = match (base_url, api) {
                 (Some(url), _) => url.clone(),
@@ -270,12 +420,10 @@ pub(crate) fn run(
                 max_output_tokens: *max_output_tokens,
                 ..Profile::default()
             };
-            profile.validate()?;
-            config.update(config_home, Some(baseline), |latest| {
-                latest.profiles.insert(name.clone(), profile);
-                Ok(())
+            let name = config.update(config_home, Some(baseline), |latest| {
+                latest.add_profile(name, profile, false)
             })?;
-            println!("Saved profile {}", ui::safe(name));
+            println!("Saved profile {}", ui::safe(&name));
         }
     }
     Ok(())
@@ -349,6 +497,15 @@ mod tests {
 
         for good in [
             vec!["builder", "--model", "qwen4", "models"],
+            vec![
+                "builder",
+                "--model",
+                "qwen4",
+                "config",
+                "show",
+                "--effective",
+            ],
+            vec!["builder", "--set", "stream=false", "config", "validate"],
             vec!["builder", "--set", "stream=false", "doctor"],
             vec![
                 "builder",

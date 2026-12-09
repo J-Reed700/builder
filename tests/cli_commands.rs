@@ -207,6 +207,58 @@ async fn models_lists_advertised_ids_and_doctor_saves_a_passing_conformance_repo
 }
 
 #[tokio::test]
+async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    let local = config.profiles.get_mut("local").unwrap();
+    local.api_key = Some(Secret::Literal("sk-doctor-secret".into()));
+    local
+        .headers
+        .insert("X-Org".into(), Secret::Literal("org-doctor-secret".into()));
+    config.trusted_workspaces = vec![workspace.path().canonicalize().unwrap()];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[pipeline]\nsubagents = false\n",
+    )
+    .unwrap();
+
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--set",
+            "max_attempts=3",
+            "--set",
+            "headers.X-Extra=extra-secret",
+            "doctor",
+        ],
+    )
+    .await;
+    let text = ok(&output);
+    for expected in [
+        "Effective profile 'local':",
+        "Settings not from your own profile:",
+        "pipeline.subagents: project file",
+        "max_attempts: command-line flag",
+        "headers.x-extra: command-line flag",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text}");
+    }
+    for secret in ["sk-doctor-secret", "org-doctor-secret", "extra-secret"] {
+        assert!(!text.contains(secret), "{secret} printed in {text}");
+    }
+}
+
+#[tokio::test]
 async fn doctor_fails_on_required_tool_probes_and_warns_about_an_unadvertised_model() {
     let server = serve(
         Tools::Prose,
@@ -1164,7 +1216,7 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
         .await,
     );
     assert!(
-        config_err.contains("only apply to chat/run/resume, remote, or doctor/models"),
+        config_err.contains("only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate"),
         "{config_err}"
     );
     let pick_models_err =

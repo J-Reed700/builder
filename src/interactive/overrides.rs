@@ -873,6 +873,7 @@ mod tests {
             home.path().into(),
             home.path().into(),
             config,
+            &builder_core::config::PermissionsConfig::default(),
             base_profile.clone(),
             overrides,
             &effective.model,

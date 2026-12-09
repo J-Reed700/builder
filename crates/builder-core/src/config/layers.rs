@@ -238,6 +238,7 @@ pub struct Stack {
     config: Config,
     overlay: ProfileOverrides,
     sources: Provenance,
+    files: Vec<PathBuf>,
 }
 
 impl Stack {
@@ -391,6 +392,7 @@ impl Stack {
             config: view,
             overlay,
             sources,
+            files: project.iter().map(|file| file.path.clone()).collect(),
         })
     }
 
@@ -409,6 +411,12 @@ impl Stack {
     /// for reading only; see [`Stack`].
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The project files this stack was opened with, lowest first; none for an
+    /// untrusted workspace.
+    pub fn project_files(&self) -> &[PathBuf] {
+        &self.files
     }
 
     /// The effective profile for a session's overrides and this invocation's
@@ -1025,6 +1033,32 @@ fast = "local/small"
         assert_eq!(
             resolved.overrides.get("pipeline.subagents"),
             Some(OverrideAction::Set("false".into()))
+        );
+    }
+
+    #[test]
+    fn a_stack_knows_which_project_files_it_was_opened_with() {
+        assert!(
+            Stack::open(&user(), &[], None)
+                .unwrap()
+                .project_files()
+                .is_empty()
+        );
+        let stack = Stack::open(
+            &user(),
+            &[
+                file(".builder.toml", ""),
+                file(".builder/config.local.toml", ""),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.project_files(),
+            [
+                PathBuf::from(".builder.toml"),
+                PathBuf::from(".builder/config.local.toml")
+            ]
         );
     }
 

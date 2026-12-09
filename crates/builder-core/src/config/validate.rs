@@ -109,6 +109,14 @@ impl Config {
         }
     }
 
+    /// What an agent starting on `profile`, as it will run, needs from the
+    /// rest of the config: every reference it follows resolves, and a cost cap
+    /// has a price to be enforced against. Every agent start checks this.
+    pub fn check_run(&self, profile_name: &str, profile: &Profile) -> anyhow::Result<()> {
+        self.check_profile_references(profile_name, profile)?;
+        profile.effective_for_model(&profile.model).check_cost_cap()
+    }
+
     /// [`Config::check_references`] for a profile as it will run, which is not
     /// the stored one once a project, the session or a flag has changed its
     /// routing.
