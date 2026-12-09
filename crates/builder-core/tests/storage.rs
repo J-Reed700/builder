@@ -1196,3 +1196,38 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
             .is_empty()
     );
 }
+
+#[test]
+fn provider_state_survives_the_journal_and_a_checkpoint() {
+    use builder_core::{
+        config::Api,
+        protocol::{Message, ProviderState, Role},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("state", "local", home.path(), "system")
+        .unwrap();
+    let assistant = Message {
+        provider_state: Some(ProviderState {
+            api: Api::Gemini,
+            data: serde_json::json!({"text": null, "calls": {"call_1": "sig"}}),
+        }),
+        ..Message::text(Role::Assistant, "answer")
+    };
+    store
+        .append(&id, &Message::text(Role::User, "question"))
+        .unwrap();
+    store.append(&id, &assistant).unwrap();
+    // A reopened store, as on resume, returns the state unchanged.
+    drop(store);
+    let mut store = Store::open(home.path()).unwrap();
+    assert_eq!(store.messages(&id).unwrap().last(), Some(&assistant));
+    // The context a checkpoint keeps is the same messages, state included.
+    let kept = store.messages(&id).unwrap();
+    store.checkpoint(&id, &kept, &kept).unwrap();
+    assert_eq!(
+        store.checkpoint_messages(&id).unwrap().unwrap().last(),
+        Some(&assistant)
+    );
+}
