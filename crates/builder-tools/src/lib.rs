@@ -8,6 +8,7 @@ mod text;
 mod workspace;
 
 pub mod code_index;
+pub mod command_words;
 pub mod env;
 pub mod git_history;
 pub mod hooks;
