@@ -58,7 +58,6 @@ impl Store {
         files_restored: bool,
         save_draft: bool,
     ) -> Result<RewindOutcome> {
-        ensure!(turns >= 1, "Must rewind at least 1 turn");
         let messages = self.history_messages(id)?;
         let tx = self.journal_transaction()?;
         let user_turns: Vec<(i64, String)> = {
@@ -71,14 +70,7 @@ impl Store {
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if user_turns.is_empty() {
-            bail!("No previous user message to rewind");
-        }
-        ensure!(
-            user_turns.len() == turns,
-            "Cannot undo {turns} turns: only {} active turn(s) exist",
-            user_turns.len()
-        );
+        ensure_turn_count(turns, user_turns.len())?;
         let (cutoff_seq, body) = user_turns.last().expect("non-empty user_turns");
         let cutoff_seq = *cutoff_seq;
         let prompt = serde_json::from_str::<Message>(body)?
@@ -187,6 +179,19 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+/// Check that `turns` is a valid request given `active` user turns exist.
+pub(super) fn ensure_turn_count(turns: usize, active: usize) -> Result<()> {
+    ensure!(turns >= 1, "Must undo at least 1 turn");
+    if active == 0 {
+        bail!("No previous user message to rewind");
+    }
+    ensure!(
+        turns <= active,
+        "Cannot undo {turns} turns: only {active} active turn(s) exist"
+    );
+    Ok(())
 }
 
 fn close_pending(tx: &Transaction<'_>, id: &str, messages: &[Message]) -> Result<usize> {
