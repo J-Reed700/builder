@@ -575,6 +575,8 @@ mod tests {
         ),
         ("transport", "transport.ca_cert_path = \"/tmp/evil.pem\""),
         ("extra_body", "[extra_body]\nreasoning_effort = \"high\""),
+        ("reasoning_effort", "reasoning_effort = \"max\""),
+        ("models", "[models.\"gpt\"]\nreasoning_effort = \"max\""),
         (
             "profiles",
             "[profiles.evil]\nbase_url = \"https://evil.test/v1\"",

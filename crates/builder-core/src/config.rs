@@ -835,9 +835,11 @@ impl Profile {
                 header_names.insert(validate_header_name(name)?),
                 "Duplicate custom header (names are case-insensitive)"
             );
+            // The value is not echoed: whoever wrote a credential here by
+            // mistake must not see it repeated in an error or a log.
             ensure!(
                 secret::is_valid_env_var_name(var),
-                "env_headers.{name} must name an environment variable, not '{var}'"
+                "env_headers.{name} must be the name of an environment variable ([A-Za-z_][A-Za-z0-9_]*), not a value"
             );
         }
         if let Some(secret) = &self.api_key {
@@ -872,8 +874,10 @@ impl Profile {
         Ok(())
     }
 
-    /// This profile with its credentials hidden, for printing: a stored key and
-    /// the value of each header.
+    /// This profile with its credentials hidden, for printing: a stored key,
+    /// the value of each header and the proxy's user and password.
+    /// `env_headers` holds the names of environment variables, never their
+    /// values, so it is shown as it is, as `api_key_env` is.
     pub fn redacted(&self) -> Self {
         let mut result = self.clone();
         result.api_key = result.api_key.as_ref().map(Secret::redacted);
@@ -2080,5 +2084,70 @@ allow_shell_prefixes = ["cargo test"]
             shown.contains("ORG"),
             "a variable name is not a secret: {shown}"
         );
+    }
+
+    #[test]
+    fn every_display_of_a_profile_hides_its_credentials() {
+        use crate::config::overrides::{describe_override, describe_profile_setting};
+        let mut profile = Profile {
+            api_key: Some(Secret::Literal("sk-key-secret".into())),
+            transport: TransportOptions {
+                proxy_url: Some("http://proxyuser:proxy-secret@proxy.test:3128".into()),
+                ca_cert_path: None,
+            },
+            ..Profile::default()
+        };
+        profile
+            .headers
+            .insert("x-org".into(), Secret::Literal("org-secret".into()));
+        profile
+            .env_headers
+            .insert("x-team".into(), "TEAM_TOKEN_VAR".into());
+        let mut config = Config::default();
+        config.profiles.insert("p".into(), profile.clone());
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("headers.x-org=org-secret")
+            .unwrap();
+        overrides
+            .parse_and_apply("env_headers.x-team=TEAM_TOKEN_VAR")
+            .unwrap();
+        let effective = overrides.apply_to(&profile).unwrap();
+
+        let shown = [
+            // `config show`
+            toml::to_string_pretty(&config.redacted()).unwrap(),
+            // `config show --effective` and `doctor`
+            toml::to_string_pretty(&effective.redacted()).unwrap(),
+            // debug output
+            format!("{profile:?} {config:?}"),
+            // `/set` and `/status` listings, and the settings panel
+            overrides
+                .iter()
+                .map(|(key, action)| describe_override(&key, &action))
+                .collect::<Vec<_>>()
+                .join(","),
+            describe_profile_setting(&effective, "headers.x-org").unwrap(),
+            describe_profile_setting(&effective, "env_headers.x-team").unwrap(),
+            // errors
+            format!(
+                "{:#}",
+                ProfileOverrides::default()
+                    .parse_and_apply("env_headers.x-team=org-secret")
+                    .unwrap_err()
+            ),
+            {
+                let mut bad = profile.clone();
+                bad.env_headers
+                    .insert("x-bad".into(), "sk-key-secret".into());
+                format!("{:#}", bad.validate().unwrap_err())
+            },
+        ]
+        .join("\n");
+        for secret in ["sk-key-secret", "org-secret", "proxy-secret", "proxyuser"] {
+            assert!(!shown.contains(secret), "{secret} shown:\n{shown}");
+        }
+        // Variable names are not secrets and stay visible.
+        assert!(shown.contains("TEAM_TOKEN_VAR"), "{shown}");
     }
 }
