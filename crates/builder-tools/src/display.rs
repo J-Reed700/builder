@@ -44,7 +44,10 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
         },
         "shell" | "shell_bg" => field("command").to_owned(),
         "shell_logs" | "shell_stop" => field("id").to_owned(),
-        "read_skill" => field("name").to_owned(),
+        "read_skill" => match field("file") {
+            "" => field("name").to_owned(),
+            file => format!("{} · {file}", field("name")),
+        },
         "memory_search" => field("query").to_owned(),
         "memory_get" | "memory_upsert" | "memory_forget" => field("key").to_owned(),
         builder_core::todo::TOOL => {

@@ -503,6 +503,12 @@ fn read_skill_and_mcp_tools_decode_with_expected_risk_and_names() {
     assert_eq!(skill.description(), "skill · deploy");
     assert!(!skill.is_inspection());
 
+    let companion = action(
+        "read_skill",
+        json!({"name": "deploy", "file": "scripts/run.sh"}),
+    );
+    assert_eq!(companion.description(), "skill · deploy · scripts/run.sh");
+
     let mcp = action("mcp__demo__greet", json!({"who": "builder"}));
     assert_eq!(mcp.risk(), Risk::Execute);
     assert_eq!(mcp.tool_name(), "mcp__demo__greet");

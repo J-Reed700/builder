@@ -155,7 +155,7 @@ for line in sys.stdin:
     assert!(!catalog.contains("Run scripts/release.sh carefully."));
 
     // On-demand read_skill returns full body + companion list.
-    let skill_doc = runtime.read_skill("deploy").unwrap();
+    let skill_doc = runtime.read_skill("deploy", None).unwrap();
     assert!(skill_doc.contains("Run scripts/release.sh carefully."));
     assert!(skill_doc.contains("scripts/release.sh"));
 

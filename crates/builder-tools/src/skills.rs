@@ -31,6 +31,10 @@ pub const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_SKILL_BODY_BYTES: usize = 24 * 1024;
 /// Maximum single-line catalog description length (bytes).
 const MAX_CATALOG_DESCRIPTION_BYTES: usize = 240;
+/// Maximum tags and globs kept per skill in the catalog.
+const MAX_CATALOG_LIST_ITEMS: usize = 16;
+/// Maximum bytes of one catalog tag, glob, or path.
+const MAX_CATALOG_ITEM_BYTES: usize = 120;
 /// Maximum skills indexed in a single registry.
 const MAX_DISCOVERED_SKILLS: usize = 256;
 /// Maximum companion files listed per skill.
@@ -108,7 +112,7 @@ impl LoadedSkill {
             out.push_str(&format!("\nGlobs: {}", self.metadata.globs.join(", ")));
         }
         if !self.companion_files.is_empty() {
-            out.push_str("\n\n## Companion Files\n");
+            out.push_str("\n\n## Companion Files (read one with read_skill `file`)\n");
             for file in &self.companion_files {
                 out.push_str(&format!("- {file}\n"));
             }
@@ -133,7 +137,7 @@ pub fn read_skill_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "Load the full SKILL.md instructions and companion files (scripts/, references/, examples/) for an available skill by name.",
+            "description": "Load the full SKILL.md instructions for an available skill by name. The result lists companion files (scripts/, references/, examples/); pass one of those paths as `file` to read it.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -141,6 +145,11 @@ pub fn read_skill_tool_definition() -> Value {
                         "type": "string",
                         "minLength": 1,
                         "description": "Exact skill name from the Available Skills catalog"
+                    },
+                    "file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional companion file to read instead of SKILL.md: a path exactly as listed under Companion Files, relative to the skill directory"
                     }
                 },
                 "required": ["name"],
@@ -264,7 +273,72 @@ impl SkillRegistry {
     /// Load a skill's full `SKILL.md` body and companion file inventory on demand,
     /// re-verifying symlink and size bounds and applying secret redaction.
     pub fn load_skill(&self, name: &str) -> Result<LoadedSkill> {
-        let meta = self.skills.get(name).with_context(|| {
+        let meta = self.known_skill(name)?;
+
+        let validated = verify_skill_file_safe(&meta.skill_dir, &meta.skill_file)?;
+        let raw = read_validated_utf8(&meta.skill_file, &validated, MAX_SKILL_FILE_BYTES)?;
+        let parsed = parse_skill_document(&raw)?;
+        let (body, truncated) = redact_and_bound(&parsed.body);
+
+        let companion_files = list_companion_files(&meta.skill_dir);
+
+        Ok(LoadedSkill {
+            metadata: meta.clone(),
+            body,
+            truncated,
+            companion_files,
+        })
+    }
+
+    /// Read one companion file of a skill, as listed in [`LoadedSkill::companion_files`].
+    ///
+    /// `file` must be exactly one of the listed relative paths. It is then
+    /// re-verified against symlinks and escapes, read (only if what is opened is
+    /// the file that was verified) under the same size bound as `SKILL.md`,
+    /// redacted, and truncated to [`MAX_SKILL_BODY_BYTES`].
+    pub fn read_companion(&self, name: &str, file: &str) -> Result<String> {
+        let meta = self.known_skill(name)?;
+        verify_skill_file_safe(&meta.skill_dir, &meta.skill_file)?;
+
+        let listed = list_companion_files(&meta.skill_dir);
+        ensure!(
+            listed.iter().any(|candidate| candidate == file),
+            "'{}' is not a companion file of skill '{name}'. Companion files: {}",
+            truncate_bytes(file, MAX_CATALOG_ITEM_BYTES),
+            if listed.is_empty() {
+                "(none)".to_owned()
+            } else {
+                listed.join(", ")
+            }
+        );
+
+        // The listing is advisory by now: re-check the file itself before reading.
+        let canonical_dir = meta.skill_dir.canonicalize()?;
+        let path = canonical_dir.join(file);
+        let link_meta = std::fs::symlink_metadata(&path)?;
+        ensure!(
+            link_meta.is_file() && !link_meta.file_type().is_symlink(),
+            "Companion file is not a regular file"
+        );
+        ensure!(
+            path.canonicalize()?.starts_with(&canonical_dir),
+            "Companion file escapes skill directory"
+        );
+        let raw = read_validated_utf8(&path, &link_meta, MAX_SKILL_FILE_BYTES)?;
+        let (body, truncated) = redact_and_bound(&raw);
+
+        let mut out = format!("# Skill: {name}\nFile: {file}\n\n{body}");
+        if truncated {
+            out.push_str(&format!(
+                "\n\n[file truncated at {MAX_SKILL_BODY_BYTES} bytes; inspect {} directly if needed]",
+                path.display()
+            ));
+        }
+        Ok(out)
+    }
+
+    fn known_skill(&self, name: &str) -> Result<&SkillMetadata> {
+        self.skills.get(name).with_context(|| {
             let available: Vec<&str> = self.skills.keys().map(String::as_str).collect();
             if available.is_empty() {
                 format!("Unknown skill '{name}' (no skills are currently discovered)")
@@ -274,30 +348,6 @@ impl SkillRegistry {
                     available.join(", ")
                 )
             }
-        })?;
-
-        verify_skill_file_safe(&meta.skill_dir, &meta.skill_file)?;
-        let raw = read_bounded_utf8(&meta.skill_file, MAX_SKILL_FILE_BYTES)?;
-        let parsed = parse_skill_document(&raw)?;
-        let redacted_body = redact::redact_secrets(&parsed.body);
-
-        let (body, truncated) = if redacted_body.len() > MAX_SKILL_BODY_BYTES {
-            let mut cut = MAX_SKILL_BODY_BYTES;
-            while cut > 0 && !redacted_body.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            (redacted_body[..cut].to_owned(), true)
-        } else {
-            (redacted_body.into_owned(), false)
-        };
-
-        let companion_files = list_companion_files(&meta.skill_dir);
-
-        Ok(LoadedSkill {
-            metadata: meta.clone(),
-            body,
-            truncated,
-            companion_files,
         })
     }
 
@@ -369,17 +419,19 @@ impl SkillRegistry {
                 continue;
             }
 
-            if let Err(err) =
-                verify_skill_entry_within_root(&canonical_root, &skill_dir, &skill_file)
-            {
-                self.warnings.push(SkillWarning {
-                    path: skill_file,
-                    reason: format!("{err:#}"),
-                });
-                continue;
-            }
+            let validated =
+                match verify_skill_entry_within_root(&canonical_root, &skill_dir, &skill_file) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        self.warnings.push(SkillWarning {
+                            path: skill_file,
+                            reason: format!("{err:#}"),
+                        });
+                        continue;
+                    }
+                };
 
-            let raw = match read_bounded_utf8(&skill_file, MAX_SKILL_FILE_BYTES) {
+            let raw = match read_validated_utf8(&skill_file, &validated, MAX_SKILL_FILE_BYTES) {
                 Ok(text) => text,
                 Err(err) => {
                     self.warnings.push(SkillWarning {
@@ -437,19 +489,30 @@ impl SkillRegistry {
                 MAX_CATALOG_DESCRIPTION_BYTES,
             );
 
-            let display_path = format_display_path(&skill_file, workspace_root, scope);
+            let display_path =
+                catalog_item(&format_display_path(&skill_file, workspace_root, scope));
             let metadata = SkillMetadata {
                 name: name.clone(),
                 description: safe_desc,
-                globs: parsed.frontmatter.globs,
-                tags: parsed.frontmatter.tags,
+                globs: catalog_items(parsed.frontmatter.globs),
+                tags: catalog_items(parsed.frontmatter.tags),
                 scope,
                 skill_dir,
                 skill_file,
                 display_path,
             };
             // Higher-precedence scopes overwrite earlier entries with the same name.
-            self.skills.insert(name, metadata);
+            if let Some(shadowed) = self.skills.insert(name.clone(), metadata)
+                && shadowed.scope == SkillScope::UserGlobal
+            {
+                self.warnings.push(SkillWarning {
+                    path: self.skills[&name].skill_file.clone(),
+                    reason: format!(
+                        "Workspace skill '{name}' shadows the user-global skill at {}",
+                        shadowed.display_path
+                    ),
+                });
+            }
         }
     }
 }
@@ -752,7 +815,7 @@ fn verify_skill_entry_within_root(
     canonical_root: &Path,
     skill_dir: &Path,
     skill_file: &Path,
-) -> Result<()> {
+) -> Result<std::fs::Metadata> {
     let dir_meta = std::fs::symlink_metadata(skill_dir)?;
     ensure!(
         !dir_meta.file_type().is_symlink(),
@@ -766,7 +829,10 @@ fn verify_skill_entry_within_root(
     verify_skill_file_safe(&canonical_dir, skill_file)
 }
 
-fn verify_skill_file_safe(skill_dir: &Path, skill_file: &Path) -> Result<()> {
+/// Check that `skill_file` is a regular, in-bounds, non-symlink file inside
+/// `skill_dir`, and return the metadata it was verified by. Pass that to
+/// [`read_validated_utf8`] so the read is of the file that was checked.
+fn verify_skill_file_safe(skill_dir: &Path, skill_file: &Path) -> Result<std::fs::Metadata> {
     let dir_meta = std::fs::symlink_metadata(skill_dir)?;
     ensure!(
         !dir_meta.file_type().is_symlink() && dir_meta.is_dir(),
@@ -789,21 +855,51 @@ fn verify_skill_file_safe(skill_dir: &Path, skill_file: &Path) -> Result<()> {
         canonical_file.starts_with(&canonical_dir),
         "SKILL.md escapes skill directory"
     );
-    Ok(())
+    Ok(file_meta)
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
-    let meta = std::fs::metadata(path)?;
+/// Whether two metadata snapshots describe the same file: device and inode on
+/// Unix. Elsewhere `std` offers no stable file identity, so length and
+/// modification time stand in; that is weaker (a same-sized, same-timestamp
+/// replacement is not noticed) but still catches an ordinary swap.
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+/// Read at most `max_bytes` of UTF-8 from `path`, which `validated` (from
+/// `symlink_metadata`) vouched for. The path is opened first and the opened
+/// file compared to `validated`, so a file or symlink swapped in after the
+/// validation is refused instead of read. The size bound is applied to the
+/// opened file.
+fn read_validated_utf8(
+    path: &Path,
+    validated: &std::fs::Metadata,
+    max_bytes: u64,
+) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
     ensure!(
-        meta.len() <= max_bytes,
+        same_file(validated, &opened),
+        "File changed after it was verified: {}",
+        path.display()
+    );
+    ensure!(
+        opened.len() <= max_bytes,
         "File exceeds {max_bytes}-byte size limit: {}",
         path.display()
     );
-    let file = std::fs::File::open(path)?;
     let mut buf = String::new();
     file.take(max_bytes + 1)
         .read_to_string(&mut buf)
-        .with_context(|| format!("SKILL.md is not valid UTF-8: {}", path.display()))?;
+        .with_context(|| format!("File is not valid UTF-8: {}", path.display()))?;
     ensure!(
         buf.len() as u64 <= max_bytes,
         "File exceeds {max_bytes}-byte size limit: {}",
@@ -899,6 +995,76 @@ fn default_user_config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/builder"))
 }
 
+/// Collapse whitespace and newlines and bound the length of one catalog field,
+/// so skill frontmatter cannot inject lines into the prompt catalog.
+fn catalog_item(s: &str) -> String {
+    truncate_bytes(&collapse_whitespace(s), MAX_CATALOG_ITEM_BYTES)
+}
+
+/// Sanitize a frontmatter list for the catalog: [`catalog_item`] each entry,
+/// drop empties, and keep at most [`MAX_CATALOG_LIST_ITEMS`].
+fn catalog_items(items: Vec<String>) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| catalog_item(item))
+        .filter(|item| !item.is_empty())
+        .take(MAX_CATALOG_LIST_ITEMS)
+        .collect()
+}
+
+/// Redact secrets, then bound to [`MAX_SKILL_BODY_BYTES`] on a UTF-8 boundary.
+fn redact_and_bound(text: &str) -> (String, bool) {
+    let redacted = redact::redact_secrets(text);
+    if redacted.len() <= MAX_SKILL_BODY_BYTES {
+        return (redacted.into_owned(), false);
+    }
+    let cut = redacted.floor_char_boundary(MAX_SKILL_BODY_BYTES);
+    (redacted[..cut].to_owned(), true)
+}
+
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_swapped_in_after_verification_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "verified").unwrap();
+        let validated = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            read_validated_utf8(&path, &validated, 1024).unwrap(),
+            "verified"
+        );
+
+        // A different regular file renamed over the verified one.
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "swapped").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let err = read_validated_utf8(&path, &validated, 1024).unwrap_err();
+        assert!(err.to_string().contains("changed after"), "{err}");
+
+        // A symlink to a file outside the verified one.
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "linked").unwrap();
+        let validated = std::fs::symlink_metadata(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = read_validated_utf8(&path, &validated, 1024).unwrap_err();
+        assert!(err.to_string().contains("changed after"), "{err}");
+    }
+
+    #[test]
+    fn the_size_bound_applies_to_the_opened_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        std::fs::write(&path, "x".repeat(11)).unwrap();
+        let validated = std::fs::symlink_metadata(&path).unwrap();
+        let err = read_validated_utf8(&path, &validated, 10).unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
 }
