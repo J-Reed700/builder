@@ -1,0 +1,523 @@
+//! The Responses and Gemini APIs, and per-profile transport (env headers,
+//! proxy, CA certificate), driven through `Endpoint` over real sockets.
+mod support;
+
+use builder_core::config::{Api, Profile, ReasoningEffort, Secret, ToolChoice, TransportOptions};
+use builder_core::protocol::{Message, Role};
+use builder_provider::{Endpoint, Event, Provider, discover_profile_models};
+use serde_json::{Value, json};
+use support::{CERT_A, CERT_B, Reply, Server};
+
+fn profile(api: Api, server: &Server, base: &str, model: &str, key: &str) -> Profile {
+    Profile {
+        api,
+        base_url: server.url(base),
+        model: model.into(),
+        api_key: Some(Secret::Literal(key.into())),
+        max_attempts: 1,
+        ..Profile::default()
+    }
+}
+
+fn user(text: &str) -> Message {
+    Message::text(Role::User, text)
+}
+
+fn tools() -> Vec<Value> {
+    vec![json!({"type": "function", "function": {
+        "name": "read_file", "description": "Read a file",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+    }})]
+}
+
+async fn complete(endpoint: &Endpoint, messages: &[Message]) -> (Message, Vec<Event>) {
+    let mut events = Vec::new();
+    let message = endpoint
+        .complete(messages, &tools(), &mut |event| events.push(event))
+        .await
+        .unwrap();
+    (message, events)
+}
+
+#[tokio::test]
+async fn responses_round_trips_encrypted_reasoning_over_a_streamed_tool_turn() {
+    let server = Server::start(|request| {
+        let first = request.json()["input"].as_array().is_some_and(|input| input.len() == 1);
+        if first {
+            Reply::sse(&[
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "item_id": "rs_1", "delta": "plan "}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC", "summary": []}}),
+                json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"a\"}"}}),
+                json!({"type": "response.completed", "response": {"usage": {"input_tokens": 20, "output_tokens": 5}}}),
+            ])
+        } else {
+            Reply::sse(&[
+                json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "m", "delta": "done"}),
+                json!({"type": "response.completed", "response": {"usage": {"input_tokens": 40, "output_tokens": 2}}}),
+            ])
+        }
+    })
+    .await;
+    let mut profile = profile(Api::OpenAiResponses, &server, "/v1", "o3", "sk-resp-test");
+    profile.reasoning_effort = Some(ReasoningEffort::Medium);
+    let endpoint = Endpoint::new(profile).unwrap();
+
+    let mut history = vec![user("read a")];
+    let (turn, events) = complete(&endpoint, &history).await;
+    assert_eq!(turn.reasoning.as_deref(), Some("plan "));
+    assert_eq!(turn.tool_calls[0].id, "call_1");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Usage(u) if u.prompt_tokens == Some(20)))
+    );
+    history.push(turn);
+    history.push(Message::tool("call_1", "contents".into()));
+    let (answer, _) = complete(&endpoint, &history).await;
+    assert_eq!(answer.content.as_deref(), Some("done"));
+
+    let requests = server.requests();
+    assert_eq!(requests[0].target, "/v1/responses");
+    assert_eq!(requests[0].headers["authorization"], "Bearer sk-resp-test");
+    let first = requests[0].json();
+    assert_eq!(first["store"], false);
+    assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(
+        first["reasoning"],
+        json!({"effort": "medium", "summary": "auto"})
+    );
+    // The second request carries the reasoning item, then the call, then its result.
+    let kinds: Vec<Value> = requests[1].json()["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "message",
+            "reasoning",
+            "function_call",
+            "function_call_output"
+        ]
+    );
+    assert_eq!(requests[1].json()["input"][1]["encrypted_content"], "ENC");
+}
+
+#[tokio::test]
+async fn responses_buffered_replies_and_tool_choice_none() {
+    let server = Server::start(|_| {
+        Reply::json(&json!({"status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "buffered"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 3}}))
+    })
+    .await;
+    let mut profile = profile(Api::OpenAiResponses, &server, "/v1", "o3", "k");
+    profile.stream = false;
+    let endpoint = Endpoint::new(profile).unwrap();
+    let mut runtime = endpoint.runtime();
+    runtime.tool_choice = ToolChoice::None;
+    let reply = endpoint
+        .complete_with_runtime(
+            &runtime,
+            &[user("hi")],
+            &tools(),
+            runtime.max_output_tokens,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.content.as_deref(), Some("buffered"));
+    assert_eq!(server.requests()[0].json()["tool_choice"], "none");
+}
+
+#[tokio::test]
+async fn gemini_streams_with_signatures_unique_call_ids_and_a_listed_model_catalog() {
+    let server = Server::start(|request| {
+        if request.method == "GET" {
+            return Reply::json(&json!({"models": [
+                {"name": "models/gemini-2.5-pro", "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536, "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/embedding-001", "inputTokenLimit": 2048, "supportedGenerationMethods": ["embedContent"]}
+            ]}));
+        }
+        let turns = request.json()["contents"].as_array().unwrap().len();
+        let call = |name: &str, signature: Option<&str>| {
+            let mut part = json!({"functionCall": {"name": name, "args": {"path": "a"}}});
+            if let Some(signature) = signature {
+                part["thoughtSignature"] = json!(signature);
+            }
+            Reply::sse(&[
+                json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "plan", "thought": true}]}}]}),
+                json!({"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 10}}),
+            ])
+        };
+        match turns {
+            1 => call("read_file", Some("SIG-1")),
+            3 => call("list_files", None),
+            _ => Reply::sse(&[json!({"candidates": [{"content": {"parts": [{"text": "all done"}]}, "finishReason": "STOP"}]})]),
+        }
+    })
+    .await;
+    let mut profile = profile(
+        Api::Gemini,
+        &server,
+        "/v1beta",
+        "gemini-2.5-pro",
+        "AIza-mock",
+    );
+    profile.reasoning_effort = Some(ReasoningEffort::Low);
+    let endpoint = Endpoint::new(profile).unwrap();
+
+    let catalog = endpoint.discover_models().await.unwrap();
+    assert_eq!(catalog.models.len(), 1, "embedding models are not offered");
+    assert_eq!(catalog.models[0].id, "gemini-2.5-pro");
+    assert_eq!(catalog.models[0].context_tokens, Some(1_048_576));
+    assert_eq!(catalog.models[0].max_output_tokens, Some(65_536));
+
+    let mut history = vec![user("go")];
+    for result in ["first", "second"] {
+        let (turn, _) = complete(&endpoint, &history).await;
+        let id = turn.tool_calls[0].id.clone();
+        history.push(turn);
+        history.push(Message::tool(&id, result.into()));
+    }
+    let (answer, _) = complete(&endpoint, &history).await;
+    assert_eq!(answer.content.as_deref(), Some("all done"));
+    let ids: Vec<&str> = history
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "ids from separate turns never collide");
+
+    let posts: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(
+        posts[0].target,
+        "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(posts[0].headers["x-goog-api-key"], "AIza-mock");
+    assert_eq!(
+        posts[0].json()["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        4096
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.target == "/v1beta/models?pageSize=1000")
+    );
+    // Turn three replays turn one's signature and answers each call by its name.
+    let third = posts[2].json();
+    assert_eq!(
+        third["contents"][1]["parts"][0]["thoughtSignature"],
+        "SIG-1"
+    );
+    let answered: Vec<&str> = third["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|turn| turn["parts"].as_array().unwrap())
+        .filter_map(|part| part["functionResponse"]["name"].as_str())
+        .collect();
+    assert_eq!(answered, ["read_file", "list_files"]);
+}
+
+#[tokio::test]
+async fn gemini_buffered_replies_and_tool_choice_none() {
+    let server = Server::start(|_| {
+        Reply::json(&json!({"candidates": [{"content": {"parts": [{"text": "sync done"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4}}))
+    })
+    .await;
+    let mut profile = profile(Api::Gemini, &server, "/v1beta", "gemini-2.5-flash", "k");
+    profile.stream = false;
+    let endpoint = Endpoint::new(profile).unwrap();
+    let mut runtime = endpoint.runtime();
+    runtime.tool_choice = ToolChoice::None;
+    let reply = endpoint
+        .complete_with_runtime(
+            &runtime,
+            &[user("hi")],
+            &tools(),
+            runtime.max_output_tokens,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.content.as_deref(), Some("sync done"));
+    let sent = &server.requests()[0];
+    assert_eq!(
+        sent.target,
+        "/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert_eq!(
+        sent.json()["toolConfig"],
+        json!({"functionCallingConfig": {"mode": "NONE"}})
+    );
+}
+
+#[tokio::test]
+async fn extra_body_cannot_replace_what_a_protocol_sets_and_the_request_is_never_sent() {
+    let server = Server::start(|_| Reply::not_found()).await;
+    let mut profile = profile(Api::Gemini, &server, "/v1beta", "gemini-2.5-pro", "k");
+    let endpoint = Endpoint::new(profile.clone()).unwrap();
+    let mut runtime = endpoint.runtime();
+    runtime
+        .extra_body
+        .insert("generationConfig".into(), json!({"maxOutputTokens": 1}));
+    let error = endpoint
+        .complete_with_runtime(
+            &runtime,
+            &[user("hi")],
+            &[],
+            runtime.max_output_tokens,
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("generationConfig"), "{error}");
+    assert!(server.requests().is_empty());
+    // The same key is rejected when the profile is loaded.
+    profile.extra_body.insert("toolConfig".into(), json!({}));
+    assert!(Endpoint::new(profile).is_err());
+}
+
+#[test]
+fn a_header_read_from_the_environment_is_resolved_and_a_missing_variable_is_named() {
+    let mut profile = Profile::default();
+    profile
+        .env_headers
+        .insert("X-Env-Test".into(), "PATH".into());
+    let endpoint = Endpoint::new(profile.clone()).unwrap();
+    // The same variable under another header name is a different transport.
+    let mut renamed = profile.clone();
+    renamed.env_headers.clear();
+    renamed.env_headers.insert("X-Other".into(), "PATH".into());
+    assert!(endpoint.can_reuse_transport(&profile));
+    assert!(!endpoint.can_reuse_transport(&renamed));
+
+    profile
+        .env_headers
+        .insert("X-Tenant".into(), "BUILDER_TEST_MISSING_ENV_VAR_999".into());
+    let error = format!(
+        "{:#}",
+        Endpoint::new(profile)
+            .err()
+            .expect("a missing variable fails")
+    );
+    assert!(
+        error.contains("BUILDER_TEST_MISSING_ENV_VAR_999") && error.contains("X-Tenant"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_changed_credential_field_forces_a_new_transport() {
+    let mut base = Profile {
+        api_key: Some(Secret::Literal("key-one".into())),
+        ..Profile::default()
+    };
+    base.headers
+        .insert("X-A".into(), Secret::Literal("one".into()));
+    let endpoint = Endpoint::new(base.clone()).unwrap();
+    assert!(endpoint.can_reuse_transport(&base));
+    let mut changed = base.clone();
+    changed.api_key = Some(Secret::Literal("key-two".into()));
+    assert!(!endpoint.can_reuse_transport(&changed));
+    let mut changed = base.clone();
+    changed
+        .headers
+        .insert("X-A".into(), Secret::Literal("two".into()));
+    assert!(!endpoint.can_reuse_transport(&changed));
+    let mut changed = base.clone();
+    changed.transport.proxy_url = Some("http://127.0.0.1:9".into());
+    assert!(!endpoint.can_reuse_transport(&changed));
+    // The model is not part of the transport.
+    let mut same = base.clone();
+    same.model = "other".into();
+    assert!(endpoint.can_reuse_transport(&same));
+}
+
+#[tokio::test]
+async fn requests_go_through_the_configured_proxy_with_its_credentials() {
+    let proxy = Server::start(|_| {
+        Reply::json(&json!({"choices": [{"message": {"role": "assistant", "content": "via proxy"}, "finish_reason": "stop"}]}))
+    })
+    .await;
+    let mut profile = Profile {
+        // Never resolvable: only the proxy can answer.
+        base_url: "http://upstream.invalid:8080/v1".into(),
+        stream: false,
+        max_attempts: 1,
+        ..Profile::default()
+    };
+    profile.transport.proxy_url = Some(format!("http://user:s3cret-pw@{}", proxy.addr));
+    let endpoint = Endpoint::new(profile).unwrap();
+    let reply = endpoint
+        .complete(&[user("hi")], &[], &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reply.content.as_deref(), Some("via proxy"));
+    let seen = &proxy.requests()[0];
+    assert_eq!(
+        seen.target,
+        "http://upstream.invalid:8080/v1/chat/completions"
+    );
+    assert!(seen.headers["proxy-authorization"].starts_with("Basic "));
+}
+
+#[test]
+fn a_proxy_password_never_appears_in_errors_or_debug_output() {
+    let mut profile = Profile {
+        transport: TransportOptions {
+            proxy_url: Some("http://user:s3cret-pw@127.0.0.1:3128".into()),
+            ca_cert_path: Some("/nonexistent/ca.pem".into()),
+        },
+        ..Profile::default()
+    };
+    // Whichever way it fails or is shown, the password stays out.
+    let error = format!("{:#}", Endpoint::new(profile.clone()).err().unwrap());
+    assert!(
+        error.contains("/nonexistent/ca.pem") && !error.contains("s3cret"),
+        "{error}"
+    );
+    assert!(!format!("{profile:?}").contains("s3cret"));
+    profile.transport.ca_cert_path = None;
+    assert!(Endpoint::new(profile).is_ok());
+}
+
+#[test]
+fn only_http_proxies_are_accepted_and_the_certificate_must_parse() {
+    let with = |transport: TransportOptions| {
+        Endpoint::new(Profile {
+            transport,
+            ..Profile::default()
+        })
+    };
+    let socks = with(TransportOptions {
+        proxy_url: Some("socks5h://127.0.0.1:1080".into()),
+        ca_cert_path: None,
+    });
+    assert!(
+        socks
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("http:// or https://")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.pem");
+    std::fs::write(&bad, "not a certificate").unwrap();
+    let error = with(TransportOptions {
+        proxy_url: None,
+        ca_cert_path: Some(bad.display().to_string()),
+    });
+    assert!(
+        error
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Invalid PEM CA certificate")
+    );
+}
+
+#[test]
+fn replacing_the_certificate_file_forces_a_new_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ca.pem");
+    std::fs::write(&path, CERT_A).unwrap();
+    let profile = Profile {
+        transport: TransportOptions {
+            proxy_url: None,
+            ca_cert_path: Some(path.display().to_string()),
+        },
+        ..Profile::default()
+    };
+    let endpoint = Endpoint::new(profile.clone()).unwrap();
+    assert!(endpoint.can_reuse_transport(&profile));
+    std::fs::write(&path, CERT_B).unwrap();
+    assert!(
+        !endpoint.can_reuse_transport(&profile),
+        "same path, new bytes"
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        !endpoint.can_reuse_transport(&profile),
+        "an unreadable file is not reusable"
+    );
+}
+
+#[tokio::test]
+async fn discovery_lists_what_each_chosen_profile_serves_and_falls_back_to_its_configured_model() {
+    let live = Server::start(|request| {
+        if request.target == "/v1/models" {
+            Reply::json(
+                &json!({"object": "list", "data": [{"id": "qwen-live", "context_length": 65536}]}),
+            )
+        } else {
+            Reply::not_found()
+        }
+    })
+    .await;
+    let gemini = Server::start(|_| {
+        Reply::json(&json!({"models": [{"name": "models/gemini-2.5-pro", "inputTokenLimit": 1000, "outputTokenLimit": 500}]}))
+    })
+    .await;
+    let local = Profile {
+        base_url: live.url("/v1"),
+        model: "qwen-cold".into(),
+        context_tokens: 32_768,
+        max_output_tokens: 8_192,
+        ..Profile::default()
+    };
+    let cloud = profile(Api::Gemini, &gemini, "/v1beta", "gemini-2.5-pro", "k");
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        Profile {
+            api: Api::OpenAiResponses,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "o3".into(),
+            context_tokens: 200_000,
+            max_output_tokens: 32_768,
+            ..Profile::default()
+        }
+    };
+
+    let catalog =
+        discover_profile_models(&[("local", &local), ("cloud", &cloud), ("offline", &dead)]).await;
+    let entry = |profile: &str, model: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|m| m.profile == profile && m.model == model)
+            .unwrap_or_else(|| panic!("{profile}/{model} listed: {:?}", catalog.models))
+    };
+    assert_eq!(entry("local", "qwen-live").context_tokens, Some(65_536));
+    assert!(entry("local", "qwen-live").is_local);
+    // The profile's own model is always offered, listed or not.
+    assert_eq!(entry("local", "qwen-cold").context_tokens, Some(32_768));
+    assert_eq!(
+        entry("cloud", "gemini-2.5-pro").max_output_tokens,
+        Some(500)
+    );
+    assert!(!entry("cloud", "gemini-2.5-pro").is_local || cloud.is_local());
+    assert_eq!(entry("offline", "o3").context_tokens, Some(200_000));
+    assert_eq!(catalog.warnings.len(), 1);
+    assert!(
+        catalog.warnings[0].starts_with("profile 'offline'"),
+        "{:?}",
+        catalog.warnings
+    );
+    // Only the profiles passed in are asked: nothing else was contacted.
+    assert!(discover_profile_models(&[]).await.models.is_empty());
+}
