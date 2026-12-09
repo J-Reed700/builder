@@ -49,7 +49,7 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
             continue;
         }
         let relative = entry.path().strip_prefix(workspace.root())?;
-        if crate::is_sensitive_path(relative) {
+        if workspace.is_protected(relative) {
             continue;
         }
         let Some(language) = language(relative) else {

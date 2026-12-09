@@ -707,7 +707,12 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         memory: None,
         extensions: None,
         profile: Profile::default(),
-        workspace: Workspace::open(ws_dir.path(), &[ws_dir.path().to_owned()]).unwrap(),
+        workspace: Workspace::open(
+            ws_dir.path(),
+            &[ws_dir.path().to_owned()],
+            &home.path().join("config"),
+        )
+        .unwrap(),
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),

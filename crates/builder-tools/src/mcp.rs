@@ -192,24 +192,6 @@ impl McpConfig {
         Ok(combined)
     }
 
-    /// Discover MCP configuration using the default user config directory
-    /// (`$XDG_CONFIG_HOME/builder/mcp.json` or `~/.config/builder/mcp.json`,
-    /// skipped if `BUILDER_DISABLE_USER_MCP=1`) merged, when
-    /// `trust_workspace` is true, with `<workspace_root>/.builder/mcp.json`.
-    /// The workspace file launches commands, so an untrusted workspace's copy
-    /// is never read (see [`crate::trust`]).
-    pub fn discover(workspace_root: &Path, trust_workspace: bool) -> Result<Self> {
-        let user_dir = if std::env::var("BUILDER_DISABLE_USER_MCP").ok().as_deref() == Some("1") {
-            None
-        } else {
-            default_user_config_dir()
-        };
-        Self::load_from_paths(
-            user_dir.as_deref(),
-            trust_workspace.then_some(workspace_root),
-        )
-    }
-
     /// Iterate over all enabled server entries in deterministic name order.
     pub fn enabled_servers(&self) -> impl Iterator<Item = (&str, &McpServerConfig)> {
         self.mcp_servers
@@ -741,13 +723,6 @@ impl McpManager {
         }
     }
 
-    /// Discover MCP servers from default user-global `mcp.json` plus, for a
-    /// trusted workspace only, the workspace's own.
-    pub fn discover(workspace_root: &Path, trust_workspace: bool) -> Result<Self> {
-        let config = McpConfig::discover(workspace_root, trust_workspace)?;
-        Ok(Self::new(workspace_root.to_path_buf(), config))
-    }
-
     /// Discover MCP servers from explicit `user_config_dir` plus, for a trusted
     /// workspace only, `workspace_root`'s own `.builder/mcp.json`. The root is
     /// the servers' working directory either way.
@@ -1156,15 +1131,6 @@ async fn read_bounded_line(
 // ---------------------------------------------------------------------------
 // Config Loading & Schema / Output Helpers
 // ---------------------------------------------------------------------------
-
-fn default_user_config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("builder"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/builder"))
-}
 
 fn read_config_file_if_present(parent_dir: &Path, path: &Path) -> Result<Option<McpConfig>> {
     if !path.exists() && std::fs::symlink_metadata(path).is_err() {

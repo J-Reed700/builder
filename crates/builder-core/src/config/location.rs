@@ -6,6 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Builder's user configuration directory: the single place it is resolved.
+/// An explicit `override_home` (`--home` or `BUILDER_HOME`, which the CLI
+/// merges into one option) wins, then an absolute `XDG_CONFIG_HOME` plus
+/// `builder`, then `~/.config/builder`. Everything that reads or protects user
+/// configuration (config, hooks, MCP servers, skills, file-tool policy, the
+/// sandbox's hidden list) takes this resolved path instead of recomputing it.
 pub fn directory(override_home: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = override_home {
         return Ok(path.to_owned());

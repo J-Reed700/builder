@@ -6,7 +6,7 @@
 //!
 //! This guards the file tools only. A `shell` command runs with the user's
 //! permissions and can still `cat` any of these files; only the optional
-//! sandbox (`sandbox.rs`) hides credential directories from commands.
+//! sandbox (`sandbox.rs`) hides credential files and directories from commands.
 
 use std::path::Path;
 
@@ -59,6 +59,15 @@ const SENSITIVE_EXTENSIONS: &[&str] = &[
 
 /// Extensions that mark a copy of a private key (`id_rsa.bak`).
 const BACKUP_EXTENSIONS: &[&str] = &["bak", "old", "orig", "backup"];
+
+/// Whether `path` (absolute and canonical) is Builder's user configuration
+/// directory `config_dir` or inside it. Wherever that directory lives
+/// (`--home`, `BUILDER_HOME`, `XDG_CONFIG_HOME`, the default), a workspace that
+/// contains it must not let file tools read the provider keys or rewrite the
+/// trusted-workspace list, hooks and MCP servers there.
+pub(super) fn is_user_config_path(path: &Path, config_dir: &Path) -> bool {
+    path.starts_with(config_dir)
+}
 
 /// Returns `true` if `relative` points to a protected secret or credential file
 /// that should be blocked from normal workspace reads, listings, and searches.

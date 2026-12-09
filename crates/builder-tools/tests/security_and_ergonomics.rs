@@ -1,9 +1,7 @@
 //! End-to-end integration tests for Wave 1–3 security hardening, frontier
 //! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
 
-use builder_tools::{
-    Action, HookRunner, LineEdit, Risk, SandboxPolicy, Workspace, definitions, env, redact,
-};
+use builder_tools::{Action, LineEdit, Risk, SandboxPolicy, Workspace, definitions, env, redact};
 
 #[tokio::test]
 async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
@@ -425,9 +423,7 @@ command = 'echo "verified:$BUILDER_TOOL_PATH"'
     )
     .unwrap();
 
-    let workspace = Workspace::new(dir.path())
-        .unwrap()
-        .with_hooks(HookRunner::load_workspace_only(dir.path()).unwrap());
+    let workspace = trusted_workspace(dir.path());
 
     // PreToolUse blocks forbidden shell command.
     let blocked = workspace
@@ -600,7 +596,19 @@ async fn failed_edit_hints_do_not_quote_secrets() {
 fn write_hooks(dir: &std::path::Path, source: &str) -> Workspace {
     std::fs::create_dir_all(dir.join(".builder")).unwrap();
     std::fs::write(dir.join(".builder/hooks.toml"), source).unwrap();
-    Workspace::open(dir, &[dir.to_owned()]).unwrap()
+    trusted_workspace(dir)
+}
+
+/// A workspace trusted to run its own `.builder/hooks.toml`, with no user
+/// configuration directory to load.
+#[cfg(unix)]
+fn trusted_workspace(dir: &std::path::Path) -> Workspace {
+    Workspace::open(dir, &[dir.to_owned()], &no_user_config()).unwrap()
+}
+
+#[cfg(unix)]
+fn no_user_config() -> std::path::PathBuf {
+    std::path::PathBuf::from("/nonexistent/builder-config")
 }
 
 #[cfg(unix)]
@@ -723,7 +731,7 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
     assert!(trusted.config_trusted());
     assert!(trusted.notices().is_empty());
 
-    let untrusted = Workspace::open(dir.path(), &[]).unwrap();
+    let untrusted = Workspace::open(dir.path(), &[], &no_user_config()).unwrap();
     assert!(!untrusted.config_trusted());
     assert!(untrusted.hooks().is_empty());
     let notices = untrusted.notices();
@@ -737,4 +745,103 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
+    // A workspace of `~` contains `~/.config/builder`, wherever it resolves.
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join("custom/builder-home");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "api_key = \"super-secret-provider-key\"\ntrusted_workspaces = []\n",
+    )
+    .unwrap();
+    std::fs::write(home.path().join("notes.txt"), "super-secret-provider-key").unwrap();
+    let workspace = Workspace::open(home.path(), &[], &config_dir).unwrap();
+
+    let read = workspace
+        .execute(&Action::ReadFile {
+            path: "custom/builder-home/config.toml".into(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(read.contains("Builder's configuration directory"), "{read}");
+    let write = workspace
+        .execute(&Action::WriteFile {
+            path: "custom/builder-home/hooks.toml".into(),
+            content: "[[pre_tool_use]]\n".into(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        write.contains("Builder's configuration directory"),
+        "{write}"
+    );
+    assert!(!config_dir.join("hooks.toml").exists());
+
+    // Whole-tree tools skip it instead of leaking its contents.
+    let found = workspace
+        .execute(&Action::Search {
+            query: "super-secret-provider-key".into(),
+            glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
+        })
+        .await
+        .unwrap();
+    assert!(found.contains("notes.txt"), "{found}");
+    assert!(!found.contains("config.toml"), "{found}");
+    let listed = workspace
+        .execute(&Action::ListFiles { glob: None })
+        .await
+        .unwrap();
+    assert!(!listed.contains("config.toml"), "{listed}");
+    assert!(listed.contains("notes.txt"), "{listed}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit_it() {
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config_dir.path().join("hooks.toml"),
+        "[[pre_tool_use]]\nname = \"user-guard\"\ntools = [\"shell\"]\ncommand = 'exit 1'\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(workspace_dir.path(), &[], config_dir.path()).unwrap();
+    assert_eq!(
+        workspace.config_dir(),
+        config_dir.path().canonicalize().unwrap()
+    );
+    let blocked = workspace
+        .execute(&Action::Shell {
+            command: "true".into(),
+            timeout_secs: Some(5),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blocked.contains("user-guard"), "{blocked}");
+
+    let child_dir = tempfile::tempdir().unwrap();
+    let child = workspace.child_at(child_dir.path()).unwrap();
+    assert_eq!(child.config_dir(), workspace.config_dir());
+    assert_eq!(child.sandbox(), workspace.sandbox());
+    assert!(
+        child
+            .execute(&Action::Shell {
+                command: "true".into(),
+                timeout_secs: Some(5),
+            })
+            .await
+            .is_err()
+    );
 }

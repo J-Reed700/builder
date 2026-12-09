@@ -64,34 +64,63 @@ pub struct Workspace {
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
     config_trusted: bool,
+    /// Builder's user configuration directory, as resolved by the caller (see
+    /// [`builder_core::config::location::directory`]). File tools refuse it
+    /// and the sandbox hides it.
+    config_dir: PathBuf,
 }
 
 impl Workspace {
-    /// Open an untrusted workspace: only user-global hooks apply, and the
-    /// workspace's own `.builder/hooks.toml` is ignored. See [`Self::open`].
+    /// Open an untrusted workspace against the default user configuration
+    /// directory: only user-global hooks apply, and the workspace's own
+    /// `.builder/hooks.toml` is ignored. A caller that was given `--home` has
+    /// a resolved directory and must use [`Self::open`] instead.
     pub fn new(root: &Path) -> Result<Self> {
-        Self::open(root, &[])
+        Self::open(root, &[], &builder_core::config::location::directory(None)?)
     }
 
     /// Open a workspace, honoring its `.builder/hooks.toml` only when its
     /// canonical root is listed in `trusted_workspaces` (the user config's
-    /// list; see [`crate::trust`]).
-    pub fn open(root: &Path, trusted_workspaces: &[PathBuf]) -> Result<Self> {
+    /// list; see [`crate::trust`]). `config_dir` is Builder's user
+    /// configuration directory as resolved once by the application: user
+    /// hooks load from it, file tools refuse to touch it, and the sandbox
+    /// hides it.
+    pub fn open(root: &Path, trusted_workspaces: &[PathBuf], config_dir: &Path) -> Result<Self> {
         let root = root.canonicalize().context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
+        let config_dir = config_dir
+            .canonicalize()
+            .unwrap_or_else(|_| config_dir.to_owned());
         let config_trusted = crate::trust::is_trusted(&root, trusted_workspaces);
-        let hooks = HookRunner::load_for_workspace(&root, config_trusted);
+        let hooks = HookRunner::load_for_workspace(&root, config_trusted, &config_dir);
         Ok(Self {
             root,
             observed: Arc::new(Mutex::new(HashMap::new())),
             recent_mutations: Arc::new(Mutex::new(Vec::new())),
             protected_backups: Arc::new(Mutex::new(HashSet::new())),
             backup_policy: BackupRetentionPolicy::default(),
-            sandbox: SandboxPolicy::from_env(),
+            sandbox: SandboxPolicy::from_env().with_config_dir(config_dir.clone()),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
             config_trusted,
+            config_dir,
         })
+    }
+
+    /// A workspace rooted at `root` (a worktree or scratch copy) that runs
+    /// under this workspace's rules: the same hooks, sandbox policy and user
+    /// configuration directory. Its observed-file and undo state is its own,
+    /// and its own `.builder` configuration is never honored, so only what
+    /// this workspace already enforces applies.
+    pub fn child_at(&self, root: &Path) -> Result<Self> {
+        Ok(Self::open(root, &[], &self.config_dir)?
+            .with_hooks(self.hooks.clone())
+            .with_sandbox(self.sandbox.clone()))
+    }
+
+    /// Builder's user configuration directory.
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
     }
 
     /// Whether this workspace's executable `.builder` configuration (hooks and
@@ -362,7 +391,21 @@ impl Workspace {
             "Access denied: '{}' is a protected secret/credential file and cannot be accessed under normal workspace permissions",
             rel.display()
         );
+        ensure!(
+            !policy::is_user_config_path(&resolved, &self.config_dir),
+            "Access denied: '{}' is inside Builder's configuration directory, which holds credentials and the trusted-workspace list",
+            rel.display()
+        );
         Ok(resolved)
+    }
+
+    /// Whether the workspace-relative `relative` is a secret or credential
+    /// file, or inside Builder's configuration directory, so that whole-tree
+    /// walks (search, listing, indexing, snapshots) skip it as [`Self::resolve`]
+    /// refuses it.
+    pub(crate) fn is_protected(&self, relative: &Path) -> bool {
+        policy::is_sensitive_path(relative)
+            || policy::is_user_config_path(&self.root.join(relative), &self.config_dir)
     }
 
     /// Like [`Self::resolve`], but additionally permits read-only access to
@@ -398,7 +441,7 @@ impl Workspace {
                 continue;
             }
             let relative = entry.path().strip_prefix(&self.root)?;
-            if policy::is_sensitive_path(relative) {
+            if self.is_protected(relative) {
                 continue;
             }
             if matcher.as_ref().is_none_or(|m| m.is_match(relative)) {
