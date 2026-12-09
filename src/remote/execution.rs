@@ -456,7 +456,6 @@ async fn drive(
         extensions: None,
         provider: Endpoint::new(profile.clone())?,
         max_rounds: shared.options.max_rounds,
-        calibration: Default::default(),
         profile,
         workspace: Workspace::new(&workspace)?,
         session: session.clone(),
@@ -692,7 +691,9 @@ fn event_update(run: &Run, event: AgentEvent) {
                     state.todos = Some(list);
                     return;
                 }
-                AgentEvent::Model(_) | AgentEvent::CompactionProgress { .. } => return,
+                AgentEvent::Model(_)
+                | AgentEvent::PromptSize { .. }
+                | AgentEvent::CompactionProgress { .. } => return,
             };
             let notice = if notice.len() > 2048 {
                 "Activity details exceed the live display limit; inspect saved history".into()

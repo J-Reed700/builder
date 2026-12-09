@@ -4,13 +4,20 @@ use builder_provider::Event;
 #[derive(Debug)]
 pub enum AgentEvent {
     Model(Event),
+    /// The calibrated size of the request about to be sent: the estimate,
+    /// adjusted by the session's last accepted usage report when there is one.
+    PromptSize {
+        tokens: usize,
+    },
     /// Why an automatic compaction was triggered. The terms are reported
     /// separately because the schema and output reservations, not the
     /// conversation alone, are usually what crosses the threshold. Sizes here
-    /// and in `Compacting`/`Compacted` are calibrated by the server's last
-    /// usage report when there is one (see `TokenCalibration`).
+    /// and in `Compacting`/`Compacted` are calibrated by the session's last
+    /// usage report when there is one, so they agree with each other.
     AutoCompact {
-        messages: usize,
+        /// Tokens of conversation history.
+        conversation: usize,
+        /// Tokens of tool definitions and runtime packets.
         overhead: usize,
         reserved: usize,
         threshold: usize,

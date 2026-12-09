@@ -1,129 +1,731 @@
 //! Correct Builder's byte-based token estimate with the prompt size the
-//! server actually counted.
+//! server counted.
 //!
 //! The estimate (serialized bytes ÷ 2 plus per-message overhead) is
 //! deliberately conservative. Typical tokenizers average three to four bytes
 //! per token on code and English, so on its own the estimate runs close to
 //! twice the real prompt, and budgeting with it compacts long before the
-//! window is full. Each response that reports its prompt size anchors the
-//! estimate: whatever the server has already counted is exact, and only
-//! growth since then is estimated, still at the conservative rate.
-use std::sync::{Mutex, PoisonError};
+//! window is full. The latest accepted usage report becomes the session's
+//! sample for the endpoint and model that counted it, kept in the store, so
+//! remote turns (a fresh agent per request), resumed sessions and a return to
+//! an earlier model start calibrated. `Calibration` is pure logic over one
+//! sample; the `Agent` methods load and save it.
+//!
+//! Only main-loop requests calibrate. A subagent's `report()` and the requests
+//! that summarize compaction fragments send real prompts but take no sample:
+//! they are not shaped like the request the budget is checked against (the
+//! report carries no tool definitions or runtime packets, a fragment is a slice
+//! of the history under a summarizer prompt), so the server's count for them
+//! would not be a measurement of that request's conversation and overhead.
+use super::{Agent, AgentEvent, estimate_history_tokens};
+use anyhow::Result;
+use builder_core::{
+    config::Profile,
+    memory::digest,
+    protocol::Message,
+    store::{Store, UsageSample},
+};
+use builder_provider::Provider;
 
-/// The last request whose prompt size the server reported. Cloning copies
-/// the current anchor, so a child agent starts from the parent's.
-#[derive(Debug, Default)]
-pub struct TokenCalibration {
-    last: Mutex<Option<Sample>>,
+/// A report below `1 / PARTIAL_REPORT_DIVISOR` of the estimate means more than
+/// eight bytes per token (the estimate assumes two): no tokenizer is that
+/// dense, so the server counted only part of the prompt.
+const PARTIAL_REPORT_DIVISOR: usize = 4;
+/// A report above `OVER_REPORT_FACTOR` times the estimate means more than one
+/// token per byte (the estimate charges half a token per byte, plus message
+/// overhead): no byte-level tokenizer does that, so the report is bogus, such
+/// as a proxy counting the prompt twice.
+const OVER_REPORT_FACTOR: usize = 2;
+/// Per report, the measured density may fall to at most
+/// `RATCHET_NUMERATOR / RATCHET_DENOMINATOR` of the previous sample's.
+const RATCHET_NUMERATOR: usize = 7;
+/// One eighth is slow enough that a single partial count cannot move the
+/// budget far, and fast enough to follow a real change within a few requests.
+const RATCHET_DENOMINATOR: usize = 8;
+
+/// Builder's raw estimate of a request, by part.
+#[derive(Clone, Copy)]
+pub(super) struct RequestSize {
+    /// The history as sent.
+    pub(super) conversation: usize,
+    /// Everything else in the request: tool definitions, runtime packets and
+    /// notices.
+    pub(super) overhead: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Sample {
-    estimate: usize,
-    reported: usize,
+impl RequestSize {
+    pub(super) fn total(self) -> usize {
+        self.conversation.saturating_add(self.overhead)
+    }
 }
 
-impl TokenCalibration {
-    /// Record that a request Builder estimated at `estimate` tokens was
-    /// counted as `reported` prompt tokens by the server.
+/// The latest server count for this session and model, if any. It only ever
+/// holds a sample with a nonzero estimate.
+pub(super) struct Calibration(Option<UsageSample>);
+
+impl Calibration {
+    /// The calibration stored for `source`, or the error that kept it from
+    /// being read. A row that reads but is invalid, with a zero estimate,
+    /// counts as no sample; an unreadable row does not, because the sample
+    /// behind it may be fine.
+    fn try_stored(store: &Store, session: &str, source: &str) -> Result<Self> {
+        Ok(Self(
+            store
+                .usage_sample(session, source)?
+                .filter(|sample| estimate(*sample) > 0),
+        ))
+    }
+
+    /// Like `try_stored`, for reads that only count: calibration is advisory,
+    /// so an unreadable store reads as uncalibrated.
+    fn stored(store: &Store, session: &str, source: &str) -> Self {
+        Self::try_stored(store, session, source).unwrap_or(Self(None))
+    }
+
+    /// What the server would count for each part of a request estimated at
+    /// `raw`. Before any report this is `raw` itself.
     ///
-    /// A report implying more than eight bytes per token (a quarter of the
-    /// estimate) is ignored: no tokenizer is that dense, so the server must
-    /// have counted only part of the prompt, such as its uncached suffix.
-    /// Trusting that would overfill the window.
-    pub fn observe(&self, estimate: usize, reported: usize) {
-        if estimate == 0 || reported.saturating_mul(4) < estimate {
+    /// Both parts share one measured density. Each part is scaled by it up to
+    /// its own measured share (rounded up), and growth beyond that share
+    /// counts at the conservative raw rate. A part's count never depends on
+    /// the other part, so a conversation size reads the same whether or not
+    /// the request's overhead is included, and every notice agrees. At the
+    /// anchor the total is the accepted count, or one token more from
+    /// rounding both parts up.
+    pub(super) fn count(&self, raw: RequestSize) -> RequestSize {
+        let Some(sample) = self.0 else {
+            return raw;
+        };
+        let part = |raw: usize, anchored: usize| {
+            let measured =
+                (sample.accepted as u128 * raw.min(anchored) as u128).div_ceil(estimate(sample));
+            usize::try_from(measured)
+                .unwrap_or(usize::MAX)
+                .saturating_add(raw.saturating_sub(anchored))
+        };
+        RequestSize {
+            conversation: part(raw.conversation, sample.conversation),
+            overhead: part(raw.overhead, sample.overhead),
+        }
+    }
+
+    /// What the server would count for `tokens` of conversation alone.
+    pub(super) fn conversation(&self, tokens: usize) -> usize {
+        self.count(RequestSize {
+            conversation: tokens,
+            overhead: 0,
+        })
+        .conversation
+    }
+
+    /// The sample to save after the server reported `counted` prompt tokens
+    /// for a request estimated at `raw`; `None` ignores the report.
+    ///
+    /// A report implying more than eight bytes per token, or more than one
+    /// token per byte, is ignored outright. A smaller undercount, such as the
+    /// uncached suffix of a mostly cached prompt, passes that floor, so
+    /// against a previous sample the measured density may fall by at most one
+    /// eighth per report. One short report then cannot shrink the budget in a
+    /// single step, and a real change in density (compaction replacing code
+    /// with prose, say) converges within a few requests while erring on the
+    /// safe side. This cannot tell a server that persistently undercounts
+    /// above the floor from a denser tokenizer: such a server is believed
+    /// after a few reports. Rises are taken as reported.
+    pub(super) fn next_sample(&self, raw: RequestSize, counted: usize) -> Option<UsageSample> {
+        let total = raw.total();
+        if total == 0
+            || counted.saturating_mul(PARTIAL_REPORT_DIVISOR) < total
+            || counted > total.saturating_mul(OVER_REPORT_FACTOR)
+        {
+            return None;
+        }
+        let counted = match self.0 {
+            Some(previous) => {
+                let floor = (previous.accepted as u128 * RATCHET_NUMERATOR as u128 * total as u128)
+                    .div_ceil(RATCHET_DENOMINATOR as u128 * estimate(previous));
+                counted.max(usize::try_from(floor).unwrap_or(usize::MAX))
+            }
+            None => counted,
+        };
+        Some(UsageSample {
+            conversation: raw.conversation,
+            overhead: raw.overhead,
+            accepted: counted,
+        })
+    }
+}
+
+/// The estimated size of the request a sample was taken from.
+fn estimate(sample: UsageSample) -> u128 {
+    sample.conversation as u128 + sample.overhead as u128
+}
+
+/// Identifies the endpoint and model that counted a prompt. A sample means
+/// nothing to another tokenizer, so a model switch starts uncalibrated.
+fn source(profile: &Profile) -> String {
+    let identity = serde_json::json!([profile.api, profile.base_url, profile.model]);
+    digest(identity.to_string().as_bytes())
+}
+
+impl<P: Provider> Agent<P> {
+    /// The session's calibration for this profile's endpoint and model.
+    ///
+    /// Calibration only tightens the budget, so it is advisory: a store that
+    /// cannot be read reads as uncalibrated, which is the conservative raw
+    /// estimate, rather than failing the request.
+    pub(super) fn load_calibration(&self, store: &Store) -> Calibration {
+        Calibration::stored(store, &self.session, &source(&self.profile))
+    }
+
+    /// The conversation as the server would count it in a request without
+    /// tool definitions or runtime packets.
+    pub(super) fn tool_free_tokens(&self, store: &Store, messages: &[Message]) -> usize {
+        self.load_calibration(store)
+            .conversation(estimate_history_tokens(messages, &self.profile))
+    }
+
+    /// Record that the server counted `reported` prompt tokens for a request
+    /// estimated at `raw`, and return the calibration now in effect.
+    ///
+    /// An invalid stored sample reads as none and is replaced. A stored sample
+    /// that cannot be read is an error and nothing is saved: without it the
+    /// report would skip the ratchet and partial-report guards and overwrite a
+    /// good sample, when a transient failure (a busy database) should cost only
+    /// this request its calibration.
+    pub(super) fn record_usage(
+        &self,
+        store: &mut Store,
+        raw: RequestSize,
+        reported: usize,
+    ) -> Result<Calibration> {
+        let source = source(&self.profile);
+        let current = Calibration::try_stored(store, &self.session, &source)?;
+        let Some(sample) = current.next_sample(raw, reported) else {
+            return Ok(current);
+        };
+        store.save_usage_sample(&self.session, &source, sample)?;
+        Ok(Calibration(Some(sample)))
+    }
+
+    /// Start the subagent session `child`, which will run under
+    /// `child_profile`, from this session's sample when both count with the
+    /// same endpoint and model. A subagent asked for another model has its own
+    /// tokenizer, so it starts uncalibrated.
+    ///
+    /// Seeding is advisory, like all calibration: a failure is reported as a
+    /// notice and the child starts uncalibrated.
+    pub(super) fn seed_calibration(
+        &self,
+        store: &mut Store,
+        child: &str,
+        child_profile: &Profile,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) {
+        let shared = source(&self.profile);
+        if shared != source(child_profile) {
             return;
         }
-        *self.lock() = Some(Sample { estimate, reported });
-    }
-
-    /// What the server would count for a request Builder estimates at
-    /// `estimate` tokens. Before any report this is the estimate itself.
-    pub fn tokens(&self, estimate: usize) -> usize {
-        let Some(Sample {
-            estimate: anchor,
-            reported,
-        }) = *self.lock()
-        else {
-            return estimate;
+        let Some(sample) = self.load_calibration(store).0 else {
+            return;
         };
-        if estimate >= anchor {
-            reported + (estimate - anchor)
-        } else {
-            // Content was removed (a compaction, a smaller per-round packet).
-            // What remains is assumed to tokenize like the measured request.
-            let scaled = (estimate as u128 * reported as u128).div_ceil(anchor as u128);
-            usize::try_from(scaled).unwrap_or(usize::MAX)
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Sample>> {
-        self.last.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Clone for TokenCalibration {
-    fn clone(&self) -> Self {
-        Self {
-            last: Mutex::new(*self.lock()),
+        if let Err(error) = store.save_usage_sample(child, &shared, sample) {
+            emit(AgentEvent::MemoryNotice(format!(
+                "Prompt-size calibration not copied to the subagent: {error:#}"
+            )));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TokenCalibration;
+    use super::{Calibration, RequestSize};
+    use crate::agent::{Agent, AgentEvent, ApprovalMode};
+    use builder_core::{
+        config::Profile,
+        store::{Store, UsageSample},
+    };
+    use builder_provider::Endpoint;
+    use builder_tools::Workspace;
+
+    fn agent_for(profile: &Profile, home: &std::path::Path, session: &str) -> Agent<Endpoint> {
+        Agent {
+            provider: Endpoint::new(profile.clone()).unwrap(),
+            memory: None,
+            extensions: None,
+            profile: profile.clone(),
+            workspace: Workspace::new(home).unwrap(),
+            session: session.to_owned(),
+            approval: ApprovalMode::Trust,
+            max_rounds: None,
+        }
+    }
+
+    fn size(conversation: usize, overhead: usize) -> RequestSize {
+        RequestSize {
+            conversation,
+            overhead,
+        }
+    }
+
+    fn parts(size: RequestSize) -> (usize, usize) {
+        (size.conversation, size.overhead)
+    }
+
+    fn calibrated(conversation: usize, overhead: usize, reported: usize) -> Calibration {
+        Calibration(Some(UsageSample {
+            conversation,
+            overhead,
+            accepted: reported,
+        }))
+    }
 
     #[test]
     fn uncalibrated_estimates_pass_through() {
-        assert_eq!(TokenCalibration::default().tokens(93_400), 93_400);
+        assert_eq!(
+            parts(Calibration(None).count(size(93_400, 6_600))),
+            (93_400, 6_600)
+        );
     }
 
     #[test]
-    fn the_measured_prefix_is_exact_and_growth_stays_conservative() {
-        let calibration = TokenCalibration::default();
-        calibration.observe(100_000, 52_000);
-        assert_eq!(calibration.tokens(100_000), 52_000);
-        // 8k of new tool output is still counted at the raw estimate.
-        assert_eq!(calibration.tokens(108_000), 60_000);
+    fn the_anchor_request_counts_what_the_server_reported_to_within_a_rounding_token() {
+        let calibration = calibrated(90_001, 9_999, 52_001);
+        let total = calibration.count(size(90_001, 9_999)).total();
+        assert_eq!(total, 52_002, "46_802 + 5_200: both parts round up");
+        let exact = calibrated(90_000, 10_000, 50_000);
+        assert_eq!(exact.count(size(90_000, 10_000)).total(), 50_000);
     }
 
     #[test]
-    fn removed_content_scales_by_the_measured_ratio() {
-        let calibration = TokenCalibration::default();
-        calibration.observe(100_000, 50_000);
-        assert_eq!(calibration.tokens(46_000), 23_000);
-        assert_eq!(calibration.tokens(1), 1, "rounds up, never to zero");
+    fn growth_beyond_the_anchor_stays_at_the_raw_rate() {
+        let calibration = calibrated(90_000, 10_000, 50_000);
+        let counted = calibration.count(size(98_000, 11_000));
+        assert_eq!(counted.conversation, 45_000 + 8_000);
+        assert_eq!(counted.overhead, 5_000 + 1_000);
     }
 
     #[test]
-    fn a_server_that_counts_more_than_the_estimate_raises_it() {
-        let calibration = TokenCalibration::default();
-        calibration.observe(10_000, 12_000);
-        assert_eq!(calibration.tokens(10_000), 12_000);
-        assert_eq!(calibration.tokens(5_000), 6_000);
+    fn shrunk_parts_scale_by_the_measured_density() {
+        let calibration = calibrated(90_000, 10_000, 50_000);
+        assert_eq!(
+            parts(calibration.count(size(46_000, 10_000))),
+            (23_000, 5_000)
+        );
+        assert_eq!(calibration.conversation(46_000), 23_000);
     }
 
     #[test]
-    fn implausibly_small_reports_are_ignored() {
-        let calibration = TokenCalibration::default();
-        calibration.observe(100_000, 50_000);
-        // Only the uncached suffix, for example.
-        calibration.observe(120_000, 2_000);
-        assert_eq!(calibration.tokens(120_000), 70_000);
-        calibration.observe(0, 10);
-        assert_eq!(calibration.tokens(100_000), 50_000);
+    fn a_part_with_content_never_counts_as_zero() {
+        let calibration = calibrated(100_000, 100_000, 150_000);
+        assert_eq!(parts(calibration.count(size(1, 1))), (1, 1));
+        let thin = calibrated(1_000, 1, 500);
+        assert_eq!(parts(thin.count(size(0, 1))), (0, 1));
     }
 
     #[test]
-    fn clones_start_from_the_same_anchor_and_then_diverge() {
-        let parent = TokenCalibration::default();
-        parent.observe(100_000, 50_000);
-        let child = parent.clone();
-        assert_eq!(child.tokens(10_000), 5_000);
-        child.observe(10_000, 4_000);
-        assert_eq!(child.tokens(10_000), 4_000);
-        assert_eq!(parent.tokens(10_000), 5_000);
+    fn a_conversation_counts_the_same_with_or_without_the_overhead() {
+        for calibration in [
+            calibrated(100_000, 10_000, 55_001),
+            calibrated(100_000, 1, 50_000),
+            calibrated(7, 3, 5),
+        ] {
+            for history in (0..40).chain([999, 1_000, 99_999, 100_000, 130_000]) {
+                for overhead in [0, 1, 2, 3, 7, 12_000] {
+                    assert_eq!(
+                        calibration.conversation(history),
+                        calibration.count(size(history, overhead)).conversation,
+                        "history {history} overhead {overhead}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counting_extreme_sizes_does_not_overflow() {
+        let calibration = calibrated(usize::MAX / 2, usize::MAX / 2, usize::MAX / 2);
+        // Per part: ceil(R * min(p, a) / A) + (p - a)
+        //   = ceil((2^63 - 1) * (2^63 - 1) / (2^64 - 2)) + 2^63
+        //   = 2^62 + 2^63, and the two parts' total saturates.
+        let counted = calibration.count(size(usize::MAX, usize::MAX));
+        assert_eq!(counted.conversation, 3 << 62);
+        assert_eq!(counted.overhead, 3 << 62);
+        assert_eq!(counted.total(), usize::MAX);
+        // A raw size far beyond the anchor saturates instead of wrapping.
+        let dense = calibrated(1, 0, usize::MAX);
+        assert_eq!(dense.count(size(usize::MAX, 0)).conversation, usize::MAX);
+    }
+
+    #[test]
+    fn a_report_of_a_fraction_of_the_estimate_is_ignored() {
+        let calibration = Calibration(None);
+        assert!(
+            calibration
+                .next_sample(size(90_000, 10_000), 24_999)
+                .is_none()
+        );
+        assert!(
+            calibration
+                .next_sample(size(90_000, 10_000), 25_000)
+                .is_some()
+        );
+        // The floor depends on the total: 1 of 4 bytes passes, 1 of 5 fails.
+        assert!(calibration.next_sample(size(3, 1), 1).is_some());
+        assert!(calibration.next_sample(size(4, 1), 1).is_none());
+    }
+
+    #[test]
+    fn a_report_above_one_token_per_byte_is_ignored() {
+        let calibration = Calibration(None);
+        assert!(
+            calibration
+                .next_sample(size(90_000, 10_000), 200_000)
+                .is_some()
+        );
+        assert!(
+            calibration
+                .next_sample(size(90_000, 10_000), 200_001)
+                .is_none()
+        );
+        let previous = calibrated(90_000, 10_000, 50_000);
+        assert!(
+            previous
+                .next_sample(size(90_000, 10_000), 200_001)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_empty_request_is_not_a_sample() {
+        assert!(Calibration(None).next_sample(size(0, 0), 10).is_none());
+    }
+
+    #[test]
+    fn a_falling_density_ratchets_down_by_an_eighth_per_report() {
+        // 50% density, then a server that counts only 30% of the next prompt.
+        let calibration = calibrated(90_000, 10_000, 50_000);
+        let sample = calibration
+            .next_sample(size(95_000, 5_000), 30_000)
+            .expect("plausible report");
+        assert_eq!(sample.accepted, 43_750);
+        assert_eq!((sample.conversation, sample.overhead), (95_000, 5_000));
+        let next = Calibration(Some(sample))
+            .next_sample(size(95_000, 5_000), 30_000)
+            .unwrap();
+        assert_eq!(next.accepted, 38_282);
+    }
+
+    #[test]
+    fn the_ratchet_floor_is_pinned_on_both_sides() {
+        let calibration = calibrated(90_000, 10_000, 50_000);
+        // Floor at 7/8 of 50_000 is 43_750: below it the floor wins, at or
+        // above it the report is taken as it is.
+        for (counted, expected) in [(30_000, 43_750), (43_749, 43_750), (43_750, 43_750)] {
+            let sample = calibration
+                .next_sample(size(90_000, 10_000), counted)
+                .unwrap();
+            assert_eq!(sample.accepted, expected, "counted {counted}");
+        }
+        for counted in [43_751, 43_752, 50_000] {
+            let sample = calibration
+                .next_sample(size(90_000, 10_000), counted)
+                .unwrap();
+            assert_eq!(sample.accepted, counted);
+        }
+    }
+
+    #[test]
+    fn the_ratchet_floor_scales_with_the_new_request_over_the_previous_estimate() {
+        // Previous: 50_000 for an estimate of 100_000. A request twice as
+        // large keeps the same density: floor = 7/8 * 50_000 * 2 = 87_500.
+        let calibration = calibrated(90_000, 10_000, 50_000);
+        let sample = calibration
+            .next_sample(size(180_000, 20_000), 60_000)
+            .unwrap();
+        assert_eq!(sample.accepted, 87_500);
+        // Half the size: floor = 21_875.
+        let sample = calibration
+            .next_sample(size(45_000, 5_000), 15_000)
+            .unwrap();
+        assert_eq!(sample.accepted, 21_875);
+    }
+
+    #[test]
+    fn a_rising_density_is_taken_as_reported() {
+        let calibration = calibrated(90_000, 10_000, 50_000);
+        let sample = calibration
+            .next_sample(size(95_000, 5_000), 70_000)
+            .unwrap();
+        assert_eq!(sample.accepted, 70_000);
+    }
+
+    #[test]
+    fn a_sample_belongs_to_the_session_endpoint_and_model_that_counted_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let first = store.create("a", "test", home.path(), "system").unwrap();
+        let other = store.create("b", "test", home.path(), "system").unwrap();
+        let profile = Profile::default();
+        let agent = agent_for(&profile, home.path(), &first);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        let counted = |agent: &Agent<Endpoint>| {
+            agent
+                .load_calibration(&store)
+                .count(size(90_000, 10_000))
+                .total()
+        };
+        assert_eq!(counted(&agent), 50_000);
+
+        let mut switched = profile.clone();
+        switched.model = "another-model".into();
+        assert_eq!(counted(&agent_for(&switched, home.path(), &first)), 100_000);
+        let mut moved = profile.clone();
+        moved.base_url = "http://elsewhere.invalid/v1".into();
+        assert_eq!(counted(&agent_for(&moved, home.path(), &first)), 100_000);
+        assert_eq!(counted(&agent_for(&profile, home.path(), &other)), 100_000);
+    }
+
+    #[test]
+    fn each_model_of_a_session_keeps_its_own_sample() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("a", "test", home.path(), "system").unwrap();
+        let profile = Profile::default();
+        let mut other_model = profile.clone();
+        other_model.model = "another-model".into();
+        let first = agent_for(&profile, home.path(), &session);
+        let second = agent_for(&other_model, home.path(), &session);
+        first
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        second
+            .record_usage(&mut store, size(90_000, 10_000), 80_000)
+            .unwrap();
+        assert_eq!(first.load_calibration(&store).conversation(1_000), 500);
+        assert_eq!(second.load_calibration(&store).conversation(1_000), 800);
+    }
+
+    #[test]
+    fn a_child_is_seeded_with_the_parents_sample_for_the_shared_model_only() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store.create("a", "test", home.path(), "system").unwrap();
+        let child = store
+            .create_subagent(&parent, "call", "subagent · look", "system")
+            .unwrap();
+        let profile = Profile::default();
+        let mut other_model = profile.clone();
+        other_model.model = "another-model".into();
+        let agent = agent_for(&profile, home.path(), &parent);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        agent_for(&other_model, home.path(), &parent)
+            .record_usage(&mut store, size(90_000, 10_000), 80_000)
+            .unwrap();
+        seed(&agent, &mut store, &child, &profile);
+        let child_agent = agent_for(&profile, home.path(), &child);
+        assert_eq!(
+            child_agent.load_calibration(&store).conversation(1_000),
+            500
+        );
+    }
+
+    /// Seed `child` as `agent` would for a subagent running `profile`,
+    /// returning the notices emitted.
+    fn seed(
+        agent: &Agent<Endpoint>,
+        store: &mut Store,
+        child: &str,
+        profile: &Profile,
+    ) -> Vec<String> {
+        let mut notices = vec![];
+        agent.seed_calibration(store, child, profile, &mut |event| {
+            if let AgentEvent::MemoryNotice(notice) = event {
+                notices.push(notice);
+            }
+        });
+        notices
+    }
+
+    #[test]
+    fn a_child_session_starts_from_the_parents_sample() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store.create("a", "test", home.path(), "system").unwrap();
+        let child = store
+            .create_subagent(&parent, "call", "subagent · look", "system")
+            .unwrap();
+        let profile = Profile::default();
+        let agent = agent_for(&profile, home.path(), &parent);
+        let child_agent = agent_for(&profile, home.path(), &child);
+        seed(&agent, &mut store, &child, &profile);
+        assert_eq!(
+            child_agent.load_calibration(&store).conversation(1_000),
+            1_000,
+            "nothing to seed before the parent has a sample"
+        );
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        seed(&agent, &mut store, &child, &profile);
+        assert_eq!(
+            child_agent.load_calibration(&store).conversation(1_000),
+            500
+        );
+        // Samples are per session: the child's later report leaves the
+        // parent's sample alone.
+        child_agent
+            .record_usage(&mut store, size(90_000, 10_000), 80_000)
+            .unwrap();
+        assert_eq!(
+            child_agent.load_calibration(&store).conversation(1_000),
+            800
+        );
+        assert_eq!(agent.load_calibration(&store).conversation(1_000), 500);
+    }
+
+    #[test]
+    fn a_child_on_another_model_is_not_seeded() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store.create("a", "test", home.path(), "system").unwrap();
+        let child = store
+            .create_subagent(&parent, "call", "subagent · look", "system")
+            .unwrap();
+        let profile = Profile::default();
+        let agent = agent_for(&profile, home.path(), &parent);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+
+        let mut other_model = profile.clone();
+        other_model.model = "another-model".into();
+        let notices = seed(&agent, &mut store, &child, &other_model);
+        assert!(notices.is_empty(), "{notices:?}");
+        for child_profile in [&profile, &other_model] {
+            let child_agent = agent_for(child_profile, home.path(), &child);
+            assert_eq!(
+                child_agent.load_calibration(&store).conversation(1_000),
+                1_000,
+                "nothing was seeded for either model"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seed_that_cannot_be_saved_is_reported_and_the_child_starts_uncalibrated() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store.create("a", "test", home.path(), "system").unwrap();
+        let profile = Profile::default();
+        let agent = agent_for(&profile, home.path(), &parent);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        let notices = seed(&agent, &mut store, "missing", &profile);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("Prompt-size calibration not copied to the subagent"),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_report_that_fails_the_floor_leaves_the_stored_sample_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("a", "test", home.path(), "system").unwrap();
+        let agent = agent_for(&Profile::default(), home.path(), &session);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        let kept = agent
+            .record_usage(&mut store, size(90_000, 10_000), 2_000)
+            .unwrap();
+        assert_eq!(kept.count(size(90_000, 10_000)).total(), 50_000);
+        assert_eq!(
+            agent
+                .load_calibration(&store)
+                .count(size(90_000, 10_000))
+                .total(),
+            50_000
+        );
+    }
+
+    fn sample_rows(home: &std::path::Path) -> rusqlite::Connection {
+        rusqlite::Connection::open(home.join("builder.sqlite3")).unwrap()
+    }
+
+    #[test]
+    fn a_corrupt_sample_reads_as_uncalibrated_and_is_replaced_by_the_next_report() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("a", "test", home.path(), "system").unwrap();
+        let agent = agent_for(&Profile::default(), home.path(), &session);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        sample_rows(home.path())
+            .execute("UPDATE usage_samples SET accepted=-1", [])
+            .unwrap();
+        assert_eq!(agent.load_calibration(&store).conversation(1_000), 1_000);
+        let healed = agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        assert_eq!(healed.conversation(1_000), 500);
+        assert_eq!(agent.load_calibration(&store).conversation(1_000), 500);
+    }
+
+    #[test]
+    fn a_stored_sample_of_an_empty_request_reads_as_uncalibrated() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("a", "test", home.path(), "system").unwrap();
+        let agent = agent_for(&Profile::default(), home.path(), &session);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        sample_rows(home.path())
+            .execute("UPDATE usage_samples SET conversation=0, overhead=0", [])
+            .unwrap();
+        assert_eq!(agent.load_calibration(&store).conversation(1_000), 1_000);
+        let replaced = agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        assert_eq!(replaced.conversation(1_000), 500);
+    }
+
+    #[test]
+    fn a_sample_that_cannot_be_read_is_never_overwritten_by_an_unguarded_report() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("a", "test", home.path(), "system").unwrap();
+        let agent = agent_for(&Profile::default(), home.path(), &session);
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        // A value of the wrong type fails the read while the row stays, as a
+        // transient error such as a busy database would.
+        sample_rows(home.path())
+            .execute("UPDATE usage_samples SET accepted='unreadable'", [])
+            .unwrap();
+        assert_eq!(
+            agent.load_calibration(&store).conversation(1_000),
+            1_000,
+            "counting reads leniently"
+        );
+        // Unratcheted, this partial report would replace the sample.
+        assert!(
+            agent
+                .record_usage(&mut store, size(90_000, 10_000), 25_000)
+                .is_err()
+        );
+        let stored: String = sample_rows(home.path())
+            .query_row("SELECT accepted FROM usage_samples", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "unreadable", "nothing was saved");
     }
 }

@@ -1,4 +1,5 @@
 //! Build a bounded request without changing original conversation messages.
+use super::calibration::RequestSize;
 use super::{Agent, AgentEvent, estimate_history_tokens, estimate_tokens};
 use anyhow::{Result, ensure};
 use builder_core::{
@@ -30,7 +31,7 @@ impl<P: Provider> Agent<P> {
         context: RequestContext<'_>,
         output_budget: usize,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(Vec<Message>, usize)> {
+    ) -> Result<(Vec<Message>, RequestSize)> {
         let RequestContext {
             mut messages,
             definitions,
@@ -152,14 +153,21 @@ impl<P: Provider> Agent<P> {
                 .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
         // The history as it will be sent, reasoning included when it is.
         let history = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
-        // The whole request as the server would count it: the raw estimate,
-        // anchored to the prompt size the server last reported.
-        let input = |messages: &[Message], schemas: usize| {
-            self.calibration.tokens(history(messages) + schemas)
+        // The server's last count for this session and model, if any.
+        let calibration = self.load_calibration(store);
+        let raw = |messages: &[Message], schemas: usize| RequestSize {
+            conversation: history(messages),
+            overhead: schemas,
         };
+        // The calibrated size of the whole request for the given history and
+        // overhead.
+        let counted =
+            |messages: &[Message], schemas: usize| calibration.count(raw(messages, schemas));
         let threshold =
             effective_context_tokens * usize::from(self.profile.compact_at_percent) / 100;
-        if self.profile.auto_compact && input(&messages, schemas) + output_budget >= threshold {
+        if self.profile.auto_compact
+            && counted(&messages, schemas).total() + output_budget >= threshold
+        {
             // Cheap, zero-LLM deterministic micro-compaction first: collapse
             // superseded file reads and fold aged bulky tool outputs in the
             // outbound projection while keeping the SQLite journal lossless.
@@ -180,15 +188,11 @@ impl<P: Provider> Agent<P> {
                     stats.folded_outputs,
                 )));
             }
-            let counted = input(&messages, schemas);
-            if counted + output_budget >= threshold {
-                // Split the counted total in proportion to the raw terms.
-                let raw = history(&messages);
-                let conversation =
-                    (counted as u128 * raw as u128 / (raw + schemas).max(1) as u128) as usize;
+            let size = counted(&messages, schemas);
+            if size.total() + output_budget >= threshold {
                 emit(AgentEvent::AutoCompact {
-                    messages: conversation,
-                    overhead: counted - conversation,
+                    conversation: size.conversation,
+                    overhead: size.overhead,
                     reserved: output_budget,
                     threshold,
                     context_tokens: effective_context_tokens,
@@ -197,40 +201,40 @@ impl<P: Provider> Agent<P> {
                 messages = store.messages(&self.session)?;
             }
         }
-        if input(&messages, schemas) + output_budget > effective_context_tokens
-            && let Some(packet) = code_packet.take()
-        {
-            schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            emit(AgentEvent::MemoryNotice("Automatic code-index reference omitted for this request to fit the configured context budget; the index and code_search tool remain available".into()));
-        }
-        if input(&messages, schemas) + output_budget > effective_context_tokens
-            && let Some(packet) = memory_packet.take()
-        {
-            schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            emit(AgentEvent::MemoryNotice("Memory reference omitted for this request to fit the context budget; stored notes retained".into()));
-        }
-        if input(&messages, schemas) + output_budget > effective_context_tokens
-            && let Some(packet) = instruction_packet.take()
-        {
-            schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            emit(AgentEvent::MemoryNotice(
-                "Dynamic workspace rules omitted for this request to fit the context budget".into(),
-            ));
-        }
-        if input(&messages, schemas) + output_budget > effective_context_tokens
-            && let Some(packet) = skill_catalog_packet.take()
-        {
-            schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            emit(AgentEvent::MemoryNotice(
-                "Skill catalog omitted for this request to fit the context budget; read_skill remains available".into(),
-            ));
+        // Optional packets are omitted in this order until the request fits or
+        // none is left.
+        let omissions = [
+            (
+                &mut code_packet,
+                "Automatic code-index reference omitted for this request to fit the configured context budget; the index and code_search tool remain available",
+            ),
+            (
+                &mut memory_packet,
+                "Memory reference omitted for this request to fit the context budget; stored notes retained",
+            ),
+            (
+                &mut instruction_packet,
+                "Dynamic workspace rules omitted for this request to fit the context budget",
+            ),
+            (
+                &mut skill_catalog_packet,
+                "Skill catalog omitted for this request to fit the context budget; read_skill remains available",
+            ),
+        ];
+        for (slot, notice) in omissions {
+            if counted(&messages, schemas).total() + output_budget > effective_context_tokens
+                && let Some(packet) = slot.take()
+            {
+                schemas -= estimate_tokens(std::slice::from_ref(&packet));
+                emit(AgentEvent::MemoryNotice(notice.into()));
+            }
         }
         // Raw, so the server's usage report for this request can anchor it.
-        let estimate = history(&messages) + schemas;
-        let counted = self.calibration.tokens(estimate);
+        let estimate = raw(&messages, schemas);
+        let sending = counted(&messages, schemas).total();
         ensure!(
-            counted + output_budget <= effective_context_tokens,
-            "Context budget reached (estimated {counted} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
+            sending + output_budget <= effective_context_tokens,
+            "Context budget reached (estimated {sending} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
             output_budget,
             effective_context_tokens
         );
@@ -280,6 +284,7 @@ impl<P: Provider> Agent<P> {
         if let Some(continuation) = continuation {
             messages.push(continuation);
         }
+        emit(AgentEvent::PromptSize { tokens: sending });
         Ok((messages, estimate))
     }
 }

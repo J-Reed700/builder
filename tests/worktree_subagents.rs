@@ -251,7 +251,6 @@ impl Fixture {
         router: WorktreeRouter,
     ) -> Agent<WorktreeRouter> {
         Agent {
-            calibration: Default::default(),
             extensions: None,
             provider: router,
             memory: None,

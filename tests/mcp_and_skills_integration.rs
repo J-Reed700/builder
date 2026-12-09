@@ -362,7 +362,6 @@ for line in sys.stdin:
         .unwrap();
     let ro_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
     let ro_agent = Agent {
-        calibration: Default::default(),
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("ro-skill", "read_skill", json!({"name": "release"})),
@@ -456,7 +455,6 @@ for line in sys.stdin:
         .unwrap();
     let plan_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
     let mut plan_agent = Agent {
-        calibration: Default::default(),
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("plan-skill", "read_skill", json!({"name": "release"})),
@@ -510,7 +508,6 @@ for line in sys.stdin:
         .unwrap();
     let ask_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
     let ask_agent = Agent {
-        calibration: Default::default(),
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("a-skill", "read_skill", json!({"name": "release"})),
@@ -555,7 +552,6 @@ for line in sys.stdin:
         .unwrap();
     let trust_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
     let trust_agent = Agent {
-        calibration: Default::default(),
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("t-skill", "read_skill", json!({"name": "release"})),

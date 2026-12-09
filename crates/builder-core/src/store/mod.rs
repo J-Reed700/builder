@@ -15,6 +15,7 @@ mod schedules;
 mod sessions;
 mod subagents;
 mod todos;
+mod usage;
 
 use crate::protocol::Message;
 use anyhow::{Context, Result};
@@ -29,6 +30,7 @@ pub use pages::{ChatSession, HistoryEntry, HistoryPage};
 pub use recovery::RewindOutcome;
 pub use schedules::SchedulerGuard;
 use sessions::insert_session;
+pub use usage::UsageSample;
 
 pub const INTERRUPTED_SIDE_EFFECT_FREE: &str = "ERROR: Interrupted before this result was saved. The call has no side effects; repeat it if the result is still needed.";
 pub struct Store {

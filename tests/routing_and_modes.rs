@@ -196,7 +196,6 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
     ]);
 
     let mut agent = Agent {
-        calibration: Default::default(),
         extensions: None,
         provider,
         memory: None,
@@ -345,7 +344,6 @@ async fn stall_escalation_switches_to_cloud_profile_with_zero_local_vram_swaps()
     ]);
 
     let mut agent = Agent {
-        calibration: Default::default(),
         extensions: None,
         provider,
         memory: None,
@@ -495,7 +493,6 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
     ]);
 
     let mut agent = Agent {
-        calibration: Default::default(),
         extensions: None,
         provider,
         memory: None,
@@ -802,7 +799,6 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
     };
 
     let mut agent = Agent {
-        calibration: Default::default(),
         extensions: None,
         provider: Endpoint::new(local_profile.clone()).unwrap(),
         memory: None,
