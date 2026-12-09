@@ -9,8 +9,8 @@ use super::progress::{
 };
 use super::routing::{RoundSignal, RouteTransition, TransitionReason, has_implementation_activity};
 use super::{
-    Agent, AgentEvent, ApprovalMode, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL, RunOptions, pending,
-    request::RequestContext, subagent_slots,
+    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL,
+    RunOptions, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
@@ -98,7 +98,9 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
     ) -> Result<()> {
-        self.run_until(store, emit, approve, BudgetEnd::Pause).await
+        let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
+        self.run_until(store, emit, approve, BudgetEnd::Pause, &mut allowance)
+            .await
     }
 
     /// Run with interactive options such as `/plan` mode and swap-minimizing
@@ -110,12 +112,14 @@ impl<P: Provider> Agent<P> {
         approve: &mut dyn FnMut(&Action) -> bool,
         options: RunOptions<'_>,
     ) -> Result<()> {
+        let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
         run_loop(
             AgentAccess::Mutable(self),
             store,
             emit,
             approve,
             BudgetEnd::Pause,
+            &mut allowance,
             options,
         )
         .await
@@ -127,6 +131,7 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
         budget_end: BudgetEnd,
+        allowance: &mut OutputAllowance,
     ) -> Result<()> {
         run_loop(
             AgentAccess::Shared(self),
@@ -134,6 +139,7 @@ impl<P: Provider> Agent<P> {
             emit,
             approve,
             budget_end,
+            allowance,
             RunOptions::default(),
         )
         .await
@@ -146,6 +152,7 @@ async fn run_loop<P: Provider>(
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Action) -> bool,
     budget_end: BudgetEnd,
+    allowance: &mut OutputAllowance,
     mut options: RunOptions<'_>,
 ) -> Result<()> {
     let plan_mode = options.plan_mode;
@@ -177,8 +184,6 @@ async fn run_loop<P: Provider>(
         definitions.extend(extensions.all_extension_tool_definitions().await);
     }
     let mut runtime = SessionRuntimeConfig::from_profile(&access.as_ref().profile);
-    let mut output_budget = access.as_ref().profile.max_output_tokens;
-    let mut recovered_output = false;
     let mut state = LoopState::default();
 
     for round in 0.. {
@@ -220,7 +225,7 @@ async fn run_loop<P: Provider>(
                 if let Some(agent_mut) = access.as_mut() {
                     apply_route_transition(agent_mut, &transition, emit).await?;
                     runtime = SessionRuntimeConfig::from_profile(&agent_mut.profile);
-                    output_budget = agent_mut.profile.max_output_tokens;
+                    *allowance = OutputAllowance::new(agent_mut.profile.max_output_tokens);
                 }
                 if transition.reason == TransitionReason::StallEscalation
                     && round_plan.no_progress_calls < round_plan.max_no_progress_calls
@@ -240,8 +245,8 @@ async fn run_loop<P: Provider>(
                 Some(server)
                     if server >= MIN_PROBED_CONTEXT && server < agent.profile.context_tokens =>
                 {
-                    if server.saturating_sub(output_budget) <= 1024 {
-                        output_budget = server / 4;
+                    if server.saturating_sub(allowance.tokens()) <= CONTEXT_HEADROOM {
+                        allowance.lower_to(server / 4);
                     }
                     server
                 }
@@ -250,7 +255,10 @@ async fn run_loop<P: Provider>(
         };
         // Room for the answer and its one larger retry.
         if budget_end == BudgetEnd::Report
-            && access.as_ref().tool_free_tokens(store, &messages) + 2 * output_budget
+            && access
+                .as_ref()
+                .tool_free_tokens(store, &messages)
+                .saturating_add(allowance.largest_output())
                 >= effective_context_tokens
                     * usize::from(access.as_ref().profile.compact_at_percent)
                     / 100
@@ -275,7 +283,7 @@ async fn run_loop<P: Provider>(
                     effective_context_tokens,
                     plan_mode,
                 },
-                output_budget,
+                allowance.tokens(),
                 emit,
             )
             .await?;
@@ -289,7 +297,7 @@ async fn run_loop<P: Provider>(
                 &runtime,
                 &request_messages,
                 &definitions,
-                output_budget,
+                allowance.tokens(),
                 &mut |event| {
                     // A later report without prompt tokens, such as an
                     // output-only delta, must not erase an earlier count.
@@ -341,15 +349,7 @@ async fn run_loop<P: Provider>(
                 )? {
                     ResponseOutcome::Continue => continue,
                     ResponseOutcome::Done => return Ok(()),
-                    ResponseOutcome::Committed => {
-                        // A larger allowance stays for the rest of the run: a
-                        // model that needed it once usually needs it again, and
-                        // each cut-off throws away a whole draft, which on a
-                        // local model is minutes of generation. The next
-                        // response that hits the limit may still ask for one
-                        // more doubling.
-                        recovered_output = false;
-                    }
+                    ResponseOutcome::Committed => allowance.next_response(),
                 }
             }
             Err(error) => {
@@ -357,18 +357,18 @@ async fn run_loop<P: Provider>(
                 // One bounded retry per response with more generation room.
                 // Partial text and tool calls from the failed attempt stay
                 // discarded.
-                let input = recorded
-                    .unwrap_or_else(|| access.as_ref().load_calibration(store))
-                    .count(raw)
-                    .total();
-                let larger = output_budget
-                    .saturating_mul(2)
-                    .min(65536)
-                    .min(effective_context_tokens.saturating_sub(input + 1024));
-                if error.is::<OutputLimit>() && !recovered_output && larger > output_budget {
-                    recovered_output = true;
-                    output_budget = larger;
-                    emit(AgentEvent::OutputRecovery { budget: larger });
+                if error.is::<OutputLimit>()
+                    && let Some(budget) = allowance.grow(
+                        effective_context_tokens.saturating_sub(
+                            recorded
+                                .unwrap_or_else(|| access.as_ref().load_calibration(store))
+                                .count(raw)
+                                .total()
+                                .saturating_add(CONTEXT_HEADROOM),
+                        ),
+                    )
+                {
+                    emit(AgentEvent::OutputRecovery { budget });
                     continue;
                 }
                 return Err(error);

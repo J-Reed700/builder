@@ -1,5 +1,5 @@
 //! Bounded, extractive user memory. Selection is fallible; provenance is checked.
-use crate::agent::{Agent, AgentEvent, estimate_tokens};
+use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens};
 use anyhow::{Result, ensure};
 use builder_core::{
     protocol::{Message, Role},
@@ -171,7 +171,9 @@ impl<P: Provider> Agent<P> {
             for source in &new_sources[offset..] {
                 batch.push(source.clone());
                 let cost = estimate_tokens(&request_for(&batch));
-                if cost > input_cap || cost + budget + 1024 >= self.profile.context_tokens {
+                if cost > input_cap
+                    || cost + budget + CONTEXT_HEADROOM >= self.profile.context_tokens
+                {
                     batch.pop();
                     break;
                 }

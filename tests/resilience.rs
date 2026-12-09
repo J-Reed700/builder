@@ -4400,7 +4400,7 @@ async fn sse_eof_without_trailing_blank_line_still_commits_reply() {
 }
 
 #[tokio::test]
-async fn a_larger_output_allowance_sticks_so_a_later_round_can_still_recover_to_the_cap() {
+async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_the_cap() {
     let truncated_round1 = format!(
         "{}{}",
         delta(json!({"content":"partial round 1"})),
@@ -4464,8 +4464,9 @@ async fn a_larger_output_allowance_sticks_so_a_later_round_can_still_recover_to_
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0]["max_tokens"], 16_384);
     assert_eq!(requests[1]["max_tokens"], 32_768);
-    // The larger allowance stays: round 2 starts at it, and its own cut-off
-    // doubles it again, up to the cap.
+    // Each cut-off response doubles the allowance once, and the larger
+    // allowance stays: round 2 starts at it instead of paying for another
+    // discarded draft, and its own cut-off doubles it again, up to the cap.
     assert_eq!(requests[2]["max_tokens"], 32_768);
     assert_eq!(requests[3]["max_tokens"], 65_536);
 }
@@ -4916,64 +4917,6 @@ async fn real_usage_and_timings_surface_through_agent_events() {
     assert_eq!(usages[0].effective_completion_tokens(), Some(18));
     let req = &server.mock.requests.lock().unwrap()[0];
     assert_eq!(req["stream_options"], json!({"include_usage": true}));
-}
-
-#[tokio::test]
-async fn a_larger_output_allowance_sticks_and_can_grow_once_per_response() {
-    let cut_off = format!(
-        "{}{}",
-        delta(json!({"content":"partial"})),
-        finish("length")
-    );
-    let read = format!(
-        "{}{}",
-        delta(
-            json!({"tool_calls":[{"index":0,"id":"look","type":"function",
-            "function":{"name":"read_file","arguments":"{\"path\":\"notes.txt\"}"}}]})
-        ),
-        finish("tool_calls")
-    );
-    let server = server(vec![
-        (StatusCode::OK, cut_off.clone()),
-        (StatusCode::OK, read),
-        (StatusCode::OK, cut_off),
-        text_reply("Done"),
-    ])
-    .await;
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("notes.txt"), "a note").unwrap();
-    let mut store = Store::open(home.path()).unwrap();
-    let session = store
-        .create("reserve", "local", home.path(), "system")
-        .unwrap();
-    // A small starting allowance keeps its doublings well inside the window.
-    let mut profile = server.profile.clone();
-    profile.max_output_tokens = 4_096;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
-        profile,
-        workspace: Workspace::new(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(8),
-    };
-    agent.submit(&mut store, "read the notes").unwrap();
-    agent
-        .run(&mut store, &mut |_| {}, &mut |_| true)
-        .await
-        .unwrap();
-    let budget = 4_096;
-    let requests = server.mock.requests.lock().unwrap();
-    let budgets: Vec<_> = requests
-        .iter()
-        .map(|r| r["max_tokens"].as_u64().unwrap())
-        .collect();
-    // Each cut-off response gets one larger retry, and the larger allowance
-    // stays: the next round starts there instead of paying for another
-    // discarded draft, and a further cut-off can double it again.
-    assert_eq!(budgets, [budget, budget * 2, budget * 2, budget * 4]);
 }
 
 /// A reply cut off at the output limit that still reports its prompt, as

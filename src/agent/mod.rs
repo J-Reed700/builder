@@ -1,4 +1,5 @@
 //! Durable agent orchestration and its adapter-neutral event contract.
+mod allowance;
 mod calibration;
 mod compaction;
 mod context_memory;
@@ -198,6 +199,11 @@ pub fn pending(messages: &[Message]) -> bool {
         .last()
         .is_some_and(|m| m.role == Role::User || m.role == Role::Tool || !m.tool_calls.is_empty())
 }
+
+/// Context kept free beyond the prompt and the output allowance, for the
+/// runtime block and tokenizer drift.
+const CONTEXT_HEADROOM: usize = 1024;
+
 pub fn estimate_tokens(messages: &[Message]) -> usize {
     messages
         .iter()
