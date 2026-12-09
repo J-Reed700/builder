@@ -178,6 +178,7 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
     let mut profile = server.profile.clone();
     profile.context_tokens = 163_840;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -298,6 +299,7 @@ async fn twelve_distinct_successful_reads_keep_discovery_tools_available() {
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -370,6 +372,7 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -438,6 +441,7 @@ async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit()
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -533,6 +537,7 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -548,23 +553,23 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
     assert!(!pending(&store.messages(&session).unwrap()));
     assert_eq!(server.mock.requests.lock().unwrap().len(), 8);
     let requests = server.mock.requests.lock().unwrap();
-    assert!(requests[7]["tools"].as_array().is_none_or(Vec::is_empty));
+    // Tool schemas stay 100% static across every round (including recovery and
+    // enforced conclusion) to preserve server KV prefix caches.
+    for request in requests.iter() {
+        assert_eq!(request["tools"], requests[0]["tools"]);
+    }
     assert!(
         requests[7]["messages"]
             .to_string()
             .contains("enforced conclusion round")
     );
-    for request in &requests[..7] {
-        let names = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .collect::<Vec<_>>();
-        assert!(!names.contains(&"list_files"), "{names:?}");
-        assert!(!names.contains(&"search"), "{names:?}");
-        assert!(names.contains(&"write_file"), "{names:?}");
-    }
+    let names = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"write_file"), "{names:?}");
 }
 
 #[tokio::test]
@@ -600,6 +605,7 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -625,8 +631,9 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
     assert_eq!(visible, r#"{"status":"blocked"}"#);
     assert!(!visible.contains("<tool_call>"));
     assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
-    for request in server.mock.requests.lock().unwrap().iter() {
-        assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+    let requests = server.mock.requests.lock().unwrap();
+    for request in requests.iter() {
+        assert_eq!(request["tools"], requests[0]["tools"]);
         let prompt = request["messages"].to_string();
         assert!(prompt.contains("JSON-only"));
         assert!(!prompt.contains("prose only"));
@@ -673,6 +680,7 @@ async fn repeated_shell_loop_is_answered_not_run_at_the_fourth_request_after_res
         .create("repeated shell", "local", home.path(), "system")
         .unwrap();
     let mut agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -762,6 +770,7 @@ async fn repeated_calls_inside_one_batch_run_to_the_limit_and_the_rest_are_answe
         .create("repeated batch", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -823,6 +832,7 @@ async fn oversized_tool_batch_is_rejected_as_a_whole_before_dispatch() {
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -883,6 +893,7 @@ async fn saved_repeated_shell_is_answered_not_run_on_resume() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -948,6 +959,7 @@ async fn saved_oversized_batch_is_rejected_before_resume_dispatch() {
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -1000,6 +1012,7 @@ async fn saved_duplicate_call_ids_are_rejected_before_resume_dispatch() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1048,6 +1061,7 @@ async fn saved_empty_call_id_is_rejected_before_resume_dispatch() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1096,6 +1110,7 @@ async fn saved_non_function_call_is_rejected_before_resume_dispatch() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1142,6 +1157,7 @@ async fn interrupted_claim_takes_precedence_over_saved_structure_validation() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1208,6 +1224,7 @@ async fn saved_call_cannot_reuse_an_earlier_generation_id_or_result() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1251,6 +1268,7 @@ async fn fresh_duplicate_call_ids_are_rejected_as_a_whole() {
         .create("fresh duplicate IDs", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1316,6 +1334,7 @@ async fn finished_tool_missing_from_legacy_projection_is_restored_without_reexec
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1395,6 +1414,7 @@ async fn uncertain_finished_projection_is_restored_then_pauses_without_dispatch(
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1474,6 +1494,7 @@ async fn completed_legacy_oversized_batch_can_resume_to_final_without_reexecutio
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -1538,6 +1559,7 @@ async fn interrupted_claim_takes_precedence_over_saved_repetition_guard() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1606,6 +1628,7 @@ async fn uncertain_shell_cannot_be_replayed_with_a_new_id_or_timeout_on_retry() 
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1675,6 +1698,7 @@ async fn denied_shell_cannot_be_replayed_under_a_new_call_id() {
         .create("denied replay", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1746,6 +1770,7 @@ async fn giant_read_returns_a_bounded_opening_then_a_targeted_read() {
         .create("bounded reads", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1789,6 +1814,7 @@ async fn read_inventory_survives_repeated_compaction_and_restart_even_if_model_f
         .create("read inventory", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2037,6 +2063,7 @@ async fn interrupted_tool_is_not_reexecuted_on_resume() {
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2085,6 +2112,7 @@ async fn completed_tool_is_not_repeated_when_next_generation_fails() {
         .create("retry", "local", workspace.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2137,6 +2165,7 @@ async fn context_overflow_preserves_every_message_without_contacting_endpoint() 
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -2179,6 +2208,7 @@ async fn read_only_denies_model_mutations_and_records_denial() {
         .create("denial", "local", workspace.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2223,6 +2253,7 @@ async fn cancelled_generation_leaves_durable_pending_turn() {
         .create("cancel", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: SlowProvider,
         profile: Profile::default(),
@@ -2376,6 +2407,7 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         let workspace = tempfile::tempdir().unwrap();
         builder_core::config::Config {
             memory: Default::default(),
+            permissions: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), server.profile.clone())]),
         }
@@ -2481,6 +2513,7 @@ async fn follow_up_after_interruption_cancels_queued_tools_and_uses_new_instruct
         .create("redirect", "local", workspace.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2528,6 +2561,7 @@ async fn steering_persists_new_prompt_but_halts_for_uncertain_execution_even_in_
         .create("uncertain redirect", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2588,6 +2622,7 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
         .create("rewind", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2647,6 +2682,7 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
     profile.context_tokens = 20000;
     profile.max_output_tokens = 1024;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -2745,6 +2781,7 @@ async fn compaction_preserves_exact_user_contract_and_corrections_despite_bad_su
         .create("contract", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2820,6 +2857,7 @@ async fn failed_compaction_never_changes_context_or_dispatches_summary_tools() {
         .create("compact failure", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2877,6 +2915,7 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
         .create("large compact", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Summarizer {
             requests: Default::default(),
@@ -2954,6 +2993,7 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
             .create("output retry", "local", home.path(), "system")
             .unwrap();
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3003,6 +3043,7 @@ async fn cancelled_compaction_keeps_active_context_unchanged() {
         .create("cancel summary", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: SlowSummary,
         profile: Profile::default(),
@@ -3043,6 +3084,7 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
         .create("denial summary", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -3112,6 +3154,7 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             ..server.profile.clone()
         };
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(profile.clone()).unwrap(),
             profile,
@@ -3208,6 +3251,7 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -3263,6 +3307,7 @@ async fn larger_compaction_generation_budget_does_not_allow_an_oversized_handoff
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -3312,6 +3357,7 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -3409,6 +3455,7 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
                 .create("retry", "local", home.path(), "system")
                 .unwrap();
             let agent = Agent {
+                extensions: None,
                 memory: None,
                 provider: Endpoint::new(server.profile.clone()).unwrap(),
                 profile: server.profile.clone(),
@@ -3479,6 +3526,7 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
                 .create("empty", "local", home.path(), "system")
                 .unwrap();
             let agent = Agent {
+                extensions: None,
                 memory: None,
                 provider: Endpoint::new(server.profile.clone()).unwrap(),
                 profile: server.profile.clone(),
@@ -3541,6 +3589,7 @@ async fn failed_model_request_during_progress_recovery_preserves_full_context() 
         seed_investigation(&mut store, &session);
         let original = store.messages(&session).unwrap();
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3587,6 +3636,7 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
     // This queued mutation must resolve before recovery guidance is generated.
     store.append(&session, &tool_message()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -3675,6 +3725,7 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             .unwrap();
         seed_investigation(&mut store, &session);
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3685,25 +3736,8 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
         };
         let result = agent.run(&mut store, &mut |_| {}, &mut |_| true).await;
         let requests = server.mock.requests.lock().unwrap();
-        let decision_tools: Vec<_> = requests[13]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["function"]["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            decision_tools,
-            [
-                "read_file",
-                "write_file",
-                "edit_file",
-                "multi_edit",
-                "shell",
-                "research",
-                "todo_write",
-                "code_search",
-            ]
-        );
+        // Tool declarations remain 100% static across all rounds to preserve KV prefix caches.
+        assert_eq!(requests[13]["tools"], requests[0]["tools"]);
         // A call to a tool the step does not offer is answered with the
         // reason; the rest of its batch runs and the run goes on.
         result.unwrap();
@@ -3726,11 +3760,7 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             }
         );
         if outcome == "edit" {
-            assert_eq!(
-                requests[5]["tools"].as_array().unwrap().len(),
-                11,
-                "inspection must return after a successful edit"
-            );
+            assert_eq!(requests[5]["tools"], requests[0]["tools"]);
         }
     }
 }
@@ -3793,6 +3823,7 @@ async fn invalid_research_loop_keeps_recovery_guidance_until_the_model_recovers(
         drop(store);
         let mut store = Store::open(home.path()).unwrap();
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3841,6 +3872,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
         .create("evidence ids", "local", workspace.root(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         memory: None,
         profile: server.profile.clone(),
@@ -3960,6 +3992,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
         drop(store);
         let mut store = Store::open(home.path()).unwrap();
         let agent = Agent {
+            extensions: None,
             memory: Some(builder::memory::MemoryRuntime::lexical()),
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3997,11 +4030,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
                     .to_string()
                     .contains("enforced conclusion round")
             );
-            assert!(
-                requests.last().unwrap()["tools"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty)
-            );
+            assert_eq!(requests.last().unwrap()["tools"], requests[0]["tools"]);
         }
         if recovers {
             assert!(
@@ -4048,6 +4077,7 @@ async fn recorded_outcomes_distinguish_real_edits_noops_and_execution_errors() {
         .create("outcomes", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -4087,6 +4117,7 @@ async fn productive_work_passes_twenty_rounds_and_budget_pause_resumes_pending_c
         .create("budget", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -4234,6 +4265,7 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider,
         profile: server.profile.clone(),
@@ -4268,4 +4300,219 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
                 .last()
                 .is_some_and(|last| *last > 0.6 && *last < 1.0)
     );
+}
+
+#[tokio::test]
+async fn malformed_tool_json_retries_and_succeeds_within_max_attempts() {
+    let malformed = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"bad_json","type":"function",
+            "function":{"name":"read_file","arguments":"{\"path\": \"broken"}}]})
+        ),
+        finish("tool_calls")
+    );
+    let server = server(vec![(StatusCode::OK, malformed), text_reply("Recovered.")]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("malformed retry", "local", home.path(), "system")
+        .unwrap();
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(server.profile.clone()).unwrap(),
+        profile: server.profile.clone(),
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(2),
+    };
+    agent.submit(&mut store, "inspect").unwrap();
+    let mut retries = 0usize;
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if matches!(
+                    event,
+                    builder::agent::AgentEvent::Model(Event::Retry { .. })
+                ) {
+                    retries += 1;
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        store
+            .messages(&session)
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("Recovered.")
+    );
+}
+
+#[tokio::test]
+async fn sse_eof_without_trailing_blank_line_still_commits_reply() {
+    let no_trailing_blank = format!(
+        "data: {}\n\ndata: {}",
+        json!({"choices":[{"index":0,"delta":{"content":"Complete without trailing blank"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+    );
+    let server = server(vec![(StatusCode::OK, no_trailing_blank)]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("eof flush", "local", home.path(), "system")
+        .unwrap();
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(server.profile.clone()).unwrap(),
+        profile: server.profile.clone(),
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(2),
+    };
+    agent.submit(&mut store, "hello").unwrap();
+    agent
+        .run(&mut store, &mut |_| {}, &mut |_| false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .messages(&session)
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("Complete without trailing blank")
+    );
+}
+
+#[tokio::test]
+async fn output_limit_recovery_resets_each_round_so_later_rounds_also_recover() {
+    let truncated_round1 = format!(
+        "{}{}",
+        delta(json!({"content":"partial round 1"})),
+        finish("length")
+    );
+    let tool_round1 = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"r1_read","type":"function",
+            "function":{"name":"read_file","arguments":json!({"path":"a.txt"}).to_string()}}]})
+        ),
+        finish("tool_calls")
+    );
+    let truncated_round2 = format!(
+        "{}{}",
+        delta(json!({"content":"partial round 2"})),
+        finish("length")
+    );
+    let server = server(vec![
+        (StatusCode::OK, truncated_round1),
+        (StatusCode::OK, tool_round1),
+        (StatusCode::OK, truncated_round2),
+        text_reply("Recovered on round 2 too."),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "hello\n").unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("per-round output recovery", "local", home.path(), "system")
+        .unwrap();
+    let mut profile = server.profile.clone();
+    profile.context_tokens = 131_072;
+    profile.max_output_tokens = 16_384;
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(8),
+    };
+    agent.submit(&mut store, "read a.txt and answer").unwrap();
+    let mut recoveries = Vec::new();
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::OutputRecovery { budget } = event {
+                    recoveries.push(budget);
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recoveries, vec![32_768, 32_768]);
+    let requests = server.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["max_tokens"], 16_384);
+    assert_eq!(requests[1]["max_tokens"], 32_768);
+    assert_eq!(requests[2]["max_tokens"], 16_384);
+    assert_eq!(requests[3]["max_tokens"], 32_768);
+}
+
+#[tokio::test]
+async fn real_usage_and_timings_surface_through_agent_events() {
+    let stream_with_usage = format!(
+        "{}data: {}\n\ndata: [DONE]\n\n",
+        delta(json!({"content":"Measured."})),
+        json!({
+            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":4200,"completion_tokens":18,"prompt_tokens_details":{"cached_tokens":3800}},
+            "timings":{"cache_n":3800,"prompt_n":400,"predicted_n":18,"prompt_per_second":1200.0,"predicted_per_second":55.0}
+        })
+    );
+    let server = server(vec![(StatusCode::OK, stream_with_usage)]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("usage telemetry", "local", home.path(), "system")
+        .unwrap();
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(server.profile.clone()).unwrap(),
+        profile: server.profile.clone(),
+        workspace: Workspace::new(home.path()).unwrap(),
+        session,
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(2),
+    };
+    agent.submit(&mut store, "ping").unwrap();
+    let mut usages = Vec::new();
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::Model(Event::Usage(u)) = event {
+                    usages.push(u);
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0].effective_prompt_tokens(), Some(4200));
+    assert_eq!(usages[0].effective_cached_tokens(), Some(3800));
+    assert_eq!(usages[0].effective_completion_tokens(), Some(18));
+    let req = &server.mock.requests.lock().unwrap()[0];
+    assert_eq!(req["stream_options"], json!({"include_usage": true}));
 }

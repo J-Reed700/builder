@@ -1,0 +1,513 @@
+//! End-to-end integration tests for Wave 1–3 security hardening, frontier
+//! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
+
+use builder_tools::{
+    Action, HookRunner, LineEdit, Risk, SandboxPolicy, Workspace, definitions, env, redact,
+};
+
+#[tokio::test]
+async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("remote")).unwrap();
+    std::fs::create_dir_all(dir.path().join("certs")).unwrap();
+    std::fs::write(dir.path().join(".env"), "API_KEY=supersecret12345\n").unwrap();
+    std::fs::write(dir.path().join(".env.local"), "TOKEN=abcdef123456\n").unwrap();
+    std::fs::write(dir.path().join("remote/.env"), "BUILDER_BASIC_AUTH=u:p\n").unwrap();
+    std::fs::write(dir.path().join(".env.example"), "API_KEY=your_key_here\n").unwrap();
+    std::fs::write(dir.path().join("certs/server.pem"), "PRIVATE\n").unwrap();
+    std::fs::write(dir.path().join("certs/server.key"), "PRIVATE\n").unwrap();
+    std::fs::write(dir.path().join("id_ed25519"), "PRIVATE\n").unwrap();
+    std::fs::write(dir.path().join("id_ed25519.pub"), "ssh-ed25519 AAAAC3...\n").unwrap();
+    std::fs::write(dir.path().join(".netrc"), "machine x login a password b\n").unwrap();
+    std::fs::write(dir.path().join("credentials.json"), "{\"secret\":\"x\"}\n").unwrap();
+    std::fs::write(dir.path().join("visible.rs"), "fn needle() {}\n").unwrap();
+
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    // Direct resolve and read_file deny every secret file.
+    for blocked in [
+        ".env",
+        ".env.local",
+        "remote/.env",
+        "certs/server.pem",
+        "certs/server.key",
+        "id_ed25519",
+        ".netrc",
+        "credentials.json",
+    ] {
+        assert!(
+            workspace.resolve(blocked).is_err(),
+            "resolve should block {blocked}"
+        );
+        let err = workspace
+            .execute(&Action::ReadFile {
+                path: blocked.into(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Access denied") || err.contains("protected"),
+            "unexpected error for {blocked}: {err}"
+        );
+    }
+
+    // Safe templates and public keys remain readable.
+    for allowed in [".env.example", "id_ed25519.pub", "visible.rs"] {
+        assert!(
+            workspace
+                .execute(&Action::ReadFile {
+                    path: allowed.into(),
+                    start_line: None,
+                    end_line: None,
+                })
+                .await
+                .is_ok(),
+            "expected {allowed} to be readable"
+        );
+    }
+
+    // list_files and search skip all secret files.
+    let listed = workspace
+        .execute(&Action::ListFiles { glob: None })
+        .await
+        .unwrap();
+    assert!(listed.contains("visible.rs"), "{listed}");
+    for blocked in [
+        ".env",
+        "server.pem",
+        "server.key",
+        "id_ed25519\n",
+        ".netrc",
+        "credentials.json",
+    ] {
+        assert!(
+            !listed.contains(blocked),
+            "listed leaked {blocked}: {listed}"
+        );
+    }
+
+    let search = workspace
+        .execute(&Action::Search {
+            query: "PRIVATE".into(),
+            glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
+        })
+        .await
+        .unwrap();
+    assert!(
+        search.is_empty(),
+        "search should not see secret files: {search}"
+    );
+
+    // Research snapshot succeeds cleanly even when .env files exist in repo.
+    let snapshot = builder_tools::research::Snapshot::capture(&workspace).unwrap();
+    assert!(!snapshot.hash.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_scrubs_env_and_redacts_secrets_on_success_and_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    // Every env key observed inside `sh -c` must satisfy the safe allowlist
+    // (plus standard POSIX shell built-ins like SHLVL / _ / PWD).
+    let env_out = workspace
+        .execute(&Action::Shell {
+            command: "env".into(),
+            timeout_secs: Some(5),
+        })
+        .await
+        .unwrap();
+    for line in env_out.lines() {
+        let Some((key, _)) = line.split_once('=') else {
+            continue;
+        };
+        if matches!(key, "SHLVL" | "_" | "PWD" | "OLDPWD" | "IFS" | "OPTIND") {
+            continue;
+        }
+        assert!(
+            env::is_allowed_env_key(std::ffi::OsStr::new(key)),
+            "disallowed env key leaked into shell child: {key}"
+        );
+    }
+
+    // Secrets printed on stdout/stderr are mechanically redacted on both ok and error.
+    let ok_out = workspace
+        .execute(&Action::Shell {
+            command: "printf 'key=sk-ant-api03-abcdefghijklmnop1234567890 gh=ghp_1234567890abcdefghij1234567890ab'"
+                .into(),
+            timeout_secs: Some(5),
+        })
+        .await
+        .unwrap();
+    assert!(ok_out.contains("[REDACTED:ANTHROPIC_KEY]"), "{ok_out}");
+    assert!(ok_out.contains("[REDACTED:GITHUB_TOKEN]"), "{ok_out}");
+    assert!(!ok_out.contains("sk-ant-api03"));
+    assert!(!ok_out.contains("ghp_1234567890"));
+
+    let err = workspace
+        .execute(&Action::Shell {
+            command: "printf 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig' >&2; exit 2"
+                .into(),
+            timeout_secs: Some(5),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[REDACTED:BEARER_TOKEN]"), "{err}");
+    assert!(!err.contains("eyJhbGciOiJIUzI1NiIs"));
+}
+
+#[tokio::test]
+async fn regex_case_insensitive_and_context_search_works() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("code.rs"),
+        "line 1\nfn HandleAuth() {}\nline 3\nline 4\nline 5\nfn handle_retry_42() {}\nline 7\n",
+    )
+    .unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    let out = workspace
+        .execute(&Action::Search {
+            query: r"handle_?[a-z]+(?:_\d+)?".into(),
+            glob: Some("*.rs".into()),
+            regex: true,
+            case_insensitive: true,
+            context_lines: 1,
+        })
+        .await
+        .unwrap();
+    assert!(out.contains("code.rs-1- line 1"), "{out}");
+    assert!(out.contains("code.rs:2: fn HandleAuth() {}"), "{out}");
+    assert!(out.contains("code.rs-3- line 3"), "{out}");
+    assert!(out.contains("--"), "{out}");
+    assert!(out.contains("code.rs-5- line 5"), "{out}");
+    assert!(out.contains("code.rs:6: fn handle_retry_42() {}"), "{out}");
+    assert!(out.contains("code.rs-7- line 7"), "{out}");
+
+    // Invalid regex produces a clear error.
+    let bad = workspace
+        .execute(&Action::Search {
+            query: "[unclosed".into(),
+            glob: None,
+            regex: true,
+            case_insensitive: false,
+            context_lines: 0,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(bad.contains("Invalid search regex"), "{bad}");
+}
+
+#[tokio::test]
+async fn write_file_auto_creates_missing_parent_dirs_inside_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    workspace
+        .execute(&Action::WriteFile {
+            path: "nested/deep/module/mod.rs".into(),
+            content: "pub fn ok() -> bool { true }\n".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("nested/deep/module/mod.rs")).unwrap(),
+        "pub fn ok() -> bool { true }\n"
+    );
+
+    // Must still refuse escaping the workspace even through nonexistent parents.
+    assert!(
+        workspace
+            .execute(&Action::WriteFile {
+                path: "nested/../../../escape.rs".into(),
+                content: "bad".into(),
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        workspace
+            .execute(&Action::WriteFile {
+                path: ".builder/tool-outputs/forged.log".into(),
+                content: "bad".into(),
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn apply_patch_supports_unified_diff_and_line_edits_with_backups_and_occ() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.rs");
+    std::fs::write(
+        &file,
+        "fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    // Unobserved file rejects patch (OCC).
+    let err = workspace
+        .execute(&Action::ApplyPatch {
+            path: "app.rs".into(),
+            patch: Some("@@ -1,3 +1,3 @@\n fn one() -> i32 {\n-    1\n+    10\n }\n".into()),
+            edits: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("has not been read"), "{err}");
+
+    // Read file first, then apply unified diff.
+    workspace
+        .execute(&Action::ReadFile {
+            path: "app.rs".into(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .unwrap();
+    let receipt = workspace
+        .execute(&Action::ApplyPatch {
+            path: "app.rs".into(),
+            patch: Some("@@ -1,3 +1,3 @@\n fn one() -> i32 {\n-    1\n+    10\n }\n".into()),
+            edits: None,
+        })
+        .await
+        .unwrap();
+    assert!(receipt.contains("Backup:"), "{receipt}");
+    assert!(receipt.contains("applied 1 hunk(s)"), "{receipt}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn one() -> i32 {\n    10\n}\n\nfn two() -> i32 {\n    2\n}\n"
+    );
+
+    // Apply line-anchored edit with expected_old verification.
+    workspace
+        .execute(&Action::ApplyPatch {
+            path: "app.rs".into(),
+            patch: None,
+            edits: Some(vec![LineEdit {
+                start_line: 5,
+                end_line: 7,
+                new_text: "fn two() -> i32 {\n    20\n}".into(),
+                expected_old: Some("fn two() -> i32 {\n    2\n}".into()),
+            }]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn one() -> i32 {\n    10\n}\n\nfn two() -> i32 {\n    20\n}\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn large_shell_output_spills_to_disk_and_can_be_read_with_read_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    // Generate > 20 KiB of numbered lines with a secret in the middle.
+    let cmd = "i=1; while [ $i -le 450 ]; do echo \"log-line-$i payload-0123456789abcdef0123456789\"; if [ $i -eq 200 ]; then echo \"MID_SECRET=sk-ant-api03-abcdefghijklmnop1234567890\"; fi; i=$((i+1)); done";
+    let out = workspace
+        .execute(&Action::Shell {
+            command: cmd.into(),
+            timeout_secs: Some(10),
+        })
+        .await
+        .unwrap();
+
+    assert!(out.contains(".builder/tool-outputs/shell-"), "{out}");
+    assert!(out.contains("read_file"), "{out}");
+
+    // Extract the spilled artifact path and read lines 195–210 via `read_file`!
+    let marker_start = out.find(".builder/tool-outputs/shell-").unwrap();
+    let rel_path: String = out[marker_start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ';' && *c != ']')
+        .collect();
+    assert!(rel_path.ends_with(".log"), "{rel_path}");
+
+    let slice = workspace
+        .execute(&Action::ReadFile {
+            path: rel_path,
+            start_line: Some(195),
+            end_line: Some(210),
+        })
+        .await
+        .unwrap();
+    assert!(slice.contains("log-line-200"), "{slice}");
+    assert!(slice.contains("[REDACTED:ANTHROPIC_KEY]"), "{slice}");
+    assert!(!slice.contains("sk-ant-api03"), "{slice}");
+
+    // Other `.builder/` internals remain strictly unreadable.
+    assert!(
+        workspace
+            .execute(&Action::ReadFile {
+                path: ".builder/hooks.toml".into(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_shell_tools_start_tail_and_stop_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    let started = workspace
+        .execute(&Action::ShellBg {
+            command: "echo ready-server; echo secret=AKIAIOSFODNN7EXAMPLE; sleep 30".into(),
+        })
+        .await
+        .unwrap();
+    assert!(started.contains("bg-1"), "{started}");
+
+    let mut logs = String::new();
+    for _ in 0..25 {
+        logs = workspace
+            .execute(&Action::ShellLogs {
+                id: "bg-1".into(),
+                tail_lines: Some(20),
+            })
+            .await
+            .unwrap();
+        if logs.contains("secret=") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(logs.contains("ready-server"), "{logs}");
+    assert!(logs.contains("[REDACTED:AWS_ACCESS_KEY]"), "{logs}");
+    assert!(!logs.contains("AKIAIOSFODNN7EXAMPLE"), "{logs}");
+
+    let stopped = workspace
+        .execute(&Action::ShellStop { id: "bg-1".into() })
+        .await
+        .unwrap();
+    assert!(stopped.contains("Stopped job bg-1"), "{stopped}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_hooks_block_on_pre_tool_use_and_append_post_tool_use_feedback() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".builder")).unwrap();
+    std::fs::write(
+        dir.path().join(".builder/hooks.toml"),
+        r#"
+[[pre_tool_use]]
+name = "forbid-bad-shell"
+tools = ["shell"]
+command = 'cat | grep -q "FORBIDDEN" && { echo "policy denied command" >&2; exit 1; } || exit 0'
+
+[[post_tool_use]]
+name = "verify-rs"
+tools = ["write_file"]
+path_globs = ["**/*.rs"]
+command = 'echo "verified:$BUILDER_TOOL_PATH"'
+"#,
+    )
+    .unwrap();
+
+    let workspace = Workspace::new(dir.path())
+        .unwrap()
+        .with_hooks(HookRunner::load_workspace_only(dir.path()).unwrap());
+
+    // PreToolUse blocks forbidden shell command.
+    let blocked = workspace
+        .execute(&Action::Shell {
+            command: "echo FORBIDDEN".into(),
+            timeout_secs: Some(5),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        blocked.contains("Blocked by PreToolUse hook 'forbid-bad-shell'"),
+        "{blocked}"
+    );
+    assert!(blocked.contains("policy denied command"), "{blocked}");
+
+    // PostToolUse runs after write_file on *.rs and appends compact feedback.
+    let receipt = workspace
+        .execute(&Action::WriteFile {
+            path: "src/ok.rs".into(),
+            content: "pub fn ok() {}\n".into(),
+        })
+        .await
+        .unwrap();
+    assert!(receipt.contains("[hook:verify-rs ok]"), "{receipt}");
+    assert!(receipt.contains("verified:src/ok.rs"), "{receipt}");
+}
+
+#[test]
+fn registry_definitions_expose_new_tools_and_risks() {
+    let defs = definitions();
+    let names: Vec<&str> = defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    for required in [
+        "search",
+        "write_file",
+        "apply_patch",
+        "shell",
+        "shell_bg",
+        "shell_logs",
+        "shell_stop",
+    ] {
+        assert!(
+            names.contains(&required),
+            "missing tool {required} in {names:?}"
+        );
+    }
+
+    let search = defs
+        .iter()
+        .find(|d| d["function"]["name"] == "search")
+        .unwrap();
+    let props = &search["function"]["parameters"]["properties"];
+    assert!(props.get("regex").is_some());
+    assert!(props.get("case_insensitive").is_some());
+    assert!(props.get("context_lines").is_some());
+
+    // Verify sandbox policy and redact re-exports are ergonomic.
+    assert!(!SandboxPolicy::default().enabled);
+    assert!(SandboxPolicy::strict().enabled);
+    assert!(redact::contains_secret("AKIAIOSFODNN7EXAMPLE"));
+    assert_eq!(
+        Action::ShellBg {
+            command: "x".into()
+        }
+        .risk(),
+        Risk::Execute
+    );
+    assert_eq!(
+        Action::ShellLogs {
+            id: "bg-1".into(),
+            tail_lines: None
+        }
+        .risk(),
+        Risk::Read
+    );
+    assert_eq!(
+        Action::ShellStop { id: "bg-1".into() }.risk(),
+        Risk::Execute
+    );
+}

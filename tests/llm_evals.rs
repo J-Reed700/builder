@@ -537,6 +537,7 @@ async fn live_behavior_suite() -> Result<()> {
             drop(store);
             let mut store = Store::open(temp.path())?;
             let agent = Agent {
+                extensions: None,
                 memory: builder::memory::MemoryRuntime::from_config(&config)?,
                 provider: Endpoint::new(profile.clone())?,
                 profile: profile.clone(),

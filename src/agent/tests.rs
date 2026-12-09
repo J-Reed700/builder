@@ -1470,6 +1470,7 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
     let workspace = tempfile::tempdir().unwrap();
     let initial = Profile::default();
     let mut agent = super::Agent {
+        extensions: None,
         provider: MockCapProvider(None),
         memory: None,
         profile: initial.clone(),

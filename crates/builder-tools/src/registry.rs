@@ -1,4 +1,6 @@
-use crate::{MAX_EDITS, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL};
+use crate::{
+    MAX_EDITS, MAX_PATCH_EDITS, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
+};
 use builder_core::config::PipelineSettings;
 use serde_json::{Value, json};
 
@@ -29,13 +31,19 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "search",
-            "Search literal text in workspace files, respecting ignore files. At most 30 results and 8192 output bytes. Narrow glob to the relevant file; use returned line numbers for focused read_file calls.",
-            json!({"query":{"type":"string"},"glob":{"type":"string"}}),
+            "Search text in workspace files, respecting ignore files. Literal by default; set regex=true for regular expressions, case_insensitive=true for case-insensitive matching, and context_lines (0–10) for surrounding lines. At most 30 matches inline (large outputs spill to .builder/tool-outputs/). Narrow glob to the relevant file; use returned line numbers for focused read_file calls.",
+            json!({
+                "query":{"type":"string"},
+                "glob":{"type":"string"},
+                "regex":{"type":"boolean"},
+                "case_insensitive":{"type":"boolean"},
+                "context_lines":{"type":"integer","minimum":0,"maximum":10}
+            }),
             &["query"],
         ),
         schema(
             "write_file",
-            "Create or replace a UTF-8 file. Requires approval; existing files are backed up. Parent directory must exist.",
+            "Create or replace a UTF-8 file. Requires approval; existing files are backed up. Missing parent directories inside the workspace are created automatically.",
             json!({"path":{"type":"string"},"content":{"type":"string"}}),
             &["path", "content"],
         ),
@@ -52,10 +60,56 @@ pub fn definitions_with_pipeline_and_phase(
             &["path", "edits"],
         ),
         schema(
+            "apply_patch",
+            "Atomically patch one file using either a unified diff (`patch` with `@@` hunks) or 1-based inclusive line-anchored replacements (`edits` with `start_line`, `end_line`, `new_text`, and optional `expected_old` verification). Provide exactly one of `patch` or `edits`. Fails cleanly with diagnostics if any hunk or verification mismatches. Requires approval; original is backed up.",
+            json!({
+                "path":{"type":"string"},
+                "patch":{"type":"string"},
+                "edits":{
+                    "type":"array",
+                    "minItems":1,
+                    "maxItems":MAX_PATCH_EDITS,
+                    "items":{
+                        "type":"object",
+                        "properties":{
+                            "start_line":{"type":"integer","minimum":1},
+                            "end_line":{"type":"integer","minimum":1},
+                            "new_text":{"type":"string"},
+                            "expected_old":{"type":"string"}
+                        },
+                        "required":["start_line","end_line","new_text"],
+                        "additionalProperties":false
+                    }
+                }
+            }),
+            &["path"],
+        ),
+        schema(
             "shell",
-            "Execute a shell command in the workspace. Requires approval. Shell has the user's permissions, not a sandbox. It runs until it exits, however long a build or test suite takes; set timeout_secs only for a command that may never exit, such as a server or watcher.",
+            "Execute a shell command in the workspace with scrubbed environment variables and secret redaction. Requires approval. It runs until it exits, however long a build or test suite takes; set timeout_secs only for a command that may never exit. Large outputs (>12 KiB) spill to .builder/tool-outputs/ so you can inspect specific lines with read_file.",
             json!({"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1}}),
             &["command"],
+        ),
+        schema(
+            "shell_bg",
+            "Start a long-running background shell command (such as a dev server or watcher) in the workspace with scrubbed environment and secret-redacted ring-buffered logs. Returns a job ID for shell_logs and shell_stop. Requires approval.",
+            json!({"command":{"type":"string","minLength":1}}),
+            &["command"],
+        ),
+        schema(
+            "shell_logs",
+            "Inspect status and recent secret-redacted stdout/stderr output from a background job started with shell_bg.",
+            json!({
+                "id":{"type":"string","minLength":1},
+                "tail_lines":{"type":"integer","minimum":1,"maximum":1000}
+            }),
+            &["id"],
+        ),
+        schema(
+            "shell_stop",
+            "Stop a running background job started with shell_bg and clean up its process group. Requires approval.",
+            json!({"id":{"type":"string","minLength":1}}),
+            &["id"],
         ),
     ];
     if settings.enabled {
@@ -75,8 +129,34 @@ pub fn definitions_with_pipeline_and_phase(
     if settings.subagents {
         tools.push(schema(
             SUBAGENT_TOOL,
-            "Delegate a self-contained, read-only investigation to a subagent with its own fresh context. It can list, search and read files (and use code_search) but cannot edit or run commands. Only its final report comes back to you, so use it to explore unfamiliar code, trace a flow across many files, or answer a question that would otherwise take many reads. Several subagent calls in one response run in parallel, so split independent questions. Write a complete prompt: the goal, what is already known, likely paths, and exactly what the report must contain (for example file paths with line numbers and the exact code to change). Do not delegate what one or two reads can answer.",
-            json!({"description":{"type":"string","minLength":1,"maxLength":SUBAGENT_DESCRIPTION_BYTES,"description":"3–8 words shown to the user"},"prompt":{"type":"string","minLength":1,"maxLength":SUBAGENT_PROMPT_BYTES}}),
+            "Delegate a self-contained task to a subagent with its own fresh context. By default (`isolation: \"readonly\"`), it can only list, search, and read files (and use code_search) and several calls run in parallel. Set `isolation: \"worktree\"` to run a write-capable subagent inside an isolated temporary git worktree (with write/edit/patch/shell tools) without touching the parent working tree; set `apply_patch: true` to cleanly apply its verified diff back to the parent workspace (gated by approval mode and refused in read-only or plan mode). Optionally pass `model` to override the subagent's model; omit to inherit the parent model. Only its final report (and diff summary for worktree mode) comes back to you. Do not delegate what one or two reads can answer.",
+            json!({
+                "description": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": SUBAGENT_DESCRIPTION_BYTES,
+                    "description": "3–8 words shown to the user"
+                },
+                "prompt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": SUBAGENT_PROMPT_BYTES
+                },
+                "isolation": {
+                    "type": "string",
+                    "enum": ["readonly", "worktree"],
+                    "description": "Workspace isolation mode: \"readonly\" (default, inspection only) or \"worktree\" (isolated git worktree with write/shell tools)"
+                },
+                "apply_patch": {
+                    "type": "boolean",
+                    "description": "When isolation is \"worktree\", apply the clean diff back to the parent workspace after completion (default false)"
+                },
+                "model": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional model override for this subagent; omit to inherit the parent model"
+                }
+            }),
             &["description", "prompt"],
         ));
     }

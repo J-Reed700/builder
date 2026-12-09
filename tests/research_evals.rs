@@ -172,6 +172,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                 let mut store = Store::open(home.path())?;
                 let session = store.create(case.name, "eval", workspace.root(), SYSTEM)?;
                 let agent = Agent {
+                    extensions: None,
                     provider: Ablation {
                         inner: Endpoint::new(profile.clone())?,
                         research: mode == "research",

@@ -92,6 +92,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Map `tool_call_id -> message seq` for active tool results so deterministic
+    /// micro-compaction can emit exact `history_read(seq=..., offset=0)` pointers.
+    pub fn tool_result_seqs(&self, id: &str) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(body, '$.tool_call_id'), seq
+             FROM messages
+             WHERE session_id=?1 AND active=1
+               AND json_extract(body, '$.role')='tool'
+               AND json_extract(body, '$.tool_call_id') IS NOT NULL
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn read_messages(&self, id: &str, filter: &str) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT body FROM messages WHERE session_id=?1 {filter} ORDER BY seq"

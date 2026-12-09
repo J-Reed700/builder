@@ -25,6 +25,7 @@ impl Provider for Reports {
 fn agent(server: Option<usize>, context_tokens: usize, max_output_tokens: usize) -> Agent<Reports> {
     let dir = tempfile::tempdir().unwrap();
     Agent {
+        extensions: None,
         provider: Reports(server),
         memory: None,
         profile: Profile {

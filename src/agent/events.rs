@@ -80,6 +80,14 @@ pub enum AgentEvent {
     },
     /// A todo list was recorded. Emitted after its `ToolFinished`.
     TodosUpdated(builder_core::todo::List),
+    /// Swap-minimizing macro-phase router switched active model or profile.
+    PhaseRouted {
+        phase: String,
+        profile: String,
+        model: String,
+        local_vram_swap: bool,
+        reason: String,
+    },
     /// What a running subagent is doing now. Streamed model data is reported
     /// at most about once a second; finished tool calls always are.
     SubagentProgress {

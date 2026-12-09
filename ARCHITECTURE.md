@@ -25,36 +25,42 @@ The workspace follows an inward dependency rule: adapters and orchestration may 
 ```text
 builder (application + adapters)
 ├── main.rs                 composition root only
-├── commands/               one-shot CLI command handlers
-├── interactive/            session loop, compaction, maintenance, driver
+├── commands/               one-shot CLI command handlers and optimistic config writers
+├── interactive/            session loop, compaction, maintenance, runtime overrides, driver
 ├── agent/                  public contract, rounds, request context, tools, compaction, delegation
 ├── memory/                 evidence validation, retrieval, extraction, memory tool policy
 ├── embedding.rs            shared embedding backend, fingerprints, deadlines, query cache
 ├── research/               evidence freshness, workflow projections, operation policy
 ├── code_index/             query policy, index maintenance, filesystem watcher
+├── scheduler/              durable local daemon, slash/CLI commands, OS service templates
 ├── remote/                 host API, authentication, catalog, run execution
-│   └── connection/         outbound gateway connection and private credential storage
-├── presentation.rs         plain activity descriptions shared by adapters
+│   └── connection/         resilient outbound gateway connection and private credential storage
+├── presentation.rs         plain activity, model/gate, and session formatters shared by adapters
+├── input/                  editable buffer, layout, screen, pure interactive model picker
 └── ui/                     terminal prompts, help, renderer, panels, streams, theme
 
 builder-core                durable domain types and SQLite repositories
 ├── protocol.rs, execution.rs, memory.rs, code_index.rs, research.rs, schedule.rs, todo.rs
 │                           domain values and pure interpretation; no SQL
-├── config/                 configuration parsing, validation, import, and persistence
+├── config/                 configuration parsing, validation, import, persistence, typed ProfilePatch/ProfileOverrides
 └── store/                  private SQLite connections, migrations, and repositories
     ├── database.rs         journal/index connection lifecycle and index locks
     ├── migrations.rs       transactional journal schema upgrades
-    ├── sessions.rs         session creation, lookup, and session locks
+    ├── sessions.rs         session creation, lookup, session locks, persisted session_overrides
     ├── messages.rs         active/original history and checkpoints
     ├── execution.rs        attempts and atomic tool claims/results
     ├── recovery.rs         cancellation, rewind, and composer recovery
     └── ...                 memory, research, indexes, pages, schedules, todos, subagents
-builder-provider            chat/embedding transport (Endpoint) and wire protocols (OpenAI-compatible, Anthropic)
+builder-provider            chat/embedding transport (Endpoint), llama-gate client (gate.rs),
+                            model catalog merging (models.rs), wire protocols (OpenAI-compatible, Anthropic)
 builder-embedding           optional local embedding model runtime
-builder-tools               typed actions, schemas, display metadata, safe execution
+builder-tools               typed actions, schemas, display metadata, safe execution,
+                            secret redaction (redact.rs), optional Linux bwrap sandbox (sandbox.rs),
+                            Pre/PostToolUse hooks (hooks.rs), persistent LSP pool (semantic.rs),
+                            apply_patch, spill-to-disk, and background shell daemons
 builder-remote-protocol     transport-neutral relay messages
 builder-gateway             router facade, pairing, host connection, request proxy,
-                            security policy, credential persistence
+                            trusted-proxy security policy, credential persistence
 ```
 
 Directory modules expose narrow facades and keep implementation modules private. For example, `code_index` re-exports query and maintenance operations without exposing ranking internals; `builder-tools` re-exports typed actions while keeping schema/display assembly internal; and the remote and gateway adapters keep authentication and credential persistence out of request orchestration.
@@ -87,7 +93,7 @@ The organization applies SOLID principles pragmatically:
 Avoid cross-layer convenience imports that reverse this direction. New CLI commands belong in `commands/`; interactive lifecycle work belongs in `interactive/`; provider-specific serialization stays in `builder-provider`; durable facts and migrations stay in `builder-core`; and filesystem/process behavior stays in `builder-tools`.
 
 `tests/architecture.rs` checks internal crate dependency edges, domain/SQL
-separation, runtime/adapter separation, remote/terminal separation, and the
+separation, runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
 code-index/embedding boundary. It parses Rust paths and imports, including
 grouped and renamed imports; it is a regression guard, not a proof about macro
 expansion or every possible re-export. All packages inherit their version,
@@ -145,23 +151,25 @@ SQLite WAL and full synchronization protect committed writes within the guarante
 | Failure | Behavior |
 | --- | --- |
 | Disconnect before completion | Discard partial assembly; retry identical committed input |
-| HTTP 408, 429, 500, 502, 503, 504 | Bounded exponential backoff with jitter / numeric Retry-After |
-| HTTP 400, 401, 403, other nonretryable status | Stop immediately; keep pending turn |
-| Invalid SSE or invalid tool arguments | Stop without dispatching the response |
-| Successful finish with empty or reasoning-only output | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
-| `length` or unsupported finish reason | Stop; do not commit incomplete output |
-| Normal finish reason then EOF | Accept for compatible servers that omit `[DONE]` |
+| HTTP 408, 429, 500, 502, 503, 504, 529 | Bounded exponential backoff with jitter / delta-seconds or HTTP-date `Retry-After` |
+| HTTP 400, 401, 403, other nonretryable status | Stop immediately; keep pending turn (preserving sanitized JSON error details) |
+| Invalid SSE framing | Stop without dispatching the response |
+| Malformed tool-call JSON (`MalformedToolCall`) | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
+| Successful finish with empty, whitespace-only, or reasoning-only output (`MissingResponse`) | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
+| `length` (`OutputLimit`) finish reason | Discard provisional output; retry up to once per round with doubled output allowance (bounded by 65,536 and available context) |
+| Other unsupported finish reason | Stop; do not commit incomplete output |
+| Normal finish reason then EOF | Accept for compatible servers that omit `[DONE]` (flushing final SSE frames lacking trailing blank lines) |
 | Exhausted retry budget | Return actionable error; session remains resumable |
 | Tool error or denial | Commit an error/denial tool result for the model |
 | Crash after tool side effects, before result | Mark uncertain; halt recovery for inspection |
-| Context threshold reached | Summarize older context into an atomic checkpoint; keep original rows |
+| Context threshold reached | Run deterministic micro-compaction first; if still over budget, summarize older context into an atomic checkpoint while keeping original rows |
 | Uncompactable context | Keep original history and stop with an actionable error |
 
 This is not exactly-once execution. No local journal can atomically commit an arbitrary external command's side effects with a SQLite transaction. The guarantee is **no automatic replay of an ambiguous existing call**. A model could propose a semantically equivalent new call; uncertainty halts recovery before the next generation, and the user must inspect before continuing.
 
 ## Ownership and cancellation
 
-The interactive input adapter is split into `input/buffer.rs` (editable atoms and shared paste blocks), `input/layout.rs` (cell-width-aware layout), `input/screen.rs` (RAII terminal ownership and bounded painting), and `input/mod.rs` (events, commands, and history). These modules have no dependency on HTTP or SQLite. The rendering adapter keeps theme and streaming escape filtering separate. The application coalesces model output on a 16 ms timer; persistence still commits complete messages at the same durability boundaries.
+The interactive input adapter is split into `input/buffer.rs` (editable atoms and shared paste blocks), `input/layout.rs` (cell-width-aware layout), `input/screen.rs` (RAII terminal ownership and bounded painting), `input/model.rs` (pure interactive model picker view model), and `input/mod.rs` (events, commands, and history). These modules have no dependency on `builder-provider`, HTTP, or SQLite (enforced by `tests/architecture.rs`). The rendering adapter keeps theme and streaming escape filtering separate. The application coalesces model output on a 16 ms timer; persistence still commits complete messages at the same durability boundaries.
 
 The application owns the store, session lock, provider, and workspace. Manual interactive compaction uses a short-lived worker connection so the composer can accept one queued message while the checkpoint is being built; the message is committed only after the worker finishes. A generation owns its parser and partial response; dropping its future drops its HTTP stream. The CLI selects between an agent future and Ctrl-C. RAII releases the session lock and progress indicators.
 
@@ -174,14 +182,15 @@ Tools bound file sizes and returned output. A shell command has no deadline unle
 
 ## Protocol and configuration
 
-`Endpoint` is the single transport for every profile: it owns the HTTP client, resolved credential headers, capability probes, the retry loop, and failure classification (`failure.rs`). The wire format is a closed `Protocol` enum chosen by the profile's `api` field. Each protocol module owns exactly three things for its API: turning a credential into headers, encoding the conversation into a request body, and decoding a streamed or buffered response into a `Message`. Every protocol's output passes the same `reply::validate` before it can enter the conversation or dispatch a tool, so retry, cancellation, output-limit, and tool-call guarantees are identical across APIs.
+`Endpoint` is the single transport for every profile: it separates immutable `TransportConfig` (HTTP client, resolved credential headers, base URL, wire protocol, and client timeouts) from request-scoped `SessionRuntimeConfig` (active model, streaming/tools flags, token budgets, retry count, reasoning history mode, completion sampling options, and `extra_body`). Passing `SessionRuntimeConfig` into `Provider::complete_with_runtime` and syncing via `Provider::sync_runtime` / `Endpoint::reconfigure_in_place` gives `Agent` and `Endpoint` a single source of truth without rebuilding `reqwest::Client` on `/model`, `/set`, `/settings`, or `fit_context`. The wire format is a closed `Protocol` enum chosen by the profile's `api` field. Each protocol module owns exactly three things for its API: turning a credential into headers, encoding the conversation into a request body, and decoding a streamed or buffered response into a `Reply` (`Message` plus optional server-reported `Usage` / `timings`). Every protocol's output passes the same `reply::validate` before it can enter the conversation or dispatch a tool, so retry, cancellation, output-limit, and tool-call guarantees are identical across APIs.
 
-- `protocol/openai.rs`: OpenAI-compatible Chat Completions (llama.cpp, Ollama, vLLM, gateways), bearer API keys, llama.cpp `/props` and `/embeddings` extensions.
-- `protocol/anthropic.rs`: Anthropic Messages. API keys go in `x-api-key`. Claude Pro/Max OAuth tokens (`sk-ant-oat…`) go in `Authorization: Bearer` with the OAuth beta and Claude Code identity the subscription endpoint requires. The leading system messages become the top-level `system` field; later system messages travel as tagged user content. Tool results merge into the following user turn. The system prompt and tool definitions are marked for prompt caching.
+- `protocol/openai.rs`: OpenAI-compatible Chat Completions (llama.cpp, Ollama, vLLM, Strata, gateways), bearer API keys, llama.cpp `/props` and `/embeddings` extensions, `stream_options.include_usage`, and `usage`/`timings` (`cache_n`, prompt/predicted token rates) extraction. Preserves whitespace chunks in `reasoning_content`, extracts inline `<think>...</think>` blocks in both streaming and buffered responses, deduplicates repeated streamed tool `id`/`function.name` chunks, and normalizes empty tool `arguments` (`""` → `"{}"`).
+- `protocol/anthropic.rs`: Anthropic Messages. API keys go in `x-api-key`. Claude Pro/Max OAuth tokens (`sk-ant-oat…`) go in `Authorization: Bearer` with the OAuth beta and Claude Code identity the subscription endpoint requires. The leading system messages become the top-level `system` field; later system messages travel as tagged user content. Tool results merge into the following user turn. The system prompt, tool definitions, and a rolling history breakpoint on the latest stable conversation block are marked with `cache_control: {"type": "ephemeral"}` for prompt caching.
+- `gate.rs` (`builder-provider::gate`) & dynamic model switching: encapsulates `llama-gate` integration (`GET /gate/status` into `GateStatus`, `POST /gate/switch` with bounded retry on `429`/`502`/`503`/`504` honoring delta-seconds and HTTP-date `Retry-After`, and typed `GateSwitchError`). Server capability discovery uses a model-keyed, invalidatable `RwLock` props cache (never `OnceCell`): when `profile.model != gate.active_model` or a probe hits a transient timeout/503, `discover_props` returns `None` without poisoning the cache and re-probes once a lazy switch completes. Session-local runtime overrides (`--model`, `--base-url`, `--set`, `--pick-model`, `/model`, `/set`) are stored in strongly-typed `ProfilePatch` / `ProfileOverrides` (validated via `Profile::validate`), persisted per session in SQLite schema v16 `session_overrides`, restored on `builder resume`, and supported in `builder remote`.
 
-The OpenAI-compatible protocol accepts Chat Completions with text content and function calls. It handles LF/CRLF SSE framing, comments, multi-line event data, arbitrary network byte boundaries, interleaved tool-call indices, and streamed function arguments. It requires an explicit successful finish reason, rejects empty/invalid responses, and bounds assembly memory.
+The OpenAI-compatible protocol accepts Chat Completions with text content and function calls. It handles LF/CRLF SSE framing, comments, multi-line event data, arbitrary network byte boundaries, interleaved tool-call indices, streamed function arguments, and final SSE frames arriving at EOF without trailing blank lines. It requires an explicit successful finish reason, rejects empty/invalid responses, and bounds assembly memory.
 
-Configuration uses named profiles and environment-variable references for keys. Unknown TOML fields fail loudly. HTTP redirects are disabled so credentials cannot follow a provider redirect. HTTP error bodies are excluded from persisted transport errors because proxies can echo secrets. This is not general transcript secret redaction: files and tool output may contain sensitive data and are persisted locally and sent to the selected endpoint.
+Configuration uses named profiles and environment-variable references for keys. Unknown TOML fields fail loudly. HTTP redirects are disabled so credentials cannot follow a provider redirect. HTTP error bodies are scrubbed before surfacing sanitized JSON error details so proxies cannot leak credentials into transcripts. Child shell and LSP subprocesses run with a scrubbed environment allowlist (clearing host API keys, tokens, and secrets); `Workspace::resolve` blocks unapproved `Risk::Read` access to sensitive secret files (`.env`, private keys, credentials); and `builder-tools::redact` mechanically redacts common credential patterns from tool outputs before returning them to the model or journal. Optional Linux `bwrap` sandboxing (`builder-tools::sandbox`) isolates shell execution with a read-only root, writable workspace, private `/tmp`, and optional network unsharing when enabled and available.
 
 ## Extension rules
 
@@ -221,23 +230,24 @@ Profiles default to `auto_compact=true` and `compact_at_percent=75`. Before a no
 
 System messages and the latest user request remain exact. Recent tool requests/results stay grouped; oversized older exchanges become summary data. Denied/uncertain execution details are copied verbatim into explicit runtime constraints so they do not depend on summary quality. Other summary details are lossy and labelled as such. Compaction preserves whether a turn is pending or complete. It neither undoes nor replays workspace actions.
 
-Provider `OutputLimit` is a typed terminal generation failure. The agent may retry it once per run with a doubled output allowance, bounded by 32,768 and available context. Network retries keep identical request bodies; this distinct generation recovery intentionally changes the output allowance while discarding all provisional output. Each checkpoint fragment has its own single output-limit retry, with headroom reserved before splitting input. Its initial generation allowance follows the profile up to 16,384 tokens; the retry doubles it up to 32,768. The stored handoff remains separately bounded to at most 4,096 estimated tokens, independent of hidden reasoning. A complete but oversized handoff gets one separate shortening retry using the exact original evidence with a tighter instruction, never a truncated or rejected draft. Length recovery and shortening can each occur at most once per fragment (three logical generations maximum). Empty, wrong-role, tool-bearing, and repeatedly oversized results fail with specific diagnostics. A failed retry leaves the entire previous context active.
+Provider `OutputLimit` is a typed generation failure. The agent may retry it up to once per round with a doubled output allowance, bounded by 65,536 and available context (anchored on server-reported prompt tokens when available). Network retries keep identical request bodies; this distinct generation recovery intentionally changes the output allowance while discarding all provisional output. Before invoking full LLM summarization on context pressure, a cheap deterministic micro-compaction pass deduplicates superseded file reads and folds aged bulky tool results into compact head+tail pointers in the outbound prompt projection while keeping the SQLite journal 100% lossless (`history_read` still accesses originals). When full checkpoint summarization runs, each fragment has its own single output-limit retry, with headroom reserved before splitting input. Its initial generation allowance scales with the profile and context window; the retry doubles it up to 32,768. The stored handoff budget scales proportionally with the replaced transcript and context window — `older_tokens / 4` clamped to `4,096..=min(context_tokens / 10, 16,384)` (4,096 to 16,384 estimated tokens), independent of hidden reasoning. A complete but oversized handoff gets one separate shortening retry using the exact original evidence with a tighter instruction, never a truncated or rejected draft. Length recovery and shortening can each occur at most once per fragment (three logical generations maximum). Empty, wrong-role, tool-bearing, and repeatedly oversized results fail with specific diagnostics. A failed retry leaves the entire previous context active.
 
 
-### Bounded source inspection
+### Bounded source inspection and frontier tools
 
-Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. Search returns at most 30 matches and 8 KiB with explicit truncation notices. Shell retains its separate 32 KiB cap; prompts discourage using it to bypass source-read limits, but command contents are not mechanically classified.
+Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `.builder/hooks.toml` / `~/.config/builder/hooks.toml` hooks (`builder-tools::hooks`) run `PreToolUse` (able to block calls) and `PostToolUse` (appending compact verification feedback) with scrubbed environments and bounded timeouts.
 
 Failed exact-text edits report the match count and keep the file unchanged. When the first nonblank old line has one whitespace-trimmed candidate, the error includes up to eight current source lines (2 KiB) as a diagnostic anchor. This is not fuzzy replacement: only a subsequent unique exact-text request can change the file. Line-number prefixes are omitted from this excerpt to avoid confusing them with source indentation. Edits with identical old/new text are rejected; writes of identical existing contents return UNCHANGED without a backup or write. Neither resets the investigation streak.
 
 Each compaction rebuilds a deterministic inventory from successful read_file calls in unretracted original history. It stores the newest 32 distinct path/range entries within 4 KiB and labels omissions. Source reads use `number|source`, with exact indentation after the first `|`, to keep display padding out of exact-text edits. The inventory parser also accepts legacy space-separated numbered results without migration. The inventory is historical evidence, not a content cache or permission to assume unchanged files. Denials/errors are excluded. The handoff prompt asks for per-file findings, remaining questions, and the next action; findings remain model-generated and lossy. Inventory cost participates in budget checks, and it activates only with the atomic checkpoint. Targeted re-reads remain available for exact edits and freshness.
 
-Empty successful finishes (including whitespace-only content) remain terminal
-provider failures with the turn pending. The adapter distinguishes reasoning-only
-responses in both streaming and JSON modes without retaining reasoning text.
-Neither case triggers blind transport retries or substitutes reasoning for an
-assistant answer. Provider-specific thinking controls remain explicit profile
-`extra_body` settings.
+Empty/whitespace-only or reasoning-only successful finishes (`MissingResponse`) and
+malformed tool-call JSON (`MalformedToolCall`) are classified as retryable transient
+validation failures in `builder-provider::failure`: the adapter discards the attempt
+output (never substituting hidden reasoning for an assistant answer) and retries the
+identical committed input within the configured `max_attempts`, pausing with the turn
+pending if retries are exhausted. Provider-specific thinking controls remain explicit
+profile `extra_body` settings.
 
 The transport combines consecutive leading system messages into one outbound
 system message for Jinja templates that require exactly one. Their text and order
@@ -258,11 +268,15 @@ Request-only progress guidance and a clearly labelled runtime continuation messa
 are reserved in the context budget. The leading guidance text is identical for every
 guided round; the call count and read history change every round, so they are carried
 only in the trailing continuation, which keeps an endpoint's prompt-prefix cache valid. They are not saved as new user instructions.
-After the configured progress threshold, broad `list_files` and `search` discovery is
-removed from recovery requests until a successful typed file change or new user
-instruction resets the streak. Targeted reads, edits, and verification remain
-available; progress checks never force mutations, and shell must not be used to
-bypass the discovery restriction. The per-response tool limit is profile-configured.
+Tool JSON schemas (`definitions`) are built once per run and stay static across
+every round so llama.cpp/Strata and Anthropic prompt-prefix KV caches are never
+invalidated mid-session. After the configured progress threshold, broad `list_files`,
+`search`, and `subagent` discovery is paused via trailing continuation guidance and
+the runtime call guard (`NOT RUN:` / `refuse_call`) until a successful typed file
+change or new user instruction resets the streak. Targeted reads, edits, and
+verification remain available; progress checks never force mutations, and shell must
+not be used to bypass the discovery restriction. The per-response tool limit is
+profile-configured.
 Oversized, malformed, duplicate-ID, and reused-ID batches are rejected before
 persistence or dispatch. Guards otherwise steer rather than stop: a call the guards
 will not run is answered with a `NOT RUN:` result giving the reason, never executed,
@@ -336,10 +350,12 @@ reaches an edit. A separate step-focus count, also from original history, counts
 the plan last moved: a `Changed` outcome, a todo write that completes an item, or one that changes
 the current item. Reads do not reset it and neither do user messages, because "continue" asks for
 the same work and a new direction shows up as a rewritten plan. At `edit_focus_calls` with a list
-active in an editable session, the request offers only `read_file`, the edit tools and
-`todo_write`; at twice that, `read_file` goes too, except for the round after a failed edit. The
-trailing continuation names the item and offers the honest exits: make a real change, complete or
-rewrite the plan, or answer with the blocker. The first file change restores every tool.
+active in an editable session, the runtime guard pauses tools outside `read_file`,
+the edit tools, `shell`, and `todo_write` (while keeping the outbound tool JSON
+schemas static for KV-cache reuse); at twice that, `read_file` is paused too, except
+for the round after a failed edit. The trailing continuation names the item and
+offers the honest exits: make a real change, complete or rewrite the plan, or answer
+with the blocker. The first file change lifts the pause.
 
 Inspection evidence already seen stays seen across user messages until a file changes, so re-reading
 a file after "continue" consumes the no-progress budget instead of resetting it.
@@ -359,7 +375,12 @@ Compaction emits `CompactionProgress` with an estimated fraction of the older tr
 `builder-core::research` defines closed research request states and bounded queries
 against original journal rows. `builder-tools::research` owns artifact selection,
 source fingerprints, AST navigation, disposable candidate copies and checks;
-`builder-tools::semantic` owns short-lived stdio language-server sessions.
+`builder-tools::semantic` owns a persistent workspace LSP pool (`LspPool`) keyed by
+`(workspace_root, server, args)` that auto-detects `rust-analyzer`,
+`basedpyright-langserver`/`pyright-langserver`, `typescript-language-server`, and
+`gopls` from workspace markers, reuses warm initialized servers with
+`didOpen`/`didChange` document synchronization, runs with scrubbed child
+environments, restarts on crash, and cleanly evicts idle servers via `shutdown`/`exit`.
 `builder::research` owns evidence policy, procedural retrieval, independent model
 analysis/review and completion criteria. The crate graph remains acyclic.
 
@@ -407,14 +428,18 @@ window cannot hide the acceptance plan; unavailable proof fails closed.
 
 ### Repeated tool failures
 
-Three consecutive error results trigger one explicit checkpoint recovery with original
-rows retained, followed by at most three corrective model rounds. This uses original
-unrewound history and survives restart. An already active investigation recovery keeps
-its existing bound instead of starting a second recovery. Successful tool results or
-new user instructions reset the failure streak. Exhaustion pauses with unfinished work;
-it never invents successful completion or replays an uncertain claim. Research requests
-and artifact selectors advertise disjoint schemas with operation-specific required fields
-and no extra properties; runtime decoding and permissions remain independently enforced.
+Consecutive error results reaching `pipeline.failure_check_calls` (default 3)
+trigger request-only tool-failure recovery guidance (emitting `ExplorationRecovery`
+once) for as long as the failure streak lasts, using original unrewound history and
+surviving restart. Failure recovery never summarizes, checkpoints, or archives
+context; it has no separate retired 3-round cap and remains bounded by the normal
+no-progress execution ceiling (`progress_check_calls + progress_recovery_rounds`). An
+already active investigation recovery keeps its existing bound instead of starting a
+second recovery. Successful tool results or new user instructions reset the failure
+streak. Exhaustion moves to the tool-free conclusion and never invents successful
+completion or replays an uncertain claim. Research requests and artifact selectors
+advertise disjoint schemas with operation-specific required fields and no extra
+properties; runtime decoding and permissions remain independently enforced.
 Committed research results include their session-qualified record_id for follow-up
 references. This label does not bypass evidence lookup or source freshness.
 
@@ -503,10 +528,10 @@ subjects and changed paths occupy their own FTS table and are always returned as
 historical leads. Current chunks introduced through history still pass the same
 live source-digest check.
 
-The agent selects phase-specific research schemas from typed completed actions and
-durable `ToolOutcome` values after the latest user message. It does not inspect
-prompt phrases, model names or assistant prose. A new instruction resets the phase.
-The `/settings` switch can restore the full configured research schema.
+The agent derives phase guidance from typed completed actions and durable
+`ToolOutcome` values after the latest user message without inspecting prompt phrases,
+model names, or assistant prose, while keeping outbound tool JSON schemas static across
+rounds to preserve KV prefix caches. A new instruction resets the phase.
 
 `builder doctor` performs ordinary generation, JSON-object, native tool and
 parallel tool-call probes through the provider interface. Results are stored by a
@@ -515,8 +540,10 @@ conformance for those calls, not model intelligence or task completion.
 
 A run has no generation budget by default: it ends when the work is done, the
 user stops it, or an investigation or failure guard ends a run that has stalled.
-An explicit `--max-rounds`, or a remote request's `max_rounds`, caps one
-invocation. Under a cap, the last five rounds carry an ephemeral, token-accounted
+An explicit CLI `--max-rounds` flag (including `builder remote --max-rounds`, which
+applies host-wide) caps one invocation; per-request `POST /api/run` JSON
+(`RunRequest` with `deny_unknown_fields`) does not accept a `max_rounds` field.
+Under a cap, the last five rounds carry an ephemeral, token-accounted
 budget notice, and exhaustion pauses with durable work pending, without
 synthesizing a completion or dispatching the last generation's unclaimed calls.
 Explicit continuation recovers those calls under normal claim and approval rules.
@@ -526,10 +553,15 @@ settings; they load, are ignored, and are not written back.
 ## Remote browser adapter
 
 `builder remote` exposes one canonical workspace through an application-layer
-Axum adapter. The Docker distribution is static assets plus an nginx reverse
+Axum adapter (supporting `--model`, `--base-url`, `--set`, and `--pipeline` runtime
+overrides). The Docker distribution is static assets plus an nginx reverse
 proxy; it has no workspace mounts, provider keys, database, or tool executor.
 The host uses the same `Agent`, `Store`, `MemoryRuntime`, and session OS lock as
 the terminal. The dependency direction remains application → provider/tools → core.
+The outbound WebSocket connector (`src/remote/connection/`) enforces dial, handshake,
+and link deadlines, TCP keepalive, non-fatal `502`/`503`/`504` reconnect backoff with
+jitter and `Retry-After`, concurrent request dispatch (cap 32), systemd readiness /
+watchdog notifications, and exit code `78` on explicit rejection.
 
 A four-permit semaphore bounds concurrent chats; a separate admission gate serializes
 preparation and request-ID registration. Each chat has independent run, cancellation,
@@ -541,11 +573,22 @@ releases resources through RAII. Browser disconnects do not imply cancellation;
 explicit Pause and host shutdown signal it. A synchronous approval callback waits
 on a bounded channel on the worker, never on an HTTP executor thread, and denies
 on cancellation or a two-minute timeout. Replies are tied to one run and approval
-ID. No UI path can change the host's approval mode.
+ID. The host's configured `--approval` mode (`read-only < ask < trust`) is a hard
+ceiling: `POST /api/run` may keep or tighten permissions for a run (e.g.
+`trust → ask → read-only`), never escalate above the host's configured mode.
+Escalation requests are rejected with HTTP `403 Forbidden` before creating a session
+or contacting the model (unknown modes return HTTP `409 Conflict`), and
+`GET /api/status` reports `approval_ceiling` and `approval_locked` so the browser UI
+disables modes above the ceiling.
 
 All API reads/writes authenticate with an owner-private random token. Mutations
 also require the configured exact browser Origin; there is no cookie auth, CORS,
-or credential-bearing URL. Static content applies a restrictive CSP and renders
+or credential-bearing URL. When fronted by `builder-gateway` with header-based
+reverse-proxy auth, `BUILDER_GATEWAY_PROXY_SECRET` (constant-time checked against
+`X-Builder-Proxy-Secret` or `BUILDER_GATEWAY_PROXY_SECRET_HEADER`) and
+`BUILDER_GATEWAY_TRUSTED_PROXIES` (peer IP/CIDR allowlist) fail closed with HTTP 403
+when configured, and the gateway emits a startup warning if header auth is enabled
+without either restriction. Static content applies a restrictive CSP and renders
 transcript text without HTML interpretation. This is single-user remote access,
 not a sandbox or a multi-tenant authorization system. The operator owns HTTPS,
 proxy access control, and the private container-to-host transport.

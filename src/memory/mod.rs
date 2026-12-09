@@ -1,6 +1,8 @@
 //! Source-backed memory policy. Derived notes never override instructions or outcomes.
+pub mod consolidation;
 mod evidence;
 mod extraction;
+pub mod guard;
 mod retrieval;
 mod tools;
 
@@ -10,6 +12,14 @@ use builder_core::config::Config;
 use builder_tools::Workspace;
 use std::cell::Cell;
 
+pub use consolidation::{
+    ConsolidationPolicy, ConsolidationReport, consolidate_memories, consolidate_memories_at,
+};
+pub use extraction::EXTRACTION_EXISTING_NOTES_LIMIT;
+pub use guard::{
+    IdleExtractionDecision, IdleExtractionGuardInput, check_idle_extraction_guard,
+    evaluate_idle_extraction_guard, resolve_extraction_profile,
+};
 pub use tools::{definitions, is_memory};
 
 pub struct MemoryRuntime {

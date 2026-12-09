@@ -55,6 +55,7 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
     drop(store);
     let mut store = Store::open(temp.path())?;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone())?,
         profile,
@@ -138,6 +139,7 @@ async fn stalled_session_recovery_completes_run_with_multiple_edits() -> anyhow:
     let before = store.messages(&session)?;
     store.checkpoint(&session, &before, &context)?;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone())?,
         profile,

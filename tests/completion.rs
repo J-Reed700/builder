@@ -148,6 +148,7 @@ async fn a_real_timeout_blocks_identical_side_effects_under_a_new_call_id() {
     profile.pipeline.subagents = false;
     profile.pipeline.code_index = false;
     let agent = builder::agent::Agent {
+        extensions: None,
         provider: Retry(std::sync::atomic::AtomicUsize::new(0)),
         memory: None,
         profile,

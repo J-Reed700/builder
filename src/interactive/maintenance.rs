@@ -157,14 +157,26 @@ pub(super) fn start_memory_task(
             };
             runtime.block_on(async move {
                 let setup = (|| -> Result<_> {
+                    let (extraction_profile, is_dedicated_profile) =
+                        builder::memory::resolve_extraction_profile(&config, &profile)?;
+                    let extraction_profile = extraction_profile.clone();
                     Ok((
                         builder::memory::MemoryRuntime::from_config(&config)?,
-                        builder::memory::MemoryRuntime::extraction_provider(&profile)?,
+                        builder::memory::MemoryRuntime::extraction_provider(&extraction_profile)?,
+                        extraction_profile,
+                        is_dedicated_profile,
                         Workspace::new(&workspace)?,
                         Store::open(&home)?,
                     ))
                 })();
-                let (memory, provider, workspace, mut store) = match setup {
+                let (
+                    memory,
+                    provider,
+                    extraction_profile,
+                    is_dedicated_profile,
+                    workspace,
+                    mut store,
+                ) = match setup {
                     Ok(setup) => setup,
                     Err(error) => {
                         if let Ok(mut status) = worker_memory_status.lock() {
@@ -195,22 +207,42 @@ pub(super) fn start_memory_task(
                             return;
                         };
                         loop {
-                            let result = memory
-                                .maintain(
-                                    &provider,
-                                    &mut store,
-                                    &session,
-                                    &workspace,
-                                    profile.context_tokens,
-                                )
-                                .await;
-                            if let Ok(mut status) = worker_memory_status.lock() {
-                                *status = match result {
+                            let guard = builder::memory::check_idle_extraction_guard(
+                                &provider,
+                                &extraction_profile,
+                                is_dedicated_profile,
+                            )
+                            .await;
+                            let next_status = if guard.should_extract() {
+                                match memory
+                                    .maintain(
+                                        &provider,
+                                        &mut store,
+                                        &session,
+                                        &workspace,
+                                        extraction_profile.context_tokens,
+                                    )
+                                    .await
+                                {
                                     Ok(()) => "idle pass complete; no extraction error".into(),
                                     Err(error) => {
                                         format!("maintenance failed; will retry: {error}")
                                     }
-                                };
+                                }
+                            } else {
+                                match memory.maintain_deterministic(&mut store, &workspace).await {
+                                    Ok(_) => format!(
+                                        "idle LLM extraction deferred ({}); deterministic consolidation complete",
+                                        guard.reason()
+                                    ),
+                                    Err(error) => format!(
+                                        "idle LLM extraction deferred ({}); consolidation failed: {error}",
+                                        guard.reason()
+                                    ),
+                                }
+                            };
+                            if let Ok(mut status) = worker_memory_status.lock() {
+                                *status = next_status;
                             }
                             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                         }
@@ -361,6 +393,7 @@ mod tests {
         config.memory.embedding_profile = Some("test".into());
         config.profiles.insert("test".into(), profile.clone());
         let agent = Agent {
+            extensions: None,
             provider: Endpoint::new(profile.clone()).unwrap(),
             profile,
             memory: builder::memory::MemoryRuntime::from_config(&config).unwrap(),
@@ -419,5 +452,296 @@ mod tests {
         stopped_tx.send(()).unwrap();
         reap_memory_task(&mut task);
         assert!(task.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_worker_defers_llm_extraction_on_single_slot_server_and_still_consolidates() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use builder_core::{
+            config::EmbeddingBackend,
+            memory::{Evidence, EvidenceKind, Memory, MemoryKind},
+            protocol::{Function, ToolCall},
+        };
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls_handler = chat_calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = Profile {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "qwen4-27b".into(),
+            stream: false,
+            ..Default::default()
+        };
+        let app = Router::new()
+            .route(
+                "/props",
+                get(|| async { Json(json!({"total_slots": 1, "default_generation_settings": {"n_ctx": 65536}})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let calls = chat_calls_handler.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("shield.rs"),
+            "pub fn shield() -> f32 { 0.025 }\n",
+        )
+        .unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("single-slot guard", "local", root.path(), SYSTEM)
+            .unwrap();
+
+        // Add a read that would otherwise trigger extraction, plus two near-duplicate notes to verify consolidation still runs.
+        let mut call = Message::text(Role::Assistant, "");
+        call.tool_calls.push(ToolCall {
+            id: "read1".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: json!({"path":"shield.rs"}).to_string(),
+            },
+        });
+        store.append(&session, &call).unwrap();
+        store.claim_tool(&session, "read1").unwrap();
+        let output = workspace
+            .execute(&builder_tools::Action::ReadFile {
+                path: "shield.rs".into(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .unwrap();
+        store.complete_tool(&session, "read1", &output).unwrap();
+        let seq = store.memory_latest_seq(&session).unwrap();
+        let scope = builder::memory::MemoryRuntime::scope(&workspace);
+        let ev = Evidence {
+            session: session.clone(),
+            seq,
+            call_id: "read1".into(),
+            path: "shield.rs".into(),
+            hash: workspace.source_hash("shield.rs").unwrap(),
+            kind: EvidenceKind::FileRead,
+        };
+        for (key, text) in [
+            (
+                "shield_a",
+                "shield.rs returns 0.025 for the default shield drop rate",
+            ),
+            (
+                "shield_b",
+                "shield.rs returns 0.025 for the default shield drop rate.",
+            ),
+        ] {
+            store
+                .memory_put(
+                    &scope,
+                    0,
+                    Memory {
+                        key: key.into(),
+                        revision: 0,
+                        kind: MemoryKind::Finding,
+                        text: text.into(),
+                        evidence: vec![ev.clone()],
+                        origin_session: session.clone(),
+                        origin_seq: seq,
+                        created_at: String::new(),
+                        pinned: false,
+                        confidence: Some(0.8),
+                        last_verified_at: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut config = Config::default();
+        config.memory.enabled = true;
+        config.memory.embedding_backend = EmbeddingBackend::Lexical;
+        config.profiles.insert("local".into(), profile.clone());
+        let agent = Agent {
+            extensions: None,
+            provider: Endpoint::new(profile.clone()).unwrap(),
+            profile,
+            memory: builder::memory::MemoryRuntime::from_config(&config).unwrap(),
+            workspace,
+            session,
+            approval: ApprovalMode::ReadOnly,
+            max_rounds: Some(2),
+        };
+
+        let mut task = start_memory_task(&agent, home.path(), &config);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = task.as_ref().and_then(MemoryTask::memory_status)
+                    && status.contains("deferred")
+                {
+                    break status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop_memory_task(&mut task).await;
+        server.abort();
+
+        let status = outcome.expect("worker should report deferred extraction");
+        assert!(status.contains("single-slot"), "{status}");
+        assert_eq!(
+            chat_calls.load(Ordering::SeqCst),
+            0,
+            "single-slot KV-cache guard must block idle LLM extraction"
+        );
+        assert_eq!(
+            store.memory_list(&scope).unwrap().len(),
+            1,
+            "deterministic consolidation must still run when LLM extraction is deferred"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_worker_defers_llm_extraction_on_mismatched_llama_gate_model() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use builder_core::{
+            config::EmbeddingBackend,
+            protocol::{Function, ToolCall},
+        };
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls_handler = chat_calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = Profile {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "qwen4-35b-a3b".into(),
+            stream: false,
+            ..Default::default()
+        };
+        let app = Router::new()
+            .route(
+                "/gate/status",
+                get(|| async {
+                    Json(json!({
+                        "switcher": {
+                            "active_model": "qwen4-27b",
+                            "switching_to": null,
+                            "models": ["qwen4-27b", "qwen4-35b-a3b"]
+                        },
+                        "backends": [{
+                            "id": 1,
+                            "up": true,
+                            "reported_model": "qwen4-27b",
+                            "slots": [{"id": 0}, {"id": 1}],
+                            "layout": {"per_slot": 65536}
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let calls = chat_calls_handler.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("shield.rs"),
+            "pub fn shield() -> f32 { 0.025 }\n",
+        )
+        .unwrap();
+        let workspace = Workspace::new(root.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("gate-swap guard", "local", root.path(), SYSTEM)
+            .unwrap();
+        let mut call = Message::text(Role::Assistant, "");
+        call.tool_calls.push(ToolCall {
+            id: "read1".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: json!({"path":"shield.rs"}).to_string(),
+            },
+        });
+        store.append(&session, &call).unwrap();
+        store.claim_tool(&session, "read1").unwrap();
+        let output = workspace
+            .execute(&builder_tools::Action::ReadFile {
+                path: "shield.rs".into(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .unwrap();
+        store.complete_tool(&session, "read1", &output).unwrap();
+
+        let mut config = Config::default();
+        config.memory.enabled = true;
+        config.memory.embedding_backend = EmbeddingBackend::Lexical;
+        config.profiles.insert("local".into(), profile.clone());
+        let agent = Agent {
+            extensions: None,
+            provider: Endpoint::new(profile.clone()).unwrap(),
+            profile,
+            memory: builder::memory::MemoryRuntime::from_config(&config).unwrap(),
+            workspace,
+            session,
+            approval: ApprovalMode::ReadOnly,
+            max_rounds: Some(2),
+        };
+
+        let mut task = start_memory_task(&agent, home.path(), &config);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = task.as_ref().and_then(MemoryTask::memory_status)
+                    && status.contains("deferred")
+                {
+                    break status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop_memory_task(&mut task).await;
+        server.abort();
+
+        let status = outcome.expect("worker should defer mismatched llama-gate extraction");
+        assert!(status.contains("prevent unintended swap"), "{status}");
+        assert_eq!(
+            chat_calls.load(Ordering::SeqCst),
+            0,
+            "gate mismatch guard must never trigger an unintended model swap"
+        );
     }
 }

@@ -139,6 +139,7 @@ impl Fixture {
         replies: Vec<Message>,
     ) -> (Vec<Request>, Vec<AgentEvent>) {
         let agent = Agent {
+            extensions: None,
             provider: Replies {
                 replies: Mutex::new(replies),
                 requests: Mutex::new(Vec::new()),
@@ -244,18 +245,38 @@ async fn halfway_reminder_suggests_a_plan_with_every_tool_still_available() {
 }
 
 #[tokio::test]
-async fn progress_check_recommends_a_plan_but_leaves_the_choice_to_the_model() {
+async fn progress_check_recommends_a_plan_keeps_tool_schemas_static_and_refuses_paused_discovery() {
     let mut fixture = Fixture::new();
     fixture.reads("a.txt", 13);
-    // This new file result resets stagnation, so discovery tools return.
-    let replies = vec![call("more", "read_file", json!({"path":"b.txt"})), done()];
+    // Calling a paused discovery tool is refused via runtime call guard while
+    // keeping tool schemas 100% static for KV-cache preservation; a fresh read
+    // resets stagnation and allows discovery again.
+    let replies = vec![
+        call("blocked_search", "search", json!({"query":"alpha"})),
+        call("more", "read_file", json!({"path":"b.txt"})),
+        call("allowed_search", "search", json!({"query":"alpha"})),
+        done(),
+    ];
     let (requests, events) = fixture.run(ApprovalMode::Trust, replies).await;
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
+    // Tool JSON schemas stay 100% identical across every round!
+    for req in &requests[1..] {
+        assert_eq!(
+            req.1, requests[0].1,
+            "tool schemas must stay static for KV cache"
+        );
+    }
     let tools = tool_names(&requests[0]);
-    assert!(tools.contains(&"read_file") && tools.contains(&"todo_write"));
-    assert!(tools.contains(&"write_file") && tools.contains(&"shell"));
-    for paused in ["list_files", "search", "subagent"] {
-        assert!(!tools.contains(&paused), "{paused} still offered");
+    for name in [
+        "list_files",
+        "search",
+        "subagent",
+        "read_file",
+        "todo_write",
+        "write_file",
+        "shell",
+    ] {
+        assert!(tools.contains(&name), "{name} missing from {tools:?}");
     }
     let first = last_text(&requests[0]);
     assert!(
@@ -269,13 +290,25 @@ async fn progress_check_recommends_a_plan_but_leaves_the_choice_to_the_model() {
     );
     assert!(first.contains("call todo_write now"), "{first}");
     assert!(!first.contains("without a plan"), "{first}");
-    let second_tools = tool_names(&requests[1]);
-    for name in ["list_files", "search", "subagent"] {
-        assert!(
-            second_tools.contains(&name),
-            "{name} missing from {second_tools:?}"
-        );
-    }
+    // Paused discovery call was refused with a crisp redirection message, not executed.
+    let refused = fixture
+        .store
+        .tool_result(&fixture.session, "blocked_search")
+        .unwrap()
+        .unwrap();
+    assert!(
+        refused.starts_with("NOT RUN: search is paused during progress recovery"),
+        "{refused}"
+    );
+    assert_eq!(
+        fixture.store.tool_outcomes(&fixture.session).unwrap()["blocked_search"],
+        ToolOutcome::Failed
+    );
+    // After the fresh read resets stagnation, search runs normally.
+    assert_eq!(
+        fixture.store.tool_outcomes(&fixture.session).unwrap()["allowed_search"],
+        ToolOutcome::Succeeded
+    );
     assert!(matches!(
         events.as_slice(),
         [AgentEvent::ProgressNudge {
@@ -292,15 +325,6 @@ async fn progress_check_recommends_a_plan_but_leaves_the_choice_to_the_model() {
             .unwrap()
             .is_some()
     );
-    assert!(matches!(
-        events.as_slice(),
-        [AgentEvent::ProgressNudge {
-            calls: 12,
-            step: None,
-            repeated_reads: 12,
-            planning: true,
-        }]
-    ));
 }
 
 #[tokio::test]
@@ -399,6 +423,7 @@ async fn a_run_has_no_round_budget_unless_one_is_requested() {
     }
     replies.push(done());
     let agent = Agent {
+        extensions: None,
         provider: Replies {
             replies: Mutex::new(replies),
             requests: Mutex::new(Vec::new()),
@@ -439,13 +464,10 @@ const EDITS: [&str; 5] = [
 ];
 const CIRCLING: [&str; 3] = ["list_files", "search", "subagent"];
 
-fn assert_offers(request: &Request, offered: &[&str], withheld: &[&str]) {
+fn assert_static_tools(request: &Request) {
     let tools = tool_names(request);
-    for name in offered {
-        assert!(tools.contains(name), "{name} missing from {tools:?}");
-    }
-    for name in withheld {
-        assert!(!tools.contains(name), "{name} still offered in {tools:?}");
+    for name in [&EDITS[..], &CIRCLING[..], &["read_file"]].concat() {
+        assert!(tools.contains(&name), "{name} missing from {tools:?}");
     }
 }
 
@@ -455,17 +477,38 @@ async fn new_reads_do_not_hide_a_step_that_never_reaches_an_edit() {
     fixture.plan(2);
     fixture.fresh_reads(15);
     let (requests, events) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(&requests[0], &CIRCLING, &[]);
+    assert_static_tools(&requests[0]);
     assert!(events.is_empty(), "{events:?}");
 
     let mut fixture = Fixture::new();
     fixture.plan(2);
     fixture.fresh_reads(16);
-    let (requests, events) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(
-        &requests[0],
-        &[&EDITS[..], &["read_file"]].concat(),
-        &CIRCLING,
+    // Tool schemas stay static, while invoking a paused circling tool is refused
+    // via runtime call guard and read_file remains allowed in Stage 1.
+    let (requests, events) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![
+                call("paused_search", "search", json!({"query": "alpha"})),
+                call("allowed_read", "read_file", json!({"path": "a.txt"})),
+                done(),
+            ],
+        )
+        .await;
+    assert_static_tools(&requests[0]);
+    assert_eq!(requests[0].1, requests[1].1);
+    let refused = fixture
+        .store
+        .tool_result(&fixture.session, "paused_search")
+        .unwrap()
+        .unwrap();
+    assert!(
+        refused.starts_with("NOT RUN: search is paused during edit focus"),
+        "{refused}"
+    );
+    assert_eq!(
+        fixture.store.tool_outcomes(&fixture.session).unwrap()["allowed_read"],
+        ToolOutcome::Succeeded
     );
     let text = last_text(&requests[0]);
     assert!(
@@ -493,11 +536,27 @@ async fn at_twice_the_focus_budget_only_edits_and_plan_updates_remain() {
     let mut fixture = Fixture::new();
     fixture.plan(1);
     fixture.fresh_reads(32);
-    let (requests, events) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(
-        &requests[0],
-        &EDITS,
-        &[&CIRCLING[..], &["read_file"]].concat(),
+    // In Stage 2 edit focus, tool schemas remain static for KV cache, while
+    // read_file and circling tools are refused via runtime call guard.
+    let (requests, events) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![
+                call("paused_read", "read_file", json!({"path": "a.txt"})),
+                done(),
+            ],
+        )
+        .await;
+    assert_static_tools(&requests[0]);
+    assert_eq!(requests[0].1, requests[1].1);
+    let refused = fixture
+        .store
+        .tool_result(&fixture.session, "paused_read")
+        .unwrap()
+        .unwrap();
+    assert!(
+        refused.starts_with("NOT RUN: read_file is paused during edit focus"),
+        "{refused}"
     );
     let text = last_text(&requests[0]);
     assert!(
@@ -525,8 +584,22 @@ async fn continue_does_not_reset_the_focus_budget() {
     fixture.fresh_reads(10);
     fixture.say("continue");
     fixture.fresh_reads(6);
-    let (requests, _) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(&requests[0], &EDITS, &CIRCLING);
+    let (requests, _) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![call("paused_list", "list_files", json!({})), done()],
+        )
+        .await;
+    assert_static_tools(&requests[0]);
+    let refused = fixture
+        .store
+        .tool_result(&fixture.session, "paused_list")
+        .unwrap()
+        .unwrap();
+    assert!(
+        refused.starts_with("NOT RUN: list_files is paused during edit focus"),
+        "{refused}"
+    );
     assert!(last_text(&requests[0]).contains("has taken 16 tool calls"));
 }
 
@@ -541,8 +614,17 @@ async fn an_edit_or_a_completed_step_restores_every_tool() {
         ToolOutcome::Changed,
     );
     fixture.fresh_reads(3);
-    let (requests, events) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(&requests[0], &CIRCLING, &[]);
+    let (requests, events) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![call("ok_list", "list_files", json!({})), done()],
+        )
+        .await;
+    assert_static_tools(&requests[0]);
+    assert_eq!(
+        fixture.store.tool_outcomes(&fixture.session).unwrap()["ok_list"],
+        ToolOutcome::Succeeded
+    );
     assert!(events.is_empty(), "{events:?}");
 
     let mut fixture = Fixture::new();
@@ -550,8 +632,17 @@ async fn an_edit_or_a_completed_step_restores_every_tool() {
     fixture.fresh_reads(40);
     fixture.plan(2);
     fixture.fresh_reads(3);
-    let (requests, _) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(&requests[0], &CIRCLING, &[]);
+    let (requests, _) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![call("ok_list2", "list_files", json!({})), done()],
+        )
+        .await;
+    assert_static_tools(&requests[0]);
+    assert_eq!(
+        fixture.store.tool_outcomes(&fixture.session).unwrap()["ok_list2"],
+        ToolOutcome::Succeeded
+    );
 
     // Rewriting the list without moving its current item is not progress.
     let mut fixture = Fixture::new();
@@ -573,11 +664,29 @@ async fn a_failed_edit_brings_reads_back_so_it_can_be_rebuilt() {
         json!({"path":"a.txt","old":"gamma","new":"delta"}),
         ToolOutcome::Failed,
     );
-    let (requests, _) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(
-        &requests[0],
-        &[&EDITS[..], &["read_file"]].concat(),
-        &CIRCLING,
+    let (requests, _) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![
+                call("rebuild_read", "read_file", json!({"path":"a.txt"})),
+                call("still_paused_search", "search", json!({"query":"alpha"})),
+                done(),
+            ],
+        )
+        .await;
+    assert_static_tools(&requests[0]);
+    assert_eq!(
+        fixture.store.tool_outcomes(&fixture.session).unwrap()["rebuild_read"],
+        ToolOutcome::Succeeded
+    );
+    let refused = fixture
+        .store
+        .tool_result(&fixture.session, "still_paused_search")
+        .unwrap()
+        .unwrap();
+    assert!(
+        refused.starts_with("NOT RUN: search is paused during edit focus"),
+        "{refused}"
     );
     assert!(last_text(&requests[0]).contains("your last edit failed"));
 }
@@ -594,7 +703,7 @@ async fn read_only_sessions_and_sessions_without_a_plan_keep_their_tools() {
     let mut fixture = Fixture::new();
     fixture.fresh_reads(40);
     let (requests, events) = fixture.run(ApprovalMode::Trust, vec![done()]).await;
-    assert_offers(&requests[0], &CIRCLING, &[]);
+    assert_static_tools(&requests[0]);
     assert!(events.is_empty(), "{events:?}");
 }
 

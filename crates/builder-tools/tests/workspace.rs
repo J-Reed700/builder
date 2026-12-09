@@ -226,6 +226,9 @@ async fn search_respects_ignore_files() {
         .execute(&Action::Search {
             query: "needle".into(),
             glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
         })
         .await
         .unwrap();
@@ -416,6 +419,9 @@ async fn long_unicode_lines_are_rejected_and_search_remains_bounded() {
         .execute(&Action::Search {
             query: "needle".into(),
             glob: Some("matches.ts".into()),
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
         })
         .await
         .unwrap();

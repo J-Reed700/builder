@@ -1,8 +1,29 @@
 //! Interactive `/model` picker built on [`super::menu::Screen`].
+//!
+//! Pure terminal UI view model: has no dependency on `builder-provider`,
+//! HTTP transport, or SQLite storage.
 use super::menu::{self, Row, Screen, Value, View};
 use anyhow::Result;
-use builder_provider::{GateStatus, ModelCatalog, ModelEntry};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+/// Pure UI view of one selectable model entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub owned_by: Option<String>,
+    pub active: bool,
+    pub switching: bool,
+    pub switchable: bool,
+    pub context_tokens: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+}
+
+/// Pure UI view of a model catalog shown in the interactive picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPickerCatalog {
+    pub subtitle: Option<String>,
+    pub models: Vec<ModelOption>,
+}
 
 /// Result of running the interactive model chooser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +48,7 @@ struct PickerState {
     initial_selected: usize,
 }
 
-/// Format a context window compactly for badges and status lines (e.g. `260k ctx`).
+/// Format a context window compactly for badges and status lines (e.g. `254k ctx`).
 pub fn format_context_compact(tokens: usize) -> String {
     if tokens >= 1024 && tokens.is_multiple_of(1024) {
         format!("{}k ctx", tokens / 1024)
@@ -38,8 +59,8 @@ pub fn format_context_compact(tokens: usize) -> String {
     }
 }
 
-/// Format concise status badges for a [`ModelEntry`].
-pub fn model_badges(entry: &ModelEntry, current_model: &str) -> String {
+/// Format concise status badges for a [`ModelOption`].
+pub fn model_badges(entry: &ModelOption, current_model: &str) -> String {
     let mut parts = Vec::new();
     if entry.active {
         parts.push("[loaded]".to_owned());
@@ -56,28 +77,7 @@ pub fn model_badges(entry: &ModelEntry, current_model: &str) -> String {
     parts.join(" ")
 }
 
-fn gate_subtitle(gate: &GateStatus) -> String {
-    let mut parts = Vec::new();
-    if let Some(active) = &gate.active_model {
-        parts.push(format!("active: {active}"));
-    }
-    if let Some(target) = &gate.switching_to {
-        parts.push(format!("switching -> {target}"));
-    }
-    if let Some(slots) = gate.total_slots {
-        parts.push(format!("{slots} slot{}", if slots == 1 { "" } else { "s" }));
-    }
-    if let Some(ctx) = gate.per_slot_context {
-        parts.push(format_context_compact(ctx));
-    }
-    if parts.is_empty() {
-        "llama-gate".into()
-    } else {
-        format!("llama-gate · {}", parts.join(" · "))
-    }
-}
-
-fn entry_note(entry: &ModelEntry, current_model: &str) -> String {
+fn entry_note(entry: &ModelOption, current_model: &str) -> String {
     let mut details = Vec::new();
     if entry.id.eq_ignore_ascii_case(current_model) {
         details.push("Current session model".to_owned());
@@ -106,20 +106,17 @@ fn entry_note(entry: &ModelEntry, current_model: &str) -> String {
 }
 
 fn build_state(
-    catalog: &ModelCatalog,
+    catalog: &ModelPickerCatalog,
     current_model: &str,
     config_model: Option<&str>,
 ) -> PickerState {
-    let subtitle = catalog.gate.as_ref().map_or_else(
-        || {
-            format!(
-                "{} server model{}",
-                catalog.models.len(),
-                if catalog.models.len() == 1 { "" } else { "s" }
-            )
-        },
-        gate_subtitle,
-    );
+    let subtitle = catalog.subtitle.clone().unwrap_or_else(|| {
+        format!(
+            "{} server model{}",
+            catalog.models.len(),
+            if catalog.models.len() == 1 { "" } else { "s" }
+        )
+    });
 
     let mut rows = Vec::new();
     let mut selectable = Vec::new();
@@ -184,7 +181,7 @@ fn build_state(
 /// Present a full-screen picker of discovered server models (and an optional
 /// reset-to-config action when `model` is currently overridden).
 pub fn choose(
-    catalog: &ModelCatalog,
+    catalog: &ModelPickerCatalog,
     current_model: &str,
     config_model: Option<&str>,
 ) -> Result<ModelPick> {
@@ -267,9 +264,10 @@ mod tests {
 
     #[test]
     fn builds_picker_state_with_preselection_badges_and_reset() {
-        let catalog = ModelCatalog {
+        let catalog = ModelPickerCatalog {
+            subtitle: Some("llama-gate · active: qwen3.8-flash-next · 3 slots · 254k ctx".into()),
             models: vec![
-                ModelEntry {
+                ModelOption {
                     id: "qwen4-35b-a3b-ud-q6_k_xl".into(),
                     owned_by: Some("llama-gate".into()),
                     active: false,
@@ -278,7 +276,7 @@ mod tests {
                     context_tokens: None,
                     max_output_tokens: None,
                 },
-                ModelEntry {
+                ModelOption {
                     id: "qwen3.8-flash-next".into(),
                     owned_by: Some("llama-gate".into()),
                     active: true,
@@ -288,17 +286,6 @@ mod tests {
                     max_output_tokens: Some(262_136),
                 },
             ],
-            gate: Some(GateStatus {
-                active_model: Some("qwen3.8-flash-next".into()),
-                switching_to: None,
-                switcher_models: vec![
-                    "qwen4-35b-a3b-ud-q6_k_xl".into(),
-                    "qwen3.8-flash-next".into(),
-                ],
-                per_slot_context: Some(260_096),
-                total_slots: Some(3),
-                backend_aliases: vec![],
-            }),
         };
 
         let state = build_state(
@@ -318,9 +305,9 @@ mod tests {
 
     #[test]
     fn empty_catalog_does_not_panic_and_falls_back_cleanly() {
-        let empty = ModelCatalog {
+        let empty = ModelPickerCatalog {
+            subtitle: None,
             models: vec![],
-            gate: None,
         };
         let state = build_state(&empty, "qwen3:8b", None);
         assert_eq!(state.selectable.len(), 1);

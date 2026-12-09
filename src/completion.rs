@@ -56,6 +56,15 @@ pub fn assess(
     for (position, message) in history[start..].iter().enumerate() {
         for call in &message.tool_calls {
             if let Some(outcome) = outcomes.get(&call.id) {
+                if *outcome == ToolOutcome::Failed
+                    && results.get(call.id.as_str()).is_some_and(|text| {
+                        text.starts_with(crate::agent::PLAN_MODE_REFUSAL_PREFIX)
+                    })
+                {
+                    // Mechanical refusal while /plan mode is active is a guard
+                    // redirection, not a failed execution.
+                    continue;
+                }
                 let mut outcome = *outcome;
                 blocked |= matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain);
                 let mut arguments =

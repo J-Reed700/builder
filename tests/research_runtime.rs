@@ -380,6 +380,7 @@ async fn denial_and_uncertain_claim_never_execute_research_commands() {
             f.store.claim_tool(&f.session, "check").unwrap();
         }
         let agent = Agent {
+            extensions: None,
             provider: NoModel,
             profile: Profile::default(),
             workspace: f.workspace,
@@ -630,6 +631,7 @@ async fn acceptance_requires_current_checks_and_independent_review_and_rejects_f
     );
     // The runtime may request bounded correction, but cannot accept an unsupported final.
     let agent = Agent {
+        extensions: None,
         provider: Replies(std::sync::Mutex::new(vec![
             Message::text(
                 Role::Assistant,
@@ -834,6 +836,7 @@ async fn memory_disabled_also_disables_procedural_learning_and_automatic_recall(
             .contains("Assert the response contract")
     );
     let agent = Agent {
+        extensions: None,
         provider: Replies(std::sync::Mutex::new(vec![
             call("newlearn", &learn(&["proof"], Some("stored"))),
             Message::text(Role::Assistant, "Procedural memory is disabled."),
@@ -1033,6 +1036,7 @@ async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
     let mut profile = Profile::default();
     profile.pipeline.completion_retries = 0;
     let agent = Agent {
+        extensions: None,
         provider: Replies(std::sync::Mutex::new(vec![Message::text(
             Role::Assistant,
             "unverified proposal",

@@ -23,6 +23,9 @@ fn fixture() -> (tempfile::TempDir, Store, String, Memory) {
         origin_session: session.clone(),
         origin_seq: seq,
         created_at: String::new(),
+        pinned: false,
+        confidence: None,
+        last_verified_at: None,
     };
     (home, store, session, memory)
 }

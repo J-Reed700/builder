@@ -95,6 +95,7 @@ impl Fixture {
         let mut profile = Profile::default();
         profile.pipeline.subagents = false;
         let agent = Agent {
+            extensions: None,
             provider: Model::default(),
             memory: None,
             profile,

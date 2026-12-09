@@ -252,6 +252,7 @@ impl Host {
             config_home: home.path().into(),
             workspace: workspace.path().into(),
             profile: None,
+            overrides: Default::default(),
             approval,
             max_rounds: Some(5),
             origin: url.clone(),
@@ -622,6 +623,7 @@ async fn pause_during_approval_rejects_late_allow_and_restart_does_not_run() {
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
+        overrides: Default::default(),
         approval: ApprovalMode::Ask,
         max_rounds: Some(5),
         origin: host.url.clone(),
@@ -1042,6 +1044,7 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
         config_home: config_home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
+        overrides: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
@@ -1224,39 +1227,161 @@ async fn reasoning_and_explanations_reach_the_browser_but_reasoning_is_not_sent_
 }
 
 #[tokio::test]
-async fn browser_selects_approval_mode_per_run_and_read_only_host_is_a_ceiling() {
-    // An asking host lets the browser auto-approve one run and ask on the next.
-    // Distinct call IDs: Builder refuses a tool call ID reused within one chat.
-    let second = json!({"role":"assistant","tool_calls":[{"id":"write2","type":"function","function":{"name":"write_file","arguments":json!({"path":"result.txt","content":"approved"}).to_string()}}]});
-    let host = Host::new(
-        vec![write_call(), answer("Auto"), second, answer("Asked")],
+async fn host_approval_mode_is_a_hard_ceiling_that_runs_can_only_keep_or_tighten() {
+    // A host started with `--approval ask` (the default) rejects `"approval": "trust"`
+    // and `"auto"` with 403 Forbidden before creating a session or contacting the model,
+    // while allowing `ask` and tightening to `read-only`.
+    let ask_host = Host::new(
+        vec![
+            write_call(),
+            answer("Denied in read-only"),
+            write_call(),
+            answer("Asked"),
+        ],
         ApprovalMode::Ask,
     )
     .await;
-    let response = host.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":null,"approval":"trust","operation":{"action":"message","prompt":"Do the fixture task"}})).await;
+    let status = ask_host.get("status").await;
+    assert_eq!(status["approval_mode"], "ask");
+    assert_eq!(status["approval_ceiling"], "ask");
+    assert_eq!(status["approval_locked"], false);
+    for escalated in ["trust", "auto"] {
+        let response = ask_host
+            .post(
+                "run",
+                json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "session": null,
+                    "approval": escalated,
+                    "operation": {"action": "message", "prompt": "Do the fixture task"}
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), 403, "ask host must reject {escalated}");
+        let body: Value = response.json().await.unwrap();
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("ceiling"),
+            "{body}"
+        );
+    }
+    assert!(ask_host.requests.lock().unwrap().is_empty());
+    assert!(
+        ask_host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!ask_host.workspace.path().join("result.txt").exists());
+
+    // Tightening `ask -> read-only` succeeds and prevents file writes without prompting.
+    let tightened = ask_host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": null,
+                "approval": "read-only",
+                "operation": {"action": "message", "prompt": "Inspect only"}
+            }),
+        )
+        .await;
+    assert_eq!(tightened.status(), 202);
+    let state = ask_host.phase(&["failed"]).await;
+    assert_eq!(state["approval_mode"], "read-only");
+    assert_eq!(state["task_outcome"], "blocked");
+    assert!(!ask_host.workspace.path().join("result.txt").exists());
+
+    // Keeping `ask` succeeds and pauses for explicit browser approval.
+    let kept = ask_host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": null,
+                "approval": "ask",
+                "operation": {"action": "message", "prompt": "Ask me"}
+            }),
+        )
+        .await;
+    assert_eq!(kept.status(), 202);
+    let state = ask_host.phase(&["awaiting_approval"]).await;
+    assert_eq!(state["approval_mode"], "ask");
+    assert!(!ask_host.workspace.path().join("result.txt").exists());
+    let bogus = ask_host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": null,
+                "approval": "yolo",
+                "operation": {"action": "message", "prompt": "x"}
+            }),
+        )
+        .await;
+    assert_eq!(bogus.status(), 409);
+    ask_host.control.shutdown().await;
+
+    // A host started with `--approval trust` permits `trust`, `ask`, and `read-only`.
+    let second = json!({"role":"assistant","tool_calls":[{"id":"write2","type":"function","function":{"name":"write_file","arguments":json!({"path":"result.txt","content":"approved"}).to_string()}}]});
+    let trust_host = Host::new(
+        vec![write_call(), answer("Auto"), second, answer("Asked")],
+        ApprovalMode::Trust,
+    )
+    .await;
+    let response = trust_host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": null,
+                "approval": "trust",
+                "operation": {"action": "message", "prompt": "Do the fixture task"}
+            }),
+        )
+        .await;
     assert_eq!(response.status(), 202);
     let run: Value = response.json().await.unwrap();
-    let state = host.phase(&["complete"]).await;
+    let state = trust_host.phase(&["complete"]).await;
     assert_eq!(state["approval_mode"], "trust");
     assert_eq!(
-        std::fs::read_to_string(host.workspace.path().join("result.txt")).unwrap(),
+        std::fs::read_to_string(trust_host.workspace.path().join("result.txt")).unwrap(),
         "approved"
     );
-    std::fs::remove_file(host.workspace.path().join("result.txt")).unwrap();
+    std::fs::remove_file(trust_host.workspace.path().join("result.txt")).unwrap();
     let id = run["session"].as_str().unwrap();
-    let response = host.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":id,"approval":"ask","operation":{"action":"message","prompt":"Again"}})).await;
+    let response = trust_host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": id,
+                "approval": "ask",
+                "operation": {"action": "message", "prompt": "Again"}
+            }),
+        )
+        .await;
     assert_eq!(response.status(), 202);
-    let state = host.phase(&["awaiting_approval"]).await;
+    let state = trust_host.phase(&["awaiting_approval"]).await;
     assert_eq!(state["approval_mode"], "ask");
-    assert!(!host.workspace.path().join("result.txt").exists());
-    let bogus = host.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":null,"approval":"yolo","operation":{"action":"message","prompt":"x"}})).await;
-    assert_eq!(bogus.status(), 409);
-    // A read-only host refuses escalation before contacting the model.
+    assert!(!trust_host.workspace.path().join("result.txt").exists());
+    trust_host.control.shutdown().await;
+
+    // A read-only host refuses both `trust` and `ask` with 403 before contacting the model.
     let locked = Host::new(vec![write_call()], ApprovalMode::ReadOnly).await;
     assert_eq!(locked.get("status").await["approval_locked"], true);
-    for mode in ["trust", "ask"] {
-        let response = locked.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":null,"approval":mode,"operation":{"action":"message","prompt":"x"}})).await;
-        assert_eq!(response.status(), 409, "{mode}");
+    for mode in ["trust", "auto", "ask"] {
+        let response = locked
+            .post(
+                "run",
+                json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "session": null,
+                    "approval": mode,
+                    "operation": {"action": "message", "prompt": "x"}
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), 403, "{mode}");
     }
     assert!(locked.requests.lock().unwrap().is_empty());
     assert!(
@@ -1265,4 +1390,89 @@ async fn browser_selects_approval_mode_per_run_and_read_only_host_is_a_ceiling()
             .unwrap()
             .is_empty()
     );
+    locked.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs() {
+    let host = Host::new(vec![answer("Overridden reply")], ApprovalMode::ReadOnly).await;
+    let mut overrides = builder_core::config::ProfileOverrides::default();
+    overrides.set_model("qwen4-overridden").unwrap();
+    overrides
+        .apply_assignments(&[
+            "temperature=0.25".into(),
+            "reasoning_effort=low".into(),
+            "stream=false".into(),
+        ])
+        .unwrap();
+    let control = RemoteControl::new(RemoteOptions {
+        home: host.home.path().into(),
+        config_home: host.home.path().into(),
+        workspace: host.workspace.path().into(),
+        profile: None,
+        overrides,
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(5),
+        origin: host.url.clone(),
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = control.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // GET /api/profiles surfaces the overridden model ID without mutating config.toml.
+    let profiles: Value = host
+        .client
+        .get(format!("http://{address}/api/profiles"))
+        .header("x-builder-token", &host.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profiles["profiles"][0]["model"], "qwen4-overridden");
+    assert_ne!(
+        Config::load(host.home.path())
+            .unwrap()
+            .profile(None)
+            .unwrap()
+            .1
+            .model,
+        "qwen4-overridden"
+    );
+
+    // POST /api/run forwards the overridden model and sampling/extra_body parameters.
+    let response = host
+        .client
+        .post(format!("http://{address}/api/run"))
+        .header("x-builder-token", &host.token)
+        .header("origin", &host.url)
+        .json(&json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "session": null,
+            "operation": {"action": "message", "prompt": "Check overrides"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let req = host.requests.lock().unwrap()[0].clone();
+    assert_eq!(req["model"], "qwen4-overridden");
+    assert_eq!(req["temperature"], 0.25);
+    assert_eq!(req["reasoning_effort"], "low");
+
+    control.shutdown().await;
+    server.abort();
+    host.control.shutdown().await;
 }

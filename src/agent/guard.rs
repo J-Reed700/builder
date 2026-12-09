@@ -181,6 +181,7 @@ fn fresh_inspection_evidence(
         action,
         Action::ListFiles { .. }
             | Action::ReadFile { .. }
+            | Action::ReadSkill { .. }
             | Action::Search { .. }
             | Action::CodeSearch { .. }
             | Action::Subagent { .. }

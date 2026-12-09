@@ -1,9 +1,17 @@
 //! Protocol-independent checks on a decoded assistant reply. Every wire
-//! protocol decodes into [`Message`] and must pass [`validate`] before the
-//! reply can enter the durable conversation or dispatch a tool.
-use anyhow::{Context, Result, ensure};
-use builder_core::protocol::{Message, Role};
+//! protocol decodes into [`Reply`] (a [`Message`] plus optional server [`Usage`])
+//! and must pass [`validate`] before the reply can enter the durable
+//! conversation or dispatch a tool.
+use anyhow::{Result, ensure};
+use builder_core::protocol::{Message, Role, Usage};
 use serde_json::Value;
+
+/// A validated assistant message paired with optional real token usage / timings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub message: Message,
+    pub usage: Option<Usage>,
+}
 
 #[derive(Debug)]
 pub(crate) enum MissingResponse {
@@ -20,6 +28,17 @@ impl std::fmt::Display for MissingResponse {
     }
 }
 impl std::error::Error for MissingResponse {}
+
+/// The model produced syntactically invalid or non-object tool-call arguments.
+/// Retryable within `max_attempts` so a single stray token does not kill a turn.
+#[derive(Debug)]
+pub(crate) struct MalformedToolCall(pub(crate) String);
+impl std::fmt::Display for MalformedToolCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Malformed tool call arguments: {}", self.0)
+    }
+}
+impl std::error::Error for MalformedToolCall {}
 
 pub(crate) fn validate(message: &Message, thinking: bool) -> Result<()> {
     ensure!(message.role == Role::Assistant, "Expected assistant role");
@@ -45,9 +64,11 @@ pub(crate) fn validate(message: &Message, thinking: bool) -> Result<()> {
             call.kind == "function" && !call.function.name.is_empty(),
             "Invalid tool call"
         );
-        let args: Value =
-            serde_json::from_str(&call.function.arguments).context("Incomplete tool arguments")?;
-        ensure!(args.is_object(), "Tool arguments must be an object");
+        let args: Value = serde_json::from_str(&call.function.arguments)
+            .map_err(|err| MalformedToolCall(format!("incomplete or invalid JSON: {err}")))?;
+        if !args.is_object() {
+            return Err(MalformedToolCall("tool arguments must be a JSON object".into()).into());
+        }
     }
     Ok(())
 }

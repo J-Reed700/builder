@@ -2,10 +2,14 @@
 //! Authenticates like pi and Claude Code: API keys as `x-api-key`, Claude
 //! Pro/Max OAuth tokens as a bearer token with the OAuth beta and identity.
 use super::{Options, RESPONSE_LIMIT, Request, sensitive};
-use crate::{Activity, Event, OutputLimit, SseDecoder, failure::Failure, reply::validate};
+use crate::{
+    Activity, Event, OutputLimit, SseDecoder,
+    failure::Failure,
+    reply::{Reply, validate},
+};
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, Secret};
-use builder_core::protocol::{Function, Message, Role, ToolCall};
+use builder_core::config::{Profile, Secret, SessionRuntimeConfig};
+use builder_core::protocol::{Function, Message, Role, ToolCall, Usage};
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
@@ -103,6 +107,17 @@ fn text_block(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
+/// Ephemeral per-round runtime notices appended by the agent loop after durable
+/// history. Excluded from the rolling history cache breakpoint so the cached
+/// prefix ends on the last durable conversation block that will repeat verbatim
+/// on the next round.
+fn is_ephemeral_runtime_block(block: &Value) -> bool {
+    block["type"] == "text"
+        && block["text"].as_str().is_some_and(|text| {
+            text.starts_with("[Builder runtime ") || text.starts_with("<system>\n")
+        })
+}
+
 /// Appends content to the conversation, merging into the previous turn when
 /// the role repeats (the API requires alternation in practice for tool results).
 fn push(wire: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
@@ -129,11 +144,27 @@ fn push(wire: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     wire.push(json!({"role": role, "content": blocks}));
 }
 
+/// Mark the latest stable conversation block with an ephemeral cache breakpoint
+/// so multi-turn Anthropic runs hit the prompt cache on conversation history.
+fn apply_rolling_history_cache_breakpoint(wire: &mut [Value]) {
+    for turn in wire.iter_mut().rev() {
+        if let Some(content) = turn["content"].as_array_mut()
+            && let Some(block) = content
+                .iter_mut()
+                .rev()
+                .find(|block| !is_ephemeral_runtime_block(block))
+        {
+            block["cache_control"] = json!({"type": "ephemeral"});
+            return;
+        }
+    }
+}
+
 /// Encode a Messages request. `json_mode` has no wire equivalent here; the
 /// caller parses and validates the object, as for servers without
 /// `response_format`. `llama_cpp` never applies to hosted Claude.
 pub(super) fn encode(
-    profile: &Profile,
+    runtime: &SessionRuntimeConfig,
     messages: &[Message],
     tools: &[Value],
     options: &Options,
@@ -213,21 +244,23 @@ pub(super) fn encode(
             json!({"role": "user", "content": [text_block("(continue)")]}),
         );
     }
-    // Cache the stable prefix: system prompt and tool definitions.
+    // Cache the stable prefix: system prompt, tool definitions, and rolling
+    // latest stable conversation turn.
     if let Some(last) = system.last_mut() {
         last["cache_control"] = json!({"type": "ephemeral"});
     }
+    apply_rolling_history_cache_breakpoint(&mut wire);
     let prompt_bytes = serde_json::to_vec(&wire)?.len() + serde_json::to_vec(&system)?.len();
     let mut body = json!({
-        "model": profile.model,
+        "model": runtime.model,
         "messages": wire,
         "max_tokens": options.max_output_tokens,
-        "stream": profile.stream,
+        "stream": runtime.stream,
     });
     if !system.is_empty() {
         body["system"] = Value::Array(system);
     }
-    if profile.tools && !tools.is_empty() {
+    if runtime.tools && !tools.is_empty() {
         let mut defs: Vec<Value> = tools
             .iter()
             .map(|tool| {
@@ -245,7 +278,7 @@ pub(super) fn encode(
         }
         body["tools"] = Value::Array(defs);
     }
-    let c = &profile.completion;
+    let c = &runtime.completion;
     if let Some(v) = c.temperature {
         // Anthropic accepts 0..=1.
         body["temperature"] = json!(v.min(1.0));
@@ -259,7 +292,7 @@ pub(super) fn encode(
     if !c.stop.is_empty() {
         body["stop_sequences"] = json!(c.stop);
     }
-    for (key, value) in &profile.extra_body {
+    for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
     if options.suppress_thinking
@@ -268,6 +301,31 @@ pub(super) fn encode(
         object.remove("thinking");
     }
     Ok(Request { body, prompt_bytes })
+}
+
+fn parse_usage(u: &Value) -> Option<Usage> {
+    if !u.is_object() {
+        return None;
+    }
+    let input = u.get("input_tokens").and_then(Value::as_u64);
+    let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let cache_creation = u.get("cache_creation_input_tokens").and_then(Value::as_u64);
+    let prompt_tokens = match (input, cache_read, cache_creation) {
+        (None, None, None) => None,
+        (i, r, c) => Some(
+            i.unwrap_or(0)
+                .saturating_add(r.unwrap_or(0))
+                .saturating_add(c.unwrap_or(0)),
+        ),
+    };
+    let usage = Usage {
+        prompt_tokens,
+        completion_tokens: u.get("output_tokens").and_then(Value::as_u64),
+        cached_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
+        timings: None,
+    };
+    (!usage.is_empty()).then_some(usage)
 }
 
 fn check_stop(reason: Option<&str>) -> std::result::Result<(), Failure> {
@@ -288,7 +346,9 @@ fn finish(
     mut message: Message,
     calls: BTreeMap<u64, ToolCall>,
     reason: Option<&str>,
-) -> std::result::Result<Message, Failure> {
+    usage: Option<Usage>,
+    emit: &mut dyn FnMut(Event),
+) -> std::result::Result<Reply, Failure> {
     check_stop(reason)?;
     message.tool_calls = calls
         .into_values()
@@ -299,9 +359,15 @@ fn finish(
             call
         })
         .collect();
-    let thinking = message.reasoning.is_some();
+    let thinking = message
+        .reasoning
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     validate(&message, thinking).map_err(Failure::validation)?;
-    Ok(message)
+    if let Some(u) = &usage {
+        emit(Event::Usage(u.clone()));
+    }
+    Ok(Reply { message, usage })
 }
 
 fn new_call(block: &Value) -> ToolCall {
@@ -319,7 +385,7 @@ fn new_call(block: &Value) -> ToolCall {
 pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
-) -> std::result::Result<Message, Failure> {
+) -> std::result::Result<Reply, Failure> {
     let mut message = Message::text(Role::Assistant, "");
     let mut calls = BTreeMap::new();
     for (index, block) in value["content"]
@@ -350,22 +416,140 @@ pub(super) fn parse(
             _ => {}
         }
     }
-    finish(message, calls, value["stop_reason"].as_str())
+    let usage = parse_usage(&value["usage"]);
+    finish(message, calls, value["stop_reason"].as_str(), usage, emit)
+}
+
+struct StreamState {
+    message: Message,
+    calls: BTreeMap<u64, ToolCall>,
+    stop: Option<String>,
+    thinking: bool,
+    preparing_tools: bool,
+    usage: Usage,
+}
+
+impl StreamState {
+    fn new() -> Self {
+        Self {
+            message: Message::text(Role::Assistant, ""),
+            calls: BTreeMap::new(),
+            stop: None,
+            thinking: false,
+            preparing_tools: false,
+            usage: Usage::default(),
+        }
+    }
+
+    fn process_event(
+        &mut self,
+        event: &str,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<bool, Failure> {
+        let value: Value = serde_json::from_str(event)
+            .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
+        match value["type"].as_str() {
+            Some("error") => {
+                // overloaded_error and api_error are worth another attempt.
+                let kind = value["error"]["type"].as_str().unwrap_or("error");
+                let reason = format!("Claude returned an in-stream {kind}");
+                return Err(if matches!(kind, "overloaded_error" | "api_error") {
+                    Failure::transient(reason)
+                } else {
+                    Failure::permanent(reason)
+                });
+            }
+            Some("message_start") => {
+                if let Some(u) = parse_usage(&value["message"]["usage"]) {
+                    self.usage.merge(u);
+                }
+            }
+            Some("content_block_start") => {
+                let index = value["index"].as_u64().unwrap_or_default();
+                let block = &value["content_block"];
+                match block["type"].as_str() {
+                    Some("tool_use") => {
+                        if index >= 128 {
+                            return Err(Failure::permanent("Too many tool calls"));
+                        }
+                        if !self.preparing_tools {
+                            self.preparing_tools = true;
+                            emit(Event::Activity(Activity::PreparingTools));
+                        }
+                        self.calls.insert(index, new_call(block));
+                    }
+                    Some("thinking" | "redacted_thinking") if !self.thinking => {
+                        self.thinking = true;
+                        emit(Event::Activity(Activity::Thinking));
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_delta") => {
+                let index = value["index"].as_u64().unwrap_or_default();
+                let delta = &value["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                            self.message.content.as_mut().unwrap().push_str(text);
+                            emit(Event::Delta(text.into()));
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = delta["thinking"].as_str() {
+                            self.message
+                                .reasoning
+                                .get_or_insert_with(String::new)
+                                .push_str(text);
+                            emit(Event::Reasoning(text.into()));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let (Some(call), Some(part)) =
+                            (self.calls.get_mut(&index), delta["partial_json"].as_str())
+                        {
+                            call.function.arguments.push_str(part);
+                        }
+                        if let Some(latest) = self.calls.values().next_back() {
+                            emit(Event::ToolProgress {
+                                name: latest.function.name.clone(),
+                                calls: self.calls.len(),
+                                bytes: self
+                                    .calls
+                                    .values()
+                                    .map(|c| c.function.arguments.len())
+                                    .sum(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_delta") => {
+                if let Some(reason) = value["delta"]["stop_reason"].as_str() {
+                    self.stop = Some(reason.into());
+                }
+                if let Some(u) = parse_usage(&value["usage"]) {
+                    self.usage.merge(u);
+                }
+            }
+            Some("message_stop") => return Ok(true),
+            _ => {}
+        }
+        Ok(false)
+    }
 }
 
 /// Consume a streaming Messages response.
 pub(super) async fn stream(
     response: reqwest::Response,
     emit: &mut dyn FnMut(Event),
-) -> std::result::Result<Message, Failure> {
+) -> std::result::Result<Reply, Failure> {
     let mut bytes_stream = response.bytes_stream();
     let mut decoder = SseDecoder::default();
-    let mut message = Message::text(Role::Assistant, "");
-    let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
-    let mut stop: Option<String> = None;
+    let mut state = StreamState::new();
     let mut received = 0usize;
-    let mut thinking = false;
-    let mut preparing_tools = false;
+    let mut stopped = false;
     while let Some(chunk) = bytes_stream.next().await {
         let bytes = chunk.map_err(|e| Failure::transient(e.without_url().to_string()))?;
         received += bytes.len();
@@ -376,88 +560,35 @@ pub(super) async fn stream(
             .push(&bytes)
             .map_err(|e| Failure::permanent(e.to_string()))?
         {
-            let value: Value = serde_json::from_str(&event)
-                .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
-            match value["type"].as_str() {
-                Some("error") => {
-                    // overloaded_error and api_error are worth another attempt.
-                    let kind = value["error"]["type"].as_str().unwrap_or("error");
-                    let reason = format!("Claude returned an in-stream {kind}");
-                    return Err(if matches!(kind, "overloaded_error" | "api_error") {
-                        Failure::transient(reason)
-                    } else {
-                        Failure::permanent(reason)
-                    });
-                }
-                Some("content_block_start") => {
-                    let index = value["index"].as_u64().unwrap_or_default();
-                    let block = &value["content_block"];
-                    match block["type"].as_str() {
-                        Some("tool_use") => {
-                            if index >= 128 {
-                                return Err(Failure::permanent("Too many tool calls"));
-                            }
-                            if !preparing_tools {
-                                preparing_tools = true;
-                                emit(Event::Activity(Activity::PreparingTools));
-                            }
-                            calls.insert(index, new_call(block));
-                        }
-                        Some("thinking" | "redacted_thinking") if !thinking => {
-                            thinking = true;
-                            emit(Event::Activity(Activity::Thinking));
-                        }
-                        _ => {}
-                    }
-                }
-                Some("content_block_delta") => {
-                    let index = value["index"].as_u64().unwrap_or_default();
-                    let delta = &value["delta"];
-                    match delta["type"].as_str() {
-                        Some("text_delta") => {
-                            if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
-                                message.content.as_mut().unwrap().push_str(text);
-                                emit(Event::Delta(text.into()));
-                            }
-                        }
-                        Some("thinking_delta") => {
-                            if let Some(text) = delta["thinking"].as_str() {
-                                message
-                                    .reasoning
-                                    .get_or_insert_with(String::new)
-                                    .push_str(text);
-                                emit(Event::Reasoning(text.into()));
-                            }
-                        }
-                        Some("input_json_delta") => {
-                            if let (Some(call), Some(part)) =
-                                (calls.get_mut(&index), delta["partial_json"].as_str())
-                            {
-                                call.function.arguments.push_str(part);
-                            }
-                            if let Some(latest) = calls.values().next_back() {
-                                emit(Event::ToolProgress {
-                                    name: latest.function.name.clone(),
-                                    calls: calls.len(),
-                                    bytes: calls.values().map(|c| c.function.arguments.len()).sum(),
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Some("message_delta") => {
-                    if let Some(reason) = value["delta"]["stop_reason"].as_str() {
-                        stop = Some(reason.into());
-                    }
-                }
-                Some("message_stop") => return finish(message, calls, stop.as_deref()),
-                _ => {}
+            if state.process_event(&event, emit)? {
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+    }
+    if !stopped {
+        for event in decoder
+            .finish()
+            .map_err(|e| Failure::permanent(e.to_string()))?
+        {
+            if state.process_event(&event, emit)? {
+                stopped = true;
+                break;
             }
         }
     }
-    if stop.is_some() {
-        finish(message, calls, stop.as_deref())
+    let usage = (!state.usage.is_empty()).then_some(state.usage);
+    if stopped || state.stop.is_some() {
+        finish(
+            state.message,
+            state.calls,
+            state.stop.as_deref(),
+            usage,
+            emit,
+        )
     } else {
         Err(Failure::transient(
             "Connection ended before the generation completed",
@@ -481,11 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn maps_history_tools_and_oauth_identity() {
+    fn maps_history_tools_oauth_and_rolling_history_cache_breakpoint() {
         let profile = Profile {
             model: "claude-sonnet-4-5".into(),
             ..Default::default()
         };
+        let runtime = SessionRuntimeConfig::from(&profile);
         let mut assistant = Message::text(Role::Assistant, "");
         assistant.tool_calls = vec![call("call:1", r#"{"path":"a"}"#), call("call_2", "")];
         let messages = vec![
@@ -494,16 +626,24 @@ mod tests {
             assistant,
             Message::tool("call:1", "one".into()),
             Message::tool("call_2", "two".into()),
+            Message::text(
+                Role::User,
+                "[Builder runtime context, not a user request] dynamic notes",
+            ),
             Message::text(Role::System, "late note"),
         ];
         let tools = vec![
             json!({"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object"}}}),
         ];
-        let body = encode(&profile, &messages, &tools, &options(), true)
+        let body = encode(&runtime, &messages, &tools, &options(), true)
             .unwrap()
             .body;
         assert_eq!(body["system"][0]["text"], OAUTH_IDENTITY);
         assert_eq!(body["system"][1]["text"], "policy");
+        assert_eq!(
+            body["system"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire.len(), 3);
         assert_eq!(wire[1]["content"][0]["id"], "call_1");
@@ -511,9 +651,17 @@ mod tests {
         let results = wire[2]["content"].as_array().unwrap();
         assert_eq!(results[0]["tool_use_id"], "call_1");
         assert_eq!(results[1]["tool_use_id"], "call_2");
-        assert_eq!(results[2]["type"], "text");
+        // Rolling breakpoint lands on the last stable block (tool_result call_2),
+        // NOT on the trailing ephemeral runtime context or late <system> note!
+        assert_eq!(results[1]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(results[2].get("cache_control").is_none());
+        assert!(results[3].get("cache_control").is_none());
         assert_eq!(body["tools"][0]["input_schema"], json!({"type":"object"}));
-        let plain = encode(&profile, &messages, &[], &options(), false)
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        let plain = encode(&runtime, &messages, &[], &options(), false)
             .unwrap()
             .body;
         assert_eq!(plain["system"][0]["text"], "policy");
@@ -557,13 +705,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_tool_use_and_limits() {
-        let value = json!({"stop_reason":"tool_use","content":[
-            {"type":"text","text":"ok"},
-            {"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"a"}}]});
-        let message = parse(&value, &mut |_| {}).unwrap();
-        assert_eq!(message.content.as_deref(), Some("ok"));
-        assert_eq!(message.tool_calls[0].function.arguments, r#"{"path":"a"}"#);
+    fn parses_tool_use_usage_and_limits() {
+        let value = json!({
+            "stop_reason":"tool_use",
+            "usage":{"input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":50,"output_tokens":25},
+            "content":[
+                {"type":"text","text":"ok"},
+                {"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"a"}}
+            ]
+        });
+        let reply = parse(&value, &mut |_| {}).unwrap();
+        assert_eq!(reply.message.content.as_deref(), Some("ok"));
+        assert_eq!(
+            reply.message.tool_calls[0].function.arguments,
+            r#"{"path":"a"}"#
+        );
+        let usage = reply.usage.expect("usage parsed");
+        assert_eq!(usage.prompt_tokens, Some(950));
+        assert_eq!(usage.cached_tokens, Some(800));
+        assert_eq!(usage.cache_creation_tokens, Some(50));
+        assert_eq!(usage.completion_tokens, Some(25));
+
         let limit = json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"x"}]});
         assert!(parse(&limit, &mut |_| {}).unwrap_err().output_limit);
     }

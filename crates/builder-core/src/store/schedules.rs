@@ -47,6 +47,11 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
 pub struct SchedulerGuard {
     _file: File,
 }
+impl Drop for SchedulerGuard {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._file);
+    }
+}
 impl Store {
     pub fn scheduler_lock(&self) -> Result<SchedulerGuard> {
         let file = private_lock_options().open(self.home.join("scheduler.lock"))?;

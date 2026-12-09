@@ -14,8 +14,29 @@ use builder_remote_protocol::{
 };
 use futures_util::SinkExt;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HostLimits {
+    /// Gateway-to-host ping interval. Every frame from the host, including
+    /// the pong, counts as proof of life.
+    pub(super) heartbeat: Duration,
+    /// A host silent for this long is gone even if TCP has not noticed: the
+    /// connection is dropped, the host shows as offline, and its pending
+    /// requests fail at once instead of waiting out their timeouts. Hosts
+    /// also ping after 15 s of silence, so a healthy link is never this quiet.
+    pub(super) silence: Duration,
+    /// A host that stops reading would otherwise block this task, and with it
+    /// the connection slot, until TCP gives up minutes later.
+    pub(super) write: Duration,
+}
+
+pub(super) const HOST_LIMITS: HostLimits = HostLimits {
+    heartbeat: Duration::from_secs(20),
+    silence: Duration::from_secs(60),
+    write: Duration::from_secs(15),
+};
 
 pub(super) async fn connect_host(
     State(shared): State<Arc<Shared>>,
@@ -65,7 +86,10 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
         device_id: device_id.clone(),
         device_token: authenticated.new_token,
     };
-    if send_json(&mut socket, &ready).await.is_err() {
+    if send_json(&mut socket, &ready, shared.host_limits.write)
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -81,20 +105,25 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
         });
     }
     fail_other_generations(&shared, &generation);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    let limits = shared.host_limits;
+    let mut heartbeat = tokio::time::interval(limits.heartbeat);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
+    let mut last_frame = Instant::now();
 
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(last_frame + limits.silence) => break,
             _ = heartbeat.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                let ping = Message::Ping(Vec::new().into());
+                if send_message(&mut socket, ping, limits.write).await.is_err() { break; }
             }
             request = requests.recv() => {
                 let Some(request) = request else { break };
-                if send_json(&mut socket, &request).await.is_err() { break; }
+                if send_json(&mut socket, &request, limits.write).await.is_err() { break; }
             }
             incoming = socket.recv() => {
+                last_frame = Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) if text.len() <= MAX_WIRE_MESSAGE => {
                         match serde_json::from_str::<HostMessage>(&text) {
@@ -115,7 +144,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
                         }
                     }
                     Some(Ok(Message::Ping(value))) => {
-                        if socket.send(Message::Pong(value)).await.is_err() { break; }
+                        if send_message(&mut socket, Message::Pong(value), limits.write).await.is_err() { break; }
                     }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(_)) => {}
@@ -141,23 +170,35 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
 }
 
 async fn send_error(socket: &mut WebSocket, message: &str) {
+    let deadline = HOST_LIMITS.write;
     let _ = send_json(
         socket,
         &GatewayMessage::Error {
             message: message.into(),
         },
+        deadline,
     )
     .await;
-    let _ = socket.close().await;
+    let _ = tokio::time::timeout(deadline, socket.close()).await;
 }
 
-async fn send_json(socket: &mut WebSocket, message: &GatewayMessage) -> Result<()> {
+async fn send_json(
+    socket: &mut WebSocket,
+    message: &GatewayMessage,
+    deadline: Duration,
+) -> Result<()> {
     let text = serde_json::to_string(message)?;
     ensure!(
         text.len() <= MAX_WIRE_MESSAGE,
         "Gateway message exceeds the wire limit"
     );
-    socket.send(Message::Text(text.into())).await?;
+    send_message(socket, Message::Text(text.into()), deadline).await
+}
+
+async fn send_message(socket: &mut WebSocket, message: Message, deadline: Duration) -> Result<()> {
+    tokio::time::timeout(deadline, socket.send(message))
+        .await
+        .map_err(|_| anyhow::anyhow!("host did not accept data in time"))??;
     Ok(())
 }
 

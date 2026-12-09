@@ -6,11 +6,13 @@ use builder_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    path::Path,
     process::Command,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-fn definition(home: &std::path::Path) -> Definition {
+fn definition(home: &Path) -> Definition {
     Definition {
         name: "Scheduled inspection".into(),
         prompt: "Read the project and report its status".into(),
@@ -21,7 +23,8 @@ fn definition(home: &std::path::Path) -> Definition {
         timeout_seconds: 30,
     }
 }
-fn cli(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+
+fn cli(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_builder"))
         .arg("--home")
         .arg(home)
@@ -31,6 +34,45 @@ fn cli(home: &std::path::Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+
+/// Run one in-process scheduler pass (`once = true`) on an isolated test `home`.
+///
+/// On Unix, parallel tests in this binary spawn child processes (`Command::spawn`
+/// / `sh -c`) while sibling tests hold `SchedulerGuard`'s `flock(2)` lock.
+/// Because `O_CLOEXEC` only closes inherited descriptors at `execve()` (not
+/// `fork()`), a child mid-`fork`..`execve` can briefly keep the previous open
+/// file description alive for a few milliseconds after `serve()` returns, causing
+/// an immediate back-to-back `serve()` on the same isolated `TempDir` to hit a
+/// transient `"already running"` `EWOULDBLOCK` at `scheduler_lock()` before any
+/// work is claimed. Retrying only that startup contention error for a bounded
+/// window eliminates the parallel `fork`/`flock` race without masking real bugs.
+async fn serve_once(home: &Path) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match builder::scheduler::serve(home, home, true).await {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if format!("{error:#}")
+                    .contains("A Builder scheduler is already running for this home")
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Wait briefly for any sibling test's `fork()`..`execve()` window to release an
+/// inherited `O_CLOEXEC` `scheduler.lock` descriptor before asserting idle state.
+async fn assert_scheduler_idle(store: &Store) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while store.scheduler_running().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!store.scheduler_running().unwrap());
+}
+
 #[test]
 fn shell_and_slash_commands_share_validation_and_preserve_prompt() {
     use builder::scheduler::commands::{ScheduleCommand, parse_slash};
@@ -154,20 +196,20 @@ async fn runner_uses_saved_profile_workspace_instruction_and_fresh_sessions() {
         store
             .schedule_enqueue(&schedule.id, builder::scheduler::now())
             .unwrap();
-        builder::scheduler::serve(home.path(), home.path(), true)
-            .await
-            .unwrap();
+        serve_once(home.path()).await.unwrap();
     }
     let runs = store.schedule_runs(&schedule.id, 10).unwrap();
     assert_eq!(runs.len(), 2);
     assert!(runs.iter().all(|r| r.status == RunStatus::Unverified));
     assert_ne!(runs[0].session_id, runs[1].session_id);
-    let seen = requests.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    let serialized = seen[0].to_string();
-    assert!(serialized.contains("Use the project conventions."));
-    assert!(serialized.contains("Read the project and report its status"));
-    assert!(!store.scheduler_running().unwrap());
+    {
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let serialized = seen[0].to_string();
+        assert!(serialized.contains("Use the project conventions."));
+        assert!(serialized.contains("Read the project and report its status"));
+    }
+    assert_scheduler_idle(&store).await;
     server.abort();
 }
 #[tokio::test]
@@ -181,9 +223,7 @@ async fn unattended_readonly_never_executes_mutation_and_pauses_blocked_job() {
     store
         .schedule_enqueue(&schedule.id, builder::scheduler::now())
         .unwrap();
-    builder::scheduler::serve(home.path(), home.path(), true)
-        .await
-        .unwrap();
+    serve_once(home.path()).await.unwrap();
     assert!(!home.path().join("should-not-exist.txt").exists());
     assert_eq!(
         store.schedule_runs(&schedule.id, 10).unwrap()[0].status,
@@ -210,9 +250,7 @@ async fn nonzero_shell_exit_cannot_be_reported_as_schedule_success() {
     store
         .schedule_enqueue(&schedule.id, builder::scheduler::now())
         .unwrap();
-    builder::scheduler::serve(home.path(), home.path(), true)
-        .await
-        .unwrap();
+    serve_once(home.path()).await.unwrap();
     let runs = store.schedule_runs(&schedule.id, 10).unwrap();
     assert_eq!(runs[0].status, RunStatus::Failed);
     assert_eq!(
@@ -237,16 +275,12 @@ async fn configuration_failure_is_durable_and_does_not_poison_other_jobs() {
     let b = store
         .schedule_create(&definition(home.path()), 2000)
         .unwrap();
-    builder::scheduler::serve(home.path(), home.path(), true)
-        .await
-        .unwrap();
+    serve_once(home.path()).await.unwrap();
     assert_eq!(
         store.schedule_runs(&a.id, 10).unwrap()[0].status,
         RunStatus::Failed
     );
-    builder::scheduler::serve(home.path(), home.path(), true)
-        .await
-        .unwrap();
+    serve_once(home.path()).await.unwrap();
     assert_eq!(
         store.schedule_runs(&b.id, 10).unwrap()[0].status,
         RunStatus::Unverified
@@ -259,7 +293,7 @@ fn service_templates_escape_arguments_without_executing_or_installing() {
     let home = tempfile::tempdir().unwrap();
     let systemd = render(
         ServiceFormat::Systemd,
-        std::path::Path::new("/opt/My App/$builder%/builder"),
+        Path::new("/opt/My App/$builder%/builder"),
         Some(home.path()),
         home.path(),
     )
@@ -267,7 +301,7 @@ fn service_templates_escape_arguments_without_executing_or_installing() {
     assert!(systemd.contains("\"/opt/My App/$$builder%%/builder\""));
     let launchd = render(
         ServiceFormat::Launchd,
-        std::path::Path::new("/opt/a&b/builder"),
+        Path::new("/opt/a&b/builder"),
         None,
         home.path(),
     )
@@ -285,7 +319,7 @@ async fn deadline_cancels_generation_and_pauses_without_replaying() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|| async {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             Json(json!({"choices":[]}))
         }),
     );
@@ -306,20 +340,15 @@ async fn deadline_cancels_generation_and_pauses_without_replaying() {
     store
         .schedule_enqueue(&schedule.id, builder::scheduler::now())
         .unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        builder::scheduler::serve(home.path(), home.path(), true),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), serve_once(home.path()))
+        .await
+        .unwrap()
+        .unwrap();
     let runs = store.schedule_runs(&schedule.id, 10).unwrap();
     assert_eq!(runs[0].status, RunStatus::Failed);
     assert!(runs[0].detail.as_ref().unwrap().contains("deadline"));
     assert!(runs[0].session_id.is_some());
-    builder::scheduler::serve(home.path(), home.path(), true)
-        .await
-        .unwrap();
+    serve_once(home.path()).await.unwrap();
     assert_eq!(store.schedule_runs(&schedule.id, 10).unwrap().len(), 1);
     server.abort();
 }
@@ -331,7 +360,7 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|| async {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             Json(json!({"choices":[]}))
         }),
     );
@@ -359,13 +388,13 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let runs = store.schedule_runs(&schedule.id, 10).unwrap();
             if runs[0].session_id.is_some() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -377,7 +406,7 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
             .unwrap()
             .success()
     );
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
         .unwrap()
         .unwrap();
@@ -390,6 +419,6 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
         store.schedule_get(&schedule.id).unwrap().state,
         ScheduleState::Paused
     ));
-    assert!(!store.scheduler_running().unwrap());
+    assert_scheduler_idle(&store).await;
     server.abort();
 }

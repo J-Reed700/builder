@@ -171,6 +171,21 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
 }
 
 #[test]
+fn input_adapter_does_not_depend_on_provider_http_or_storage() {
+    assert_boundaries(
+        &root().join("src/input"),
+        &[
+            &["builder_provider"],
+            &["reqwest"],
+            &["rusqlite"],
+            &["builder_core", "store"],
+            &["axum"],
+            &["builder_gateway"],
+        ],
+    );
+}
+
+#[test]
 fn workspace_dependencies_follow_the_inward_rule() {
     for entry in fs::read_dir(root().join("crates")).unwrap() {
         let manifest_path = entry.unwrap().path().join("Cargo.toml");

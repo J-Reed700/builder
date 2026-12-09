@@ -1,0 +1,575 @@
+//! Interactive session-control commands: `/profile`, `/plan`, `/escalate`, and `/status`.
+//!
+//! Extracted from `interactive::run` so session state transitions, profile
+//! switching, macro-phase routing, and status rendering stay orthogonal and
+//! easy to test independently of the terminal event loop.
+
+use super::{
+    maintenance::{MemoryTask, configured_index_update_mode},
+    overrides::{prewarm_gate_if_needed, split_args},
+    permissions::PermissionPolicy,
+};
+use anyhow::{Context, Result, bail, ensure};
+use builder::{
+    agent::{
+        Agent, ApprovalMode, MacroPhaseRouter, RouteTransition, estimate_history_tokens, pending,
+    },
+    input::model::format_context_compact,
+    ui,
+};
+use builder_core::{
+    config::{Api, Config, OverrideAction, Profile, ProfileOverrides},
+    store::Store,
+};
+use builder_provider::Endpoint;
+use std::path::PathBuf;
+
+/// Mutable interactive session control state shared across commands and turns.
+pub(super) struct SessionState {
+    pub(super) profile_name: String,
+    pub(super) home: PathBuf,
+    pub(super) config_home: PathBuf,
+    pub(super) config: Config,
+    pub(super) base_profile: Profile,
+    pub(super) overrides: ProfileOverrides,
+    pub(super) router: MacroPhaseRouter,
+    pub(super) permissions: PermissionPolicy,
+    pub(super) plan_mode: bool,
+}
+
+impl SessionState {
+    pub(super) fn new(
+        profile_name: String,
+        home: PathBuf,
+        config_home: PathBuf,
+        config: Config,
+        base_profile: Profile,
+        overrides: ProfileOverrides,
+    ) -> Self {
+        let router = MacroPhaseRouter::new(
+            profile_name.clone(),
+            base_profile.clone(),
+            config.profiles.clone(),
+        );
+        let permissions = PermissionPolicy::from_config(&config.permissions);
+        Self {
+            profile_name,
+            home,
+            config_home,
+            config,
+            base_profile,
+            overrides,
+            router,
+            permissions,
+            plan_mode: false,
+        }
+    }
+
+    pub(super) fn refresh_config_from_disk(&mut self) {
+        if let Ok(latest) = Config::load(&self.config_home) {
+            self.router.refresh_profiles(latest.profiles.clone());
+            self.config = latest;
+        }
+    }
+
+    /// Sync router & profile state if an automated macro-phase transition
+    /// switched the active profile or model during a run.
+    pub(super) fn sync_after_run(&mut self, agent: &Agent<Endpoint>, store: &mut Store) {
+        let active_name = self.router.active_profile_name().to_owned();
+        if active_name != self.profile_name {
+            self.profile_name = active_name.clone();
+            if let Some(profile) = self.config.profiles.get(&active_name) {
+                self.base_profile = profile.clone();
+            }
+            if !self.overrides.is_empty() {
+                self.overrides.clear();
+                let _ = store.save_session_overrides(&agent.session, &self.overrides);
+            }
+        }
+    }
+}
+
+/// Handle `/profile [name]`: list profiles or switch active profile mid-session
+/// without losing conversation history, session ID, or working reads.
+pub(super) async fn handle_profile_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+) -> Result<()> {
+    let args = split_args(arg_str)?;
+    state.refresh_config_from_disk();
+    if args.is_empty() {
+        print_profile_list(state, agent);
+        return Ok(());
+    }
+    ensure!(args.len() == 1, "Usage: /profile [name]");
+    let target_name = &args[0];
+    let target_profile = state
+        .config
+        .profiles
+        .get(target_name)
+        .cloned()
+        .with_context(|| {
+            let names: Vec<&str> = state.config.profiles.keys().map(String::as_str).collect();
+            format!(
+                "Unknown profile '{target_name}'. Available profiles: {}",
+                names.join(", ")
+            )
+        })?;
+    target_profile.validate()?;
+    ensure!(
+        target_profile.supports_chat(),
+        "Profile '{target_name}' does not support chat (embedding/reranking only)"
+    );
+
+    let previous_name = state.profile_name.clone();
+    let fit = agent.reconfigure_endpoint(target_profile.clone()).await?;
+    state.profile_name = target_name.clone();
+    state.base_profile = target_profile;
+    if !state.overrides.is_empty() {
+        state.overrides.clear();
+        store.save_session_overrides(&agent.session, &state.overrides)?;
+    }
+    state
+        .router
+        .sync_external_profile_switch(state.profile_name.clone(), agent.profile.clone());
+
+    let api_label = api_name(agent.profile.api);
+    let fitted_note = if fit.is_some() {
+        " (server-fitted)"
+    } else {
+        ""
+    };
+    if previous_name == state.profile_name {
+        println!(
+            "\n  Profile: {} ({api_label} · {} · {} ctx{fitted_note} · {} max output) · conversation preserved\n",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
+            ui::panel::count(agent.profile.context_tokens),
+            ui::panel::count(agent.profile.max_output_tokens),
+        );
+    } else {
+        println!(
+            "\n  Switched profile: {} → {} ({api_label} · {} · {} ctx{fitted_note} · {} max output) · conversation preserved\n",
+            ui::safe(&previous_name),
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
+            ui::panel::count(agent.profile.context_tokens),
+            ui::panel::count(agent.profile.max_output_tokens),
+        );
+    }
+    Ok(())
+}
+
+fn print_profile_list(state: &SessionState, agent: &Agent<Endpoint>) {
+    println!();
+    for (name, profile) in &state.config.profiles {
+        let mut badges = Vec::new();
+        if name == &state.profile_name {
+            badges.push("active");
+        }
+        if name == &state.config.default_profile {
+            badges.push("default");
+        }
+        if !profile.supports_chat() {
+            badges.push("non-chat");
+        }
+        let marker = if name == &state.profile_name {
+            "*"
+        } else {
+            " "
+        };
+        let badge_text = if badges.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", badges.join(", "))
+        };
+        let shown_model = if name == &state.profile_name {
+            agent.profile.model.as_str()
+        } else {
+            profile.model.as_str()
+        };
+        println!(
+            "  {marker} {:<16} {} · {}{badge_text}",
+            ui::safe(name),
+            api_name(profile.api),
+            ui::safe(shown_model),
+        );
+    }
+    println!("\n  Usage: /profile <name>\n");
+}
+
+/// Handle `/plan [on|off|execute|status]`: interactive planning mode with
+/// mechanical write/execute blocking and seamless macro-phase handoff.
+pub(super) async fn handle_plan_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+) -> Result<()> {
+    let args = split_args(arg_str)?;
+    ensure!(args.len() <= 1, "Usage: /plan [on|off|execute|status]");
+    let next_enabled = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => !state.plan_mode,
+        Some("on") => true,
+        Some("off" | "execute") => false,
+        Some("status") => {
+            println!(
+                "Plan mode is {} (active: {} · {}).",
+                if state.plan_mode { "ON" } else { "OFF" },
+                ui::safe(&state.profile_name),
+                ui::safe(&agent.profile.model),
+            );
+            return Ok(());
+        }
+        Some(other) => {
+            bail!("Unknown /plan argument '{other}'. Usage: /plan [on|off|execute|status]")
+        }
+    };
+
+    state.refresh_config_from_disk();
+    let transition = state.router.set_plan_mode(next_enabled)?;
+    state.plan_mode = next_enabled;
+
+    if let Some(transition) = &transition {
+        apply_interactive_transition(agent, store, state, transition).await?;
+    }
+
+    if state.plan_mode {
+        println!(
+            "\n  Plan mode ON — writes and shell execution are blocked until /plan off ({} · {}).\n",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
+        );
+    } else {
+        println!(
+            "\n  Plan mode OFF — implementation mode active; edits and commands enabled ({} · {}).\n",
+            ui::safe(&state.profile_name),
+            ui::safe(&agent.profile.model),
+        );
+    }
+    Ok(())
+}
+
+/// Handle `/escalate [profile]`: explicitly switch to `routing.reviewer` (or a
+/// named profile) with zero local VRAM swaps when crossing profiles.
+pub(super) async fn handle_escalate_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+) -> Result<()> {
+    let args = split_args(arg_str)?;
+    ensure!(args.len() <= 1, "Usage: /escalate [profile]");
+    state.refresh_config_from_disk();
+    let explicit_profile = args.first().map(String::as_str);
+    let transition = state.router.escalate(explicit_profile)?;
+    apply_interactive_transition(agent, store, state, &transition).await?;
+    let swap_note = if transition.local_vram_swap {
+        "1 local VRAM swap"
+    } else {
+        "0 local VRAM swaps"
+    };
+    println!(
+        "\n  Escalated to reviewer: {} · {} ({swap_note}) · conversation preserved\n",
+        ui::safe(&state.profile_name),
+        ui::safe(&agent.profile.model),
+    );
+    Ok(())
+}
+
+async fn apply_interactive_transition(
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+    transition: &RouteTransition,
+) -> Result<()> {
+    if transition.local_vram_swap {
+        let gate = agent.provider.gate_status().await;
+        prewarm_gate_if_needed(&agent.provider, gate.as_ref(), &transition.to_model).await?;
+        let _ = agent
+            .reconfigure_endpoint(transition.target_profile.clone())
+            .await?;
+    } else {
+        // Cross-profile switch (e.g. local → cloud): 0 local VRAM swaps.
+        let _ = agent
+            .reconfigure_endpoint(transition.target_profile.clone())
+            .await?;
+        state.profile_name = transition.to_profile.clone();
+        if let Some(profile) = state.config.profiles.get(&transition.to_profile) {
+            state.base_profile = profile.clone();
+        }
+        if !state.overrides.is_empty() {
+            state.overrides.clear();
+            store.save_session_overrides(&agent.session, &state.overrides)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn print_status_panel(
+    agent: &Agent<Endpoint>,
+    store: &Store,
+    state: &SessionState,
+    memory_task: Option<&MemoryTask>,
+) -> Result<()> {
+    let messages = store.messages(&agent.session)?;
+    let gate_status = agent.provider.gate_status().await;
+    let index_status = builder::code_index::status(store, &agent.workspace)?;
+    let coverage = builder::code_index::coverage(
+        store,
+        &agent.workspace,
+        agent.memory.as_ref().map(|memory| memory.embeddings()),
+    )?;
+    let query_summary = builder::code_index::query_summary(store, &agent.workspace)?;
+    let update_mode = memory_task.map_or_else(
+        || configured_index_update_mode(&agent.profile),
+        MemoryTask::index_update_description,
+    );
+    let memory_status = memory_task
+        .and_then(MemoryTask::memory_status)
+        .unwrap_or_else(|| {
+            if agent.memory.is_some() {
+                "enabled; worker idle or paused".into()
+            } else {
+                "disabled".into()
+            }
+        });
+    let used = estimate_history_tokens(&messages, &agent.profile);
+    let limit = agent.profile.context_tokens;
+    let percent = used.saturating_mul(100) / limit.max(1);
+    let pipeline = &agent.profile.pipeline;
+    let mut rows = vec![
+        ui::panel::section("Context"),
+        ui::panel::field("Messages", ui::panel::count(messages.len())),
+        ui::panel::field(
+            "History",
+            format!(
+                "{} of {} tokens  {}  {percent}%",
+                ui::panel::count(used),
+                ui::panel::count(limit),
+                ui::panel::meter(percent, 12)
+            ),
+        ),
+        ui::panel::field(
+            "Reserved",
+            format!(
+                "{} output tokens; tool schemas are counted separately",
+                ui::panel::count(agent.profile.max_output_tokens)
+            ),
+        ),
+        ui::panel::field(
+            "Compaction",
+            if agent.profile.auto_compact {
+                format!(
+                    "automatic at {}% · originals retained",
+                    agent.profile.compact_at_percent
+                )
+            } else {
+                "off · /compact summarizes on request".into()
+            },
+        ),
+        ui::panel::field(
+            "State",
+            if pending(&messages) {
+                "paused; send a follow-up, /retry, /cancel, or /rewind"
+            } else {
+                "ready"
+            },
+        ),
+        ui::panel::section("Session"),
+        ui::panel::field(
+            "Profile",
+            if state.overrides.get("model").is_some() {
+                format!(
+                    "{} · {} (override; config: {})",
+                    ui::safe(&state.profile_name),
+                    ui::safe(&agent.profile.model),
+                    ui::safe(&state.base_profile.model),
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    ui::safe(&state.profile_name),
+                    ui::safe(&agent.profile.model)
+                )
+            },
+        ),
+        ui::panel::field(
+            "Approval",
+            match agent.approval {
+                ApprovalMode::Ask => "approve changes",
+                ApprovalMode::ReadOnly => "read only",
+                ApprovalMode::Trust => "auto · all tools approved",
+            },
+        ),
+        ui::panel::field(
+            "Rounds per run",
+            agent
+                .max_rounds
+                .map_or("until done".to_owned(), |rounds| rounds.to_string()),
+        ),
+        ui::panel::field("Workspace", ui::short_path(agent.workspace.root())),
+        ui::panel::field("Storage", ui::short_path(&state.home)),
+    ];
+    if state.plan_mode {
+        rows.push(ui::panel::field(
+            "Mode",
+            "plan (writes & shell blocked; /plan off to execute)",
+        ));
+    }
+    if state.router.is_configured() {
+        rows.push(ui::panel::field(
+            "Routing",
+            format!(
+                "phase: {} · {} local swap{} · {} cloud switch{}",
+                state.router.phase(),
+                state.router.local_swaps(),
+                if state.router.local_swaps() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                state.router.cloud_switches(),
+                if state.router.cloud_switches() == 1 {
+                    ""
+                } else {
+                    "es"
+                },
+            ),
+        ));
+    }
+    if let Some(session_allows) = state.permissions.session_summary() {
+        rows.push(ui::panel::field(
+            "Session allows",
+            ui::safe(&session_allows),
+        ));
+    }
+    if !state.overrides.is_empty() {
+        let list: Vec<String> = state
+            .overrides
+            .iter()
+            .map(|(k, action)| match action {
+                OverrideAction::Set(v) => format!("{k}={v}"),
+                OverrideAction::Unset => format!("{k}=unset"),
+            })
+            .collect();
+        rows.push(ui::panel::field("Overrides", ui::safe(&list.join(", "))));
+    }
+    if let Some(gate) = &gate_status
+        && (!gate.switcher_models.is_empty() || gate.active_model.is_some())
+    {
+        let mut parts = Vec::new();
+        if let Some(active) = &gate.active_model {
+            parts.push(format!("active: {}", ui::safe(active)));
+        }
+        if let Some(target) = &gate.switching_to {
+            parts.push(format!("switching -> {}", ui::safe(target)));
+        }
+        if !gate.switcher_models.is_empty() {
+            parts.push(format!("{} switchable", gate.switcher_models.len()));
+        }
+        if let Some(slots) = gate.total_slots {
+            parts.push(format!("{slots} slot{}", if slots == 1 { "" } else { "s" }));
+        }
+        if let Some(ctx) = gate.per_slot_context {
+            parts.push(format_context_compact(ctx));
+        }
+        rows.push(ui::panel::field("llama-gate", parts.join(" · ")));
+        if !gate.switcher_models.is_empty() && agent.profile.idle_timeout_secs < 240 {
+            rows.push(ui::panel::field(
+                "Timeout tip",
+                format!(
+                    "idle_timeout_secs={}s (< 240s); /set idle_timeout_secs=300 avoids cold-swap timeouts",
+                    agent.profile.idle_timeout_secs
+                ),
+            ));
+        }
+    }
+    rows.push(ui::panel::section("Code index"));
+    match index_status {
+        None => rows.push(ui::panel::field("Build", "not built yet")),
+        Some(status) => {
+            rows.push(ui::panel::field(
+                "Build",
+                format!(
+                    "generation {} · {} files · {} chunks{}",
+                    status.generation,
+                    ui::panel::count(status.files),
+                    ui::panel::count(status.chunks),
+                    coverage
+                        .map(|(indexed, total)| format!(" · semantic {indexed}/{total}"))
+                        .unwrap_or_default()
+                ),
+            ));
+            rows.push(ui::panel::field(
+                "State",
+                format!(
+                    "{} · {} skipped · refreshed {}",
+                    ui::safe(&status.status),
+                    status.skipped,
+                    ui::safe(&status.completed_at)
+                ),
+            ));
+            rows.push(ui::panel::field("Updates", ui::safe(&update_mode)));
+            rows.push(ui::panel::field(
+                "Queries",
+                format!(
+                    "{} · {} abstained · {} stale suppressed · {}ms average",
+                    query_summary.queries,
+                    query_summary.abstentions,
+                    query_summary.stale_suppressions,
+                    query_summary.average_elapsed_ms
+                ),
+            ));
+        }
+    }
+    rows.extend([
+        ui::panel::section("Memory"),
+        ui::panel::field("Status", ui::safe(&memory_status)),
+        ui::panel::section("Guards"),
+        ui::panel::field(
+            "Progress",
+            format!(
+                "focus after {} tool calls; tool-free conclusion at {}; full context preserved",
+                pipeline.progress_check_calls,
+                pipeline.max_no_progress_calls()
+            ),
+        ),
+        ui::panel::field(
+            "Failures",
+            format!(
+                "recovery guidance after {} consecutive failures",
+                pipeline.failure_check_calls
+            ),
+        ),
+        ui::panel::field(
+            "Tool limits",
+            format!(
+                "{} per response; {} completed identical shell calls",
+                pipeline.tool_calls_per_response, pipeline.identical_shell_calls
+            ),
+        ),
+    ]);
+    println!(
+        "\n{}",
+        ui::panel::render(
+            "Status",
+            &format!(
+                "session {}",
+                agent.session.chars().take(8).collect::<String>()
+            ),
+            &rows,
+            ui::panel::width()
+        )
+    );
+    Ok(())
+}
+
+fn api_name(api: Api) -> &'static str {
+    match api {
+        Api::OpenAi => "openai",
+        Api::Anthropic => "anthropic",
+    }
+}

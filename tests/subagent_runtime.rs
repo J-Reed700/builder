@@ -189,6 +189,7 @@ impl Fixture {
 
     fn agent(&self, profile: Profile, provider: Router) -> Agent<Router> {
         Agent {
+            extensions: None,
             provider,
             memory: None,
             profile,
@@ -469,6 +470,7 @@ fn crowded(f: &Fixture) -> Profile {
     }
     Profile {
         context_tokens: 24576,
+        max_output_tokens: 4096,
         ..Profile::default()
     }
 }
