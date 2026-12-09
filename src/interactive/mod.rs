@@ -338,6 +338,7 @@ pub(crate) async fn run(
                 match store.clear(&agent.session) {
                     Ok(archived) => {
                         state.router.reset_for_new_conversation();
+                        state.permissions.clear_session_grants();
                         if !plain {
                             use crossterm::{
                                 cursor, execute,
