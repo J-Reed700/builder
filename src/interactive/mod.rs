@@ -15,7 +15,7 @@ use self::{
     overrides::{handle_model_command, handle_set_command},
     session_commands::{
         SessionState, handle_escalate_command, handle_plan_command, handle_profile_command,
-        print_status_panel,
+        handle_rewind_command, handle_undo_command, print_status_panel,
     },
 };
 use crate::commands;
@@ -310,15 +310,13 @@ pub(crate) async fn run(
             }
             command if command == "/rewind" || command.starts_with("/rewind ") => {
                 stop_memory_task(&mut memory_task).await;
-                if let Err(error) =
-                    compaction::handle_rewind_command(command, agent, store, &mut editor)
-                {
+                if let Err(error) = handle_rewind_command(command, agent, store, &mut editor) {
                     report(&error);
                 }
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
                 stop_memory_task(&mut memory_task).await;
-                if let Err(error) = compaction::handle_undo_command(command, agent, store) {
+                if let Err(error) = handle_undo_command(command, agent, store) {
                     report(&error);
                 }
             }
