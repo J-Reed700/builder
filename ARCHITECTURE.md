@@ -261,7 +261,7 @@ Provider `OutputLimit` is a typed generation failure. `OutputAllowance` (`agent/
 
 ### Bounded source inspection and frontier tools
 
-Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is listed in `trusted_workspaces` (`builder-tools::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch) and `PostToolUse` (appending compact verification feedback) with scrubbed environments and bounded timeouts (`builder-tools::hooks`). A hooks file that fails to load blocks every call.
+Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is trusted (`builder_core::config::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch) and `PostToolUse` (appending compact verification feedback) with scrubbed environments and bounded timeouts (`builder-tools::hooks`). A hooks file that fails to load blocks every call.
 
 Failed exact-text edits report the match count and keep the file unchanged. When the first nonblank old line has one whitespace-trimmed candidate, the error includes up to eight current source lines (2 KiB) as a diagnostic anchor. This is not fuzzy replacement: only a subsequent unique exact-text request can change the file. Line-number prefixes are omitted from this excerpt to avoid confusing them with source indentation. Edits with identical old/new text are rejected; writes of identical existing contents return UNCHANGED without a backup or write. Neither resets the investigation streak.
 
@@ -725,15 +725,28 @@ values cannot be copied into it. `Config::add_profile` is the single place a
 profile is created (it refuses an existing name), for `config add` and any
 other creator.
 
-Trust is one function, `builder_tools::trust::is_trusted`, asked about the
-canonical workspace root against `trusted_workspaces`, which exists only in the
-user's config (a project file that carries the key is rejected like any other
-key outside its allow-list). It gates `.builder/hooks.toml`, `.builder/mcp.json`
-and the three project settings files alike, and `trust::untrusted_notice` is the
-one notice that names whichever of them an untrusted workspace has. `main.rs`
-loads the user config, decides trust from it, loads the project files only if
-trusted (`config::load_project`), then opens the stack. A file in an untrusted
-workspace is not read at all.
+Trust is one module, `builder_core::config::trust`. `trust_state` answers for
+the canonical workspace root against `trusted_workspaces`, which exists only in
+the user's config (a project file that carries the key is rejected like any
+other key outside its allow-list). An entry is a plain path (trust by path) or
+`{ path, fingerprint }` (`TrustedWorkspace`); a pinned entry is trusted only
+while `fingerprint` (SHA-256 over the sorted relative-path and
+content-or-absence pairs of the gated files) still matches, otherwise the state
+is `Changed`. `gated_files` is the one list of those files (`PROJECT_FILES`
+plus `.builder/hooks.toml` and `.builder/mcp.json`); the gate, the fingerprint,
+the notice and the review all read it. `Workspace::open` asks `trust_state` for
+hooks and MCP, `commands::config::open_stack` for the project settings, and
+`trust::untrusted_notice` is the one notice, which names the ignored files and
+`builder trust`. `Config::change_trust` is the only writer of the list, through
+`Config::update`, and `commands::trust::apply` is its only caller: `builder
+trust`, `builder untrust`, `/trust` and the interactive start prompt all go
+through it. Only an interactive start (`Cli::is_interactive`) reaches
+`commands::trust::offer`, which reviews the untrusted text (hooks, MCP servers,
+setting keys; sanitized, redacted, bounded) and, on `t`, grants trust for the
+fingerprint it was shown, so a file swapped during the prompt is not trusted.
+`main.rs` then loads the user config, decides trust from it, loads the project
+files only if trusted (`config::load_project`), and opens the stack. A file in
+an untrusted workspace is not read at all.
 
 A project file is parsed into `ProjectConfig`, whose fields are the whole
 allow-list and which rejects every other key with `deny_unknown_fields`: choose

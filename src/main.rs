@@ -74,6 +74,23 @@ async fn app(cli: Cli) -> Result<()> {
         commands::config::run(command, &cli, &mut config, &mut baseline, &config_home)?;
         return Ok(());
     }
+    if let Some(Command::Trust { path } | Command::Untrust { path }) = &cli.command {
+        let change = if matches!(cli.command, Some(Command::Trust { .. })) {
+            config::TrustChange::Grant { reviewed: None }
+        } else {
+            config::TrustChange::Revoke
+        };
+        let workspace = path.as_deref().unwrap_or(&cli.workspace);
+        let said = commands::trust::apply(
+            &mut config,
+            Some(&mut baseline),
+            &config_home,
+            workspace,
+            change,
+        )?;
+        println!("{said}");
+        return Ok(());
+    }
     if let Some(Command::Daemon { once, service }) = &cli.command {
         ensure!(
             !cli.auto && matches!(cli.approval, cli::Approval::Ask),
@@ -145,6 +162,11 @@ async fn app(cli: Cli) -> Result<()> {
         .as_ref()
         .map(|s| s.workspace.as_path())
         .unwrap_or(&cli.workspace);
+    let interactive = cli.is_interactive();
+    if interactive && io::stdin().is_terminal() {
+        // The one place Builder asks about trust; everything else only reports.
+        commands::trust::offer(&mut config, &mut baseline, &config_home, workspace_dir)?;
+    }
     // The user's config decides whether this workspace is trusted; a trusted
     // workspace's project settings join the stack, an untrusted one's are
     // ignored (and `Workspace::notices` says so below).
@@ -251,6 +273,12 @@ async fn app(cli: Cli) -> Result<()> {
             ModelPick::Cancelled => return Ok(()),
         }
     }
+    if interactive {
+        ensure!(
+            io::stdin().is_terminal(),
+            "Interactive mode requires a terminal. Use builder run - for piped input."
+        );
+    }
     let workspace = Workspace::open(
         workspace_dir,
         &config.trusted_workspaces,
@@ -289,13 +317,6 @@ async fn app(cli: Cli) -> Result<()> {
     let _guard = store.lock(&session)?;
     if !session_overrides.is_empty() {
         store.save_session_overrides(&session, &session_overrides)?;
-    }
-    let interactive = !matches!(cli.command, Some(Command::Run { .. }));
-    if interactive {
-        ensure!(
-            io::stdin().is_terminal(),
-            "Interactive mode requires a terminal. Use builder run - for piped input."
-        );
     }
     let max_rounds = cli.max_rounds.map(usize::from);
     let extensions = match builder::mcp_bridge::ExtensionRuntime::load(

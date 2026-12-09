@@ -39,6 +39,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/set", "Override profile, sampling, or pipeline settings"),
     ("/schedule", "Persistent automations and execution history"),
     ("/memory", "Local memory settings and model setup"),
+    (
+        "/trust",
+        "Trust this workspace's hooks, MCP servers and settings",
+    ),
     ("/history", "Show the saved conversation"),
     ("/todo", "Show the agent's current todo list"),
     ("/retry", "Continue an unfinished turn"),

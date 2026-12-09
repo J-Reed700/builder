@@ -61,6 +61,10 @@ pub fn help(width: usize) -> String {
             "Schedule tasks; list, pause, resume, and inspect runs",
         ),
         panel::field("/memory", "Local memory settings and model setup"),
+        panel::field(
+            "/trust",
+            "Trust this workspace's own hooks, MCP servers and settings from the next start",
+        ),
         panel::section("Session"),
         panel::field("/help", "This list"),
         panel::field("/exit", "Save and leave"),
