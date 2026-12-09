@@ -919,3 +919,33 @@ async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit
             .is_err()
     );
 }
+
+#[test]
+fn a_child_workspace_enforces_the_permission_rules_of_its_parent() {
+    use builder_core::config::PermissionsConfig;
+    use builder_tools::permission_rules::Verdict;
+    let parent_dir = tempfile::tempdir().unwrap();
+    let child_dir = tempfile::tempdir().unwrap();
+    let parent = Workspace::new(parent_dir.path())
+        .unwrap()
+        .with_permissions(&PermissionsConfig {
+            deny_shell_prefixes: vec!["rm".into()],
+            ..Default::default()
+        });
+    let denied = Action::Shell {
+        command: "nice rm x".into(),
+        timeout_secs: None,
+    };
+    assert!(matches!(
+        parent.permissions().verdict(&denied),
+        Verdict::Deny(_)
+    ));
+    let child = parent.child_at(child_dir.path()).unwrap();
+    assert!(matches!(
+        child.permissions().verdict(&denied),
+        Verdict::Deny(_)
+    ));
+    // A workspace opened without rules has none.
+    let plain = Workspace::new(child_dir.path()).unwrap();
+    assert_eq!(plain.permissions().verdict(&denied), Verdict::Pass);
+}

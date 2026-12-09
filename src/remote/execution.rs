@@ -462,7 +462,8 @@ async fn drive(
             &config.trusted_workspaces,
             &shared.options.config_home,
             &config.sandbox,
-        )?,
+        )?
+        .with_permissions(&config.permissions),
         session: session.clone(),
         approval,
     };

@@ -100,7 +100,8 @@ async fn execute(
         &config.trusted_workspaces,
         config_home,
         &config.sandbox,
-    )?;
+    )?
+    .with_permissions(&config.permissions);
     let mut system = format!(
         "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
         workspace.root().display()
