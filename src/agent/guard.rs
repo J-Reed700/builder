@@ -142,10 +142,7 @@ pub(super) fn step_focus(
             }
         }
         focus.edit_failed = outcome == Some(&ToolOutcome::Failed)
-            && matches!(
-                Action::from_call(call),
-                Ok(Action::WriteFile { .. } | Action::EditFile { .. } | Action::MultiEdit { .. })
-            );
+            && Action::from_call(call).is_ok_and(|action| action.is_file_mutation());
         focus.calls += 1;
     }
     focus
@@ -177,15 +174,9 @@ fn fresh_inspection_evidence(
         return None;
     }
     let action = Action::from_call(call).ok()?;
-    if !matches!(
-        action,
-        Action::ListFiles { .. }
-            | Action::ReadFile { .. }
-            | Action::ReadSkill { .. }
-            | Action::Search { .. }
-            | Action::CodeSearch { .. }
-            | Action::Subagent { .. }
-    ) {
+    if !(action.is_inspection()
+        || matches!(action, Action::CodeSearch { .. } | Action::Subagent { .. }))
+    {
         return None;
     }
     Some((

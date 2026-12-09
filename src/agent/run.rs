@@ -9,8 +9,8 @@ use super::progress::{
 };
 use super::routing::{RoundSignal, RouteTransition, TransitionReason, has_implementation_activity};
 use super::{
-    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL,
-    RunOptions, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, MIN_PROBED_CONTEXT, RunOptions,
+    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -22,7 +22,7 @@ use builder_core::{
     todo::List as TodoList,
 };
 use builder_provider::{Event, OutputLimit, Provider};
-use builder_tools::{Action, Risk};
+use builder_tools::Action;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -344,7 +344,6 @@ async fn run_loop<P: Provider>(
                     message,
                     &definitions,
                     &round_plan,
-                    plan_mode,
                     remaining,
                     budget_end,
                     &mut state,
@@ -666,7 +665,6 @@ fn handle_model_response<P: Provider>(
     message: Message,
     definitions: &[Value],
     round_plan: &RoundPlan,
-    plan_mode: bool,
     remaining: Option<usize>,
     budget_end: BudgetEnd,
     state: &mut LoopState,
@@ -743,7 +741,6 @@ fn handle_model_response<P: Provider>(
                 definitions,
                 round_plan.focus_meta.as_ref(),
                 round_plan.restrict_discovery,
-                plan_mode,
             )
             .map(|reason| (call.clone(), reason))
         })
@@ -828,32 +825,14 @@ fn handle_model_response<P: Provider>(
     Ok(ResponseOutcome::Committed)
 }
 
-fn is_plan_blocked_call(call: &ToolCall) -> bool {
-    match Action::from_call(call) {
-        Ok(action) => matches!(action.risk(), Risk::Write | Risk::Execute),
-        Err(_) => {
-            builder_tools::mcp::is_mcp_tool_name(&call.function.name)
-                || matches!(
-                    call.function.name.as_str(),
-                    "write_file"
-                        | "edit_file"
-                        | "multi_edit"
-                        | "apply_patch"
-                        | "shell"
-                        | "shell_bg"
-                        | "shell_stop"
-                        | "memory_forget"
-                )
-        }
-    }
-}
-
+/// Why a call to a tool that is known but not offered this round is not run.
+/// Plan mode is not decided here: [`Agent::execute`] refuses a write or
+/// execute call, whatever its source, at the one point where it would run.
 fn disallowed_tool_reason(
     call: &ToolCall,
     definitions: &[Value],
     focus: Option<&FocusMeta>,
     restrict_discovery: bool,
-    plan_mode: bool,
 ) -> Option<String> {
     let name = call.function.name.as_str();
     let known = definitions
@@ -864,19 +843,20 @@ fn disallowed_tool_reason(
             "NOT RUN: {name} is not available for this step. Use one of the tools you were given; the step's instructions say which are paused and why."
         ));
     }
-    if plan_mode && is_plan_blocked_call(call) {
-        return Some(PLAN_MODE_REFUSAL.to_owned());
-    }
     if let Some(focus) = focus {
         let reads = focus.stage == FocusStage::Read || focus.edit_failed;
-        if !(focus.stage.offers(name) || (reads && name == "read_file")) {
+        // A call that does not decode fails with its own error when it runs.
+        if let Ok(action) = Action::from_call(call)
+            && !(focus.stage.offers(&action)
+                || (reads && matches!(action, Action::ReadFile { .. })))
+        {
             let reads_note = if reads {
                 " (read_file is also allowed for targeted ranges)"
             } else {
                 ""
             };
             return Some(format!(
-                "NOT RUN: {name} is paused during edit focus for todo item {} of {} ({}). Make the change with edit_file, multi_edit, or write_file, update the plan with todo_write, or run builds/tests with shell{reads_note}.",
+                "NOT RUN: {name} is paused during edit focus for todo item {} of {} ({}). Make the change with edit_file, multi_edit, apply_patch or write_file, update the plan with todo_write, or run builds/tests with shell{reads_note}.",
                 focus.step.0, focus.step.1, focus.item
             ));
         }

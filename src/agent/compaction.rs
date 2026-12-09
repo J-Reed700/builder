@@ -428,13 +428,10 @@ fn edit_inventory(
         let Ok(action) = Action::from_call(call) else {
             continue;
         };
-        let path = match action {
-            Action::EditFile { path, .. }
-            | Action::MultiEdit { path, .. }
-            | Action::WriteFile { path, .. } => path,
-            _ => continue,
+        let Some(path) = action.target_path().filter(|_| action.is_file_mutation()) else {
+            continue;
         };
-        if !seen.insert(path.clone()) {
+        if !seen.insert(path.to_owned()) {
             continue;
         }
         let entry = serde_json::json!({
@@ -487,10 +484,7 @@ fn working_edits(
             continue;
         }
         let Some(call) = calls.get(id) else { continue };
-        if !matches!(
-            Action::from_call(call),
-            Ok(Action::EditFile { .. } | Action::MultiEdit { .. } | Action::WriteFile { .. })
-        ) {
+        if !Action::from_call(call).is_ok_and(|action| action.is_file_mutation()) {
             continue;
         }
         let mut request = Message::text(

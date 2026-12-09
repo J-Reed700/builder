@@ -224,11 +224,12 @@ fn a_decoded_action_serializes_back_to_the_tool_call_shape() {
 }
 
 #[test]
-fn only_workspace_reads_count_as_inspection() {
+fn only_reads_of_the_workspace_and_skills_count_as_inspection() {
     for (name, arguments) in [
         ("list_files", json!({})),
         ("read_file", json!({"path":"a.rs"})),
         ("search", json!({"query":"q"})),
+        ("read_skill", json!({"name":"deploy"})),
     ] {
         assert!(action(name, arguments).is_inspection(), "{name}");
     }
@@ -242,6 +243,32 @@ fn only_workspace_reads_count_as_inspection() {
         ("research", json!({"request":{"operation":"status"}})),
     ] {
         assert!(!action(name, arguments).is_inspection(), "{name}");
+    }
+}
+
+#[test]
+fn every_edit_tool_is_a_file_mutation_and_nothing_else_is() {
+    for (name, arguments) in [
+        ("write_file", json!({"path":"a","content":"b"})),
+        ("edit_file", json!({"path":"a","old":"b","new":"c"})),
+        (
+            "multi_edit",
+            json!({"path":"a","edits":[{"old":"b","new":"c"}]}),
+        ),
+        ("apply_patch", json!({"path":"a","patch":"--- a\n+++ a\n"})),
+    ] {
+        let action = action(name, arguments);
+        assert!(action.is_file_mutation(), "{name}");
+        assert!(action.target_path().is_some(), "{name}");
+    }
+    for (name, arguments) in [
+        ("read_file", json!({"path":"a.rs"})),
+        ("shell", json!({"command":"ls"})),
+        ("shell_bg", json!({"command":"ls"})),
+        ("memory_forget", json!({"key":"k","expected_revision":1})),
+        ("todo_write", json!({"todos":[]})),
+    ] {
+        assert!(!action(name, arguments).is_file_mutation(), "{name}");
     }
 }
 
@@ -501,7 +528,7 @@ fn read_skill_and_mcp_tools_decode_with_expected_risk_and_names() {
     assert_eq!(skill.risk(), Risk::Read);
     assert_eq!(skill.tool_name(), "read_skill");
     assert_eq!(skill.description(), "skill · deploy");
-    assert!(!skill.is_inspection());
+    assert!(skill.is_inspection());
 
     let companion = action(
         "read_skill",

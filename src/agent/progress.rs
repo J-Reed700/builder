@@ -229,13 +229,23 @@ pub(super) enum FocusStage {
 }
 
 impl FocusStage {
-    /// Shell stays at both stages: a build or test run must never wait on an
-    /// edit, however long the step has gone.
-    pub(super) fn offers(self, tool: &str) -> bool {
-        matches!(
-            tool,
-            "write_file" | "edit_file" | "multi_edit" | "shell" | builder_core::todo::TOOL
-        ) || (self == Self::Read && tool == "read_file")
+    /// Every file-editing tool and the plan stay at both stages, and so does
+    /// the shell family: a build or test run must never wait on an edit,
+    /// however long the step has gone, and a background run is useless
+    /// without `shell_logs` to read it and `shell_stop` to end it. Reads,
+    /// search and subagents are what the focus pauses; `read_file` stays
+    /// only at the first stage.
+    pub(super) fn offers(self, action: &Action) -> bool {
+        action.is_file_mutation()
+            || matches!(
+                action,
+                Action::Shell { .. }
+                    | Action::ShellBg { .. }
+                    | Action::ShellLogs { .. }
+                    | Action::ShellStop { .. }
+                    | Action::TodoWrite { .. }
+            )
+            || (self == Self::Read && matches!(action, Action::ReadFile { .. }))
     }
 }
 
@@ -262,7 +272,7 @@ pub(super) fn edit_focus(focus: &Focus<'_>) -> String {
     text.push_str(match (focus.stage, focus.edit_failed) {
         (FocusStage::Edit, true) => " Only edits, todo_write and shell are available until a file changes, except that your last edit failed: read_file is back for this response so you can get the exact current text. Read only the range that edit needs, then retry it. Shell is for builds and tests, not for reading or searching files.",
         (FocusStage::Edit, false) => " Only edits, todo_write and shell are available until a file changes. Make the next real change for this item now from the text already in context; when it lands, every tool returns. Shell is for builds and tests, not for reading or searching files.",
-        (FocusStage::Read, _) => " Search and subagents are paused until a file changes. Make the next real change for this item now with edit_file, multi_edit or write_file. read_file remains only for the exact current text an edit needs: read the smallest range, then edit. Shell stays for builds and tests, not for reading or searching files.",
+        (FocusStage::Read, _) => " Search and subagents are paused until a file changes. Make the next real change for this item now with edit_file, multi_edit, apply_patch or write_file. read_file remains only for the exact current text an edit needs: read the smallest range, then edit. Shell stays for builds and tests, not for reading or searching files.",
     });
     text.push_str(" Never make a placeholder or unrelated edit to get tools back. If this item needs no file change, mark it completed with todo_write and start the next one. If the plan is wrong or the user changed direction, rewrite it with todo_write. If you are blocked, answer without a tool call and tell the user the concrete blocker.");
     text

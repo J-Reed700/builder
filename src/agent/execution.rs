@@ -340,6 +340,13 @@ impl<P: Provider> Agent<P> {
         Ok(admitted)
     }
 
+    fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
+        match &self.extensions {
+            Some(extensions) => extensions.read_skill(name, file),
+            None => Err(anyhow::anyhow!("No skills are configured")),
+        }
+    }
+
     /// Run claimed side-effect-free calls together. Inspections use blocking
     /// threads; subagents share the model through a bounded number of slots.
     async fn execute_side_effect_free(
@@ -382,6 +389,7 @@ impl<P: Provider> Agent<P> {
                     }
                     Err(error) => Err(error.into()),
                 },
+                Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
                 Ok(action) => {
                     let workspace = self.workspace.clone();
                     let action = action.clone();
@@ -565,10 +573,7 @@ impl<P: Provider> Agent<P> {
                 };
                 self.workspace.execute_gated(&shell).await
             }
-            Action::ReadSkill { name, file } => match &self.extensions {
-                Some(extensions) => extensions.read_skill(name, file.as_deref()),
-                None => Err(anyhow::anyhow!("No skills are configured")),
-            },
+            Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
             Action::McpTool { name, arguments } => match &self.extensions {
                 Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
                 None => Err(anyhow::anyhow!("No MCP servers are configured")),
