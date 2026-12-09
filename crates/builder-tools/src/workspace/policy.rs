@@ -3,6 +3,10 @@
 //! Prevents unapproved `Risk::Read` (and accidental indexing/search/list)
 //! access to `.env` files, private keys, and credential files while still
 //! allowing safe template files like `.env.example` or public `*.pub` keys.
+//!
+//! This guards the file tools only. A `shell` command runs with the user's
+//! permissions and can still `cat` any of these files; only the optional
+//! sandbox (`sandbox.rs`) hides credential directories from commands.
 
 use std::path::Path;
 
@@ -36,15 +40,25 @@ const SENSITIVE_EXACT_NAMES: &[&str] = &[
     "vault.json",
     "master.key",
     "credentials.yml.enc",
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    "id_dsa",
-    "id_xmss",
+    ".envrc",
+    ".vault-token",
+    // Terraform state holds every resource attribute, secrets included.
+    "terraform.tfstate",
+    "terraform.tfstate.backup",
 ];
 
-const SENSITIVE_EXTENSIONS: &[&str] =
-    &["pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "kdbx"];
+/// OpenSSH private-key file name prefixes: `id_rsa`, `id_ed25519_sk`,
+/// `id_rsa_github`, and so on (public `.pub` halves are allowed earlier). A
+/// name that continues past the prefix with a dotted extension is a source
+/// file or note about keys (`id_ed25519.rs`), except for backup copies.
+const SSH_KEY_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss"];
+
+const SENSITIVE_EXTENSIONS: &[&str] = &[
+    "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "kdbx", "gpg",
+];
+
+/// Extensions that mark a copy of a private key (`id_rsa.bak`).
+const BACKUP_EXTENSIONS: &[&str] = &["bak", "old", "orig", "backup"];
 
 /// Returns `true` if `relative` points to a protected secret or credential file
 /// that should be blocked from normal workspace reads, listings, and searches.
@@ -57,10 +71,19 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
         return false;
     }
 
-    // Protect `.aws/credentials`, `.aws/config`? Keep `.aws/credentials` blocked;
-    // protect `.ssh/*` except public keys, `known_hosts`, and `config`.
+    // Protect `.aws/credentials` and its SSO token cache, `.docker/config.json`
+    // (registry auth), `.kube/config` (cluster tokens), `.config/gh/hosts.yml`
+    // (GitHub tokens), `.cargo/credentials*` (registry tokens) and `.ssh/*`
+    // except public keys, `known_hosts`, and `config`.
     for pair in components.windows(2) {
-        if pair[0] == ".aws" && pair[1] == "credentials" {
+        if matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            (".aws", "credentials" | "config" | "sso")
+                | (".docker", "config.json")
+                | (".kube", "config")
+                | ("gh", "hosts.yml")
+                | (".cargo", "credentials" | "credentials.toml")
+        ) {
             return true;
         }
         if pair[0] == ".ssh" {
@@ -106,11 +129,30 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
         return true;
     }
 
-    // `id_rsa.*`, `id_ed25519.*`, etc. (`.pub` already allowed above).
-    if file_name.starts_with("id_rsa.")
-        || file_name.starts_with("id_ed25519.")
-        || file_name.starts_with("id_ecdsa.")
-        || file_name.starts_with("id_dsa.")
+    // `id_rsa`, `id_ed25519_sk`, `id_rsa_github`, ... (`.pub` allowed above).
+    if SSH_KEY_PREFIXES
+        .iter()
+        .filter_map(|prefix| file_name.strip_prefix(prefix))
+        .any(|rest| {
+            !rest.contains('.')
+                || rest
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| BACKUP_EXTENSIONS.contains(&ext))
+        })
+    {
+        return true;
+    }
+
+    // `.envrc.local` and friends: direnv files that export credentials.
+    if file_name.starts_with(".envrc.") {
+        return true;
+    }
+
+    // Extensionless key files such as `deploy_key` or `signing_key`, and
+    // Terraform variable files, which routinely carry credentials.
+    if file_name.ends_with("_key")
+        || file_name.ends_with(".tfvars")
+        || file_name.ends_with(".tfvars.json")
     {
         return true;
     }
@@ -147,6 +189,30 @@ mod tests {
             "secrets.yaml",
             ".aws/credentials",
             ".ssh/my_key",
+            "id_rsa_github",
+            "keys/id_ed25519_sk",
+            "id_ecdsa_sk",
+            "deploy_key",
+            "keys/signing_key",
+            "client.key",
+            ".envrc",
+            "app/.envrc",
+            ".docker/config.json",
+            "home/.kube/config",
+            "prod.tfvars",
+            "terraform.tfvars",
+            "infra/terraform.tfvars.json",
+            "id_rsa.bak",
+            "terraform.tfstate",
+            "infra/terraform.tfstate.backup",
+            ".envrc.local",
+            ".vault-token",
+            "home/.config/gh/hosts.yml",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".aws/config",
+            ".aws/sso/cache/token.json",
+            "secret.gpg",
         ] {
             assert!(
                 is_sensitive_path(Path::new(blocked)),
@@ -163,10 +229,25 @@ mod tests {
             "example.env",
             "id_ed25519.pub",
             ".ssh/id_rsa.pub",
+            "id_rsa_github.pub",
+            "id_ed25519_sk.pub",
+            "src/api_key.rs",
+            "docs/key_rotation.md",
+            ".docker/daemon.json",
+            "kube/config.yaml",
+            "main.tf",
+            "variables.tf",
             "src/main.rs",
             "src/key_handler.rs",
             "docs/env.md",
             "Cargo.toml",
+            "src/id_ed25519.rs",
+            "docs/id_rsa_notes.md",
+            "tests/id_ecdsa_verify.rs",
+            "src/id_rsa.rs",
+            ".config/gh/config.yml",
+            "docs/credentials.md",
+            ".cargo/config.toml",
         ] {
             assert!(
                 !is_sensitive_path(Path::new(allowed)),
