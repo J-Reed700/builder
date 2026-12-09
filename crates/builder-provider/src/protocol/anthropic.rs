@@ -1,7 +1,7 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
 //! Authenticates like pi and Claude Code: API keys as `x-api-key`, Claude
 //! Pro/Max OAuth tokens as a bearer token with the OAuth beta and identity.
-use super::{Options, Progress, Request, read_events, sensitive};
+use super::{Options, Progress, Request, in_stream_error, read_events, sensitive};
 use crate::{
     Activity, Event, OutputLimit,
     failure::Failure,
@@ -450,16 +450,7 @@ impl StreamState {
         let value: Value = serde_json::from_str(event)
             .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
         match value["type"].as_str() {
-            Some("error") => {
-                // overloaded_error and api_error are worth another attempt.
-                let kind = value["error"]["type"].as_str().unwrap_or("error");
-                let reason = format!("Claude returned an in-stream {kind}");
-                return Err(if matches!(kind, "overloaded_error" | "api_error") {
-                    Failure::transient(reason)
-                } else {
-                    Failure::permanent(reason)
-                });
-            }
+            Some("error") => return Err(in_stream_error("Claude", &value["error"])),
             Some("message_start") => {
                 if let Some(u) = parse_usage(&value["message"]["usage"]) {
                     self.usage.merge(u);

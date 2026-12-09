@@ -1,5 +1,5 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
-use super::{Options, Progress, Request, read_events, sensitive};
+use super::{Options, Progress, Request, in_stream_error, read_events, sensitive};
 use crate::{
     Activity, Event, OutputLimit,
     failure::Failure,
@@ -476,8 +476,8 @@ impl StreamAccumulator {
         }
         let value: Value = serde_json::from_str(event)
             .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
-        if value.get("error").is_some() {
-            return Err(Failure::transient("Endpoint returned an in-stream error"));
+        if let Some(error) = value.get("error") {
+            return Err(in_stream_error("Endpoint", error));
         }
         if let Some(u) = parse_usage_and_timings(&value) {
             self.usage.merge(u);
