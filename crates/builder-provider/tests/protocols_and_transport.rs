@@ -4,7 +4,7 @@ mod support;
 
 use builder_core::config::{Api, Profile, ReasoningEffort, Secret, ToolChoice, TransportOptions};
 use builder_core::protocol::{Message, Role};
-use builder_provider::{Endpoint, Event, Provider, discover_profile_models};
+use builder_provider::{Endpoint, Event, Provider, TransientFailure, discover_profile_models};
 use serde_json::{Value, json};
 use support::{CERT_A, CERT_B, Reply, Server};
 
@@ -520,4 +520,35 @@ async fn discovery_lists_what_each_chosen_profile_serves_and_falls_back_to_its_c
     );
     // Only the profiles passed in are asked: nothing else was contacted.
     assert!(discover_profile_models(&[]).await.models.is_empty());
+}
+
+#[tokio::test]
+async fn only_a_failure_another_attempt_could_cure_is_transient_once_attempts_run_out() {
+    for (status, transient) in [
+        (503u16, true),
+        (429, true),
+        (400, false),
+        (401, false),
+        (404, false),
+    ] {
+        let server = Server::start(move |_| Reply {
+            status,
+            content_type: "application/json",
+            body: r#"{"error":{"message":"no"}}"#.into(),
+        })
+        .await;
+        let mut profile = profile(Api::OpenAi, &server, "/v1", "m", "sk-test");
+        profile.max_attempts = 2;
+        let endpoint = Endpoint::new(profile).unwrap();
+        let error = endpoint
+            .complete(&[user("hi")], &[], &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.is::<TransientFailure>(),
+            transient,
+            "HTTP {status}: {error:#}"
+        );
+        assert!(error.to_string().contains(&status.to_string()), "{error:#}");
+    }
 }

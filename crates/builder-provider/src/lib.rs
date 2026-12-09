@@ -212,6 +212,21 @@ impl<P: Provider> DynProvider for P {
     }
 }
 
+/// The endpoint kept failing in a way another attempt could have cured (a
+/// timeout, a rate limit, a server error, a dropped stream) until the
+/// profile's `max_attempts` ran out. Another endpoint may still answer, which
+/// is what separates it from a rejection (a bad request, a refused key, an
+/// unknown model) that every endpoint would repeat. The message is the
+/// failure's own.
+#[derive(Debug)]
+pub struct TransientFailure(pub String);
+impl std::fmt::Display for TransientFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TransientFailure {}
+
 /// A response exhausted its generation budget. Partial output is never usable.
 #[derive(Debug)]
 pub struct OutputLimit;
