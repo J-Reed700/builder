@@ -21,7 +21,7 @@ use builder_core::{
     protocol::{Message, Role},
     store::Store,
 };
-use builder_provider::{Endpoint, Provider};
+use builder_provider::Provider;
 use builder_tools::Workspace;
 pub use compaction::{
     MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, MicroCompactStats,
@@ -215,9 +215,12 @@ impl<P: Provider> Agent<P> {
         Ok(())
     }
 
-    /// Switch the active profile mid-session while preserving conversation
-    /// history, session ID, and working reads. Delegates transport replacement
-    /// to [`Provider::switch_profile`].
+    /// Validate `profile` and make it the active one, keeping conversation
+    /// history, session ID, and working reads. This is the one way the profile
+    /// changes after start: a route transition, and the user's `/model`,
+    /// `/set`, `/effort`, `/profile` and `/settings`. The provider replaces
+    /// its transport only when the transport settings changed
+    /// ([`Provider::switch_profile`]).
     pub async fn switch_profile(&mut self, profile: Profile) -> Result<()> {
         profile.validate()?;
         self.provider.switch_profile(&profile).await?;
@@ -249,19 +252,6 @@ impl<P: Provider> Agent<P> {
             let _ = self.provider.switch_model(&transition.to_model).await?;
         }
         self.switch_profile(profile).await
-    }
-}
-
-impl Agent<Endpoint> {
-    /// Validate `profile` and update the existing [`Endpoint`] in place when
-    /// HTTP transport settings are unchanged (avoiding rebuilding
-    /// `reqwest::Client`), invalidating capability probes when the model or
-    /// transport changes.
-    pub async fn reconfigure_endpoint(&mut self, profile: Profile) -> Result<()> {
-        profile.validate()?;
-        self.provider.reconfigure_in_place(&profile).await?;
-        self.profile = profile;
-        Ok(())
     }
 }
 

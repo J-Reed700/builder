@@ -149,7 +149,7 @@ impl SessionState {
         let mut overrides = self.overrides.clone();
         overrides.reset_key("pipeline")?;
         let effective = effective_profile(&base_profile, &overrides, self.router.active_model())?;
-        agent.reconfigure_endpoint(effective).await?;
+        agent.switch_profile(effective).await?;
         self.base_profile = base_profile;
         self.overrides = overrides;
         store
@@ -203,7 +203,7 @@ impl SessionState {
                 &self.overrides,
                 self.router.active_model(),
             ) {
-                Ok(profile) => agent.reconfigure_endpoint(profile).await,
+                Ok(profile) => agent.switch_profile(profile).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = restored {
@@ -247,7 +247,7 @@ pub(super) async fn handle_profile_command(
     } else {
         target_profile.clone()
     };
-    agent.reconfigure_endpoint(applied).await?;
+    agent.switch_profile(applied).await?;
     let fit = agent.context_fit().await;
     if changes_trust_boundary(same_endpoint) {
         state.adopt_profile(store, &agent.session, target_name.clone(), target_profile);
@@ -936,7 +936,7 @@ mod tests {
             .sync_external_profile_switch("local".into(), local.clone());
         session.state.router.reset_for_new_conversation();
         session.state.base_profile = local.clone();
-        session.agent.reconfigure_endpoint(local).await.unwrap();
+        session.agent.switch_profile(local).await.unwrap();
         session
     }
 
@@ -1219,7 +1219,7 @@ mod tests {
             .apply_assignments(&["temperature=0.2".to_owned()])
             .unwrap();
         let effective = state.overrides.apply_to(&state.base_profile).unwrap();
-        agent.reconfigure_endpoint(effective).await.unwrap();
+        agent.switch_profile(effective).await.unwrap();
         grant_edits(&mut state);
 
         let proposal = state.router.propose_escalation(None).unwrap();
@@ -1353,7 +1353,7 @@ mod tests {
             .apply_assignments(&["temperature=0.2".to_owned()])
             .unwrap();
         let effective = state.overrides.apply_to(&state.base_profile).unwrap();
-        agent.reconfigure_endpoint(effective).await.unwrap();
+        agent.switch_profile(effective).await.unwrap();
         let switches = state.router.profile_switches();
 
         // Inside one run: to the reviewer's profile and back to the home one.

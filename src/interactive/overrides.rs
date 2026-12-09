@@ -394,7 +394,7 @@ async fn apply_model_selection(
         prewarm_gate_if_needed(&agent.provider, gate.as_ref(), chosen).await?;
     }
 
-    agent.reconfigure_endpoint(effective).await?;
+    agent.switch_profile(effective).await?;
     let fit = agent.context_fit().await;
     state.overrides = candidate;
 
@@ -451,7 +451,7 @@ async fn reset_model_override(
         return Ok(());
     }
     let effective = candidate.apply_to(&state.base_profile)?;
-    agent.reconfigure_endpoint(effective).await?;
+    agent.switch_profile(effective).await?;
     let fit = agent.context_fit().await;
     state.overrides = candidate;
     store.save_session_overrides(&agent.session, &state.overrides)?;
@@ -535,7 +535,7 @@ pub(super) async fn handle_set_command(
             })?;
             overrides.clear();
             let effective = effective_profile(base_profile, overrides, routed_model)?;
-            agent.reconfigure_endpoint(effective).await?;
+            agent.switch_profile(effective).await?;
             store.save_session_overrides(&agent.session, overrides)?;
             println!(
                 "Saved the session overrides for '{}' to config.toml and cleared them.",
@@ -664,7 +664,7 @@ async fn apply_override_candidate(
         routed_model
     };
     let effective = effective_profile(base_profile, &candidate, routed_model)?;
-    agent.reconfigure_endpoint(effective).await?;
+    agent.switch_profile(effective).await?;
     *overrides = candidate;
     store.save_session_overrides(&agent.session, overrides)?;
     Ok(())
