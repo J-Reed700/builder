@@ -488,8 +488,14 @@ fn registry_definitions_expose_new_tools_and_risks() {
     assert!(props.get("context_lines").is_some());
 
     // Verify sandbox policy and redact re-exports are ergonomic.
-    assert!(!SandboxPolicy::default().enabled);
-    assert!(SandboxPolicy::strict().enabled);
+    assert_eq!(
+        SandboxPolicy::default().mode,
+        builder_tools::sandbox::SandboxMode::Disabled
+    );
+    assert_eq!(
+        SandboxPolicy::strict().mode,
+        builder_tools::sandbox::SandboxMode::Enabled
+    );
     assert!(redact::contains_secret("AKIAIOSFODNN7EXAMPLE"));
     assert_eq!(
         Action::ShellBg {
