@@ -14,6 +14,10 @@ pub(crate) async fn run(
         cli.pipeline.is_empty(),
         "Save pipeline settings with config pipeline set before starting remote control"
     );
+    ensure!(
+        cli.set.is_empty() && cli.model.is_none() && cli.base_url.is_none() && !cli.pick_model,
+        "Transient --model, --base-url, --set, and --pick-model overrides do not apply to remote control."
+    );
     let public_origin = match command {
         Some(RemoteCommand::Connect { gateway, .. }) => gateway.clone(),
         None => origin

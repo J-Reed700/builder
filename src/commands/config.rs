@@ -4,7 +4,42 @@ use builder::ui;
 use builder_core::config::{self, Config, Profile};
 use std::path::Path;
 
-pub(crate) fn validate_transient_pipeline_scope(cli: &Cli) -> Result<()> {
+pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
+    if cli.pick_model {
+        ensure!(
+            matches!(
+                &cli.command,
+                None | Some(
+                    crate::cli::Command::Chat { .. }
+                        | crate::cli::Command::Run { .. }
+                        | crate::cli::Command::Resume { .. }
+                )
+            ),
+            "--pick-model only applies to chat, run, or resume sessions."
+        );
+    }
+    if !cli.set.is_empty()
+        || (!matches!(
+            &cli.command,
+            Some(crate::cli::Command::Config {
+                command: ConfigCommand::Add { .. }
+            })
+        ) && (cli.model.is_some() || cli.base_url.is_some()))
+    {
+        ensure!(
+            matches!(
+                &cli.command,
+                None | Some(
+                    crate::cli::Command::Chat { .. }
+                        | crate::cli::Command::Run { .. }
+                        | crate::cli::Command::Resume { .. }
+                        | crate::cli::Command::Doctor
+                        | crate::cli::Command::Models
+                )
+            ),
+            "Transient --model, --base-url, and --set overrides only apply to chat/run/resume or doctor/models."
+        );
+    }
     if cli.pipeline.is_empty() {
         return Ok(());
     }
@@ -232,3 +267,48 @@ fn disable_echo() -> bool {
 }
 #[cfg(not(unix))]
 fn enable_echo() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn transient_override_scope_rejects_unsupported_subcommands() {
+        for bad in [
+            vec!["builder", "--model", "qwen4", "config", "show"],
+            vec!["builder", "--set", "stream=false", "remote"],
+            vec!["builder", "--base-url", "http://127.0.0.1:1/v1", "sessions"],
+            vec!["builder", "--pick-model", "config", "show"],
+            vec!["builder", "--pick-model", "models"],
+            vec!["builder", "--pick-model", "doctor"],
+            vec!["builder", "--model", "qwen4", "config", "pipeline", "show"],
+        ] {
+            let cli = Cli::try_parse_from(bad.clone()).unwrap();
+            assert!(
+                validate_transient_override_scope(&cli).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        for good in [
+            vec!["builder", "--model", "qwen4", "models"],
+            vec!["builder", "--set", "stream=false", "doctor"],
+            vec!["builder", "--pick-model", "chat"],
+            vec![
+                "builder",
+                "--pipeline",
+                "enabled=false",
+                "config",
+                "pipeline",
+                "show",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(good.clone()).unwrap();
+            assert!(
+                validate_transient_override_scope(&cli).is_ok(),
+                "expected ok for {good:?}"
+            );
+        }
+    }
+}
