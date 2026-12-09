@@ -548,6 +548,7 @@ fn consolidation_deduplicates_decays_stale_notes_enforces_cap_and_preserves_pins
         max_active_notes: 4,
         ..ConsolidationPolicy::default()
     };
+    // Ten days on: past the 7-day stale-file TTL, which is what lets `stale_legacy` go.
     let report = consolidate_memories_at(
         &mut store,
         &workspace,
