@@ -4472,6 +4472,68 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
     assert_eq!(requests[3]["max_tokens"], 65_536);
 }
 
+#[tokio::test]
+async fn a_rejected_response_still_ends_the_response_so_the_next_one_may_grow() {
+    let plan = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"plan","type":"function",
+            "function":{"name":"research","arguments":json!({"request":{"operation":"plan","criteria":["done"]}}).to_string()}}]})
+        ),
+        finish("tool_calls")
+    );
+    let truncated = |text: &str| {
+        (
+            StatusCode::OK,
+            format!("{}{}", delta(json!({ "content": text })), finish("length")),
+        )
+    };
+    // With a plan active, a final answer without a finish record is rejected
+    // after it completed. Each rejection is a finished response.
+    let server = server(vec![
+        (StatusCode::OK, plan),
+        truncated("cut off 1"),
+        text_reply("unverified one"),
+        truncated("cut off 2"),
+        text_reply("unverified two"),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("rejected response", "local", home.path(), "system")
+        .unwrap();
+    let mut profile = server.profile.clone();
+    profile.context_tokens = 131_072;
+    profile.max_output_tokens = 4_096;
+    profile.pipeline.completion_retries = 1;
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(10),
+    };
+    agent.submit(&mut store, "answer").unwrap();
+    let error = agent
+        .run(&mut store, &mut |_| {}, &mut |_| false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("corrective rounds"),
+        "the second cut-off must be retried, not fail: {error:#}"
+    );
+    let requests = server.mock.requests.lock().unwrap();
+    let budgets: Vec<_> = requests
+        .iter()
+        .map(|request| request["max_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(budgets, [4_096, 4_096, 8_192, 8_192, 16_384]);
+}
+
 /// A streamed text reply followed by the usage chunk servers send last when
 /// asked with `stream_options.include_usage`.
 fn text_reply_with_usage(text: &str, prompt_tokens: usize) -> (StatusCode, String) {
