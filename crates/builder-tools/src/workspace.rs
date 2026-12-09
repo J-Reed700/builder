@@ -38,6 +38,8 @@ pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// Most files [`Workspace::files`] visits.
+const MAX_WALKED_FILES: usize = 20_000;
 const MAX_OUTPUT: usize = 32 * 1024;
 const WHOLE_FILE_LINES: usize = 200;
 const MAX_READ_LINES: usize = 500;
@@ -352,6 +354,8 @@ impl Workspace {
             .hidden(true)
             .require_git(false)
             .follow_links(false)
+            // Sorted entries make the file cap below keep the same files every run.
+            .sort_by_file_path(|a, b| a.cmp(b))
             .build()
         {
             let entry = entry?;
@@ -365,7 +369,7 @@ impl Workspace {
             if matcher.as_ref().is_none_or(|m| m.is_match(relative)) {
                 files.push(relative.to_path_buf());
             }
-            if files.len() >= 20_000 {
+            if files.len() >= MAX_WALKED_FILES {
                 break;
             }
         }
@@ -401,6 +405,8 @@ impl Workspace {
                 "Existing file exceeds 2 MiB; refusing an unbounded read or backup"
             );
         }
+        // Lock-free fast path: identical content needs neither the write lock
+        // (which creates `.builder/`) nor a prior read of the file.
         if path.exists() && std::fs::read(path)? == content.as_bytes() {
             self.remember(path, builder_core::memory::digest(content.as_bytes()));
             return Ok(format!(
@@ -424,13 +430,6 @@ impl Workspace {
             );
             let current = std::fs::read(path)?;
             let current_hash = builder_core::memory::digest(&current);
-            if current == content.as_bytes() {
-                self.remember(path, current_hash);
-                return Ok(format!(
-                    "UNCHANGED: {} already has the requested contents; no file was written",
-                    path.display()
-                ));
-            }
             ensure!(
                 expected.is_some_and(|hash| hash == current_hash),
                 "File changed since it was read (or has not been read in this workspace); refusing to overwrite newer contents. Read the current file and retry."
@@ -1183,4 +1182,25 @@ fn truncate(mut text: String, limit: usize) -> String {
         text.push_str(marker);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_cap_keeps_the_first_files_in_path_order() {
+        let temp = tempfile::tempdir().unwrap();
+        // Directory order is arbitrary on most filesystems, so a walk that is not
+        // sorted keeps an arbitrary subset of these.
+        let total = MAX_WALKED_FILES + 50;
+        for i in 0..total {
+            std::fs::write(temp.path().join(format!("f{i:05}.txt")), "").unwrap();
+        }
+        let files = Workspace::new(temp.path()).unwrap().files(None).unwrap();
+        let expected: Vec<PathBuf> = (0..MAX_WALKED_FILES)
+            .map(|i| PathBuf::from(format!("f{i:05}.txt")))
+            .collect();
+        assert_eq!(files, expected);
+    }
 }
