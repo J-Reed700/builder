@@ -157,14 +157,14 @@ pub(super) fn start_memory_task(
             };
             runtime.block_on(async move {
                 let setup = (|| -> Result<_> {
-                    let (extraction_profile, is_dedicated_profile) =
+                    let (extraction_profile, separate_endpoint) =
                         builder::memory::resolve_extraction_profile(&config, &profile)?;
                     let extraction_profile = extraction_profile.clone();
                     Ok((
                         builder::memory::MemoryRuntime::from_config(&config)?,
                         builder::memory::MemoryRuntime::extraction_provider(&extraction_profile)?,
                         extraction_profile,
-                        is_dedicated_profile,
+                        separate_endpoint,
                         Workspace::new(&workspace)?,
                         Store::open(&home)?,
                     ))
@@ -173,7 +173,7 @@ pub(super) fn start_memory_task(
                     memory,
                     provider,
                     extraction_profile,
-                    is_dedicated_profile,
+                    separate_endpoint,
                     workspace,
                     mut store,
                 ) = match setup {
@@ -210,7 +210,7 @@ pub(super) fn start_memory_task(
                             let guard = builder::memory::check_idle_extraction_guard(
                                 &provider,
                                 &extraction_profile,
-                                is_dedicated_profile,
+                                separate_endpoint,
                             )
                             .await;
                             let next_status = if guard.should_extract() {

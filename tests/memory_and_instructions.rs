@@ -717,12 +717,13 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
         .profiles
         .insert("claude".into(), cloud_profile.clone());
     config.memory.extraction_profile = Some("claude".into());
-    let (resolved, is_dedicated) = resolve_extraction_profile(&config, &single_profile).unwrap();
-    assert!(is_dedicated);
+    let (resolved, separate_endpoint) =
+        resolve_extraction_profile(&config, &single_profile).unwrap();
+    assert!(separate_endpoint);
     assert_eq!(resolved.model, "claude-sonnet-4-5");
     let cloud_ep = Endpoint::new(resolved.clone()).unwrap();
     assert!(
-        check_idle_extraction_guard(&cloud_ep, resolved, is_dedicated)
+        check_idle_extraction_guard(&cloud_ep, resolved, separate_endpoint)
             .await
             .should_extract()
     );
