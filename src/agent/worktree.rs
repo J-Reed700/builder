@@ -131,14 +131,8 @@ impl fmt::Display for ChangedFile {
     }
 }
 
-/// Outcome of cleanly applying an [`IsolatedWorktree`]'s changes to its parent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplyReport {
-    pub applied_files: Vec<ChangedFile>,
-}
-
 /// Pre- and post-apply checkpoint metadata recorded for one file applied from
-/// an isolated worktree into the parent workspace, enabling atomic `/undo`.
+/// an isolated worktree into the parent workspace, so `/undo` can revert it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeFileCheckpoint {
     pub path: String,
@@ -146,6 +140,21 @@ pub struct WorktreeFileCheckpoint {
     pub backup_path: Option<String>,
     pub before_sha256: Option<String>,
     pub after_sha256: Option<String>,
+}
+
+/// What [`IsolatedWorktree::apply_to_parent`] did, including when it stopped
+/// early. A failure never discards the files already applied or their undo
+/// records, so the caller can always report and checkpoint exactly what changed.
+#[derive(Debug, Default)]
+pub struct ApplyOutcome {
+    /// Files fully applied to the parent, in order.
+    pub applied: Vec<ChangedFile>,
+    /// One undo record per file in `applied`.
+    pub checkpoints: Vec<WorktreeFileCheckpoint>,
+    /// Why the apply stopped. When set, `applied` lists what happened first:
+    /// empty after a pre-flight refusal, a prefix of the changes after a
+    /// failure partway through.
+    pub error: Option<anyhow::Error>,
 }
 
 /// Factory and maintenance handle for isolated git worktrees in a repository.
@@ -388,48 +397,65 @@ impl IsolatedWorktree {
             let full = self.worktree_path.join(path);
             if full.is_file() {
                 let bytes = fs::read(&full).map_err(WorktreeError::Io)?;
-                combined.push_str(&format_untracked_file_diff(path, &bytes));
+                let mode = git_file_mode(&fs::metadata(&full).map_err(WorktreeError::Io)?);
+                combined.push_str(&format_untracked_file_diff(path, mode, &bytes));
             }
         }
 
         Ok(combined)
     }
 
-    /// Cleanly apply all changes captured in this worktree back to the parent
-    /// repository after verifying that neither parent `HEAD` nor any touched
-    /// parent file has drifted since worktree creation.
+    /// Apply all changes captured in this worktree back to the parent
+    /// repository through `workspace`, which must be the parent workspace.
     ///
-    /// Drift validation completes across *all* touched files before any parent
-    /// file is modified, so a drift refusal leaves the parent workspace 100%
-    /// untouched.
-    pub fn apply_to_parent(&self) -> Result<ApplyReport> {
-        self.apply_to_parent_inner(None).map(|(report, _)| report)
-    }
-
-    /// Like [`Self::apply_to_parent`], additionally capturing pre-apply backups
-    /// and SHA-256 checkpoints inside `workspace` for every touched file within
-    /// `workspace.root()` so `/undo` and `/rewind` can cleanly revert them.
-    pub fn apply_to_parent_with_checkpoints(
-        &self,
-        workspace: &builder_tools::Workspace,
-    ) -> Result<(ApplyReport, Vec<WorktreeFileCheckpoint>)> {
-        self.apply_to_parent_inner(Some(workspace))
-    }
-
-    fn apply_to_parent_inner(
-        &self,
-        backup_workspace: Option<&builder_tools::Workspace>,
-    ) -> Result<(ApplyReport, Vec<WorktreeFileCheckpoint>)> {
-        let changes = self.changed_files()?;
+    /// Drift, safety and containment validation covers *all* touched files
+    /// before any parent file is modified, so a refusal leaves the parent
+    /// untouched. Each file is then applied on its own: its pre-apply backup is
+    /// taken, its new content is written through temp-and-rename, and its undo
+    /// record is returned in the [`ApplyOutcome`] before the next file starts.
+    /// A failure partway therefore leaves every file either fully applied with
+    /// a record or untouched; nothing is rolled back.
+    pub fn apply_to_parent(&self, workspace: &builder_tools::Workspace) -> ApplyOutcome {
+        let mut outcome = ApplyOutcome::default();
+        let changes = match self.changed_files() {
+            Ok(changes) => changes,
+            Err(error) => {
+                outcome.error = Some(error);
+                return outcome;
+            }
+        };
         if changes.is_empty() {
-            return Ok((
-                ApplyReport {
-                    applied_files: Vec::new(),
-                },
-                Vec::new(),
-            ));
+            return outcome;
         }
+        let planned = match self.preflight(&changes, workspace) {
+            Ok(planned) => planned,
+            Err(error) => {
+                outcome.error = Some(error);
+                return outcome;
+            }
+        };
+        for (file, workspace_path) in changes.into_iter().zip(planned) {
+            match self.apply_file(&file, &workspace_path, workspace) {
+                Ok(checkpoint) => {
+                    outcome.checkpoints.push(checkpoint);
+                    outcome.applied.push(file);
+                }
+                Err(error) => {
+                    outcome.error = Some(error.context(format!("Failed to apply `{}`", file.path)));
+                    break;
+                }
+            }
+        }
+        outcome
+    }
 
+    /// Verify every change can be applied and return each file's path relative
+    /// to the parent workspace root, which is the path its undo record uses.
+    fn preflight(
+        &self,
+        changes: &[ChangedFile],
+        workspace: &builder_tools::Workspace,
+    ) -> Result<Vec<String>> {
         // Verify parent HEAD has not moved since worktree creation.
         let parent_head = resolve_head(&self.repo_root)?;
         if parent_head != self.base_commit {
@@ -444,12 +470,21 @@ impl IsolatedWorktree {
             .into());
         }
 
-        // Atomic pre-flight drift & safety check over every touched path.
-        for file in &changes {
+        let mut workspace_paths = Vec::with_capacity(changes.len());
+        for file in changes {
             validate_safe_relative_path(&file.path)?;
             validate_path_no_symlinks(&self.repo_root, &file.path, "parent")?;
             let parent_file = self.repo_root.join(&file.path);
-            let worktree_file = self.worktree_path.join(&file.path);
+            // A change outside the workspace root could not be undone.
+            let workspace_path = parent_file
+                .strip_prefix(workspace.root())
+                .map_err(|_| WorktreeError::UnsafePath {
+                    path: file.path.clone(),
+                    reason: "outside the parent workspace, so /undo could not cover it".into(),
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            workspace_paths.push(workspace_path);
 
             match file.kind {
                 FileChangeKind::Added => {
@@ -460,193 +495,119 @@ impl IsolatedWorktree {
                         }
                         .into());
                     }
-                    validate_path_no_symlinks(&self.worktree_path, &file.path, "worktree")?;
-                    let meta = fs::symlink_metadata(&worktree_file).map_err(WorktreeError::Io)?;
-                    if meta.file_type().is_symlink() {
-                        return Err(WorktreeError::UnsafePath {
-                            path: file.path.clone(),
-                            reason: "refusing to apply symlink from isolated worktree".into(),
-                        }
-                        .into());
-                    }
+                    validate_worktree_regular_file(&self.worktree_path, &file.path)?;
                 }
                 FileChangeKind::Modified | FileChangeKind::Deleted => {
                     if file.kind == FileChangeKind::Modified {
-                        validate_path_no_symlinks(&self.worktree_path, &file.path, "worktree")?;
-                        let meta =
-                            fs::symlink_metadata(&worktree_file).map_err(WorktreeError::Io)?;
-                        if meta.file_type().is_symlink() {
-                            return Err(WorktreeError::UnsafePath {
-                                path: file.path.clone(),
-                                reason: "refusing to apply symlink from isolated worktree".into(),
-                            }
-                            .into());
-                        }
+                        validate_worktree_regular_file(&self.worktree_path, &file.path)?;
                     }
-                    // Ensure parent has no staged changes on this path.
-                    let staged = git_command(&self.repo_root)
-                        .args(["diff", "--cached", "--name-only", "--", &file.path])
-                        .output()
-                        .map_err(WorktreeError::Io)?;
-                    if !staged.status.success() {
-                        return Err(WorktreeError::GitCommandFailed {
-                            command: format!("git diff --cached -- {}", file.path),
-                            status: staged.status.code(),
-                            stderr: String::from_utf8_lossy(&staged.stderr).into_owned(),
-                        }
-                        .into());
-                    }
-                    if !String::from_utf8_lossy(&staged.stdout).trim().is_empty() {
-                        return Err(WorktreeError::ParentDrift {
-                            path: file.path.clone(),
-                            reason: "parent has staged changes for this file".into(),
-                        }
-                        .into());
-                    }
-
-                    // Verify parent working-tree file matches baseline commit byte-for-byte.
-                    let baseline = git_command(&self.repo_root)
-                        .args(["show", &format!("{}:{}", self.base_commit, file.path)])
-                        .output()
-                        .map_err(WorktreeError::Io)?;
-                    if !baseline.status.success() {
-                        return Err(WorktreeError::ParentDrift {
-                            path: file.path.clone(),
-                            reason: "baseline blob missing from parent repository".into(),
-                        }
-                        .into());
-                    }
-                    let parent_bytes = match fs::read(&parent_file) {
-                        Ok(bytes) => bytes,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            return Err(WorktreeError::ParentDrift {
-                                path: file.path.clone(),
-                                reason: "file was deleted in parent workspace".into(),
-                            }
-                            .into());
-                        }
-                        Err(err) => return Err(WorktreeError::Io(err).into()),
-                    };
-                    if parent_bytes != baseline.stdout {
-                        return Err(WorktreeError::ParentDrift {
-                            path: file.path.clone(),
-                            reason: "parent file has uncommitted modifications".into(),
-                        }
-                        .into());
-                    }
+                    self.verify_parent_matches_baseline(&file.path, &parent_file)?;
                 }
             }
         }
+        Ok(workspace_paths)
+    }
 
-        // Apply verified changes cleanly, recording pre-apply undo checkpoints
-        // when a parent Workspace is provided.
-        let mut checkpoints = Vec::new();
-        for file in &changes {
-            // Re-verify parent symlink invariants immediately before mutation.
-            validate_path_no_symlinks(&self.repo_root, &file.path, "parent")?;
-            let parent_file = self.repo_root.join(&file.path);
-            let worktree_file = self.worktree_path.join(&file.path);
-            let ws_rel = backup_workspace.and_then(|ws| {
-                parent_file
-                    .strip_prefix(ws.root())
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-            });
-            match file.kind {
-                FileChangeKind::Added => {
-                    if let Some(dir) = parent_file.parent() {
-                        fs::create_dir_all(dir).map_err(WorktreeError::Io)?;
-                        let canonical_dir = dir.canonicalize().map_err(WorktreeError::Io)?;
-                        if !canonical_dir.starts_with(&self.repo_root) {
-                            return Err(WorktreeError::UnsafePath {
-                                path: file.path.clone(),
-                                reason: "parent directory escapes repository root".into(),
-                            }
-                            .into());
-                        }
-                    }
-                    let bytes = fs::read(&worktree_file).map_err(WorktreeError::Io)?;
-                    let after_sha256 = builder_core::memory::digest(&bytes);
-                    fs::write(&parent_file, &bytes).map_err(WorktreeError::Io)?;
-                    if let Ok(meta) = fs::metadata(&worktree_file) {
-                        let _ = fs::set_permissions(&parent_file, meta.permissions());
-                    }
-                    if let (Some(ws), Some(rel)) = (backup_workspace, ws_rel) {
-                        ws.forget_observed(&parent_file);
-                        checkpoints.push(WorktreeFileCheckpoint {
-                            path: rel,
-                            existed: false,
-                            backup_path: None,
-                            before_sha256: None,
-                            after_sha256: Some(after_sha256),
-                        });
-                    }
-                }
-                FileChangeKind::Modified => {
-                    let backup = match (backup_workspace, ws_rel.as_deref()) {
-                        (Some(ws), Some(rel)) => Some(ws.create_file_backup(rel)?),
-                        _ => None,
-                    };
-                    if let Some(dir) = parent_file.parent() {
-                        fs::create_dir_all(dir).map_err(WorktreeError::Io)?;
-                        let canonical_dir = dir.canonicalize().map_err(WorktreeError::Io)?;
-                        if !canonical_dir.starts_with(&self.repo_root) {
-                            return Err(WorktreeError::UnsafePath {
-                                path: file.path.clone(),
-                                reason: "parent directory escapes repository root".into(),
-                            }
-                            .into());
-                        }
-                    }
-                    let bytes = fs::read(&worktree_file).map_err(WorktreeError::Io)?;
-                    let after_sha256 = builder_core::memory::digest(&bytes);
-                    fs::write(&parent_file, &bytes).map_err(WorktreeError::Io)?;
-                    if let Ok(meta) = fs::metadata(&worktree_file) {
-                        let _ = fs::set_permissions(&parent_file, meta.permissions());
-                    }
-                    if let (Some(ws), Some(rel), Some((backup_path, before_sha256))) =
-                        (backup_workspace, ws_rel, backup)
-                    {
-                        ws.forget_observed(&parent_file);
-                        checkpoints.push(WorktreeFileCheckpoint {
-                            path: rel,
-                            existed: true,
-                            backup_path: Some(backup_path),
-                            before_sha256: Some(before_sha256),
-                            after_sha256: Some(after_sha256),
-                        });
-                    }
-                }
-                FileChangeKind::Deleted => {
-                    if parent_file.exists() {
-                        let backup = match (backup_workspace, ws_rel.as_deref()) {
-                            (Some(ws), Some(rel)) => Some(ws.create_file_backup(rel)?),
-                            _ => None,
-                        };
-                        fs::remove_file(&parent_file).map_err(WorktreeError::Io)?;
-                        if let (Some(ws), Some(rel), Some((backup_path, before_sha256))) =
-                            (backup_workspace, ws_rel, backup)
-                        {
-                            ws.forget_observed(&parent_file);
-                            checkpoints.push(WorktreeFileCheckpoint {
-                                path: rel,
-                                existed: true,
-                                backup_path: Some(backup_path),
-                                before_sha256: Some(before_sha256),
-                                after_sha256: None,
-                            });
-                        }
-                    }
-                }
+    /// Refuse when the parent has staged changes at `path` or its working-tree
+    /// file differs from the baseline commit byte for byte.
+    fn verify_parent_matches_baseline(&self, path: &str, parent_file: &Path) -> Result<()> {
+        let staged = git_command(&self.repo_root)
+            .args(["diff", "--cached", "--name-only", "--", path])
+            .output()
+            .map_err(WorktreeError::Io)?;
+        if !staged.status.success() {
+            return Err(WorktreeError::GitCommandFailed {
+                command: format!("git diff --cached -- {path}"),
+                status: staged.status.code(),
+                stderr: String::from_utf8_lossy(&staged.stderr).into_owned(),
             }
+            .into());
+        }
+        if !String::from_utf8_lossy(&staged.stdout).trim().is_empty() {
+            return Err(WorktreeError::ParentDrift {
+                path: path.into(),
+                reason: "parent has staged changes for this file".into(),
+            }
+            .into());
         }
 
-        Ok((
-            ApplyReport {
-                applied_files: changes,
-            },
-            checkpoints,
-        ))
+        let baseline = git_command(&self.repo_root)
+            .args(["show", &format!("{}:{path}", self.base_commit)])
+            .output()
+            .map_err(WorktreeError::Io)?;
+        if !baseline.status.success() {
+            return Err(WorktreeError::ParentDrift {
+                path: path.into(),
+                reason: "baseline blob missing from parent repository".into(),
+            }
+            .into());
+        }
+        let parent_bytes = match fs::read(parent_file) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WorktreeError::ParentDrift {
+                    path: path.into(),
+                    reason: "file was deleted in parent workspace".into(),
+                }
+                .into());
+            }
+            Err(err) => return Err(WorktreeError::Io(err).into()),
+        };
+        if parent_bytes != baseline.stdout {
+            return Err(WorktreeError::ParentDrift {
+                path: path.into(),
+                reason: "parent file has uncommitted modifications".into(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Apply one verified change to the parent and return its undo record.
+    /// Fails without changing the file when the backup or the write fails.
+    fn apply_file(
+        &self,
+        file: &ChangedFile,
+        workspace_path: &str,
+        workspace: &builder_tools::Workspace,
+    ) -> Result<WorktreeFileCheckpoint> {
+        // Re-verify parent symlink invariants immediately before mutation.
+        validate_path_no_symlinks(&self.repo_root, &file.path, "parent")?;
+        let parent_file = self.repo_root.join(&file.path);
+        let worktree_file = self.worktree_path.join(&file.path);
+        let backup = match file.kind {
+            FileChangeKind::Added => None,
+            FileChangeKind::Modified | FileChangeKind::Deleted => {
+                Some(workspace.create_file_backup(workspace_path)?)
+            }
+        };
+        let after_sha256 = match file.kind {
+            FileChangeKind::Added | FileChangeKind::Modified => {
+                let bytes = fs::read(&worktree_file).map_err(WorktreeError::Io)?;
+                workspace.restore_file_bytes(workspace_path, &bytes)?;
+                if let Ok(meta) = fs::metadata(&worktree_file) {
+                    let _ = fs::set_permissions(&parent_file, meta.permissions());
+                }
+                Some(builder_core::memory::digest(&bytes))
+            }
+            FileChangeKind::Deleted => {
+                workspace.remove_created_file(workspace_path)?;
+                None
+            }
+        };
+        // The parent has not read this content, so it must not count as observed.
+        workspace.forget_observed(&parent_file);
+        let (backup_path, before_sha256) = match backup {
+            Some((path, sha)) => (Some(path), Some(sha)),
+            None => (None, None),
+        };
+        Ok(WorktreeFileCheckpoint {
+            path: workspace_path.to_owned(),
+            existed: backup_path.is_some(),
+            backup_path,
+            before_sha256,
+            after_sha256,
+        })
     }
 
     /// Explicitly remove the isolated worktree and prune git worktree metadata.
@@ -870,6 +831,21 @@ fn validate_safe_relative_path(rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// The worktree-side source of an applied file must be a regular file reached
+/// without a symlink.
+fn validate_worktree_regular_file(worktree: &Path, rel: &str) -> Result<()> {
+    validate_path_no_symlinks(worktree, rel, "worktree")?;
+    let meta = fs::symlink_metadata(worktree.join(rel)).map_err(WorktreeError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(WorktreeError::UnsafePath {
+            path: rel.into(),
+            reason: "refusing to apply symlink from isolated worktree".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn validate_path_no_symlinks(root: &Path, rel: &str, scope: &str) -> Result<()> {
     let mut cursor = root.to_path_buf();
     for component in Path::new(rel).components() {
@@ -906,9 +882,25 @@ fn validate_path_no_symlinks(root: &Path, rel: &str, scope: &str) -> Result<()> 
     Ok(())
 }
 
-fn format_untracked_file_diff(path: &str, bytes: &[u8]) -> String {
+/// The git mode of a regular file: executable or not.
+#[cfg(unix)]
+fn git_file_mode(meta: &fs::Metadata) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+#[cfg(not(unix))]
+fn git_file_mode(_: &fs::Metadata) -> &'static str {
+    "100644"
+}
+
+fn format_untracked_file_diff(path: &str, mode: &str, bytes: &[u8]) -> String {
     let mut out = format!(
-        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+        "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n"
     );
     if bytes.is_empty() {
         return out;
@@ -1067,19 +1059,33 @@ mod tests {
         assert!(!list.contains(".builder/worktrees"), "{list}");
     }
 
+    fn parent_workspace(repo: &Path) -> builder_tools::Workspace {
+        builder_tools::Workspace::new(repo).unwrap()
+    }
+
     #[test]
     fn apply_to_parent_copies_clean_changes_and_refuses_drift_atomically() {
         let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
 
-        // Clean apply succeeds.
+        // Clean apply succeeds and returns one undo record per file.
         {
             let wt = IsolatedWorktree::create(repo.path()).unwrap();
             fs::write(wt.path().join("hello.txt"), "updated cleanly\n").unwrap();
-            fs::write(wt.path().join("sub/new.txt"), "nested file\n").ok();
             fs::create_dir_all(wt.path().join("sub")).unwrap();
             fs::write(wt.path().join("sub/new.txt"), "nested file\n").unwrap();
-            let report = wt.apply_to_parent().unwrap();
-            assert_eq!(report.applied_files.len(), 2);
+            let outcome = wt.apply_to_parent(&workspace);
+            assert!(outcome.error.is_none(), "{:?}", outcome.error);
+            assert_eq!(outcome.applied.len(), 2);
+            let paths: Vec<_> = outcome
+                .checkpoints
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect();
+            assert_eq!(paths, ["hello.txt", "sub/new.txt"]);
+            assert!(outcome.checkpoints[0].existed);
+            assert!(outcome.checkpoints[0].backup_path.is_some());
+            assert!(!outcome.checkpoints[1].existed);
         }
         assert_eq!(
             fs::read_to_string(repo.path().join("hello.txt")).unwrap(),
@@ -1097,17 +1103,79 @@ mod tests {
             fs::write(wt.path().join("second.txt"), "must not be applied\n").unwrap();
 
             // Parent hello.txt already has uncommitted changes vs HEAD!
-            let err = wt.apply_to_parent().unwrap_err();
+            let outcome = wt.apply_to_parent(&workspace);
+            let err = outcome.error.expect("drift must be refused");
             let typed = err.downcast_ref::<WorktreeError>().unwrap();
             assert!(
                 matches!(typed, WorktreeError::ParentDrift { .. }),
                 "{err:#}"
             );
+            assert!(outcome.applied.is_empty() && outcome.checkpoints.is_empty());
         }
         assert!(
             !repo.path().join("second.txt").exists(),
             "atomic pre-flight drift check must prevent partial writes"
         );
+    }
+
+    #[test]
+    fn apply_failure_midway_keeps_checkpoints_for_files_already_applied() {
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a_small.txt"), "applied first\n").unwrap();
+        // Over the workspace's 2 MiB file bound: passes pre-flight, fails on write.
+        fs::write(wt.path().join("z_big.bin"), vec![b'x'; 3 * 1024 * 1024]).unwrap();
+
+        let outcome = wt.apply_to_parent(&workspace);
+
+        let err = outcome
+            .error
+            .expect("the oversize file must fail the apply");
+        assert!(format!("{err:#}").contains("z_big.bin"), "{err:#}");
+        assert_eq!(
+            outcome.applied,
+            vec![ChangedFile {
+                path: "a_small.txt".into(),
+                kind: FileChangeKind::Added
+            }]
+        );
+        assert_eq!(outcome.checkpoints.len(), 1);
+        assert_eq!(outcome.checkpoints[0].path, "a_small.txt");
+        assert_eq!(
+            fs::read_to_string(repo.path().join("a_small.txt")).unwrap(),
+            "applied first\n"
+        );
+        assert!(!repo.path().join("z_big.bin").exists());
+        let stray: Vec<_> = fs::read_dir(repo.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(stray.is_empty(), "no temp file may be left: {stray:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_file_diff_and_apply_use_the_real_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        let script = wt.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let diff = wt.diff().unwrap();
+        assert!(diff.contains("new file mode 100755"), "{diff}");
+
+        let outcome = wt.apply_to_parent(&workspace);
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let mode = fs::metadata(repo.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
     }
 
     #[test]

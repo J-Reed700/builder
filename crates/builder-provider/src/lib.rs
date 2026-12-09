@@ -153,6 +153,14 @@ pub type BoxedResponse<'a> = Pin<Box<dyn Future<Output = Result<Message>> + 'a>>
 /// across nested agents (subagents) uses this to keep a single concrete agent
 /// type instead of an unbounded tower of generic wrappers.
 pub trait DynProvider {
+    fn complete_with_runtime_boxed<'a>(
+        &'a self,
+        runtime: &'a SessionRuntimeConfig,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        max_output_tokens: usize,
+        emit: &'a mut dyn FnMut(Event),
+    ) -> BoxedResponse<'a>;
     fn complete_boxed<'a>(
         &'a self,
         messages: &'a [Message],
@@ -169,6 +177,16 @@ pub trait DynProvider {
 }
 
 impl<P: Provider> DynProvider for P {
+    fn complete_with_runtime_boxed<'a>(
+        &'a self,
+        runtime: &'a SessionRuntimeConfig,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        max_output_tokens: usize,
+        emit: &'a mut dyn FnMut(Event),
+    ) -> BoxedResponse<'a> {
+        Box::pin(self.complete_with_runtime(runtime, messages, tools, max_output_tokens, emit))
+    }
     fn complete_boxed<'a>(
         &'a self,
         messages: &'a [Message],
