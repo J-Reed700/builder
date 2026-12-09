@@ -10,6 +10,7 @@ use builder::{
 };
 use builder_core::{config::PermissionsConfig, store::Store};
 use builder_provider::Endpoint;
+use builder_tools::permission_rules::Verdict;
 
 pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
@@ -63,6 +64,7 @@ async fn drive_with_options(
     // never run inside one another.
     let permissions = std::cell::RefCell::new(permissions);
     let approval_mode = agent.approval;
+    let rules = agent.workspace.permissions().clone();
     let mut interrupted = false;
     let result = {
         let mut emit = |event: AgentEvent| {
@@ -70,9 +72,14 @@ async fn drive_with_options(
             renderer.borrow_mut().event(event)
         };
         let mut approve = |action: &builder_tools::Action| {
-            permissions
-                .borrow_mut()
-                .authorize_interactive(approval_mode, action)
+            let mut permissions = permissions.borrow_mut();
+            // A configured ask is put to the user whatever the grants say; the
+            // agent only calls this under trust for one.
+            if rules.verdict(action) == Verdict::Ask {
+                permissions.ask_interactive(action)
+            } else {
+                permissions.authorize_interactive(approval_mode, action)
+            }
         };
         let task = agent.run_with_options(store, &mut emit, &mut approve, RunOptions { router });
         tokio::pin!(task);
