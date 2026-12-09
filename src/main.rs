@@ -170,19 +170,18 @@ async fn app(cli: Cli) -> Result<()> {
     // The user's config decides whether this workspace is trusted; a trusted
     // workspace's project settings join the stack, an untrusted one's are
     // ignored (and `Workspace::notices` says so below).
-    let requested = cli
-        .profile
-        .as_deref()
-        .or_else(|| resume.as_ref().map(|s| s.profile.as_str()));
     let diagnosing = matches!(cli.command, Some(Command::Models | Command::Doctor));
-    let (stack, _) = commands::config::open_stack(&config, workspace_dir, requested)?;
+    let (stack, _, mut flags) = commands::config::open_selected_stack(
+        &config,
+        workspace_dir,
+        &cli,
+        resume.as_ref().map(|s| s.profile.as_str()),
+    )?;
     let (profile_name, base_profile) = (stack.name().to_owned(), stack.base().clone());
     // Only the session's own overrides are saved; the project's values and
     // this run's flags are layered over them by `stack.resolve`.
     let mut session_overrides = match &resume {
-        Some(saved)
-            if cli.profile.is_none() || cli.profile.as_deref() == Some(saved.profile.as_str()) =>
-        {
+        Some(saved) if stack.name() == saved.profile => {
             let (restored, dropped) = store.restore_session_overrides(&saved.id, &base_profile)?;
             for message in dropped {
                 eprintln!(
@@ -194,7 +193,6 @@ async fn app(cli: Cli) -> Result<()> {
         }
         _ => ProfileOverrides::default(),
     };
-    let mut flags = cli.profile_overrides()?;
     let mut resolved = stack.resolve(session_overrides.clone(), &flags)?;
     let mut profile = resolved.profile.clone();
     // Diagnostics report what the profile would trip over; every other command

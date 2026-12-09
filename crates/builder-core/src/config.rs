@@ -918,6 +918,28 @@ impl Profile {
         effective
     }
 
+    /// The model ids this profile is known to serve without asking its server:
+    /// the configured model, those with a `models` entry, and the model of the
+    /// built-in preset for its endpoint.
+    pub fn known_models(&self) -> Vec<String> {
+        let endpoint = self.base_url.trim_end_matches('/');
+        let preset = all_presets().iter().find(|preset| {
+            preset.api == self.api && preset.base_url.trim_end_matches('/') == endpoint
+        });
+        let mut models = vec![self.model.clone()];
+        for model in self
+            .models
+            .keys()
+            .map(String::as_str)
+            .chain(preset.map(|preset| preset.model))
+        {
+            if !models.iter().any(|known| known == model) {
+                models.push(model.to_owned());
+            }
+        }
+        models
+    }
+
     /// A cost cap can only be enforced against a known price. Checked where an
     /// agent starts, by [`Config::check_run`].
     pub fn check_cost_cap(&self) -> Result<()> {
@@ -1037,6 +1059,14 @@ impl Default for Config {
         }
     }
 }
+/// A model on a configured profile, as typed model text resolves
+/// ([`Config::resolve_model_query`]) and as a picker returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub profile: String,
+    pub model: String,
+}
+
 /// How many aliases a name may chain through before it is an error.
 pub const MAX_ALIAS_DEPTH: usize = 4;
 
@@ -1240,6 +1270,63 @@ impl Config {
         }
         result
     }
+
+    /// What typed model text (`/model <text>`, `--model`, a picker's free
+    /// text) names, from the session on profile `current`. This is the one
+    /// place the grammar lives; every caller asks here.
+    ///
+    /// 1. An alias is replaced by its target.
+    /// 2. The text is a model id the current profile is known to serve, from
+    ///    [`Profile::known_models`] or `discovered` (what the caller already
+    ///    learned of the server; nothing is asked of the network here).
+    /// 3. `<profile>/<model>`, where `<profile>` is configured, names a model
+    ///    on that profile (`<profile>/` its own model).
+    /// 4. Anything else is a model id on the current profile, so an id such as
+    ///    OpenRouter's `anthropic/claude-sonnet-4` works when no profile is
+    ///    named `anthropic`.
+    pub fn resolve_model_query(
+        &self,
+        current: &str,
+        discovered: &[String],
+        query: &str,
+    ) -> Result<ModelChoice> {
+        let current_profile = self
+            .profiles
+            .get(current)
+            .with_context(|| format!("Unknown profile '{current}'"))?;
+        let query = query.trim();
+        ensure!(!query.is_empty(), "A model cannot be empty");
+        let text = self
+            .resolve_alias(query)?
+            .map_or_else(|| query.to_owned(), |target| target.to_string());
+        let on_current = |model: String| ModelChoice {
+            profile: current.to_owned(),
+            model,
+        };
+        if let Some(known) = current_profile
+            .known_models()
+            .iter()
+            .chain(discovered)
+            .find(|known| known.eq_ignore_ascii_case(&text))
+        {
+            return Ok(on_current(known.clone()));
+        }
+        if let Some((name, model)) = text.split_once('/')
+            && let Some(profile) = self.profiles.get(name.trim())
+        {
+            let model = model.trim();
+            return Ok(ModelChoice {
+                profile: name.trim().to_owned(),
+                model: if model.is_empty() {
+                    profile.model.clone()
+                } else {
+                    model.to_owned()
+                },
+            });
+        }
+        Ok(on_current(text))
+    }
+
     /// Add `profile` as `name`, refusing to replace one that exists: a profile
     /// carries credentials, headers and tuning that a fresh one would silently
     /// discard. This is the one way a profile is created, whether by
@@ -2149,5 +2236,107 @@ allow_shell_prefixes = ["cargo test"]
         }
         // Variable names are not secrets and stay visible.
         assert!(shown.contains("TEAM_TOKEN_VAR"), "{shown}");
+    }
+
+    #[test]
+    fn typed_model_text_follows_one_grammar() {
+        let profile = |base_url: &str, model: &str| Profile {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..Profile::default()
+        };
+        let mut openrouter = profile("https://openrouter.ai/api/v1", "openai/gpt-4.1");
+        openrouter
+            .models
+            .insert("tuned".into(), ModelSettings::default());
+        let mut config = Config {
+            default_profile: "openrouter".into(),
+            profiles: BTreeMap::from([
+                ("openrouter".into(), openrouter),
+                (
+                    "anthropic".into(),
+                    profile("https://api.anthropic.com/v1", "claude-a"),
+                ),
+                ("local".into(), profile("http://127.0.0.1:8080/v1", "qwen")),
+            ]),
+            aliases: BTreeMap::from([
+                ("fast".into(), "local/small".into()),
+                ("tune".into(), "tuned".into()),
+                // Even an alias named like a model id the profile serves is an alias first.
+                ("openai/gpt-4.1".into(), "local/".into()),
+            ]),
+            ..Config::default()
+        };
+        let choose = |config: &Config, discovered: &[&str], text: &str| {
+            let discovered: Vec<String> = discovered.iter().map(|m| (*m).to_owned()).collect();
+            let choice = config
+                .resolve_model_query("openrouter", &discovered, text)
+                .unwrap();
+            (choice.profile, choice.model)
+        };
+        let pair = |profile: &str, model: &str| (profile.to_owned(), model.to_owned());
+
+        // 1. alias, whose target is read like any text; the alias wins over a known id.
+        assert_eq!(choose(&config, &[], "fast"), pair("local", "small"));
+        assert_eq!(choose(&config, &[], "tune"), pair("openrouter", "tuned"));
+        assert_eq!(
+            choose(&config, &[], "openai/gpt-4.1"),
+            pair("local", "qwen")
+        );
+        config.aliases.remove("openai/gpt-4.1");
+        // 2. a known id, however a slash falls in it, in the case the server uses.
+        assert_eq!(
+            choose(&config, &[], "openai/gpt-4.1"),
+            pair("openrouter", "openai/gpt-4.1")
+        );
+        assert_eq!(choose(&config, &[], "TUNED"), pair("openrouter", "tuned"));
+        assert_eq!(
+            choose(
+                &config,
+                &["anthropic/claude-sonnet-4"],
+                "Anthropic/Claude-Sonnet-4"
+            ),
+            pair("openrouter", "anthropic/claude-sonnet-4"),
+            "a discovered id beats a configured profile of the same first word"
+        );
+        // 3. `<profile>/<model>` and `<profile>/`.
+        assert_eq!(choose(&config, &[], "local/other"), pair("local", "other"));
+        assert_eq!(
+            choose(&config, &[], "local/vendor/m"),
+            pair("local", "vendor/m")
+        );
+        assert_eq!(choose(&config, &[], "local/"), pair("local", "qwen"));
+        // 4. anything else is a model id on this profile.
+        assert_eq!(
+            choose(&config, &[], "anthropic-ish/claude"),
+            pair("openrouter", "anthropic-ish/claude")
+        );
+        assert_eq!(
+            choose(&config, &[], "mystery"),
+            pair("openrouter", "mystery")
+        );
+        assert_eq!(
+            choose(&config, &[], "meta-llama/llama-3"),
+            pair("openrouter", "meta-llama/llama-3"),
+            "a vendor prefix that is no profile is part of the id"
+        );
+        assert!(config.resolve_model_query("openrouter", &[], "  ").is_err());
+        assert!(config.resolve_model_query("gone", &[], "x").is_err());
+    }
+
+    #[test]
+    fn known_models_are_the_configured_listed_and_preset_ones_without_repeats() {
+        let preset = find_preset("openai").unwrap();
+        let mut profile = preset.to_profile();
+        profile.model = "gpt-4.1-mini".into();
+        profile.models.insert("o3".into(), ModelSettings::default());
+        profile
+            .models
+            .insert("gpt-4.1-mini".into(), ModelSettings::default());
+        assert_eq!(profile.known_models(), ["gpt-4.1-mini", "o3", preset.model]);
+        assert_eq!(
+            Profile::default().known_models(),
+            [Profile::default().model]
+        );
     }
 }

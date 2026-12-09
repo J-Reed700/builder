@@ -33,6 +33,35 @@ pub(crate) fn open_stack(
     }
 }
 
+/// [`open_stack`] for the command line: the profile `--profile` names (or
+/// `fallback_profile`, such as a resumed session's), moved to the profile
+/// `--model` names when its text is `<profile>/<model>` or an alias to one,
+/// and the flags as overrides with `--model` resolved by the one grammar
+/// ([`Config::resolve_model_query`], with the project's aliases in force).
+pub(crate) fn open_selected_stack(
+    config: &Config,
+    workspace: &Path,
+    cli: &Cli,
+    fallback_profile: Option<&str>,
+) -> Result<(Stack, Option<String>, ProfileOverrides)> {
+    let (mut stack, mut notice) = open_stack(
+        config,
+        workspace,
+        cli.profile.as_deref().or(fallback_profile),
+    )?;
+    let mut flags = cli.profile_overrides()?;
+    if let Some(text) = &cli.model {
+        let choice = stack
+            .config()
+            .resolve_model_query(stack.name(), &[], text)?;
+        if choice.profile != stack.name() {
+            (stack, notice) = open_stack(config, workspace, Some(&choice.profile))?;
+        }
+        flags.set_model(&choice.model)?;
+    }
+    Ok((stack, notice, flags))
+}
+
 /// Print the profile a session would run, with credentials hidden, and which
 /// settings did not come from the user's own profile and from where. `config
 /// show --effective` and `doctor` print it, so they cannot disagree.
@@ -231,15 +260,15 @@ pub(crate) fn run(
             println!("{}", toml::to_string_pretty(&config.redacted())?)
         }
         ConfigCommand::Show { effective: true } => {
-            let (stack, notice) = open_stack(config, &cli.workspace, cli.profile.as_deref())?;
+            let (stack, notice, flags) = open_selected_stack(config, &cli.workspace, cli, None)?;
             notice
                 .iter()
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
-            let resolved = stack.resolve(ProfileOverrides::default(), &cli.profile_overrides()?)?;
+            let resolved = stack.resolve(ProfileOverrides::default(), &flags)?;
             print_effective(&stack, &resolved)?;
         }
         ConfigCommand::Validate => {
-            let (stack, notice) = open_stack(config, &cli.workspace, cli.profile.as_deref())?;
+            let (stack, notice, flags) = open_selected_stack(config, &cli.workspace, cli, None)?;
             notice
                 .iter()
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
@@ -251,7 +280,7 @@ pub(crate) fn run(
                     message: format!("{error:#}"),
                 });
             };
-            match stack.resolve(ProfileOverrides::default(), &cli.profile_overrides()?) {
+            match stack.resolve(ProfileOverrides::default(), &flags) {
                 Err(error) => report_error("effective profile", error),
                 Ok(resolved) => {
                     if let Err(error) = stack.config().check_run(stack.name(), &resolved.profile) {
