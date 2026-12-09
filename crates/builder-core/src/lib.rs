@@ -2,6 +2,7 @@
 pub mod code_index;
 pub mod config;
 pub mod execution;
+mod lockfile;
 pub mod markers;
 pub mod protocol;
 pub mod schedule;

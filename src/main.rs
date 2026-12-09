@@ -51,7 +51,7 @@ async fn app(cli: Cli) -> Result<()> {
             home.display()
         );
     }
-    let mut config = Config::load(&config_home)?;
+    let (mut config, mut baseline) = Config::load_with_baseline(&config_home)?;
     if let Some(Command::Remote {
         command,
         listen,
@@ -71,7 +71,7 @@ async fn app(cli: Cli) -> Result<()> {
     commands::config::validate_transient_override_scope(&cli)?;
 
     if let Some(Command::Config { command }) = &cli.command {
-        commands::config::run(command, &cli, &mut config, &config_home)?;
+        commands::config::run(command, &cli, &mut config, &mut baseline, &config_home)?;
         return Ok(());
     }
     if let Some(Command::Daemon { once, service }) = &cli.command {
@@ -115,7 +115,16 @@ async fn app(cli: Cli) -> Result<()> {
         _ => {}
     }
     if let Some(Command::Memory { command }) = &cli.command {
-        commands::memory::run(command, &cli, &mut config, &config_home, &home, &mut store).await?;
+        commands::memory::run(
+            command,
+            &cli,
+            &mut config,
+            &mut baseline,
+            &config_home,
+            &home,
+            &mut store,
+        )
+        .await?;
         return Ok(());
     }
     let resume = match &cli.command {

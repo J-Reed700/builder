@@ -8,6 +8,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fixture-only `Config::save`. Tests enable it through a dev-dependency, so no
+# build of the application contains a config writer besides `Config::update`.
+test-support = []
+
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
@@ -26,4 +31,5 @@ json5 = "0.4"
 sha2 = "0.10"
 
 [dev-dependencies]
+builder-core = { path = ".", features = ["test-support"] }
 tempfile = "3"

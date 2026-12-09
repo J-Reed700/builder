@@ -454,28 +454,30 @@ async fn handle_memory_command(agent: &mut Agent<Endpoint>, state: &mut SessionS
         Err(error) => report(&anyhow::anyhow!("{error}")),
         Ok(Some(mode)) => {
             let update = async {
-                let mut latest = Config::load(&state.config_home)?;
-                let baseline = latest.memory.clone();
+                // Set up on a copy, then save only if the settings the menu
+                // showed are still the ones on disk.
+                let shown = state.config.memory.clone();
+                let mut staged = state.config.clone();
                 match mode {
                     builder::input::memory::Mode::Local => {
-                        commands::memory::setup_local_memory(&mut latest, &state.home).await?
+                        commands::memory::setup_local_memory(&mut staged, &state.home).await?
                     }
                     builder::input::memory::Mode::Lexical => {
-                        latest.memory.enabled = true;
-                        latest.memory.embedding_backend = config::EmbeddingBackend::Lexical;
+                        staged.memory.enabled = true;
+                        staged.memory.embedding_backend = config::EmbeddingBackend::Lexical;
                     }
-                    builder::input::memory::Mode::Disabled => latest.memory.enabled = false,
+                    builder::input::memory::Mode::Disabled => staged.memory.enabled = false,
                 }
-                let mut current = Config::load(&state.config_home)?;
-                ensure!(
-                    current.memory == baseline,
-                    "Memory settings changed during setup; reopen /memory before saving"
-                );
-                current.memory = latest.memory;
-                let memory = builder::memory::MemoryRuntime::from_config(&current)?;
-                current.save(&state.config_home)?;
+                let memory = builder::memory::MemoryRuntime::from_config(&staged)?;
+                state.config.update(&state.config_home, None, |latest| {
+                    ensure!(
+                        latest.memory == shown,
+                        "Memory settings changed during setup; reopen /memory before saving"
+                    );
+                    latest.memory = staged.memory;
+                    Ok(())
+                })?;
                 agent.memory = memory;
-                state.config = current;
                 println!("Memory settings saved and applied to this session.");
                 Ok::<_, anyhow::Error>(())
             }
@@ -493,7 +495,7 @@ async fn handle_settings_command(
     state: &mut SessionState,
     plain: bool,
 ) -> Result<()> {
-    let baseline = Config::load(&state.config_home)?
+    let shown = Config::load(&state.config_home)?
         .profiles
         .get(&state.profile_name)
         .context("Session profile no longer exists")?
@@ -506,22 +508,21 @@ async fn handle_settings_command(
         &state.profile_name,
         plain,
         |settings| {
-            let persist = || -> Result<()> {
-                let mut latest = Config::load(&config_home)?;
-                let profile = latest
-                    .profiles
-                    .get_mut(&profile_name)
-                    .context("Session profile no longer exists")?;
-                ensure!(
-                    profile.pipeline == baseline,
-                    "Pipeline settings changed elsewhere. Cancel and reopen this menu to reload them."
-                );
-                profile.pipeline = settings.clone();
-                profile.validate()?;
-                latest.save(&config_home)?;
-                Ok(())
-            };
-            persist().map_err(|e| format!("Could not save: {e}"))
+            state
+                .config
+                .update(&config_home, None, |latest| {
+                    let profile = latest
+                        .profiles
+                        .get_mut(&profile_name)
+                        .context("Session profile no longer exists")?;
+                    ensure!(
+                        profile.pipeline == shown,
+                        "Pipeline settings changed elsewhere. Cancel and reopen this menu to reload them."
+                    );
+                    profile.pipeline = settings.clone();
+                    profile.validate()
+                })
+                .map_err(|e| format!("Could not save: {e}"))
         },
     );
     match changed {
