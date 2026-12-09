@@ -330,9 +330,12 @@ fn parse_usage(u: &Value) -> Option<Usage> {
 fn check_stop(reason: Option<&str>) -> std::result::Result<(), Failure> {
     match reason {
         Some("end_turn" | "stop_sequence" | "tool_use") => Ok(()),
-        Some("max_tokens" | "model_context_window_exceeded") => {
-            Err(Failure::finish(OutputLimit.into()))
-        }
+        Some("max_tokens") => Err(Failure::finish(OutputLimit.into())),
+        // Not an output limit: raising the output budget cannot help, and
+        // asking for more would only shrink the room left for the prompt.
+        Some("model_context_window_exceeded") => Err(Failure::permanent(
+            "The prompt filled the model's context window. Run /compact, or lower `context_tokens` in the profile",
+        )),
         Some("refusal") => Err(Failure::permanent("Claude declined to respond (refusal)")),
         Some(other) => Err(Failure::permanent(format!(
             "Unsupported stop reason: {other}"
@@ -692,6 +695,21 @@ mod tests {
 
         let limit = json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"x"}]});
         assert!(parse(&limit, &mut |_| {}).unwrap_err().output_limit);
+    }
+
+    #[test]
+    fn a_full_context_window_is_a_permanent_failure_that_never_raises_the_output_budget() {
+        let value = json!({"stop_reason":"model_context_window_exceeded",
+            "content":[{"type":"text","text":"x"}]});
+        let failure = parse(&value, &mut |_| {}).unwrap_err();
+        assert!(!failure.output_limit);
+        assert!(!failure.retry);
+        assert!(failure.reason.contains("/compact"), "{}", failure.reason);
+        assert!(
+            failure.reason.contains("context_tokens"),
+            "{}",
+            failure.reason
+        );
     }
 
     #[test]
