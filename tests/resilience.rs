@@ -2324,12 +2324,9 @@ async fn cli_runs_and_resumes_with_complete_context() {
             "--home",
             home.path().to_str().unwrap(),
             "config",
-            "add",
-            "local",
-            "--base-url",
-            &server.profile.base_url,
-            "--model",
-            "test-model",
+            "set",
+            &format!("base_url={}", server.profile.base_url),
+            "model=test-model",
         ])
         .output()
         .await
