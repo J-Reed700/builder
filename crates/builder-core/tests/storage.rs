@@ -805,7 +805,14 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
 
     let mut migrated = Store::open(home.path()).unwrap();
     assert_eq!(migrated.session(&session).unwrap().title, "v15 session");
-    assert!(migrated.session_overrides(&session).unwrap().is_empty());
+    let base = builder_core::config::Profile::default();
+    assert!(
+        migrated
+            .session_overrides(&session, &base)
+            .unwrap()
+            .0
+            .is_empty()
+    );
 
     let mut overrides = builder_core::config::ProfileOverrides::default();
     overrides.set_model("qwen4-35b-a3b-ud-q6_k_xl").unwrap();
@@ -818,11 +825,19 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
     drop(migrated);
 
     let mut reopened = Store::open(home.path()).unwrap();
-    assert_eq!(reopened.session_overrides(&session).unwrap(), overrides);
+    let (restored, dropped) = reopened.session_overrides(&session, &base).unwrap();
+    assert_eq!(restored, overrides);
+    assert!(dropped.is_empty(), "{dropped:?}");
     reopened
         .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
         .unwrap();
-    assert!(reopened.session_overrides(&session).unwrap().is_empty());
+    assert!(
+        reopened
+            .session_overrides(&session, &base)
+            .unwrap()
+            .0
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1051,4 +1066,68 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, 18);
+}
+
+#[test]
+fn resuming_rewrites_saved_overrides_after_dropping_entries() {
+    use builder_core::config::{OverrideAction, Profile};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("resume", "local", home.path(), "system")
+        .unwrap();
+    let base = Profile::default();
+    let row = || -> Option<String> {
+        rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT overrides FROM session_overrides WHERE session_id=?1",
+                [&session],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    let write_row = |json: &str| {
+        let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, 'now')",
+            rusqlite::params![&session, json],
+        )
+        .unwrap();
+    };
+
+    // Some entries survive: the row keeps exactly those.
+    write_row(
+        r#"{"entries":{"retired_setting":{"action":"set","value":"1"},"model":{"action":"set","value":"qwen4"}}}"#,
+    );
+    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(
+        restored.get("model"),
+        Some(OverrideAction::Set("qwen4".into()))
+    );
+    let saved = row().expect("surviving entries stay saved");
+    assert!(!saved.contains("retired_setting"), "{saved}");
+    assert!(
+        store
+            .restore_session_overrides(&session, &base)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // Every entry dropped: the row is deleted, so the next resume is silent.
+    write_row(r#"{"entries":{"retired_setting":{"action":"set","value":"1"}}}"#);
+    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    assert!(restored.is_empty());
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(row(), None, "a stale row would warn on every resume");
+    assert!(
+        store
+            .restore_session_overrides(&session, &base)
+            .unwrap()
+            .1
+            .is_empty()
+    );
 }

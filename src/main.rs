@@ -140,7 +140,14 @@ async fn app(cli: Cli) -> Result<()> {
         Some(saved)
             if cli.profile.is_none() || cli.profile.as_deref() == Some(saved.profile.as_str()) =>
         {
-            store.session_overrides(&saved.id)?
+            let (restored, dropped) = store.restore_session_overrides(&saved.id, &base_profile)?;
+            for message in dropped {
+                eprintln!(
+                    "Warning: dropped saved override {}; resuming without it.",
+                    ui::safe(&message)
+                );
+            }
+            restored
         }
         _ => ProfileOverrides::default(),
     };
