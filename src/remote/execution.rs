@@ -249,7 +249,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 .or(request.profile.as_deref())
                 .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
         )?;
-        let profile = options.overrides.apply_to(&base_profile)?;
+        let profile = options.effective_profile(&config, &name, &base_profile)?;
         ensure!(profile.supports_chat(), "Select a chat profile");
         // A saved chat is pinned to the folder it was created in; a new chat
         // resolves its folder from the request (the host root when omitted).

@@ -197,8 +197,7 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
             })
             .map(|(name, p)| {
                 let model = options
-                    .overrides
-                    .apply_to(p)
+                    .effective_profile(&config, name, p)
                     .map(|effective| effective.model)
                     .unwrap_or_else(|_| p.model.clone());
                 json!({"name": name, "model": model})
