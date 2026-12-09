@@ -511,7 +511,53 @@ impl Config {
         }
         let source = location::read_source(&path)?;
         // Parser diagnostics can quote credential-bearing source lines.
-        toml::from_str(&source).map_err(|_| anyhow::anyhow!("Invalid config: {} (TOML syntax or unsupported field/type; source hidden to protect credentials)", path.display()))
+        let config: Self = toml::from_str(&source).map_err(|_| anyhow::anyhow!("Invalid config: {} (TOML syntax or unsupported field/type; source hidden to protect credentials)", path.display()))?;
+        config
+            .validate_references()
+            .with_context(|| format!("Invalid config: {}", path.display()))?;
+        Ok(config)
+    }
+    /// Every setting that names another profile must name one that exists, so a
+    /// typo fails when the config loads instead of when a role, memory
+    /// extraction or embedding first needs it.
+    fn validate_references(&self) -> Result<()> {
+        for (name, profile) in &self.profiles {
+            let routing = &profile.routing;
+            for (role, target) in [
+                ("planner", &routing.planner),
+                ("implementer", &routing.implementer),
+                ("reviewer", &routing.reviewer),
+            ] {
+                if let Some(target_profile) = target.as_ref().and_then(|t| t.profile.as_ref()) {
+                    ensure!(
+                        self.profiles.contains_key(target_profile),
+                        "profiles.{name}.routing.{role}.profile names unknown profile '{target_profile}'"
+                    );
+                }
+            }
+        }
+        // Extraction trims and ignores a blank name; embedding looks it up as written.
+        let extraction = self
+            .memory
+            .extraction_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        for (setting, name) in [
+            ("memory.extraction_profile", extraction),
+            (
+                "memory.embedding_profile",
+                self.memory.embedding_profile.as_deref(),
+            ),
+        ] {
+            if let Some(name) = name {
+                ensure!(
+                    self.profiles.contains_key(name),
+                    "{setting} names unknown profile '{name}'"
+                );
+            }
+        }
+        Ok(())
     }
     /// SHA-256 digest of the exact bytes of `config.toml`, or `None` when the
     /// file does not exist. Two reads that return the same digest saw the same
@@ -737,5 +783,40 @@ roles = ["chat"]
         let mut invalid = parsed.profiles["local"].clone();
         invalid.routing.planner = Some(RoleTarget::default());
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn load_rejects_references_to_profiles_that_do_not_exist() {
+        let load = |extra: &str, profile_extra: &str| {
+            let home = tempfile::tempdir().unwrap();
+            let source = format!(
+                "default_profile = \"local\"\n{extra}\n[profiles.local]\n{profile_extra}\n"
+            );
+            std::fs::write(home.path().join("config.toml"), source).unwrap();
+            Config::load(home.path())
+        };
+        assert!(load("", "").is_ok());
+
+        let err = load("", "[profiles.local.routing.planner]\nprofile = \"clod\"").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("routing.planner.profile") && message.contains("'clod'"),
+            "{message}"
+        );
+
+        let message = format!(
+            "{:#}",
+            load("[memory]\nextraction_profile = \"nope\"", "").unwrap_err()
+        );
+        assert!(message.contains("memory.extraction_profile") && message.contains("'nope'"));
+
+        let message = format!(
+            "{:#}",
+            load("[memory]\nembedding_profile = \"nope\"", "").unwrap_err()
+        );
+        assert!(message.contains("memory.embedding_profile"), "{message}");
+
+        // A blank extraction profile means "share the chat profile", as at runtime.
+        assert!(load("[memory]\nextraction_profile = \"  \"", "").is_ok());
     }
 }
