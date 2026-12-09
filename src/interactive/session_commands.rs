@@ -1037,6 +1037,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_recovery_a_refused_save_names_reloads_the_profile_and_keeps_the_overrides() {
+        use super::super::overrides::handle_set_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            ..
+        } = session_with_reviewer();
+        state.config.save(&state.config_home).unwrap();
+        handle_set_command("temperature=0.2", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        grant_edits(&mut state);
+        // Another process edits the profile the session is based on.
+        let config_home = state.config_home.clone();
+        Config::default()
+            .update(&config_home, None, |latest| {
+                *latest = state.config.clone();
+                latest.profiles.get_mut("local").unwrap().model = "edited-model".into();
+                Ok(())
+            })
+            .unwrap();
+
+        let error = handle_set_command("save", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("/profile local"), "{error:#}");
+        assert!(!state.overrides.is_empty());
+
+        // The command the message names: a reload, not a switch.
+        handle_profile_command("local", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.base_profile.model, "edited-model");
+        assert_eq!(agent.profile.model, "edited-model");
+        assert_eq!(agent.profile.completion.temperature, Some(0.2));
+        assert!(!state.overrides.is_empty());
+        assert!(state.permissions.session_summary().is_some());
+
+        handle_set_command("save", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        let saved = Config::load(&config_home).unwrap();
+        assert_eq!(saved.profiles["local"].completion.temperature, Some(0.2));
+        assert!(state.overrides.is_empty());
+    }
+
+    #[tokio::test]
     async fn switching_to_another_profile_with_the_profile_command_ends_overrides_and_approvals() {
         let Session {
             mut agent,

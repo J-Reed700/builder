@@ -778,24 +778,23 @@ fn persist_profile_update<F>(
 where
     F: FnMut(&mut Profile) -> Result<()>,
 {
-    let mut latest = Config::load(config_home)?;
-    let profile = latest
-        .profiles
-        .get_mut(profile_name)
-        .context("Session profile no longer exists")?;
     let expected = serde_json::to_value(&*base_profile)?;
-    let actual = serde_json::to_value(&*profile)?;
-    ensure!(
-        actual == expected,
-        "Profile '{}' in config.toml changed elsewhere; reload before saving",
-        profile_name
-    );
-    update(profile)?;
-    profile.validate()?;
-    let updated_base = profile.clone();
-    latest.save(config_home)?;
-    *base_profile = updated_base;
-    *config = latest;
+    let mut updated = None;
+    config.update(config_home, None, |latest| {
+        let profile = latest
+            .profiles
+            .get_mut(profile_name)
+            .context("Session profile no longer exists")?;
+        ensure!(
+            serde_json::to_value(&*profile)? == expected,
+            "Profile '{profile_name}' in config.toml changed elsewhere; /profile {profile_name} reloads it and keeps your overrides, then save again"
+        );
+        update(profile)?;
+        profile.validate()?;
+        updated = Some(profile.clone());
+        Ok(())
+    })?;
+    *base_profile = updated.expect("the update ran");
     Ok(())
 }
 
