@@ -24,7 +24,7 @@ pub(crate) async fn run(
             ui::safe(profile_name),
             profile.base_url
         );
-        let workspace = Workspace::open(workspace, trusted_workspaces)?;
+        let workspace = Workspace::open(workspace, trusted_workspaces, config_home)?;
         for notice in workspace.notices() {
             println!("! {}", ui::safe(&notice));
         }

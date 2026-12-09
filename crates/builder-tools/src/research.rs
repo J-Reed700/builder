@@ -188,7 +188,7 @@ impl Snapshot {
                 continue;
             }
             let relative = entry.path().strip_prefix(workspace.root())?;
-            if crate::is_sensitive_path(relative) {
+            if workspace.is_protected(relative) {
                 continue;
             }
             ensure!(

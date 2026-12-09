@@ -1,6 +1,7 @@
 //! Extensible `PreToolUse` and `PostToolUse` hook runner.
 //!
-//! Loads optional hook definitions from `~/.config/builder/hooks.toml` and, for
+//! Loads optional hook definitions from `hooks.toml` in Builder's user
+//! configuration directory (`~/.config/builder` by default) and, for
 //! a trusted workspace only (see [`crate::trust`]), `<workspace>/.builder/hooks.toml`.
 //! Absent files are skipped so default execution is a zero-overhead no-op. A
 //! configured file that cannot be read, parsed, or validated fails closed: every
@@ -27,11 +28,7 @@ use anyhow::{Context, Result, ensure};
 use globset::Glob;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DEFAULT_PRE_TIMEOUT_SECS: u64 = 10;
@@ -151,9 +148,9 @@ impl HookRunner {
     }
 
     /// Load hooks from `<workspace_root>/.builder/hooks.toml` only, without
-    /// consulting workspace trust: the caller decides whether it may be honored.
-    /// Returns an empty runner if the file does not exist.
-    pub fn load_workspace_only(workspace_root: &Path) -> Result<Self> {
+    /// consulting workspace trust: [`Self::load_from`] decides whether it may
+    /// be honored. Returns an empty runner if the file does not exist.
+    fn load_workspace_only(workspace_root: &Path) -> Result<Self> {
         let path = workspace_root.join(WORKSPACE_HOOKS_FILE);
         if !path.exists() {
             return Ok(Self::empty());
@@ -164,18 +161,23 @@ impl HookRunner {
         Self::from_toml(&raw)
     }
 
-    /// Load hooks from user-global (`~/.config/builder/hooks.toml`, unless
-    /// `BUILDER_DISABLE_USER_HOOKS=1`) and, only when `trust_workspace` is true,
+    /// Load hooks from user-global (`hooks.toml` in `config_dir`, Builder's
+    /// user configuration directory, unless `BUILDER_DISABLE_USER_HOOKS=1`)
+    /// and, only when `trust_workspace` is true,
     /// workspace-local (`<workspace_root>/.builder/hooks.toml`). Missing files
     /// are ignored. A file that exists but is unreadable, unparsable, or
     /// invalid is not skipped: the runner blocks every call until it is fixed
     /// (see [`Self::load_error`]).
-    pub fn load_for_workspace(workspace_root: &Path, trust_workspace: bool) -> Self {
+    pub fn load_for_workspace(
+        workspace_root: &Path,
+        trust_workspace: bool,
+        config_dir: &Path,
+    ) -> Self {
         let user_path = if std::env::var("BUILDER_DISABLE_USER_HOOKS").ok().as_deref() == Some("1")
         {
             None
         } else {
-            user_hooks_path()
+            Some(config_dir.join("hooks.toml"))
         };
         Self::load_from(user_path.as_deref(), workspace_root, trust_workspace)
     }
@@ -462,15 +464,6 @@ fn verify_not_symlink(workspace_root: &Path, path: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn user_hooks_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("builder/hooks.toml"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/builder/hooks.toml"))
 }
 
 fn matches_filter(tools: &[String], path_globs: &[String], ctx: &HookContext) -> bool {

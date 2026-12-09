@@ -172,20 +172,6 @@ impl SkillRegistry {
         Self::default()
     }
 
-    /// Discover skills from default user-global (`~/.config/builder/skills`) and
-    /// workspace (`.agents/skills`, `.builder/skills`) locations.
-    ///
-    /// Set `BUILDER_DISABLE_USER_SKILLS=1` to skip scanning the user-global root.
-    pub fn discover(workspace_root: &Path) -> Result<Self> {
-        let user_dir = if std::env::var("BUILDER_DISABLE_USER_SKILLS").ok().as_deref() == Some("1")
-        {
-            None
-        } else {
-            default_user_config_dir()
-        };
-        Self::discover_from_paths(user_dir.as_deref(), Some(workspace_root))
-    }
-
     /// Discover skills from explicit optional `builder_home` and `workspace_root`
     /// directories in ascending precedence order:
     /// 1. `<builder_home>/skills/*/SKILL.md`
@@ -984,15 +970,6 @@ fn format_display_path(
         return format!("~/{}", rel.to_string_lossy().replace('\\', "/"));
     }
     skill_file.to_string_lossy().replace('\\', "/")
-}
-
-fn default_user_config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("builder"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/builder"))
 }
 
 /// Collapse whitespace and newlines and bound the length of one catalog field,

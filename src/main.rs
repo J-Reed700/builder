@@ -224,6 +224,7 @@ async fn app(cli: Cli) -> Result<()> {
             .map(|s| s.workspace.as_path())
             .unwrap_or(&cli.workspace),
         &config.trusted_workspaces,
+        &config_home,
     )?;
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));

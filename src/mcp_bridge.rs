@@ -109,15 +109,6 @@ impl ExtensionRuntime {
         Ok(Self { mcp, skills })
     }
 
-    /// Discover MCP servers and skills using default user-global config paths
-    /// (`~/.config/builder`) merged with `workspace_root`, trusted or not as
-    /// for [`Self::load`].
-    pub fn for_workspace(workspace_root: &Path, trust_workspace: bool) -> Result<Self> {
-        let mcp = McpManager::discover(workspace_root, trust_workspace)?;
-        let skills = SkillRegistry::discover(workspace_root)?;
-        Ok(Self { mcp, skills })
-    }
-
     /// Construct directly from pre-built [`McpManager`] and [`SkillRegistry`].
     pub fn from_parts(mcp: McpManager, skills: SkillRegistry) -> Self {
         Self { mcp, skills }
