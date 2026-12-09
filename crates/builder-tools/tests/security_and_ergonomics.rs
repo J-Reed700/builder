@@ -747,6 +747,36 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
         .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn research_candidate_test_runs_under_the_workspace_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let workspace = write_hooks(
+        dir.path(),
+        r#"
+[[pre_tool_use]]
+name = "no-shell"
+tools = ["shell"]
+command = 'echo "shell is forbidden" >&2; exit 1'
+"#,
+    );
+    let patch = builder_core::research::Patch {
+        path: "a.txt".into(),
+        source_hash: workspace.source_hash("a.txt").unwrap(),
+        old: "x".into(),
+        new: "y".into(),
+    };
+    let error = builder_tools::research::candidate(&workspace, &[patch], "echo candidate", Some(5))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Blocked by PreToolUse hook 'no-shell'"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
     // A workspace of `~` contains `~/.config/builder`, wherever it resolves.

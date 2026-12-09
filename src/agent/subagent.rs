@@ -252,9 +252,7 @@ impl<P: Provider> Agent<P> {
         &self,
         worktree: &IsolatedWorktree,
     ) -> Result<builder_tools::Workspace> {
-        Ok(builder_tools::Workspace::new(&worktree.workspace_root())?
-            .with_hooks(self.workspace.hooks().clone())
-            .with_sandbox(self.workspace.sandbox().clone()))
+        self.workspace.child_at(&worktree.workspace_root())
     }
 
     /// The model a subagent request would switch the host to: set only when it
