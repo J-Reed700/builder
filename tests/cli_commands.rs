@@ -767,11 +767,25 @@ async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_promp
         &["--auto", "run", "Say hello"],
     )
     .await;
-    let text = failed(&output);
+    // An oversized instruction file is skipped with a warning; it must never
+    // keep a session from starting.
+    assert_eq!(ok(&output), "Done.\n");
+    let notes = stderr(&output);
     assert!(
-        text.contains("Workspace AGENTS.md exceeds 64 KiB"),
-        "{text}"
+        notes.contains("Instruction file Workspace AGENTS.md skipped: it exceeds 64 KiB"),
+        "{notes}"
     );
+    let store = Store::open(home.path()).unwrap();
+    let session = store.sessions().unwrap().into_iter().next().unwrap();
+    let system = store.messages(&session.id).unwrap()[0]
+        .content
+        .clone()
+        .unwrap();
+    assert!(
+        !system.contains("xxxx"),
+        "the oversized file stays out of the prompt"
+    );
+    drop(store);
 
     std::fs::remove_file(workspace.path().join("AGENTS.md")).unwrap();
     let output = builder(home.path(), workspace.path(), &["chat"]).await;

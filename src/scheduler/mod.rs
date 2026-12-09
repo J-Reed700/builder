@@ -101,7 +101,7 @@ async fn execute(
         workspace.root().display()
     );
     crate::instructions::InstructionLoader::new(workspace.root(), Some(config_home))
-        .append_static_instructions(&mut system)?;
+        .append_static_instructions(&mut system);
     let session = store.create(
         &definition.name,
         &definition.profile,

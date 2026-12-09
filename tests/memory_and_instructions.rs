@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use builder::{
-    agent::{Agent, ApprovalMode, RUNTIME_CONTEXT_HEADER, SYSTEM},
+    agent::{Agent, AgentEvent, ApprovalMode, RUNTIME_CONTEXT_HEADER, SYSTEM},
     instructions::InstructionLoader,
     memory::{
         ConsolidationPolicy, EXTRACTION_EXISTING_NOTES_LIMIT, MemoryRuntime,
@@ -150,8 +150,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
 
     let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
     InstructionLoader::new(workspace.root(), Some(config_home.path()))
-        .append_static_instructions(&mut system)
-        .unwrap();
+        .append_static_instructions(&mut system);
 
     assert!(system.contains("USER_GLOBAL_RULE"));
     assert!(system.contains("WORKSPACE_ROOT_AGENTS"));
@@ -398,6 +397,66 @@ async fn episodic_extraction_learns_from_user_corrections_shell_fixes_and_ranks_
         .to_string();
     assert!(search.contains("pref_all_features"), "{search}");
     assert!(search.contains("working_test_cmd"), "{search}");
+}
+
+/// Every workspace served by one process reports its own instruction warning,
+/// once per run however many rounds the run takes.
+#[tokio::test]
+async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    for _ in 0..2 {
+        let workspace_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace_dir.path().join(".builder/rules")).unwrap();
+        std::fs::write(
+            workspace_dir.path().join(".builder/rules/broken.md"),
+            "no frontmatter at all",
+        )
+        .unwrap();
+        std::fs::write(workspace_dir.path().join("a.txt"), "a\n").unwrap();
+        let workspace = Workspace::new(workspace_dir.path()).unwrap();
+        let session = store
+            .create("warnings", "local", workspace.root(), SYSTEM)
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::User, "Read a.txt."))
+            .unwrap();
+        let mut read = Message::text(Role::Assistant, "");
+        read.tool_calls.push(ToolCall {
+            id: "read_a".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: json!({"path": "a.txt"}).to_string(),
+            },
+        });
+        let agent = Agent {
+            extensions: None,
+            provider: ScriptedProvider::new(vec![read, Message::text(Role::Assistant, "Done.")]),
+            memory: None,
+            profile: Profile::default(),
+            workspace,
+            session,
+            approval: ApprovalMode::ReadOnly,
+            max_rounds: Some(4),
+        };
+        let mut notices = Vec::new();
+        agent
+            .run(
+                &mut store,
+                &mut |event| {
+                    if let AgentEvent::MemoryNotice(text) = event {
+                        notices.push(text);
+                    }
+                },
+                &mut |_| false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.provider.requests.lock().unwrap().len(), 2);
+        let broken: Vec<_> = notices.iter().filter(|n| n.contains("broken.md")).collect();
+        assert_eq!(broken.len(), 1, "{notices:?}");
+    }
 }
 
 #[test]

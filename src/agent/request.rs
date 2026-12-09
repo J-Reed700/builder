@@ -1,6 +1,7 @@
 //! Build a bounded request without changing original conversation messages.
 use super::calibration::RequestSize;
 use super::{Agent, AgentEvent, estimate_history_tokens, estimate_tokens};
+use crate::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
 use builder_core::{
     protocol::{Message, Role},
@@ -22,6 +23,8 @@ pub(super) struct RequestContext<'a> {
     pub todo_packet: Option<Message>,
     pub effective_context_tokens: usize,
     pub plan_mode: bool,
+    /// Instruction warnings this run has already emitted.
+    pub reported_warnings: &'a mut ReportedWarnings,
 }
 
 impl<P: Provider> Agent<P> {
@@ -43,6 +46,7 @@ impl<P: Provider> Agent<P> {
             todo_packet,
             effective_context_tokens,
             plan_mode,
+            reported_warnings,
         } = context;
         let mut memory_packet = if let Some(memory) = &self.memory {
             match memory
@@ -100,18 +104,12 @@ impl<P: Provider> Agent<P> {
             Ok(history) => crate::instructions::touched_paths_from_messages(&history),
             Err(_) => crate::instructions::touched_paths_from_messages(&messages),
         };
-        let mut instruction_packet =
-            match crate::instructions::InstructionLoader::for_workspace(self.workspace.root())
-                .dynamic_packet(&touched_paths)
-            {
-                Ok(packet) => packet,
-                Err(error) => {
-                    emit(AgentEvent::MemoryNotice(format!(
-                        "Dynamic workspace rules unavailable; continuing without them: {error}"
-                    )));
-                    None
-                }
-            };
+        let dynamic = crate::instructions::InstructionLoader::for_workspace(self.workspace.root())
+            .dynamic_packet(&touched_paths, reported_warnings);
+        for warning in dynamic.warnings {
+            emit(AgentEvent::MemoryNotice(warning));
+        }
+        let mut instruction_packet = dynamic.message;
         let mut skill_catalog_packet = self
             .extensions
             .as_ref()
