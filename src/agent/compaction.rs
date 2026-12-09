@@ -181,6 +181,19 @@ pub fn micro_compact_messages_with_seqs(
     (out, stats)
 }
 
+/// The history as the summarizer reads it: answers and tool traffic, not
+/// reasoning streams or the opaque provider state that goes with them.
+fn summarizer_view(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| Message {
+            reasoning: None,
+            provider_state: None,
+            ..message.clone()
+        })
+        .collect()
+}
+
 fn collect_read_and_mutation_events(
     messages: &[Message],
     calls: &HashMap<&str, &ToolCall>,
@@ -1132,15 +1145,7 @@ impl<P: Provider> Agent<P> {
         context_tokens: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<String> {
-        // The summarizer reads answers and tool traffic, not reasoning streams.
-        let stripped: Vec<Message> = older
-            .iter()
-            .map(|m| Message {
-                reasoning: None,
-                ..(*m).clone()
-            })
-            .collect();
-        let serialized = serde_json::to_string(&stripped)?;
+        let serialized = serde_json::to_string(&summarizer_view(older))?;
         // Very large restored histories are handled in bounded fragments. No
         // prefix is discarded: every byte is either summarized or retained.
         let mut remaining = serialized.as_str();
@@ -1542,6 +1547,57 @@ mod tests {
 
     fn is_tombstone(text: &str) -> bool {
         text.starts_with("[superseded read of ")
+    }
+
+    fn assistant_with_state() -> builder_core::protocol::Message {
+        use builder_core::{
+            config::Api,
+            protocol::{Message, ProviderState, Role},
+        };
+        Message {
+            reasoning: Some("thought".into()),
+            provider_state: Some(ProviderState {
+                api: Api::Gemini,
+                data: serde_json::json!({"calls": {"c1": "sig"}}),
+            }),
+            ..Message::text(Role::Assistant, "answer")
+        }
+    }
+
+    #[test]
+    fn the_summarizer_sees_neither_reasoning_nor_provider_state() {
+        let view = super::summarizer_view(&[assistant_with_state()]);
+        assert_eq!(view[0].content.as_deref(), Some("answer"));
+        assert!(view[0].reasoning.is_none() && view[0].provider_state.is_none());
+        let sent = serde_json::to_string(&view).unwrap();
+        assert!(!sent.contains("sig") && !sent.contains("thought"), "{sent}");
+    }
+
+    #[test]
+    fn micro_compaction_keeps_provider_state_on_the_messages_it_leaves_intact() {
+        use super::micro_compact_messages;
+        use builder_core::protocol::{Message, Role, ToolCall};
+        let mut messages = vec![
+            Message::text(Role::User, "go"),
+            assistant_with_state(),
+            Message::tool("c1", "x".repeat(10_000)),
+            Message::text(Role::User, "next"),
+            assistant_with_state(),
+        ];
+        messages[1].tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: builder_core::protocol::Function {
+                name: "shell".into(),
+                arguments: "{}".into(),
+            },
+        }];
+        let outcomes = HashMap::from([("c1".to_owned(), ToolOutcome::Succeeded)]);
+        let (out, stats) = micro_compact_messages(&messages, &outcomes, 1, 100);
+        assert_eq!(stats.folded_outputs, 1, "the bulky result is folded");
+        for index in [1, 4] {
+            assert_eq!(out[index].provider_state, messages[index].provider_state);
+        }
     }
 
     #[test]
