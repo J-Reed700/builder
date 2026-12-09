@@ -5,6 +5,7 @@
 use crate::agent::{
     Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
     allowance::OutputAllowance,
+    cost,
     run::BudgetEnd,
     worktree::{ApplyOutcome, ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
 };
@@ -669,13 +670,17 @@ impl<P: Provider> Agent<P> {
         // retried one.
         allowance.next_response();
         let (attempt, message) = loop {
+            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
+            let mut tally = cost::Tally::default();
             let response = self
                 .provider
                 .complete_with_runtime(&runtime, &messages, &[], allowance.tokens(), &mut |event| {
+                    tally.observe(&event);
                     emit(AgentEvent::Model(event))
                 })
                 .await;
+            cost::charge(store, &self.session, &self.profile, tally)?;
             match response {
                 Ok(message) if message.tool_calls.is_empty() => break (attempt, message),
                 Ok(_) => {

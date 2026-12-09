@@ -1,4 +1,5 @@
 mod compaction;
+mod cost;
 mod driver;
 #[cfg(test)]
 #[path = "../../tests/support/mod.rs"]
@@ -306,6 +307,11 @@ pub(crate) async fn run(
                 if let Err(error) =
                     print_status_panel(agent, store, &state, memory_task.as_ref()).await
                 {
+                    report(&error);
+                }
+            }
+            "/cost" => {
+                if let Err(error) = cost::print_cost_panel(agent, store) {
                     report(&error);
                 }
             }

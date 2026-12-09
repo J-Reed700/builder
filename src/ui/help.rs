@@ -31,6 +31,10 @@ pub fn help(width: usize) -> String {
         panel::section("Context"),
         panel::field("/status", "Session, context estimate, and recovery state"),
         panel::field(
+            "/cost",
+            "What this session has spent, by model, against max_cost_usd",
+        ),
+        panel::field(
             "/compact",
             "Summarize context now and preserve the originals",
         ),

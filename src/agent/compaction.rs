@@ -1,6 +1,6 @@
 //! Explicit, durable context checkpoints and zero-LLM deterministic micro-compaction.
 //! No tools execute while summarizing.
-use super::allowance::OutputAllowance;
+use super::{allowance::OutputAllowance, cost};
 use crate::agent::{
     Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_tokens, estimate_tokens,
     pending,
@@ -1207,13 +1207,16 @@ impl<P: Provider> Agent<P> {
         let mut allowance = OutputAllowance::new(params.initial_budget);
         let mut shortened = false;
         loop {
+            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
+            let mut tally = cost::Tally::default();
             let mut stage = SummaryStage::Waiting;
             let mut prefill_reported = false;
             emit(params.progress.event(stage, prefill_reported));
             let result = self
                 .provider
                 .complete_with_budget(&request, &[], allowance.tokens(), &mut |event| {
+                    tally.observe(&event);
                     let before = stage;
                     stage = next_stage(stage, &event, params.expected);
                     // A new attempt reads the prompt again; whether the server
@@ -1232,6 +1235,7 @@ impl<P: Provider> Agent<P> {
                     }
                 })
                 .await;
+            cost::charge(store, &self.session, &self.profile, tally)?;
 
             match result {
                 Ok(message) => {
