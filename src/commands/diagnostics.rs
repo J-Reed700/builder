@@ -2,7 +2,8 @@ use anyhow::{Context, Result, ensure};
 use builder::{presentation, ui};
 use builder_core::{config::Profile, store::Store};
 use builder_provider::{Endpoint, models::merge_model_catalog};
-use std::path::Path;
+use builder_tools::Workspace;
+use std::path::{Path, PathBuf};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
@@ -10,6 +11,7 @@ pub(crate) async fn run(
     home: &Path,
     config_home: &Path,
     workspace: &Path,
+    trusted_workspaces: &[PathBuf],
     profile_name: &str,
     profile: &Profile,
     provider: &Endpoint,
@@ -22,7 +24,15 @@ pub(crate) async fn run(
             ui::safe(profile_name),
             profile.base_url
         );
-        match builder::mcp_bridge::ExtensionRuntime::load(Some(config_home), workspace) {
+        let workspace = Workspace::open(workspace, trusted_workspaces)?;
+        for notice in workspace.notices() {
+            println!("! {}", ui::safe(&notice));
+        }
+        match builder::mcp_bridge::ExtensionRuntime::load(
+            Some(config_home),
+            workspace.root(),
+            workspace.config_trusted(),
+        ) {
             Ok(extensions) => {
                 let status = extensions.list_status().await;
                 if !status.is_empty() {

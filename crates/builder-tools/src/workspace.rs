@@ -63,13 +63,24 @@ pub struct Workspace {
     sandbox: SandboxPolicy,
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
+    config_trusted: bool,
 }
 
 impl Workspace {
+    /// Open an untrusted workspace: only user-global hooks apply, and the
+    /// workspace's own `.builder/hooks.toml` is ignored. See [`Self::open`].
     pub fn new(root: &Path) -> Result<Self> {
+        Self::open(root, &[])
+    }
+
+    /// Open a workspace, honoring its `.builder/hooks.toml` only when its
+    /// canonical root is listed in `trusted_workspaces` (the user config's
+    /// list; see [`crate::trust`]).
+    pub fn open(root: &Path, trusted_workspaces: &[PathBuf]) -> Result<Self> {
         let root = root.canonicalize().context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
-        let hooks = HookRunner::load_for_workspace(&root);
+        let config_trusted = crate::trust::is_trusted(&root, trusted_workspaces);
+        let hooks = HookRunner::load_for_workspace(&root, config_trusted);
         Ok(Self {
             root,
             observed: Arc::new(Mutex::new(HashMap::new())),
@@ -79,7 +90,31 @@ impl Workspace {
             sandbox: SandboxPolicy::from_env(),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
+            config_trusted,
         })
+    }
+
+    /// Whether this workspace's executable `.builder` configuration (hooks and
+    /// MCP servers) may be honored.
+    pub fn config_trusted(&self) -> bool {
+        self.config_trusted
+    }
+
+    /// Startup notices for the user: ignored untrusted configuration, and a
+    /// hooks file that failed to load (which blocks every tool call).
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if !self.config_trusted
+            && let Some(notice) = crate::trust::untrusted_notice(&self.root)
+        {
+            notices.push(notice);
+        }
+        if let Some(error) = self.hooks.load_error() {
+            notices.push(format!(
+                "Hooks configuration is invalid, so every tool call is refused until it is fixed: {error}"
+            ));
+        }
+        notices
     }
 
     pub fn root(&self) -> &Path {
@@ -877,55 +912,101 @@ impl Workspace {
         Ok(truncate(output, MAX_OUTPUT))
     }
 
+    /// Run the `PreToolUse` hooks for `action`, failing with the blocking
+    /// hook's reason. This is the single gate every tool call passes before it
+    /// runs, whatever the tool: the application calls it once per call at
+    /// dispatch, and [`Self::execute`] calls it for direct callers.
+    pub async fn gate(&self, action: &Action) -> Result<()> {
+        if self.hooks.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.hook_context(action);
+        if let PreToolDecision::Block { hook, reason } =
+            self.hooks.run_pre_tool_use(&self.root, &ctx).await
+        {
+            bail!("Blocked by PreToolUse hook '{hook}': {reason}");
+        }
+        Ok(())
+    }
+
+    /// Gate `action`, then run it with its `PostToolUse` feedback.
     pub async fn execute(&self, action: &Action) -> Result<String> {
-        let hook_ctx = if !self.hooks.is_empty() {
-            let args = serde_json::to_value(action)
-                .ok()
-                .and_then(|v| v.get("arguments").cloned())
-                .unwrap_or(serde_json::Value::Null);
-            let ctx = HookContext {
-                tool_name: action.tool_name().to_owned(),
-                path: action.target_path().map(str::to_owned),
-                arguments: args,
-            };
-            if let PreToolDecision::Block { hook, reason } =
-                self.hooks.run_pre_tool_use(&self.root, &ctx).await?
-            {
-                bail!("Blocked by PreToolUse hook '{hook}': {reason}");
-            }
-            Some(ctx)
-        } else {
-            None
-        };
+        self.gate(action).await?;
+        self.execute_gated(action).await
+    }
 
+    /// Run an action that already passed [`Self::gate`], appending
+    /// `PostToolUse` hook feedback to its output.
+    pub async fn execute_gated(&self, action: &Action) -> Result<String> {
         let result = self.execute_inner(action).await.map_err(redact_error);
-
-        if let Some(ctx) = hook_ctx {
-            match result {
-                Ok(mut output) => {
-                    let post = self
-                        .hooks
-                        .run_post_tool_use(&self.root, &ctx, true, &output)
-                        .await;
-                    if let Some(feedback) = HookRunner::format_post_feedback(&post) {
-                        output.push_str("\n\n");
-                        output.push_str(&feedback);
-                    }
-                    return Ok(truncate(output, MAX_OUTPUT));
-                }
-                Err(error) => {
-                    // Run `run_on_error` hooks if configured, preserving the
-                    // typed error (e.g. `ShellFailure`) untouched.
-                    let _ = self
-                        .hooks
-                        .run_post_tool_use(&self.root, &ctx, false, &format!("{error:#}"))
-                        .await;
-                    return Err(error);
-                }
+        if self.hooks.is_empty() {
+            return result;
+        }
+        let ctx = self.hook_context(action);
+        match result {
+            Ok(output) => {
+                let post = self
+                    .hooks
+                    .run_post_tool_use(&self.root, &ctx, true, &output)
+                    .await;
+                let Some(feedback) = HookRunner::format_post_feedback(&post) else {
+                    return Ok(output);
+                };
+                // The output is already within MAX_OUTPUT; shorten it to make
+                // room, so the feedback the model must act on is never cut.
+                let feedback = truncate(feedback, MAX_OUTPUT / 2);
+                let room = MAX_OUTPUT.saturating_sub(feedback.len() + 2);
+                Ok(format!("{}\n\n{feedback}", truncate(output, room)))
+            }
+            Err(error) => {
+                // Run `run_on_error` hooks if configured, preserving the
+                // typed error (e.g. `ShellFailure`) untouched.
+                let _ = self
+                    .hooks
+                    .run_post_tool_use(&self.root, &ctx, false, &format!("{error:#}"))
+                    .await;
+                Err(error)
             }
         }
+    }
 
-        result
+    /// Hook metadata for `action`, with its target path in the normalized
+    /// workspace-relative form that `path_globs` match.
+    fn hook_context(&self, action: &Action) -> HookContext {
+        let arguments = serde_json::to_value(action)
+            .ok()
+            .and_then(|v| v.get("arguments").cloned())
+            .unwrap_or(serde_json::Value::Null);
+        HookContext {
+            tool_name: action.tool_name().to_owned(),
+            path: action.target_path().map(|path| self.hook_path(path)),
+            arguments,
+        }
+    }
+
+    /// `path` as [`Self::resolve`] sees it (symlinks followed, `.` and `..`
+    /// folded), relative to the root. A path `resolve` refuses (the call will
+    /// fail anyway, or it is a spill artifact) is folded lexically instead.
+    fn hook_path(&self, path: &str) -> String {
+        let relative = match self.resolve(path) {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                // An absolute `path` replaces the root in `join`.
+                let mut folded = PathBuf::new();
+                for component in self.root.join(path).components() {
+                    match component {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            folded.pop();
+                        }
+                        other => folded.push(other.as_os_str()),
+                    }
+                }
+                folded
+            }
+        };
+        let relative = relative.strip_prefix(&self.root).unwrap_or(&relative);
+        relative.to_string_lossy().replace('\\', "/")
     }
 
     async fn execute_inner(&self, action: &Action) -> Result<String> {

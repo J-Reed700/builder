@@ -363,7 +363,11 @@ impl<P: Provider> Agent<P> {
             // A delegated report is not a current source read by the parent.
             // Keep its observations separate so a child cannot silently bless
             // the parent's stale write after another actor changes a file.
-            workspace: builder_tools::Workspace::new(self.workspace.root())?,
+            // The child enforces the parent's hooks; reloading them here
+            // would drop a trusted workspace's hooks, which only the parent
+            // knows are trusted.
+            workspace: builder_tools::Workspace::new(self.workspace.root())?
+                .with_hooks(self.workspace.hooks().clone()),
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
         };
@@ -484,7 +488,8 @@ impl<P: Provider> Agent<P> {
             extensions: None,
             max_rounds: None,
             profile,
-            workspace: builder_tools::Workspace::new(&worktree.workspace_root())?,
+            workspace: builder_tools::Workspace::new(&worktree.workspace_root())?
+                .with_hooks(self.workspace.hooks().clone()),
             session: session.clone(),
             approval: ApprovalMode::Trust,
         };

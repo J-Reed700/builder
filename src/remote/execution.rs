@@ -457,7 +457,7 @@ async fn drive(
         provider: Endpoint::new(profile.clone())?,
         max_rounds: shared.options.max_rounds,
         profile,
-        workspace: Workspace::new(&workspace)?,
+        workspace: Workspace::open(&workspace, &config.trusted_workspaces)?,
         session: session.clone(),
         approval,
     };

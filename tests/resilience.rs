@@ -2408,6 +2408,7 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         builder_core::config::Config {
             memory: Default::default(),
             permissions: Default::default(),
+            trusted_workspaces: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), server.profile.clone())]),
         }

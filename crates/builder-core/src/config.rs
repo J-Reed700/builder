@@ -475,6 +475,12 @@ pub struct Config {
     pub memory: MemorySettings,
     #[serde(default, skip_serializing_if = "PermissionsConfig::is_empty")]
     pub permissions: PermissionsConfig,
+    /// Canonical workspace roots whose `.builder/hooks.toml` and
+    /// `.builder/mcp.json` Builder may honor. Both files run commands, so a
+    /// cloned repository's copies are ignored until the user lists it here.
+    /// Only this user-global file can grant trust.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_workspaces: Vec<PathBuf>,
     pub default_profile: String,
     pub profiles: BTreeMap<String, Profile>,
 }
@@ -483,6 +489,7 @@ impl Default for Config {
         Self {
             memory: MemorySettings::default(),
             permissions: PermissionsConfig::default(),
+            trusted_workspaces: Vec::new(),
             default_profile: "local".into(),
             profiles: BTreeMap::from([("local".into(), Profile::default())]),
         }
@@ -590,6 +597,25 @@ roles = ["chat"]
         let rendered = toml::to_string_pretty(&parsed).unwrap();
         assert!(!rendered.contains("[permissions]"));
         assert!(!rendered.contains(".routing]"));
+    }
+
+    #[test]
+    fn trusted_workspaces_round_trip_and_stay_out_of_default_files() {
+        let parsed: Config = toml::from_str(
+            "trusted_workspaces = [\"/work/repo\"]\ndefault_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.trusted_workspaces, [PathBuf::from("/work/repo")]);
+        assert!(
+            toml::to_string_pretty(&parsed)
+                .unwrap()
+                .contains("trusted_workspaces")
+        );
+        assert!(
+            !toml::to_string_pretty(&Config::default())
+                .unwrap()
+                .contains("trusted_workspaces")
+        );
     }
 
     #[test]

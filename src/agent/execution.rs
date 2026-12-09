@@ -144,23 +144,21 @@ impl<P: Provider> Agent<P> {
         }
         let mut next = 0;
         while next < unresolved.len() {
-            let admitted = self.admit(store, &unresolved[next..], emit)?;
+            let mut admitted = self.admit(store, &unresolved[next..], emit)?;
             next += admitted.len();
-            let results =
-                if let Some(reason) = admitted.first().and_then(|entry| entry.refusal.clone()) {
-                    vec![(reason, ToolOutcome::Failed)]
-                } else if admitted
-                    .first()
-                    .is_some_and(|entry| self.side_effect_free(&entry.action))
-                {
-                    self.execute_side_effect_free(store, &admitted, emit).await
-                } else {
-                    let mut results = Vec::with_capacity(admitted.len());
-                    for entry in &admitted {
-                        results.push(self.execute(store, entry, emit, approve, plan_mode).await);
-                    }
-                    results
-                };
+            self.gate_with_hooks(&mut admitted).await;
+            let results = if admitted
+                .first()
+                .is_some_and(|entry| self.side_effect_free(&entry.action))
+            {
+                self.execute_side_effect_free(store, &admitted, emit).await
+            } else {
+                let mut results = Vec::with_capacity(admitted.len());
+                for entry in &admitted {
+                    results.push(self.execute(store, entry, emit, approve, plan_mode).await);
+                }
+                results
+            };
             for (entry, (result, outcome)) in admitted.into_iter().zip(results) {
                 self.commit(store, entry, result, outcome, emit)?;
             }
@@ -170,6 +168,29 @@ impl<P: Provider> Agent<P> {
             tokio::task::yield_now().await;
         }
         Ok(())
+    }
+
+    /// Run the `PreToolUse` hooks for every admitted call. This is the one
+    /// gate for all tools (inspections, edits, shell, MCP, skills, subagents):
+    /// a blocked call is answered with the hook's reason instead of running.
+    async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>]) {
+        let verdicts = futures_util::future::join_all(admitted.iter().map(|entry| async {
+            match (&entry.action, &entry.refusal) {
+                (Ok(action), None) => self
+                    .workspace
+                    .gate(action)
+                    .await
+                    .err()
+                    .map(|error| format!("ERROR: {error:#}")),
+                _ => None,
+            }
+        }))
+        .await;
+        for (entry, verdict) in admitted.iter_mut().zip(verdicts) {
+            if verdict.is_some() {
+                entry.refusal = verdict;
+            }
+        }
     }
 
     /// Answer a call without running it: the reason becomes its result, so
@@ -326,6 +347,9 @@ impl<P: Provider> Agent<P> {
         };
         let slots = tokio::sync::Semaphore::new(subagent_slots(&self.profile, capacity));
         let runs = admitted.iter().map(|entry| async {
+            if let Some(reason) = &entry.refusal {
+                return (reason.clone(), ToolOutcome::Failed);
+            }
             let result = match &entry.action {
                 Ok(Action::Subagent {
                     description,
@@ -374,6 +398,9 @@ impl<P: Provider> Agent<P> {
         approve: &mut dyn FnMut(&Action) -> bool,
         plan_mode: bool,
     ) -> (String, ToolOutcome) {
+        if let Some(reason) = &entry.refusal {
+            return (reason.clone(), ToolOutcome::Failed);
+        }
         let action = match &entry.action {
             Ok(action) => action,
             Err(error) => {
@@ -524,7 +551,7 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                self.workspace.execute(&shell).await
+                self.workspace.execute_gated(&shell).await
             }
             Action::ReadSkill { name, file } => match &self.extensions {
                 Some(extensions) => extensions.read_skill(name, file.as_deref()),
@@ -534,7 +561,7 @@ impl<P: Provider> Agent<P> {
                 Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
                 None => Err(anyhow::anyhow!("No MCP servers are configured")),
             },
-            action => self.workspace.execute(action).await,
+            action => self.workspace.execute_gated(action).await,
         };
         match execution {
             Ok(result) => {
