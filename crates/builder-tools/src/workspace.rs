@@ -586,6 +586,10 @@ impl Workspace {
         let resolved = self.resolve_for_read(path)?;
         let content = self.read(&resolved)?;
         self.remember(&resolved, builder_core::memory::digest(content.as_bytes()));
+        // Redact the whole text before splitting it into lines, so a secret
+        // spanning lines (a PEM block) cannot slip through. Redaction keeps
+        // the line count, so numbers stay truthful for later edits.
+        let shown_content = redact::redact_secrets(&content);
         let total_lines = content.lines().count();
         // One approximate location is enough to begin: a lone start_line
         // reads forward from it, a lone end_line reads the chunk ending at
@@ -623,7 +627,7 @@ impl Workspace {
         let mut notes: Vec<String> = Vec::new();
         let whole_request = start_line.is_none() && end_line.is_none();
         if whole_request && (total_lines > WHOLE_FILE_LINES || content.len() > MAX_READ_OUTPUT) {
-            header.push_str(&outline(path, &content));
+            header.push_str(&outline(path, &shown_content));
             end = end.min(WHOLE_FILE_LINES);
             notes.push(
                 "large file: this whole-file request returns only its opening lines; choose the next range from the outline, code_search, or search instead of paging through the file"
@@ -643,14 +647,13 @@ impl Workspace {
         let budget = MAX_READ_OUTPUT.saturating_sub(header.len() + READ_NOTE_RESERVE);
         let mut body = String::new();
         let mut shown = start - 1;
-        for (index, line) in content
+        for (index, line) in shown_content
             .lines()
             .enumerate()
             .skip(start - 1)
             .take(end - start + 1)
         {
-            let safe_line = redact::redact_secrets(line);
-            let numbered = format!("{:>5}|{safe_line}", index + 1);
+            let numbered = format!("{:>5}|{line}", index + 1);
             let cost = numbered.len() + usize::from(!body.is_empty());
             if body.len() + cost > budget {
                 if shown < start {
@@ -732,6 +735,9 @@ impl Workspace {
             let Ok(content) = self.read(&self.root.join(&relative)) else {
                 continue;
             };
+            // Match against what the model may see: a pattern can neither find
+            // text inside a redacted secret nor reveal that it exists.
+            let content = redact::redact_secrets(&content);
             let lines: Vec<&str> = content.lines().collect();
             let mut matched_indices: Vec<usize> = Vec::new();
             for (idx, line) in lines.iter().enumerate() {
@@ -758,7 +764,7 @@ impl Workspace {
                     let row = format!(
                         "{rel_disp}:{}: {}",
                         idx + 1,
-                        truncate(redact::redact_secrets(lines[idx]).into_owned(), 1000)
+                        truncate(lines[idx].to_owned(), 1000)
                     );
                     if inline_rows.len() < MAX_SEARCH_MATCHES {
                         inline_rows.push(row.clone());
@@ -791,7 +797,7 @@ impl Workspace {
                     let row = format!(
                         "{rel_disp}{sep}{}{sep} {}",
                         idx + 1,
-                        truncate(redact::redact_secrets(lines[idx]).into_owned(), 1000)
+                        truncate(lines[idx].to_owned(), 1000)
                     );
                     all_rows.push(row.clone());
                     if matches_in_inline < MAX_SEARCH_MATCHES * (2 * context_lines + 1) {
@@ -892,7 +898,7 @@ impl Workspace {
             None
         };
 
-        let result = self.execute_inner(action).await;
+        let result = self.execute_inner(action).await.map_err(redact_error);
 
         if let Some(ctx) = hook_ctx {
             match result {
@@ -1026,6 +1032,19 @@ impl Workspace {
             }
         };
         Ok(truncate(output, MAX_OUTPUT))
+    }
+}
+
+/// Error text can quote file content (an edit hint, a patch mismatch preview,
+/// line-edit verification), so it is redacted like any other output. Typed
+/// shell failures already carry redacted output and keep their type.
+fn redact_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<ShellFailure>().is_some() {
+        return error;
+    }
+    match redact::redact_secrets(&format!("{error:#}")) {
+        std::borrow::Cow::Borrowed(_) => error,
+        std::borrow::Cow::Owned(text) => anyhow::anyhow!(text),
     }
 }
 
