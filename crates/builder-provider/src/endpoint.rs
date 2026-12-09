@@ -278,13 +278,16 @@ impl Endpoint {
 
     /// The endpoint's model list (`GET /models`; both protocols serve it).
     pub async fn models(&self) -> Result<Value> {
-        Ok(self
-            .request(reqwest::Method::GET, "models")
+        // Errors drop the URL: it may carry credentials in its query string.
+        let sanitize = |e: reqwest::Error| anyhow::Error::new(e.without_url());
+        self.request(reqwest::Method::GET, "models")
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(sanitize)?
             .json()
-            .await?)
+            .await
+            .map_err(sanitize)
     }
 
     async fn probe_json_status(&self, url: reqwest::Url) -> HttpProbe<Value> {
