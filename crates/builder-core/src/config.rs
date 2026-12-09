@@ -1,12 +1,17 @@
 pub mod import;
+pub mod layers;
 pub mod location;
 mod model_settings;
 pub mod overrides;
 pub mod pipeline;
 mod validate;
+pub use layers::{
+    PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, Source, Stack, load_project,
+};
 pub use model_settings::{ModelPricing, ModelSettings};
 pub use overrides::{
-    OverrideAction, ProfileOverrides, describe_profile_setting, displayed_keys, supported_keys,
+    DisplayedKeys, OverrideAction, ProfileOverrides, describe_override, describe_profile_setting,
+    displayed_keys, supported_keys,
 };
 pub use pipeline::PipelineSettings;
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
@@ -582,6 +587,24 @@ impl Profile {
         Ok(())
     }
 
+    /// This profile with its credentials hidden, for printing: a stored key and
+    /// the value of each header.
+    pub fn redacted(&self) -> Self {
+        let mut result = self.clone();
+        result.api_key = result.api_key.as_ref().map(Secret::redacted);
+        for value in result.headers.values_mut() {
+            *value = value.redacted();
+        }
+        result
+    }
+
+    /// The override keys the entry for `model` sets, if the profile has one.
+    pub(crate) fn preset_keys(&self, model: &str) -> Vec<String> {
+        self.models
+            .get(model)
+            .map_or_else(Vec::new, ModelSettings::set_keys)
+    }
+
     fn validate_budget(&self) -> Result<()> {
         ensure!(
             self.max_output_tokens > 0
@@ -944,10 +967,7 @@ impl Config {
     pub fn redacted(&self) -> Self {
         let mut result = self.clone();
         for profile in result.profiles.values_mut() {
-            profile.api_key = profile.api_key.as_ref().map(Secret::redacted);
-            for value in profile.headers.values_mut() {
-                *value = value.redacted();
-            }
+            *profile = profile.redacted();
         }
         result
     }
@@ -960,6 +980,35 @@ impl Config {
         Ok((name, profile))
     }
 
+    /// Add `profile` as `name`, refusing to replace one that exists: a profile
+    /// carries credentials, headers and tuning that a fresh one would silently
+    /// discard. This is the one way a profile is created, whether by
+    /// `config add`, `config connect` or `/connect`; call it inside
+    /// [`Config::update`]. `make_default` also selects it as the default
+    /// profile. Returns the name as stored, trimmed.
+    pub fn add_profile(
+        &mut self,
+        name: &str,
+        profile: Profile,
+        make_default: bool,
+    ) -> Result<String> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Profile name cannot be empty");
+        ensure!(
+            !name.contains('/'),
+            "Profile name cannot contain '/', which separates a profile from a model"
+        );
+        profile.validate()?;
+        ensure!(
+            !self.profiles.contains_key(name),
+            "Profile '{name}' already exists. Change it with `builder config set -p {name} KEY=VALUE`, or remove it first with `builder config remove {name}`"
+        );
+        self.profiles.insert(name.to_owned(), profile);
+        if make_default {
+            self.default_profile = name.to_owned();
+        }
+        Ok(name.to_owned())
+    }
     pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {
         let name = name.unwrap_or(&self.default_profile);
         match self.profiles.get(name) {
@@ -1667,5 +1716,100 @@ allow_shell_prefixes = ["cargo test"]
         ] {
             assert!(!rendered.contains(absent), "{absent} in:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn a_profile_is_added_once_and_never_replaced() {
+        let mut config = Config::default();
+        let hosted = Profile {
+            base_url: "https://models.example.test/v1".into(),
+            ..Profile::default()
+        };
+        assert_eq!(
+            config
+                .add_profile(" hosted ", hosted.clone(), false)
+                .unwrap(),
+            "hosted"
+        );
+        assert_eq!(config.default_profile, "local");
+        // A second add keeps the first, with what it carries.
+        config.profiles.get_mut("hosted").unwrap().api_key = Some(Secret::Literal("kept".into()));
+        let error = config
+            .add_profile("hosted", Profile::default(), true)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        assert_eq!(
+            config.default_profile, "local",
+            "a refused add selects nothing"
+        );
+        assert!(config.profiles["hosted"].api_key.is_some());
+
+        assert!(config.add_profile("  ", hosted.clone(), false).is_err());
+        assert!(config.add_profile("a/b", hosted.clone(), false).is_err());
+        let mut invalid = hosted.clone();
+        invalid.model.clear();
+        assert!(config.add_profile("bad", invalid, false).is_err());
+        assert!(!config.profiles.contains_key("bad"));
+        config.add_profile("third", hosted, true).unwrap();
+        assert_eq!(config.default_profile, "third");
+    }
+
+    #[test]
+    fn references_to_a_profile_name_every_setting_that_would_dangle() {
+        let mut config = config_from(
+            "default_profile = \"local\"\n[profiles.local]\n[profiles.local.routing.reviewer]\nprofile = \"claude\"\n[[profiles.local.fallback]]\nprofile = \"claude\"\n[profiles.claude]\n[aliases]\nbig = \"claude/opus\"\nplain = \"opus\"\n",
+        );
+        config.favorites = vec!["claude/opus".into(), "local/small".into()];
+        config.default_profile = "claude".into();
+        assert_eq!(
+            config.references_to("claude"),
+            [
+                "profiles.local.routing.reviewer.profile",
+                "profiles.local.fallback[0].profile",
+                "aliases.big",
+                "favorites",
+                "default_profile",
+            ]
+        );
+        assert_eq!(config.references_to("local"), ["favorites"]);
+        assert!(config.references_to("nobody").is_empty());
+    }
+
+    #[test]
+    fn references_are_checked_on_the_profile_as_it_will_run() {
+        let config = config_from("default_profile = \"local\"\n[profiles.local]\n");
+        config.check_references("local").unwrap();
+        let mut effective = config.profiles["local"].clone();
+        effective.routing.small = Some(RoleTarget::parse("gone/tiny").unwrap());
+        let message = format!(
+            "{:#}",
+            config
+                .check_profile_references("local", &effective)
+                .unwrap_err()
+        );
+        assert!(
+            message.contains("profiles.local.routing.small.profile"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_redacted_profile_hides_its_key_and_header_values() {
+        let mut profile = Profile {
+            api_key: Some(Secret::Literal("sk-secret".into())),
+            ..Profile::default()
+        };
+        profile
+            .headers
+            .insert("X-Org".into(), Secret::Literal("org-secret".into()));
+        profile
+            .headers
+            .insert("X-Env".into(), Secret::Environment { env: "ORG".into() });
+        let shown = toml::to_string_pretty(&profile.redacted()).unwrap();
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(
+            shown.contains("ORG"),
+            "a variable name is not a secret: {shown}"
+        );
     }
 }

@@ -9,8 +9,8 @@ use builder::{
 };
 use builder_core::{
     config::{
-        Config, OverrideAction, Profile, ProfileOverrides, describe_profile_setting,
-        displayed_keys, supported_keys,
+        Config, OverrideAction, Profile, ProfileOverrides, describe_override,
+        describe_profile_setting, displayed_keys, supported_keys,
     },
     store::Store,
 };
@@ -617,11 +617,7 @@ pub(super) async fn handle_set_command(
         if overrides.len() == 1 { "" } else { "s" }
     );
     for (key, action) in overrides.iter() {
-        let rendered = match action {
-            OverrideAction::Set(val) => format!("{key}={val}"),
-            OverrideAction::Unset => format!("{key}=unset (server default)"),
-        };
-        println!("    {}", ui::safe(&rendered));
+        println!("    {}", ui::safe(&describe_override(&key, &action)));
     }
     let window = agent.effective_context().await;
     println!(
@@ -677,29 +673,25 @@ fn print_effective_settings(
     overrides: &ProfileOverrides,
 ) {
     let mut rows = vec![ui::panel::section("Profile")];
-    let (sampling_keys, display_keys) = displayed_keys();
-    for key in display_keys {
-        if let Some(val) = describe_profile_setting(&agent.profile, key) {
-            let tag = match overrides.get(key) {
-                Some(OverrideAction::Set(_)) => " (override)",
-                Some(OverrideAction::Unset) => " (unset override)",
-                None => " (config.toml)",
-            };
-            rows.push(ui::panel::field(key, format!("{val}{tag}")));
-        }
-    }
-
+    let displayed = displayed_keys();
+    let setting_rows = |keys: Vec<&str>| -> Vec<_> {
+        keys.into_iter()
+            .filter_map(|key| {
+                let val = describe_profile_setting(&agent.profile, key)?;
+                let tag = match overrides.get(key) {
+                    Some(OverrideAction::Set(_)) => " (override)",
+                    Some(OverrideAction::Unset) => " (unset override)",
+                    None => " (config.toml)",
+                };
+                Some(ui::panel::field(key, format!("{val}{tag}")))
+            })
+            .collect()
+    };
+    rows.extend(setting_rows(displayed.plain));
+    rows.push(ui::panel::section("Routing (routing.*)"));
+    rows.extend(setting_rows(displayed.routing));
     rows.push(ui::panel::section("Sampling (completion.*)"));
-    for key in sampling_keys {
-        if let Some(val) = describe_profile_setting(&agent.profile, key) {
-            let tag = match overrides.get(key) {
-                Some(OverrideAction::Set(_)) => " (override)",
-                Some(OverrideAction::Unset) => " (unset override)",
-                None => " (config.toml)",
-            };
-            rows.push(ui::panel::field(key, format!("{val}{tag}")));
-        }
-    }
+    rows.extend(setting_rows(displayed.sampling));
 
     let mut extra_keys: std::collections::BTreeSet<String> =
         agent.profile.extra_body.keys().cloned().collect();
@@ -802,22 +794,29 @@ where
 mod tests {
     #[test]
     fn displayed_keys_follow_the_override_catalog() {
-        let (sampling, plain) = displayed_keys();
+        let builder_core::config::DisplayedKeys {
+            plain,
+            routing,
+            sampling,
+        } = displayed_keys();
         // Every catalog entry lands in exactly one list, in catalog order, so a
         // setting added to the catalog is shown without touching this file.
         let catalog: Vec<&str> = supported_keys().iter().map(|(key, _)| *key).collect();
         let position = |key: &str| catalog.iter().position(|k| *k == key).unwrap();
-        assert!(plain.windows(2).all(|w| position(w[0]) < position(w[1])));
-        assert!(sampling.windows(2).all(|w| position(w[0]) < position(w[1])));
+        for list in [&plain, &routing, &sampling] {
+            assert!(list.windows(2).all(|w| position(w[0]) < position(w[1])));
+        }
         assert_eq!(plain.first(), Some(&"model"));
-        assert_eq!(plain.last(), Some(&"reasoning_history"));
+        assert_eq!(plain.last(), Some(&"api_key_env"));
+        assert_eq!(routing.first(), Some(&"routing.planner"));
+        assert_eq!(routing.last(), Some(&"routing.escalate_on_stall"));
         assert!(plain.iter().all(|key| !key.contains('.')));
         assert_eq!(sampling.first(), Some(&"completion.temperature"));
         assert_eq!(sampling.last(), Some(&"completion.stop"));
         assert_eq!(
-            plain.len() + sampling.len() + 4,
+            plain.len() + routing.len() + sampling.len() + 5,
             catalog.len(),
-            "everything but the completion shortcut and the three open-ended patterns"
+            "everything but the completion shortcut and the four open-ended patterns"
         );
     }
 
