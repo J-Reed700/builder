@@ -709,7 +709,9 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         profile: Profile::default(),
         workspace: Workspace::open(
             ws_dir.path(),
-            &[ws_dir.path().to_owned()],
+            &[builder_core::config::TrustedWorkspace::Path(
+                ws_dir.path().to_owned(),
+            )],
             &home.path().join("config"),
             &Default::default(),
         )
@@ -817,7 +819,9 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
         profile: Profile::default(),
         workspace: Workspace::open(
             ws_dir.path(),
-            &[ws_dir.path().to_owned()],
+            &[builder_core::config::TrustedWorkspace::Path(
+                ws_dir.path().to_owned(),
+            )],
             &home.path().join("config"),
             &Default::default(),
         )

@@ -181,8 +181,8 @@ impl McpConfig {
         }
 
         if let Some(root) = workspace_root {
+            let ws_path = root.join(builder_core::config::trust::MCP_FILE);
             let builder_dir = root.join(".builder");
-            let ws_path = builder_dir.join("mcp.json");
             if let Some(cfg) = read_config_file_if_present(&builder_dir, &ws_path)? {
                 combined.merge(cfg);
             }

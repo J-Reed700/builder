@@ -24,7 +24,7 @@
 //!
 //! A project file is not the user's: a cloned repository ships it. The files
 //! are read only for a workspace the caller has found trusted (see
-//! `builder_tools::trust`), all with the same [`ProjectConfig`], whose fields
+//! [`super::trust`]), all with the same [`ProjectConfig`], whose fields
 //! are the whole allow-list. Anything else is an error naming the key and the
 //! file, because `deny_unknown_fields` rejects it before it can mean anything:
 //!

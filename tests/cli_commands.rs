@@ -223,7 +223,9 @@ async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
     local
         .headers
         .insert("X-Org".into(), Secret::Literal("org-doctor-secret".into()));
-    config.trusted_workspaces = vec![workspace.path().canonicalize().unwrap()];
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
     config.save(home.path()).unwrap();
     std::fs::write(
         workspace.path().join(".builder.toml"),

@@ -6,7 +6,7 @@ use crate::{
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::config::SandboxConfig;
+use builder_core::config::{SandboxConfig, TrustState, TrustedWorkspace, trust};
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -65,7 +65,7 @@ pub struct Workspace {
     sandbox: SandboxPolicy,
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
-    config_trusted: bool,
+    trust: TrustState,
     /// Builder's user configuration directory, as resolved by the caller (see
     /// [`builder_core::config::location::directory`]). File tools refuse it
     /// and the sandbox hides it.
@@ -86,16 +86,16 @@ impl Workspace {
         )
     }
 
-    /// Open a workspace, honoring its `.builder/hooks.toml` only when its
-    /// canonical root is listed in `trusted_workspaces` (the user config's
-    /// list; see [`crate::trust`]). `config_dir` is Builder's user
+    /// Open a workspace, honoring its `.builder/hooks.toml` only when
+    /// [`trust::trust_state`] finds its canonical root trusted by
+    /// `trusted_workspaces` (the user config's list). `config_dir` is Builder's user
     /// configuration directory as resolved once by the application: user
     /// hooks load from it, file tools refuse to touch it, and the sandbox
     /// hides it. `sandbox` is the `[sandbox]` config in effect; the
     /// `BUILDER_SANDBOX*` variables still win over it.
     pub fn open(
         root: &Path,
-        trusted_workspaces: &[PathBuf],
+        trusted_workspaces: &[TrustedWorkspace],
         config_dir: &Path,
         sandbox: &SandboxConfig,
     ) -> Result<Self> {
@@ -104,8 +104,8 @@ impl Workspace {
         let config_dir = config_dir
             .canonicalize()
             .unwrap_or_else(|_| config_dir.to_owned());
-        let config_trusted = crate::trust::is_trusted(&root, trusted_workspaces);
-        let hooks = HookRunner::load_for_workspace(&root, config_trusted, &config_dir);
+        let trust = trust::trust_state(&root, trusted_workspaces);
+        let hooks = HookRunner::load_for_workspace(&root, trust.is_trusted(), &config_dir);
         Ok(Self {
             root,
             observed: Arc::new(Mutex::new(HashMap::new())),
@@ -116,7 +116,7 @@ impl Workspace {
                 .with_config_dir(config_dir.clone()),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
-            config_trusted,
+            trust,
             config_dir,
         })
     }
@@ -142,16 +142,14 @@ impl Workspace {
     /// Whether this workspace's executable `.builder` configuration (hooks and
     /// MCP servers) may be honored.
     pub fn config_trusted(&self) -> bool {
-        self.config_trusted
+        self.trust.is_trusted()
     }
 
     /// Startup notices for the user: ignored untrusted configuration, and a
     /// hooks file that failed to load (which blocks every tool call).
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
-        if !self.config_trusted
-            && let Some(notice) = crate::trust::untrusted_notice(&self.root)
-        {
+        if let Some(notice) = trust::untrusted_notice(&self.root, self.trust) {
             notices.push(notice);
         }
         if let Some(error) = self.hooks.load_error() {

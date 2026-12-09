@@ -700,7 +700,9 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
         Some(0.85),
     );
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![workspace.path().canonicalize().unwrap()];
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
     config.save(home.path()).unwrap();
     std::fs::write(
         workspace.path().join(".builder.toml"),

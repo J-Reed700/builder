@@ -17,7 +17,6 @@ pub mod research;
 pub mod sandbox;
 pub mod semantic;
 pub mod skills;
-pub mod trust;
 
 pub use action::{
     Action, MAX_EDITS, Replacement, Risk, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_EVIDENCE,
