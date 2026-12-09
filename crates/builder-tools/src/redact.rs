@@ -7,13 +7,40 @@
 use regex::{Captures, Regex};
 use std::{borrow::Cow, sync::OnceLock};
 
+/// Credential formats with a fixed shape, replaced wholesale by a label.
+const TOKEN_RULES: &[(&str, &str)] = &[
+    (r"\bsk-ant-[A-Za-z0-9_-]{16,}\b", "[REDACTED:ANTHROPIC_KEY]"),
+    (
+        r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
+        "[REDACTED:API_KEY]",
+    ),
+    (
+        r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+        "[REDACTED:GITHUB_TOKEN]",
+    ),
+    (r"\bglpat-[A-Za-z0-9_-]{20,}", "[REDACTED:GITLAB_TOKEN]"),
+    (
+        r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b",
+        "[REDACTED:AWS_ACCESS_KEY]",
+    ),
+    (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "[REDACTED:SLACK_TOKEN]"),
+    (r"\b[sr]k_live_[A-Za-z0-9]{16,}", "[REDACTED:STRIPE_KEY]"),
+    (r"\bAIza[0-9A-Za-z_-]{35}", "[REDACTED:GOOGLE_API_KEY]"),
+    (
+        r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{16,}=*",
+        "${1}[REDACTED:BEARER_TOKEN]",
+    ),
+    // Three base64url segments whose header and payload are encoded JSON.
+    (
+        r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        "[REDACTED:JWT]",
+    ),
+];
+
 struct SecretPatterns {
     pem_private_key: Regex,
-    anthropic_key: Regex,
-    openai_sk_key: Regex,
-    github_token: Regex,
-    aws_access_key: Regex,
-    bearer_token: Regex,
+    tokens: Vec<(Regex, &'static str)>,
+    url_userinfo: Regex,
     env_assignment: Regex,
 }
 
@@ -21,32 +48,39 @@ fn patterns() -> &'static SecretPatterns {
     static PATTERNS: OnceLock<SecretPatterns> = OnceLock::new();
     PATTERNS.get_or_init(|| SecretPatterns {
         pem_private_key: Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            // PEM and PGP private blocks. A block with no END line (a read
+            // window that stops partway, a truncated paste) runs to the end of
+            // the text: leaking its body is worse than hiding what follows.
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*)",
         )
-        .expect("valid PEM regex"),
-        anthropic_key: Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{16,}\b")
-            .expect("valid Anthropic key regex"),
-        openai_sk_key: Regex::new(r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b")
-            .expect("valid sk- key regex"),
-        github_token: Regex::new(
-            r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
-        )
-        .expect("valid GitHub token regex"),
-        aws_access_key: Regex::new(r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b")
-            .expect("valid AWS access key regex"),
-        bearer_token: Regex::new(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{16,}=*")
-            .expect("valid Bearer token regex"),
-        // Matches KEY=value or "password": "value" / password=value assignments
-        // for secret-bearing identifier names. Value filtering further rejects
-        // placeholders and source expressions.
+        .expect("valid private key block regex"),
+        tokens: TOKEN_RULES
+            .iter()
+            .map(|(pattern, label)| (Regex::new(pattern).expect("valid token regex"), *label))
+            .collect(),
+        // `scheme://user:password@host`: only the password is secret. The user
+        // may be empty (`redis://:password@host`), and the password may itself
+        // hold `@`, so it runs to the last `@` before the path.
+        url_userinfo: Regex::new(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]*:)([^\s/]+)(@)")
+            .expect("valid URL userinfo regex"),
+        // Matches KEY=value, key: value and JSON-style "password": "value"
+        // assignments (an optional closing quote sits between key and
+        // separator) for secret-bearing identifier names. Value filtering
+        // further rejects placeholders and source expressions.
         env_assignment: Regex::new(
-            r#"(?i)\b([A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|BASIC_AUTH|AUTH_TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY))(\s*[:=]\s*)(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"'`,;)}\]]{8,}))"#,
+            r#"(?i)\b([A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|BASIC_AUTH|AUTH_TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY))(["']?\s*[:=]\s*)(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"'`,;)}\]]{8,}))"#,
         )
         .expect("valid secret assignment regex"),
     })
 }
 
 /// Redact known secret formats and high-entropy secret assignments from `input`.
+///
+/// This is the single redaction engine: every read path redacts the whole text
+/// before splitting it into lines, so multi-line secrets cannot slip through.
+/// Redaction never changes the number of line breaks; a private key block's
+/// replacement is followed by the block's newlines, so line numbers in the
+/// redacted text still match the source.
 pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     if input.is_empty() {
         return Cow::Borrowed(input);
@@ -54,45 +88,56 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     let p = patterns();
     let mut current: Cow<'_, str> = Cow::Borrowed(input);
 
-    macro_rules! apply_static {
+    macro_rules! apply {
         ($re:expr, $replacement:expr) => {
-            if let Cow::Owned(next) = $re.replace_all(&current, $replacement) {
+            // `replace_all` allocates whenever the pattern matched, even when
+            // the replacement kept the text; only a real change counts.
+            if let Cow::Owned(next) = $re.replace_all(&current, $replacement)
+                && next != *current
+            {
                 current = Cow::Owned(next);
             }
         };
     }
 
-    apply_static!(p.pem_private_key, "[REDACTED:PEM_PRIVATE_KEY]");
-    apply_static!(p.anthropic_key, "[REDACTED:ANTHROPIC_KEY]");
-    apply_static!(p.openai_sk_key, "[REDACTED:API_KEY]");
-    apply_static!(p.github_token, "[REDACTED:GITHUB_TOKEN]");
-    apply_static!(p.aws_access_key, "[REDACTED:AWS_ACCESS_KEY]");
-    apply_static!(p.bearer_token, "${1}[REDACTED:BEARER_TOKEN]");
-
-    if let Cow::Owned(next) = p
-        .env_assignment
-        .replace_all(&current, |caps: &Captures<'_>| {
-            let key = caps.get(1).map_or("", |m| m.as_str());
-            let sep = caps.get(2).map_or("=", |m| m.as_str());
-            let (quote, val) = if let Some(m) = caps.get(3) {
-                ("\"", m.as_str())
-            } else if let Some(m) = caps.get(4) {
-                ("'", m.as_str())
-            } else if let Some(m) = caps.get(5) {
-                ("", m.as_str())
-            } else {
-                return caps[0].to_owned();
-            };
-
-            if should_redact_assignment(key, val) {
-                format!("{key}{sep}{quote}[REDACTED:SECRET]{quote}")
-            } else {
-                caps[0].to_owned()
-            }
-        })
-    {
-        current = Cow::Owned(next);
+    apply!(p.pem_private_key, |caps: &Captures<'_>| {
+        let lines_spanned = caps[0].matches('\n').count();
+        format!("[REDACTED:PEM_PRIVATE_KEY]{}", "\n".repeat(lines_spanned))
+    });
+    for (re, replacement) in &p.tokens {
+        apply!(re, *replacement);
     }
+    apply!(p.url_userinfo, |caps: &Captures<'_>| {
+        if is_placeholder_reference(&caps[2]) {
+            caps[0].to_owned()
+        } else {
+            format!("{}[REDACTED:URL_PASSWORD]{}", &caps[1], &caps[3])
+        }
+    });
+    apply!(p.env_assignment, |caps: &Captures<'_>| {
+        let key = caps.get(1).map_or("", |m| m.as_str());
+        let sep = caps.get(2).map_or("=", |m| m.as_str());
+        let (quote, val) = if let Some(m) = caps.get(3) {
+            ("\"", m.as_str())
+        } else if let Some(m) = caps.get(4) {
+            ("'", m.as_str())
+        } else if let Some(m) = caps.get(5) {
+            // `password: Option<String>,` declares a type; it holds no secret.
+            // Only a `:` annotates a type; after `=` a CamelCase word is a value.
+            if sep.contains(':') && starts_with_type_expression(&current[m.start()..]) {
+                return caps[0].to_owned();
+            }
+            ("", m.as_str())
+        } else {
+            return caps[0].to_owned();
+        };
+
+        if should_redact_assignment(key, val, quote.is_empty()) {
+            format!("{key}{sep}{quote}[REDACTED:SECRET]{quote}")
+        } else {
+            caps[0].to_owned()
+        }
+    });
 
     current
 }
@@ -102,20 +147,115 @@ pub fn contains_secret(input: &str) -> bool {
     matches!(redact_secrets(input), Cow::Owned(_))
 }
 
-fn should_redact_assignment(key: &str, value: &str) -> bool {
+/// A value that refers to a secret instead of containing one: a template or
+/// environment reference, or text this engine already replaced.
+fn is_placeholder_reference(value: &str) -> bool {
+    value.starts_with("[REDACTED")
+        || value.starts_with('$')
+        || value.starts_with('<')
+        || value.starts_with('{')
+        || value.starts_with('%')
+}
+
+/// Unquoted source expressions such as `self.password`, `config::TOKEN`,
+/// `args->token`, `read(path)` or `secrets[0]`. Quoted literals never count.
+fn looks_like_code_expression(value: &str) -> bool {
+    if value.contains("::") || value.contains("->") || value.contains(['(', ')', '[']) {
+        return true;
+    }
+    // A dotted path of identifiers is code; a dotted token with digit-led
+    // segments or random mixed characters is a credential.
+    let is_identifier_path = value.contains('.')
+        && value.split('.').all(|segment| {
+            let mut chars = segment.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    is_identifier_path || (value.contains('.') && !looks_high_entropy(value))
+}
+
+/// Whether `text`, the rest of a line starting at an unquoted value, begins
+/// with a type expression such as `Option<String>,`, `CancellationToken)` or
+/// `std::sync::Arc<Mutex<Vec<u8>>>;`: a path whose last segment is a CamelCase
+/// identifier, optional balanced `<...>` generics, then a character that ends a
+/// type in a declaration (`,` `)` `>` `;` `{` `}` `=`) or the end of the line.
+/// A credential is never mistaken for one: a CamelCase identifier holds no
+/// digits and does not alternate case from one letter to the next.
+fn starts_with_type_expression(text: &str) -> bool {
+    let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = text;
+    let last = loop {
+        let end = rest.find(|c: char| !is_word_char(c)).unwrap_or(rest.len());
+        let (segment, after) = rest.split_at(end);
+        match after.strip_prefix("::") {
+            Some(next) => rest = next,
+            None => {
+                rest = after;
+                break segment;
+            }
+        }
+    };
+    if !is_camel_case_identifier(last) {
+        return false;
+    }
+    if let Some(generics) = rest.strip_prefix('<') {
+        let mut depth = 1usize;
+        let mut close = None;
+        for (at, c) in generics.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(at + 1);
+                        break;
+                    }
+                }
+                c if is_word_char(c) || matches!(c, ':' | ',' | ' ' | '&' | '\'') => {}
+                _ => return false,
+            }
+        }
+        let Some(close) = close else {
+            return false;
+        };
+        rest = &generics[close..];
+    }
+    matches!(
+        rest.trim_start_matches([' ', '\t']).chars().next(),
+        None | Some(',' | ')' | '>' | ';' | '{' | '}' | '=' | '\r' | '\n')
+    )
+}
+
+/// `CancellationToken`, `ApiKeyProvider`, `HTTPClient`: letters only, an
+/// uppercase start, and mostly runs of the same case. `Zk3Qf9Xt` and
+/// `ZkQfXtMpVlNr` are token-shaped, not type-shaped.
+fn is_camel_case_identifier(word: &str) -> bool {
+    let mut chars = word.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        || !word.chars().all(|c| c.is_ascii_alphabetic())
+        || !word.chars().any(|c| c.is_ascii_lowercase())
+    {
+        return false;
+    }
+    let case_switches = word
+        .as_bytes()
+        .windows(2)
+        .filter(|pair| pair[0].is_ascii_uppercase() != pair[1].is_ascii_uppercase())
+        .count();
+    case_switches * 2 < word.len()
+}
+
+fn should_redact_assignment(key: &str, value: &str, unquoted: bool) -> bool {
     let trimmed = value.trim();
     if trimmed.len() < 8 {
         return false;
     }
-    // Already redacted or clearly an interpolation/template/code expression.
-    if trimmed.starts_with("[REDACTED")
-        || trimmed.starts_with('$')
-        || trimmed.starts_with('<')
-        || trimmed.starts_with("env:")
-        || trimmed.contains('(')
-        || trimmed.contains(')')
-        || trimmed.contains("::")
-    {
+    if is_placeholder_reference(trimmed) || trimmed.starts_with("env:") {
+        return false;
+    }
+    if unquoted && looks_like_code_expression(trimmed) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -160,12 +300,14 @@ fn should_redact_assignment(key: &str, value: &str) -> bool {
         || key_upper.ends_with("TOKEN");
 
     if explicit_secret_key {
-        // Uppercase env-style or explicit secret keys with non-placeholder
-        // values of >= 8 chars and mixed characters or length >= 12.
+        // Uppercase env-style keys and quoted literals redact outright; any
+        // other unquoted value needs mixed characters or high entropy.
         let is_env_key = key
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        if is_env_key {
+        // A quoted literal assigned to a secret-named key is a secret whatever
+        // its shape: `"password": "correct horse battery staple"`.
+        if is_env_key || !unquoted {
             return true;
         }
         return looks_high_entropy(trimmed) || has_mixed_classes(trimmed);
@@ -291,6 +433,250 @@ mod tests {
         assert!(redacted.contains("SORT_KEY=created_at_timestamp"));
         assert!(redacted.contains("let token = parse_token(input);"));
         assert!(redacted.contains("API_KEY=your_api_key_here"));
+    }
+
+    #[test]
+    fn pem_block_is_redacted_whole_and_keeps_its_line_count() {
+        let source = "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\nafter";
+        let redacted = redact_secrets(source);
+        assert!(!redacted.contains("b3BlbnNzaC1rZXk"), "{redacted}");
+        assert_eq!(redacted.lines().count(), source.lines().count());
+        let lines: Vec<&str> = redacted.lines().collect();
+        assert_eq!(lines[0], "before");
+        assert_eq!(lines[1], "[REDACTED:PEM_PRIVATE_KEY]");
+        assert_eq!(lines[5], "after");
+    }
+
+    #[test]
+    fn source_expressions_are_not_mistaken_for_secrets() {
+        for code in [
+            "password: self.password,",
+            "token: args.token_value,",
+            "api_key: self.config.api_key.clone(),",
+            "let secret = std::env::var(name);",
+            "password_file: args.password_file_path,",
+            "let token = creds->access_token;",
+            "secret = secrets[index_value]",
+        ] {
+            assert!(
+                matches!(redact_secrets(code), Cow::Borrowed(_)),
+                "{code} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_literals_and_high_entropy_tokens_stay_redacted() {
+        for secret in [
+            "password = \"hunter2(real)pass\"",
+            "PASSWORD=Zk3.9fQ.xT2mP7vL4n",
+            "db_password: \"self.password\"",
+        ] {
+            assert!(contains_secret(secret), "{secret} was not redacted");
+        }
+    }
+
+    #[test]
+    fn url_userinfo_redacts_only_the_password() {
+        let redacted =
+            redact_secrets("DATABASE_URL=postgres://app_user:hunter2pass@db.internal:5432/app");
+        assert_eq!(
+            redacted,
+            "DATABASE_URL=postgres://app_user:[REDACTED:URL_PASSWORD]@db.internal:5432/app"
+        );
+        for harmless in [
+            "https://example.com:8080/path@x",
+            "ssh://git@github.com/org/repo",
+            "postgres://user:${DB_PASSWORD}@host/db",
+            "postgres://user:<password>@host/db",
+        ] {
+            assert!(
+                matches!(redact_secrets(harmless), Cow::Borrowed(_)),
+                "{harmless} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_token_formats_are_redacted_and_lookalikes_are_not() {
+        // The Slack fixtures are split so secret scanners do not take them for live tokens.
+        let secrets = [
+            (
+                concat!("xoxb", "-123456789012-abcdefghijklmnop"),
+                "[REDACTED:SLACK_TOKEN]",
+            ),
+            (
+                concat!("xoxp", "-123456789012-abcdefghijklmnop"),
+                "[REDACTED:SLACK_TOKEN]",
+            ),
+            ("sk_live_abcdefghijklmnop1234", "[REDACTED:STRIPE_KEY]"),
+            ("rk_live_abcdefghijklmnop1234", "[REDACTED:STRIPE_KEY]"),
+            (
+                "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+                "[REDACTED:GOOGLE_API_KEY]",
+            ),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r",
+                "[REDACTED:JWT]",
+            ),
+            ("glpat-abcdefghij1234567890", "[REDACTED:GITLAB_TOKEN]"),
+        ];
+        for (secret, label) in secrets {
+            let text = format!("value {secret} end");
+            assert_eq!(
+                redact_secrets(&text),
+                format!("value {label} end"),
+                "{secret}"
+            );
+        }
+        for harmless in [
+            "xoxb-short",
+            "sk_test_abcdefghijklmnop1234",
+            "AIzaShort",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx",
+            "glpat-short",
+            "the xoxo-hugs-and-kisses token",
+        ] {
+            assert!(
+                matches!(redact_secrets(harmless), Cow::Borrowed(_)),
+                "{harmless} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn type_annotations_are_not_mistaken_for_secrets() {
+        for code in [
+            "pub password: Option<String>,",
+            "pub token: CancellationToken,",
+            "api_key: ApiKeyProvider,",
+            "password: SecretString,",
+            "fn new(token: CancellationToken) -> Self {",
+            "password: HashMap<String, String>,",
+            "token: std::sync::Arc<Mutex<TokenSource>>;",
+            "password: SecretString = Default::default()",
+            "struct Login { password: SecretString }",
+            "secret: HTTPClientFactory",
+            "pub api_key: Option<ApiKeyProvider>\r\n",
+        ] {
+            assert!(
+                matches!(redact_secrets(code), Cow::Borrowed(_)),
+                "{code} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn token_shaped_values_are_redacted_even_where_a_type_could_stand() {
+        for secret in [
+            "token: Zk3Qf9Xt2Mp7Vl4N,",
+            "api_key: AbCd1234EfGh5678,",
+            "password: ZkQfXtMpVlNrBcDw;",
+            "password: Option<String>x7Qm2Zp9Lk4Wv8",
+            "SECRET_TOKEN=CancellationToken",
+        ] {
+            assert!(contains_secret(secret), "{secret} was not redacted");
+        }
+    }
+
+    #[test]
+    fn json_and_yaml_quoted_keys_are_redacted() {
+        for (input, expected) in [
+            (
+                r#""password": "s3cr3tValue99xx""#,
+                r#""password": "[REDACTED:SECRET]""#,
+            ),
+            (
+                r#"{"api_key": "abcdef1234567890abcdef"}"#,
+                r#"{"api_key": "[REDACTED:SECRET]"}"#,
+            ),
+            (
+                r#"password: "correct horse battery staple""#,
+                r#"password: "[REDACTED:SECRET]""#,
+            ),
+            (
+                "'token': 'aB3dE6gH9jK2mN5p'",
+                "'token': '[REDACTED:SECRET]'",
+            ),
+            (
+                r#""db_password" : "hunter2hunter2""#,
+                r#""db_password" : "[REDACTED:SECRET]""#,
+            ),
+        ] {
+            assert_eq!(redact_secrets(input), expected, "{input}");
+        }
+        for harmless in [
+            r#""password": "${DB_PASSWORD}""#,
+            r#""password": """#,
+            r#""api_key": "your_api_key_here""#,
+            r#""token_count": "123456789""#,
+            r#""sort_key": "created_at_timestamp""#,
+            r#""password": "short""#,
+        ] {
+            assert!(
+                matches!(redact_secrets(harmless), Cow::Borrowed(_)),
+                "{harmless} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn url_userinfo_covers_an_empty_user_and_an_at_sign_in_the_password() {
+        assert_eq!(
+            redact_secrets("redis://:pw123456@cache.internal:6379/0"),
+            "redis://:[REDACTED:URL_PASSWORD]@cache.internal:6379/0"
+        );
+        assert_eq!(
+            redact_secrets("https://user:p@ss@host.example/x"),
+            "https://user:[REDACTED:URL_PASSWORD]@host.example/x"
+        );
+        for harmless in [
+            "http://:8080/path",
+            "redis://cache.internal:6379/0",
+            "redis://:${REDIS_PASSWORD}@host",
+        ] {
+            assert!(
+                matches!(redact_secrets(harmless), Cow::Borrowed(_)),
+                "{harmless} was redacted"
+            );
+        }
+    }
+
+    #[test]
+    fn pgp_and_unterminated_private_blocks_are_redacted_keeping_lines() {
+        let pgp = "x\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQdGBF4AAAA\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----\ny";
+        let redacted = redact_secrets(pgp);
+        assert!(!redacted.contains("lQdGBF4AAAA"), "{redacted}");
+        assert_eq!(redacted.lines().count(), pgp.lines().count());
+        assert!(redacted.ends_with("\ny"), "{redacted}");
+
+        for unterminated in [
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\nmoreBody\n",
+            "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQdGBF4AAAA\nmoreBody",
+        ] {
+            let redacted = redact_secrets(unterminated);
+            assert!(
+                !redacted.contains("MIIEpAIBAAKCAQEA") && !redacted.contains("lQdGBF4AAAA"),
+                "{redacted}"
+            );
+            assert!(!redacted.contains("moreBody"), "{redacted}");
+            assert_eq!(
+                redacted.matches('\n').count(),
+                unterminated.matches('\n').count()
+            );
+            assert!(redacted.starts_with("before\n[REDACTED:PEM_PRIVATE_KEY]"));
+        }
+
+        // A YAML block scalar holding a key is covered by its BEGIN line.
+        let yaml = "private_key: |\n  -----BEGIN PRIVATE KEY-----\n  MIIEvQIBADAN\n  -----END PRIVATE KEY-----\nnext: 1";
+        let redacted = redact_secrets(yaml);
+        assert!(!redacted.contains("MIIEvQIBADAN"), "{redacted}");
+        assert!(redacted.ends_with("next: 1"), "{redacted}");
+
+        // A public key block is not private material.
+        let public =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQINBF4\n-----END PGP PUBLIC KEY BLOCK-----";
+        assert!(matches!(redact_secrets(public), Cow::Borrowed(_)));
     }
 
     #[test]

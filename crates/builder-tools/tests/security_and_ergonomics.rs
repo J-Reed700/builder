@@ -517,3 +517,81 @@ fn registry_definitions_expose_new_tools_and_risks() {
         Risk::Execute
     );
 }
+
+fn read(path: &str) -> Action {
+    Action::ReadFile {
+        path: path.into(),
+        start_line: None,
+        end_line: None,
+    }
+}
+
+const PEM_SOURCE: &str = "const A: u8 = 1;\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nAAAAB3NzaC1yc2EAAAADAQAB\n-----END OPENSSH PRIVATE KEY-----\nconst B: u8 = 2;\n";
+
+#[tokio::test]
+async fn read_file_and_search_redact_multiline_pem_and_keep_line_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("keys.txt"), PEM_SOURCE).unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+
+    let read_out = workspace.execute(&read("keys.txt")).await.unwrap();
+    assert!(!read_out.contains("b3BlbnNzaC1rZXk"), "{read_out}");
+    assert!(!read_out.contains("AAAAB3NzaC1yc2E"), "{read_out}");
+    assert!(
+        read_out.contains("    2|[REDACTED:PEM_PRIVATE_KEY]"),
+        "{read_out}"
+    );
+    // The line after the block keeps its source line number, so edits that
+    // cite it still address the right line.
+    assert!(read_out.contains("    6|const B: u8 = 2;"), "{read_out}");
+    assert!(read_out.contains("6 total lines"), "{read_out}");
+
+    let search = |query: &str| Action::Search {
+        query: query.into(),
+        glob: None,
+        regex: false,
+        case_insensitive: false,
+        context_lines: 0,
+    };
+    let hit = workspace.execute(&search("const B")).await.unwrap();
+    assert!(hit.contains("keys.txt:6: const B: u8 = 2;"), "{hit}");
+    // A pattern cannot find, or confirm the existence of, redacted text.
+    let miss = workspace.execute(&search("b3BlbnNzaC1rZXk")).await.unwrap();
+    assert!(!miss.contains("keys.txt"), "{miss}");
+    let context = workspace
+        .execute(&Action::Search {
+            query: "const A".into(),
+            glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 5,
+        })
+        .await
+        .unwrap();
+    assert!(!context.contains("b3BlbnNzaC1rZXk"), "{context}");
+}
+
+#[tokio::test]
+async fn failed_edit_hints_do_not_quote_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("cfg.txt"),
+        "name = a\nkey = sk-ant-api03-abcdefghijklmnop1234567890\nname = b\n",
+    )
+    .unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    // The anchor line matches exactly once, so the error quotes the source
+    // that follows it.
+    let error = workspace
+        .execute(&Action::EditFile {
+            path: "cfg.txt".into(),
+            old: "name = a\nmissing".into(),
+            new: "name = z".into(),
+        })
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("possible first-line anchor"), "{message}");
+    assert!(!message.contains("sk-ant-api03"), "{message}");
+    assert!(message.contains("[REDACTED:ANTHROPIC_KEY]"), "{message}");
+}
