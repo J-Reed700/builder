@@ -653,8 +653,13 @@ fn ensure_no_pending_tool_batch(original: &[Message]) -> Result<()> {
 
 /// Find the starting index of the verbatim tail while keeping assistant tool
 /// requests paired with all of their tool results.
-fn find_tail_boundary(original: &[Message], profile: &Profile, before: usize) -> usize {
-    let tail_budget = (profile.context_tokens / 8).min(12000).min(before / 4);
+fn find_tail_boundary(
+    original: &[Message],
+    profile: &Profile,
+    context_tokens: usize,
+    before: usize,
+) -> usize {
+    let tail_budget = (context_tokens / 8).min(12000).min(before / 4);
     let mut boundary = original.len();
     let mut tail_tokens = 0;
     while boundary > 0 {
@@ -840,6 +845,8 @@ fn assemble_checkpoint_context(
 }
 
 struct FragmentSummaryParams<'a> {
+    /// The window the fragment must fit with its reserved output.
+    context_tokens: usize,
     instructions: &'a str,
     initial_budget: usize,
     reserved: usize,
@@ -855,13 +862,17 @@ impl<P: Provider> Agent<P> {
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
-        self.checkpoint_context(store, emit).await
+        let context_tokens = self.effective_context().await;
+        self.checkpoint_context(store, emit, context_tokens).await
     }
 
-    async fn checkpoint_context(
+    /// Checkpoint against a window of `context_tokens`: what the server
+    /// offers now, which a run has already resolved for its round.
+    pub(super) async fn checkpoint_context(
         &self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
+        context_tokens: usize,
     ) -> Result<bool> {
         let original = store.messages(&self.session)?;
         ensure_no_pending_tool_batch(&original)?;
@@ -873,7 +884,7 @@ impl<P: Provider> Agent<P> {
         // The same server count the request budget uses, so these notices
         // agree with the automatic-compaction trigger that precedes them.
         let calibration = self.load_calibration(store);
-        let boundary = find_tail_boundary(&original, &self.profile, before);
+        let boundary = find_tail_boundary(&original, &self.profile, context_tokens, before);
 
         // Do not shrink a single new user prompt or silently shorten instructions.
         let older: Vec<_> = original[..boundary]
@@ -890,9 +901,9 @@ impl<P: Provider> Agent<P> {
         let initial_budget = self
             .profile
             .max_output_tokens
-            .min((self.profile.context_tokens / 4).max(1024))
+            .min((context_tokens / 4).max(1024))
             .min(16384);
-        let summary_limit = handoff_limit(estimate_tokens(&older), self.profile.context_tokens);
+        let summary_limit = handoff_limit(estimate_tokens(&older), context_tokens);
         // Conservative estimator charges roughly one token per two UTF-8 bytes.
         let summary_byte_limit = summary_limit.saturating_mul(2).saturating_sub(128);
         let history = store.history_messages(&self.session)?;
@@ -906,15 +917,17 @@ impl<P: Provider> Agent<P> {
 
         emit(AgentEvent::Compacting {
             before: calibration.conversation(before),
-            context_tokens: self.profile.context_tokens,
+            context_tokens,
         });
         let protected_users = self.user_memory(store, &tail_users, emit).await?;
         let inventory_cost = estimate_tokens(&[Message::text(Role::Assistant, &inventory)]);
         // Reserve retry headroom before choosing fragments so a length failure
-        // can retry identical input with a larger output allowance.
+        // can retry identical input with a larger output allowance. A fresh
+        // allowance knows the most one response may need, its retry and the
+        // ceiling included, which is what this reserves.
         let reserved = OutputAllowance::new(initial_budget)
             .largest_output()
-            .min(self.profile.context_tokens / 2);
+            .min(context_tokens / 2);
         let retained =
             collect_retained_messages(&systems, &protected_users, &original, latest_user, boundary);
         ensure!(
@@ -923,7 +936,7 @@ impl<P: Provider> Agent<P> {
                 + summary_limit
                 + inventory_cost
                 + CONTEXT_HEADROOM
-                < self.profile.context_tokens,
+                < context_tokens,
             "Context budget: system and active user instructions leave no room for a summary. Original history is intact."
         );
 
@@ -937,6 +950,7 @@ impl<P: Provider> Agent<P> {
                 reserved,
                 summary_limit,
                 summary_byte_limit,
+                context_tokens,
                 emit,
             )
             .await?;
@@ -945,7 +959,7 @@ impl<P: Provider> Agent<P> {
         let working_budget = working_budget(
             before,
             sent(&retained) + estimate_tokens(std::slice::from_ref(&handoff)),
-            self.profile.context_tokens,
+            context_tokens,
             self.profile.compact_at_percent,
             self.profile.max_output_tokens,
         );
@@ -974,7 +988,7 @@ impl<P: Provider> Agent<P> {
         );
         let after = sent(&context);
         ensure!(
-            after < before && after + self.profile.max_output_tokens < self.profile.context_tokens,
+            after < before && after + self.profile.max_output_tokens < context_tokens,
             "Compaction did not free enough context; original history is intact"
         );
         ensure!(
@@ -985,7 +999,7 @@ impl<P: Provider> Agent<P> {
         emit(AgentEvent::Compacted {
             before: calibration.conversation(before),
             after: calibration.conversation(after),
-            context_tokens: self.profile.context_tokens,
+            context_tokens,
         });
         Ok(true)
     }
@@ -1000,6 +1014,7 @@ impl<P: Provider> Agent<P> {
         reserved: usize,
         summary_limit: usize,
         summary_byte_limit: usize,
+        context_tokens: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<String> {
         // The summarizer reads answers and tool traffic, not reasoning streams.
@@ -1033,9 +1048,10 @@ impl<P: Provider> Agent<P> {
                 &header,
                 remaining,
                 reserved,
-                self.profile.context_tokens,
+                context_tokens,
             )?;
             let params = FragmentSummaryParams {
+                context_tokens,
                 instructions: &instructions,
                 initial_budget,
                 reserved,
@@ -1146,8 +1162,7 @@ impl<P: Provider> Agent<P> {
                             ),
                         );
                         ensure!(
-                            estimate_tokens(&request) + params.reserved
-                                <= self.profile.context_tokens,
+                            estimate_tokens(&request) + params.reserved <= params.context_tokens,
                             "No room for a shortening retry; original context is intact"
                         );
                         shortened = true;
@@ -1169,10 +1184,9 @@ impl<P: Provider> Agent<P> {
                     // The fragment was sized so `reserved` fits beside its input;
                     // a compaction request carries no runtime block.
                     if error.is::<OutputLimit>()
-                        && let Some(budget) =
-                            allowance.grow(self.profile.context_tokens.saturating_sub(
-                                estimate_tokens(&request).saturating_add(CONTEXT_HEADROOM),
-                            ))
+                        && let Some(budget) = allowance.grow(params.context_tokens.saturating_sub(
+                            estimate_tokens(&request).saturating_add(CONTEXT_HEADROOM),
+                        ))
                     {
                         emit(AgentEvent::OutputRecovery { budget });
                         continue;

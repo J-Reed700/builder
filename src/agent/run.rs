@@ -9,8 +9,8 @@ use super::progress::{
 };
 use super::routing::{RoundSignal, RouteTransition, TransitionReason, has_implementation_activity};
 use super::{
-    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, MIN_PROBED_CONTEXT, RunOptions,
-    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, RunOptions, allowance::OutputAllowance,
+    pending, request::RequestContext, subagent_slots,
 };
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -241,20 +241,8 @@ async fn run_loop<P: Provider>(
         // Re-check server context capacity on each round so that if a lazy or
         // macro-phase llama-gate swap completed, we respect the loaded model's
         // real context limit.
-        let effective_context_tokens = {
-            let agent = access.as_ref();
-            match agent.provider.context_capacity().await {
-                Some(server)
-                    if server >= MIN_PROBED_CONTEXT && server < agent.profile.context_tokens =>
-                {
-                    if server.saturating_sub(allowance.tokens()) <= CONTEXT_HEADROOM {
-                        allowance.lower_to(server / 4);
-                    }
-                    server
-                }
-                _ => agent.profile.context_tokens,
-            }
-        };
+        let effective_context_tokens = access.as_ref().effective_context().await;
+        allowance.fit_to(effective_context_tokens);
         // Room for the answer and its one larger retry.
         if budget_end == BudgetEnd::Report
             && access

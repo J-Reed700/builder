@@ -1,8 +1,21 @@
 //! The output-token allowance of a run and the one-retry policy that grows it.
+use super::CONTEXT_HEADROOM;
 
 /// Most tokens a single response may be allowed after recovering from
 /// `OutputLimit`.
 const MAX_OUTPUT_TOKENS: usize = 65_536;
+
+/// The output budget a window of `context` tokens can carry: `budget`, or a
+/// quarter of the window when the budget would leave the prompt no more than
+/// [`CONTEXT_HEADROOM`]. The one rule for a server whose window is smaller
+/// than the one configured, for the profile and for a run's allowance alike.
+pub(super) fn fit_output(context: usize, budget: usize) -> usize {
+    if context.saturating_sub(budget) <= CONTEXT_HEADROOM {
+        budget.min(context / 4)
+    } else {
+        budget
+    }
+}
 
 /// How many tokens the next response may generate, shared by everything that
 /// answers for one run: its rounds and, for a subagent, its final report.
@@ -47,11 +60,11 @@ impl OutputAllowance {
         }
     }
 
-    /// Lowers the allowance to `tokens` when that is less, for a server whose
-    /// context leaves no room for the allowance. Whether this response has
-    /// already retried is unchanged.
-    pub(super) fn lower_to(&mut self, tokens: usize) {
-        self.tokens = self.tokens.min(tokens);
+    /// Lowers the allowance to what a window of `context` tokens can carry
+    /// (see [`fit_output`]). It is never raised, and whether this response
+    /// has already retried is unchanged.
+    pub(super) fn fit_to(&mut self, context: usize) {
+        self.tokens = fit_output(context, self.tokens);
     }
 
     /// After an `OutputLimit`, doubles the allowance, at most to the ceiling
@@ -131,14 +144,23 @@ mod tests {
     }
 
     #[test]
-    fn lowering_only_ever_lowers_and_keeps_the_retry_state() {
-        let mut allowance = OutputAllowance::new(16_384);
-        allowance.lower_to(8000);
-        assert_eq!(allowance.tokens(), 8000);
-        allowance.lower_to(9000);
-        assert_eq!(allowance.tokens(), 8000, "never raised");
-        assert_eq!(allowance.grow(ROOM), Some(16_000));
-        allowance.lower_to(4000);
+    fn fitting_lowers_to_a_quarter_of_a_window_with_no_room_and_keeps_the_retry_state() {
+        // A window that leaves more than the headroom is left alone.
+        assert_eq!(fit_output(16_384, 8_192), 8_192);
+        assert_eq!(fit_output(9_217, 8_192), 8_192);
+        // At exactly the headroom, and below it, the budget drops to a quarter.
+        assert_eq!(fit_output(9_216, 8_192), 2_304);
+        assert_eq!(fit_output(4_096, 8_192), 1_024);
+        // Never raised: a budget under a quarter stays.
+        assert_eq!(fit_output(8_000, 7_500), 2_000);
+        assert_eq!(fit_output(1_500, 100), 100);
+
+        let mut allowance = OutputAllowance::new(8_192);
+        allowance.fit_to(16_384);
+        assert_eq!(allowance.tokens(), 8_192);
+        assert_eq!(allowance.grow(ROOM), Some(16_384));
+        allowance.fit_to(8_192);
+        assert_eq!(allowance.tokens(), 2_048);
         assert_eq!(allowance.grow(ROOM), None, "the retry was already spent");
     }
 
