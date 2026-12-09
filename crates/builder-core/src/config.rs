@@ -259,6 +259,16 @@ pub struct CompletionOptions {
     pub stop: Vec<String>,
 }
 
+/// Whether a request lets the model call the tools it is sent. `None` keeps
+/// the definitions in the prompt, so the server's cached prefix survives, and
+/// tells the server not to use them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+}
+
 /// Request-scoped runtime configuration separated from immutable HTTP transport
 /// settings (`api`, `base_url`, credentials, headers, and client timeouts).
 ///
@@ -267,6 +277,9 @@ pub struct CompletionOptions {
 /// `reqwest::Client` on `/model`, `/set`, `/settings`, or `fit_context`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRuntimeConfig {
+    /// Whether this request lets the model call the tools it is sent. Not a
+    /// profile setting: a run withholds tools for a forced conclusion.
+    pub tool_choice: ToolChoice,
     pub model: String,
     pub stream: bool,
     pub stream_usage: bool,
@@ -282,6 +295,7 @@ pub struct SessionRuntimeConfig {
 impl SessionRuntimeConfig {
     pub fn from_profile(profile: &Profile) -> Self {
         Self {
+            tool_choice: ToolChoice::Auto,
             model: profile.model.clone(),
             stream: profile.stream,
             stream_usage: profile.stream_usage,

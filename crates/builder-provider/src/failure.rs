@@ -11,6 +11,8 @@ pub(crate) struct Failure {
     pub(crate) retry: bool,
     pub(crate) retry_after: Option<u64>,
     pub(crate) output_limit: bool,
+    /// The HTTP status of the response that failed, when there was one.
+    pub(crate) status: Option<u16>,
 }
 /// Whether an HTTP status, or the same number inside a streamed error, is
 /// worth another attempt: timeouts, rate limits, and server-side failures.
@@ -53,7 +55,16 @@ impl Failure {
             retry: retryable_status(status.as_u16()),
             retry_after,
             output_limit: false,
+            status: Some(status.as_u16()),
         }
+    }
+    /// A definitive rejection of the request itself (400 Bad Request, 422
+    /// Unprocessable Entity; never retried) whose server message names
+    /// `field`: the server does not accept an optional field of the request.
+    /// Other statuses (credentials, a missing route, a size limit) say
+    /// nothing about the field, whatever their text mentions.
+    pub(crate) fn rejects_field(&self, field: &str) -> bool {
+        !self.retry && matches!(self.status, Some(400 | 422)) && self.reason.contains(field)
     }
     pub(crate) fn transient(reason: impl Into<String>) -> Self {
         Self {
@@ -61,6 +72,7 @@ impl Failure {
             retry: true,
             retry_after: None,
             output_limit: false,
+            status: None,
         }
     }
     pub(crate) fn permanent(reason: impl Into<String>) -> Self {
@@ -69,6 +81,7 @@ impl Failure {
             retry: false,
             retry_after: None,
             output_limit: false,
+            status: None,
         }
     }
 }

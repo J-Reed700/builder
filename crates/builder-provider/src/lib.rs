@@ -174,6 +174,7 @@ pub trait DynProvider {
         max_output_tokens: usize,
         emit: &'a mut dyn FnMut(Event),
     ) -> BoxedResponse<'a>;
+    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>>;
 }
 
 impl<P: Provider> DynProvider for P {
@@ -203,6 +204,9 @@ impl<P: Provider> DynProvider for P {
         emit: &'a mut dyn FnMut(Event),
     ) -> BoxedResponse<'a> {
         Box::pin(self.complete_json(messages, max_output_tokens, emit))
+    }
+    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>> {
+        Box::pin(self.context_capacity())
     }
 }
 

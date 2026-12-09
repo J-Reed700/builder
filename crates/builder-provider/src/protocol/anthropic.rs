@@ -8,7 +8,7 @@ use crate::{
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, Secret, SessionRuntimeConfig};
+use builder_core::config::{Profile, Secret, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
@@ -277,6 +277,9 @@ pub(super) fn encode(
             last["cache_control"] = json!({"type": "ephemeral"});
         }
         body["tools"] = Value::Array(defs);
+        if runtime.tool_choice == ToolChoice::None {
+            body["tool_choice"] = json!({"type": "none"});
+        }
     }
     let c = &runtime.completion;
     if let Some(v) = c.temperature {
@@ -693,6 +696,29 @@ mod tests {
         history.push(Message::text(Role::Assistant, "done"));
         history.push(Message::text(Role::User, "again"));
         assert_eq!(thinking(&history).unwrap()["budget_tokens"], 1024);
+    }
+
+    #[test]
+    fn tool_choice_none_keeps_the_definitions_and_declines_their_use() {
+        let tools = vec![
+            json!({"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object"}}}),
+        ];
+        let messages = [Message::text(Role::User, "hi")];
+        let mut runtime = SessionRuntimeConfig::from(&Profile::default());
+        let auto = encode(&runtime, &messages, &tools, &options(), false)
+            .unwrap()
+            .body;
+        assert!(auto.get("tool_choice").is_none());
+        runtime.tool_choice = ToolChoice::None;
+        let none = encode(&runtime, &messages, &tools, &options(), false)
+            .unwrap()
+            .body;
+        assert_eq!(none["tool_choice"], json!({"type": "none"}));
+        assert_eq!(none["tools"], auto["tools"], "the cached prefix is kept");
+        let bare = encode(&runtime, &messages, &[], &options(), false)
+            .unwrap()
+            .body;
+        assert!(bare.get("tool_choice").is_none());
     }
 
     fn options() -> Options {

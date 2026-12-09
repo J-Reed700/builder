@@ -13,13 +13,16 @@ use crate::reply::Reply;
 use crate::{Event, OutputLimit, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::{
-    config::{Api, Profile, SessionRuntimeConfig},
+    config::{Api, Profile, SessionRuntimeConfig, ToolChoice},
     protocol::Message,
 };
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
-use std::sync::RwLock as StdRwLock;
+use std::sync::{
+    RwLock as StdRwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
@@ -160,7 +163,23 @@ pub struct Endpoint {
     /// Derived requests (memory extraction) that must not spend their small
     /// output budget on hidden reasoning.
     suppress_thinking: bool,
+    /// The server rejected `tool_choice`, so requests stop sending it. Reset
+    /// when the endpoint is reconfigured to another server or model.
+    tool_choice_declined: AtomicBool,
 }
+
+/// The server rejected the optional `tool_choice` field; the request is sent
+/// again without it.
+#[derive(Debug)]
+struct ToolChoiceRejected(String);
+
+impl std::fmt::Display for ToolChoiceRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolChoiceRejected {}
 
 impl Endpoint {
     /// The same endpoint, with thinking switched off where the protocol or
@@ -181,6 +200,7 @@ impl Endpoint {
             props: AsyncRwLock::new(None),
             probe_lock: AsyncMutex::new(()),
             suppress_thinking: false,
+            tool_choice_declined: AtomicBool::new(false),
         })
     }
 
@@ -227,6 +247,7 @@ impl Endpoint {
         };
         if !reused || !prev_model.eq_ignore_ascii_case(&profile.model) {
             self.invalidate_props().await;
+            *self.tool_choice_declined.get_mut() = false;
         }
         Ok(reused)
     }
@@ -605,7 +626,53 @@ impl Endpoint {
         self.transport.protocol.decode(response, stream, emit).await
     }
 
+    /// Send a request, and when the server rejects the optional `tool_choice`
+    /// field (400 or 422 naming it), send it again without the field and stop
+    /// sending it to this server. The field only asks the model not to call
+    /// tools; a server that cannot take it must not lose the whole response,
+    /// and a session must not wedge on the same rejection at every retry.
+    ///
+    /// The second request has a different body, so it is a request of its own,
+    /// not another attempt at the first: it announces its own prompt size and
+    /// starts again at attempt 1 with the profile's whole attempt budget.
     async fn respond(
+        &self,
+        runtime: &SessionRuntimeConfig,
+        messages: &[Message],
+        tools: &[Value],
+        max_output_tokens: usize,
+        json_mode: bool,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Reply> {
+        let mut runtime = runtime.clone();
+        if self.tool_choice_declined.load(Ordering::Relaxed) {
+            runtime.tool_choice = ToolChoice::Auto;
+        }
+        loop {
+            match self
+                .respond_once(
+                    &runtime,
+                    messages,
+                    tools,
+                    max_output_tokens,
+                    json_mode,
+                    emit,
+                )
+                .await
+            {
+                Err(error)
+                    if runtime.tool_choice == ToolChoice::None
+                        && error.is::<ToolChoiceRejected>() =>
+                {
+                    self.tool_choice_declined.store(true, Ordering::Relaxed);
+                    runtime.tool_choice = ToolChoice::Auto;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn respond_once(
         &self,
         runtime: &SessionRuntimeConfig,
         messages: &[Message],
@@ -642,6 +709,11 @@ impl Endpoint {
                     if !failure.retry || number == runtime.max_attempts {
                         if failure.output_limit {
                             return Err(OutputLimit.into());
+                        }
+                        if runtime.tool_choice == ToolChoice::None
+                            && failure.rejects_field("tool_choice")
+                        {
+                            return Err(ToolChoiceRejected(failure.reason).into());
                         }
                         bail!(
                             "{} (attempt {number}/{}). Conversation saved; resume to retry.",
