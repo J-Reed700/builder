@@ -4,7 +4,8 @@ mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{Agent, SYSTEM},
-    input::model::{ModelPick, choose, format_context_compact, model_badges},
+    input::model::{ModelPick, choose},
+    presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
 use builder_core::{
@@ -189,21 +190,13 @@ async fn app(cli: Cli) -> Result<()> {
             || !io::stdout().is_terminal();
         if plain {
             if let Some(gate) = &catalog.gate {
-                eprintln!(
-                    "llama-gate: active {}{}",
-                    ui::safe(gate.active_model.as_deref().unwrap_or("none")),
-                    gate.per_slot_context
-                        .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)))
-                );
+                eprintln!("{}", ui::safe(&format_gate_status_line(gate)));
             }
             for entry in &catalog.models {
-                let option = interactive::picker_option(entry);
-                let badges = model_badges(&option, &profile.model);
-                if badges.is_empty() {
-                    println!("{}", ui::safe(&entry.id));
-                } else {
-                    println!("{}  {}", ui::safe(&entry.id), ui::safe(&badges));
-                }
+                println!(
+                    "{}",
+                    ui::safe(&format_model_entry_line(entry, &profile.model))
+                );
             }
             bail!("Interactive terminal required for --pick-model; pass --model <ID> instead");
         }

@@ -112,19 +112,14 @@ pub fn format_model_badges(
     parts.join(" ")
 }
 
-/// Format concise status badges for a discovered [`ModelEntry`].
-pub fn model_entry_badges(entry: &ModelEntry, current_model: &str) -> String {
-    format_model_badges(
+/// Format one plain model catalog line with optional status badges.
+pub fn format_model_entry_line(entry: &ModelEntry, current_model: &str) -> String {
+    let badges = format_model_badges(
         entry.active,
         entry.switching,
         entry.id.eq_ignore_ascii_case(current_model),
         entry.context_tokens,
-    )
-}
-
-/// Format one plain model catalog line with optional status badges.
-pub fn format_model_entry_line(entry: &ModelEntry, current_model: &str) -> String {
-    let badges = model_entry_badges(entry, current_model);
+    );
     if badges.is_empty() {
         entry.id.clone()
     } else {
@@ -132,13 +127,19 @@ pub fn format_model_entry_line(entry: &ModelEntry, current_model: &str) -> Strin
     }
 }
 
-fn gate_status_parts(gate: &GateStatus) -> Vec<String> {
+/// The facts about a `llama-gate` that every presentation shares, after the
+/// active model: an in-progress switch, how many models can be switched to
+/// (when `switchable` is requested), slots, and per-slot context.
+fn gate_parts(gate: &GateStatus, switchable: bool) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(target) = gate.switching_to.as_deref() {
         parts.push(format!("switching -> {target}"));
     }
+    if switchable && !gate.switcher_models.is_empty() {
+        parts.push(format!("{} switchable", gate.switcher_models.len()));
+    }
     if let Some(slots) = gate.total_slots {
-        parts.push(format!("{slots} slots"));
+        parts.push(format!("{slots} slot{}", if slots == 1 { "" } else { "s" }));
     }
     if let Some(ctx) = gate.per_slot_context {
         parts.push(format_context_compact(ctx));
@@ -149,7 +150,7 @@ fn gate_status_parts(gate: &GateStatus) -> Vec<String> {
 /// Format a single-line `llama-gate` status summary for CLI diagnostics (`models`, `doctor`).
 pub fn format_gate_status_line(gate: &GateStatus) -> String {
     let active = gate.active_model.as_deref().unwrap_or("none");
-    let extras = gate_status_parts(gate);
+    let extras = gate_parts(gate, false);
     if extras.is_empty() {
         format!("llama-gate: active {active}")
     } else {
@@ -157,12 +158,31 @@ pub fn format_gate_status_line(gate: &GateStatus) -> String {
     }
 }
 
-/// Format a concise `llama-gate` subtitle for interactive pickers and headers.
+/// Format a concise `llama-gate` subtitle for the interactive model picker.
 pub fn format_gate_subtitle(gate: &GateStatus) -> String {
-    let active = gate.active_model.as_deref().unwrap_or("none");
-    let mut parts = vec!["llama-gate".to_owned(), format!("active {active}")];
-    parts.extend(gate_status_parts(gate));
+    let mut parts = vec!["llama-gate".to_owned()];
+    parts.extend(
+        gate.active_model
+            .iter()
+            .map(|active| format!("active: {active}")),
+    );
+    parts.extend(gate_parts(gate, false));
     parts.join(" · ")
+}
+
+/// The `llama-gate` row of `/status`: the subtitle's facts plus the switchable
+/// model count, or `None` for a gate that reports nothing worth a row.
+pub fn format_gate_status_row(gate: &GateStatus) -> Option<String> {
+    if gate.switcher_models.is_empty() && gate.active_model.is_none() {
+        return None;
+    }
+    let mut parts: Vec<String> = gate
+        .active_model
+        .iter()
+        .map(|active| format!("active: {active}"))
+        .collect();
+    parts.extend(gate_parts(gate, true));
+    Some(parts.join(" · "))
 }
 
 /// Format one row of `builder sessions` output safely for arbitrary ID/timestamp lengths.
@@ -347,7 +367,11 @@ mod tests {
         );
         assert_eq!(
             format_gate_subtitle(&gate),
-            "llama-gate · active qwen4-35b · switching -> qwen4-27b · 2 slots · 128k ctx"
+            "llama-gate · active: qwen4-35b · switching -> qwen4-27b · 2 slots · 128k ctx"
+        );
+        assert_eq!(
+            format_gate_status_row(&gate).as_deref(),
+            Some("active: qwen4-35b · switching -> qwen4-27b · 2 switchable · 2 slots · 128k ctx")
         );
 
         let minimal = GateStatus {
@@ -359,7 +383,16 @@ mod tests {
             backend_aliases: vec![],
         };
         assert_eq!(format_gate_status_line(&minimal), "llama-gate: active none");
-        assert_eq!(format_gate_subtitle(&minimal), "llama-gate · active none");
+        assert_eq!(format_gate_subtitle(&minimal), "llama-gate");
+        assert_eq!(format_gate_status_row(&minimal), None);
+        let one_slot = GateStatus {
+            total_slots: Some(1),
+            ..minimal
+        };
+        assert_eq!(
+            format_gate_status_line(&one_slot),
+            "llama-gate: active none · 1 slot"
+        );
     }
 
     #[test]

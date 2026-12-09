@@ -6,7 +6,7 @@ mod permissions;
 mod session_commands;
 
 pub(crate) use driver::drive;
-pub(crate) use overrides::{picker_catalog, picker_option, prewarm_gate_if_needed};
+pub(crate) use overrides::{picker_catalog, prewarm_gate_if_needed};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},

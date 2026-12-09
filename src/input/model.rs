@@ -3,6 +3,7 @@
 //! Pure terminal UI view model: has no dependency on `builder-provider`,
 //! HTTP transport, or SQLite storage.
 use super::menu::{self, Row, Screen, Value, View};
+use crate::presentation::format_model_badges;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -48,33 +49,14 @@ struct PickerState {
     initial_selected: usize,
 }
 
-/// Format a context window compactly for badges and status lines (e.g. `254k ctx`).
-pub fn format_context_compact(tokens: usize) -> String {
-    if tokens >= 1024 && tokens.is_multiple_of(1024) {
-        format!("{}k ctx", tokens / 1024)
-    } else if tokens >= 1000 {
-        format!("{}k ctx", tokens / 1000)
-    } else {
-        format!("{tokens} ctx")
-    }
-}
-
 /// Format concise status badges for a [`ModelOption`].
-pub fn model_badges(entry: &ModelOption, current_model: &str) -> String {
-    let mut parts = Vec::new();
-    if entry.active {
-        parts.push("[loaded]".to_owned());
-    }
-    if entry.switching {
-        parts.push("[switching]".to_owned());
-    }
-    if entry.id.eq_ignore_ascii_case(current_model) {
-        parts.push("(current)".to_owned());
-    }
-    if let Some(ctx) = entry.context_tokens {
-        parts.push(format_context_compact(ctx));
-    }
-    parts.join(" ")
+fn model_badges(entry: &ModelOption, current_model: &str) -> String {
+    format_model_badges(
+        entry.active,
+        entry.switching,
+        entry.id.eq_ignore_ascii_case(current_model),
+        entry.context_tokens,
+    )
 }
 
 fn entry_note(entry: &ModelOption, current_model: &str) -> String {

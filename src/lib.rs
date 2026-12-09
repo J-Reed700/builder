@@ -3,7 +3,7 @@ pub mod agent;
 pub mod code_index;
 pub mod completion;
 pub mod doctor;
-pub mod embedding;
+mod embedding;
 pub mod input;
 pub mod instructions;
 pub mod mcp_bridge;
@@ -18,5 +18,3 @@ pub mod remote;
 pub use remote::connection as remote_connect;
 pub mod research;
 pub mod retrieval_eval;
-// Compatibility facade; delegated sessions are owned by the agent.
-pub use agent::subagent;
