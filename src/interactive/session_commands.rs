@@ -229,19 +229,7 @@ pub(super) async fn handle_profile_command(
     }
     ensure!(args.len() == 1, "Usage: /profile [name]");
     let target_name = &args[0];
-    let target_profile = state
-        .config
-        .profiles
-        .get(target_name)
-        .cloned()
-        .with_context(|| {
-            let names: Vec<&str> = state.config.profiles.keys().map(String::as_str).collect();
-            format!(
-                "Unknown profile '{target_name}'. Available profiles: {}",
-                names.join(", ")
-            )
-        })?;
-    target_profile.validate()?;
+    let (_, target_profile) = state.config.profile_for_run(Some(target_name))?;
     ensure!(
         target_profile.supports_chat(),
         "Profile '{target_name}' does not support chat (embedding/reranking only)"
@@ -1254,6 +1242,40 @@ mod tests {
         assert!(state.permissions.session_summary().is_some());
         assert_eq!(state.profile_name, "local");
         assert_eq!(state.router.active_model(), "reviewer-model");
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_profile_whose_references_are_dangling_changes_nothing() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        let mut broken = state.config.profiles["cloud"].clone();
+        broken.routing.reviewer = Some(RoleTarget {
+            profile: Some("gone".into()),
+            model: None,
+        });
+        // On disk, where `/profile` reads it from.
+        state.config.profiles.insert("broken".into(), broken);
+        let config_home = state.config_home.clone();
+        let staged = state.config.clone();
+        state
+            .config
+            .update(&config_home, None, |latest| {
+                *latest = staged;
+                Ok(())
+            })
+            .unwrap();
+
+        let error = handle_profile_command("broken", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("'gone'"), "{error:#}");
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(agent.profile.model, "local-model");
     }
 
     #[test]

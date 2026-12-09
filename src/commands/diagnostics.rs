@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     doctor: bool,
+    references: Option<&anyhow::Error>,
     home: &Path,
     config_home: &Path,
     workspace: &Path,
@@ -18,8 +19,15 @@ pub(crate) async fn run(
     store: &mut Store,
 ) -> Result<()> {
     if doctor {
+        match references {
+            Some(error) => println!(
+                "✗ configuration references: {}",
+                ui::safe(&format!("{error:#}"))
+            ),
+            None => println!("✓ configuration valid"),
+        }
         println!(
-            "✓ configuration valid\n✓ durable storage: {}\n✓ profile: {}\n  endpoint: {}",
+            "✓ durable storage: {}\n✓ profile: {}\n  endpoint: {}",
             home.display(),
             ui::safe(profile_name),
             profile.base_url

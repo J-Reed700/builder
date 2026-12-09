@@ -242,7 +242,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile) {
             ensure!(fixed == selected, "The host fixes the endpoint profile");
         }
-        let (name, base_profile) = config.profile(
+        let (name, base_profile) = config.profile_for_run(
             options
                 .profile
                 .as_deref()

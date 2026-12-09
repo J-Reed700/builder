@@ -145,7 +145,14 @@ async fn app(cli: Cli) -> Result<()> {
         .profile
         .as_deref()
         .or_else(|| resume.as_ref().map(|s| s.profile.as_str()));
-    let (profile_name, base_profile) = config.profile(profile_name)?;
+    let diagnosing = matches!(cli.command, Some(Command::Models | Command::Doctor));
+    // Diagnostics report a profile's broken references instead of refusing to
+    // start on them; every other command starts an agent on the profile.
+    let (profile_name, base_profile) = if diagnosing {
+        config.profile(profile_name)?
+    } else {
+        config.profile_for_run(profile_name)?
+    };
     let mut overrides = match &resume {
         Some(saved)
             if cli.profile.is_none() || cli.profile.as_deref() == Some(saved.profile.as_str()) =>
@@ -173,9 +180,11 @@ async fn app(cli: Cli) -> Result<()> {
         profile = overrides.apply_to(&base_profile)?;
         provider.reconfigure_in_place(&profile).await?;
     }
-    if matches!(cli.command, Some(Command::Models | Command::Doctor)) {
+    if diagnosing {
+        let references = config.check_references(&profile_name);
         return commands::diagnostics::run(
             matches!(cli.command, Some(Command::Doctor)),
+            references.as_ref().err(),
             &home,
             &config_home,
             &cli.workspace,
