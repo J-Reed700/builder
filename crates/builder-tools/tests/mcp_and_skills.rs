@@ -13,6 +13,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Whether `python3` can run the mock MCP server. Prints the reason when it cannot
+/// so the calling test can skip instead of failing on a machine without it.
+fn python3_available() -> bool {
+    let found = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !found {
+        eprintln!("skipping: python3 is not on PATH (needed for the mock MCP server)");
+    }
+    found
+}
+
 /// Write a real local Python 3 stdio JSON-RPC 2.0 mock MCP server script.
 ///
 /// Supports:
@@ -27,6 +40,7 @@ use std::{
 ///   - `fail_tool`: returns `isError: true`
 ///   - `nested__name`: tests tool names that themselves contain `__`
 ///   - `spawn_child`: spawns a background `sleep 60` child and writes its PID to a file
+/// - Optional `--bad-tools` flag to list tools with invalid, duplicate and oversized definitions
 /// - Optional `--content-length` flag to respond with LSP-style `Content-Length` frames.
 fn write_mock_mcp_server(dir: &Path) -> PathBuf {
     let script = dir.join("mock_mcp_server.py");
@@ -38,6 +52,7 @@ import sys
 import time
 
 USE_CONTENT_LENGTH = "--content-length" in sys.argv
+BAD_TOOLS = "--bad-tools" in sys.argv
 initialized_notif_seen = False
 
 def send_msg(obj):
@@ -82,6 +97,23 @@ while True:
         })
     elif method == "notifications/initialized":
         initialized_notif_seen = True
+    elif method == "tools/list" and BAD_TOOLS:
+        ok = {"type": "object", "properties": {}}
+        huge = {"type": "object", "properties": {"p": {"type": "string", "description": "x" * 20000}}}
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {"name": "good", "description": "ok", "inputSchema": ok},
+                    {"name": "good", "description": "duplicate", "inputSchema": ok},
+                    {"name": "has space", "description": "bad", "inputSchema": ok},
+                    {"name": "dotted.name", "description": "bad", "inputSchema": ok},
+                    {"name": "t" * 70, "description": "too long", "inputSchema": ok},
+                    {"name": "huge", "description": "big schema", "inputSchema": huge},
+                ],
+            },
+        })
     elif method == "tools/list":
         cursor = params.get("cursor")
         if cursor is None:
@@ -360,6 +392,9 @@ fn mcp_config_rejects_symlink_config_file() {
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length() {
+    if !python3_available() {
+        return;
+    }
     let ws_dir = tempfile::tempdir().unwrap();
     let script_dir = tempfile::tempdir().unwrap();
     let script = write_mock_mcp_server(script_dir.path());
@@ -525,6 +560,9 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_timeout_and_process_group_cleanup_on_drop() {
+    if !python3_available() {
+        return;
+    }
     let ws_dir = tempfile::tempdir().unwrap();
     let script_dir = tempfile::tempdir().unwrap();
     let script = write_mock_mcp_server(script_dir.path());
@@ -592,6 +630,57 @@ async fn mcp_timeout_and_process_group_cleanup_on_drop() {
         both_dead,
         "expected server ({server_pid}) and grandchild ({grandchild_pid}) to be terminated on drop"
     );
+}
+
+#[tokio::test]
+async fn mcp_drops_invalid_duplicate_and_oversized_tools_with_warnings() {
+    if !python3_available() {
+        return;
+    }
+    let ws_dir = tempfile::tempdir().unwrap();
+    let script_dir = tempfile::tempdir().unwrap();
+    let script = write_mock_mcp_server(script_dir.path());
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "bad".into(),
+        McpServerConfig {
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned(), "--bad-tools".into()],
+            env: BTreeMap::new(),
+            timeout_secs: Some(10),
+            enabled: true,
+        },
+    );
+    let manager = McpManager::new(
+        ws_dir.path().to_path_buf(),
+        McpConfig {
+            mcp_servers: servers,
+        },
+    );
+
+    let definitions = manager.tool_definitions().await;
+    let names: Vec<&str> = definitions
+        .iter()
+        .map(|d| d["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["mcp__bad__good"]);
+
+    let status = &manager.server_statuses().await[0];
+    assert_eq!(status.tool_count, 1);
+    let warnings = status.warnings.join("\n");
+    for expected in [
+        "duplicate",
+        "has space",
+        "dotted.name",
+        "huge",
+        "inputSchema",
+    ] {
+        assert!(
+            warnings.contains(expected),
+            "{expected} missing from {warnings}"
+        );
+    }
+    assert_eq!(status.warnings.len(), 5, "{warnings}");
 }
 
 #[cfg(unix)]

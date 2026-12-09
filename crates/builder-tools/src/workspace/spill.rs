@@ -7,7 +7,7 @@
 //! inspect specific slices via `read_file` without losing data or blowing KV
 //! context.
 
-use crate::redact;
+use crate::text::head_tail_excerpt;
 use anyhow::{Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -38,26 +38,27 @@ pub struct SpilledOutput {
     pub excerpt: String,
 }
 
-/// Spill `raw_output` to `.builder/tool-outputs/<prefix>-<id>.log` if its
-/// redacted size exceeds `spill_threshold`, returning an excerpt bounded to
-/// `inline_limit` bytes.
+/// Spill `redacted` to `.builder/tool-outputs/<prefix>-<id>.log` if it exceeds
+/// `spill_threshold`, returning an excerpt bounded to `inline_limit` bytes.
 ///
-/// If `raw_output` does not exceed `spill_threshold`, returns `Ok(None)` and
-/// does not touch `.builder/`.
-pub fn maybe_spill(
+/// The caller redacts: the text is written to disk as given, so redaction
+/// happens exactly once per output however it ends up bounded.
+///
+/// If `redacted` does not exceed `spill_threshold`, returns `Ok(None)` and does
+/// not touch `.builder/`.
+pub(crate) fn maybe_spill(
     workspace_root: &Path,
     prefix: &str,
-    raw_output: &str,
+    redacted: &str,
     spill_threshold: usize,
     inline_limit: usize,
 ) -> Result<Option<SpilledOutput>> {
-    let redacted = redact::redact_secrets(raw_output);
     if redacted.len() <= spill_threshold {
         return Ok(None);
     }
 
     let dir = ensure_spill_dir(workspace_root)?;
-    prune_spill_dir(&dir)?;
+    prune_spill_dir(&dir);
 
     let safe_prefix: String = prefix
         .chars()
@@ -75,15 +76,7 @@ pub fn maybe_spill(
     let relative_path = format!("{TOOL_OUTPUTS_REL_DIR}/{filename}");
 
     // Bound disk write to MAX_SPILL_FILE_BYTES on a valid UTF-8 boundary.
-    let to_write: &str = if redacted.len() > MAX_SPILL_FILE_BYTES {
-        let mut cut = MAX_SPILL_FILE_BYTES;
-        while !redacted.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        &redacted[..cut]
-    } else {
-        &redacted
-    };
+    let to_write = &redacted[..redacted.floor_char_boundary(MAX_SPILL_FILE_BYTES)];
     std::fs::write(&full_path, to_write.as_bytes())?;
 
     let total_lines = to_write.lines().count();
@@ -104,8 +97,9 @@ pub fn maybe_spill(
     }))
 }
 
-/// Build a smart head + tail excerpt bounded to `inline_limit` bytes.
-pub fn build_head_tail_excerpt(
+/// Build a head + tail excerpt bounded to `inline_limit` bytes, whose marker
+/// points at the spilled artifact.
+fn build_head_tail_excerpt(
     text: &str,
     inline_limit: usize,
     relative_path: &str,
@@ -115,47 +109,7 @@ pub fn build_head_tail_excerpt(
     let marker = format!(
         "\n[... middle truncated — full output ({total_lines} lines, {total_bytes} bytes) saved to {relative_path}; use read_file with start_line/end_line to inspect ...]\n"
     );
-    if text.len() <= inline_limit {
-        return text.to_owned();
-    }
-    let available = inline_limit.saturating_sub(marker.len());
-    if available < 64 {
-        let mut cut = inline_limit;
-        while cut > 0 && !marker.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        return marker[..cut].to_owned();
-    }
-
-    let head_budget = available / 2;
-    let tail_budget = available - head_budget;
-
-    let mut head_end = head_budget.min(text.len());
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    // Snap head to a newline boundary when close so lines stay readable.
-    if let Some(nl) = text[..head_end].rfind('\n')
-        && nl >= head_budget / 2
-    {
-        head_end = nl;
-    }
-
-    let mut tail_start = text.len().saturating_sub(tail_budget);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    if let Some(nl) = text[tail_start..].find('\n')
-        && nl <= tail_budget / 2
-    {
-        tail_start = (tail_start + nl + 1).min(text.len());
-    }
-
-    if tail_start <= head_end {
-        return text.to_owned();
-    }
-
-    format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
+    head_tail_excerpt(text, inline_limit, &marker)
 }
 
 /// Validate that a requested read path is a safe spill artifact under
@@ -220,9 +174,10 @@ fn ensure_spill_dir(workspace_root: &Path) -> Result<PathBuf> {
     Ok(spill_dir)
 }
 
-fn prune_spill_dir(dir: &Path) -> Result<()> {
+/// Best-effort retention: a file that cannot be listed or removed is left alone.
+fn prune_spill_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+        return;
     };
     let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
     for entry in entries.flatten() {
@@ -248,7 +203,6 @@ fn prune_spill_dir(dir: &Path) -> Result<()> {
             total_bytes = total_bytes.saturating_sub(len);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -271,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn spill_writes_the_text_it_is_given_because_the_caller_redacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "sk-ant-api03-secretvalue1234567890";
+        let raw = format!("{secret}\n{}", "x".repeat(SPILL_THRESHOLD_BYTES));
+        let spilled = maybe_spill(dir.path(), "shell", &raw, SPILL_THRESHOLD_BYTES, 4096)
+            .unwrap()
+            .expect("should spill");
+        let disk = std::fs::read_to_string(dir.path().join(&spilled.relative_path)).unwrap();
+        assert_eq!(disk, raw, "spilling must not redact a second time");
+    }
+
+    #[test]
     fn large_output_spills_redacted_content_and_returns_bounded_excerpt() {
         let dir = tempfile::tempdir().unwrap();
         let mut raw = String::from("HEADER_LINE\n");
@@ -279,7 +245,8 @@ mod tests {
             raw.push_str(&format!("middle line {i:04} padding padding padding\n"));
         }
         raw.push_str("TAIL_MARKER_LINE\n");
-        let spilled = maybe_spill(dir.path(), "shell", &raw, SPILL_THRESHOLD_BYTES, 4096)
+        let redacted = crate::redact::redact_secrets(&raw);
+        let spilled = maybe_spill(dir.path(), "shell", &redacted, SPILL_THRESHOLD_BYTES, 4096)
             .unwrap()
             .expect("should spill");
         assert!(spilled.excerpt.len() <= 4096, "{}", spilled.excerpt.len());

@@ -4,6 +4,7 @@
 use crate::{
     redact,
     sandbox::{self, SandboxPolicy},
+    text::head_tail_excerpt,
     workspace::spill::{self, MAX_SPILL_FILE_BYTES, SPILL_THRESHOLD_BYTES},
 };
 use anyhow::{Context, Result};
@@ -169,7 +170,7 @@ pub(super) async fn run(
         && let Ok(Some(spilled)) = spill::maybe_spill(
             root,
             "shell",
-            &raw_full,
+            &redact::redact_secrets(&raw_full),
             SPILL_THRESHOLD_BYTES,
             SPILL_THRESHOLD_BYTES,
         )
@@ -254,23 +255,13 @@ impl Capture {
             saved.extend_from_slice(b"\n[... middle truncated ...]\n");
         }
         saved.extend(&self.tail);
-        let text = String::from_utf8_lossy(&saved).into_owned();
-        if text.len() <= MAX_STREAM_OUTPUT {
-            return text;
-        }
         // Invalid UTF-8 expands to replacement characters. Bound the rendered
         // text too, so one binary stream cannot consume the other's budget.
-        let marker = "\n[... middle truncated ...]\n";
-        let half = (MAX_STREAM_OUTPUT - marker.len()) / 2;
-        let mut head_end = half;
-        while !text.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let mut tail_start = text.len() - half;
-        while !text.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
+        head_tail_excerpt(
+            &String::from_utf8_lossy(&saved),
+            MAX_STREAM_OUTPUT,
+            "\n[... middle truncated ...]\n",
+        )
     }
 }
 

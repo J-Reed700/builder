@@ -3,6 +3,7 @@ use crate::{
     hooks::{HookContext, HookRunner, PreToolDecision},
     redact,
     sandbox::SandboxPolicy,
+    text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -33,6 +34,7 @@ pub use policy::is_sensitive_path;
 #[cfg(unix)]
 pub(crate) use shell::ProcessGroup;
 pub use shell::{ShellFailure, ShellFailureKind};
+pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
@@ -654,12 +656,7 @@ impl Workspace {
             if body.len() + cost > budget {
                 if shown < start {
                     // A single minified or generated line: show its head.
-                    let mut cut = budget.saturating_sub(1);
-                    while !numbered.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    body.push_str(&numbered[..cut]);
-                    body.push('…');
+                    body.push_str(&truncate_bytes(&numbered, budget.saturating_sub(1)));
                     shown = index + 1;
                     notes.push(format!(
                         "line {shown} exceeds the {MAX_READ_OUTPUT}-byte output budget and was cut at …; that line is not exact source, so use search to locate the needed part"
@@ -1182,11 +1179,7 @@ fn outline(path: &str, content: &str) -> String {
 fn truncate(mut text: String, limit: usize) -> String {
     if text.len() > limit {
         let marker = "\n[output truncated]";
-        let mut at = limit.saturating_sub(marker.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        text.truncate(at);
+        text.truncate(text.floor_char_boundary(limit.saturating_sub(marker.len())));
         text.push_str(marker);
     }
     text

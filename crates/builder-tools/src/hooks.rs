@@ -12,7 +12,7 @@
 //! Every hook runs in a secret-scrubbed environment with a bounded timeout and
 //! process-group cleanup on cancellation or expiry.
 
-use crate::{env, redact};
+use crate::{env, redact, text::truncate_bytes};
 use anyhow::{Context, Result, ensure};
 use globset::Glob;
 use serde::Deserialize;
@@ -622,17 +622,6 @@ fn combine_outputs(stdout: &str, stderr: &str) -> String {
         (false, false) => format!("{out}\n{err}"),
     };
     truncate_bytes(&combined, MAX_HOOK_OUTPUT_BYTES)
-}
-
-fn truncate_bytes(s: &str, limit: usize) -> String {
-    if s.len() <= limit {
-        return s.to_owned();
-    }
-    let mut cut = limit;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}…", &s[..cut])
 }
 
 #[cfg(all(test, unix))]
