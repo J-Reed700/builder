@@ -184,6 +184,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     let round2_reply = Message::text(Role::Assistant, "tick returns 42.");
 
     let agent = Agent {
+        calibration: Default::default(),
         extensions: None,
         provider: ScriptedProvider::new(vec![round1_reply, round2_reply]),
         memory: None,

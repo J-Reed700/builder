@@ -174,6 +174,7 @@ async fn agent_turn_linked_checkpoints_support_undo_rewind_and_backup_pruning() 
         .unwrap();
     let profile = test_profile(&server.url, 64_000);
     let agent = Agent {
+        calibration: Default::default(),
         extensions: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         memory: None,
@@ -280,6 +281,7 @@ async fn micro_compaction_avoids_full_llm_compaction_and_keeps_sqlite_history_lo
     // Budget: 16_000 tokens, threshold at 75% = 12_000 tokens.
     let profile = test_profile(&server.url, 16_000);
     let agent = Agent {
+        calibration: Default::default(),
         extensions: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         memory: None,

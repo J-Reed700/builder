@@ -96,6 +96,7 @@ pub(super) fn encode(
         "max_tokens": options.max_output_tokens,
     });
     if runtime.stream {
+        // Streams carry usage only on request; it calibrates the context budget.
         body["stream_options"] = json!({"include_usage": true});
     }
     if runtime.tools && !tools.is_empty() {
@@ -277,6 +278,12 @@ pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
+    // Reported even when the reply is then rejected: the agent sizes the retry
+    // of a response cut off at the output limit from this prompt size.
+    let usage = parse_usage_and_timings(value);
+    if let Some(u) = &usage {
+        emit(Event::Usage(u.clone()));
+    }
     let choice = &value["choices"][0];
     check_finish(choice["finish_reason"].as_str()).map_err(Failure::finish)?;
     let mut message: Message = serde_json::from_value(choice["message"].clone())
@@ -317,10 +324,6 @@ pub(super) fn parse(
         && !content.is_empty()
     {
         emit(Event::Delta(content.clone()));
-    }
-    let usage = parse_usage_and_timings(value);
-    if let Some(u) = &usage {
-        emit(Event::Usage(u.clone()));
     }
     Ok(Reply { message, usage })
 }
@@ -501,17 +504,19 @@ impl StreamAccumulator {
             .reasoning
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let reply = assemble(
+        // Reported even when the reply is then rejected: the agent sizes the
+        // retry of a response cut off at the output limit from this prompt size.
+        let usage = (!self.usage.is_empty()).then_some(self.usage);
+        if let Some(u) = &usage {
+            emit(Event::Usage(u.clone()));
+        }
+        assemble(
             self.message,
             self.calls,
             self.finish.as_deref(),
             has_reasoning || self.thinking,
-            (!self.usage.is_empty()).then_some(self.usage),
-        )?;
-        if let Some(u) = &reply.usage {
-            emit(Event::Usage(u.clone()));
-        }
-        Ok(reply)
+            usage,
+        )
     }
 }
 
@@ -842,5 +847,36 @@ mod tests {
             assert_eq!(reasoning.join(""), expected_think, "chunks={chunks:?}");
             assert_eq!(deltas.join(""), expected_answer, "chunks={chunks:?}");
         }
+    }
+
+    #[test]
+    fn usage_is_reported_even_when_the_reply_is_cut_off() {
+        let value = json!({"choices":[{"message":{"role":"assistant","content":"x"},
+            "finish_reason":"length"}],"usage":{"prompt_tokens":51234,"completion_tokens":64}});
+        let mut usage = vec![];
+        let result = parse(&value, &mut |event| {
+            if let Event::Usage(u) = event {
+                usage.push(u.effective_prompt_tokens());
+            }
+        });
+        assert!(result.unwrap_err().output_limit);
+        assert_eq!(usage, [Some(51_234)]);
+
+        let mut acc = StreamAccumulator::new();
+        let mut usage = vec![];
+        let mut emit = |event: Event| {
+            if let Event::Usage(u) = event {
+                usage.push(u.effective_prompt_tokens());
+            }
+        };
+        for chunk in [
+            json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"length"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":51234}}),
+            json!({"choices":[],"usage":{"prompt_tokens":51234}}),
+        ] {
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        assert!(acc.finalize(&mut emit).unwrap_err().output_limit);
+        assert_eq!(usage, [Some(51_234)]);
     }
 }

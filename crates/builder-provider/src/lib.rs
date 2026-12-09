@@ -64,7 +64,9 @@ pub enum Event {
         bytes: usize,
     },
     /// Real token usage and optional llama.cpp/Strata inference timings reported
-    /// by the model server for a completed generation.
+    /// by the model server for one response, emitted once per response even when
+    /// that response is then rejected (for example at the output limit). Never
+    /// conversation content.
     Usage(Usage),
 }
 

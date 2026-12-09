@@ -1,4 +1,5 @@
 //! Durable agent orchestration and its adapter-neutral event contract.
+mod calibration;
 mod compaction;
 mod context_memory;
 mod events;
@@ -20,6 +21,7 @@ use builder_core::{
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
+pub use calibration::TokenCalibration;
 pub use compaction::{
     MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, MicroCompactStats,
     micro_compact_messages, micro_compact_messages_with_seqs,
@@ -87,6 +89,9 @@ pub struct Agent<P> {
     /// `None` runs until the work is done, the user stops it, or a loop guard
     /// ends a run that has stalled.
     pub max_rounds: Option<usize>,
+    /// Corrects the context estimate with the prompt sizes the server
+    /// reports. `Default::default()` until the first response.
+    pub calibration: TokenCalibration,
 }
 
 impl<P> Agent<P> {

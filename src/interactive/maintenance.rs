@@ -401,6 +401,7 @@ mod tests {
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
+            calibration: Default::default(),
         };
         let mut task = start_memory_task(&agent, home.path(), &config);
         assert_eq!(
@@ -577,6 +578,7 @@ mod tests {
         config.memory.embedding_backend = EmbeddingBackend::Lexical;
         config.profiles.insert("local".into(), profile.clone());
         let agent = Agent {
+            calibration: Default::default(),
             extensions: None,
             provider: Endpoint::new(profile.clone()).unwrap(),
             profile,
@@ -711,6 +713,7 @@ mod tests {
         config.memory.embedding_backend = EmbeddingBackend::Lexical;
         config.profiles.insert("local".into(), profile.clone());
         let agent = Agent {
+            calibration: Default::default(),
             extensions: None,
             provider: Endpoint::new(profile.clone()).unwrap(),
             profile,

@@ -10,9 +10,7 @@ use super::progress::{
 use super::routing::{RoundSignal, RouteTransition, TransitionReason, has_implementation_activity};
 use super::{
     Agent, AgentEvent, ApprovalMode, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL, RunOptions,
-    estimate_history_tokens, pending,
-    request::{ObservedPrompt, RequestContext},
-    subagent_slots,
+    estimate_history_tokens, pending, request::RequestContext, subagent_slots,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
@@ -181,7 +179,6 @@ async fn run_loop<P: Provider>(
     let mut runtime = SessionRuntimeConfig::from_profile(&access.as_ref().profile);
     let mut output_budget = access.as_ref().profile.max_output_tokens;
     let mut recovered_output = false;
-    let mut observed_prompt: Option<ObservedPrompt> = None;
     let mut state = LoopState::default();
 
     for round in 0.. {
@@ -224,7 +221,6 @@ async fn run_loop<P: Provider>(
                     apply_route_transition(agent_mut, &transition, emit).await?;
                     runtime = SessionRuntimeConfig::from_profile(&agent_mut.profile);
                     output_budget = agent_mut.profile.max_output_tokens;
-                    observed_prompt = None;
                 }
                 if transition.reason == TransitionReason::StallEscalation
                     && round_plan.no_progress_calls < round_plan.max_no_progress_calls
@@ -254,7 +250,11 @@ async fn run_loop<P: Provider>(
         };
         // Room for the answer and its one larger retry.
         if budget_end == BudgetEnd::Report
-            && estimate_history_tokens(&messages, &access.as_ref().profile) + 2 * output_budget
+            && access
+                .as_ref()
+                .calibration
+                .tokens(estimate_history_tokens(&messages, &access.as_ref().profile))
+                + 2 * output_budget
                 >= effective_context_tokens
                     * usize::from(access.as_ref().profile.compact_at_percent)
                     / 100
@@ -263,7 +263,7 @@ async fn run_loop<P: Provider>(
         }
 
         let remaining = access.as_ref().max_rounds.map(|cap| cap - round);
-        let (request_messages, estimate, history_estimate) = access
+        let (request_messages, estimate) = access
             .as_ref()
             .prepare_request(
                 store,
@@ -276,7 +276,6 @@ async fn run_loop<P: Provider>(
                     guidance: round_plan.guidance.take(),
                     continuation: round_plan.continuation.take(),
                     todo_packet: round_plan.todo_packet.take(),
-                    observed_prompt,
                     effective_context_tokens,
                     plan_mode,
                 },
@@ -285,7 +284,7 @@ async fn run_loop<P: Provider>(
             )
             .await?;
         let attempt = store.begin_attempt(&access.as_ref().session)?;
-        let mut round_actual_prompt: Option<usize> = None;
+        let mut reported = None;
         let force_conclusion = round_plan.force_conclusion;
         let result = access
             .as_ref()
@@ -296,24 +295,8 @@ async fn run_loop<P: Provider>(
                 &definitions,
                 output_budget,
                 &mut |event| {
-                    match &event {
-                        Event::Usage(usage) => {
-                            if let Some(prompt_tokens) = usage.effective_prompt_tokens()
-                                && let Ok(tokens) = usize::try_from(prompt_tokens)
-                            {
-                                round_actual_prompt = Some(tokens);
-                                observed_prompt = Some(ObservedPrompt {
-                                    history_estimate,
-                                    prompt_tokens: tokens,
-                                });
-                            }
-                        }
-                        Event::PromptProgress { total, .. } if *total > 0 => {
-                            if let Ok(tokens) = usize::try_from(*total) {
-                                round_actual_prompt = Some(tokens);
-                            }
-                        }
-                        _ => {}
+                    if let Event::Usage(usage) = &event {
+                        reported = usage.effective_prompt_tokens();
                     }
                     if force_conclusion {
                         match event {
@@ -326,6 +309,13 @@ async fn run_loop<P: Provider>(
                 },
             )
             .await;
+        // Even a response cut off at the output limit reports its prompt.
+        if let Some(tokens) = reported {
+            access
+                .as_ref()
+                .calibration
+                .observe(estimate, usize::try_from(tokens).unwrap_or(usize::MAX));
+        }
 
         match result {
             Ok(message) => {
@@ -345,23 +335,25 @@ async fn run_loop<P: Provider>(
                     ResponseOutcome::Continue => continue,
                     ResponseOutcome::Done => return Ok(()),
                     ResponseOutcome::Committed => {
-                        // Reset output-limit recovery state for the next round so
-                        // finish_reason == "length" can recover cleanly on any round,
-                        // not just once per entire multi-round run.
+                        // A larger allowance stays for the rest of the run: a
+                        // model that needed it once usually needs it again, and
+                        // each cut-off throws away a whole draft, which on a
+                        // local model is minutes of generation. The next
+                        // response that hits the limit may still ask for one
+                        // more doubling.
                         recovered_output = false;
-                        output_budget = access.as_ref().profile.max_output_tokens;
                     }
                 }
             }
             Err(error) => {
                 store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
-                // One bounded retry per round with more generation room. Partial
-                // text and tool calls from the failed attempt stay discarded.
-                let prompt_tokens = round_actual_prompt.unwrap_or(estimate);
-                let larger = output_budget
-                    .saturating_mul(2)
-                    .min(65536)
-                    .min(effective_context_tokens.saturating_sub(prompt_tokens + 1024));
+                // One bounded retry per response with more generation room.
+                // Partial text and tool calls from the failed attempt stay
+                // discarded.
+                let larger = output_budget.saturating_mul(2).min(65536).min(
+                    effective_context_tokens
+                        .saturating_sub(access.as_ref().calibration.tokens(estimate) + 1024),
+                );
                 if error.is::<OutputLimit>() && !recovered_output && larger > output_budget {
                     recovered_output = true;
                     output_budget = larger;

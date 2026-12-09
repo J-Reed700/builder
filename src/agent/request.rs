@@ -9,15 +9,6 @@ use builder_core::{
 use builder_provider::Provider;
 use serde_json::Value;
 
-/// Last real prompt token observation reported by the server, paired with the
-/// durable history estimate at that point so later rounds can anchor on real
-/// token counts rather than relying solely on `bytes / 2` estimates.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ObservedPrompt {
-    pub history_estimate: usize,
-    pub prompt_tokens: usize,
-}
-
 pub(super) struct RequestContext<'a> {
     pub messages: Vec<Message>,
     pub definitions: &'a [Value],
@@ -28,7 +19,6 @@ pub(super) struct RequestContext<'a> {
     pub guidance: Option<Message>,
     pub continuation: Option<Message>,
     pub todo_packet: Option<Message>,
-    pub observed_prompt: Option<ObservedPrompt>,
     pub effective_context_tokens: usize,
     pub plan_mode: bool,
 }
@@ -40,7 +30,7 @@ impl<P: Provider> Agent<P> {
         context: RequestContext<'_>,
         output_budget: usize,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(Vec<Message>, usize, usize)> {
+    ) -> Result<(Vec<Message>, usize)> {
         let RequestContext {
             mut messages,
             definitions,
@@ -50,7 +40,6 @@ impl<P: Provider> Agent<P> {
             guidance,
             continuation,
             todo_packet,
-            mut observed_prompt,
             effective_context_tokens,
             plan_mode,
         } = context;
@@ -163,22 +152,14 @@ impl<P: Provider> Agent<P> {
                 .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
         // The history as it will be sent, reasoning included when it is.
         let history = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
-        // Anchor on real server-reported prompt tokens when available, adding only
-        // the incremental estimate for newly appended messages since that observation.
-        let prompt_total = |messages: &[Message], schemas: usize, obs: Option<ObservedPrompt>| {
-            let hist = history(messages);
-            match obs {
-                Some(o) if hist >= o.history_estimate => {
-                    o.prompt_tokens.saturating_add(hist - o.history_estimate)
-                }
-                _ => hist + schemas,
-            }
+        // The whole request as the server would count it: the raw estimate,
+        // anchored to the prompt size the server last reported.
+        let input = |messages: &[Message], schemas: usize| {
+            self.calibration.tokens(history(messages) + schemas)
         };
         let threshold =
             effective_context_tokens * usize::from(self.profile.compact_at_percent) / 100;
-        if self.profile.auto_compact
-            && prompt_total(&messages, schemas, observed_prompt) + output_budget >= threshold
-        {
+        if self.profile.auto_compact && input(&messages, schemas) + output_budget >= threshold {
             // Cheap, zero-LLM deterministic micro-compaction first: collapse
             // superseded file reads and fold aged bulky tool outputs in the
             // outbound projection while keeping the SQLite journal lossless.
@@ -191,7 +172,6 @@ impl<P: Provider> Agent<P> {
             );
             if stats.changed() && stats.after_tokens < stats.before_tokens {
                 messages = micro_messages;
-                observed_prompt = None;
                 emit(AgentEvent::MemoryNotice(format!(
                     "Micro-compacted outbound context ({} -> {} est. tokens; {} superseded read(s), {} folded aged output(s); full originals remain in history_read)",
                     stats.before_tokens,
@@ -200,61 +180,57 @@ impl<P: Provider> Agent<P> {
                     stats.folded_outputs,
                 )));
             }
-            if prompt_total(&messages, schemas, observed_prompt) + output_budget >= threshold {
+            let counted = input(&messages, schemas);
+            if counted + output_budget >= threshold {
+                // Split the counted total in proportion to the raw terms.
+                let raw = history(&messages);
+                let conversation =
+                    (counted as u128 * raw as u128 / (raw + schemas).max(1) as u128) as usize;
                 emit(AgentEvent::AutoCompact {
-                    messages: history(&messages),
-                    overhead: schemas,
+                    messages: conversation,
+                    overhead: counted - conversation,
                     reserved: output_budget,
                     threshold,
                     context_tokens: effective_context_tokens,
                 });
                 self.compact(store, emit).await?;
                 messages = store.messages(&self.session)?;
-                // History changed shape after compaction; wait for a fresh server usage report.
-                observed_prompt = None;
             }
         }
-        if prompt_total(&messages, schemas, observed_prompt) + output_budget
-            > effective_context_tokens
+        if input(&messages, schemas) + output_budget > effective_context_tokens
             && let Some(packet) = code_packet.take()
         {
             schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            observed_prompt = None;
             emit(AgentEvent::MemoryNotice("Automatic code-index reference omitted for this request to fit the configured context budget; the index and code_search tool remain available".into()));
         }
-        if prompt_total(&messages, schemas, observed_prompt) + output_budget
-            > effective_context_tokens
+        if input(&messages, schemas) + output_budget > effective_context_tokens
             && let Some(packet) = memory_packet.take()
         {
             schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            observed_prompt = None;
             emit(AgentEvent::MemoryNotice("Memory reference omitted for this request to fit the context budget; stored notes retained".into()));
         }
-        if prompt_total(&messages, schemas, observed_prompt) + output_budget
-            > effective_context_tokens
+        if input(&messages, schemas) + output_budget > effective_context_tokens
             && let Some(packet) = instruction_packet.take()
         {
             schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            observed_prompt = None;
             emit(AgentEvent::MemoryNotice(
                 "Dynamic workspace rules omitted for this request to fit the context budget".into(),
             ));
         }
-        if prompt_total(&messages, schemas, observed_prompt) + output_budget
-            > effective_context_tokens
+        if input(&messages, schemas) + output_budget > effective_context_tokens
             && let Some(packet) = skill_catalog_packet.take()
         {
             schemas -= estimate_tokens(std::slice::from_ref(&packet));
-            observed_prompt = None;
             emit(AgentEvent::MemoryNotice(
                 "Skill catalog omitted for this request to fit the context budget; read_skill remains available".into(),
             ));
         }
-        let history_estimate = history(&messages);
-        let estimate = prompt_total(&messages, schemas, observed_prompt);
+        // Raw, so the server's usage report for this request can anchor it.
+        let estimate = history(&messages) + schemas;
+        let counted = self.calibration.tokens(estimate);
         ensure!(
-            estimate + output_budget <= effective_context_tokens,
-            "Context budget reached (estimated {estimate} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
+            counted + output_budget <= effective_context_tokens,
+            "Context budget reached (estimated {counted} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
             output_budget,
             effective_context_tokens
         );
@@ -304,6 +280,6 @@ impl<P: Provider> Agent<P> {
         if let Some(continuation) = continuation {
             messages.push(continuation);
         }
-        Ok((messages, estimate, history_estimate))
+        Ok((messages, estimate))
     }
 }
