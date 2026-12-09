@@ -762,3 +762,18 @@ async fn transport_reuse_compares_resolved_credentials_not_their_config() {
     assert!(with_header.can_reuse_transport(&header("CARGO_PKG_NAME")));
     assert!(!with_header.can_reuse_transport(&header("CARGO_PKG_VERSION")));
 }
+
+#[tokio::test]
+async fn model_list_errors_never_embed_the_request_url() {
+    let (addr, server) =
+        spawn_mock(|_| MockReply::json(401, "Unauthorized", &json!({"error": "nope"}))).await;
+    let ep = Endpoint::new(Profile {
+        base_url: format!("http://{addr}/v1"),
+        ..Profile::default()
+    })
+    .unwrap();
+    let message = ep.models().await.unwrap_err().to_string();
+    assert!(message.contains("401"), "{message}");
+    assert!(!message.contains(&addr.to_string()), "{message}");
+    server.abort();
+}

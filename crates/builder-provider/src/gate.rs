@@ -81,7 +81,7 @@ impl std::fmt::Display for GateSwitchError {
 
 impl std::error::Error for GateSwitchError {}
 
-fn non_empty_str(value: &Value) -> Option<String> {
+pub(crate) fn non_empty_str(value: &Value) -> Option<String> {
     value
         .as_str()
         .map(str::trim)
@@ -89,7 +89,7 @@ fn non_empty_str(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn positive_usize(value: &Value) -> Option<usize> {
+pub(crate) fn positive_usize(value: &Value) -> Option<usize> {
     value
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())

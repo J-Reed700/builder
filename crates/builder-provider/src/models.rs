@@ -1,8 +1,6 @@
 //! Model catalog parsing and merging of `/v1/models` with optional [`GateStatus`].
-use crate::gate::{GateStatus, contains_ci};
+use crate::gate::{GateStatus, contains_ci, non_empty_str, positive_usize};
 use serde_json::Value;
-
-pub use crate::gate::{GateSwitchResult, parse_gate_status};
 
 /// One advertised or switchable model entry returned by discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,21 +19,6 @@ pub struct ModelEntry {
 pub struct ModelCatalog {
     pub models: Vec<ModelEntry>,
     pub gate: Option<GateStatus>,
-}
-
-fn non_empty_str(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn positive_usize(value: &Value) -> Option<usize> {
-    value
-        .as_u64()
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n > 0)
 }
 
 fn first_positive_usize(value: &Value, pointers: &[&str]) -> Option<usize> {
@@ -369,7 +352,7 @@ mod tests {
                 "switching_to": null
             }
         });
-        let gate = parse_gate_status(&gate_json).unwrap();
+        let gate = crate::gate::parse_gate_status(&gate_json).unwrap();
         assert!(
             !gate
                 .backend_aliases
