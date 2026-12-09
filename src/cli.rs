@@ -27,6 +27,10 @@ pub struct Cli {
     /// Override the configured API base URL for this run without modifying config.toml.
     #[arg(long, global = true, value_name = "URL")]
     pub base_url: Option<String>,
+    /// Reasoning effort for this run: none, minimal, low, medium, high, xhigh
+    /// or max. `/effort` in a session shows what a level sends.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub effort: Option<builder_core::config::ReasoningEffort>,
     /// Override a profile, completion, extra_body, or pipeline setting for this run.
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     pub set: Vec<String>,
@@ -274,7 +278,7 @@ impl Cli {
     }
 
     /// Build validated runtime profile overrides from CLI flags
-    /// (`--pipeline`, `--set`, `--base-url`, `--model`).
+    /// (`--pipeline`, `--set`, `--base-url`, `--model`, `--effort`).
     pub fn profile_overrides(&self) -> anyhow::Result<builder_core::config::ProfileOverrides> {
         let mut overrides = builder_core::config::ProfileOverrides::default();
         overrides.apply_pipeline_assignments(&self.pipeline)?;
@@ -284,6 +288,9 @@ impl Cli {
         }
         if let Some(model) = &self.model {
             overrides.set_model(model)?;
+        }
+        if let Some(effort) = self.effort {
+            overrides.parse_and_apply(&format!("reasoning_effort={effort}"))?;
         }
         Ok(overrides)
     }
@@ -361,6 +368,24 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn effort_flag_is_a_reasoning_override_and_rejects_unknown_levels() {
+        let cli = Cli::try_parse_from(["builder", "--effort", "xhigh", "run", "hi"]).unwrap();
+        let overrides = cli.profile_overrides().unwrap();
+        let profile = overrides
+            .apply_to(&builder_core::config::Profile::default())
+            .unwrap();
+        assert_eq!(
+            profile.reasoning_effort,
+            Some(builder_core::config::ReasoningEffort::Xhigh)
+        );
+        let error = Cli::try_parse_from(["builder", "--effort", "turbo", "run", "hi"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("must be one of"), "{error}");
     }
 
     #[test]

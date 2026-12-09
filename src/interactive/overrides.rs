@@ -9,13 +9,13 @@ use builder::{
 };
 use builder_core::{
     config::{
-        Config, OverrideAction, Profile, ProfileOverrides, describe_override,
+        Config, OverrideAction, Profile, ProfileOverrides, ReasoningEffort, describe_override,
         describe_profile_setting, displayed_keys, supported_keys,
     },
     store::Store,
 };
 use builder_provider::{
-    Endpoint, ModelCatalog, ModelEntry, Provider,
+    Endpoint, ModelCatalog, ModelEntry, Provider, describe_effort,
     gate::{GateStatus, GateSwitchError},
 };
 use console::style;
@@ -218,6 +218,49 @@ pub(crate) async fn prewarm_gate_if_needed(
             Ok(())
         }
     }
+}
+
+/// `/effort` is `/set reasoning_effort`: the `/set` arguments for `arg_str`,
+/// or `None` when it only asks what the level does.
+pub(crate) fn effort_as_set(arg_str: &str) -> Result<Option<String>> {
+    let args = split_args(arg_str)?;
+    ensure!(
+        args.len() <= 1,
+        "Usage: /effort [{}|unset]",
+        effort_levels()
+    );
+    let Some(arg) = args.first() else {
+        return Ok(None);
+    };
+    if matches!(arg.to_ascii_lowercase().as_str(), "unset" | "auto") {
+        return Ok(Some("unset reasoning_effort".into()));
+    }
+    let level: ReasoningEffort = arg.parse()?;
+    Ok(Some(format!("reasoning_effort={level}")))
+}
+
+fn effort_levels() -> String {
+    let names: Vec<&str> = ReasoningEffort::ALL.iter().map(|e| e.as_str()).collect();
+    names.join("|")
+}
+
+/// What the session's reasoning effort sends, in the words of the table the
+/// encoders use.
+pub(crate) fn print_effort(agent: &Agent<Endpoint>) {
+    let effect = match agent.profile.reasoning_effort {
+        Some(level) => format!(
+            "{level}: {}",
+            describe_effort(agent.profile.api, &agent.profile.model, level)
+        ),
+        None => "unset: the model's own default applies".into(),
+    };
+    println!(
+        "\n  Reasoning effort on {} · {}: {}\n  Usage: /effort [{}|unset]\n",
+        agent.profile.api.as_str(),
+        ui::safe(&agent.profile.model),
+        ui::safe(&effect),
+        effort_levels()
+    );
 }
 
 pub(crate) fn print_model_catalog(catalog: &ModelCatalog, current_model: &str) {
@@ -795,6 +838,24 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effort_is_a_set_of_the_reasoning_key() {
+        assert_eq!(effort_as_set("").unwrap(), None);
+        assert_eq!(
+            effort_as_set("HIGH").unwrap().as_deref(),
+            Some("reasoning_effort=high")
+        );
+        for clear in ["unset", "auto"] {
+            assert_eq!(
+                effort_as_set(clear).unwrap().as_deref(),
+                Some("unset reasoning_effort")
+            );
+        }
+        assert!(effort_as_set("high low").is_err());
+        let error = format!("{:#}", effort_as_set("turbo").unwrap_err());
+        assert!(error.contains("xhigh"), "{error}");
+    }
+
     #[test]
     fn displayed_keys_follow_the_override_catalog() {
         let builder_core::config::DisplayedKeys {

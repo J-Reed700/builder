@@ -1243,7 +1243,7 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
     );
 
     // `-m qwen4` resolves alias to canonical ID; `--set completion=auto` clears pinned sampling;
-    // `--set reasoning_effort=none` sets string "none"; config.toml stays untouched.
+    // `--effort none` is the level none, sent as such; config.toml stays untouched.
     let run_out = ok(&builder(
         home.path(),
         workspace.path(),
@@ -1254,8 +1254,8 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
             "qwen4",
             "--set",
             "completion=auto",
-            "--set",
-            "reasoning_effort=none",
+            "--effort",
+            "none",
             "--set",
             "stream=false",
             "run",
