@@ -4,6 +4,7 @@ mod action;
 mod display;
 mod memory;
 mod registry;
+mod text;
 mod workspace;
 
 pub mod code_index;

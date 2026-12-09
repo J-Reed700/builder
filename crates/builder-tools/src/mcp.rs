@@ -18,7 +18,11 @@
 //! - Exposed tool definitions are deterministically sorted (`mcp__<server>__<tool>`)
 //!   to preserve prompt KV-cache stability across turns.
 
-use crate::{env, redact, workspace::SPILL_THRESHOLD_BYTES};
+use crate::{
+    env, redact,
+    text::{head_tail_excerpt, truncate_bytes},
+    workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -59,18 +63,19 @@ const MAX_INTERLEAVED_MESSAGES: usize = 256;
 const MAX_TOOL_LIST_PAGES: usize = 16;
 /// Maximum tools accepted from a single MCP server.
 const MAX_TOOLS_PER_SERVER: usize = 512;
+/// Maximum serialized `inputSchema` bytes for one tool. Larger schemas are
+/// dropped with a warning rather than flooding the prompt or tripping provider
+/// request limits.
+const MAX_TOOL_SCHEMA_BYTES: usize = 16 * 1024;
+/// Maximum total serialized `inputSchema` bytes accepted from one server. Tools
+/// are admitted in name order until this budget is spent.
+const MAX_SERVER_SCHEMA_BYTES: usize = 128 * 1024;
+/// Most per-tool drop warnings kept per server; the rest are summarized.
+const MAX_TOOL_WARNINGS: usize = 8;
 /// Maximum tool description bytes exposed to the model.
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 2048;
 /// Graceful wait before force-killing on explicit shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
-/// Maximum size of any spilled MCP output artifact on disk (4 MiB).
-const MAX_SPILL_FILE_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum retained spill files in `.builder/tool-outputs/`.
-const MAX_SPILL_FILES: usize = 32;
-/// Maximum total retained bytes in `.builder/tool-outputs/` (16 MiB).
-const MAX_SPILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
-/// Relative directory for spilled tool outputs (matches `workspace::spill`).
-const TOOL_OUTPUTS_REL_DIR: &str = ".builder/tool-outputs";
 
 fn default_enabled() -> bool {
     true
@@ -289,6 +294,24 @@ impl McpToolSpec {
     }
 }
 
+/// Tools accepted from one server's `tools/list`, plus why any were dropped.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpToolList {
+    pub tools: Vec<McpToolSpec>,
+    /// Human-readable reasons tools were dropped (invalid or duplicate name,
+    /// oversized schema), bounded in count.
+    pub warnings: Vec<String>,
+}
+
+/// Returns true if `name` is a valid provider function name,
+/// `^[A-Za-z0-9_-]{1,64}$`.
+fn is_valid_function_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
 /// Output returned by an MCP `tools/call` invocation after secret redaction and bounding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpCallOutput {
@@ -308,6 +331,8 @@ pub struct McpServerStatus {
     pub tool_count: usize,
     pub server_info: Option<McpServerInfo>,
     pub last_error: Option<String>,
+    /// Tools dropped from the last `tools/list` and why (see [`McpToolList`]).
+    pub warnings: Vec<String>,
 }
 
 /// Live stdio JSON-RPC 2.0 client for a single MCP server process.
@@ -454,8 +479,16 @@ impl McpClient {
     }
 
     /// List tools exposed by this server (following optional `nextCursor` pagination).
-    pub async fn list_tools(&mut self) -> Result<Vec<McpToolSpec>> {
-        let mut specs = Vec::new();
+    ///
+    /// A tool is dropped, with a warning, when its provider-facing function name
+    /// (`mcp__<server>__<tool>`) is not `^[A-Za-z0-9_-]{1,64}$`, repeats another
+    /// tool's name, or carries an `inputSchema` over [`MAX_TOOL_SCHEMA_BYTES`]
+    /// or beyond the server's [`MAX_SERVER_SCHEMA_BYTES`] budget. Which of
+    /// several same-named tools survives, and which tools fit the budget, does
+    /// not depend on the order the server listed them (see [`resolve_listing`]).
+    pub async fn list_tools(&mut self) -> Result<McpToolList> {
+        let mut specs: Vec<McpToolSpec> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         let mut cursor: Option<String> = None;
 
         for _ in 0..MAX_TOOL_LIST_PAGES {
@@ -498,12 +531,19 @@ impl McpClient {
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
 
-                specs.push(McpToolSpec {
+                let spec = McpToolSpec {
                     server: self.server_name.clone(),
                     name: name.to_owned(),
                     description: safe_desc,
                     input_schema: normalize_input_schema(&schema),
-                });
+                };
+                match check_tool_spec(&spec) {
+                    Ok(()) => specs.push(spec),
+                    Err(reason) => warnings.push(format!(
+                        "dropped tool {:?}: {reason}",
+                        truncate_bytes(name, 64)
+                    )),
+                }
             }
 
             cursor = result
@@ -516,8 +556,16 @@ impl McpClient {
             }
         }
 
-        specs.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(specs)
+        resolve_listing(&mut specs, &mut warnings);
+        if warnings.len() > MAX_TOOL_WARNINGS {
+            let more = warnings.len() - MAX_TOOL_WARNINGS;
+            warnings.truncate(MAX_TOOL_WARNINGS);
+            warnings.push(format!("... and {more} more dropped tools"));
+        }
+        Ok(McpToolList {
+            tools: specs,
+            warnings,
+        })
     }
 
     /// Invoke a tool on this server with JSON arguments, applying secret
@@ -553,24 +601,28 @@ impl McpClient {
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let raw_text = extract_call_content(&result);
-        let redacted = redact::redact_secrets(&raw_text);
-
-        let (bounded_text, spilled_path) = if redacted.len() > SPILL_THRESHOLD_BYTES {
-            match spill_mcp_output(
-                &self.workspace_root,
-                &format!("mcp-{}-{}", self.server_name, tool_name),
-                &redacted,
-                SPILL_THRESHOLD_BYTES,
-            ) {
-                Ok((excerpt, rel_path)) => (excerpt, Some(rel_path)),
-                Err(_) => (
-                    truncate_head_tail_inline(&redacted, SPILL_THRESHOLD_BYTES),
-                    None,
+        // Redacted once, here; every bounding path below works on this text.
+        let redacted = redact::redact_secrets(&extract_call_content(&result)).into_owned();
+        // Oversized output spills to `.builder/tool-outputs/`; if the spill cannot
+        // be written the model still gets a bounded inline head and tail.
+        let prefix = format!("mcp-{}-{}", self.server_name, tool_name);
+        let (bounded_text, spilled_path) = match maybe_spill(
+            &self.workspace_root,
+            &prefix,
+            &redacted,
+            SPILL_THRESHOLD_BYTES,
+            SPILL_THRESHOLD_BYTES,
+        ) {
+            Ok(Some(spilled)) => (spilled.excerpt, Some(spilled.relative_path)),
+            Ok(None) => (redacted, None),
+            Err(_) => (
+                head_tail_excerpt(
+                    &redacted,
+                    SPILL_THRESHOLD_BYTES,
+                    "\n[... middle truncated ...]\n",
                 ),
-            }
-        } else {
-            (redacted.into_owned(), None)
+                None,
+            ),
         };
 
         Ok(McpCallOutput {
@@ -667,6 +719,7 @@ pub struct McpManager {
     tool_cache: Mutex<BTreeMap<String, Vec<McpToolSpec>>>,
     info_cache: Mutex<HashMap<String, McpServerInfo>>,
     last_errors: Mutex<HashMap<String, String>>,
+    tool_warnings: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl McpManager {
@@ -679,6 +732,7 @@ impl McpManager {
             tool_cache: Mutex::new(BTreeMap::new()),
             info_cache: Mutex::new(HashMap::new()),
             last_errors: Mutex::new(HashMap::new()),
+            tool_warnings: Mutex::new(HashMap::new()),
         }
     }
 
@@ -729,21 +783,21 @@ impl McpManager {
         let mut guard = slot.lock().await;
 
         let existing = guard.take().and_then(|mut c| c.is_alive().then_some(c));
-        let (mut client, tools) = match existing {
+        let (mut client, listing) = match existing {
             Some(mut warm) => match warm.list_tools().await {
-                Ok(tools) => (warm, tools),
+                Ok(listing) => (warm, listing),
                 Err(_) => {
                     drop(warm);
                     let mut fresh =
                         McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
-                    let tools = fresh.list_tools().await?;
-                    (fresh, tools)
+                    let listing = fresh.list_tools().await?;
+                    (fresh, listing)
                 }
             },
             None => {
                 let mut fresh = McpClient::connect(server_name, &cfg, &self.workspace_root).await?;
-                let tools = fresh.list_tools().await?;
-                (fresh, tools)
+                let listing = fresh.list_tools().await?;
+                (fresh, listing)
             }
         };
 
@@ -759,6 +813,11 @@ impl McpManager {
         }
         drop(guard);
 
+        let McpToolList { tools, warnings } = listing;
+        self.tool_warnings
+            .lock()
+            .await
+            .insert(server_name.to_owned(), warnings);
         self.tool_cache
             .lock()
             .await
@@ -916,6 +975,7 @@ impl McpManager {
         let tool_cache = self.tool_cache.lock().await.clone();
         let info_cache = self.info_cache.lock().await.clone();
         let last_errors = self.last_errors.lock().await.clone();
+        let tool_warnings = self.tool_warnings.lock().await.clone();
 
         for (name, cfg) in &self.config.mcp_servers {
             let connected = if let Some(slot) = slots_snapshot.get(name) {
@@ -937,6 +997,7 @@ impl McpManager {
                 tool_count: tool_cache.get(name).map_or(0, Vec::len),
                 server_info: info_cache.get(name).cloned(),
                 last_error: last_errors.get(name).cloned(),
+                warnings: tool_warnings.get(name).cloned().unwrap_or_default(),
             });
         }
         statuses
@@ -1137,6 +1198,76 @@ fn read_config_file_if_present(parent_dir: &Path, path: &Path) -> Result<Option<
     Ok(Some(cfg))
 }
 
+/// Serialized size of a tool's (normalized) `inputSchema`.
+fn schema_bytes(spec: &McpToolSpec) -> usize {
+    serde_json::to_string(&spec.input_schema).map_or(usize::MAX, |s| s.len())
+}
+
+/// Put one server's valid tools in their final form: sorted by name, one tool
+/// per name, and within [`MAX_SERVER_SCHEMA_BYTES`] of schema. Everything is
+/// decided on the sorted order, never the order the server listed its tools, so
+/// the surviving set and the prompt built from it are stable if the server
+/// reorders its listing.
+///
+/// - Same-named tools are ordered by schema, then description; the first
+///   survives and each other is dropped with a warning. (Servers cannot collide
+///   with each other: the function name carries the server name, which cannot
+///   contain the `__` separator.)
+/// - Tools are then admitted in name order while their schema fits the budget
+///   that remains. A tool that does not fit is dropped with a warning, and a
+///   later, smaller tool can still be admitted.
+fn resolve_listing(specs: &mut Vec<McpToolSpec>, warnings: &mut Vec<String>) {
+    specs.sort_by_cached_key(|spec| {
+        (
+            spec.name.clone(),
+            spec.input_schema.to_string(),
+            spec.description.clone(),
+        )
+    });
+    specs.dedup_by(|dropped, kept| {
+        let duplicate = dropped.name == kept.name;
+        if duplicate {
+            warnings.push(format!(
+                "dropped tool {:?}: duplicate tool name",
+                truncate_bytes(&dropped.name, 64)
+            ));
+        }
+        duplicate
+    });
+    let mut budget = MAX_SERVER_SCHEMA_BYTES;
+    specs.retain(|spec| {
+        let bytes = schema_bytes(spec);
+        if bytes > budget {
+            warnings.push(format!(
+                "dropped tool {:?}: server schema budget of {MAX_SERVER_SCHEMA_BYTES} bytes exhausted",
+                truncate_bytes(&spec.name, 64)
+            ));
+            return false;
+        }
+        budget -= bytes;
+        true
+    });
+}
+
+/// Reject a tool whose provider-facing name is invalid or whose schema exceeds
+/// [`MAX_TOOL_SCHEMA_BYTES`].
+fn check_tool_spec(spec: &McpToolSpec) -> Result<(), String> {
+    let function_name = spec.namespaced_name();
+    if !is_valid_function_name(&function_name) {
+        return Err(format!(
+            "function name {:?} is not ^[A-Za-z0-9_-]{{1,64}}$",
+            truncate_bytes(&function_name, 80)
+        ));
+    }
+    let bytes = schema_bytes(spec);
+    if bytes > MAX_TOOL_SCHEMA_BYTES {
+        return Err(format!(
+            "inputSchema is {bytes} bytes (limit {MAX_TOOL_SCHEMA_BYTES})"
+        ));
+    }
+    Ok(())
+}
+
 fn normalize_input_schema(schema: &Value) -> Value {
     match schema {
         Value::Object(map) => {
@@ -1220,154 +1351,73 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn truncate_bytes(s: &str, limit: usize) -> String {
-    if s.len() <= limit {
-        return s.to_owned();
-    }
-    let mut cut = limit;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}…", &s[..cut])
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn truncate_head_tail_inline(text: &str, inline_limit: usize) -> String {
-    let marker = "\n[... middle truncated ...]\n";
-    if text.len() <= inline_limit {
-        return text.to_owned();
-    }
-    let avail = inline_limit.saturating_sub(marker.len());
-    let head_budget = avail / 2;
-    let tail_budget = avail - head_budget;
-    let mut head_end = head_budget.min(text.len());
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = text.len().saturating_sub(tail_budget);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    if tail_start <= head_end {
-        return text.to_owned();
-    }
-    format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
-}
-
-/// Spill oversized redacted MCP output to `<workspace>/.builder/tool-outputs/mcp-<id>.log`
-/// following the same path & retention invariants as `workspace::spill` so
-/// `Workspace::read_file` can inspect slices on demand.
-fn spill_mcp_output(
-    workspace_root: &Path,
-    prefix: &str,
-    redacted: &str,
-    inline_limit: usize,
-) -> Result<(String, String)> {
-    let builder_dir = workspace_root.join(".builder");
-    let spill_dir = builder_dir.join("tool-outputs");
-    for p in [&builder_dir, &spill_dir] {
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Tool output directory cannot be a symlink"
-            );
+    fn spec(name: &str, padding: usize) -> McpToolSpec {
+        McpToolSpec {
+            server: "s".into(),
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({"type": "object", "properties": {}, "pad": "x".repeat(padding)}),
         }
     }
-    std::fs::create_dir_all(&spill_dir)?;
-    prune_spill_dir(&spill_dir);
 
-    let safe_prefix: String = prefix
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(24)
-        .collect();
-    let safe_prefix = if safe_prefix.is_empty() {
-        "mcp".to_owned()
-    } else {
-        safe_prefix
-    };
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let filename = format!("{safe_prefix}-{}.log", &id[..12]);
-    let full_path = spill_dir.join(&filename);
-    let relative_path = format!("{TOOL_OUTPUTS_REL_DIR}/{filename}");
+    #[test]
+    fn same_named_tools_resolve_the_same_way_whatever_order_the_server_lists_them() {
+        let mut small = spec("dup", 1);
+        small.description = "small".into();
+        let mut large = spec("dup", 100);
+        large.description = "large".into();
+        let other = spec("other", 0);
 
-    let to_write = if redacted.len() > MAX_SPILL_FILE_BYTES {
-        let mut cut = MAX_SPILL_FILE_BYTES;
-        while cut > 0 && !redacted.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        &redacted[..cut]
-    } else {
-        redacted
-    };
-    std::fs::write(&full_path, to_write.as_bytes())?;
+        let resolve = |listing: Vec<McpToolSpec>| {
+            let mut specs = listing;
+            let mut warnings = Vec::new();
+            resolve_listing(&mut specs, &mut warnings);
+            (specs, warnings)
+        };
+        let (forward, forward_warnings) =
+            resolve(vec![small.clone(), large.clone(), other.clone()]);
+        let (reversed, reversed_warnings) = resolve(vec![other, large, small.clone()]);
 
-    let total_lines = to_write.lines().count();
-    let total_bytes = to_write.len();
-    let marker = format!(
-        "\n[... middle truncated — full output ({total_lines} lines, {total_bytes} bytes) saved to {relative_path}; use read_file with start_line/end_line to inspect ...]\n"
-    );
-    let avail = inline_limit.saturating_sub(marker.len());
-    let excerpt = if avail < 64 {
-        truncate_bytes(&marker, inline_limit)
-    } else {
-        let head_budget = avail / 2;
-        let tail_budget = avail - head_budget;
-        let mut head_end = head_budget.min(to_write.len());
-        while head_end > 0 && !to_write.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        if let Some(nl) = to_write[..head_end].rfind('\n')
-            && nl >= head_budget / 2
-        {
-            head_end = nl;
-        }
-        let mut tail_start = to_write.len().saturating_sub(tail_budget);
-        while tail_start < to_write.len() && !to_write.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        if let Some(nl) = to_write[tail_start..].find('\n')
-            && nl <= tail_budget / 2
-        {
-            tail_start = (tail_start + nl + 1).min(to_write.len());
-        }
-        if tail_start <= head_end {
-            to_write.to_owned()
-        } else {
-            format!(
-                "{}{marker}{}",
-                &to_write[..head_end],
-                &to_write[tail_start..]
-            )
-        }
-    };
-
-    Ok((excerpt, relative_path))
-}
-
-fn prune_spill_dir(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = entry.metadata()
-            && meta.is_file()
-        {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push((path, mtime, meta.len()));
-        }
+        assert_eq!(forward, reversed);
+        assert_eq!(forward.len(), 2);
+        assert_eq!(forward[0], small, "the smaller schema sorts first and wins");
+        assert_eq!(forward_warnings, reversed_warnings);
+        assert_eq!(forward_warnings.len(), 1, "{forward_warnings:?}");
+        assert!(forward_warnings[0].contains("duplicate tool name"));
     }
-    files.sort_by_key(|(_, mtime, _)| *mtime);
-    let mut total_bytes: u64 = files.iter().map(|(_, _, len)| *len).sum();
-    let mut remaining = files.len();
-    for (path, _, len) in files {
-        if remaining < MAX_SPILL_FILES && total_bytes <= MAX_SPILL_TOTAL_BYTES {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            remaining = remaining.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(len);
-        }
+
+    #[test]
+    fn server_schema_budget_skips_a_tool_that_does_not_fit_and_admits_smaller_later_ones() {
+        // Each schema is ~15 KiB, under the per-tool cap; nine exceed the 128 KiB budget.
+        let mut specs: Vec<McpToolSpec> = (0..10)
+            .rev()
+            .map(|i| spec(&format!("tool{i}"), 15 * 1024))
+            .collect();
+        // Sorts after the tools that overflow the budget, yet still fits.
+        specs.push(spec("zz", 0));
+        assert!(specs.iter().all(|s| check_tool_spec(s).is_ok()));
+        let mut warnings = Vec::new();
+        resolve_listing(&mut specs, &mut warnings);
+        let kept: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            kept,
+            [
+                "tool0", "tool1", "tool2", "tool3", "tool4", "tool5", "tool6", "tool7", "zz"
+            ]
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn function_names_are_checked_after_namespacing() {
+        assert!(is_valid_function_name("mcp__srv__tool-1"));
+        assert!(!is_valid_function_name("mcp__srv__bad.tool"));
+        // A 64-character tool name overflows once `mcp__<server>__` is prepended.
+        assert!(check_tool_spec(&spec(&"t".repeat(60), 0)).is_err());
+        assert!(check_tool_spec(&spec(&"t".repeat(50), 0)).is_ok());
     }
 }

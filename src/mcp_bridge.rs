@@ -51,6 +51,9 @@ impl ExtensionStatus {
                     detail.push_str(&format!(" error={err}"));
                 }
                 lines.push(detail);
+                for warning in &s.warnings {
+                    lines.push(format!("      warning: {warning}"));
+                }
             }
         }
 

@@ -14,7 +14,7 @@
 //!   companion files (`scripts/`, `references/`, `examples/`) on demand, applying
 //!   symlink-escape checks, size caps, and mechanical secret redaction.
 
-use crate::redact;
+use crate::{redact, text::truncate_bytes};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -901,15 +901,4 @@ fn default_user_config_dir() -> Option<PathBuf> {
 
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_bytes(s: &str, limit: usize) -> String {
-    if s.len() <= limit {
-        return s.to_owned();
-    }
-    let mut cut = limit;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}…", &s[..cut])
 }
