@@ -680,6 +680,61 @@ async fn set_save_persists_and_respects_optimistic_baseline_check() {
     );
 }
 
+/// With a trusted project layer and a flag in force, `/set` and `/set save`
+/// still write only the user's own profile: the project's values and the flag
+/// are not saved to `config.toml` or into the session, and a header's value is
+/// never printed.
+#[cfg(unix)]
+#[tokio::test]
+async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers_apply() {
+    let server = spawn_gate(default_gate_state()).await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    write_config(
+        home.path(),
+        &server.base_url,
+        "qwen3.8-flash-next",
+        262144,
+        300,
+        Some(0.6),
+        Some(0.85),
+    );
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![workspace.path().canonicalize().unwrap()];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[pipeline]\nsubagents = false\n[aliases]\nfast = \"local/qwen4\"\n",
+    )
+    .unwrap();
+
+    let mut repl = PtySession::spawn(
+        home.path(),
+        workspace.path(),
+        &["--plain", "--set", "max_attempts=7"],
+    )
+    .await;
+    repl.send_line("/set temperature=0.9 headers.X-Org=pty-header-secret")
+        .await;
+    repl.send_line("/set save").await;
+    repl.send_line("/status").await;
+    let (status, output) = repl.finish().await;
+    assert!(status.success(), "output:\n{output}");
+    assert!(!output.contains("pty-header-secret"), "output:\n{output}");
+    assert!(
+        output.contains("headers.x-org=<redacted>"),
+        "output:\n{output}"
+    );
+
+    let saved = Config::load(home.path()).unwrap();
+    let local = &saved.profiles["local"];
+    assert_eq!(local.completion.temperature, Some(0.9));
+    assert!(local.headers.contains_key("x-org"));
+    assert!(local.pipeline.subagents, "the project's value is not saved");
+    assert_eq!(local.max_attempts, 5, "the flag's value is not saved");
+    assert!(saved.aliases.is_empty(), "the project's alias is not saved");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn context_fit_unratchets_when_switching_from_small_to_large_model() {
