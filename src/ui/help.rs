@@ -35,6 +35,11 @@ pub fn help(width: usize) -> String {
             "/settings",
             "Pipeline features and budgets for this profile",
         ),
+        panel::field("/model", "Switch model or inspect available server models"),
+        panel::field(
+            "/set",
+            "Temporarily override profile, sampling, or pipeline settings",
+        ),
         panel::field(
             "/schedule",
             "Schedule tasks; list, pause, resume, and inspect runs",

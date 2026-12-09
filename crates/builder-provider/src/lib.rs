@@ -5,12 +5,14 @@
 //! profile's `api` and implemented in `protocol`.
 mod endpoint;
 mod failure;
+pub mod models;
 mod protocol;
 mod reply;
 mod sse;
 use anyhow::Result;
 use builder_core::protocol::Message;
 pub use endpoint::Endpoint;
+pub use models::{GateStatus, GateSwitchResult, ModelCatalog, ModelEntry};
 use serde_json::Value;
 pub use sse::SseDecoder;
 use std::{future::Future, pin::Pin};

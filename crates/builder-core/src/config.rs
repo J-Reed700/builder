@@ -1,6 +1,8 @@
 pub mod import;
 pub mod location;
+pub mod overrides;
 pub mod pipeline;
+pub use overrides::{OverrideAction, ProfileOverrides, describe_profile_setting, supported_keys};
 pub use pipeline::PipelineSettings;
 mod secret;
 pub use secret::Secret;
@@ -148,18 +150,7 @@ impl Profile {
 
     pub fn validate(&self) -> Result<()> {
         self.pipeline.validate()?;
-        let url = url::Url::parse(&self.base_url).context("Invalid endpoint URL")?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
-            "Endpoint must be an HTTP(S) URL"
-        );
-        ensure!(
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "Keep credentials and query parameters out of base_url; use api_key_env"
-        );
+        validate_base_url(&self.base_url)?;
         ensure!(!self.model.trim().is_empty(), "Model cannot be empty");
         ensure!(
             (1..=20).contains(&self.max_attempts),
@@ -239,28 +230,49 @@ impl Profile {
             }
         }
         for name in self.extra_body.keys() {
-            ensure!(
-                !matches!(
-                    name.as_str(),
-                    "model"
-                        | "messages"
-                        | "stream"
-                        | "stream_options"
-                        | "tools"
-                        | "tool_choice"
-                        | "max_tokens"
-                        | "max_completion_tokens"
-                        | "n"
-                        | "system"
-                ),
-                "extra_body cannot override protocol field {name}"
-            );
+            validate_extra_body_key(name)?;
         }
         Ok(())
     }
     pub fn endpoint(&self, suffix: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
     }
+}
+
+pub(crate) fn validate_base_url(base_url: &str) -> Result<()> {
+    let url = url::Url::parse(base_url).context("Invalid endpoint URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+        "Endpoint must be an HTTP(S) URL"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Keep credentials and query parameters out of base_url; use api_key_env"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_extra_body_key(name: &str) -> Result<()> {
+    ensure!(
+        !matches!(
+            name,
+            "model"
+                | "messages"
+                | "stream"
+                | "stream_options"
+                | "tools"
+                | "tool_choice"
+                | "max_tokens"
+                | "max_completion_tokens"
+                | "n"
+                | "system"
+        ),
+        "extra_body cannot override protocol field {name}"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

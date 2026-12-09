@@ -15,7 +15,7 @@ use builder_core::{
     protocol::{Message, Role},
     store::Store,
 };
-use builder_provider::Provider;
+use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
 pub use events::{AgentEvent, SubagentActivity, SummaryStage};
 
@@ -109,6 +109,29 @@ impl<P: Provider> Agent<P> {
             "Your new message is saved. An interrupted tool has an uncertain outcome; inspect the workspace, then /retry to continue with your new instruction."
         );
         Ok(())
+    }
+
+    /// Validate `profile`, atomically replace the active profile and provider,
+    /// and re-run [`Self::fit_context`] against the new provider.
+    pub async fn reconfigure(
+        &mut self,
+        profile: Profile,
+        provider: P,
+    ) -> Result<Option<ContextFit>> {
+        profile.validate()?;
+        self.profile = profile;
+        self.provider = provider;
+        Ok(self.fit_context().await)
+    }
+}
+
+impl Agent<Endpoint> {
+    /// Validate `profile`, construct a fresh [`Endpoint`], and reconfigure
+    /// both profile and provider atomically.
+    pub async fn reconfigure_endpoint(&mut self, profile: Profile) -> Result<Option<ContextFit>> {
+        profile.validate()?;
+        let endpoint = Endpoint::new(profile.clone())?;
+        self.reconfigure(profile, endpoint).await
     }
 }
 

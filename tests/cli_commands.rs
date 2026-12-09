@@ -1010,3 +1010,192 @@ async fn schedule_commands_cover_every_cadence_and_state_transition() {
     let text = failed(&cli.run(&["schedule", "show", "zzz"]).await);
     assert!(!text.is_empty());
 }
+
+#[tokio::test]
+async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
+    use axum::extract::Path as AxumPath;
+    use axum::response::IntoResponse;
+    use std::sync::{Arc, Mutex};
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_post = captured.clone();
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "qwen4-35b-a3b-ud-q6_k_xl", "object": "model", "owned_by": "llama-gate"},
+                        {"id": "qwen3.8-flash-next", "object": "model", "owned_by": "llama-gate"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/models/{query}",
+            get(|AxumPath(query): AxumPath<String>| async move {
+                if query.eq_ignore_ascii_case("qwen4") {
+                    axum::response::IntoResponse::into_response(Json(json!({
+                        "id": "qwen4-35b-a3b-ud-q6_k_xl",
+                        "object": "model",
+                        "owned_by": "llama-gate"
+                    })))
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }),
+        )
+        .route(
+            "/gate/status",
+            get(|| async {
+                Json(json!({
+                    "backends": [{"id": 0, "up": true, "slots": [{"id": 0}, {"id": 1}], "layout": {"per_slot": 260_096}}],
+                    "switcher": {
+                        "active_model": "qwen3.8-flash-next",
+                        "switching_to": null,
+                        "models": ["qwen4-35b-a3b-ud-q6_k_xl", "qwen3.8-flash-next"]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let captured_post = captured_post.clone();
+                async move {
+                    captured_post.lock().unwrap().push(body);
+                    Json(json!({
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _guard = Server {
+        url: base_url.clone(),
+        task,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    let mut profile = Profile {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        model: "stale-model".into(),
+        stream: true,
+        tools: false,
+        ..Profile::default()
+    };
+    profile.completion.temperature = Some(0.6);
+    profile.completion.top_p = Some(0.85);
+    cfg.profiles.insert("local".into(), profile);
+    cfg.save(home.path()).unwrap();
+
+    // `builder --base-url <url> models` surfaces llama-gate catalog without mutating config.
+    let models_out = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &["--base-url", &base_url, "models"],
+    )
+    .await);
+    assert!(
+        models_out.contains("llama-gate: active qwen3.8-flash-next"),
+        "{models_out}"
+    );
+    assert!(
+        models_out.contains("qwen4-35b-a3b-ud-q6_k_xl"),
+        "{models_out}"
+    );
+    assert!(models_out.contains("[loaded]"), "{models_out}");
+
+    // `builder -m qwen4 models` resolves the alias before listing so `(current)` tags canonical ID.
+    let alias_models_out = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &["--base-url", &base_url, "-m", "qwen4", "models"],
+    )
+    .await);
+    assert!(
+        alias_models_out.contains("qwen4-35b-a3b-ud-q6_k_xl  (current)"),
+        "{alias_models_out}"
+    );
+
+    // Unsupported transient flag scopes fail explicitly.
+    let config_err = failed(
+        &builder(
+            home.path(),
+            workspace.path(),
+            &["--model", "qwen4", "config", "show"],
+        )
+        .await,
+    );
+    assert!(
+        config_err.contains("only apply to chat/run/resume or doctor/models"),
+        "{config_err}"
+    );
+    let pick_models_err =
+        failed(&builder(home.path(), workspace.path(), &["--pick-model", "models"]).await);
+    assert!(
+        pick_models_err.contains("--pick-model only applies to"),
+        "{pick_models_err}"
+    );
+
+    // `--pick-model` without a TTY prints the catalog and instructs `--model <ID>`.
+    let pick_err = failed(
+        &builder(
+            home.path(),
+            workspace.path(),
+            &["--base-url", &base_url, "--pick-model", "run", "hi"],
+        )
+        .await,
+    );
+    assert!(
+        pick_err.contains("Interactive terminal required for --pick-model"),
+        "{pick_err}"
+    );
+
+    // `-m qwen4` resolves alias to canonical ID; `--set completion=auto` clears pinned sampling;
+    // `--set reasoning_effort=none` sets string "none"; config.toml stays untouched.
+    let run_out = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--base-url",
+            &base_url,
+            "-m",
+            "qwen4",
+            "--set",
+            "completion=auto",
+            "--set",
+            "reasoning_effort=none",
+            "--set",
+            "stream=false",
+            "run",
+            "hello",
+        ],
+    )
+    .await);
+    assert!(run_out.contains("ok"), "{run_out}");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["model"], "qwen4-35b-a3b-ud-q6_k_xl");
+    assert_eq!(reqs[0]["stream"], false);
+    assert_eq!(reqs[0]["reasoning_effort"], "none");
+    assert!(reqs[0].get("temperature").is_none(), "{}", reqs[0]);
+    assert!(reqs[0].get("top_p").is_none(), "{}", reqs[0]);
+
+    let reloaded = Config::load(home.path()).unwrap();
+    assert_eq!(reloaded.profiles["local"].model, "stale-model");
+    assert_eq!(reloaded.profiles["local"].base_url, "http://127.0.0.1:9/v1");
+    assert_eq!(reloaded.profiles["local"].completion.temperature, Some(0.6));
+}

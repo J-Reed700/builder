@@ -1,6 +1,9 @@
 //! One configured model endpoint: HTTP transport, resolved credentials,
 //! capability probes, and the retry policy. The wire format is delegated to
 //! the profile's [`Protocol`], so every API shares the same guarantees.
+use crate::models::{
+    GateStatus, GateSwitchResult, ModelCatalog, merge_model_catalog, parse_gate_status,
+};
 use crate::protocol::{Options, Protocol};
 use crate::{Event, OutputLimit, Provider, failure::Failure};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,10 +13,15 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// What one `/props` probe learned about a llama.cpp server.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_BODY_LIMIT: usize = 1024 * 1024;
+const SWITCH_READ_TIMEOUT_SECS: u64 = 300;
+const SWITCH_REQUEST_TIMEOUT_SECS: u64 = 330;
+
+/// What one `/props` / `/gate/status` probe learned about a server.
 #[derive(Clone, Copy, Debug)]
 struct ServerProps {
-    slots: usize,
+    slots: Option<usize>,
     context: Option<usize>,
 }
 
@@ -68,6 +76,47 @@ impl Endpoint {
             suppress_thinking: false,
         })
     }
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+    fn base_url(&self) -> Result<reqwest::Url> {
+        let base = self.profile.base_url.trim_end_matches('/');
+        reqwest::Url::parse(base).context("Invalid profile base_url")
+    }
+    fn root_url(&self) -> Result<reqwest::Url> {
+        let base = self.profile.base_url.trim_end_matches('/');
+        let root = base.strip_suffix("/v1").unwrap_or(base);
+        reqwest::Url::parse(root).context("Invalid profile base_url")
+    }
+    fn append_segments(mut url: reqwest::Url, segments: &[&str]) -> Result<reqwest::Url> {
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("Profile base_url cannot contain path segments"))?
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
+    }
+    async fn read_bounded_bytes(
+        response: reqwest::Response,
+        max_bytes: usize,
+        limit_label: &str,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| anyhow::anyhow!("Response stream failed"))?;
+            ensure!(
+                bytes.len().saturating_add(chunk.len()) <= max_bytes,
+                "{limit_label}"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+    async fn read_bounded_json(response: reqwest::Response, max_bytes: usize) -> Result<Value> {
+        let bytes =
+            Self::read_bounded_bytes(response, max_bytes, "Response exceeds size limit").await?;
+        serde_json::from_slice(&bytes).context("Invalid response JSON")
+    }
     fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::RequestBuilder {
         self.client
             .request(method, self.profile.endpoint(suffix))
@@ -83,54 +132,248 @@ impl Endpoint {
             .json()
             .await?)
     }
-    // Probe once per connection, including unsupported/error responses. Strip only
-    // the compatibility API suffix so reverse-proxy path prefixes are preserved.
-    async fn discover_props(&self) -> Option<ServerProps> {
+    async fn probe_json(&self, url: reqwest::Url) -> Option<Value> {
+        tokio::time::timeout(PROBE_TIMEOUT, async {
+            let response = self
+                .client
+                .get(url)
+                .headers(self.headers.clone())
+                .timeout(PROBE_TIMEOUT)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            Self::read_bounded_json(response, PROBE_BODY_LIMIT)
+                .await
+                .ok()
+        })
+        .await
+        .ok()?
+    }
+    /// `llama-gate` status (`GET {root}/gate/status`), bounded to 2 seconds.
+    pub async fn gate_status(&self) -> Option<GateStatus> {
         if !self.protocol.has_server_extensions() {
             return None;
         }
-        let base = self.profile.base_url.trim_end_matches('/');
-        let root = base.strip_suffix("/v1").unwrap_or(base);
+        let url = Self::append_segments(self.root_url().ok()?, &["gate", "status"]).ok()?;
+        let value = self.probe_json(url).await?;
+        parse_gate_status(&value)
+    }
+    /// Fetches `/v1/models` and optional `/gate/status` concurrently and merges them.
+    pub async fn discover_models(&self) -> Result<ModelCatalog> {
+        let (models_result, gate) = tokio::join!(self.models(), self.gate_status());
+        let raw_models = models_result?;
+        Ok(merge_model_catalog(&raw_models, gate))
+    }
+    /// Resolves a model ID or alias via `GET {base_url}/models/{query}` (OpenAI-compatible only).
+    pub async fn resolve_model(&self, query: &str) -> Option<String> {
+        if !self.protocol.has_server_extensions() {
+            return None;
+        }
+        let query = query.trim();
+        if query.is_empty() || query == "." || query == ".." {
+            return None;
+        }
+        let url = Self::append_segments(self.base_url().ok()?, &["models", query]).ok()?;
+        let value = self.probe_json(url).await?;
+        value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }
+    /// Triggers an explicit model swap on `llama-gate` (`POST {root}/gate/switch`).
+    ///
+    /// Returns `Ok(None)` when the endpoint does not expose `/gate/switch` (HTTP 404)
+    /// or when the profile uses a protocol without server extensions.
+    pub async fn switch_gate_model(&self, model: &str) -> Result<Option<GateSwitchResult>> {
+        if !self.protocol.has_server_extensions() {
+            return Ok(None);
+        }
+        let model = model.trim();
+        ensure!(!model.is_empty(), "Model name cannot be empty");
+        let url = Self::append_segments(self.root_url()?, &["gate", "switch"])?;
+        let swap_client;
+        let client = if self.profile.idle_timeout_secs < SWITCH_READ_TIMEOUT_SECS
+            || self.profile.request_timeout_secs < SWITCH_REQUEST_TIMEOUT_SECS
+        {
+            swap_client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(self.profile.connect_timeout_secs))
+                .read_timeout(Duration::from_secs(
+                    self.profile.idle_timeout_secs.max(SWITCH_READ_TIMEOUT_SECS),
+                ))
+                .timeout(Duration::from_secs(
+                    self.profile
+                        .request_timeout_secs
+                        .max(SWITCH_REQUEST_TIMEOUT_SECS),
+                ))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            &swap_client
+        } else {
+            &self.client
+        };
+        let response = client
+            .post(url)
+            .headers(self.headers.clone())
+            .json(&json!({ "model": model }))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("Gate switch request failed: {}", e.without_url()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bytes = Self::read_bounded_bytes(
+            response,
+            PROBE_BODY_LIMIT,
+            "Gate switch response exceeds 1 MiB",
+        )
+        .await?;
+        let parsed_json: Option<Value> = serde_json::from_slice(&bytes).ok();
+        if !status.is_success() {
+            let detail = parsed_json
+                .as_ref()
+                .and_then(|v| {
+                    v.pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.get("error").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            let retry_hint = match (status, retry_after) {
+                (reqwest::StatusCode::SERVICE_UNAVAILABLE, Some(ra)) => {
+                    format!(" (retry after {ra}s)")
+                }
+                _ => String::new(),
+            };
+            bail!("Gate switch failed ({status}): {detail}{retry_hint}");
+        }
+        let value = parsed_json.context("Invalid JSON in gate switch response")?;
+        let switch_status = value
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Missing status in gate switch response")?
+            .to_owned();
+        let resolved_model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Missing model in gate switch response")?
+            .to_owned();
+        let live_id = value
+            .get("live_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let elapsed_s = value
+            .get("elapsed_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        Ok(Some(GateSwitchResult {
+            status: switch_status,
+            model: resolved_model,
+            live_id,
+            elapsed_s,
+        }))
+    }
+    async fn probe_props_endpoint(&self) -> Option<(usize, Option<usize>)> {
+        let mut url = Self::append_segments(self.root_url().ok()?, &["props"]).ok()?;
+        url.query_pairs_mut()
+            .append_pair("model", &self.profile.model);
         let response = self
             .client
-            .get(format!("{root}/props"))
+            .get(url)
             .headers(self.headers.clone())
-            .query(&[("model", self.profile.model.as_str())])
-            .timeout(Duration::from_secs(2))
+            .timeout(PROBE_TIMEOUT)
             .send()
             .await
             .ok()?
             .error_for_status()
             .ok()?;
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.ok()?;
-            if bytes.len().saturating_add(chunk.len()) > 1024 * 1024 {
-                return None;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        let value = Self::read_bounded_json(response, PROBE_BODY_LIMIT)
+            .await
+            .ok()?;
         let slots = usize::try_from(value.get("total_slots")?.as_u64()?).ok()?;
         if slots == 0 {
             return None;
         }
-        // llama.cpp reports the per-slot window here; a missing or zero value
-        // leaves the configured window in charge.
         let context = value
             .get("default_generation_settings")
             .and_then(|settings| settings.get("n_ctx"))
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n > 0);
-        Some(ServerProps { slots, context })
+        Some((slots, context))
+    }
+    // Probe once per connection, including unsupported/error responses. Strip only
+    // the compatibility API suffix so reverse-proxy path prefixes are preserved.
+    async fn discover_props(&self) -> Option<ServerProps> {
+        if !self.protocol.has_server_extensions() {
+            return None;
+        }
+        let (raw_props, gate) = tokio::join!(self.probe_props_endpoint(), self.gate_status());
+        let (props_slots, props_context) = match raw_props {
+            Some((slots, context)) => (Some(slots), context),
+            None => (None, None),
+        };
+        if let Some(gate) = gate {
+            let mismatch = !gate.switcher_models.is_empty()
+                && gate.active_model.as_deref().is_some_and(|active| {
+                    !self.profile.model.eq_ignore_ascii_case(active)
+                        && (gate
+                            .switcher_models
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(&self.profile.model))
+                            || !gate
+                                .backend_aliases
+                                .iter()
+                                .any(|alias| alias.eq_ignore_ascii_case(&self.profile.model)))
+                });
+            if mismatch {
+                return gate.per_slot_context.map(|context| ServerProps {
+                    slots: None,
+                    context: Some(context),
+                });
+            }
+            let context = match (props_context, gate.per_slot_context) {
+                (Some(p), Some(g)) => Some(p.min(g)),
+                (Some(p), None) => Some(p),
+                (None, Some(g)) => Some(g),
+                (None, None) => None,
+            };
+            let slots = gate.total_slots.or(props_slots);
+            if slots.is_none() && context.is_none() {
+                return None;
+            }
+            return Some(ServerProps { slots, context });
+        }
+        let slots = props_slots?;
+        Some(ServerProps {
+            slots: Some(slots),
+            context: props_context,
+        })
     }
     async fn props(&self) -> Option<ServerProps> {
         *self
             .props
             .get_or_init(|| async {
-                tokio::time::timeout(Duration::from_secs(2), self.discover_props())
+                tokio::time::timeout(PROBE_TIMEOUT, self.discover_props())
                     .await
                     .unwrap_or(None)
             })
@@ -158,16 +401,9 @@ impl Endpoint {
             "Embedding endpoint returned HTTP {}",
             response.status()
         );
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| anyhow::anyhow!("Embedding stream failed"))?;
-            ensure!(
-                bytes.len() + chunk.len() <= 512 * 1024,
-                "Embedding response exceeds 512 KiB"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes =
+            Self::read_bounded_bytes(response, 512 * 1024, "Embedding response exceeds 512 KiB")
+                .await?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("Invalid embedding response JSON"))?;
         let data = value["data"].as_array().context("Missing embedding data")?;
@@ -275,7 +511,7 @@ impl Endpoint {
 
 impl Provider for Endpoint {
     async fn parallel_capacity(&self) -> Option<usize> {
-        self.props().await.map(|props| props.slots)
+        self.props().await.and_then(|props| props.slots)
     }
     async fn context_capacity(&self) -> Option<usize> {
         self.props().await.and_then(|props| props.context)

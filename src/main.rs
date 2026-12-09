@@ -1,13 +1,14 @@
 mod cli;
 mod commands;
 mod interactive;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{Agent, SYSTEM},
+    input::model::{ModelPick, choose, format_context_compact, model_badges},
     ui,
 };
 use builder_core::{
-    config::{self, Config},
+    config::{self, Config, ProfileOverrides},
     store::Store,
 };
 use builder_provider::Endpoint;
@@ -56,7 +57,7 @@ async fn app(cli: Cli) -> Result<()> {
         )
         .await;
     }
-    commands::config::validate_transient_pipeline_scope(&cli)?;
+    commands::config::validate_transient_override_scope(&cli)?;
 
     if let Some(Command::Config { command }) = &cli.command {
         commands::config::run(command, &cli, &mut config, &config_home)?;
@@ -124,10 +125,27 @@ async fn app(cli: Cli) -> Result<()> {
         .profile
         .as_deref()
         .or_else(|| resume.as_ref().map(|s| s.profile.as_str()));
-    let (profile_name, mut profile) = config.profile(profile_name)?;
-    profile.pipeline = profile.pipeline.updated(&cli.pipeline)?;
-    profile.validate()?;
-    let provider = Endpoint::new(profile.clone())?;
+    let (profile_name, base_profile) = config.profile(profile_name)?;
+    let mut overrides = ProfileOverrides::default();
+    overrides.apply_pipeline_assignments(&cli.pipeline)?;
+    overrides.apply_assignments(&cli.set)?;
+    if let Some(url) = &cli.base_url {
+        overrides.set_base_url(url)?;
+    }
+    if let Some(model) = &cli.model {
+        overrides.set_model(model)?;
+    }
+    let mut profile = overrides.apply_to(&base_profile)?;
+    let mut provider = Endpoint::new(profile.clone())?;
+    if cli.model.is_some()
+        && !cli.pick_model
+        && let Some(canonical) = provider.resolve_model(&profile.model).await
+        && canonical != profile.model
+    {
+        overrides.set_model(&canonical)?;
+        profile = overrides.apply_to(&base_profile)?;
+        provider = Endpoint::new(profile.clone())?;
+    }
     if matches!(cli.command, Some(Command::Models | Command::Doctor)) {
         return commands::diagnostics::run(
             matches!(cli.command, Some(Command::Doctor)),
@@ -143,6 +161,48 @@ async fn app(cli: Cli) -> Result<()> {
         profile.supports_chat(),
         "This profile is for embedding/autocomplete/reranking; select a chat model with --profile"
     );
+    if cli.pick_model {
+        let catalog = provider.discover_models().await?;
+        let plain = cli.plain
+            || std::env::var("TERM").is_ok_and(|term| term == "dumb")
+            || !io::stdin().is_terminal()
+            || !io::stdout().is_terminal();
+        if plain {
+            if let Some(gate) = &catalog.gate {
+                eprintln!(
+                    "llama-gate: active {}{}",
+                    ui::safe(gate.active_model.as_deref().unwrap_or("none")),
+                    gate.per_slot_context
+                        .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)))
+                );
+            }
+            for entry in &catalog.models {
+                let badges = model_badges(entry, &profile.model);
+                if badges.is_empty() {
+                    println!("{}", ui::safe(&entry.id));
+                } else {
+                    println!("{}  {}", ui::safe(&entry.id), ui::safe(&badges));
+                }
+            }
+            bail!("Interactive terminal required for --pick-model; pass --model <ID> instead");
+        }
+        let config_model = overrides.get("model").map(|_| base_profile.model.as_str());
+        match choose(&catalog, &profile.model, config_model)? {
+            ModelPick::Selected(chosen) => {
+                overrides.set_model(&chosen)?;
+                profile = overrides.apply_to(&base_profile)?;
+                provider = Endpoint::new(profile.clone())?;
+                interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
+                    .await?;
+            }
+            ModelPick::ResetToConfig => {
+                let _ = overrides.reset_key("model");
+                profile = overrides.apply_to(&base_profile)?;
+                provider = Endpoint::new(profile.clone())?;
+            }
+            ModelPick::Cancelled => return Ok(()),
+        }
+    }
     let workspace = Workspace::new(
         resume
             .as_ref()
@@ -233,6 +293,8 @@ async fn app(cli: Cli) -> Result<()> {
             home,
             config_home,
             config,
+            base_profile,
+            overrides,
             plain_requested: cli.plain,
         },
     )
