@@ -153,80 +153,167 @@ fn parse_usage_and_timings(value: &Value) -> Option<Usage> {
     (!usage.is_empty()).then_some(usage)
 }
 
-/// Stateful incremental `<think>...</think>` splitter that handles arbitrary
-/// SSE chunk boundaries without mangling normal text.
+/// One classified span of assistant content.
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Visible(String),
+    Think(String),
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Mode {
+    /// Only whitespace so far: the next text decides whether `<think>` opens.
+    #[default]
+    Start,
+    /// Inside an opened `<think>` block.
+    Thinking,
+    /// Content began without `<think>` and no visible text has gone out yet,
+    /// so a `</think>` still means the chat template opened the thinking.
+    Answer,
+    /// Everything from here on is answer text, `<think>` and `</think>` included.
+    Passthrough,
+}
+
+/// Incremental splitter of inline `<think>` reasoning from answer text, for
+/// servers that leave it in `content`. It is correct at arbitrary chunk
+/// boundaries, and it is used two ways:
+///
+/// - Fed the whole content at once ([`split_content`]) it is exact. That is
+///   how a buffered reply is split and how a streamed reply's persisted
+///   message is split, so both agree.
+/// - Fed chunk by chunk it classifies what a stream shows as it arrives. Text
+///   already shown cannot be retracted, so this *display* can differ from the
+///   persisted result. See the template-opened case below.
+///
+/// - `<think>` opens reasoning only at the very start of the content (after
+///   optional whitespace), and only when the response carries no structured
+///   reasoning field. A literal `<think>` later in an answer stays visible.
+/// - A `</think>` with no opening tag means the template opened the thinking:
+///   the text before it is reasoning, provided no visible text has been
+///   emitted yet. Chunk by chunk, "plan" has already been emitted as visible
+///   text when `</think>` arrives, so a stream's display shows that reasoning
+///   as answer text (and the later `</think>` with it); only the persisted
+///   message is split correctly. Text that itself contains a `<think>` before
+///   the `</think>` is discussing the tags, not reasoning, and stays visible.
+/// - Newlines directly after the closing tag are dropped; other leading
+///   whitespace of real content is kept.
 #[derive(Default)]
-struct ThinkTagSplitter {
-    in_think: bool,
+struct ThinkSplitter {
+    mode: Mode,
     pending: String,
-    saw_think: bool,
+    trim_newlines: bool,
 }
 
-enum ThinkPiece<'a> {
-    Visible(&'a str),
-    Think(&'a str),
-    ThinkClosed,
-}
-
-impl ThinkTagSplitter {
-    fn push(&mut self, chunk: &str, mut on_text: impl FnMut(&str), mut on_think: impl FnMut(&str)) {
-        self.push_pieces(chunk, |piece| match piece {
-            ThinkPiece::Visible(text) => on_text(text),
-            ThinkPiece::Think(think) => on_think(think),
-            ThinkPiece::ThinkClosed => {}
-        });
-    }
-
-    fn push_pieces(&mut self, chunk: &str, mut on_piece: impl FnMut(ThinkPiece<'_>)) {
+impl ThinkSplitter {
+    /// Classify `chunk`. `reasoning_field` is whether the response has a
+    /// structured reasoning field (`reasoning_content`, `reasoning`), in which
+    /// case inline tags are never interpreted.
+    fn push(&mut self, chunk: &str, reasoning_field: bool) -> Vec<Piece> {
+        let mut out = vec![];
         self.pending.push_str(chunk);
+        if reasoning_field && matches!(self.mode, Mode::Start | Mode::Answer) {
+            self.mode = Mode::Passthrough;
+        }
         loop {
-            let needle = if self.in_think {
-                CLOSE_THINK
-            } else {
-                OPEN_THINK
-            };
-            if let Some(pos) = self.pending.find(needle) {
-                if pos > 0 {
-                    let before = &self.pending[..pos];
-                    if self.in_think {
-                        on_piece(ThinkPiece::Think(before));
+            match self.mode {
+                Mode::Passthrough => {
+                    let text = std::mem::take(&mut self.pending);
+                    self.visible(&text, &mut out);
+                    return out;
+                }
+                Mode::Start => {
+                    let body = self.pending.trim_start();
+                    if let Some(rest) = body.strip_prefix(OPEN_THINK) {
+                        self.pending = rest.to_owned();
+                        self.mode = Mode::Thinking;
+                    } else if body.is_empty() || OPEN_THINK.starts_with(body) {
+                        return out;
                     } else {
-                        on_piece(ThinkPiece::Visible(before));
+                        self.mode = Mode::Answer;
                     }
                 }
-                self.pending.drain(..pos + needle.len());
-                self.in_think = !self.in_think;
-                if self.in_think {
-                    self.saw_think = true;
-                } else {
-                    on_piece(ThinkPiece::ThinkClosed);
+                Mode::Thinking | Mode::Answer => {
+                    if let Some(pos) = self.pending.find(CLOSE_THINK) {
+                        if self.mode == Mode::Answer && self.pending[..pos].contains(OPEN_THINK) {
+                            // The text discusses the tag pair; it is not reasoning.
+                            self.mode = Mode::Passthrough;
+                            continue;
+                        }
+                        let before: String = self.pending.drain(..pos).collect();
+                        self.pending.drain(..CLOSE_THINK.len());
+                        push_think(before, &mut out);
+                        self.mode = Mode::Passthrough;
+                        self.trim_newlines = true;
+                        continue;
+                    }
+                    // Hold back only a suffix that may become the closing tag.
+                    let keep = partial_tag_suffix_len(&self.pending, CLOSE_THINK);
+                    let flush: String = self.pending.drain(..self.pending.len() - keep).collect();
+                    if self.mode == Mode::Thinking {
+                        push_think(flush, &mut out);
+                        return out;
+                    }
+                    self.visible(&flush, &mut out);
+                    if self.mode == Mode::Answer {
+                        return out;
+                    }
                 }
-                continue;
             }
-            // Keep only the longest suffix that could be a partial match of `needle`.
-            let keep = partial_tag_suffix_len(&self.pending, needle);
-            let flush_len = self.pending.len().saturating_sub(keep);
-            if flush_len > 0 {
-                let flushed: String = self.pending.drain(..flush_len).collect();
-                if self.in_think {
-                    on_piece(ThinkPiece::Think(&flushed));
-                } else {
-                    on_piece(ThinkPiece::Visible(&flushed));
-                }
-            }
-            break;
         }
     }
 
-    fn finish(&mut self, mut on_text: impl FnMut(&str), mut on_think: impl FnMut(&str)) {
-        if !self.pending.is_empty() {
-            let rest = std::mem::take(&mut self.pending);
-            if self.in_think {
-                on_think(&rest);
-            } else {
-                on_text(&rest);
-            }
+    /// Flush whatever is held back when the content ends.
+    fn finish(&mut self) -> Vec<Piece> {
+        let mut out = vec![];
+        let rest = std::mem::take(&mut self.pending);
+        if self.mode == Mode::Thinking {
+            push_think(rest, &mut out);
+        } else {
+            self.visible(&rest, &mut out);
         }
+        out
+    }
+
+    fn visible(&mut self, text: &str, out: &mut Vec<Piece>) {
+        let text = if self.trim_newlines {
+            text.trim_start_matches(['\r', '\n'])
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.trim_newlines = false;
+        if self.mode == Mode::Answer && !text.trim().is_empty() {
+            // Visible text is out: a later `</think>` is no longer a template tag.
+            self.mode = Mode::Passthrough;
+        }
+        out.push(Piece::Visible(text.to_owned()));
+    }
+}
+
+/// Split complete `content` into its answer and reasoning, the way a buffered
+/// reply is and the way a streamed reply is persisted. `structured` is the
+/// reasoning the response carried in its own field, if any; inline reasoning
+/// is appended to it. Reasoning is `None` when there is none.
+fn split_content(content: &str, structured: Option<String>) -> (String, Option<String>) {
+    let mut splitter = ThinkSplitter::default();
+    let mut pieces = splitter.push(content, structured.is_some());
+    pieces.extend(splitter.finish());
+    let mut visible = String::new();
+    let mut reasoning = structured;
+    for piece in pieces {
+        match piece {
+            Piece::Visible(text) => visible.push_str(&text),
+            Piece::Think(text) => reasoning.get_or_insert_with(String::new).push_str(&text),
+        }
+    }
+    (visible, reasoning)
+}
+
+fn push_think(text: String, out: &mut Vec<Piece>) {
+    if !text.is_empty() {
+        out.push(Piece::Think(text));
     }
 }
 
@@ -291,26 +378,9 @@ pub(super) fn parse(
 
     let mut reasoning = reasoning_text(&choice["message"]).map(str::to_owned);
     if let Some(raw_content) = message.content.take() {
-        let mut visible = String::new();
-        let mut inline_think = String::new();
-        let mut splitter = ThinkTagSplitter::default();
-        splitter.push(
-            &raw_content,
-            |t| visible.push_str(t),
-            |r| inline_think.push_str(r),
-        );
-        splitter.finish(|t| visible.push_str(t), |r| inline_think.push_str(r));
-        if splitter.saw_think {
-            let trimmed_visible = visible.trim_start_matches(['\r', '\n']);
-            message.content = Some(trimmed_visible.to_owned());
-            if !inline_think.is_empty() {
-                reasoning
-                    .get_or_insert_with(String::new)
-                    .push_str(&inline_think);
-            }
-        } else {
-            message.content = Some(raw_content);
-        }
+        let (content, split) = split_content(&raw_content, reasoning.take());
+        message.content = Some(content);
+        reasoning = split;
     }
 
     let has_reasoning = reasoning.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -327,14 +397,23 @@ pub(super) fn parse(
     Ok(Reply { message, usage })
 }
 
+/// Accumulates a streamed completion. What it emits is a live display of the
+/// chunks as they arrive; the message it finally returns is built from the
+/// complete content, so it equals what [`parse`] makes of the same reply.
 struct StreamAccumulator {
+    /// Carries the structured reasoning field; content and tool calls are
+    /// filled in by [`Self::finalize`].
     message: Message,
+    /// Every `content` delta, unsplit.
+    content: String,
     calls: BTreeMap<u64, ToolCall>,
     finish: Option<String>,
-    thinking: bool,
+    thinking_shown: bool,
     preparing_tools: bool,
-    think_splitter: ThinkTagSplitter,
-    trim_leading_newlines_after_think: bool,
+    /// Classifies content chunks for display only.
+    display: ThinkSplitter,
+    /// A structured reasoning field was seen, so inline tags are plain text.
+    reasoning_field: bool,
     usage: Usage,
 }
 
@@ -342,44 +421,32 @@ impl StreamAccumulator {
     fn new() -> Self {
         Self {
             message: Message::text(Role::Assistant, ""),
+            content: String::new(),
             calls: BTreeMap::new(),
             finish: None,
-            thinking: false,
+            thinking_shown: false,
             preparing_tools: false,
-            think_splitter: ThinkTagSplitter::default(),
-            trim_leading_newlines_after_think: false,
+            display: ThinkSplitter::default(),
+            reasoning_field: false,
             usage: Usage::default(),
         }
     }
 
-    fn record_reasoning(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
-        if text.is_empty() {
-            return;
-        }
-        if !self.thinking {
-            self.thinking = true;
+    fn show_reasoning(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
+        if !self.thinking_shown {
+            self.thinking_shown = true;
             emit(Event::Activity(Activity::Thinking));
         }
-        self.message
-            .reasoning
-            .get_or_insert_with(String::new)
-            .push_str(text);
         emit(Event::Reasoning(text.to_owned()));
     }
 
-    fn record_visible(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
-        let mut slice = text;
-        if self.trim_leading_newlines_after_think {
-            slice = slice.trim_start_matches(['\r', '\n']);
-            if !slice.is_empty() {
-                self.trim_leading_newlines_after_think = false;
+    fn show_pieces(&mut self, pieces: Vec<Piece>, emit: &mut dyn FnMut(Event)) {
+        for piece in pieces {
+            match piece {
+                Piece::Think(text) => self.show_reasoning(&text, emit),
+                Piece::Visible(text) => emit(Event::Delta(text)),
             }
         }
-        if slice.is_empty() {
-            return;
-        }
-        self.message.content.as_mut().unwrap().push_str(slice);
-        emit(Event::Delta(slice.to_owned()));
     }
 
     /// Process one decoded SSE event string and report how far the reply got.
@@ -419,32 +486,17 @@ impl StreamAccumulator {
         }
         let delta = &choice["delta"];
         if let Some(text) = reasoning_text(delta) {
-            self.record_reasoning(text, emit);
+            self.reasoning_field = true;
+            self.message
+                .reasoning
+                .get_or_insert_with(String::new)
+                .push_str(text);
+            self.show_reasoning(text, emit);
         }
         if let Some(content) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-            enum OwnedPiece {
-                Visible(String),
-                Think(String),
-                ThinkClosed,
-            }
-            let mut pieces: Vec<OwnedPiece> = Vec::new();
-            self.think_splitter
-                .push_pieces(content, |piece| match piece {
-                    ThinkPiece::Visible(t) => pieces.push(OwnedPiece::Visible(t.to_owned())),
-                    ThinkPiece::Think(r) => pieces.push(OwnedPiece::Think(r.to_owned())),
-                    ThinkPiece::ThinkClosed => pieces.push(OwnedPiece::ThinkClosed),
-                });
-            for piece in pieces {
-                match piece {
-                    OwnedPiece::Think(r) => self.record_reasoning(&r, emit),
-                    OwnedPiece::ThinkClosed => {
-                        if self.message.content.as_deref().is_none_or(str::is_empty) {
-                            self.trim_leading_newlines_after_think = true;
-                        }
-                    }
-                    OwnedPiece::Visible(t) => self.record_visible(&t, emit),
-                }
-            }
+            self.content.push_str(content);
+            let pieces = self.display.push(content, self.reasoning_field);
+            self.show_pieces(pieces, emit);
         }
         if let Some(parts) = delta["tool_calls"].as_array() {
             if !self.preparing_tools && !parts.is_empty() {
@@ -493,19 +545,12 @@ impl StreamAccumulator {
     }
 
     fn finalize(mut self, emit: &mut dyn FnMut(Event)) -> std::result::Result<Reply, Failure> {
-        let mut visible_chunks = Vec::new();
-        let mut think_chunks = Vec::new();
-        self.think_splitter.finish(
-            |t| visible_chunks.push(t.to_owned()),
-            |r| think_chunks.push(r.to_owned()),
-        );
-        for r in think_chunks {
-            self.record_reasoning(&r, emit);
-        }
-        for t in visible_chunks {
-            self.record_visible(&t, emit);
-        }
+        let pieces = self.display.finish();
+        self.show_pieces(pieces, emit);
 
+        let (content, reasoning) = split_content(&self.content, self.message.reasoning.take());
+        self.message.content = Some(content);
+        self.message.reasoning = reasoning;
         let has_reasoning = self
             .message
             .reasoning
@@ -521,7 +566,7 @@ impl StreamAccumulator {
             self.message,
             self.calls,
             self.finish.as_deref(),
-            has_reasoning || self.thinking,
+            has_reasoning,
             usage,
         )
     }
@@ -831,6 +876,127 @@ mod tests {
             assert_eq!(reasoning.join(""), expected_think, "chunks={chunks:?}");
             assert_eq!(deltas.join(""), expected_answer, "chunks={chunks:?}");
         }
+    }
+
+    /// (content, reasoning) of a stream of `content` deltas, after an optional
+    /// structured reasoning delta.
+    fn streamed(chunks: &[&str], reasoning_field: Option<&str>) -> (String, String) {
+        let mut acc = StreamAccumulator::new();
+        let mut emit = |_| {};
+        let mut deltas = vec![];
+        if let Some(r) = reasoning_field {
+            deltas.push(json!({"reasoning_content": r}));
+        }
+        deltas.extend(chunks.iter().map(|c| json!({"content": c})));
+        for delta in deltas {
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        acc.process_event(&fin.to_string(), &mut emit).unwrap();
+        let reply = acc.finalize(&mut emit).unwrap();
+        (
+            reply.message.content.unwrap_or_default(),
+            reply.message.reasoning.unwrap_or_default(),
+        )
+    }
+
+    fn buffered(content: &str, reasoning_field: Option<&str>) -> (String, String) {
+        let mut message = json!({"role": "assistant", "content": content});
+        if let Some(r) = reasoning_field {
+            message["reasoning_content"] = json!(r);
+        }
+        let value = json!({"choices":[{"finish_reason":"stop","message":message}]});
+        let reply = parse(&value, &mut |_| {}).unwrap();
+        (
+            reply.message.content.unwrap_or_default(),
+            reply.message.reasoning.unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn think_tags_are_honored_only_where_they_can_mean_reasoning() {
+        // (chunks, structured reasoning, expected content, expected reasoning)
+        let cases: [(&[&str], Option<&str>, &str, &str); 9] = [
+            // A literal tag in the middle of an answer stays visible.
+            (
+                &["Wrap it in ", "<think>", "x</think> tags."],
+                None,
+                "Wrap it in <think>x</think> tags.",
+                "",
+            ),
+            // Whitespace before the opening tag is not content.
+            (
+                &["\n <thi", "nk>plan</think>\nanswer"],
+                None,
+                "answer",
+                "plan",
+            ),
+            // Real content keeps its own leading newlines.
+            (&["\n\nanswer"], None, "\n\nanswer", ""),
+            // The template opened the thinking: only `</think>` appears.
+            (&["plan</think>\n\nanswer"], None, "answer", "plan"),
+            (&["  plan</think>answer"], None, "answer", "  plan"),
+            // ... also when the reasoning arrives in several chunks.
+            (&["plan", " more", "</th", "ink>x"], None, "x", "plan more"),
+            // An inline block with the tags themselves split across chunks.
+            (
+                &["<thi", "nk>step", "</th", "ink>done"],
+                None,
+                "done",
+                "step",
+            ),
+            (
+                &["<think>plan</think>done ", "</think> <think>x</think>"],
+                None,
+                "done </think> <think>x</think>",
+                "plan",
+            ),
+            // A structured reasoning field means inline tags are plain text.
+            (
+                &["<think>x</think>y"],
+                Some("because"),
+                "<think>x</think>y",
+                "because",
+            ),
+        ];
+        for (chunks, field, content, reasoning) in cases {
+            let expected = (content.to_owned(), reasoning.to_owned());
+            assert_eq!(streamed(chunks, field), expected, "stream {chunks:?}");
+            assert_eq!(
+                buffered(&chunks.concat(), field),
+                expected,
+                "buffered {chunks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_opened_thinking_may_be_displayed_as_text_but_is_persisted_split() {
+        let mut acc = StreamAccumulator::new();
+        let mut shown = vec![];
+        let mut emit = |event: Event| {
+            if let Event::Delta(text) = event {
+                shown.push(text);
+            }
+        };
+        for delta in ["plan", "</think>answer"] {
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":delta}}]});
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        acc.process_event(&fin.to_string(), &mut emit).unwrap();
+        let reply = acc.finalize(&mut emit).unwrap();
+        // "plan" was already on screen when `</think>` arrived, and a stream
+        // cannot take it back.
+        assert_eq!(shown.concat(), "plan</think>answer");
+        // The message that is persisted and replayed is split as buffered.
+        assert_eq!(reply.message.content.as_deref(), Some("answer"));
+        assert_eq!(reply.message.reasoning.as_deref(), Some("plan"));
+        assert_eq!(
+            buffered("plan</think>answer", None),
+            ("answer".into(), "plan".into())
+        );
     }
 
     #[test]
