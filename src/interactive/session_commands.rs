@@ -72,20 +72,50 @@ impl SessionState {
         }
     }
 
-    /// Sync router & profile state if an automated macro-phase transition
-    /// switched the active profile or model during a run.
+    /// Make `name` the session's profile, as when the user switches profiles
+    /// or a route transition moves to one: the config profile becomes the
+    /// base, runtime overrides described the previous profile and end, and so
+    /// do session approvals, which were granted for the previous one.
+    ///
+    /// In-memory state always moves, matching the already-reconfigured agent. A
+    /// failure to persist the cleared overrides is reported as a notice.
+    pub(super) fn adopt_profile(
+        &mut self,
+        store: &mut Store,
+        session: &str,
+        name: String,
+        base_profile: Profile,
+    ) {
+        self.profile_name = name;
+        self.base_profile = base_profile;
+        self.permissions.clear_session_grants();
+        if !self.overrides.is_empty() {
+            self.overrides.clear();
+            if let Err(error) = store.save_session_overrides(session, &self.overrides) {
+                super::report(&error.context("Session overrides could not be saved"));
+            }
+        }
+    }
+
+    /// Start a new conversation in the same session: routing returns to its
+    /// initial phase and approvals granted in the old conversation end.
+    pub(super) fn reset_for_new_conversation(&mut self) {
+        self.router.reset_for_new_conversation();
+        self.permissions.clear_session_grants();
+    }
+
+    /// Sync profile state if an automated macro-phase transition switched the
+    /// active profile during a run.
     pub(super) fn sync_after_run(&mut self, agent: &Agent<Endpoint>, store: &mut Store) {
         let active_name = self.router.active_profile_name().to_owned();
         if active_name != self.profile_name {
-            self.profile_name = active_name.clone();
-            self.permissions.clear_session_grants();
-            if let Some(profile) = self.config.profiles.get(&active_name) {
-                self.base_profile = profile.clone();
-            }
-            if !self.overrides.is_empty() {
-                self.overrides.clear();
-                let _ = store.save_session_overrides(&agent.session, &self.overrides);
-            }
+            let base = self
+                .config
+                .profiles
+                .get(&active_name)
+                .cloned()
+                .unwrap_or_else(|| self.base_profile.clone());
+            self.adopt_profile(store, &agent.session, active_name, base);
         }
     }
 }
@@ -126,13 +156,7 @@ pub(super) async fn handle_profile_command(
 
     let previous_name = state.profile_name.clone();
     let fit = agent.reconfigure_endpoint(target_profile.clone()).await?;
-    state.profile_name = target_name.clone();
-    state.base_profile = target_profile;
-    state.permissions.clear_session_grants();
-    if !state.overrides.is_empty() {
-        state.overrides.clear();
-        store.save_session_overrides(&agent.session, &state.overrides)?;
-    }
+    state.adopt_profile(store, &agent.session, target_name.clone(), target_profile);
     state
         .router
         .sync_external_profile_switch(state.profile_name.clone(), agent.profile.clone());
@@ -231,12 +255,10 @@ pub(super) async fn handle_plan_command(
     };
 
     state.refresh_config_from_disk();
-    let transition = state.router.set_plan_mode(next_enabled)?;
+    let previous = state.router.clone();
+    let proposed = state.router.set_plan_mode(next_enabled);
+    apply_router_change(agent, store, state, previous, proposed).await?;
     state.plan_mode = next_enabled;
-
-    if let Some(transition) = &transition {
-        apply_interactive_transition(agent, store, state, transition).await?;
-    }
 
     if state.plan_mode {
         println!(
@@ -266,8 +288,11 @@ pub(super) async fn handle_escalate_command(
     ensure!(args.len() <= 1, "Usage: /escalate [profile]");
     state.refresh_config_from_disk();
     let explicit_profile = args.first().map(String::as_str);
-    let transition = state.router.escalate(explicit_profile)?;
-    apply_interactive_transition(agent, store, state, &transition).await?;
+    let previous = state.router.clone();
+    let proposed = state.router.escalate(explicit_profile).map(Some);
+    let transition = apply_router_change(agent, store, state, previous, proposed)
+        .await?
+        .context("Escalation proposed no route transition")?;
     let swap_note = if transition.local_vram_swap {
         "1 local VRAM swap"
     } else {
@@ -281,6 +306,30 @@ pub(super) async fn handle_escalate_command(
     Ok(())
 }
 
+/// Apply the route transition a router operation proposed. The router has
+/// already advanced by the time it proposes, so if the transition cannot be
+/// applied the router is put back to `previous`; otherwise it would believe in
+/// a swap that never happened and never propose it again. (A peek/commit
+/// router API would make the restore unnecessary.)
+async fn apply_router_change(
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+    previous: MacroPhaseRouter,
+    proposed: Result<Option<RouteTransition>>,
+) -> Result<Option<RouteTransition>> {
+    let applied = match proposed {
+        Ok(Some(transition)) => apply_interactive_transition(agent, store, state, &transition)
+            .await
+            .map(|()| Some(transition)),
+        other => other,
+    };
+    if applied.is_err() {
+        state.router = previous;
+    }
+    applied
+}
+
 async fn apply_interactive_transition(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
@@ -288,27 +337,19 @@ async fn apply_interactive_transition(
     transition: &RouteTransition,
 ) -> Result<()> {
     if transition.local_vram_swap {
-        state.permissions.clear_session_grants();
         let gate = agent.provider.gate_status().await;
         prewarm_gate_if_needed(&agent.provider, gate.as_ref(), &transition.to_model).await?;
-        let _ = agent
-            .reconfigure_endpoint(transition.target_profile.clone())
-            .await?;
-    } else {
-        // Cross-profile switch (e.g. local → cloud): 0 local VRAM swaps.
-        let _ = agent
-            .reconfigure_endpoint(transition.target_profile.clone())
-            .await?;
-        state.profile_name = transition.to_profile.clone();
-        state.permissions.clear_session_grants();
-        if let Some(profile) = state.config.profiles.get(&transition.to_profile) {
-            state.base_profile = profile.clone();
-        }
-        if !state.overrides.is_empty() {
-            state.overrides.clear();
-            store.save_session_overrides(&agent.session, &state.overrides)?;
-        }
     }
+    agent
+        .reconfigure_endpoint(transition.target_profile.clone())
+        .await?;
+    let base = state
+        .config
+        .profiles
+        .get(&transition.to_profile)
+        .cloned()
+        .unwrap_or_else(|| transition.target_profile.clone());
+    state.adopt_profile(store, &agent.session, transition.to_profile.clone(), base);
     Ok(())
 }
 
@@ -575,5 +616,144 @@ fn api_name(api: Api) -> &'static str {
     match api {
         Api::OpenAi => "openai",
         Api::Anthropic => "anthropic",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::permissions::ApprovalChoice;
+    use super::*;
+    use builder::agent::ApprovalMode;
+    use builder_core::{
+        config::{RoleRouting, RoleTarget},
+        protocol::{Message, Role},
+    };
+    use builder_tools::Workspace;
+
+    struct Session {
+        agent: Agent<Endpoint>,
+        store: Store,
+        state: SessionState,
+        _home: tempfile::TempDir,
+    }
+
+    /// A session on profile `local` whose reviewer is the profile `cloud`.
+    fn session_with_reviewer() -> Session {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(home.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("s", "local", home.path(), "system").unwrap();
+        store
+            .append(&session, &Message::text(Role::User, "hello"))
+            .unwrap();
+        let cloud = Profile {
+            model: "cloud-model".into(),
+            ..Profile::default()
+        };
+        let local = Profile {
+            model: "local-model".into(),
+            routing: RoleRouting {
+                reviewer: Some(RoleTarget {
+                    profile: Some("cloud".into()),
+                    model: None,
+                }),
+                ..RoleRouting::default()
+            },
+            ..Profile::default()
+        };
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), local.clone());
+        config.profiles.insert("cloud".into(), cloud);
+        let state = SessionState::new(
+            "local".into(),
+            home.path().into(),
+            home.path().into(),
+            config,
+            local.clone(),
+            ProfileOverrides::default(),
+        );
+        let agent = Agent {
+            extensions: None,
+            provider: Endpoint::new(local.clone()).unwrap(),
+            memory: None,
+            profile: local,
+            workspace,
+            session,
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+        };
+        Session {
+            agent,
+            store,
+            state,
+            _home: home,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transition_that_cannot_be_applied_leaves_router_and_state_untouched() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            ..
+        } = session_with_reviewer();
+
+        let previous = state.router.clone();
+        let mut transition = state.router.escalate(None).unwrap();
+        assert!(state.router.escalated(), "the router advances on proposal");
+        // The endpoint refuses the target (a profile edited since it was resolved).
+        transition.target_profile.context_tokens = 0;
+        let proposed = Ok(Some(transition));
+        let error = apply_router_change(&mut agent, &mut store, &mut state, previous, proposed)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Context budget"), "{error:#}");
+        // The router must not believe the swap happened: it would never retry it.
+        assert!(!state.router.escalated());
+        assert_eq!(state.router.active_profile_name(), "local");
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(agent.profile.model, "local-model");
+    }
+
+    #[test]
+    fn adopting_a_profile_replaces_base_overrides_and_session_grants() {
+        let Session {
+            agent,
+            mut store,
+            mut state,
+            ..
+        } = session_with_reviewer();
+        state.overrides.set_model("override-model").unwrap();
+        store
+            .save_session_overrides(&agent.session, &state.overrides)
+            .unwrap();
+        let edit = builder_tools::Action::EditFile {
+            path: "a.rs".into(),
+            old: "a".into(),
+            new: "b".into(),
+        };
+        state
+            .permissions
+            .authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
+        assert!(state.permissions.session_summary().is_some());
+
+        let cloud = Profile {
+            model: "cloud-model".into(),
+            ..Profile::default()
+        };
+        state.adopt_profile(&mut store, &agent.session, "cloud".into(), cloud);
+
+        assert_eq!(state.profile_name, "cloud");
+        assert_eq!(state.base_profile.model, "cloud-model");
+        assert!(state.overrides.is_empty());
+        assert!(
+            store
+                .session_overrides(&agent.session, &state.base_profile)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(state.permissions.session_summary(), None);
     }
 }

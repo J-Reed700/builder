@@ -337,8 +337,7 @@ pub(crate) async fn run(
                 let uncertain = store.close_pending_turn(&agent.session)?;
                 match store.clear(&agent.session) {
                     Ok(archived) => {
-                        state.router.reset_for_new_conversation();
-                        state.permissions.clear_session_grants();
+                        state.reset_for_new_conversation();
                         if !plain {
                             use crossterm::{
                                 cursor, execute,
