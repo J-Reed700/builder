@@ -7,7 +7,7 @@ use super::progress::{
     Focus, FocusStage, Nudge, ReadLog, edit_focus, planning_reminder, progress_guidance,
     progress_nudge, todo_continuation, todo_packet,
 };
-use super::routing::{RoundSignal, RouteTransition, TransitionReason, has_implementation_activity};
+use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::{
     Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, RunOptions, allowance::OutputAllowance,
     pending, request::RequestContext, subagent_slots,
@@ -15,7 +15,7 @@ use super::{
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_core::{
-    config::{Profile, SessionRuntimeConfig},
+    config::{Profile, SessionRuntimeConfig, ToolChoice},
     protocol::{Message, Role, ToolCall},
     research::Phase,
     store::{AttemptOutcome, Store, ToolOutcome},
@@ -40,43 +40,148 @@ pub(super) enum BudgetEnd {
     Report,
 }
 
-enum AgentAccess<'a, P> {
-    Shared(&'a Agent<P>),
-    Mutable(&'a mut Agent<P>),
+/// How a run reaches its agent. Only a routed run may switch the agent's
+/// profile between rounds, and it always holds the router that decides to, so
+/// a decision cannot be made that nothing is able to carry out.
+enum Access<'a, P> {
+    Fixed(&'a Agent<P>),
+    Routed {
+        agent: &'a mut Agent<P>,
+        router: &'a mut MacroPhaseRouter,
+    },
 }
 
-impl<P> AgentAccess<'_, P> {
-    fn as_ref(&self) -> &Agent<P> {
+impl<P> Access<'_, P> {
+    fn agent(&self) -> &Agent<P> {
         match self {
-            Self::Shared(agent) => agent,
-            Self::Mutable(agent) => agent,
+            Self::Fixed(agent) => agent,
+            Self::Routed { agent, .. } => agent,
         }
     }
 
-    fn as_mut(&mut self) -> Option<&mut Agent<P>> {
+    /// The journal length the no-progress budget counts from: the router's
+    /// record of where a stall escalation handed over, so that an interrupted
+    /// run on the reviewer, retried, does not hand it the stall again.
+    fn stall_handoff(&self) -> usize {
         match self {
-            Self::Shared(_) => None,
-            Self::Mutable(agent) => Some(agent),
+            Self::Fixed(_) => 0,
+            Self::Routed { router, .. } => router.stall_handoff(),
         }
     }
 }
 
-#[derive(Default)]
-struct LoopState {
+/// What the analysis of a round advances. A round that is analyzed again
+/// (after an output-limit retry or a rejected response) starts from the
+/// counters it first started from, so each completed round counts once.
+#[derive(Default, Clone, Copy)]
+struct Counters {
     exploration_rounds: usize,
-    verification_recoveries: usize,
+    /// Consecutive rounds that issued progress-stall guidance. Unlike
+    /// `exploration_rounds`, which is set to its cap when a hard stop is
+    /// reached, this counts rounds and is what routing reads.
+    stall_recoveries: usize,
     failure_recoveries: usize,
-    conclusion_rejections: usize,
     nudged: usize,
     focused: Option<FocusStage>,
 }
 
-struct RoundPlan {
+#[derive(Default)]
+struct LoopState {
+    counters: Counters,
+    /// The counters at the start of the round being analyzed, keyed by the
+    /// length of the journal that round was analyzed against.
+    round: Option<(usize, Counters)>,
+    verification_recoveries: usize,
+    conclusion_rejections: usize,
+}
+
+/// What a run derives from the agent's profile and keeps for its rounds.
+/// Rebuilt when a route transition changes the profile.
+struct RunSetup {
+    runtime: SessionRuntimeConfig,
+    /// Tool JSON schemas, built once per setup and never filtered or mutated
+    /// within it. Filtering them on phase_routing, plan_mode,
+    /// restrict_discovery, edit_focus, or force_conclusion would invalidate
+    /// Strata/llama.cpp and Anthropic KV prefix caches; all constraints are
+    /// enforced via trailing runtime context and runtime call guards. Only a
+    /// change of profile, which changes the model and so the cache, rebuilds
+    /// them. A forced conclusion also sets `tool_choice` to none on that
+    /// request, which keeps the definitions in the prompt; Anthropic counts a
+    /// change of `tool_choice` against its cached message content, so that
+    /// one request pays for it, and the next round's `auto` pays again.
+    definitions: Vec<Value>,
+    parallel_notice: Option<Message>,
+}
+
+impl RunSetup {
+    async fn build<P: Provider>(agent: &Agent<P>) -> Self {
+        let capacity = if agent.profile.tools && agent.profile.pipeline.subagents {
+            agent.provider.parallel_capacity().await
+        } else {
+            None
+        };
+        let mut definitions = build_static_tool_definitions(&agent.profile, agent.memory.is_some());
+        if agent.profile.tools
+            && let Some(extensions) = &agent.extensions
+        {
+            definitions.extend(extensions.all_extension_tool_definitions().await);
+        }
+        Self {
+            runtime: SessionRuntimeConfig::from_profile(&agent.profile),
+            definitions,
+            parallel_notice: build_parallel_notice(&agent.profile, capacity),
+        }
+    }
+}
+
+/// The durable facts about a round that both routing and the round's guidance
+/// read, computed once.
+struct RoundFacts<'a> {
+    messages: &'a [Message],
+    history: &'a [Message],
+    outcomes: &'a HashMap<String, ToolOutcome>,
     phase: Phase,
+    todos: Option<TodoList>,
+    /// Where the no-progress budget starts counting (see
+    /// [`Access::stall_handoff`]): a reviewer inherits the evidence, not the
+    /// stall that brought it in.
+    stall_handoff: usize,
+}
+
+impl<'a> RoundFacts<'a> {
+    fn new<P>(
+        agent: &Agent<P>,
+        messages: &'a [Message],
+        history: &'a [Message],
+        outcomes: &'a HashMap<String, ToolOutcome>,
+        stall_handoff: usize,
+    ) -> Self {
+        Self {
+            messages,
+            history,
+            outcomes,
+            stall_handoff,
+            phase: tool_phase(history, outcomes),
+            todos: (agent.profile.tools && agent.profile.pipeline.todos)
+                .then(|| TodoList::latest(history, outcomes))
+                .flatten()
+                .filter(|list| !list.is_finished()),
+        }
+    }
+
+    fn signal(&self, state: &LoopState) -> RoundSignal {
+        RoundSignal {
+            tool_phase: self.phase.clone(),
+            has_todo_list: self.todos.is_some(),
+            stall_recoveries: state.counters.stall_recoveries,
+            failure_recoveries: state.counters.failure_recoveries,
+        }
+    }
+}
+
+struct RoundPlan {
     no_progress_calls: usize,
     max_no_progress_calls: usize,
-    has_todo_list: bool,
-    has_implementation_activity: bool,
     focus_meta: Option<FocusMeta>,
     force_conclusion: bool,
     restrict_discovery: bool,
@@ -104,8 +209,8 @@ impl<P: Provider> Agent<P> {
             .await
     }
 
-    /// Run with interactive options such as `/plan` mode and swap-minimizing
-    /// [`MacroPhaseRouter`] orchestration.
+    /// Run with swap-minimizing [`MacroPhaseRouter`] orchestration. Plan mode
+    /// is the router's: it has one source, which `/plan` changes.
     pub async fn run_with_options(
         &mut self,
         store: &mut Store,
@@ -114,14 +219,27 @@ impl<P: Provider> Agent<P> {
         options: RunOptions<'_>,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
+        let (access, plan_mode) = match options.router {
+            Some(router) => {
+                let plan_mode = router.plan_mode();
+                (
+                    Access::Routed {
+                        agent: self,
+                        router,
+                    },
+                    plan_mode,
+                )
+            }
+            None => (Access::Fixed(self), false),
+        };
         run_loop(
-            AgentAccess::Mutable(self),
+            access,
             store,
             emit,
             approve,
             BudgetEnd::Pause,
             &mut allowance,
-            options,
+            plan_mode,
         )
         .await
     }
@@ -135,139 +253,177 @@ impl<P: Provider> Agent<P> {
         allowance: &mut OutputAllowance,
     ) -> Result<()> {
         run_loop(
-            AgentAccess::Shared(self),
+            Access::Fixed(self),
             store,
             emit,
             approve,
             budget_end,
             allowance,
-            RunOptions::default(),
+            false,
         )
         .await
     }
 }
 
+/// Apply the router's proposal for this round. When it carries a transition,
+/// switch the agent through [`Agent::apply_transition`] and commit the
+/// proposal the moment that succeeded, before anything slow that could be
+/// cancelled between the two. Then announce the switch, rebuild what the run
+/// derived from the old profile, and start the new profile's output
+/// allowance. Returns whether the profile changed.
+async fn route_round<P: Provider>(
+    access: &mut Access<'_, P>,
+    proposal: RouteProposal,
+    setup: &mut RunSetup,
+    allowance: &mut OutputAllowance,
+    emit: &mut dyn FnMut(AgentEvent),
+) -> Result<bool> {
+    let Access::Routed { agent, router } = access else {
+        return Ok(false);
+    };
+    if let Some(notice) = proposal.notice() {
+        emit(AgentEvent::MemoryNotice(notice.to_owned()));
+    }
+    let transition = proposal.transition().cloned();
+    if let Some(transition) = &transition {
+        agent.apply_transition(transition).await?;
+    }
+    router.commit(proposal)?;
+    let Some(transition) = transition else {
+        return Ok(false);
+    };
+    emit(AgentEvent::PhaseRouted {
+        phase: transition.to_phase,
+        profile: transition.to_profile,
+        model: transition.to_model,
+        same_endpoint: transition.same_endpoint,
+        reason: transition.reason,
+    });
+    if let Some(fit) = agent.context_fit().await {
+        emit(AgentEvent::MemoryNotice(fit.notice()));
+    }
+    *setup = RunSetup::build(agent).await;
+    *allowance = OutputAllowance::new(agent.profile.max_output_tokens);
+    Ok(true)
+}
+
 async fn run_loop<P: Provider>(
-    mut access: AgentAccess<'_, P>,
+    mut access: Access<'_, P>,
     store: &mut Store,
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Action) -> bool,
     budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
-    mut options: RunOptions<'_>,
+    plan_mode: bool,
 ) -> Result<()> {
-    let plan_mode = options.plan_mode;
-    if !pending(&store.messages(&access.as_ref().session)?) {
+    if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
     }
-    if let Some(memory) = &access.as_ref().memory {
+    if let Some(memory) = &access.agent().memory {
         memory.reset_network();
     }
-    let capacity = {
-        let agent = access.as_ref();
-        if agent.profile.tools && agent.profile.pipeline.subagents {
-            agent.provider.parallel_capacity().await
-        } else {
-            None
-        }
-    };
-    let parallel_notice = build_parallel_notice(&access.as_ref().profile, capacity);
-    // Build tool JSON schemas ONCE per run and NEVER mutate or filter them
-    // mid-session. Filtering schemas on phase_routing, plan_mode,
-    // restrict_discovery, edit_focus, or force_conclusion invalidates
-    // Strata/llama.cpp and Anthropic KV prefix caches; all constraints are
-    // enforced via trailing runtime context and runtime call guards.
-    let mut definitions =
-        build_static_tool_definitions(&access.as_ref().profile, access.as_ref().memory.is_some());
-    if access.as_ref().profile.tools
-        && let Some(extensions) = &access.as_ref().extensions
-    {
-        definitions.extend(extensions.all_extension_tool_definitions().await);
-    }
-    let mut runtime = SessionRuntimeConfig::from_profile(&access.as_ref().profile);
+    let mut setup = RunSetup::build(access.agent()).await;
     let mut state = LoopState::default();
     let mut reported_warnings = ReportedWarnings::default();
 
     for round in 0.. {
-        if access.as_ref().max_rounds.is_some_and(|cap| round >= cap) {
+        if access.agent().max_rounds.is_some_and(|cap| round >= cap) {
             break;
         }
         access
-            .as_ref()
-            .recover_tools(store, emit, approve, plan_mode)
+            .agent()
+            .recover_tools(store, emit, approve, plan_mode, access.stall_handoff())
             .await?;
-        let messages = store.messages(&access.as_ref().session)?;
+        let messages = store.messages(&access.agent().session)?;
         if !pending(&messages) {
             return Ok(());
         }
-        let history = store.history_messages(&access.as_ref().session)?;
-        let outcomes = store.tool_outcomes(&access.as_ref().session)?;
-        let mut round_plan = analyze_round(
-            access.as_ref(),
+        let history = store.history_messages(&access.agent().session)?;
+        let outcomes = store.tool_outcomes(&access.agent().session)?;
+        let mut facts = RoundFacts::new(
+            access.agent(),
             &messages,
             &history,
             &outcomes,
-            plan_mode,
-            &mut state,
-            emit,
+            access.stall_handoff(),
         );
+        // A round analyzed again, after an output-limit retry or a rejected
+        // response, starts from the counters its first analysis started from
+        // and does not repeat the events that analysis announced; otherwise
+        // one stalled round would count as several.
+        let reentered = state.round.is_some_and(|(len, _)| len == history.len());
+        let round_start = match state.round {
+            Some((len, counters)) if len == history.len() => counters,
+            _ => state.counters,
+        };
+        state.round = Some((history.len(), round_start));
+        state.counters = round_start;
+        let mut quiet = |_: AgentEvent| {};
+        let announce: &mut dyn FnMut(AgentEvent) = if reentered { &mut quiet } else { &mut *emit };
+        let mut round_plan = analyze_round(access.agent(), &facts, plan_mode, &mut state, announce);
 
         // Evaluate swap-minimizing macro-phase routing BEFORE dispatching the
-        // model request so Planner → (single swap) → Implementer and optional
-        // zero-VRAM cloud escalation happen cleanly on phase boundaries.
-        if let Some(router) = options.router.as_deref_mut() {
-            let signal = RoundSignal {
-                tool_phase: round_plan.phase.clone(),
-                has_todo_list: round_plan.has_todo_list,
-                has_implementation_activity: round_plan.has_implementation_activity,
-                stall_recoveries: state.exploration_rounds,
-                failure_recoveries: state.failure_recoveries,
-            };
-            if let Some(transition) = router.observe_round(signal)? {
-                if let Some(agent_mut) = access.as_mut() {
-                    apply_route_transition(agent_mut, &transition, emit).await?;
-                    runtime = SessionRuntimeConfig::from_profile(&agent_mut.profile);
-                    *allowance = OutputAllowance::new(agent_mut.profile.max_output_tokens);
+        // model request, so Planner → (single swap) → Implementer and optional
+        // cloud escalation happen cleanly on phase boundaries.
+        if let Access::Routed { router, .. } = &access {
+            let proposal = router.propose_round(facts.signal(&state))?;
+            let stall_escalation = proposal
+                .transition()
+                .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
+            if route_round(&mut access, proposal, &mut setup, allowance, emit).await? {
+                // The round's guidance, tools and thresholds must describe the
+                // profile that will answer it. Analyze again from the counters
+                // the round began with; its events were already announced. A
+                // reviewer brought in by a stall starts from a clean slate, not
+                // from the stall that brought it, and a forced conclusion that
+                // withheld tools from the stalled model does not carry over.
+                state.counters = round_start;
+                if stall_escalation {
+                    state.counters.exploration_rounds = 0;
+                    state.counters.stall_recoveries = 0;
+                    state.counters.failure_recoveries = 0;
+                    if let Access::Routed { router, .. } = &mut access {
+                        router.record_stall_handoff(history.len());
+                    }
                 }
-                if transition.reason == TransitionReason::StallEscalation
-                    && round_plan.no_progress_calls < round_plan.max_no_progress_calls
-                {
-                    // Give the escalated cloud reviewer tools to unstick the task.
-                    round_plan.force_conclusion = false;
-                }
+                facts = RoundFacts::new(
+                    access.agent(),
+                    &messages,
+                    &history,
+                    &outcomes,
+                    access.stall_handoff(),
+                );
+                round_plan =
+                    analyze_round(access.agent(), &facts, plan_mode, &mut state, &mut |_| {});
             }
         }
 
-        // Re-check server context capacity on each round so that if a lazy or
-        // macro-phase llama-gate swap completed, we respect the loaded model's
-        // real context limit.
-        let effective_context_tokens = access.as_ref().effective_context().await;
+        let effective_context_tokens = access.agent().effective_context().await;
         allowance.fit_to(effective_context_tokens);
         // Room for the answer and its one larger retry.
         if budget_end == BudgetEnd::Report
             && access
-                .as_ref()
+                .agent()
                 .tool_free_tokens(store, &messages)
                 .saturating_add(allowance.largest_output())
-                >= effective_context_tokens
-                    * usize::from(access.as_ref().profile.compact_at_percent)
+                >= effective_context_tokens * usize::from(access.agent().profile.compact_at_percent)
                     / 100
         {
             return Ok(());
         }
 
-        let remaining = access.as_ref().max_rounds.map(|cap| cap - round);
+        let remaining = access.agent().max_rounds.map(|cap| cap - round);
         let (request_messages, raw) = access
-            .as_ref()
+            .agent()
             .prepare_request(
                 store,
                 RequestContext {
-                    messages,
+                    messages: messages.clone(),
                     history: &history,
-                    definitions: &definitions,
-                    parallel_notice: parallel_notice.as_ref(),
+                    definitions: &setup.definitions,
+                    parallel_notice: setup.parallel_notice.as_ref(),
                     remaining,
-                    phase: &round_plan.phase,
+                    phase: &facts.phase,
                     guidance: round_plan.guidance.take(),
                     continuation: round_plan.continuation.take(),
                     todo_packet: round_plan.todo_packet.take(),
@@ -279,16 +435,24 @@ async fn run_loop<P: Provider>(
                 emit,
             )
             .await?;
-        let attempt = store.begin_attempt(&access.as_ref().session)?;
+        let attempt = store.begin_attempt(&access.agent().session)?;
         let mut reported = None;
         let force_conclusion = round_plan.force_conclusion;
+        // A forced conclusion keeps the tool definitions, so the definitions
+        // part of the prompt stays as it was, and tells the server not to call
+        // them (see `RunSetup::definitions` for what that costs Anthropic).
+        setup.runtime.tool_choice = if force_conclusion {
+            ToolChoice::None
+        } else {
+            ToolChoice::Auto
+        };
         let result = access
-            .as_ref()
+            .agent()
             .provider
             .complete_with_runtime(
-                &runtime,
+                &setup.runtime,
                 &request_messages,
-                &definitions,
+                &setup.definitions,
                 allowance.tokens(),
                 &mut |event| {
                     // A later report without prompt tokens, such as an
@@ -312,17 +476,18 @@ async fn run_loop<P: Provider>(
         // Even a response cut off at the output limit reports its prompt.
         // Calibration is advisory: failing to save it must not lose the
         // response.
-        let recorded = reported.and_then(|reported| {
-            match access.as_ref().record_usage(store, raw, reported) {
-                Ok(calibration) => Some(calibration),
-                Err(error) => {
-                    emit(AgentEvent::MemoryNotice(format!(
-                        "Prompt-size calibration not saved: {error:#}"
-                    )));
-                    None
-                }
-            }
-        });
+        let recorded =
+            reported.and_then(
+                |reported| match access.agent().record_usage(store, raw, reported) {
+                    Ok(calibration) => Some(calibration),
+                    Err(error) => {
+                        emit(AgentEvent::MemoryNotice(format!(
+                            "Prompt-size calibration not saved: {error:#}"
+                        )));
+                        None
+                    }
+                },
+            );
 
         match result {
             Ok(message) => {
@@ -330,11 +495,11 @@ async fn run_loop<P: Provider>(
                 // rejected for another try: the next one earns its own retry.
                 allowance.next_response();
                 match handle_model_response(
-                    access.as_ref(),
+                    access.agent(),
                     store,
                     attempt,
                     message,
-                    &definitions,
+                    &setup.definitions,
                     &round_plan,
                     remaining,
                     budget_end,
@@ -355,7 +520,7 @@ async fn run_loop<P: Provider>(
                     && let Some(budget) = allowance.grow(
                         effective_context_tokens.saturating_sub(
                             recorded
-                                .unwrap_or_else(|| access.as_ref().load_calibration(store))
+                                .unwrap_or_else(|| access.agent().load_calibration(store))
                                 .count(raw)
                                 .total()
                                 .saturating_add(CONTEXT_HEADROOM),
@@ -371,14 +536,14 @@ async fn run_loop<P: Provider>(
     }
     if budget_end == BudgetEnd::Report {
         access
-            .as_ref()
-            .recover_tools(store, emit, approve, plan_mode)
+            .agent()
+            .recover_tools(store, emit, approve, plan_mode, access.stall_handoff())
             .await?;
         return Ok(());
     }
     bail!(
         "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
-        access.as_ref().max_rounds.unwrap_or_default()
+        access.agent().max_rounds.unwrap_or_default()
     )
 }
 
@@ -415,15 +580,18 @@ fn build_static_tool_definitions(profile: &Profile, has_memory: bool) -> Vec<Val
 
 fn analyze_round<P>(
     agent: &Agent<P>,
-    messages: &[Message],
-    history: &[Message],
-    outcomes: &HashMap<String, ToolOutcome>,
+    facts: &RoundFacts,
     plan_mode: bool,
     state: &mut LoopState,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> RoundPlan {
-    let phase = tool_phase(history, outcomes);
-    let no_progress_calls = no_progress_streak(history, outcomes);
+    let RoundFacts {
+        messages,
+        history,
+        outcomes,
+        ..
+    } = *facts;
+    let no_progress_calls = no_progress_streak(history, outcomes, facts.stall_handoff);
     let progress_check_calls = agent.profile.pipeline.progress_check_calls;
     let progress_recovery_rounds = agent.profile.pipeline.progress_recovery_rounds;
     let max_no_progress_calls = agent.profile.pipeline.max_no_progress_calls();
@@ -438,20 +606,14 @@ fn analyze_round<P>(
     if failed_calls < agent.profile.pipeline.failure_check_calls {
         // A streak that ends (a file change, a new message) closes
         // its recovery; the next streak is announced afresh.
-        state.failure_recoveries = 0;
+        state.counters.failure_recoveries = 0;
     }
-    let todos: Option<TodoList> = (agent.profile.tools && agent.profile.pipeline.todos)
-        .then(|| TodoList::latest(history, outcomes))
-        .flatten()
-        .filter(|list| !list.is_finished());
-    let has_todo_list = todos.is_some();
-    let has_impl_activity = has_implementation_activity(history, outcomes);
+    let todos = facts.todos.as_ref();
     let reads = ReadLog::new(history, outcomes, messages);
     let can_edit = agent.approval != ApprovalMode::ReadOnly && !plan_mode;
     let step = step_focus(history, outcomes);
     let edit_focus_calls = agent.profile.pipeline.edit_focus_calls;
     let focus = todos
-        .as_ref()
         .filter(|_| can_edit && step.calls >= edit_focus_calls)
         .and_then(|list| {
             let (number, item) = list.current()?;
@@ -470,7 +632,7 @@ fn analyze_round<P>(
             })
         });
     if let Some(focus) = &focus
-        && Some(focus.stage) > state.focused
+        && Some(focus.stage) > state.counters.focused
     {
         emit(AgentEvent::EditFocus {
             calls: focus.calls,
@@ -478,39 +640,38 @@ fn analyze_round<P>(
             reads: focus.stage == FocusStage::Read,
         });
     }
-    state.focused = focus.as_ref().map(|focus| focus.stage);
+    state.counters.focused = focus.as_ref().map(|focus| focus.stage);
 
     let mut force_conclusion = false;
     let mut guidance = if no_progress_calls >= max_no_progress_calls {
         force_conclusion = true;
-        state.exploration_rounds = progress_recovery_rounds;
+        state.counters.exploration_rounds = progress_recovery_rounds;
+        state.counters.stall_recoveries += 1;
         Some(progress_guidance(
             no_progress_calls,
             true,
             state.conclusion_rejections > 0,
         ))
     } else if failed_calls >= agent.profile.pipeline.failure_check_calls
-        && state.exploration_rounds == 0
+        && state.counters.exploration_rounds == 0
     {
-        if state.failure_recoveries == 0 {
+        if state.counters.failure_recoveries == 0 {
             emit(AgentEvent::ExplorationRecovery {
                 calls: failed_calls,
             });
         }
-        state.failure_recoveries += 1;
+        state.counters.failure_recoveries += 1;
         Some(Message::text(
             Role::System,
             "Runtime tool failure recovery: repeated calls have failed. Read the recorded error and the operation-specific schema before trying again. For a failed exact-text edit, use current source from a targeted read to rebuild a minimal replacement; historical snippets are not current source. Preserve unrelated current values. A successful read does not erase earlier edit failures. Do not repeat identical invalid arguments. For research finish, supply only operation, outcome and explanation; verification_ids belong to review/learn. If no research plan is active, report completed work and actual results directly. A tool error is not successful evidence. If unable to correct the request, report unfinished work and the concrete blocker. Denials and uncertain outcomes remain binding.",
         ))
     } else if no_progress_calls >= progress_check_calls {
         let bucket = no_progress_calls / progress_check_calls;
-        if bucket > state.nudged && focus.is_none() {
-            state.nudged = bucket;
+        if bucket > state.counters.nudged && focus.is_none() {
+            state.counters.nudged = bucket;
             emit(AgentEvent::ProgressNudge {
                 calls: no_progress_calls,
-                step: todos
-                    .as_ref()
-                    .and_then(|list| list.current().map(|(n, _)| (n, list.items.len()))),
+                step: todos.and_then(|list| list.current().map(|(n, _)| (n, list.items.len()))),
                 repeated_reads: reads.repeats(),
                 planning: todos.is_none()
                     && agent.profile.tools
@@ -519,18 +680,21 @@ fn analyze_round<P>(
             });
         }
         force_conclusion = no_progress_calls >= max_no_progress_calls
-            || state.exploration_rounds + 1 >= progress_recovery_rounds;
-        state.exploration_rounds = state
+            || state.counters.exploration_rounds + 1 >= progress_recovery_rounds;
+        state.counters.exploration_rounds = state
+            .counters
             .exploration_rounds
             .saturating_add(1)
             .min(progress_recovery_rounds);
+        state.counters.stall_recoveries += 1;
         Some(progress_guidance(
             no_progress_calls,
             force_conclusion,
             state.conclusion_rejections > 0,
         ))
     } else {
-        state.exploration_rounds = 0;
+        state.counters.exploration_rounds = 0;
+        state.counters.stall_recoveries = 0;
         None
     };
 
@@ -566,7 +730,7 @@ fn analyze_round<P>(
             progress_nudge(&Nudge {
                 calls: no_progress_calls,
                 check: progress_check_calls,
-                todos: todos.as_ref(),
+                todos,
                 planning,
                 can_edit,
                 reads: &reads,
@@ -574,7 +738,7 @@ fn analyze_round<P>(
         } else {
             "[Builder runtime continuation, not a new user request] Continue the unfinished task from the handoff and existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. Take the single next action identified in the handoff. If exact source is needed, read only that location, then apply the justified change. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned()
         };
-        if let Some(list) = &todos
+        if let Some(list) = todos
             && (force_conclusion || !restrict_discovery)
         {
             text.push_str(&todo_continuation(list, force_conclusion));
@@ -590,9 +754,7 @@ fn analyze_round<P>(
         None
     };
 
-    let todo_packet = todos
-        .as_ref()
-        .map(|list| todo_packet(list, force_conclusion));
+    let todo_packet = todos.map(|list| todo_packet(list, force_conclusion));
     let focus_meta = focus.map(|focus| FocusMeta {
         stage: focus.stage,
         step: focus.step,
@@ -601,11 +763,8 @@ fn analyze_round<P>(
     });
 
     RoundPlan {
-        phase,
         no_progress_calls,
         max_no_progress_calls,
-        has_todo_list,
-        has_implementation_activity: has_impl_activity,
         focus_meta,
         force_conclusion,
         restrict_discovery,
@@ -613,34 +772,6 @@ fn analyze_round<P>(
         continuation,
         todo_packet,
     }
-}
-
-async fn apply_route_transition<P: Provider>(
-    agent: &mut Agent<P>,
-    transition: &RouteTransition,
-    emit: &mut dyn FnMut(AgentEvent),
-) -> Result<()> {
-    if transition.local_vram_swap {
-        let _ = agent.provider.switch_model(&transition.to_model).await?;
-        agent.profile = transition.target_profile.clone();
-        agent
-            .provider
-            .sync_runtime(&SessionRuntimeConfig::from_profile(&agent.profile));
-        let _ = agent.fit_context().await;
-    } else {
-        // Cross-profile switch (e.g. cloud reviewer): 0 local VRAM swaps.
-        let _ = agent
-            .switch_profile(transition.target_profile.clone())
-            .await?;
-    }
-    emit(AgentEvent::PhaseRouted {
-        phase: transition.to_phase.label().to_owned(),
-        profile: transition.to_profile.clone(),
-        model: transition.to_model.clone(),
-        local_vram_swap: transition.local_vram_swap,
-        reason: transition.reason.label().to_owned(),
-    });
-    Ok(())
 }
 
 enum ResponseOutcome {
@@ -853,7 +984,12 @@ fn disallowed_tool_reason(
             ));
         }
     } else if restrict_discovery
-        && matches!(name, "list_files" | "search" | builder_tools::SUBAGENT_TOOL)
+        && Action::from_call(call).is_ok_and(|action| {
+            matches!(
+                action,
+                Action::ListFiles { .. } | Action::Search { .. } | Action::Subagent { .. }
+            )
+        })
     {
         return Some(format!(
             "NOT RUN: {name} is paused during progress recovery because broad discovery has stalled. Use read_file on an established path, make an edit, write a plan with todo_write, or answer the user."

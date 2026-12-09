@@ -142,7 +142,7 @@ fn no_progress_streak_counts_every_tool_and_resets_only_for_change_or_instructio
     ] {
         append_result(&mut history, name, result);
     }
-    assert_eq!(no_progress_streak(&history, &outcomes), 16);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 16);
     let repetitions = tool_guard_state(&history, &outcomes).repetitions;
     assert_eq!(
         repetitions
@@ -185,12 +185,12 @@ fn no_progress_streak_counts_every_tool_and_resets_only_for_change_or_instructio
         "ERROR: this is arbitrary tool text, not status",
     );
     outcomes.insert(changed, ToolOutcome::Changed);
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
     assert!(tool_guard_state(&history, &outcomes).repetitions.is_empty());
     append_result(&mut history, "search", "one match");
-    assert_eq!(no_progress_streak(&history, &outcomes), 1);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 1);
     history.push(Message::text(Role::User, "new instruction"));
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
     assert!(tool_guard_state(&history, &outcomes).repetitions.is_empty());
 }
 
@@ -228,7 +228,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
             ToolOutcome::Succeeded,
         );
     }
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
 
     append(
         &mut history,
@@ -238,7 +238,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "source 11",
         ToolOutcome::Succeeded,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 1);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 1);
 
     append(
         &mut history,
@@ -248,7 +248,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "updated source 11",
         ToolOutcome::Succeeded,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
 
     append(
         &mut history,
@@ -258,7 +258,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "ERROR: missing",
         ToolOutcome::Failed,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 1);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 1);
 
     append(
         &mut history,
@@ -268,7 +268,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "   ",
         ToolOutcome::Succeeded,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 2);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 2);
 }
 
 #[test]
@@ -750,7 +750,7 @@ fn step_focus_counts_calls_on_the_current_item_until_the_plan_or_a_file_moves() 
 }
 
 #[test]
-fn a_failed_apply_patch_asks_for_the_files_current_text_and_a_skill_read_is_fresh_evidence() {
+fn a_failed_apply_patch_asks_for_the_files_current_text() {
     let mut history = vec![Message::text(Role::User, "fix it")];
     let mut outcomes = Outcomes::new();
     exchange(
@@ -763,14 +763,10 @@ fn a_failed_apply_patch_asks_for_the_files_current_text_and_a_skill_read_is_fres
         Some(ToolOutcome::Failed),
     );
     assert!(step_focus(&history, &outcomes).edit_failed);
-
-    assert!(
-        no_progress_streak_after_read_skill(),
-        "a first read of a skill is new evidence, as any other inspection"
-    );
 }
 
-fn no_progress_streak_after_read_skill() -> bool {
+#[test]
+fn a_first_read_of_a_skill_is_new_evidence_like_any_other_inspection() {
     let mut history = vec![Message::text(Role::User, "task")];
     let mut outcomes = Outcomes::new();
     for id in ["s1", "s2"] {
@@ -784,7 +780,7 @@ fn no_progress_streak_after_read_skill() -> bool {
             Some(ToolOutcome::Succeeded),
         );
     }
-    let stalled = no_progress_streak(&history, &outcomes);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 2);
     exchange(
         &mut history,
         &mut outcomes,
@@ -794,7 +790,7 @@ fn no_progress_streak_after_read_skill() -> bool {
         "skill body",
         Some(ToolOutcome::Succeeded),
     );
-    no_progress_streak(&history, &outcomes) == 0 && stalled == 2
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
 }
 
 #[test]
@@ -1577,12 +1573,17 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
     let mut next = initial;
     next.model = "qwen4-35b-a3b-ud-q6_k_xl".into();
     next.context_tokens = 262_144;
-    let fit = agent
+    agent
         .reconfigure(next, MockCapProvider(Some(131_072)))
         .await
-        .unwrap()
-        .expect("smaller server window should refit");
+        .unwrap();
+    let fit = agent
+        .context_fit()
+        .await
+        .expect("smaller server window should lower the window");
     assert_eq!(fit.server, 131_072);
     assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
-    assert_eq!(agent.profile.context_tokens, 131_072);
+    // The profile keeps what was configured; the window is derived from it.
+    assert_eq!(agent.profile.context_tokens, 262_144);
+    assert_eq!(agent.effective_context().await, 131_072);
 }

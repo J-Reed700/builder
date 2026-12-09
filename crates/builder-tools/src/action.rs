@@ -237,6 +237,9 @@ impl Action {
     }
 
     pub fn risk(&self) -> Risk {
+        if self.is_file_mutation() {
+            return Risk::Write;
+        }
         match self {
             Self::Research { request } => match request {
                 builder_core::research::Request::Semantic { .. }
@@ -259,11 +262,7 @@ impl Action {
                     Risk::Read
                 }
             }
-            Self::WriteFile { .. }
-            | Self::EditFile { .. }
-            | Self::MultiEdit { .. }
-            | Self::ApplyPatch { .. }
-            | Self::MemoryForget { .. } => Risk::Write,
+            Self::MemoryForget { .. } => Risk::Write,
             Self::Shell { .. }
             | Self::ShellBg { .. }
             | Self::ShellStop { .. }

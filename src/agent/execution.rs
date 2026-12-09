@@ -22,6 +22,7 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
         plan_mode: bool,
+        no_progress_since: usize,
     ) -> Result<()> {
         // An interrupted side-effect-free call (an inspection or a subagent)
         // changed nothing, so it closes as a retryable failure, never as an
@@ -144,7 +145,13 @@ impl<P: Provider> Agent<P> {
         }
         let mut next = 0;
         while next < unresolved.len() {
-            let mut admitted = self.admit(store, &unresolved[next..], emit)?;
+            let mut admitted = self.admit(
+                store,
+                &unresolved[next..],
+                plan_mode,
+                no_progress_since,
+                emit,
+            )?;
             next += admitted.len();
             self.gate_with_hooks(&mut admitted).await;
             let results = if admitted
@@ -155,7 +162,7 @@ impl<P: Provider> Agent<P> {
             } else {
                 let mut results = Vec::with_capacity(admitted.len());
                 for entry in &admitted {
-                    results.push(self.execute(store, entry, emit, approve, plan_mode).await);
+                    results.push(self.execute(store, entry, emit, approve).await);
                 }
                 results
             };
@@ -252,15 +259,22 @@ impl<P: Provider> Agent<P> {
     /// that execute together. Admission reads durable state; the first call
     /// keeps the original stop-and-explain semantics, and a later call that
     /// fails a check simply waits to be the first call of the next group.
+    ///
+    /// Plan mode is decided here and nowhere else: a write or execute call is
+    /// admitted already refused, so no `PreToolUse` hook runs for a call that
+    /// was never going to run and the model is told what plan mode told it,
+    /// whichever way the call arrived (a new response or a resumed batch).
     fn admit<'a>(
         &self,
         store: &mut Store,
         calls: &[&'a ToolCall],
+        plan_mode: bool,
+        no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<Vec<Admitted<'a>>> {
         let history = store.history_messages(&self.session)?;
         let outcomes = store.tool_outcomes(&self.session)?;
-        let no_progress = no_progress_streak(&history, &outcomes);
+        let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
         let guards = tool_guard_state(&history, &outcomes);
         let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
         let mut admitted: Vec<Admitted<'a>> = Vec::new();
@@ -330,11 +344,16 @@ impl<P: Provider> Agent<P> {
                 name: call.function.name.clone(),
                 detail: detail.clone(),
             });
+            let refusal = (plan_mode
+                && action
+                    .as_ref()
+                    .is_ok_and(|action| matches!(action.risk(), Risk::Write | Risk::Execute)))
+            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
             admitted.push(Admitted {
                 call,
                 action,
                 detail,
-                refusal: None,
+                refusal,
             });
         }
         Ok(admitted)
@@ -416,7 +435,6 @@ impl<P: Provider> Agent<P> {
         entry: &Admitted<'_>,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
-        plan_mode: bool,
     ) -> (String, ToolOutcome) {
         if let Some(reason) = &entry.refusal {
             return (reason.clone(), ToolOutcome::Failed);
@@ -430,9 +448,6 @@ impl<P: Provider> Agent<P> {
                 );
             }
         };
-        if plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
-            return (super::PLAN_MODE_REFUSAL.into(), ToolOutcome::Failed);
-        }
         let allowed = match (action.risk(), self.approval) {
             (Risk::Read, _) | (_, ApprovalMode::Trust) => true,
             (_, ApprovalMode::ReadOnly) => false,
@@ -444,13 +459,7 @@ impl<P: Provider> Agent<P> {
                 ToolOutcome::Denied,
             );
         }
-        let mutation_path = match action {
-            Action::WriteFile { path, .. }
-            | Action::EditFile { path, .. }
-            | Action::MultiEdit { path, .. }
-            | Action::ApplyPatch { path, .. } => Some(path.as_str()),
-            _ => None,
-        };
+        let mutation_path = action.target_path().filter(|_| action.is_file_mutation());
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
         if mutation_path.is_some() {
             let _ = self.workspace.take_mutations();
@@ -481,7 +490,7 @@ impl<P: Provider> Agent<P> {
                         &self.session,
                         &self.workspace,
                         request,
-                        self.profile.context_tokens,
+                        self.effective_context().await,
                         &self.profile.pipeline,
                     )
                     .await
@@ -534,7 +543,6 @@ impl<P: Provider> Agent<P> {
                                 prompt,
                                 apply_patch: *apply_patch,
                                 model: model.as_deref(),
-                                plan_mode,
                             },
                             &emit_cell,
                         )
@@ -808,5 +816,75 @@ fn refusal(violation: &ToolGuardViolation<'_>) -> String {
             "NOT RUN: this identical {} request already ran {prior_count} times since the latest user message or file change, so its result would not change. Use the recorded result, change something first, or answer the user.",
             call.function.name
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{ApprovalMode, SYSTEM};
+    use builder_core::{
+        config::Profile,
+        protocol::{Function, Message},
+    };
+    use builder_provider::Event;
+    use serde_json::{Value, json};
+
+    struct NoModel;
+
+    impl Provider for NoModel {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            unreachable!("admission never generates")
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_skill_read_runs_in_a_parallel_group_and_closes_as_retryable_when_interrupted() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("skill", "t", home.path(), SYSTEM).unwrap();
+        let agent = Agent {
+            provider: NoModel,
+            memory: None,
+            extensions: None,
+            profile: Profile::default(),
+            workspace: builder_tools::Workspace::new(home.path()).unwrap(),
+            session: session.clone(),
+            approval: ApprovalMode::Trust,
+            max_rounds: None,
+        };
+        let calls = [
+            call("a", "read_file", json!({"path": "x"})),
+            call("b", "read_skill", json!({"name": "deploy"})),
+            call("c", "search", json!({"query": "q"})),
+        ];
+        let refs: Vec<&ToolCall> = calls.iter().collect();
+        let admitted = agent
+            .admit(&mut store, &refs, false, 0, &mut |_| {})
+            .unwrap();
+        assert_eq!(admitted.len(), 3, "one group, not three rounds");
+        // Interrupted before it finished, it changed nothing, so it closes as a
+        // retryable failure and never as an uncertain outcome.
+        assert!(
+            store
+                .close_interrupted_side_effect_free_tool(&session, "b")
+                .unwrap()
+        );
     }
 }

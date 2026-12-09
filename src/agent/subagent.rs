@@ -153,6 +153,12 @@ impl Delegated<'_> {
 }
 
 impl Provider for Delegated<'_> {
+    /// The parent's model is the one asked, so a subagent sizes its requests
+    /// to the same window the parent does.
+    async fn context_capacity(&self) -> Option<usize> {
+        self.model.context_capacity_boxed().await
+    }
+
     fn complete_with_runtime(
         &self,
         runtime: &SessionRuntimeConfig,
@@ -224,7 +230,6 @@ pub(crate) struct WorktreeSubagentRequest<'a> {
     pub prompt: &'a str,
     pub apply_patch: bool,
     pub model: Option<&'a str>,
-    pub plan_mode: bool,
 }
 
 /// Structured outcome of a completed worktree-isolated subagent execution.
@@ -455,10 +460,6 @@ impl<P: Provider> Agent<P> {
         emit: &Emit<'_, '_>,
     ) -> Result<WorktreeSubagentResult> {
         validate_subagent_inputs(req.description, req.prompt)?;
-        ensure!(
-            !req.plan_mode && self.approval != ApprovalMode::ReadOnly,
-            "Worktree subagents are not permitted in read-only or plan mode"
-        );
 
         let mut worktree = IsolatedWorktree::create(self.workspace.root())?;
         let ChildRun {

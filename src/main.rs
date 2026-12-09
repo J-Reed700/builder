@@ -294,15 +294,8 @@ async fn app(cli: Cli) -> Result<()> {
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
-    if let Some(fit) = agent.fit_context().await {
-        eprintln!(
-            "Context window: the server reports {} tokens per request; using that instead of the profile's {}.{}",
-            fit.server,
-            fit.configured,
-            fit.max_output_tokens
-                .map(|n| format!(" Output budget lowered to {n}."))
-                .unwrap_or_default()
-        );
+    if let Some(fit) = agent.context_fit().await {
+        eprintln!("{}", fit.notice());
     }
     if !interactive {
         agent.submit(
@@ -313,7 +306,8 @@ async fn app(cli: Cli) -> Result<()> {
             profile_name.clone(),
             agent.profile.clone(),
             config.profiles.clone(),
-        );
+        )
+        .starting_on_chosen_model(&overrides, &agent.profile.model);
         let router_opt = router.is_configured().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,

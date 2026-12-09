@@ -41,28 +41,32 @@ fn agent(server: Option<usize>, context_tokens: usize, max_output_tokens: usize)
 }
 
 #[tokio::test]
-async fn a_smaller_server_window_lowers_the_profile() {
-    let mut agent = agent(Some(131_072), 163_840, 8192);
+async fn a_smaller_server_window_lowers_the_window_not_the_profile() {
+    let agent = agent(Some(131_072), 163_840, 8192);
     assert_eq!(
-        agent.fit_context().await,
+        agent.context_fit().await,
         Some(ContextFit {
             configured: 163_840,
             server: 131_072,
             max_output_tokens: None,
         })
     );
-    assert_eq!(agent.profile.context_tokens, 131_072);
+    assert_eq!(agent.effective_context().await, 131_072);
+    // What was configured stays; the fit is derived each time it is needed.
+    assert_eq!(agent.profile.context_tokens, 163_840);
     assert_eq!(agent.profile.max_output_tokens, 8192);
 }
 
 #[tokio::test]
 async fn the_output_budget_shrinks_only_when_the_window_no_longer_covers_it() {
-    let mut agent = agent(Some(8192), 32_768, 8192);
-    let fit = agent.fit_context().await.unwrap();
+    let agent = agent(Some(8192), 32_768, 8192);
+    let fit = agent.context_fit().await.unwrap();
     assert_eq!(fit.max_output_tokens, Some(2048));
-    assert_eq!(agent.profile.context_tokens, 8192);
-    assert_eq!(agent.profile.max_output_tokens, 2048);
-    assert!(agent.profile.context_tokens - agent.profile.max_output_tokens > 1024);
+    let window = agent.effective_context().await;
+    assert_eq!(window, 8192);
+    assert_eq!(agent.fitted_output(window), 2048);
+    assert!(window - agent.fitted_output(window) > 1024);
+    assert_eq!(agent.profile.max_output_tokens, 8192);
 }
 
 #[tokio::test]
@@ -72,17 +76,196 @@ async fn nothing_raises_the_configured_window() {
         (Some(262_144), 32_768),
         (Some(32_768), 32_768),
     ] {
-        let mut agent = agent(server, configured, 4096);
-        assert_eq!(agent.fit_context().await, None, "{server:?}");
-        assert_eq!(agent.profile.context_tokens, configured);
+        let agent = agent(server, configured, 4096);
+        assert_eq!(agent.context_fit().await, None, "{server:?}");
+        assert_eq!(agent.effective_context().await, configured);
     }
 }
 
 #[tokio::test]
 async fn an_implausibly_small_report_is_ignored() {
-    let mut agent = agent(Some(512), 32_768, 4096);
-    assert_eq!(agent.fit_context().await, None);
-    assert_eq!(agent.profile.context_tokens, 32_768);
+    let agent = agent(Some(512), 32_768, 4096);
+    assert_eq!(agent.context_fit().await, None);
+    assert_eq!(agent.effective_context().await, 32_768);
+}
+
+/// A server whose window depends on the model it has loaded.
+struct Gate {
+    loaded: std::sync::Mutex<String>,
+    windows: std::collections::HashMap<&'static str, usize>,
+}
+
+impl Provider for Gate {
+    async fn switch_model(&self, model: &str) -> anyhow::Result<bool> {
+        *self.loaded.lock().unwrap() = model.to_owned();
+        Ok(true)
+    }
+    async fn context_capacity(&self) -> Option<usize> {
+        self.windows
+            .get(self.loaded.lock().unwrap().as_str())
+            .copied()
+    }
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[Value],
+        _emit: &mut dyn FnMut(Event),
+    ) -> anyhow::Result<Message> {
+        unreachable!("switching models never generates")
+    }
+}
+
+fn transition(
+    from: &Profile,
+    to_model: &str,
+    same_endpoint: bool,
+    target: Profile,
+) -> builder::agent::RouteTransition {
+    use builder::agent::{MacroPhase, RouteTransition, TransitionReason};
+    RouteTransition {
+        from_phase: MacroPhase::Plan,
+        to_phase: MacroPhase::Implement,
+        from_profile: "local".into(),
+        from_model: from.model.clone(),
+        to_profile: if same_endpoint { "local" } else { "cloud" }.into(),
+        to_model: to_model.into(),
+        target_profile: target,
+        same_endpoint,
+        reason: TransitionReason::ImplementationEntered,
+    }
+}
+
+#[tokio::test]
+async fn a_swap_to_a_model_with_a_larger_window_gets_the_larger_window() {
+    let planner = Profile {
+        model: "planner".into(),
+        context_tokens: 131_072,
+        max_output_tokens: 8192,
+        ..Profile::default()
+    };
+    let mut agent = Agent {
+        extensions: None,
+        provider: Gate {
+            loaded: "planner".to_owned().into(),
+            windows: [("planner", 32_768), ("implementer", 131_072)].into(),
+        },
+        memory: None,
+        profile: planner.clone(),
+        workspace: Workspace::new(tempfile::tempdir().unwrap().path()).unwrap(),
+        session: "test".into(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: None,
+    };
+    assert_eq!(agent.effective_context().await, 32_768);
+    agent
+        .apply_transition(&transition(&planner, "implementer", true, planner.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.model, "implementer");
+    assert_eq!(
+        agent.effective_context().await,
+        131_072,
+        "the previous model's smaller window must not carry over"
+    );
+    // And back: the smaller window applies to the smaller model again.
+    agent
+        .apply_transition(&transition(&planner, "planner", true, planner.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.effective_context().await, 32_768);
+    // And forward again: a smaller window met on the way was never kept.
+    agent
+        .apply_transition(&transition(&planner, "implementer", true, planner.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.effective_context().await, 131_072);
+}
+
+#[tokio::test]
+async fn a_same_endpoint_swap_keeps_the_sessions_settings_and_another_profile_is_taken_whole() {
+    let mut local = Profile {
+        model: "planner".into(),
+        ..Profile::default()
+    };
+    // What `/set` changed this session.
+    local.completion.temperature = Some(0.2);
+    local.max_output_tokens = 3000;
+    let mut cloud = Profile {
+        model: "cloud-model".into(),
+        ..Profile::default()
+    };
+    cloud.completion.temperature = Some(0.9);
+    let mut agent = Agent {
+        extensions: None,
+        provider: Gate {
+            loaded: "planner".to_owned().into(),
+            windows: Default::default(),
+        },
+        memory: None,
+        profile: local.clone(),
+        workspace: Workspace::new(tempfile::tempdir().unwrap().path()).unwrap(),
+        session: "test".into(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: None,
+    };
+    // The target a router resolves is the configured profile, without the
+    // session's overrides.
+    let configured = Profile {
+        model: "implementer".into(),
+        ..Profile::default()
+    };
+    agent
+        .apply_transition(&transition(&local, "implementer", true, configured))
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.model, "implementer");
+    assert_eq!(agent.profile.completion.temperature, Some(0.2));
+    assert_eq!(agent.profile.max_output_tokens, 3000);
+
+    agent
+        .apply_transition(&transition(&local, "cloud-model", false, cloud.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.model, "cloud-model");
+    assert_eq!(agent.profile.completion.temperature, Some(0.9));
+    assert_eq!(agent.profile.max_output_tokens, cloud.max_output_tokens);
+}
+
+#[tokio::test]
+async fn a_transition_is_validated_before_the_host_is_asked_to_swap() {
+    let local = Profile {
+        model: "planner".into(),
+        ..Profile::default()
+    };
+    let provider = Gate {
+        loaded: "planner".to_owned().into(),
+        windows: Default::default(),
+    };
+    let mut agent = Agent {
+        extensions: None,
+        provider,
+        memory: None,
+        profile: local.clone(),
+        workspace: Workspace::new(tempfile::tempdir().unwrap().path()).unwrap(),
+        session: "test".into(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: None,
+    };
+    // A same-endpoint swap to an unusable model name is refused by validation.
+    let error = agent
+        .apply_transition(&transition(&local, "   ", true, local.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Model cannot be empty"),
+        "{error:#}"
+    );
+    assert_eq!(
+        agent.provider.loaded.lock().unwrap().as_str(),
+        "planner",
+        "the host was never asked to load the refused model"
+    );
+    assert_eq!(agent.profile.model, "planner");
 }
 
 /// A server that reports a window, records what it is asked for, and answers

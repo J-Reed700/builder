@@ -471,14 +471,20 @@ for line in sys.stdin:
         max_rounds: Some(4),
     }
     .with_extensions(plan_runtime);
+    let mut plan_router = builder::agent::MacroPhaseRouter::new(
+        "local".into(),
+        Profile::default(),
+        Default::default(),
+    );
+    let proposal = plan_router.propose_plan_mode(true).unwrap();
+    plan_router.commit(proposal).unwrap();
     plan_agent
         .run_with_options(
             &mut store,
             &mut |_| {},
             &mut |_| true,
             RunOptions {
-                plan_mode: true,
-                router: None,
+                router: Some(&mut plan_router),
             },
         )
         .await

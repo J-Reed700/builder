@@ -110,7 +110,7 @@ async fn execute(
     )?;
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
-    let mut agent = Agent {
+    let agent = Agent {
         provider: Endpoint::new(profile.clone())?,
         memory: MemoryRuntime::from_config(&config)?,
         extensions: None,
@@ -123,7 +123,6 @@ async fn execute(
         },
         max_rounds: None,
     };
-    agent.fit_context().await;
     agent.submit(
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),

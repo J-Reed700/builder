@@ -193,8 +193,8 @@ pub struct RoleRouting {
     pub implementer: Option<RoleTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<RoleTarget>,
-    /// Automatically escalate to `reviewer` (typically a cloud profile with
-    /// zero local VRAM swaps) when repeated stall recovery triggers.
+    /// Automatically escalate to `reviewer` (typically a cloud profile, which
+    /// leaves the local model loaded) when repeated stall recovery triggers.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub escalate_on_stall: bool,
 }
@@ -260,8 +260,11 @@ pub struct CompletionOptions {
 }
 
 /// Whether a request lets the model call the tools it is sent. `None` keeps
-/// the definitions in the prompt, so the server's cached prefix survives, and
-/// tells the server not to use them.
+/// the definitions in the request and asks the server not to use them, so the
+/// tool-definition prefix stays the same; Anthropic counts a change of
+/// `tool_choice` against its cached message content, so a request that flips
+/// it re-reads the conversation. A server that rejects the field gets the
+/// request again without it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolChoice {
     #[default]
@@ -274,7 +277,7 @@ pub enum ToolChoice {
 ///
 /// Keeping these separate gives `Agent` and `Endpoint` a single source of truth
 /// for per-request model/budget/sampling choices without rebuilding
-/// `reqwest::Client` on `/model`, `/set`, `/settings`, or `fit_context`.
+/// `reqwest::Client` on `/model`, `/set`, or `/settings`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRuntimeConfig {
     /// Whether this request lets the model call the tools it is sent. Not a

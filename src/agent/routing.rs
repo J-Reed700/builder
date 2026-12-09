@@ -11,19 +11,47 @@
 //!    implementation and stays sticky for the entire edit/test loop.
 //! 3. **Optional Cloud Escalation (`MacroPhase::Review`)**: switches to
 //!    `routing.reviewer` (typically a different cloud profile such as
-//!    `profiles.claude`) with **zero local VRAM swaps**, either explicitly via
-//!    `/escalate` or automatically on repeated stall recovery when
-//!    `escalate_on_stall = true`.
+//!    `profiles.claude`), which never touches the local server's loaded model,
+//!    either explicitly via `/escalate` or automatically on repeated stall
+//!    recovery when `escalate_on_stall = true`.
+//!
+//! # Policy: a phase's target is resolved when the phase starts
+//!
+//! The router resolves a role to a profile and model once per phase, when the
+//! phase is entered (the first round, a phase change, `/plan`, `/escalate`,
+//! stall escalation) and never again while it lasts. Whatever the user or a
+//! stall escalation chose inside a phase therefore stands until the phase
+//! changes: `/model` and `/profile` in Implement, `/escalate` and stall
+//! escalation in plan mode. A configuration error is likewise met once, at the
+//! entry, and not on every round; a reviewer that cannot be resolved when a
+//! stall asks for it is reported as a notice and not retried, instead of ending
+//! the run.
+//!
+//! An explicit `/model` or `/profile` counts as entering the phase the user is
+//! in: the router applies no role until the next phase starts, which a
+//! `/clear` also does. `/profile X` therefore stays on `X`'s own model even
+//! when `X` configures a planner, and `X`'s roles take over from the first
+//! phase change.
+//!
+//! # Propose, apply, commit
+//!
+//! A decision never changes the router. [`MacroPhaseRouter::propose_round`],
+//! [`MacroPhaseRouter::propose_plan_mode`] and
+//! [`MacroPhaseRouter::propose_escalation`] are pure and return a
+//! [`RouteProposal`]. The caller applies its [`RouteTransition`] to the agent,
+//! and only when that succeeded calls [`MacroPhaseRouter::commit`]. A failed
+//! switch leaves the router exactly as it was, so the next round proposes it
+//! again instead of believing it happened. The explicit syncs
+//! (`sync_external_*`, `reset_for_new_conversation`) change the router too, and
+//! every change advances a generation: a proposal computed before one is stale
+//! and `commit` refuses it, rather than reverting what happened since.
 
 use anyhow::{Result, bail, ensure};
 use builder_core::{
-    config::{Api, Profile, RoleRouting, RoleTarget},
-    protocol::{Message, Role},
+    config::{Api, Profile, ProfileOverrides, RoleRouting, RoleTarget},
     research::Phase,
-    store::ToolOutcome,
 };
-use builder_tools::{Action, Risk};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// High-level execution phase for swap-minimizing multi-model routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,13 +101,33 @@ impl TransitionReason {
     }
 }
 
+/// What a switch is, for the user: a model swap on the endpoint in use (which
+/// a gate may answer by loading the other model) or a move to another profile.
+pub fn switch_kind(same_endpoint: bool) -> &'static str {
+    if same_endpoint {
+        "model swap"
+    } else {
+        "profile switch"
+    }
+}
+
+/// Whether a switch moves the session to another server, which ends what was
+/// granted or set for the one it leaves (session approvals, runtime
+/// overrides). The one rule behind every such end, whichever path made the
+/// switch: a run's route transition, `/plan`, `/escalate` or `/profile`, and
+/// the session's catching up with where a run ended
+/// ([`MacroPhaseRouter::on_active_endpoint`] answers the question for these).
+pub fn changes_trust_boundary(same_endpoint: bool) -> bool {
+    !same_endpoint
+}
+
 /// Concrete resolved profile/model target for a macro phase.
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
     pub profile_name: String,
     pub profile: Profile,
-    /// True when targeting a different profile/endpoint (e.g. local → cloud API),
-    /// requiring zero local VRAM swaps.
+    /// True when targeting a different profile or endpoint (for example a local
+    /// model to a cloud API) rather than another model on the active endpoint.
     pub is_cross_profile: bool,
 }
 
@@ -93,18 +141,18 @@ pub struct RouteTransition {
     pub to_profile: String,
     pub to_model: String,
     pub target_profile: Profile,
-    /// True when switching models on the same local endpoint (triggers 1 local VRAM swap).
-    /// False when switching to a different profile/endpoint (0 local VRAM swaps).
-    pub local_vram_swap: bool,
+    /// True when only the model changes on the endpoint already in use, which
+    /// a model gate may answer by loading the other model. False when the
+    /// agent moves to another profile or endpoint.
+    pub same_endpoint: bool,
     pub reason: TransitionReason,
 }
 
-/// Durable round signals inspected by [`MacroPhaseRouter::observe_round`].
+/// Durable round signals inspected by [`MacroPhaseRouter::propose_round`].
 #[derive(Debug, Clone)]
 pub struct RoundSignal {
     pub tool_phase: Phase,
     pub has_todo_list: bool,
-    pub has_implementation_activity: bool,
     /// Number of consecutive progress-stall recovery rounds in this run.
     pub stall_recoveries: usize,
     /// Number of consecutive tool-failure recovery rounds in this run.
@@ -116,10 +164,53 @@ impl Default for RoundSignal {
         Self {
             tool_phase: Phase::Locate,
             has_todo_list: false,
-            has_implementation_activity: false,
             stall_recoveries: 0,
             failure_recoveries: 0,
         }
+    }
+}
+
+/// The part of the router that a decision can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    phase: MacroPhase,
+    plan_mode: bool,
+    /// On the reviewer, by `/escalate` or a stall: no further auto escalation
+    /// until the phase changes.
+    escalated: bool,
+    /// The current phase's target has been resolved and applied, or the user
+    /// chose one explicitly. Until then the next round resolves it.
+    entered: bool,
+}
+
+/// What the router would do, to apply to the agent and then
+/// [`commit`](MacroPhaseRouter::commit). Holds no reference to the router.
+#[derive(Debug, Clone)]
+pub struct RouteProposal {
+    next: Standing,
+    transition: Option<RouteTransition>,
+    /// Why a requested escalation was not made, to tell the user.
+    notice: Option<String>,
+    /// The router's generation when this was computed.
+    generation: u64,
+}
+
+impl RouteProposal {
+    fn with_notice(mut self, notice: Option<String>) -> Self {
+        self.notice = notice;
+        self
+    }
+
+    /// A problem to report that did not stop the proposal, such as a stall
+    /// escalation to a reviewer that could not be resolved.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// The switch to apply before committing, if the proposal needs one. A
+    /// proposal without one may still advance the phase.
+    pub fn transition(&self) -> Option<&RouteTransition> {
+        self.transition.as_ref()
     }
 }
 
@@ -133,11 +224,17 @@ pub struct MacroPhaseRouter {
     active_model: String,
     active_base_url: String,
     active_api: Api,
-    phase: MacroPhase,
-    plan_mode: bool,
-    escalated: bool,
-    local_swaps: usize,
-    cloud_switches: usize,
+    standing: Standing,
+    /// Advanced by every change to the router, so a proposal computed before
+    /// one can be recognized as stale.
+    generation: u64,
+    model_swaps: usize,
+    profile_switches: usize,
+    /// The journal length at which a stall escalation handed the conversation
+    /// to the reviewer; the no-progress budget counts from there. Kept here,
+    /// not in a run, because the session stays on the reviewer when a run is
+    /// interrupted and `/retry` starts another.
+    stall_handoff: usize,
 }
 
 impl MacroPhaseRouter {
@@ -146,27 +243,54 @@ impl MacroPhaseRouter {
         home_profile: Profile,
         available_profiles: BTreeMap<String, Profile>,
     ) -> Self {
-        let initial_phase = if home_profile.routing.planner.is_some() {
-            MacroPhase::Plan
-        } else {
-            MacroPhase::Implement
-        };
         let active_model = home_profile.model.clone();
         let active_base_url = home_profile.base_url.clone();
         let active_api = home_profile.api;
         Self {
             active_profile_name: home_profile_name.clone(),
             home_profile_name,
+            standing: Standing {
+                phase: Self::starting_phase(&home_profile, false),
+                plan_mode: false,
+                escalated: false,
+                entered: false,
+            },
             home_profile,
             available_profiles,
             active_model,
             active_base_url,
             active_api,
-            phase: initial_phase,
-            plan_mode: false,
-            escalated: false,
-            local_swaps: 0,
-            cloud_switches: 0,
+            generation: 0,
+            model_swaps: 0,
+            profile_switches: 0,
+            stall_handoff: 0,
+        }
+    }
+
+    /// A router for a session that began on the model the user chose
+    /// (`--model`, a saved override on resume), when `overrides` hold one;
+    /// `effective_model` is what the agent started on. That choice stands
+    /// until the phase changes, like any later one, so the first round does
+    /// not route away from it.
+    #[must_use]
+    pub fn starting_on_chosen_model(
+        mut self,
+        overrides: &ProfileOverrides,
+        effective_model: &str,
+    ) -> Self {
+        if overrides.get("model").is_some() {
+            self.sync_external_model(effective_model.to_owned());
+        }
+        self
+    }
+
+    /// Where a conversation on `profile` begins: planning when a planner is
+    /// configured or `/plan` is on, otherwise implementing.
+    fn starting_phase(profile: &Profile, plan_mode: bool) -> MacroPhase {
+        if plan_mode || profile.routing.planner.is_some() {
+            MacroPhase::Plan
+        } else {
+            MacroPhase::Implement
         }
     }
 
@@ -179,11 +303,11 @@ impl MacroPhaseRouter {
     }
 
     pub fn phase(&self) -> MacroPhase {
-        self.phase
+        self.standing.phase
     }
 
     pub fn plan_mode(&self) -> bool {
-        self.plan_mode
+        self.standing.plan_mode
     }
 
     pub fn active_profile_name(&self) -> &str {
@@ -194,54 +318,106 @@ impl MacroPhaseRouter {
         &self.active_model
     }
 
-    pub fn local_swaps(&self) -> usize {
-        self.local_swaps
+    /// Switches of model on the endpoint already in use.
+    pub fn model_swaps(&self) -> usize {
+        self.model_swaps
     }
 
-    pub fn cloud_switches(&self) -> usize {
-        self.cloud_switches
+    /// Switches to another profile or endpoint.
+    pub fn profile_switches(&self) -> usize {
+        self.profile_switches
     }
 
-    pub fn escalated(&self) -> bool {
-        self.escalated
+    /// The journal length from which the no-progress budget counts: where a
+    /// stall escalation handed the conversation over, or `0`.
+    pub fn stall_handoff(&self) -> usize {
+        self.stall_handoff
+    }
+
+    /// Record that a stall escalation has just handed the conversation, whose
+    /// journal is `journal_len` messages long, to the reviewer.
+    pub fn record_stall_handoff(&mut self, journal_len: usize) {
+        self.stall_handoff = journal_len;
     }
 
     pub fn refresh_profiles(&mut self, profiles: BTreeMap<String, Profile>) {
         self.available_profiles = profiles;
     }
 
-    /// Synchronize router state after an explicit user `/profile <name>` switch.
+    /// Synchronize router state after an explicit user `/profile <name>`
+    /// switch. The new profile starts a fresh phase, and the choice stands in
+    /// it (see the module policy).
     pub fn sync_external_profile_switch(&mut self, profile_name: String, profile: Profile) {
+        self.generation += 1;
+        self.stall_handoff = 0;
         self.home_profile_name = profile_name.clone();
         self.home_profile = profile.clone();
         self.active_profile_name = profile_name;
         self.active_model = profile.model;
         self.active_base_url = profile.base_url;
         self.active_api = profile.api;
-        self.escalated = false;
-        self.phase = if self.plan_mode || self.home_profile.routing.planner.is_some() {
-            MacroPhase::Plan
-        } else {
-            MacroPhase::Implement
+        self.standing = Standing {
+            phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
+            escalated: false,
+            entered: true,
+            ..self.standing
         };
     }
 
-    /// Synchronize router state after an explicit user `/model <id>` switch.
+    /// Synchronize router state after the user changed the effective model
+    /// (`/model <id>`, `/set model`). The choice stands until the phase
+    /// changes, so it also counts as the current phase's entry. Call it only
+    /// when the model actually changed: any other setting leaves the phase's
+    /// role to apply.
     pub fn sync_external_model(&mut self, model: String) {
+        self.generation += 1;
         self.active_model = model.clone();
         if self.active_profile_name == self.home_profile_name {
             self.home_profile.model = model;
         }
+        self.standing.entered = true;
     }
 
     /// Reset macro-phase state when starting a fresh conversation (`/clear`).
     pub fn reset_for_new_conversation(&mut self) {
-        self.escalated = false;
-        self.phase = if self.plan_mode || self.home_profile.routing.planner.is_some() {
-            MacroPhase::Plan
-        } else {
-            MacroPhase::Implement
+        self.generation += 1;
+        self.stall_handoff = 0;
+        self.standing = Standing {
+            phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
+            escalated: false,
+            entered: false,
+            ..self.standing
         };
+    }
+
+    /// Apply a proposal after its transition (if any) was applied to the
+    /// agent. A decision takes effect only through this, besides the explicit
+    /// `sync_external_*` and `reset_for_new_conversation`.
+    ///
+    /// # Errors
+    /// A proposal computed before another change to the router is stale; it is
+    /// refused and the router is left as it is.
+    pub fn commit(&mut self, proposal: RouteProposal) -> Result<()> {
+        ensure!(
+            proposal.generation == self.generation,
+            "The routing state changed while its switch was being applied; the stale decision was dropped"
+        );
+        self.generation += 1;
+        self.standing = proposal.next;
+        let Some(transition) = proposal.transition else {
+            return Ok(());
+        };
+        if transition.same_endpoint {
+            self.model_swaps += 1;
+        } else {
+            self.profile_switches += 1;
+        }
+        let target = &transition.target_profile;
+        self.active_profile_name = transition.to_profile;
+        self.active_model = transition.to_model;
+        self.active_base_url = target.base_url.clone();
+        self.active_api = target.api;
+        Ok(())
     }
 
     /// Toggle interactive `/plan` mode.
@@ -250,38 +426,39 @@ impl MacroPhaseRouter {
     ///   `routing.planner` if configured).
     /// - Exiting `/plan off` (or `/plan execute`) transitions directly to
     ///   [`MacroPhase::Implement`] (single swap to `routing.implementer`).
-    pub fn set_plan_mode(&mut self, enabled: bool) -> Result<Option<RouteTransition>> {
-        self.plan_mode = enabled;
+    pub fn propose_plan_mode(&self, enabled: bool) -> Result<RouteProposal> {
+        let standing = self.standing;
         if enabled {
-            self.escalated = false;
-            self.phase = MacroPhase::Plan;
-            if let Some(target) = self.resolve_role(MacroPhase::Plan)? {
-                return Ok(self.commit_target(
-                    MacroPhase::Plan,
-                    target,
-                    TransitionReason::PlanModeEntered,
-                ));
-            }
-            return Ok(None);
+            let next = Standing {
+                phase: MacroPhase::Plan,
+                plan_mode: true,
+                escalated: false,
+                entered: true,
+            };
+            let target = self.resolve_role(MacroPhase::Plan)?;
+            return Ok(self.proposal(next, target, TransitionReason::PlanModeEntered));
         }
-
         // Exiting plan mode: seamlessly transition to implementation mode!
-        if self.phase != MacroPhase::Implement {
-            if let Some(target) = self.resolve_role(MacroPhase::Implement)? {
-                return Ok(self.commit_target(
-                    MacroPhase::Implement,
-                    target,
-                    TransitionReason::PlanModeExited,
-                ));
-            }
-            self.phase = MacroPhase::Implement;
+        if standing.phase == MacroPhase::Implement {
+            let next = Standing {
+                plan_mode: false,
+                ..standing
+            };
+            return Ok(self.proposal(next, None, TransitionReason::PlanModeExited));
         }
-        Ok(None)
+        let next = Standing {
+            phase: MacroPhase::Implement,
+            plan_mode: false,
+            escalated: false,
+            entered: true,
+        };
+        let target = self.resolve_role(MacroPhase::Implement)?;
+        Ok(self.proposal(next, target, TransitionReason::PlanModeExited))
     }
 
     /// Explicitly escalate to the configured `reviewer` role (or an explicitly
-    /// named profile). Cross-profile escalations incur **zero local VRAM swaps**.
-    pub fn escalate(&mut self, explicit_profile: Option<&str>) -> Result<RouteTransition> {
+    /// named profile). The proposal has no transition when the agent is already on the target.
+    pub fn propose_escalation(&self, explicit_profile: Option<&str>) -> Result<RouteProposal> {
         let target = if let Some(profile_name) = explicit_profile {
             let role_target = RoleTarget {
                 profile: Some(profile_name.to_owned()),
@@ -298,100 +475,129 @@ impl MacroPhaseRouter {
             };
             self.resolve_target(&reviewer)?
         };
-        self.escalated = true;
-        if let Some(transition) = self.commit_target(
-            MacroPhase::Review,
-            target.clone(),
-            TransitionReason::ManualEscalation,
-        ) {
-            return Ok(transition);
-        }
-        Ok(RouteTransition {
-            from_phase: self.phase,
-            to_phase: MacroPhase::Review,
-            from_profile: self.active_profile_name.clone(),
-            from_model: self.active_model.clone(),
-            to_profile: target.profile_name,
-            to_model: target.profile.model.clone(),
-            target_profile: target.profile,
-            local_vram_swap: false,
-            reason: TransitionReason::ManualEscalation,
-        })
+        let next = Standing {
+            phase: MacroPhase::Review,
+            escalated: true,
+            entered: true,
+            ..self.standing
+        };
+        Ok(self.proposal(next, Some(target), TransitionReason::ManualEscalation))
     }
 
-    /// Observe durable round state and decide whether to stay sticky (returns
-    /// `Ok(None)`) or perform a macro-phase transition.
-    pub fn observe_round(&mut self, signal: RoundSignal) -> Result<Option<RouteTransition>> {
+    /// Observe durable round state and decide whether to stay put (a proposal
+    /// with no transition) or perform a macro-phase transition. Resolves a
+    /// target only when a phase starts or a stall escalates; see the module
+    /// policy.
+    pub fn propose_round(&self, signal: RoundSignal) -> Result<RouteProposal> {
+        let mut standing = self.standing;
+        let mut notice = None;
         if !self.is_configured() {
-            return Ok(None);
+            return Ok(self.proposal(standing, None, TransitionReason::PlanningStarted));
         }
 
         // Optional automatic cloud escalation on repeated stall recovery.
         if self.home_profile.routing.escalate_on_stall
-            && !self.escalated
+            && !standing.escalated
             && self.home_profile.routing.reviewer.is_some()
             && (signal.stall_recoveries >= 2 || signal.failure_recoveries >= 2)
-            && let Some(target) = self.resolve_role(MacroPhase::Review)?
         {
-            self.escalated = true;
-            return Ok(self.commit_target(
-                MacroPhase::Review,
-                target,
-                TransitionReason::StallEscalation,
-            ));
-        }
-
-        // Interactive /plan mode pins the router to MacroPhase::Plan.
-        if self.plan_mode {
-            if let Some(target) = self.resolve_role(MacroPhase::Plan)? {
-                return Ok(self.commit_target(
-                    MacroPhase::Plan,
-                    target,
-                    TransitionReason::PlanningStarted,
-                ));
-            }
-            return Ok(None);
-        }
-
-        match self.phase {
-            // Once escalated to reviewer, stay sticky until user switches back.
-            MacroPhase::Review => Ok(None),
-            // Sticky invariant: once in Implement, NEVER swap back to Plan!
-            MacroPhase::Implement => {
-                if let Some(target) = self.resolve_role(MacroPhase::Implement)? {
-                    return Ok(self.commit_target(
-                        MacroPhase::Implement,
-                        target,
-                        TransitionReason::ImplementationEntered,
+            match self.resolve_role(MacroPhase::Review) {
+                Ok(Some(target)) => {
+                    let next = Standing {
+                        phase: MacroPhase::Review,
+                        escalated: true,
+                        entered: true,
+                        ..standing
+                    };
+                    return Ok(self.proposal(
+                        next,
+                        Some(target),
+                        TransitionReason::StallEscalation,
                     ));
                 }
-                Ok(None)
-            }
-            MacroPhase::Plan => {
-                let entering_implement = signal.has_todo_list
-                    || signal.has_implementation_activity
-                    || matches!(signal.tool_phase, Phase::Implement | Phase::Verify);
-                if entering_implement {
-                    if let Some(target) = self.resolve_role(MacroPhase::Implement)? {
-                        return Ok(self.commit_target(
-                            MacroPhase::Implement,
-                            target,
-                            TransitionReason::ImplementationEntered,
-                        ));
-                    }
-                    self.phase = MacroPhase::Implement;
-                    return Ok(None);
+                Ok(None) => {}
+                // A stall is a bad moment to abort: report it, and do not ask
+                // again until the phase changes.
+                Err(error) => {
+                    notice = Some(format!("Escalation to the reviewer was skipped: {error:#}"));
+                    standing.escalated = true;
                 }
-                if let Some(target) = self.resolve_role(MacroPhase::Plan)? {
-                    return Ok(self.commit_target(
-                        MacroPhase::Plan,
-                        target,
-                        TransitionReason::PlanningStarted,
-                    ));
-                }
-                Ok(None)
             }
         }
+
+        let phase = match standing.phase {
+            // Once escalated to reviewer, stay sticky until the user switches back.
+            MacroPhase::Review => {
+                return Ok(self
+                    .proposal(standing, None, TransitionReason::PlanningStarted)
+                    .with_notice(notice));
+            }
+            // Interactive /plan mode pins the router to MacroPhase::Plan, and
+            // once in Implement it NEVER swaps back to Plan.
+            MacroPhase::Plan if !standing.plan_mode && entering_implement(&signal) => {
+                MacroPhase::Implement
+            }
+            phase => phase,
+        };
+        if phase == standing.phase && standing.entered {
+            return Ok(self
+                .proposal(standing, None, TransitionReason::PlanningStarted)
+                .with_notice(notice));
+        }
+        let reason = match phase {
+            MacroPhase::Implement => TransitionReason::ImplementationEntered,
+            _ => TransitionReason::PlanningStarted,
+        };
+        let next = Standing {
+            phase,
+            // A latched reviewer that could not be resolved ends with the
+            // phase it was latched in.
+            escalated: standing.escalated && phase == standing.phase,
+            entered: true,
+            ..standing
+        };
+        let target = self.resolve_role(phase)?;
+        Ok(self.proposal(next, target, reason).with_notice(notice))
+    }
+
+    fn proposal(
+        &self,
+        next: Standing,
+        target: Option<ResolvedTarget>,
+        reason: TransitionReason,
+    ) -> RouteProposal {
+        let transition = target.and_then(|target| self.transition_to(next.phase, target, reason));
+        RouteProposal {
+            next,
+            transition,
+            notice: None,
+            generation: self.generation,
+        }
+    }
+
+    /// The switch needed to reach `target`, or `None` when the agent is
+    /// already on that endpoint and exactly that model. Model IDs compare
+    /// exactly: servers treat them as case-sensitive names.
+    fn transition_to(
+        &self,
+        to_phase: MacroPhase,
+        target: ResolvedTarget,
+        reason: TransitionReason,
+    ) -> Option<RouteTransition> {
+        if !target.is_cross_profile && self.active_model == target.profile.model {
+            return None;
+        }
+        Some(RouteTransition {
+            from_phase: self.standing.phase,
+            to_phase,
+            from_profile: self.active_profile_name.clone(),
+            from_model: self.active_model.clone(),
+            to_profile: target.profile_name,
+            to_model: target.profile.model.clone(),
+            same_endpoint: !target.is_cross_profile,
+            target_profile: target.profile,
+            reason,
+        })
     }
 
     fn resolve_role(&self, phase: MacroPhase) -> Result<Option<ResolvedTarget>> {
@@ -402,8 +608,10 @@ impl MacroPhaseRouter {
             },
             MacroPhase::Implement => match &self.home_profile.routing.implementer {
                 Some(target) => Ok(Some(self.resolve_target(target)?)),
-                None if self.home_profile.routing.planner.is_some() => {
-                    // Return to home profile's default model as implementer.
+                None => {
+                    // Without an implementer the home profile's own model
+                    // implements, and it is also where a phase that leaves the
+                    // reviewer returns to.
                     let is_cross_profile = self.is_cross_profile(
                         &self.home_profile_name,
                         &self.home_profile.base_url,
@@ -415,7 +623,6 @@ impl MacroPhaseRouter {
                         is_cross_profile,
                     }))
                 }
-                None => Ok(None),
             },
             MacroPhase::Review => match &self.home_profile.routing.reviewer {
                 Some(target) => Ok(Some(self.resolve_target(target)?)),
@@ -455,94 +662,25 @@ impl MacroPhaseRouter {
         })
     }
 
+    /// Whether `profile`, named `name`, is on the endpoint the agent is on:
+    /// the same profile name, server URL and protocol. The `same_endpoint` of a
+    /// switch to it.
+    pub fn on_active_endpoint(&self, name: &str, profile: &Profile) -> bool {
+        !self.is_cross_profile(name, &profile.base_url, profile.api)
+    }
+
     fn is_cross_profile(&self, profile_name: &str, base_url: &str, api: Api) -> bool {
         profile_name != self.active_profile_name
             || base_url != self.active_base_url
             || api != self.active_api
     }
-
-    fn commit_target(
-        &mut self,
-        next_phase: MacroPhase,
-        target: ResolvedTarget,
-        reason: TransitionReason,
-    ) -> Option<RouteTransition> {
-        let from_phase = self.phase;
-        self.phase = next_phase;
-        let same_endpoint = !target.is_cross_profile;
-        let same_model = self
-            .active_model
-            .eq_ignore_ascii_case(&target.profile.model);
-        if same_endpoint && same_model {
-            return None;
-        }
-        let from_profile = self.active_profile_name.clone();
-        let from_model = self.active_model.clone();
-        let local_vram_swap = same_endpoint;
-        if local_vram_swap {
-            self.local_swaps += 1;
-        } else {
-            self.cloud_switches += 1;
-        }
-        self.active_profile_name = target.profile_name.clone();
-        self.active_model = target.profile.model.clone();
-        self.active_base_url = target.profile.base_url.clone();
-        self.active_api = target.profile.api;
-        Some(RouteTransition {
-            from_phase,
-            to_phase: next_phase,
-            from_profile,
-            from_model,
-            to_profile: target.profile_name,
-            to_model: target.profile.model.clone(),
-            target_profile: target.profile,
-            local_vram_swap,
-            reason,
-        })
-    }
 }
 
-/// Detect whether the latest user turn already includes write/execute tool
-/// activity (ignoring plan-mode guard refusals).
-pub(super) fn has_implementation_activity(
-    history: &[Message],
-    outcomes: &HashMap<String, ToolOutcome>,
-) -> bool {
-    let start = history
-        .iter()
-        .rposition(|message| message.role == Role::User)
-        .map_or(0, |position| position + 1);
-    let results: HashMap<&str, &str> = history[start..]
-        .iter()
-        .filter_map(|message| {
-            message
-                .tool_call_id
-                .as_deref()
-                .map(|id| (id, message.content.as_deref().unwrap_or_default()))
-        })
-        .collect();
-    for message in &history[start..] {
-        for call in &message.tool_calls {
-            let Some(outcome) = outcomes.get(&call.id) else {
-                continue;
-            };
-            if *outcome == ToolOutcome::Changed {
-                return true;
-            }
-            if results
-                .get(call.id.as_str())
-                .is_some_and(|text| text.starts_with(super::PLAN_MODE_REFUSAL_PREFIX))
-            {
-                continue;
-            }
-            if let Ok(action) = Action::from_call(call)
-                && matches!(action.risk(), Risk::Write | Risk::Execute)
-            {
-                return true;
-            }
-        }
-    }
-    false
+/// Whether the round's durable signals say the task moved from planning to
+/// implementing: a todo list, or a file changed or a check run
+/// ([`Phase::Implement`], [`Phase::Verify`]).
+fn entering_implement(signal: &RoundSignal) -> bool {
+    signal.has_todo_list || matches!(signal.tool_phase, Phase::Implement | Phase::Verify)
 }
 
 #[cfg(test)]
@@ -580,47 +718,51 @@ mod tests {
         (local, profiles)
     }
 
+    fn router() -> MacroPhaseRouter {
+        let (local, profiles) = local_and_cloud_profiles();
+        MacroPhaseRouter::new("local".into(), local, profiles)
+    }
+
+    /// Propose and, as a caller whose switch succeeded would, commit.
+    fn observe(router: &mut MacroPhaseRouter, signal: RoundSignal) -> Option<RouteTransition> {
+        let proposal = router.propose_round(signal).unwrap();
+        let transition = proposal.transition().cloned();
+        router.commit(proposal).unwrap();
+        transition
+    }
+
+    fn planning(phase: Phase) -> RoundSignal {
+        RoundSignal {
+            tool_phase: phase,
+            ..Default::default()
+        }
+    }
+
+    fn implementing() -> RoundSignal {
+        RoundSignal {
+            tool_phase: Phase::Diagnose,
+            has_todo_list: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn planner_to_implementer_swaps_once_and_stays_sticky() {
-        let (local, profiles) = local_and_cloud_profiles();
-        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+        let mut router = router();
 
         // Discovery rounds stay on planner with 0 swaps (planner is already active).
-        assert!(
-            router
-                .observe_round(RoundSignal {
-                    tool_phase: Phase::Locate,
-                    ..Default::default()
-                })
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            router
-                .observe_round(RoundSignal {
-                    tool_phase: Phase::Diagnose,
-                    ..Default::default()
-                })
-                .unwrap()
-                .is_none()
-        );
+        assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+        assert!(observe(&mut router, planning(Phase::Diagnose)).is_none());
         assert_eq!(router.phase(), MacroPhase::Plan);
         assert_eq!(router.active_model(), "qwen4-27b");
-        assert_eq!(router.local_swaps(), 0);
+        assert_eq!(router.model_swaps(), 0);
 
         // Writing a todo plan transitions ONCE to implementer.
-        let transition = router
-            .observe_round(RoundSignal {
-                tool_phase: Phase::Diagnose,
-                has_todo_list: true,
-                ..Default::default()
-            })
-            .unwrap()
-            .expect("should swap once to implementer");
+        let transition = observe(&mut router, implementing()).expect("should swap once");
         assert_eq!(transition.to_phase, MacroPhase::Implement);
         assert_eq!(transition.to_model, "qwen4-35b-a3b");
-        assert!(transition.local_vram_swap);
-        assert_eq!(router.local_swaps(), 1);
+        assert!(transition.same_endpoint);
+        assert_eq!(router.model_swaps(), 1);
 
         // Subsequent read/edit/verify rounds NEVER ping-pong back to planner.
         for phase in [
@@ -629,91 +771,64 @@ mod tests {
             Phase::Implement,
             Phase::Verify,
         ] {
-            assert!(
-                router
-                    .observe_round(RoundSignal {
-                        tool_phase: phase,
-                        has_todo_list: false,
-                        has_implementation_activity: false,
-                        ..Default::default()
-                    })
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(observe(&mut router, planning(phase)).is_none());
             assert_eq!(router.phase(), MacroPhase::Implement);
             assert_eq!(router.active_model(), "qwen4-35b-a3b");
         }
-        assert_eq!(router.local_swaps(), 1);
+        assert_eq!(router.model_swaps(), 1);
     }
 
     #[test]
-    fn cloud_escalation_on_stall_performs_zero_local_vram_swaps() {
-        let (local, profiles) = local_and_cloud_profiles();
-        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+    fn cloud_escalation_on_stall_performs_zero_same_endpoints() {
+        let mut router = router();
 
         // First stall recovery stays local (gives local model a chance).
-        assert!(
-            router
-                .observe_round(RoundSignal {
-                    tool_phase: Phase::Diagnose,
-                    stall_recoveries: 1,
-                    ..Default::default()
-                })
-                .unwrap()
-                .is_none()
-        );
+        let stalled = |stall_recoveries| RoundSignal {
+            tool_phase: Phase::Diagnose,
+            stall_recoveries,
+            ..Default::default()
+        };
+        assert!(observe(&mut router, stalled(1)).is_none());
         assert_eq!(router.active_profile_name(), "local");
-        assert_eq!(router.cloud_switches(), 0);
+        assert_eq!(router.profile_switches(), 0);
 
         // Repeated stall recovery escalates to cloud reviewer with 0 local swaps.
-        let transition = router
-            .observe_round(RoundSignal {
-                tool_phase: Phase::Diagnose,
-                stall_recoveries: 2,
-                ..Default::default()
-            })
-            .unwrap()
-            .expect("should escalate to cloud reviewer");
+        let transition = observe(&mut router, stalled(2)).expect("should escalate");
         assert_eq!(transition.to_phase, MacroPhase::Review);
         assert_eq!(transition.to_profile, "claude");
         assert_eq!(transition.to_model, "claude-sonnet-4-5");
-        assert!(!transition.local_vram_swap);
-        assert_eq!(router.local_swaps(), 0);
-        assert_eq!(router.cloud_switches(), 1);
-        assert!(router.escalated());
+        assert!(!transition.same_endpoint);
+        assert_eq!(router.model_swaps(), 0);
+        assert_eq!(router.profile_switches(), 1);
+        assert!(router.standing.escalated);
     }
 
     #[test]
     fn plan_mode_pins_planner_and_plan_off_transitions_to_implementer() {
-        let (local, profiles) = local_and_cloud_profiles();
-        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+        let mut router = router();
 
-        assert!(router.set_plan_mode(true).unwrap().is_none());
+        let proposal = router.propose_plan_mode(true).unwrap();
+        assert!(proposal.transition().is_none(), "already on the planner");
+        router.commit(proposal).unwrap();
         // Even with todos/activity, plan_mode keeps planner pinned!
-        assert!(
-            router
-                .observe_round(RoundSignal {
-                    tool_phase: Phase::Implement,
-                    has_todo_list: true,
-                    has_implementation_activity: true,
-                    ..Default::default()
-                })
-                .unwrap()
-                .is_none()
-        );
+        let busy = RoundSignal {
+            tool_phase: Phase::Implement,
+            has_todo_list: true,
+            ..Default::default()
+        };
+        assert!(observe(&mut router, busy).is_none());
         assert_eq!(router.phase(), MacroPhase::Plan);
         assert_eq!(router.active_model(), "qwen4-27b");
-        assert_eq!(router.local_swaps(), 0);
+        assert_eq!(router.model_swaps(), 0);
 
         // /plan off transitions cleanly to implementer in a single swap.
-        let transition = router
-            .set_plan_mode(false)
-            .unwrap()
-            .expect("exiting plan mode should swap to implementer");
+        let proposal = router.propose_plan_mode(false).unwrap();
+        let transition = proposal.transition().cloned().expect("swap to implementer");
+        router.commit(proposal).unwrap();
         assert_eq!(transition.to_phase, MacroPhase::Implement);
         assert_eq!(transition.to_model, "qwen4-35b-a3b");
         assert_eq!(transition.reason, TransitionReason::PlanModeExited);
-        assert_eq!(router.local_swaps(), 1);
+        assert_eq!(router.model_swaps(), 1);
     }
 
     #[test]
@@ -722,19 +837,295 @@ mod tests {
         let profiles = BTreeMap::from([("local".into(), local.clone())]);
         let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
         assert!(!router.is_configured());
+        let stressed = RoundSignal {
+            tool_phase: Phase::Implement,
+            has_todo_list: true,
+            stall_recoveries: 5,
+            failure_recoveries: 5,
+        };
+        assert!(observe(&mut router, stressed).is_none());
+        assert_eq!(router.model_swaps(), 0);
+        assert_eq!(router.profile_switches(), 0);
+    }
+
+    #[test]
+    fn a_proposal_changes_nothing_until_it_is_committed() {
+        let mut router = router();
+        let before = format!("{router:?}");
+        let proposal = router.propose_round(implementing()).unwrap();
+        assert!(proposal.transition().is_some());
+        // The caller's switch failed: it drops the proposal.
+        drop(proposal);
+        assert_eq!(format!("{router:?}"), before);
+        assert_eq!(router.phase(), MacroPhase::Plan);
+        assert_eq!(router.model_swaps(), 0);
+        // The next round proposes the same switch again instead of believing
+        // it happened.
+        let again = router.propose_round(implementing()).unwrap();
+        let transition = again.transition().expect("retried");
+        assert_eq!(transition.to_model, "qwen4-35b-a3b");
+        router.commit(again).unwrap();
+        assert_eq!(router.phase(), MacroPhase::Implement);
+        assert_eq!(router.model_swaps(), 1);
+
+        // The same holds for /escalate and /plan.
+        let before = format!("{router:?}");
+        drop(router.propose_escalation(None).unwrap());
+        drop(router.propose_plan_mode(true).unwrap());
+        assert_eq!(format!("{router:?}"), before);
+        assert!(!router.standing.escalated && !router.plan_mode());
+    }
+
+    #[test]
+    fn a_routing_error_is_met_once_at_the_phase_entry_and_retried_after_it_is_fixed() {
+        let (local, mut profiles) = local_and_cloud_profiles();
+        // The implementer's own profile is missing from the config.
+        let mut broken = local.clone();
+        broken.routing.implementer = Some(RoleTarget {
+            profile: Some("gone".into()),
+            model: None,
+        });
+        profiles.insert("local".into(), broken.clone());
+        let mut router = MacroPhaseRouter::new("local".into(), broken, profiles);
+        assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+        let error = router.propose_round(implementing()).unwrap_err();
+        assert!(error.to_string().contains("'gone' does not exist"));
+        // The router is untouched, so the entry is retried.
+        assert_eq!(router.phase(), MacroPhase::Plan);
+        assert!(router.propose_round(implementing()).is_err());
+    }
+
+    #[test]
+    fn a_reviewer_that_cannot_be_resolved_is_a_notice_and_does_not_abort_the_run() {
+        let (local, mut profiles) = local_and_cloud_profiles();
+        profiles.remove("claude");
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+        assert!(observe(&mut router, implementing()).is_some());
+        let stalled = RoundSignal {
+            stall_recoveries: 2,
+            ..Default::default()
+        };
+        let proposal = router.propose_round(stalled.clone()).unwrap();
+        assert!(proposal.transition().is_none());
         assert!(
-            router
-                .observe_round(RoundSignal {
-                    tool_phase: Phase::Implement,
-                    has_todo_list: true,
-                    stall_recoveries: 5,
-                    failure_recoveries: 5,
-                    ..Default::default()
-                })
+            proposal
+                .notice()
                 .unwrap()
-                .is_none()
+                .contains("'claude' does not exist"),
+            "{:?}",
+            proposal.notice()
         );
-        assert_eq!(router.local_swaps(), 0);
-        assert_eq!(router.cloud_switches(), 0);
+        router.commit(proposal).unwrap();
+        // Latched: later stall rounds neither fail nor repeat the notice.
+        assert!(router.standing.escalated);
+        let again = router.propose_round(stalled).unwrap();
+        assert!(again.notice().is_none() && again.transition().is_none());
+        assert_eq!(router.phase(), MacroPhase::Implement);
+    }
+
+    #[test]
+    fn an_unresolvable_reviewer_is_latched_only_until_the_phase_changes() {
+        let (local, mut profiles) = local_and_cloud_profiles();
+        let claude = profiles.remove("claude").unwrap();
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles.clone());
+        let stalled = RoundSignal {
+            tool_phase: Phase::Locate,
+            stall_recoveries: 2,
+            ..Default::default()
+        };
+        // In the plan phase the reviewer cannot be resolved: a notice, latched.
+        let proposal = router.propose_round(stalled.clone()).unwrap();
+        assert!(proposal.notice().is_some());
+        router.commit(proposal).unwrap();
+        assert!(router.standing.escalated);
+        assert_eq!(router.phase(), MacroPhase::Plan);
+
+        // The phase changes to implementing, and the latch ends with it.
+        let implementing_and_stalled = RoundSignal {
+            has_todo_list: true,
+            ..stalled.clone()
+        };
+        let proposal = router.propose_round(implementing_and_stalled).unwrap();
+        assert!(proposal.notice().is_none(), "{:?}", proposal.notice());
+        router.commit(proposal).unwrap();
+        assert_eq!(router.phase(), MacroPhase::Implement);
+        assert!(!router.standing.escalated);
+
+        // Configuration fixed, the next stall escalates.
+        profiles.insert("claude".into(), claude);
+        router.refresh_profiles(profiles);
+        let transition = observe(&mut router, stalled).expect("escalates");
+        assert_eq!(transition.to_profile, "claude");
+    }
+
+    #[test]
+    fn escalation_stands_in_plan_mode_until_the_phase_changes() {
+        let mut router = router();
+        let proposal = router.propose_plan_mode(true).unwrap();
+        router.commit(proposal).unwrap();
+        let proposal = router.propose_escalation(None).unwrap();
+        assert_eq!(proposal.transition().unwrap().to_profile, "claude");
+        router.commit(proposal).unwrap();
+        assert_eq!(router.phase(), MacroPhase::Review);
+        // Plan-mode rounds do not pull the planner back.
+        for _ in 0..3 {
+            assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+            assert_eq!(router.active_profile_name(), "claude");
+        }
+        assert_eq!(router.profile_switches(), 1);
+
+        // So does a stall escalation.
+        let mut router = self::router();
+        let proposal = router.propose_plan_mode(true).unwrap();
+        router.commit(proposal).unwrap();
+        let stalled = RoundSignal {
+            stall_recoveries: 2,
+            ..Default::default()
+        };
+        assert!(observe(&mut router, stalled).is_some());
+        for _ in 0..3 {
+            assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+            assert_eq!(router.active_profile_name(), "claude");
+        }
+        assert_eq!(router.profile_switches(), 1);
+
+        // Leaving plan mode is a phase change, and the way back to the
+        // implementer.
+        let proposal = router.propose_plan_mode(false).unwrap();
+        assert_eq!(proposal.transition().unwrap().to_model, "qwen4-35b-a3b");
+        router.commit(proposal).unwrap();
+        assert!(!router.standing.escalated);
+        assert_eq!(router.phase(), MacroPhase::Implement);
+    }
+
+    #[test]
+    fn an_explicit_model_stands_in_implement_until_the_next_phase() {
+        let mut router = router();
+        observe(&mut router, implementing()).expect("to the implementer");
+        router.sync_external_model("my-own-model".into());
+        for _ in 0..3 {
+            assert!(observe(&mut router, planning(Phase::Verify)).is_none());
+            assert_eq!(router.active_model(), "my-own-model");
+        }
+        assert_eq!(router.model_swaps(), 1, "no swap back to the implementer");
+
+        // A model chosen before the first round also outlives it.
+        let mut fresh = self::router();
+        fresh.sync_external_model("my-own-model".into());
+        assert!(observe(&mut fresh, planning(Phase::Locate)).is_none());
+        assert_eq!(fresh.active_model(), "my-own-model");
+        // Until the phase changes.
+        let transition = observe(&mut fresh, implementing()).expect("implementer");
+        assert_eq!(transition.from_model, "my-own-model");
+        assert_eq!(transition.to_model, "qwen4-35b-a3b");
+    }
+
+    #[test]
+    fn a_model_chosen_at_the_start_is_not_routed_away_from() {
+        let (local, profiles) = local_and_cloud_profiles();
+        let mut chosen = ProfileOverrides::default();
+        chosen.set_model("my-own-model").unwrap();
+        let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone())
+            .starting_on_chosen_model(&chosen, "my-own-model");
+        assert_eq!(router.active_model(), "my-own-model");
+        assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+        // Until the phase changes.
+        let transition = observe(&mut router, implementing()).expect("implementer");
+        assert_eq!(transition.from_model, "my-own-model");
+
+        // No choice, no change: the planner applies from the first round.
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles)
+            .starting_on_chosen_model(&ProfileOverrides::default(), "qwen4-27b");
+        assert_eq!(router.active_model(), "qwen4-27b");
+        assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+        assert_eq!(router.model_swaps(), 0);
+    }
+
+    #[test]
+    fn model_ids_compare_exactly() {
+        let (mut local, profiles) = local_and_cloud_profiles();
+        local.routing.planner = Some(RoleTarget {
+            profile: None,
+            model: Some("Qwen4-27B".into()),
+        });
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+        let transition = observe(&mut router, planning(Phase::Locate));
+        assert_eq!(
+            transition
+                .expect("a different ID is a different model")
+                .to_model,
+            "Qwen4-27B"
+        );
+    }
+
+    #[test]
+    fn a_stale_proposal_is_refused_and_changes_nothing() {
+        let mut router = router();
+        let stale = router.propose_round(implementing()).unwrap();
+        // The user chose a model while the switch was being applied.
+        router.sync_external_model("my-own-model".into());
+        let error = router.commit(stale).unwrap_err();
+        assert!(error.to_string().contains("stale"), "{error:#}");
+        assert_eq!(router.active_model(), "my-own-model");
+        assert_eq!(router.phase(), MacroPhase::Plan);
+        assert_eq!(router.model_swaps(), 0);
+        // Two proposals from one state: only the first can commit.
+        let first = router.propose_round(implementing()).unwrap();
+        let second = router.propose_round(implementing()).unwrap();
+        router.commit(first).unwrap();
+        assert!(router.commit(second).is_err());
+    }
+
+    #[test]
+    fn leaving_the_reviewer_returns_home_even_without_a_planner_or_implementer() {
+        let (mut local, profiles) = local_and_cloud_profiles();
+        local.routing.planner = None;
+        local.routing.implementer = None;
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+        let proposal = router.propose_escalation(None).unwrap();
+        router.commit(proposal).unwrap();
+        assert_eq!(router.active_profile_name(), "claude");
+
+        // `/plan on` then `/plan off` ends on the home model again.
+        let proposal = router.propose_plan_mode(true).unwrap();
+        router.commit(proposal).unwrap();
+        let proposal = router.propose_plan_mode(false).unwrap();
+        let transition = proposal
+            .transition()
+            .cloned()
+            .expect("back to the home model");
+        assert_eq!(transition.to_profile, "local");
+        assert_eq!(transition.to_model, "qwen4-27b");
+        router.commit(proposal).unwrap();
+
+        // So does a new conversation.
+        let proposal = router.propose_escalation(None).unwrap();
+        router.commit(proposal).unwrap();
+        router.reset_for_new_conversation();
+        let transition = observe(&mut router, planning(Phase::Locate)).expect("home again");
+        assert_eq!(transition.to_profile, "local");
+        assert_eq!(router.active_profile_name(), "local");
+    }
+
+    #[test]
+    fn an_explicit_profile_stands_even_when_it_configures_a_planner() {
+        let (local, profiles) = local_and_cloud_profiles();
+        let mut router = MacroPhaseRouter::new(
+            "claude".into(),
+            profiles["claude"].clone(),
+            profiles.clone(),
+        );
+        // `/profile local`: the user's own choice of profile, whose planner
+        // model differs from the profile's model.
+        let mut chosen = local.clone();
+        chosen.model = "profile-model".into();
+        router.sync_external_profile_switch("local".into(), chosen);
+        for _ in 0..3 {
+            assert!(observe(&mut router, planning(Phase::Locate)).is_none());
+            assert_eq!(router.active_model(), "profile-model");
+        }
+        // Its roles take over at the next phase.
+        let transition = observe(&mut router, implementing()).expect("implementer");
+        assert_eq!(transition.to_model, "qwen4-35b-a3b");
     }
 }

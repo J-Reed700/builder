@@ -35,10 +35,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Switch model or view server models"),
     ("/profile", "List or switch profiles mid-session"),
     ("/plan", "Toggle plan mode (inspect & design without edits)"),
-    (
-        "/escalate",
-        "Escalate to reviewer profile with zero local swaps",
-    ),
+    ("/escalate", "Escalate to the reviewer profile"),
     ("/set", "Override profile, sampling, or pipeline settings"),
     ("/schedule", "Persistent automations and execution history"),
     ("/memory", "Local memory settings and model setup"),

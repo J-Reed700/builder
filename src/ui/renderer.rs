@@ -1,6 +1,6 @@
 //! Streaming model/tool rendering and RAII progress indicators.
 use super::{nudge_line, print_todos, safe, stream, theme};
-use crate::agent::{AgentEvent, SubagentActivity, SummaryStage};
+use crate::agent::{AgentEvent, SubagentActivity, SummaryStage, switch_kind};
 use crate::presentation::{edit_focus_line, subagent_activity, subagent_round};
 use builder_provider::{Activity, Event};
 use console::style;
@@ -373,16 +373,13 @@ impl Renderer {
                 phase,
                 profile,
                 model,
-                local_vram_swap,
+                same_endpoint,
                 reason,
             } => {
                 self.finish_stream();
                 self.clear_spinner();
-                let swap_note = if local_vram_swap {
-                    "1 local VRAM swap"
-                } else {
-                    "0 local VRAM swaps"
-                };
+                let swap_note = switch_kind(same_endpoint);
+                let (phase, reason) = (phase.label(), reason.label());
                 eprintln!(
                     "\n  {}",
                     theme::accent(&format!(
