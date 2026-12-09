@@ -1,16 +1,15 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
 //! Authenticates like pi and Claude Code: API keys as `x-api-key`, Claude
 //! Pro/Max OAuth tokens as a bearer token with the OAuth beta and identity.
-use super::{Options, RESPONSE_LIMIT, Request, sensitive};
+use super::{Options, Progress, Request, read_events, sensitive};
 use crate::{
-    Activity, Event, OutputLimit, SseDecoder,
+    Activity, Event, OutputLimit,
     failure::Failure,
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{Profile, Secret, SessionRuntimeConfig};
 use builder_core::protocol::{Function, Message, Role, ToolCall, Usage};
-use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -447,7 +446,7 @@ impl StreamState {
         &mut self,
         event: &str,
         emit: &mut dyn FnMut(Event),
-    ) -> std::result::Result<bool, Failure> {
+    ) -> std::result::Result<Progress, Failure> {
         let value: Value = serde_json::from_str(event)
             .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
         match value["type"].as_str() {
@@ -535,10 +534,14 @@ impl StreamState {
                     self.usage.merge(u);
                 }
             }
-            Some("message_stop") => return Ok(true),
+            Some("message_stop") => return Ok(Progress::Terminal),
             _ => {}
         }
-        Ok(false)
+        Ok(if self.stop.is_some() {
+            Progress::Finished
+        } else {
+            Progress::Streaming
+        })
     }
 }
 
@@ -547,43 +550,11 @@ pub(super) async fn stream(
     response: reqwest::Response,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
-    let mut bytes_stream = response.bytes_stream();
-    let mut decoder = SseDecoder::default();
     let mut state = StreamState::new();
-    let mut received = 0usize;
-    let mut stopped = false;
-    while let Some(chunk) = bytes_stream.next().await {
-        let bytes = chunk.map_err(|e| Failure::transient(e.without_url().to_string()))?;
-        received += bytes.len();
-        if received > RESPONSE_LIMIT {
-            return Err(Failure::permanent("Response exceeds 16 MiB"));
-        }
-        for event in decoder
-            .push(&bytes)
-            .map_err(|e| Failure::permanent(e.to_string()))?
-        {
-            if state.process_event(&event, emit)? {
-                stopped = true;
-                break;
-            }
-        }
-        if stopped {
-            break;
-        }
-    }
-    if !stopped {
-        for event in decoder
-            .finish()
-            .map_err(|e| Failure::permanent(e.to_string()))?
-        {
-            if state.process_event(&event, emit)? {
-                stopped = true;
-                break;
-            }
-        }
-    }
+    let progress = read_events(response, |event| state.process_event(event, emit)).await?;
     let usage = (!state.usage.is_empty()).then_some(state.usage);
-    if stopped || state.stop.is_some() {
+    // A cut inside `message_stop` (or its usage) loses nothing but the usage.
+    if progress >= Progress::Finished {
         finish(
             state.message,
             state.calls,

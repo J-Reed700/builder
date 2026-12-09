@@ -1,14 +1,13 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
-use super::{Options, RESPONSE_LIMIT, Request, sensitive};
+use super::{Options, Progress, Request, read_events, sensitive};
 use crate::{
-    Activity, Event, OutputLimit, SseDecoder,
+    Activity, Event, OutputLimit,
     failure::Failure,
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{Profile, Secret, SessionRuntimeConfig};
 use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
-use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -383,14 +382,18 @@ impl StreamAccumulator {
         emit(Event::Delta(slice.to_owned()));
     }
 
-    /// Process one decoded SSE event string. Returns `Ok(true)` if `[DONE]` was received.
+    /// Process one decoded SSE event string and report how far the reply got.
     fn process_event(
         &mut self,
         event: &str,
         emit: &mut dyn FnMut(Event),
-    ) -> std::result::Result<bool, Failure> {
+    ) -> std::result::Result<Progress, Failure> {
         if event == "[DONE]" {
-            return Ok(true);
+            return if self.finish.is_some() {
+                Ok(Progress::Terminal)
+            } else {
+                Err(Failure::transient("Stream ended without a finish reason"))
+            };
         }
         let value: Value = serde_json::from_str(event)
             .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
@@ -482,7 +485,11 @@ impl StreamAccumulator {
                 });
             }
         }
-        Ok(false)
+        Ok(if self.finish.is_some() {
+            Progress::Finished
+        } else {
+            Progress::Streaming
+        })
     }
 
     fn finalize(mut self, emit: &mut dyn FnMut(Event)) -> std::result::Result<Reply, Failure> {
@@ -525,50 +532,11 @@ pub(super) async fn stream(
     response: reqwest::Response,
     emit: &mut dyn FnMut(Event),
 ) -> std::result::Result<Reply, Failure> {
-    let mut stream = response.bytes_stream();
-    let mut decoder = SseDecoder::default();
     let mut acc = StreamAccumulator::new();
-    let mut received = 0usize;
-    let mut saw_done = false;
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| Failure::transient(e.without_url().to_string()))?;
-        received += bytes.len();
-        if received > RESPONSE_LIMIT {
-            return Err(Failure::permanent("Response exceeds 16 MiB"));
-        }
-        for event in decoder
-            .push(&bytes)
-            .map_err(|e| Failure::permanent(e.to_string()))?
-        {
-            if acc.process_event(&event, emit)? {
-                saw_done = true;
-                break;
-            }
-        }
-        if saw_done {
-            break;
-        }
-    }
-    if !saw_done {
-        // Flush any trailing buffered SSE event at EOF even without trailing `\n\n`.
-        for event in decoder
-            .finish()
-            .map_err(|e| Failure::permanent(e.to_string()))?
-        {
-            if acc.process_event(&event, emit)? {
-                saw_done = true;
-                break;
-            }
-        }
-    }
-    if saw_done {
-        if acc.finish.is_none() {
-            return Err(Failure::transient("Stream ended without a finish reason"));
-        }
-        return acc.finalize(emit);
-    }
-    // Some compatible servers use a finish_reason plus EOF instead of [DONE].
-    if acc.finish.is_some() {
+    let progress = read_events(response, |event| acc.process_event(event, emit)).await?;
+    // Some compatible servers use a finish_reason plus EOF instead of [DONE],
+    // and a cut inside the trailing usage chunk loses only the usage.
+    if progress >= Progress::Finished {
         acc.finalize(emit)
     } else {
         Err(Failure::transient(
@@ -676,7 +644,10 @@ mod tests {
                 "timings":{"cache_n":900,"prompt_n":300,"predicted_n":45,"prompt_per_second":1500.5,"predicted_per_second":42.25}
             }),
         ] {
-            assert!(!acc.process_event(&chunk.to_string(), &mut emit).unwrap());
+            assert_ne!(
+                acc.process_event(&chunk.to_string(), &mut emit).unwrap(),
+                Progress::Terminal
+            );
         }
         let reply = acc.finalize(&mut emit).unwrap();
         assert_eq!(

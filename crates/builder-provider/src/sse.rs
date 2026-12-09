@@ -1,3 +1,13 @@
+/// The stream ended inside a UTF-8 sequence, so its last line is unusable.
+#[derive(Debug)]
+pub(crate) struct TruncatedUtf8;
+impl std::fmt::Display for TruncatedUtf8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stream ended inside a UTF-8 sequence")
+    }
+}
+impl std::error::Error for TruncatedUtf8 {}
+
 /// Incremental SSE decoder. Bytes are decoded only after a complete line, so
 /// multi-byte UTF-8 split across network frames is preserved. Call [`Self::finish`]
 /// at EOF so a trailing event without a final blank line (`\n\n`) is not lost.
@@ -46,11 +56,17 @@ impl SseDecoder {
 
     /// Flush any final buffered line and pending SSE `data:` frame at EOF, even
     /// when the server closed the stream without a trailing blank line (`\n\n`).
+    ///
+    /// The flushed event may be a fragment of one the server never finished:
+    /// the decoder cannot tell, so the caller must check that it is complete.
+    /// A last line cut inside a UTF-8 sequence is [`TruncatedUtf8`].
     pub fn finish(&mut self) -> anyhow::Result<Vec<String>> {
         let mut events = vec![];
         if !self.buffer.is_empty() {
             let bytes = std::mem::take(&mut self.buffer);
-            let line = std::str::from_utf8(&bytes)?.trim_end_matches(['\r', '\n']);
+            let line = std::str::from_utf8(&bytes)
+                .map_err(|_| TruncatedUtf8)?
+                .trim_end_matches(['\r', '\n']);
             self.process_line(line, &mut events)?;
         }
         if !self.data.is_empty() {
