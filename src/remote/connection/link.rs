@@ -17,6 +17,7 @@ use super::{
     dial::Socket,
     dispatch::{Authority, Relayed, dispatch, encode, refusal},
     failure::Failure,
+    handshake::parse_live_message,
     health::Health,
 };
 use anyhow::anyhow;
@@ -93,11 +94,10 @@ pub(super) async fn run(
                 health.extend(limits.silence);
                 let message = match frame {
                     Some(Ok(Message::Text(text))) if text.len() <= MAX_WIRE_MESSAGE => {
-                        match serde_json::from_str::<GatewayMessage>(&text) {
-                            Ok(message) => message,
-                            Err(error) => {
-                                return Failure::fatal(anyhow!("Invalid gateway message: {error}"));
-                            }
+                        match parse_live_message(&text) {
+                            Ok(Some(message)) => message,
+                            Ok(None) => continue,
+                            Err(failure) => return failure,
                         }
                     }
                     Some(Ok(Message::Text(_))) => {
@@ -269,6 +269,76 @@ mod tests {
         assert!(format!("{:#}", failure.error).contains("sent nothing"));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(gateway);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_message_on_an_established_link_is_ignored() {
+        let (host, mut gateway) = pair().await;
+        let link = tokio::spawn(async move {
+            run(
+                host,
+                router(),
+                authority(),
+                QUICK,
+                &Health::from_environment(),
+            )
+            .await
+        });
+        // Valid JSON of a kind this version does not know: an additive
+        // message from a newer gateway, which must not cost the link.
+        for unknown in [
+            r#"{"type":"from_the_future","detail":1}"#,
+            r#"{"unrelated":true}"#,
+        ] {
+            gateway.send(Message::Text(unknown.into())).await.unwrap();
+        }
+        let (fast, message) = request("/api/fast");
+        gateway.send(message).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, gateway.next())
+                .await
+                .expect("the request is still answered")
+                .unwrap()
+                .unwrap();
+            if let Message::Text(text) = frame {
+                let HostMessage::Response {
+                    request_id, body, ..
+                } = serde_json::from_str(&text).unwrap()
+                else {
+                    panic!("unexpected host message");
+                };
+                assert_eq!((request_id, body), (fast, "fast".to_owned()));
+                break;
+            }
+        }
+        assert!(!link.is_finished(), "an unknown message keeps the link up");
+        link.abort();
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_is_not_json_still_ends_an_established_link() {
+        let (host, mut gateway) = pair().await;
+        let link = tokio::spawn(async move {
+            run(
+                host,
+                router(),
+                authority(),
+                QUICK,
+                &Health::from_environment(),
+            )
+            .await
+        });
+        gateway
+            .send(Message::Text("<html>502 Bad Gateway</html>".into()))
+            .await
+            .unwrap();
+        let failure = tokio::time::timeout(Duration::from_secs(2), link)
+            .await
+            .expect("a failing proxy ends the link")
+            .unwrap();
+        assert_eq!(failure.disposition, Disposition::Transient);
+        assert!(format!("{:#}", failure.error).contains("malformed"));
     }
 
     #[tokio::test]
