@@ -31,6 +31,49 @@ pub(super) struct RequestContext<'a> {
     pub reported_warnings: &'a mut ReportedWarnings,
 }
 
+/// The request-only packets that trail the durable history. They travel as
+/// ONE labelled user message, so their size is measured on that message:
+/// every decision about the request and the estimate recorded for it use the
+/// same count.
+struct RuntimeBlock {
+    plan_notice: Option<Message>,
+    guidance: Option<Message>,
+    instruction_packet: Option<Message>,
+    skill_catalog_packet: Option<Message>,
+    code_packet: Option<Message>,
+    memory_packet: Option<Message>,
+    research_packet: Option<Message>,
+    todo_packet: Option<Message>,
+    budget_notice: Option<Message>,
+}
+
+impl RuntimeBlock {
+    /// Policy comes first, then the packets, then the budget.
+    fn message(&self) -> Option<Message> {
+        let text: Vec<&str> = [
+            &self.plan_notice,
+            &self.guidance,
+            &self.instruction_packet,
+            &self.skill_catalog_packet,
+            &self.code_packet,
+            &self.memory_packet,
+            &self.research_packet,
+            &self.todo_packet,
+            &self.budget_notice,
+        ]
+        .into_iter()
+        .filter_map(|message| message.as_ref()?.content.as_deref())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+        (!text.is_empty()).then(|| {
+            Message::text(
+                Role::User,
+                format!("{}\n\n{}", super::RUNTIME_CONTEXT_HEADER, text.join("\n\n")),
+            )
+        })
+    }
+}
+
 impl<P: Provider> Agent<P> {
     /// Whether the model is offered `research` `history_read`, the one way to
     /// page back an original that a compacted prompt no longer carries.
@@ -59,7 +102,7 @@ impl<P: Provider> Agent<P> {
             plan_mode,
             reported_warnings,
         } = context;
-        let mut memory_packet = if let Some(memory) = &self.memory {
+        let memory_packet = if let Some(memory) = &self.memory {
             match memory
                 .packet_with_todos(
                     store,
@@ -80,7 +123,7 @@ impl<P: Provider> Agent<P> {
         } else {
             None
         };
-        let mut code_packet = match crate::code_index::packet(
+        let code_packet = match crate::code_index::packet(
             store,
             &self.session,
             &self.workspace,
@@ -117,62 +160,52 @@ impl<P: Provider> Agent<P> {
         for warning in dynamic.warnings {
             emit(AgentEvent::MemoryNotice(warning));
         }
-        let mut instruction_packet = dynamic.message;
-        let mut skill_catalog_packet = self
+        let instruction_packet = dynamic.message;
+        let skill_catalog_packet = self
             .extensions
             .as_ref()
             .and_then(|ext| ext.skill_catalog_context())
             .map(|catalog| Message::text(Role::System, catalog));
-        let capacity_tokens =
-            parallel_notice.map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
-        let mut schemas = capacity_tokens
-            + budget_notice
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + plan_notice
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + instruction_packet
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + skill_catalog_packet
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + research_packet
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + memory_packet
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + code_packet
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
+        let mut block = RuntimeBlock {
+            plan_notice,
+            guidance,
+            instruction_packet,
+            skill_catalog_packet,
+            code_packet,
+            memory_packet,
+            research_packet,
+            todo_packet,
+            budget_notice,
+        };
+        // Overhead beyond the conversation: the definitions, the capacity
+        // notice, the continuation and the runtime block as currently built.
+        let fixed_overhead = serde_json::to_vec(definitions)?.len() / 2
+            + parallel_notice.map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
             + continuation
                 .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + todo_packet
-                .as_ref()
-                .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
-            + serde_json::to_vec(definitions)?.len() / 2
-            + guidance
-                .as_ref()
                 .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
+        let overhead = |block: &RuntimeBlock| {
+            fixed_overhead
+                + block
+                    .message()
+                    .map_or(0, |m| estimate_tokens(std::slice::from_ref(&m)))
+        };
         // The history as it will be sent, reasoning included when it is.
         let history = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
         // The server's last count for this session and model, if any.
         let calibration = self.load_calibration(store);
-        let raw = |messages: &[Message], schemas: usize| RequestSize {
+        let raw = |messages: &[Message], block: &RuntimeBlock| RequestSize {
             conversation: history(messages),
-            overhead: schemas,
+            overhead: overhead(block),
         };
         // The calibrated size of the whole request for the given history and
-        // overhead.
+        // runtime block.
         let counted =
-            |messages: &[Message], schemas: usize| calibration.count(raw(messages, schemas));
+            |messages: &[Message], block: &RuntimeBlock| calibration.count(raw(messages, block));
         let threshold =
             effective_context_tokens * usize::from(self.profile.compact_at_percent) / 100;
         if self.profile.auto_compact
-            && counted(&messages, schemas).total() + output_budget >= threshold
+            && counted(&messages, &block).total() + output_budget >= threshold
         {
             // Cheap, zero-LLM deterministic micro-compaction first: collapse
             // superseded file reads and fold aged bulky tool outputs in the
@@ -199,7 +232,7 @@ impl<P: Provider> Agent<P> {
                     stats.folded_outputs,
                 )));
             }
-            let size = counted(&messages, schemas);
+            let size = counted(&messages, &block);
             if size.total() + output_budget >= threshold {
                 emit(AgentEvent::AutoCompact {
                     conversation: size.conversation,
@@ -214,35 +247,35 @@ impl<P: Provider> Agent<P> {
         }
         // Optional packets are omitted in this order until the request fits or
         // none is left.
-        let omissions = [
+        let omissions: [(fn(&mut RuntimeBlock) -> &mut Option<Message>, &str); 4] = [
             (
-                &mut code_packet,
+                |block| &mut block.code_packet,
                 "Automatic code-index reference omitted for this request to fit the configured context budget; the index and code_search tool remain available",
             ),
             (
-                &mut memory_packet,
+                |block| &mut block.memory_packet,
                 "Memory reference omitted for this request to fit the context budget; stored notes retained",
             ),
             (
-                &mut instruction_packet,
+                |block| &mut block.instruction_packet,
                 "Dynamic workspace rules omitted for this request to fit the context budget",
             ),
             (
-                &mut skill_catalog_packet,
+                |block| &mut block.skill_catalog_packet,
                 "Skill catalog omitted for this request to fit the context budget; read_skill remains available",
             ),
         ];
         for (slot, notice) in omissions {
-            if counted(&messages, schemas).total() + output_budget > effective_context_tokens
-                && let Some(packet) = slot.take()
+            if counted(&messages, &block).total() + output_budget > effective_context_tokens
+                && slot(&mut block).take().is_some()
             {
-                schemas -= estimate_tokens(std::slice::from_ref(&packet));
                 emit(AgentEvent::MemoryNotice(notice.into()));
             }
         }
-        // Raw, so the server's usage report for this request can anchor it.
-        let estimate = raw(&messages, schemas);
-        let sending = counted(&messages, schemas).total();
+        // Raw, so the server's usage report for this request can anchor it,
+        // and measured on what is sent.
+        let estimate = raw(&messages, &block);
+        let sending = calibration.count(estimate).total();
         ensure!(
             sending + output_budget <= effective_context_tokens,
             "Context budget reached (estimated {sending} input + {} output / {}). History is intact. Use /compact, reduce the latest prompt, or verify context_tokens against the server's actual capacity.",
@@ -266,35 +299,8 @@ impl<P: Provider> Agent<P> {
         // Chat templates (Qwen's included) accept a system message only at the
         // start, so the trailing block travels as ONE labelled user message —
         // the convention the runtime continuation already uses.
-        let runtime_context: Vec<String> = [
-            plan_notice,
-            guidance,
-            instruction_packet,
-            skill_catalog_packet,
-            code_packet,
-            memory_packet,
-            research_packet,
-            todo_packet,
-            budget_notice,
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|message| message.content)
-        .filter(|text| !text.trim().is_empty())
-        .collect();
-        if !runtime_context.is_empty() {
-            messages.push(Message::text(
-                Role::User,
-                format!(
-                    "{}\n\n{}",
-                    super::RUNTIME_CONTEXT_HEADER,
-                    runtime_context.join("\n\n")
-                ),
-            ));
-        }
-        if let Some(continuation) = continuation {
-            messages.push(continuation);
-        }
+        messages.extend(block.message());
+        messages.extend(continuation);
         emit(AgentEvent::PromptSize { tokens: sending });
         Ok((messages, estimate))
     }

@@ -5129,6 +5129,46 @@ async fn a_later_usage_report_without_prompt_tokens_keeps_the_earlier_count() {
 }
 
 #[tokio::test]
+async fn the_recorded_estimate_describes_the_request_that_was_sent() {
+    let server = server(vec![text_reply("done")]).await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("sent", "local", home.path(), "system")
+        .unwrap();
+    // A run with few rounds left carries a runtime block after the history.
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, "hello").unwrap();
+    let sizes = prompt_sizes(&agent, &mut store).await;
+    let requests = server.mock.requests.lock().unwrap();
+    let sent: Vec<Message> = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            let role = match message["role"].as_str().unwrap() {
+                "system" => Role::System,
+                _ => Role::User,
+            };
+            Message::text(role, message["content"].as_str().unwrap())
+        })
+        .collect();
+    assert!(
+        sent.last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Run budget"),
+        "premise: the request ends with the runtime block"
+    );
+    // Without a report the announced size is the raw estimate: the messages
+    // sent, header and joins included, plus the one token of an empty tool list.
+    assert_eq!(sizes, [builder::agent::estimate_tokens(&sent) + 1]);
+}
+
+#[tokio::test]
 async fn a_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
     let server = server(vec![
         text_reply_with_usage("noted", FIRST_REPORT),
