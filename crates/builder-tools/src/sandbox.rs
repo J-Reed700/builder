@@ -22,6 +22,7 @@
 
 use crate::env;
 use anyhow::{Result, bail, ensure};
+use builder_core::config::SandboxConfig;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -143,18 +144,37 @@ pub enum SandboxMode {
     Unrecognized(String),
 }
 
+/// The one table of spellings an on/off environment variable accepts, read
+/// case-insensitively: `1`, `true`, `yes` and `on` are on; `0`, `false`, `no`
+/// and `off` are off. `None` when `value` is neither.
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// An environment value that says something: not unset and not blank.
+fn set_value(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 impl SandboxMode {
-    /// Parse a `BUILDER_SANDBOX` value, case-insensitively: `1`, `true`, `yes`
-    /// and `on` enable it; `0`, `false`, `no`, `off`, empty or unset disable
-    /// it; anything else is [`Self::Unrecognized`].
-    fn parse(value: Option<&str>) -> Self {
-        let Some(value) = value else {
-            return Self::Disabled;
-        };
-        match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Self::Enabled,
-            "" | "0" | "false" | "no" | "off" => Self::Disabled,
-            _ => Self::Unrecognized(value.trim().to_owned()),
+    /// The mode a `BUILDER_SANDBOX` value and the `[sandbox] enabled` config
+    /// setting ask for. A set variable decides, whichever way it points and
+    /// whatever the config says; a value [`parse_flag`] does not know is
+    /// [`Self::Unrecognized`] rather than a guess. Unset or blank, the config
+    /// decides, and with neither the sandbox is off.
+    fn resolve(env: Option<&str>, configured: Option<bool>) -> Self {
+        match set_value(env) {
+            Some(value) => match parse_flag(value) {
+                Some(true) => Self::Enabled,
+                Some(false) => Self::Disabled,
+                None => Self::Unrecognized(value.to_owned()),
+            },
+            None if configured == Some(true) => Self::Enabled,
+            None => Self::Disabled,
         }
     }
 }
@@ -191,17 +211,33 @@ impl SandboxPolicy {
         }
     }
 
-    /// Construct a policy from process environment variables:
-    /// - `BUILDER_SANDBOX` selects the [`SandboxMode`] (see [`SandboxMode::parse`])
-    /// - `BUILDER_SANDBOX_NETWORK=1|true|yes` permits network access inside the sandbox
-    pub fn from_env() -> Self {
-        let allow_network = std::env::var("BUILDER_SANDBOX_NETWORK")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+    /// The policy the `[sandbox]` config and the process environment ask for:
+    /// - `BUILDER_SANDBOX` over `enabled` selects the [`SandboxMode`]
+    /// - `BUILDER_SANDBOX_NETWORK` over `allow_network` permits network access
+    ///   inside the sandbox; a value that is not a recognized on/off spelling
+    ///   leaves it off
+    ///
+    /// A config that enables the sandbox where none can run is not a policy
+    /// of its own: shell commands are refused exactly as for the variable.
+    pub fn from_config_and_env(config: &SandboxConfig) -> Self {
+        Self::resolve(
+            config,
+            std::env::var("BUILDER_SANDBOX").ok().as_deref(),
+            std::env::var("BUILDER_SANDBOX_NETWORK").ok().as_deref(),
+        )
+    }
+
+    fn resolve(
+        config: &SandboxConfig,
+        sandbox_env: Option<&str>,
+        network_env: Option<&str>,
+    ) -> Self {
+        let allow_network = match set_value(network_env) {
+            Some(value) => parse_flag(value).unwrap_or(false),
+            None => config.allow_network.unwrap_or(false),
+        };
         Self {
-            mode: SandboxMode::parse(std::env::var("BUILDER_SANDBOX").ok().as_deref()),
+            mode: SandboxMode::resolve(sandbox_env, config.enabled),
             allow_network,
             home: home_dir(),
             ..Self::default()
@@ -779,26 +815,95 @@ mod tests {
 
     #[test]
     fn sandbox_setting_is_parsed_strictly() {
+        let mode = |value: Option<&str>| SandboxMode::resolve(value, None);
         for enabled in ["1", "true", "YES", " On ", "TRUE"] {
-            assert_eq!(SandboxMode::parse(Some(enabled)), SandboxMode::Enabled);
+            assert_eq!(mode(Some(enabled)), SandboxMode::Enabled);
         }
         for disabled in ["0", "false", "No", "OFF", "", "  "] {
-            assert_eq!(SandboxMode::parse(Some(disabled)), SandboxMode::Disabled);
+            assert_eq!(mode(Some(disabled)), SandboxMode::Disabled);
         }
-        assert_eq!(SandboxMode::parse(None), SandboxMode::Disabled);
+        assert_eq!(mode(None), SandboxMode::Disabled);
         for other in ["bwrap", "enabled", "strict", "ture"] {
             assert_eq!(
-                SandboxMode::parse(Some(other)),
+                mode(Some(other)),
                 SandboxMode::Unrecognized(other.to_owned())
             );
         }
     }
 
     #[test]
+    fn a_set_variable_decides_and_otherwise_the_config_does() {
+        let config = |enabled, allow_network| SandboxConfig {
+            enabled,
+            allow_network,
+        };
+        let policy = |config: &SandboxConfig, sandbox, network| {
+            let policy = SandboxPolicy::resolve(config, sandbox, network);
+            (policy.mode, policy.allow_network)
+        };
+        let (enabled, disabled) = (SandboxMode::Enabled, SandboxMode::Disabled);
+
+        assert_eq!(
+            policy(&config(None, None), None, None),
+            (disabled.clone(), false)
+        );
+        // The config alone.
+        assert_eq!(
+            policy(&config(Some(true), Some(true)), None, None),
+            (enabled.clone(), true)
+        );
+        assert_eq!(
+            policy(&config(Some(false), Some(false)), None, None),
+            (disabled.clone(), false)
+        );
+        // A blank variable is not a decision.
+        assert_eq!(
+            policy(&config(Some(true), Some(true)), Some("  "), Some("")),
+            (enabled.clone(), true)
+        );
+        // A set variable wins in both directions.
+        assert_eq!(
+            policy(&config(Some(false), Some(false)), Some("1"), Some("yes")),
+            (enabled.clone(), true)
+        );
+        for off in ["0", "false", "no", "off"] {
+            assert_eq!(
+                policy(&config(Some(true), Some(true)), Some(off), Some(off)),
+                (disabled.clone(), false),
+                "{off}"
+            );
+        }
+        // "bwrap" is not a spelling of either variable.
+        assert_eq!(
+            policy(&config(Some(true), None), Some("bwrap"), Some("bwrap")),
+            (SandboxMode::Unrecognized("bwrap".into()), false)
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_config_that_enables_the_sandbox_where_none_can_run_refuses_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::resolve(
+            &SandboxConfig {
+                enabled: Some(true),
+                allow_network: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(policy.mode, SandboxMode::Enabled);
+        let error = wrap_shell_command(dir.path(), "echo hi", &policy)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.to_string().contains("Refusing to run"), "{error:#}");
+    }
+
+    #[test]
     fn an_unrecognized_sandbox_setting_refuses_shell_commands_and_names_the_value() {
         let dir = tempfile::tempdir().unwrap();
         let policy = SandboxPolicy {
-            mode: SandboxMode::parse(Some("strict")),
+            mode: SandboxMode::resolve(Some("strict"), None),
             ..SandboxPolicy::default()
         };
         let error = wrap_shell_command(dir.path(), "echo hi", &policy)

@@ -603,7 +603,13 @@ fn write_hooks(dir: &std::path::Path, source: &str) -> Workspace {
 /// configuration directory to load.
 #[cfg(unix)]
 fn trusted_workspace(dir: &std::path::Path) -> Workspace {
-    Workspace::open(dir, &[dir.to_owned()], &no_user_config()).unwrap()
+    Workspace::open(
+        dir,
+        &[dir.to_owned()],
+        &no_user_config(),
+        &Default::default(),
+    )
+    .unwrap()
 }
 
 #[cfg(unix)]
@@ -731,7 +737,8 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
     assert!(trusted.config_trusted());
     assert!(trusted.notices().is_empty());
 
-    let untrusted = Workspace::open(dir.path(), &[], &no_user_config()).unwrap();
+    let untrusted =
+        Workspace::open(dir.path(), &[], &no_user_config(), &Default::default()).unwrap();
     assert!(!untrusted.config_trusted());
     assert!(untrusted.hooks().is_empty());
     let notices = untrusted.notices();
@@ -789,7 +796,7 @@ async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
     )
     .unwrap();
     std::fs::write(home.path().join("notes.txt"), "super-secret-provider-key").unwrap();
-    let workspace = Workspace::open(home.path(), &[], &config_dir).unwrap();
+    let workspace = Workspace::open(home.path(), &[], &config_dir, &Default::default()).unwrap();
 
     let read = workspace
         .execute(&Action::ReadFile {
@@ -846,7 +853,13 @@ async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit
         "[[pre_tool_use]]\nname = \"user-guard\"\ntools = [\"shell\"]\ncommand = 'exit 1'\n",
     )
     .unwrap();
-    let workspace = Workspace::open(workspace_dir.path(), &[], config_dir.path()).unwrap();
+    let workspace = Workspace::open(
+        workspace_dir.path(),
+        &[],
+        config_dir.path(),
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(
         workspace.config_dir(),
         config_dir.path().canonicalize().unwrap()

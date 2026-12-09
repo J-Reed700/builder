@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use builder::{presentation, ui};
-use builder_core::{config::Profile, store::Store};
+use builder_core::{
+    config::{Profile, SandboxConfig},
+    store::Store,
+};
 use builder_provider::{Endpoint, models::merge_model_catalog};
 use builder_tools::Workspace;
 use std::path::{Path, PathBuf};
@@ -13,6 +16,7 @@ pub(crate) async fn run(
     config_home: &Path,
     workspace: &Path,
     trusted_workspaces: &[PathBuf],
+    sandbox: &SandboxConfig,
     profile_name: &str,
     profile: &Profile,
     provider: &Endpoint,
@@ -32,7 +36,7 @@ pub(crate) async fn run(
             ui::safe(profile_name),
             profile.base_url
         );
-        let workspace = Workspace::open(workspace, trusted_workspaces, config_home)?;
+        let workspace = Workspace::open(workspace, trusted_workspaces, config_home, sandbox)?;
         for notice in workspace.notices() {
             println!("! {}", ui::safe(&notice));
         }

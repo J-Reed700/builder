@@ -189,6 +189,7 @@ async fn app(cli: Cli) -> Result<()> {
             &config_home,
             &cli.workspace,
             &config.trusted_workspaces,
+            &config.sandbox,
             &profile_name,
             &profile,
             &provider,
@@ -243,6 +244,7 @@ async fn app(cli: Cli) -> Result<()> {
             .unwrap_or(&cli.workspace),
         &config.trusted_workspaces,
         &config_home,
+        &config.sandbox,
     )?;
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));

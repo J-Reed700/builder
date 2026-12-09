@@ -6,6 +6,7 @@ use crate::{
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
+use builder_core::config::SandboxConfig;
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -77,7 +78,12 @@ impl Workspace {
     /// `.builder/hooks.toml` is ignored. A caller that was given `--home` has
     /// a resolved directory and must use [`Self::open`] instead.
     pub fn new(root: &Path) -> Result<Self> {
-        Self::open(root, &[], &builder_core::config::location::directory(None)?)
+        Self::open(
+            root,
+            &[],
+            &builder_core::config::location::directory(None)?,
+            &SandboxConfig::default(),
+        )
     }
 
     /// Open a workspace, honoring its `.builder/hooks.toml` only when its
@@ -85,8 +91,14 @@ impl Workspace {
     /// list; see [`crate::trust`]). `config_dir` is Builder's user
     /// configuration directory as resolved once by the application: user
     /// hooks load from it, file tools refuse to touch it, and the sandbox
-    /// hides it.
-    pub fn open(root: &Path, trusted_workspaces: &[PathBuf], config_dir: &Path) -> Result<Self> {
+    /// hides it. `sandbox` is the `[sandbox]` config in effect; the
+    /// `BUILDER_SANDBOX*` variables still win over it.
+    pub fn open(
+        root: &Path,
+        trusted_workspaces: &[PathBuf],
+        config_dir: &Path,
+        sandbox: &SandboxConfig,
+    ) -> Result<Self> {
         let root = root.canonicalize().context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
         let config_dir = config_dir
@@ -100,7 +112,8 @@ impl Workspace {
             recent_mutations: Arc::new(Mutex::new(Vec::new())),
             protected_backups: Arc::new(Mutex::new(HashSet::new())),
             backup_policy: BackupRetentionPolicy::default(),
-            sandbox: SandboxPolicy::from_env().with_config_dir(config_dir.clone()),
+            sandbox: SandboxPolicy::from_config_and_env(sandbox)
+                .with_config_dir(config_dir.clone()),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
             config_trusted,
@@ -114,9 +127,11 @@ impl Workspace {
     /// and its own `.builder` configuration is never honored, so only what
     /// this workspace already enforces applies.
     pub fn child_at(&self, root: &Path) -> Result<Self> {
-        Ok(Self::open(root, &[], &self.config_dir)?
-            .with_hooks(self.hooks.clone())
-            .with_sandbox(self.sandbox.clone()))
+        Ok(
+            Self::open(root, &[], &self.config_dir, &SandboxConfig::default())?
+                .with_hooks(self.hooks.clone())
+                .with_sandbox(self.sandbox.clone()),
+        )
     }
 
     /// Builder's user configuration directory.

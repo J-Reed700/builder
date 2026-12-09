@@ -711,6 +711,7 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
             ws_dir.path(),
             &[ws_dir.path().to_owned()],
             &home.path().join("config"),
+            &Default::default(),
         )
         .unwrap(),
         session: session.clone(),
@@ -818,6 +819,7 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
             ws_dir.path(),
             &[ws_dir.path().to_owned()],
             &home.path().join("config"),
+            &Default::default(),
         )
         .unwrap(),
         session: session.clone(),
