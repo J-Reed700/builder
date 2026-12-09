@@ -162,6 +162,7 @@ async fn app(cli: Cli) -> Result<()> {
             &home,
             &config_home,
             &cli.workspace,
+            &config.trusted_workspaces,
             &profile_name,
             &profile,
             &provider,
@@ -217,12 +218,16 @@ async fn app(cli: Cli) -> Result<()> {
             ModelPick::Cancelled => return Ok(()),
         }
     }
-    let workspace = Workspace::new(
+    let workspace = Workspace::open(
         resume
             .as_ref()
             .map(|s| s.workspace.as_path())
             .unwrap_or(&cli.workspace),
+        &config.trusted_workspaces,
     )?;
+    for notice in workspace.notices() {
+        eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
+    }
     let initial_prompt = match &cli.command {
         Some(Command::Run { prompt, .. })
         | Some(Command::Chat {
@@ -261,18 +266,21 @@ async fn app(cli: Cli) -> Result<()> {
         );
     }
     let max_rounds = cli.max_rounds.map(usize::from);
-    let extensions =
-        match builder::mcp_bridge::ExtensionRuntime::load(Some(&config_home), workspace.root()) {
-            Ok(ext) => Some(ext),
-            Err(error) => {
-                eprintln!(
-                    "  {} extensions unavailable: {}",
-                    style("!").yellow(),
-                    ui::safe(&format!("{error:#}"))
-                );
-                None
-            }
-        };
+    let extensions = match builder::mcp_bridge::ExtensionRuntime::load(
+        Some(&config_home),
+        workspace.root(),
+        workspace.config_trusted(),
+    ) {
+        Ok(ext) => Some(ext),
+        Err(error) => {
+            eprintln!(
+                "  {} extensions unavailable: {}",
+                style("!").yellow(),
+                ui::safe(&format!("{error:#}"))
+            );
+            None
+        }
+    };
     let mut agent = Agent {
         memory: builder::memory::MemoryRuntime::from_config(&config)?,
         extensions: None,

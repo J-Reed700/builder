@@ -875,6 +875,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
             allow_shell_prefixes: vec!["printf".into()],
             allow_tools: vec![],
         },
+        trusted_workspaces: Default::default(),
         default_profile: "local".into(),
         profiles: BTreeMap::from([(
             "local".into(),
@@ -1021,6 +1022,7 @@ sys.exit(proc.wait())
     let config = Config {
         memory: Default::default(),
         permissions: PermissionsConfig::default(),
+        trusted_workspaces: Default::default(),
         default_profile: "local".into(),
         profiles: BTreeMap::from([
             (
@@ -1219,6 +1221,7 @@ sys.exit(proc.wait())
     let config = Config {
         memory: Default::default(),
         permissions: PermissionsConfig::default(),
+        trusted_workspaces: Default::default(),
         default_profile: "local".into(),
         profiles: BTreeMap::from([(
             "local".into(),

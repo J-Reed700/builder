@@ -194,15 +194,20 @@ impl McpConfig {
 
     /// Discover MCP configuration using the default user config directory
     /// (`$XDG_CONFIG_HOME/builder/mcp.json` or `~/.config/builder/mcp.json`,
-    /// skipped if `BUILDER_DISABLE_USER_MCP=1`) merged with
-    /// `<workspace_root>/.builder/mcp.json`.
-    pub fn discover(workspace_root: &Path) -> Result<Self> {
+    /// skipped if `BUILDER_DISABLE_USER_MCP=1`) merged, when
+    /// `trust_workspace` is true, with `<workspace_root>/.builder/mcp.json`.
+    /// The workspace file launches commands, so an untrusted workspace's copy
+    /// is never read (see [`crate::trust`]).
+    pub fn discover(workspace_root: &Path, trust_workspace: bool) -> Result<Self> {
         let user_dir = if std::env::var("BUILDER_DISABLE_USER_MCP").ok().as_deref() == Some("1") {
             None
         } else {
             default_user_config_dir()
         };
-        Self::load_from_paths(user_dir.as_deref(), Some(workspace_root))
+        Self::load_from_paths(
+            user_dir.as_deref(),
+            trust_workspace.then_some(workspace_root),
+        )
     }
 
     /// Iterate over all enabled server entries in deterministic name order.
@@ -736,15 +741,23 @@ impl McpManager {
         }
     }
 
-    /// Discover MCP servers from default user-global + workspace `mcp.json`.
-    pub fn discover(workspace_root: &Path) -> Result<Self> {
-        let config = McpConfig::discover(workspace_root)?;
+    /// Discover MCP servers from default user-global `mcp.json` plus, for a
+    /// trusted workspace only, the workspace's own.
+    pub fn discover(workspace_root: &Path, trust_workspace: bool) -> Result<Self> {
+        let config = McpConfig::discover(workspace_root, trust_workspace)?;
         Ok(Self::new(workspace_root.to_path_buf(), config))
     }
 
-    /// Discover MCP servers from explicit `user_config_dir` + `workspace_root`.
-    pub fn from_paths(user_config_dir: Option<&Path>, workspace_root: &Path) -> Result<Self> {
-        let config = McpConfig::load_from_paths(user_config_dir, Some(workspace_root))?;
+    /// Discover MCP servers from explicit `user_config_dir` plus, for a trusted
+    /// workspace only, `workspace_root`'s own `.builder/mcp.json`. The root is
+    /// the servers' working directory either way.
+    pub fn from_paths(
+        user_config_dir: Option<&Path>,
+        workspace_root: &Path,
+        trust_workspace: bool,
+    ) -> Result<Self> {
+        let config =
+            McpConfig::load_from_paths(user_config_dir, trust_workspace.then_some(workspace_root))?;
         Ok(Self::new(workspace_root.to_path_buf(), config))
     }
 

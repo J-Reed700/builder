@@ -123,6 +123,8 @@ The approval prompt shows the full proposed content, exact replacement, or shell
 
 Shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace. On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
 
+Hooks and MCP servers run commands, so a workspace's own `.builder/hooks.toml` and `.builder/mcp.json` are ignored until you list its canonical path in `trusted_workspaces = ["/path/to/repo"]` in your user `config.toml`; an untrusted workspace that has either file prints a one-line notice at startup and in `builder doctor`. Your user-global `hooks.toml` and `mcp.json` always apply. A hooks file that fails to load blocks every tool call with the reason. `PreToolUse` hooks run for every tool call and receive its raw, unredacted arguments. With `BUILDER_SANDBOX=1`, shell commands run in a Linux `bwrap` sandbox and are refused, never run unsandboxed, when `bwrap` is unavailable.
+
 ## Configuration
 
 Edit `~/.config/builder/config.toml` directly. `$XDG_CONFIG_HOME/builder/config.toml` overrides that default config root. On Windows the default is `%USERPROFILE%\.config\builder\config.toml`. `builder config init` creates a default file if absent and prints its path; the other config commands are optional editing helpers.

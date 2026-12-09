@@ -636,6 +636,7 @@ mod tests {
         let mut config = Config {
             memory: Default::default(),
             permissions: Default::default(),
+            trusted_workspaces: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), base_profile.clone())]),
         };

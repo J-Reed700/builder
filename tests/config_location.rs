@@ -37,6 +37,7 @@ fn default_cli_migrates_config_and_keeps_sessions_in_existing_data_directory() {
     #[cfg(not(target_os = "macos"))]
     let data = user.path().join("data/builder");
     let mut config = Config {
+        trusted_workspaces: Default::default(),
         default_profile: "preserved".into(),
         ..Default::default()
     };

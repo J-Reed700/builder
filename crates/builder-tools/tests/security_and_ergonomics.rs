@@ -595,3 +595,146 @@ async fn failed_edit_hints_do_not_quote_secrets() {
     assert!(!message.contains("sk-ant-api03"), "{message}");
     assert!(message.contains("[REDACTED:ANTHROPIC_KEY]"), "{message}");
 }
+
+#[cfg(unix)]
+fn write_hooks(dir: &std::path::Path, source: &str) -> Workspace {
+    std::fs::create_dir_all(dir.join(".builder")).unwrap();
+    std::fs::write(dir.join(".builder/hooks.toml"), source).unwrap();
+    Workspace::open(dir, &[dir.to_owned()]).unwrap()
+}
+
+#[cfg(unix)]
+const GUARD_SECRETS: &str = r#"
+[[pre_tool_use]]
+name = "guard-secrets"
+path_globs = ["secrets/**"]
+command = 'echo "secrets are off limits" >&2; exit 2'
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_path_globs_match_the_normalized_workspace_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("secrets"), dir.path().join("link")).unwrap();
+    let workspace = write_hooks(dir.path(), GUARD_SECRETS);
+    let canonical_root = workspace.root().to_owned();
+
+    for spelling in [
+        "secrets/a.txt".to_owned(),
+        "./secrets/a.txt".to_owned(),
+        "src/../secrets/a.txt".to_owned(),
+        "secrets/./sub/../a.txt".to_owned(),
+        "link/a.txt".to_owned(),
+        canonical_root.join("secrets/a.txt").display().to_string(),
+    ] {
+        let error = workspace
+            .execute(&Action::WriteFile {
+                path: spelling.clone(),
+                content: "x".into(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Blocked by PreToolUse hook 'guard-secrets'"),
+            "{spelling}: {error}"
+        );
+    }
+    assert!(!dir.path().join("secrets/a.txt").exists());
+    workspace
+        .execute(&Action::WriteFile {
+            path: "./docs/a.txt".into(),
+            content: "x".into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_tool_hooks_gate_read_only_tools_too() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let workspace = write_hooks(
+        dir.path(),
+        r#"
+[[pre_tool_use]]
+name = "no-reads"
+tools = ["read_file", "search", "list_files"]
+command = 'echo "reads are paused" >&2; exit 2'
+"#,
+    );
+    for action in [
+        read("a.txt"),
+        Action::ListFiles { glob: None },
+        Action::Search {
+            query: "hello".into(),
+            glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
+        },
+    ] {
+        let error = workspace.gate(&action).await.unwrap_err().to_string();
+        assert!(error.contains("reads are paused"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_feedback_survives_a_full_size_tool_output() {
+    let dir = tempfile::tempdir().unwrap();
+    // A listing long enough to hit the 32 KiB output cap on its own.
+    for index in 0..900 {
+        std::fs::write(
+            dir.path().join(format!("{index:04}-{}", "n".repeat(50))),
+            "",
+        )
+        .unwrap();
+    }
+    let workspace = write_hooks(
+        dir.path(),
+        r#"
+[[post_tool_use]]
+name = "verdict"
+tools = ["list_files"]
+command = 'echo "VERDICT-MARKER"'
+"#,
+    );
+    let output = workspace
+        .execute(&Action::ListFiles { glob: None })
+        .await
+        .unwrap();
+    assert!(output.len() <= 32 * 1024, "{}", output.len());
+    assert!(
+        output.contains("[output truncated]"),
+        "listing was not full"
+    );
+    assert!(output.contains("[hook:verdict ok]"), "feedback was cut");
+    assert!(output.contains("VERDICT-MARKER"), "feedback was cut");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write_hooks(dir.path(), GUARD_SECRETS);
+    assert!(trusted.config_trusted());
+    assert!(trusted.notices().is_empty());
+
+    let untrusted = Workspace::open(dir.path(), &[]).unwrap();
+    assert!(!untrusted.config_trusted());
+    assert!(untrusted.hooks().is_empty());
+    let notices = untrusted.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(".builder/hooks.toml"), "{notices:?}");
+    assert!(notices[0].contains("trusted_workspaces"), "{notices:?}");
+    untrusted
+        .execute(&Action::WriteFile {
+            path: "secrets/a.txt".into(),
+            content: "x".into(),
+        })
+        .await
+        .unwrap();
+}

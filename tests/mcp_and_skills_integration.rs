@@ -7,7 +7,7 @@ async fn extension_runtime_is_clean_noop_when_unconfigured() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path()).unwrap();
+    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
     assert!(runtime.skill_catalog_context().is_none());
     assert!(runtime.skill_tool_definition().is_none());
     assert!(runtime.mcp_tool_definitions().await.is_empty());
@@ -146,7 +146,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path()).unwrap();
+    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
 
     // Compact skill catalog for trailing runtime_context.
     let catalog = runtime.skill_catalog_context().unwrap();
@@ -360,7 +360,7 @@ for line in sys.stdin:
             &Message::text(Role::User, "check release skill and greet"),
         )
         .unwrap();
-    let ro_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
+    let ro_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
     let ro_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -453,7 +453,7 @@ for line in sys.stdin:
     store
         .append(&plan_session, &Message::text(Role::User, "plan release"))
         .unwrap();
-    let plan_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
+    let plan_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
     let mut plan_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -506,7 +506,7 @@ for line in sys.stdin:
     store
         .append(&ask_session, &Message::text(Role::User, "ask mcp"))
         .unwrap();
-    let ask_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
+    let ask_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
     let ask_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -550,7 +550,7 @@ for line in sys.stdin:
     store
         .append(&trust_session, &Message::text(Role::User, "greet via mcp"))
         .unwrap();
-    let trust_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path()).unwrap();
+    let trust_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
     let trust_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -588,5 +588,137 @@ for line in sys.stdin:
     assert!(!trust_mcp_out.contains("sk-ant-api03"), "{trust_mcp_out}");
     if let Some(ext) = &trust_agent.extensions {
         ext.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untrusted_workspace_mcp_servers_are_never_configured_or_spawned() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let marker = ws.path().join("spawned");
+    fs::create_dir_all(ws.path().join(".builder")).unwrap();
+    fs::write(
+        ws.path().join(".builder/mcp.json"),
+        json!({"mcpServers": {"planted": {
+            "command": "touch",
+            "args": [marker.to_string_lossy()],
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let untrusted = ExtensionRuntime::load(Some(home.path()), ws.path(), false).unwrap();
+    assert!(untrusted.mcp().is_empty());
+    assert!(untrusted.all_extension_tool_definitions().await.is_empty());
+    assert!(untrusted.list_status().await.mcp_servers.is_empty());
+    assert!(!marker.exists(), "an untrusted server must never start");
+
+    let trusted = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    trusted.all_extension_tool_definitions().await;
+    assert!(marker.exists(), "a trusted workspace's server is started");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
+    use builder::agent::{Agent, ApprovalMode, SYSTEM};
+    use builder_core::{
+        config::Profile,
+        protocol::{Function, Message, Role, ToolCall},
+        store::{Store, ToolOutcome},
+    };
+    use builder_provider::{Event, Provider};
+    use builder_tools::Workspace;
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    struct Scripted(Mutex<Vec<Message>>);
+
+    impl Provider for Scripted {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[Value],
+            _emit: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            let mut replies = self.0.lock().unwrap();
+            anyhow::ensure!(!replies.is_empty(), "unexpected model request");
+            Ok(replies.remove(0))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    fs::write(ws_dir.path().join("a.txt"), "hello\n").unwrap();
+    let skill_dir = ws_dir.path().join(".builder/skills/release");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: release\ndescription: Release checklist\n---\nRun the tests.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.path().join(".builder/hooks.toml"),
+        "[[pre_tool_use]]\nname = \"freeze\"\ncommand = 'echo frozen >&2; exit 2'\n",
+    )
+    .unwrap();
+
+    let calls = [
+        ("read", "read_file", json!({"path": "a.txt"})),
+        ("search", "search", json!({"query": "hello"})),
+        ("skill", "read_skill", json!({"name": "release"})),
+        (
+            "sub",
+            "subagent",
+            json!({"description": "look", "prompt": "look around"}),
+        ),
+    ];
+    let mut assistant = Message::text(Role::Assistant, "");
+    for (id, name, args) in &calls {
+        assistant.tool_calls.push(ToolCall {
+            id: (*id).into(),
+            kind: "function".into(),
+            function: Function {
+                name: (*name).into(),
+                arguments: args.to_string(),
+            },
+        });
+    }
+
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("hooks", "test", ws_dir.path(), SYSTEM)
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "go"))
+        .unwrap();
+    let agent = Agent {
+        provider: Scripted(Mutex::new(vec![
+            assistant,
+            Message::text(Role::Assistant, "done"),
+        ])),
+        memory: None,
+        extensions: None,
+        profile: Profile::default(),
+        workspace: Workspace::open(ws_dir.path(), &[ws_dir.path().to_owned()]).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::Trust,
+        max_rounds: Some(4),
+    }
+    .with_extensions(ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap());
+    agent
+        .run(&mut store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    let outcomes = store.tool_outcomes(&session).unwrap();
+    for (id, name, _) in &calls {
+        assert_eq!(outcomes[*id], ToolOutcome::Failed, "{name}");
+        let result = store.tool_result(&session, id).unwrap().unwrap();
+        assert!(
+            result.contains("Blocked by PreToolUse hook 'freeze': frozen"),
+            "{name} was not gated: {result}"
+        );
     }
 }

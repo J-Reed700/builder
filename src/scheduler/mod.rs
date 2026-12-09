@@ -94,7 +94,7 @@ async fn execute(
         profile.supports_chat(),
         "Scheduled profile must support chat"
     );
-    let workspace = Workspace::new(&definition.workspace)?;
+    let workspace = Workspace::open(&definition.workspace, &config.trusted_workspaces)?;
     let mut system = format!(
         "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
         workspace.root().display()
