@@ -6,7 +6,7 @@ use crate::{
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, Secret, SessionRuntimeConfig};
+use builder_core::config::{Profile, Secret, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -100,6 +100,10 @@ pub(super) fn encode(
     }
     if runtime.tools && !tools.is_empty() {
         body["tools"] = json!(tools);
+        // Only with tools: a server rejects a choice among none.
+        if runtime.tool_choice == ToolChoice::None {
+            body["tool_choice"] = json!("none");
+        }
     }
     if options.json_mode {
         body["response_format"] = json!({"type": "json_object"});
@@ -676,6 +680,30 @@ mod tests {
         .unwrap();
         assert_eq!(req_declined.body["stream"], true);
         assert!(req_declined.body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn tool_choice_none_keeps_the_definitions_and_declines_their_use() {
+        let tools = vec![
+            json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}}),
+        ];
+        let options = Options {
+            max_output_tokens: 1024,
+            json_mode: false,
+            suppress_thinking: false,
+            llama_cpp: false,
+        };
+        let messages = [Message::text(Role::User, "hi")];
+        let mut runtime = SessionRuntimeConfig::from(&Profile::default());
+        let auto = encode(&runtime, &messages, &tools, &options).unwrap().body;
+        assert!(auto.get("tool_choice").is_none());
+        runtime.tool_choice = ToolChoice::None;
+        let none = encode(&runtime, &messages, &tools, &options).unwrap().body;
+        assert_eq!(none["tool_choice"], "none");
+        assert_eq!(none["tools"], auto["tools"], "the cached prefix is kept");
+        // A choice among no tools is a request error on strict servers.
+        let bare = encode(&runtime, &messages, &[], &options).unwrap().body;
+        assert!(bare.get("tool_choice").is_none() && bare.get("tools").is_none());
     }
 
     #[test]
