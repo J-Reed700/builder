@@ -12,6 +12,13 @@ pub(crate) struct Failure {
     pub(crate) retry_after: Option<u64>,
     pub(crate) output_limit: bool,
 }
+/// Whether an HTTP status, or the same number inside a streamed error, is
+/// worth another attempt: timeouts, rate limits, and server-side failures.
+pub(crate) fn retryable_status(status: u16) -> bool {
+    // 529: Anthropic overloaded.
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
 impl Failure {
     /// A complete response that failed durable validation. Missing answers and
     /// malformed tool-call JSON are retryable so a single stray token does not
@@ -43,8 +50,7 @@ impl Failure {
         };
         Self {
             reason,
-            // 529: Anthropic overloaded.
-            retry: matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529),
+            retry: retryable_status(status.as_u16()),
             retry_after,
             output_limit: false,
         }

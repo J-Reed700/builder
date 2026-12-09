@@ -5,7 +5,12 @@
 mod anthropic;
 mod openai;
 
-use crate::{Event, SseDecoder, failure::Failure, reply::Reply, sse::TruncatedUtf8};
+use crate::{
+    Event, SseDecoder,
+    failure::{Failure, retryable_status},
+    reply::Reply,
+    sse::TruncatedUtf8,
+};
 use anyhow::Result;
 use builder_core::config::{Api, Profile, SessionRuntimeConfig};
 use builder_core::protocol::Message;
@@ -188,6 +193,43 @@ async fn read_json(response: reqwest::Response) -> std::result::Result<Value, Fa
         .map_err(|_| Failure::transient("Endpoint returned incomplete or invalid JSON"))
 }
 
+/// Classify the `error` object of an in-stream error event, for every
+/// protocol: `source` names who sent it ("Claude", "Endpoint").
+///
+/// Only server, overload, and rate-limit errors are worth another attempt;
+/// anything else (invalid request, quota, auth, unknown) would fail the same
+/// way again. The kind comes from `type`, `code`, or both, which servers send
+/// as a string (`overloaded_error`, `rate_limit_exceeded`), an HTTP-style
+/// number (`503`), or a numeric string (`"503"`).
+pub(crate) fn in_stream_error(source: &str, error: &Value) -> Failure {
+    const TRANSIENT_KINDS: [&str; 4] = ["server_error", "api_error", "overloaded", "rate_limit"];
+    let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default();
+    let (kind, code) = (text("type"), text("code"));
+    let status = error.get("code").and_then(|code| {
+        code.as_u64()
+            .or_else(|| code.as_str().and_then(|s| s.parse().ok()))
+    });
+    let transient = [kind, code]
+        .iter()
+        .any(|label| TRANSIENT_KINDS.iter().any(|marker| label.contains(marker)))
+        || status
+            .and_then(|status| u16::try_from(status).ok())
+            .is_some_and(retryable_status);
+    let label = [kind, code]
+        .into_iter()
+        .find(|label| !label.is_empty())
+        .map_or_else(
+            || status.map_or_else(|| "error".to_owned(), |status| status.to_string()),
+            str::to_owned,
+        );
+    let reason = format!("{source} returned an in-stream {label}");
+    if transient {
+        Failure::transient(reason)
+    } else {
+        Failure::permanent(reason)
+    }
+}
+
 /// Mark a header value sensitive so it never appears in debug output.
 fn sensitive(value: &str, what: &str) -> Result<reqwest::header::HeaderValue> {
     let mut value = reqwest::header::HeaderValue::from_str(value)
@@ -199,6 +241,7 @@ fn sensitive(value: &str, what: &str) -> Result<reqwest::header::HeaderValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     async fn decode(protocol: Protocol, body: &[u8]) -> std::result::Result<Reply, Failure> {
         let response = reqwest::Response::from(http::Response::new(body.to_vec()));
@@ -237,6 +280,52 @@ mod tests {
             let failure = decode(protocol, &body).await.unwrap_err();
             assert!(failure.retry, "{protocol:?}: {}", failure.reason);
             assert!(failure.reason.contains("mid-event"), "{}", failure.reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_stream_errors_are_transient_only_for_server_overload_and_rate_errors() {
+        // (error object, whether another attempt may succeed), sent through
+        // both protocols' stream decoders.
+        let cases = [
+            (json!({"type": "server_error", "message": "boom"}), true),
+            (json!({"type": "overloaded_error"}), true),
+            (json!({"type": "rate_limit_error"}), true),
+            (json!({"type": "api_error"}), true),
+            (json!({"code": "rate_limit_exceeded"}), true),
+            (json!({"code": 503, "type": "unavailable_error"}), true),
+            (json!({"code": 429}), true),
+            (json!({"code": "503"}), true),
+            (json!({"code": "429", "type": "x"}), true),
+            (
+                json!({"type": "invalid_request_error", "code": "context_length_exceeded"}),
+                false,
+            ),
+            (json!({"type": "authentication_error"}), false),
+            (
+                json!({"type": "insufficient_quota", "code": "insufficient_quota"}),
+                false,
+            ),
+            (json!({"code": 401, "message": "bad key"}), false),
+            (json!({"code": "401"}), false),
+            (json!({"code": 400}), false),
+            (json!({"code": "soon"}), false),
+            (json!({}), false),
+            (json!("something went wrong"), false),
+        ];
+        for (error, retry) in cases {
+            for (protocol, event) in [
+                (Protocol::OpenAi, json!({"error": error})),
+                (ANTHROPIC, json!({"type": "error", "error": error})),
+            ] {
+                let body = format!("data: {event}\n\n");
+                let failure = decode(protocol, body.as_bytes()).await.unwrap_err();
+                assert_eq!(
+                    failure.retry, retry,
+                    "{protocol:?} {error}: {}",
+                    failure.reason
+                );
+            }
         }
     }
 
