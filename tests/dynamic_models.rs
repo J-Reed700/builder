@@ -574,7 +574,12 @@ async fn interactive_model_and_set_overrides_never_mutate_config_toml() {
     );
 
     // /status displays active model override, llama-gate info, and timeout tip.
-    let collapsed = output.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A long field wraps onto a row whose empty label is still styled, so
+    // strip the styling before joining wrapped rows.
+    let collapsed = console::strip_ansi_codes(&output)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         collapsed
             .contains("local · qwen4-35b-a3b-ud-q6_k_xl (override; config: qwen3.8-flash-next)"),
