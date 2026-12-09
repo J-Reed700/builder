@@ -13,6 +13,7 @@ pub mod env;
 pub mod git_history;
 pub mod hooks;
 pub mod mcp;
+pub mod permission_rules;
 pub mod redact;
 pub mod research;
 pub mod sandbox;
