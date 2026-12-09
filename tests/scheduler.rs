@@ -213,6 +213,39 @@ async fn runner_uses_saved_profile_workspace_instruction_and_fresh_sessions() {
     server.abort();
 }
 #[tokio::test]
+async fn the_saved_instruction_is_marked_so_it_never_becomes_a_correction() {
+    let (home, _, server) = fixture(vec![]).await;
+    let mut definition = definition(home.path());
+    definition.prompt = "Always run cargo fmt before finishing the task".into();
+    let mut store = Store::open(home.path()).unwrap();
+    let schedule = store
+        .schedule_create(&definition, builder::scheduler::now())
+        .unwrap();
+    store
+        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .unwrap();
+    serve_once(home.path()).await.unwrap();
+    let runs = store.schedule_runs(&schedule.id, 10).unwrap();
+    let session = runs[0].session_id.as_deref().unwrap();
+    let instruction = store
+        .messages(session)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == builder_core::protocol::Role::User)
+        .and_then(|m| m.content)
+        .unwrap();
+    assert_eq!(
+        instruction,
+        format!(
+            "{}{}",
+            builder_core::markers::SCHEDULED_PROMPT_HEADER,
+            definition.prompt
+        )
+    );
+    assert!(builder_core::markers::is_runtime_synthesized(&instruction));
+    server.abort();
+}
+#[tokio::test]
 async fn unattended_readonly_never_executes_mutation_and_pauses_blocked_job() {
     let reply = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"write1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"should-not-exist.txt\",\"content\":\"bad\"}"}}]},"finish_reason":"tool_calls"}]});
     let (home, _, server) = fixture(vec![reply]).await;

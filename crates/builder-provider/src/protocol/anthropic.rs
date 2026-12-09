@@ -113,7 +113,8 @@ fn text_block(text: &str) -> Value {
 fn is_ephemeral_runtime_block(block: &Value) -> bool {
     block["type"] == "text"
         && block["text"].as_str().is_some_and(|text| {
-            text.starts_with("[Builder runtime ") || text.starts_with("<system>\n")
+            text.starts_with(builder_core::markers::RUNTIME_PREFIX)
+                || text.starts_with("<system>\n")
         })
 }
 
@@ -589,6 +590,20 @@ mod tests {
                 arguments: args.into(),
             },
         }
+    }
+
+    #[test]
+    fn every_runtime_authored_text_block_is_ephemeral() {
+        for text in [
+            "[Builder runtime context, not a user request] notes",
+            "[Builder runtime continuation, not a new user request] go on",
+            // The subagent's conclusion request has a comma after "runtime".
+            "[Builder runtime, not a new request] Stop investigating",
+            "<system>\nlate note",
+        ] {
+            assert!(is_ephemeral_runtime_block(&text_block(text)), "{text}");
+        }
+        assert!(!is_ephemeral_runtime_block(&text_block("run the builder")));
     }
 
     #[test]

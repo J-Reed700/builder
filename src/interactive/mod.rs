@@ -380,7 +380,8 @@ pub(crate) async fn run(
                 {
                     Ok(content) => {
                         let text = format!(
-                            "Attached file: {path}\n\n{content}\n\nPlease acknowledge this file; I will send my task next."
+                            "{}{path}\n\n{content}\n\nPlease acknowledge this file; I will send my task next.",
+                            builder_core::markers::ATTACHMENT_HEADER
                         );
                         match agent.submit(store, &text) {
                             Ok(()) => {
