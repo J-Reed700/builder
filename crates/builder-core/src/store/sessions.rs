@@ -35,6 +35,21 @@ pub(super) fn insert_session(
     Ok(id)
 }
 
+/// Replace the saved overrides of a session inside `tx`; none saved means the
+/// row is removed.
+fn write_overrides(tx: &Transaction<'_>, id: &str, overrides: &ProfileOverrides) -> Result<()> {
+    if overrides.is_empty() {
+        tx.execute("DELETE FROM session_overrides WHERE session_id=?1", [id])?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET overrides=excluded.overrides, updated_at=excluded.updated_at",
+            params![id, serde_json::to_string(overrides)?, now()],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn create(
         &mut self,
@@ -95,19 +110,37 @@ impl Store {
     }
 
     /// Persist dynamic `/model` and `/set` runtime overrides for a session so
-    /// `builder resume` restores the exact model and overrides.
+    /// `builder resume` restores the exact model and overrides. Only the
+    /// session's own overrides are saved (see [`ProfileOverrides`]).
     pub fn save_session_overrides(&mut self, id: &str, overrides: &ProfileOverrides) -> Result<()> {
         let tx = self.journal_transaction()?;
-        if overrides.is_empty() {
-            tx.execute("DELETE FROM session_overrides WHERE session_id=?1", [id])?;
-        } else {
-            let encoded = serde_json::to_string(overrides)?;
-            tx.execute(
-                "INSERT INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET overrides=excluded.overrides, updated_at=excluded.updated_at",
-                params![id, encoded, now()],
-            )?;
-        }
+        write_overrides(&tx, id, overrides)?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Move a session to `profile` and save the overrides that belong to it, as
+    /// one change: `builder resume` finds either the old profile with its old
+    /// overrides or the new profile with the new ones, never one profile with
+    /// the other's overrides.
+    pub fn save_session_profile(
+        &mut self,
+        id: &str,
+        profile: &str,
+        overrides: &ProfileOverrides,
+    ) -> Result<()> {
+        ensure!(
+            !profile.trim().is_empty(),
+            "Session profile cannot be empty"
+        );
+        let tx = self.journal_transaction()?;
+        let updated = tx.execute(
+            "UPDATE sessions SET profile=?1 WHERE id=?2",
+            params![profile, id],
+        )?;
+        ensure!(updated == 1, "Unknown session '{id}'");
+        write_overrides(&tx, id, overrides)?;
         touch(&tx, id)?;
         tx.commit()?;
         Ok(())

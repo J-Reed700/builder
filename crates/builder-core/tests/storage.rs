@@ -841,6 +841,71 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
 }
 
 #[test]
+fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("moving", "local", home.path(), "system")
+        .unwrap();
+    let mut overrides = builder_core::config::ProfileOverrides::default();
+    overrides.set_model("cloud-model").unwrap();
+    store
+        .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
+        .unwrap();
+
+    store
+        .save_session_profile(&session, "cloud", &overrides)
+        .unwrap();
+    let saved = store.session(&session).unwrap();
+    assert_eq!(saved.profile, "cloud");
+    let base = builder_core::config::Profile::default();
+    assert_eq!(
+        store.session_overrides(&session, &base).unwrap().0,
+        overrides
+    );
+    // No overrides for the new profile removes the old profile's row.
+    store
+        .save_session_profile(
+            &session,
+            "local",
+            &builder_core::config::ProfileOverrides::default(),
+        )
+        .unwrap();
+    assert_eq!(store.session(&session).unwrap().profile, "local");
+    assert!(
+        store
+            .session_overrides(&session, &base)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    // If the overrides cannot be written, the profile does not move either.
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE session_overrides").unwrap();
+    drop(conn);
+    assert!(
+        store
+            .save_session_profile(&session, "cloud", &overrides)
+            .is_err()
+    );
+    assert_eq!(store.session(&session).unwrap().profile, "local");
+
+    let error = store
+        .save_session_profile("no-such-session", "cloud", &overrides)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Unknown session"),
+        "{error:#}"
+    );
+    assert!(
+        store
+            .save_session_profile(&session, "  ", &overrides)
+            .is_err()
+    );
+}
+
+#[test]
 fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
     use builder_core::store::TurnFileCheckpointInput;
 
