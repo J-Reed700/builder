@@ -1,0 +1,273 @@
+//! What a profile knows about one model it serves: tuned settings
+//! ([`ModelSettings`], under `[profiles.<name>.models."<id>"]`) and what the
+//! model costs ([`ModelPricing`]).
+use super::{CompletionOptions, Profile, ReasoningHistory, validate_extra_body_key};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Token prices in USD per million tokens.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    /// Price of prompt tokens served from the provider's cache. Cached tokens
+    /// cost the plain input price when this is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_million: Option<f64>,
+}
+
+impl ModelPricing {
+    pub fn validate(&self) -> Result<()> {
+        for (value, field) in [
+            (Some(self.input_per_million), "pricing.input_per_million"),
+            (Some(self.output_per_million), "pricing.output_per_million"),
+            (
+                self.cache_read_per_million,
+                "pricing.cache_read_per_million",
+            ),
+            (
+                self.cache_write_per_million,
+                "pricing.cache_write_per_million",
+            ),
+        ] {
+            ensure!(
+                value.is_none_or(|v| v.is_finite() && v >= 0.0),
+                "{field} must be finite and non-negative"
+            );
+        }
+        Ok(())
+    }
+
+    /// The cost in USD of a request that sent `prompt` tokens (of which
+    /// `cached` were read from the provider's cache) and received `output`.
+    pub fn cost_usd(&self, prompt: u64, cached: u64, output: u64) -> f64 {
+        let cached = cached.min(prompt);
+        let cache_rate = self
+            .cache_read_per_million
+            .unwrap_or(self.input_per_million);
+        ((prompt - cached) as f64 * self.input_per_million
+            + cached as f64 * cache_rate
+            + output as f64 * self.output_per_million)
+            / 1_000_000.0
+    }
+}
+
+/// Settings tuned to one model, applied over its profile whenever that model
+/// is selected (see [`Profile::effective_for_model`]). Every field is
+/// optional: what is unset keeps the profile's value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_history: Option<ReasoningHistory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    #[serde(skip_serializing_if = "CompletionOptions::is_empty")]
+    pub completion: CompletionOptions,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
+}
+
+impl ModelSettings {
+    /// Check what this entry says on its own. Whether its window and output
+    /// budget fit together once laid over the profile is checked by
+    /// [`Profile::validate`], which sees both.
+    pub fn validate(&self, model: &str) -> Result<()> {
+        ensure!(
+            self.context_tokens != Some(0),
+            "models.\"{model}\".context_tokens must be positive"
+        );
+        ensure!(
+            self.max_output_tokens != Some(0),
+            "models.\"{model}\".max_output_tokens must be positive"
+        );
+        self.completion.validate()?;
+        self.extra_body
+            .keys()
+            .try_for_each(|key| validate_extra_body_key(key))?;
+        if let Some(pricing) = &self.pricing {
+            pricing.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Put every setting this entry makes onto `profile`.
+    pub(super) fn apply_to(&self, profile: &mut Profile) {
+        if let Some(value) = self.context_tokens {
+            profile.context_tokens = value;
+        }
+        if let Some(value) = self.max_output_tokens {
+            profile.max_output_tokens = value;
+        }
+        if let Some(value) = self.reasoning_history {
+            profile.reasoning_history = value;
+        }
+        if let Some(value) = self.stream {
+            profile.stream = value;
+        }
+        if let Some(value) = self.tools {
+            profile.tools = value;
+        }
+        profile.completion.merge_from(&self.completion);
+        profile.extra_body.extend(self.extra_body.clone());
+        if let Some(pricing) = &self.pricing {
+            profile.pricing = Some(pricing.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(source: &str) -> Profile {
+        toml::from_str(source).expect("profile parses")
+    }
+
+    #[test]
+    fn a_model_entry_overlays_the_profile_and_leaves_the_rest_alone() {
+        let profile = profile(
+            r#"
+model = "big"
+context_tokens = 65536
+max_output_tokens = 8192
+stream = true
+[completion]
+temperature = 0.7
+top_p = 0.9
+[extra_body]
+keep = 1
+[models."small"]
+context_tokens = 16384
+max_output_tokens = 2048
+stream = false
+reasoning_history = "send"
+[models."small".completion]
+temperature = 0.1
+[models."small".extra_body]
+added = true
+[models."small".pricing]
+input_per_million = 0.4
+output_per_million = 1.6
+"#,
+        );
+        let small = profile.effective_for_model("small");
+        assert_eq!(small.model, "small");
+        assert_eq!(
+            (small.context_tokens, small.max_output_tokens),
+            (16384, 2048)
+        );
+        assert!(!small.stream);
+        assert_eq!(small.reasoning_history, ReasoningHistory::Send);
+        // A sampling value the entry sets is replaced; one it leaves is kept.
+        assert_eq!(small.completion.temperature, Some(0.1));
+        assert_eq!(small.completion.top_p, Some(0.9));
+        assert_eq!(small.extra_body.len(), 2);
+        assert_eq!(small.pricing.as_ref().unwrap().input_per_million, 0.4);
+        small.validate().unwrap();
+
+        // A model with no entry gets the profile's own settings, renamed.
+        let other = profile.effective_for_model("unlisted");
+        assert_eq!(other.model, "unlisted");
+        assert_eq!(other.context_tokens, 65536);
+        assert!(other.pricing.is_none());
+        // The profile is not changed by asking.
+        assert_eq!(profile.context_tokens, 65536);
+        assert_eq!(profile.model, "big");
+    }
+
+    #[test]
+    fn a_model_entry_whose_budget_does_not_fit_the_profile_is_rejected() {
+        // Valid alone, invalid once laid over a 65536-token profile.
+        let mut profile = Profile::default();
+        profile.models.insert(
+            "wide".into(),
+            ModelSettings {
+                max_output_tokens: Some(65_000),
+                ..ModelSettings::default()
+            },
+        );
+        let message = format!("{:#}", profile.validate().unwrap_err());
+        assert!(
+            message.contains("models.\"wide\"") && message.contains("Context budget"),
+            "{message}"
+        );
+        profile.models.get_mut("wide").unwrap().context_tokens = Some(200_000);
+        profile.validate().unwrap();
+    }
+
+    #[test]
+    fn a_model_entry_rejects_unknown_keys_and_invalid_values() {
+        assert!(toml::from_str::<Profile>("[models.\"m\"]\nbase_url = \"http://x/v1\"\n").is_err());
+        for bad in [
+            ModelSettings {
+                context_tokens: Some(0),
+                ..ModelSettings::default()
+            },
+            ModelSettings {
+                completion: CompletionOptions {
+                    top_p: Some(1.5),
+                    ..CompletionOptions::default()
+                },
+                ..ModelSettings::default()
+            },
+            ModelSettings {
+                extra_body: BTreeMap::from([("messages".into(), serde_json::json!([]))]),
+                ..ModelSettings::default()
+            },
+            ModelSettings {
+                pricing: Some(ModelPricing {
+                    input_per_million: -1.0,
+                    ..ModelPricing::default()
+                }),
+                ..ModelSettings::default()
+            },
+        ] {
+            assert!(bad.validate("m").is_err(), "{bad:?}");
+        }
+        let mut profile = Profile::default();
+        profile.models.insert(" ".into(), ModelSettings::default());
+        assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn pricing_costs_cached_prompt_tokens_at_the_cache_rate() {
+        let pricing = ModelPricing {
+            input_per_million: 2.0,
+            output_per_million: 8.0,
+            cache_read_per_million: Some(0.5),
+            cache_write_per_million: None,
+        };
+        // 600k uncached at $2 + 400k cached at $0.5 + 250k out at $8.
+        let usd = pricing.cost_usd(1_000_000, 400_000, 250_000);
+        assert!((usd - 3.4).abs() < 1e-9, "{usd}");
+        // Without a cache price cached tokens cost the input price.
+        let plain = ModelPricing {
+            cache_read_per_million: None,
+            ..pricing.clone()
+        };
+        assert!((plain.cost_usd(1_000_000, 400_000, 0) - 2.0).abs() < 1e-9);
+        // A cached count above the prompt cannot make the cost negative.
+        assert!(pricing.cost_usd(100, 5_000, 0) >= 0.0);
+        pricing.validate().unwrap();
+        for bad in [f64::NAN, f64::INFINITY, -0.01] {
+            let invalid = ModelPricing {
+                output_per_million: bad,
+                ..pricing.clone()
+            };
+            assert!(invalid.validate().is_err(), "{bad}");
+        }
+    }
+}

@@ -2412,6 +2412,7 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
             trusted_workspaces: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), server.profile.clone())]),
+            ..Default::default()
         }
         .save(home.path())
         .unwrap();
@@ -5208,6 +5209,7 @@ async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allow
         }),
         reviewer: None,
         escalate_on_stall: false,
+        ..Default::default()
     };
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();

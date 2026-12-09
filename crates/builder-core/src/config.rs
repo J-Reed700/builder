@@ -1,16 +1,21 @@
 pub mod import;
 pub mod location;
+mod model_settings;
 pub mod overrides;
 pub mod pipeline;
+mod validate;
+pub use model_settings::{ModelPricing, ModelSettings};
 pub use overrides::{
     OverrideAction, ProfileOverrides, describe_profile_setting, displayed_keys, supported_keys,
 };
 pub use pipeline::PipelineSettings;
+pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
 pub use secret::Secret;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::Write;
 use std::{
     collections::BTreeMap,
@@ -34,8 +39,24 @@ pub struct Profile {
     /// (`planner` → single swap → `implementer`, plus optional cloud `reviewer`).
     #[serde(default, skip_serializing_if = "RoleRouting::is_empty")]
     pub routing: RoleRouting,
+    /// Profiles (and models) to move to, in order, when this one keeps failing
+    /// transiently. Read only from the user's own config.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<RoleTarget>,
     pub completion: CompletionOptions,
     pub extra_body: BTreeMap<String, serde_json::Value>,
+    /// Per-model tuning, keyed by model id and applied over the profile
+    /// whenever that model is selected. See [`Profile::effective_for_model`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelSettings>,
+    /// What this profile's model costs, per million tokens. Without it no
+    /// cost is known, so [`Profile::max_cost_usd`] cannot be enforced; see
+    /// [`Profile::check_cost_cap`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
+    /// A cap in USD on what one session may spend through this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     pub stream: bool,
     /// Ask streamed OpenAI-compatible responses to include token usage
     /// (`stream_options.include_usage`), which calibrates the context budget.
@@ -69,8 +90,12 @@ impl Default for Profile {
             headers: BTreeMap::new(),
             roles: vec![ModelRole::Chat],
             routing: RoleRouting::default(),
+            fallback: Vec::new(),
             completion: CompletionOptions::default(),
             extra_body: BTreeMap::new(),
+            models: BTreeMap::new(),
+            pricing: None,
+            max_cost_usd: None,
             stream: true,
             stream_usage: true,
             tools: true,
@@ -159,6 +184,32 @@ impl RoleTarget {
         self.profile.is_none() && self.model.is_none()
     }
 
+    /// Read the text form [`fmt::Display`] writes: `model`, `profile/model`
+    /// or `profile/` (that profile's own model). Only the first `/` splits, so
+    /// `profile/vendor/model` keeps its model id whole.
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        ensure!(!text.is_empty(), "A target cannot be empty");
+        let target = match text.split_once('/') {
+            Some((profile, model)) => {
+                let (profile, model) = (profile.trim(), model.trim());
+                ensure!(
+                    !profile.is_empty(),
+                    "The profile before '/' in a target cannot be empty"
+                );
+                Self {
+                    profile: Some(profile.to_owned()),
+                    model: (!model.is_empty()).then(|| model.to_owned()),
+                }
+            }
+            None => Self {
+                profile: None,
+                model: Some(text.to_owned()),
+            },
+        };
+        Ok(target)
+    }
+
     pub fn validate(&self, role_name: &str) -> Result<()> {
         ensure!(
             !self.is_empty(),
@@ -180,6 +231,17 @@ impl RoleTarget {
     }
 }
 
+impl fmt::Display for RoleTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.profile, &self.model) {
+            (Some(profile), Some(model)) => write!(f, "{profile}/{model}"),
+            (Some(profile), None) => write!(f, "{profile}/"),
+            (None, Some(model)) => f.write_str(model),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
 /// Optional swap-minimizing macro-phase routing configuration for a [`Profile`].
 ///
 /// Existing configs without `[profiles.<name>.routing]` default to empty and
@@ -193,6 +255,11 @@ pub struct RoleRouting {
     pub implementer: Option<RoleTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<RoleTarget>,
+    /// Where utility calls (compaction, memory extraction, titles) go. Unlike
+    /// the three roles above this is not a phase of the run: routing never
+    /// moves the session to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub small: Option<RoleTarget>,
     /// Automatically escalate to `reviewer` (typically a cloud profile, which
     /// leaves the local model loaded) when repeated stall recovery triggers.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -204,9 +271,11 @@ impl RoleRouting {
         self.planner.is_none()
             && self.implementer.is_none()
             && self.reviewer.is_none()
+            && self.small.is_none()
             && !self.escalate_on_stall
     }
 
+    /// Whether any macro phase is routed. `small` is not a phase.
     pub fn is_configured(&self) -> bool {
         self.planner.is_some() || self.implementer.is_some() || self.reviewer.is_some()
     }
@@ -217,6 +286,7 @@ impl RoleRouting {
             ("planner", &self.planner),
             ("implementer", &self.implementer),
             ("reviewer", &self.reviewer),
+            ("small", &self.small),
         ]
         .into_iter()
         .filter_map(|(role, target)| target.as_ref().map(|target| (role, target)))
@@ -228,10 +298,13 @@ impl RoleRouting {
     }
 }
 
-/// Config-level tool and shell command prefix allowlists.
+/// The `[permissions]` table: tool names and shell command prefixes the user
+/// has decided about in advance.
 ///
-/// Never overrides `ApprovalMode::ReadOnly`; only auto-approves matching
-/// actions when interactive confirmation (`ApprovalMode::Ask`) would prompt.
+/// `deny` is refused and `ask` is always put to the user; `allow` only
+/// auto-approves what interactive confirmation would otherwise prompt for, and
+/// never overrides `ApprovalMode::ReadOnly`. This is the data and its
+/// validation; the decision that reads it is made where tools execute.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionsConfig {
@@ -241,11 +314,76 @@ pub struct PermissionsConfig {
     /// Canonical tool names allowed without prompting (e.g. `["edit_file", "write_file"]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_tools: Vec<String>,
+    /// Tool names that are refused whatever the approval mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    /// Shell command prefixes that are refused whatever the approval mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny_shell_prefixes: Vec<String>,
+    /// Tool names that are always put to the user, even in trust mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ask_tools: Vec<String>,
+    /// Shell command prefixes that are always put to the user, even in trust mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ask_shell_prefixes: Vec<String>,
 }
 
 impl PermissionsConfig {
+    /// Every list with its `permissions.*` key, in the order they are documented.
+    fn lists(&self) -> [(&'static str, &Vec<String>); 6] {
+        [
+            ("permissions.deny_tools", &self.deny_tools),
+            ("permissions.deny_shell_prefixes", &self.deny_shell_prefixes),
+            ("permissions.ask_tools", &self.ask_tools),
+            ("permissions.ask_shell_prefixes", &self.ask_shell_prefixes),
+            ("permissions.allow_tools", &self.allow_tools),
+            (
+                "permissions.allow_shell_prefixes",
+                &self.allow_shell_prefixes,
+            ),
+        ]
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.allow_shell_prefixes.is_empty() && self.allow_tools.is_empty()
+        self.lists().iter().all(|(_, list)| list.is_empty())
+    }
+
+    /// A blank entry would match every command (an allow of it approves all of
+    /// them, a deny refuses all of them), and an entry with a line break can
+    /// never match one command line, so both are errors rather than rules.
+    pub fn validate(&self) -> Result<()> {
+        for (key, list) in self.lists() {
+            for entry in list {
+                ensure!(
+                    !entry.trim().is_empty(),
+                    "{key} has a blank entry, which would match everything"
+                );
+                ensure!(
+                    !entry.contains(['\n', '\r']),
+                    "{key} entry {entry:?} contains a line break"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `[sandbox]` table: whether shell commands run in the OS sandbox and
+/// whether that sandbox may use the network. Unset leaves the default (off,
+/// no network); the `BUILDER_SANDBOX` and `BUILDER_SANDBOX_NETWORK`
+/// environment variables, when set, win over it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_network: Option<bool>,
+}
+
+impl SandboxConfig {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.allow_network.is_none()
     }
 }
 
@@ -260,6 +398,42 @@ pub struct CompletionOptions {
     pub frequency_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
+}
+
+impl CompletionOptions {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Take every setting `other` makes, keeping the rest of `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.temperature = other.temperature.or(self.temperature);
+        self.top_p = other.top_p.or(self.top_p);
+        self.top_k = other.top_k.or(self.top_k);
+        self.min_p = other.min_p.or(self.min_p);
+        self.presence_penalty = other.presence_penalty.or(self.presence_penalty);
+        self.frequency_penalty = other.frequency_penalty.or(self.frequency_penalty);
+        if !other.stop.is_empty() {
+            self.stop.clone_from(&other.stop);
+        }
+    }
+
+    /// Each sampling value must be finite and inside the range servers accept.
+    pub fn validate(&self) -> Result<()> {
+        for (value, min, max, name) in [
+            (self.temperature, 0.0, 2.0, "temperature"),
+            (self.top_p, 0.0, 1.0, "top_p"),
+            (self.min_p, 0.0, 1.0, "min_p"),
+            (self.presence_penalty, -2.0, 2.0, "presence_penalty"),
+            (self.frequency_penalty, -2.0, 2.0, "frequency_penalty"),
+        ] {
+            ensure!(
+                value.is_none_or(|v| v.is_finite() && (min..=max).contains(&v)),
+                "Invalid {name} range"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Whether a request lets the model call the tools it is sent. `None` keeps
@@ -345,11 +519,7 @@ impl Profile {
             (1..=20).contains(&self.max_attempts),
             "max_attempts must be between 1 and 20"
         );
-        ensure!(
-            self.max_output_tokens > 0
-                && self.context_tokens.saturating_sub(self.max_output_tokens) > 1024,
-            "Context budget must exceed output budget by more than 1024 tokens"
-        );
+        self.validate_budget()?;
         ensure!(
             (50..=90).contains(&self.compact_at_percent),
             "compact_at_percent must be between 50 and 90"
@@ -368,49 +538,15 @@ impl Profile {
             !self.roles.is_empty(),
             "A model must have at least one role"
         );
-        for (value, min, max, name) in [
-            (self.completion.temperature, 0.0, 2.0, "temperature"),
-            (self.completion.top_p, 0.0, 1.0, "top_p"),
-            (self.completion.min_p, 0.0, 1.0, "min_p"),
-            (
-                self.completion.presence_penalty,
-                -2.0,
-                2.0,
-                "presence_penalty",
-            ),
-            (
-                self.completion.frequency_penalty,
-                -2.0,
-                2.0,
-                "frequency_penalty",
-            ),
-        ] {
-            ensure!(
-                value.is_none_or(|v| v.is_finite() && (min..=max).contains(&v)),
-                "Invalid {name} range"
-            );
-        }
+        self.completion.validate()?;
         let mut header_names = std::collections::BTreeSet::new();
-        for (name, value) in &self.headers {
+        for name in self.headers.keys() {
             ensure!(
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
-                "Invalid custom header name"
-            );
-            let lower = name.to_ascii_lowercase();
-            ensure!(
-                header_names.insert(lower.clone()),
+                header_names.insert(validate_header_name(name)?),
                 "Duplicate custom header (names are case-insensitive)"
             );
-            ensure!(
-                !matches!(
-                    lower.as_str(),
-                    "host" | "content-length" | "transfer-encoding" | "connection"
-                ),
-                "Custom headers cannot override HTTP routing or framing"
-            );
+        }
+        for value in self.headers.values() {
             if let Secret::Literal(value) = value {
                 ensure!(
                     !value.bytes().any(|b| b == 127 || (b < 32 && b != b'\t')),
@@ -421,11 +557,90 @@ impl Profile {
         for name in self.extra_body.keys() {
             validate_extra_body_key(name)?;
         }
+        for (index, target) in self.fallback.iter().enumerate() {
+            target.validate(&format!("fallback[{index}]"))?;
+        }
+        for (model, settings) in &self.models {
+            ensure!(
+                !model.trim().is_empty(),
+                "A per-model settings key cannot be empty"
+            );
+            settings.validate(model)?;
+            self.effective_for_model(model)
+                .validate_budget()
+                .with_context(|| format!("models.\"{model}\""))?;
+        }
+        if let Some(pricing) = &self.pricing {
+            pricing.validate()?;
+        }
+        if let Some(cap) = self.max_cost_usd {
+            ensure!(
+                cap.is_finite() && cap > 0.0,
+                "max_cost_usd must be finite and greater than 0"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_budget(&self) -> Result<()> {
+        ensure!(
+            self.max_output_tokens > 0
+                && self.context_tokens.saturating_sub(self.max_output_tokens) > 1024,
+            "Context budget must exceed output budget by more than 1024 tokens"
+        );
+        Ok(())
+    }
+
+    /// This profile as it runs `model`: the per-model entry in
+    /// [`Profile::models`], when there is one, applied over the profile's own
+    /// settings. A profile that is already running `model` keeps what it has
+    /// that the entry does not set. Where a profile's pricing, window or
+    /// sampling for a model is wanted, ask the profile returned here.
+    pub fn effective_for_model(&self, model: &str) -> Self {
+        let mut effective = self.clone();
+        effective.model = model.to_owned();
+        if let Some(settings) = self.models.get(model) {
+            settings.apply_to(&mut effective);
+        }
+        effective
+    }
+
+    /// A cost cap can only be enforced against a known price. Check it where
+    /// an agent starts, with the profile it starts on, beside
+    /// [`Config::check_references`].
+    pub fn check_cost_cap(&self) -> Result<()> {
+        ensure!(
+            self.max_cost_usd.is_none() || self.pricing.is_some(),
+            "max_cost_usd is set but model '{}' has no pricing. Set `pricing.input_per_million` and `pricing.output_per_million` on the profile (or under `models.\"{}\"`), or remove max_cost_usd.",
+            self.model,
+            self.model
+        );
         Ok(())
     }
     pub fn endpoint(&self, suffix: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
     }
+}
+
+/// A custom header name Builder may send, lowercased: an HTTP token that does
+/// not take over routing or framing.
+pub(crate) fn validate_header_name(name: &str) -> Result<String> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
+        "Invalid custom header name"
+    );
+    let lower = name.to_ascii_lowercase();
+    ensure!(
+        !matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection"
+        ),
+        "Custom headers cannot override HTTP routing or framing"
+    );
+    Ok(lower)
 }
 
 pub(crate) fn validate_base_url(base_url: &str) -> Result<()> {
@@ -497,6 +712,8 @@ pub struct Config {
     pub memory: MemorySettings,
     #[serde(default, skip_serializing_if = "PermissionsConfig::is_empty")]
     pub permissions: PermissionsConfig,
+    #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
+    pub sandbox: SandboxConfig,
     /// Canonical workspace roots whose `.builder/hooks.toml` and
     /// `.builder/mcp.json` Builder may honor. Both files run commands, so a
     /// cloned repository's copies are ignored until the user lists it here.
@@ -505,18 +722,32 @@ pub struct Config {
     pub trusted_workspaces: Vec<PathBuf>,
     pub default_profile: String,
     pub profiles: BTreeMap<String, Profile>,
+    /// Short names for models: `fast = "openai/gpt-4.1-mini"`. The target is
+    /// `profile/model` or a model id on the current profile; see
+    /// [`Config::resolve_alias`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+    /// Models the picker lists first, as `profile/model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             memory: MemorySettings::default(),
             permissions: PermissionsConfig::default(),
+            sandbox: SandboxConfig::default(),
             trusted_workspaces: Vec::new(),
             default_profile: "local".into(),
             profiles: BTreeMap::from([("local".into(), Profile::default())]),
+            aliases: BTreeMap::new(),
+            favorites: Vec::new(),
         }
     }
 }
+/// How many aliases a name may chain through before it is an error.
+pub const MAX_ALIAS_DEPTH: usize = 4;
+
 /// The exact bytes of `config.toml` a [`Config`] was parsed from, as a digest
 /// (`None` when there was no file). [`Config::update`] refuses to write over a
 /// file whose bytes differ, whatever the difference: a comment edit counts.
@@ -559,57 +790,6 @@ impl Config {
             None => Self::default(),
         };
         Ok((config, ConfigBaseline::of(source.as_deref())))
-    }
-
-    /// Every profile this run will use through a setting must exist. Call it
-    /// where an agent starts, with the profile it starts on: only the
-    /// references that run follows are checked, so one that nothing reads (an
-    /// embedding profile under another backend, the routing of a profile that
-    /// is not selected) never blocks it. The error names the setting and how
-    /// to fix it.
-    pub fn check_references(&self, profile_name: &str) -> Result<()> {
-        let missing = |setting: String, name: &str| {
-            let known = self.profiles.keys().cloned().collect::<Vec<_>>().join(", ");
-            anyhow::anyhow!(
-                "{setting} names unknown profile '{name}'. Add it with `builder config add {name} --base-url <URL> --model <MODEL>`, or point the setting at one of: {known}"
-            )
-        };
-        if let Some(profile) = self.profiles.get(profile_name) {
-            for (role, target) in profile.routing.targets() {
-                if let Some(target) = target.profile.as_deref()
-                    && !self.profiles.contains_key(target)
-                {
-                    return Err(missing(
-                        format!("profiles.{profile_name}.routing.{role}.profile"),
-                        target,
-                    ));
-                }
-            }
-        }
-        if !self.memory.enabled {
-            return Ok(());
-        }
-        // Extraction trims and ignores a blank name; embedding looks it up as written.
-        let extraction = self
-            .memory
-            .extraction_profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        let embedding = (self.memory.embedding_backend == EmbeddingBackend::Remote)
-            .then_some(self.memory.embedding_profile.as_deref())
-            .flatten();
-        for (setting, name) in [
-            ("memory.extraction_profile", extraction),
-            ("memory.embedding_profile", embedding),
-        ] {
-            if let Some(name) = name
-                && !self.profiles.contains_key(name)
-            {
-                return Err(missing(setting.into(), name));
-            }
-        }
-        Ok(())
     }
 
     /// The one way to change `config.toml`: under an exclusive lock held from
@@ -733,6 +913,33 @@ impl Config {
             let _ = std::fs::remove_file(&tmp);
         }
         result
+    }
+    /// Follow `query` through [`Config::aliases`] to the target it names:
+    /// `Ok(None)` when it is not an alias, an error when its chain loops,
+    /// runs through more than [`MAX_ALIAS_DEPTH`] aliases or ends nowhere.
+    pub fn resolve_alias(&self, query: &str) -> Result<Option<RoleTarget>> {
+        let mut current = query.trim();
+        let mut chain: Vec<&str> = Vec::new();
+        while let Some(next) = self.aliases.get(current) {
+            ensure!(
+                !chain.contains(&current),
+                "Alias cycle: {} -> {current}",
+                chain.join(" -> ")
+            );
+            chain.push(current);
+            ensure!(
+                chain.len() <= MAX_ALIAS_DEPTH,
+                "Alias '{}' chains through more than {MAX_ALIAS_DEPTH} aliases",
+                query.trim()
+            );
+            current = next.trim();
+        }
+        if chain.is_empty() {
+            return Ok(None);
+        }
+        RoleTarget::parse(current)
+            .map(Some)
+            .with_context(|| format!("Alias '{}' has no usable target", query.trim()))
     }
     pub fn redacted(&self) -> Self {
         let mut result = self.clone();
@@ -1209,5 +1416,256 @@ roles = ["chat"]
         slow.join().unwrap().unwrap();
         let saved = Config::load(home.path()).unwrap();
         assert!(saved.profiles.contains_key("slow") && saved.profiles.contains_key("quick"));
+    }
+
+    #[test]
+    fn permissions_deny_and_ask_round_trip_and_unknown_keys_fail() {
+        let config: Config = toml::from_str(
+            r#"
+default_profile = "local"
+[permissions]
+deny_tools = ["shell_bg"]
+deny_shell_prefixes = ["rm -rf /"]
+ask_tools = ["write_file"]
+ask_shell_prefixes = ["git push"]
+allow_tools = ["edit_file"]
+allow_shell_prefixes = ["cargo test"]
+[profiles.local]
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.permissions.deny_shell_prefixes, ["rm -rf /"]);
+        assert_eq!(config.permissions.ask_tools, ["write_file"]);
+        config.permissions.validate().unwrap();
+        let rendered = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<Config>(&rendered).unwrap().permissions,
+            config.permissions
+        );
+        assert!(toml::from_str::<Config>("[permissions]\nforbid_tools = []\n").is_err());
+    }
+
+    #[test]
+    fn a_permission_entry_that_would_match_everything_is_an_error() {
+        for (field, entry) in [
+            ("deny_shell_prefixes", ""),
+            ("ask_tools", "   "),
+            ("allow_shell_prefixes", ""),
+            ("allow_tools", "\t"),
+            ("deny_tools", "a\nb"),
+        ] {
+            let source = format!("[permissions]\n{field} = [{entry:?}]\n");
+            let config: Config = toml::from_str(&format!(
+                "default_profile = \"local\"\n[profiles.local]\n{source}"
+            ))
+            .unwrap_or_else(|_| toml::from_str(&source).unwrap());
+            let message = format!("{:#}", config.permissions.validate().unwrap_err());
+            assert!(
+                message.contains(&format!("permissions.{field}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_config_parses_strictly() {
+        let config: Config = toml::from_str(
+            "default_profile = \"local\"\n[sandbox]\nenabled = true\nallow_network = false\n[profiles.local]\n",
+        )
+        .unwrap();
+        assert_eq!(config.sandbox.enabled, Some(true));
+        assert_eq!(config.sandbox.allow_network, Some(false));
+        // A string or a typo does not quietly mean "off".
+        for bad in [
+            "enabled = \"yes\"",
+            "enabled = 1",
+            "allow-network = true",
+            "mode = \"bwrap\"",
+        ] {
+            let source =
+                format!("default_profile = \"local\"\n[sandbox]\n{bad}\n[profiles.local]\n");
+            assert!(toml::from_str::<Config>(&source).is_err(), "{bad}");
+        }
+        assert!(
+            !toml::to_string_pretty(&Config::default())
+                .unwrap()
+                .contains("sandbox")
+        );
+    }
+
+    #[test]
+    fn role_targets_read_and_write_one_text_form() {
+        for (text, profile, model) in [
+            ("qwen", None, Some("qwen")),
+            ("claude/sonnet", Some("claude"), Some("sonnet")),
+            ("claude/", Some("claude"), None),
+            (
+                "openrouter/meta-llama/llama-3",
+                Some("openrouter"),
+                Some("meta-llama/llama-3"),
+            ),
+        ] {
+            let target = RoleTarget::parse(text).unwrap();
+            assert_eq!(target.profile.as_deref(), profile, "{text}");
+            assert_eq!(target.model.as_deref(), model, "{text}");
+            assert_eq!(target.to_string(), text);
+        }
+        for bad in ["", "  ", "/model"] {
+            assert!(RoleTarget::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn small_is_a_utility_target_not_a_routing_phase() {
+        let mut routing = RoleRouting {
+            small: Some(RoleTarget::parse("local/tiny").unwrap()),
+            ..RoleRouting::default()
+        };
+        assert!(!routing.is_empty());
+        assert!(!routing.is_configured(), "small alone routes no phase");
+        assert_eq!(
+            routing.targets().map(|(role, _)| role).collect::<Vec<_>>(),
+            ["small"]
+        );
+        routing.small = Some(RoleTarget::default());
+        assert!(
+            routing
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("routing.small")
+        );
+    }
+
+    #[test]
+    fn aliases_resolve_through_a_bounded_chain() {
+        let alias = |pairs: &[(&str, &str)]| Config {
+            aliases: pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+            ..Config::default()
+        };
+        let config = alias(&[
+            ("fast", "openai/mini"),
+            ("quick", "fast"),
+            ("bare", "gpt-x"),
+        ]);
+        let target = config.resolve_alias("quick").unwrap().unwrap();
+        assert_eq!(target, RoleTarget::parse("openai/mini").unwrap());
+        assert_eq!(
+            config
+                .resolve_alias(" bare ")
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-x")
+        );
+        assert_eq!(config.resolve_alias("not-an-alias").unwrap(), None);
+
+        // Four aliases in a row are allowed, five are not.
+        let four = alias(&[("a", "b"), ("b", "c"), ("c", "d"), ("d", "p/m")]);
+        assert_eq!(
+            four.resolve_alias("a").unwrap().unwrap().model.as_deref(),
+            Some("m")
+        );
+        let five = alias(&[("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "p/m")]);
+        assert!(format!("{:#}", five.resolve_alias("a").unwrap_err()).contains("more than 4"));
+
+        let cycle = alias(&[("a", "b"), ("b", "a")]);
+        assert!(format!("{:#}", cycle.resolve_alias("a").unwrap_err()).contains("cycle"));
+        let selfish = alias(&[("a", "a")]);
+        assert!(selfish.resolve_alias("a").is_err());
+        let empty = alias(&[("a", " ")]);
+        assert!(empty.resolve_alias("a").is_err());
+    }
+
+    #[test]
+    fn a_cost_cap_needs_a_price_for_the_model_that_runs() {
+        let mut profile = Profile {
+            max_cost_usd: Some(5.0),
+            ..Profile::default()
+        };
+        profile.validate().unwrap();
+        let message = format!("{:#}", profile.check_cost_cap().unwrap_err());
+        assert!(
+            message.contains("max_cost_usd") && message.contains("pricing"),
+            "{message}"
+        );
+
+        // Pricing on the profile covers every model it serves...
+        profile.pricing = Some(ModelPricing {
+            input_per_million: 1.0,
+            output_per_million: 2.0,
+            ..ModelPricing::default()
+        });
+        profile.check_cost_cap().unwrap();
+        // ...and the per-model entry prices the model that is selected.
+        profile.pricing = None;
+        profile.models.insert(
+            "priced".into(),
+            ModelSettings {
+                pricing: Some(ModelPricing::default()),
+                ..ModelSettings::default()
+            },
+        );
+        assert!(
+            profile
+                .effective_for_model("priced")
+                .check_cost_cap()
+                .is_ok()
+        );
+        assert!(
+            profile
+                .effective_for_model("other")
+                .check_cost_cap()
+                .is_err()
+        );
+
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            profile.max_cost_usd = Some(bad);
+            assert!(profile.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fallback_targets_are_validated_and_their_profiles_must_exist() {
+        let config = config_from(
+            "default_profile = \"local\"\n[profiles.local]\n[[profiles.local.fallback]]\nprofile = \"gone\"\nmodel = \"m\"\n[profiles.claude]\n",
+        );
+        let message = format!("{:#}", config.check_references("local").unwrap_err());
+        assert!(
+            message.contains("profiles.local.fallback[0].profile") && message.contains("'gone'"),
+            "{message}"
+        );
+        config.check_references("claude").unwrap();
+
+        let mut profile = Profile::default();
+        profile.fallback.push(RoleTarget::default());
+        assert!(
+            profile
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("fallback[0]")
+        );
+    }
+
+    #[test]
+    fn a_default_config_writes_none_of_the_optional_tables() {
+        let rendered = toml::to_string_pretty(&Config::default()).unwrap();
+        for absent in [
+            "aliases",
+            "favorites",
+            "fallback",
+            "models",
+            "pricing",
+            "max_cost_usd",
+            "permissions",
+            "sandbox",
+        ] {
+            assert!(!rendered.contains(absent), "{absent} in:\n{rendered}");
+        }
     }
 }
