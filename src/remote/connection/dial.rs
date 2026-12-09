@@ -94,10 +94,11 @@ fn tune(stream: &TcpStream, limits: DialLimits) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keepalive = keepalive.with_retries(3);
     let _ = socket.set_tcp_keepalive(&keepalive);
+    // `TCP_USER_TIMEOUT` exists only on Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let user_timeout = limits.unacknowledged;
     #[cfg(target_os = "linux")]
-    let _ = socket.set_tcp_user_timeout(Some(limits.unacknowledged));
-    #[cfg(not(target_os = "linux"))]
-    let _ = limits;
+    let _ = socket.set_tcp_user_timeout(Some(user_timeout));
 }
 
 #[cfg(test)]
