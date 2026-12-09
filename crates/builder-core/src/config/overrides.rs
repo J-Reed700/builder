@@ -5,8 +5,7 @@
 //! `unset` semantics so server defaults override pinned config values, and
 //! delegates field validation directly to [`Profile::validate`].
 use super::{
-    Api, PipelineSettings, Profile, ReasoningHistory, RoleTarget, Secret, validate_extra_body_key,
-    validate_header_name,
+    Api, PipelineSettings, Profile, ReasoningHistory, RoleTarget, Secret, validate_header_name,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, Serializer};
@@ -1071,7 +1070,10 @@ fn canonicalize_key(raw: &str) -> Result<String> {
                 !sub.chars().any(char::is_whitespace) && !sub.bytes().any(|b| b < 32 || b == 127),
                 "Invalid extra_body key '{sub}'"
             );
-            validate_extra_body_key(sub)?;
+            ensure!(
+                !Api::is_reserved_body_key_anywhere(sub),
+                "extra_body cannot override '{sub}': a request sets it itself"
+            );
             Ok(format!("extra_body.{sub}"))
         }
         "pipeline" => {
@@ -1116,9 +1118,7 @@ fn is_unset_or_none(s: &str) -> bool {
 fn parse_env_var_name(key: &str, s: &str) -> Result<String> {
     let name = s.trim();
     ensure!(
-        !name.is_empty()
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        super::secret::is_valid_env_var_name(name),
         "{key} must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*)"
     );
     Ok(name.to_owned())
@@ -1131,19 +1131,11 @@ fn parse_role_target(key: &str, s: &str) -> Result<RoleTarget> {
 }
 
 fn parse_api(_: &str, s: &str) -> Result<Api> {
-    match s.to_ascii_lowercase().as_str() {
-        "openai" => Ok(Api::OpenAi),
-        "anthropic" => Ok(Api::Anthropic),
-        _ => bail!("api must be 'openai' or 'anthropic'"),
-    }
+    s.parse()
 }
 
 fn format_api(api: &Api) -> String {
-    match api {
-        Api::OpenAi => "openai",
-        Api::Anthropic => "anthropic",
-    }
-    .into()
+    api.as_str().into()
 }
 
 fn parse_reasoning_history(_: &str, s: &str) -> Result<ReasoningHistory> {
@@ -1523,7 +1515,7 @@ mod tests {
             "base_url=ftp://example.com",
             "base_url=http://user@example.com/v1",
             "base_url=http://example.com/v1?x=1",
-            "api=gemini",
+            "api=bedrock",
             "stream=maybe",
             "context_tokens=512",
             "max_output_tokens=0",

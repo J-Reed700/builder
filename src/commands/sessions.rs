@@ -72,6 +72,7 @@ mod tests {
                         },
                     }],
                     tool_call_id: None,
+                    provider_state: None,
                 },
             )
             .unwrap();

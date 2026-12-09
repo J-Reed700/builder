@@ -19,7 +19,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{Api, Config, PermissionsConfig, PipelineSettings, Profile, ProfileOverrides},
+    config::{Config, PermissionsConfig, PipelineSettings, Profile, ProfileOverrides},
     store::Store,
 };
 use builder_provider::Endpoint;
@@ -260,7 +260,7 @@ pub(super) async fn handle_profile_command(
 
     let window = agent.effective_context().await;
     let output = agent.fitted_output(window);
-    let api_label = api_name(agent.profile.api);
+    let api_label = agent.profile.api.as_str();
     let fitted_note = if fit.is_some() {
         " (server-fitted)"
     } else {
@@ -318,7 +318,7 @@ fn print_profile_list(state: &SessionState, agent: &Agent<Endpoint>) {
         println!(
             "  {marker} {:<16} {} · {}{badge_text}",
             ui::safe(name),
-            api_name(profile.api),
+            profile.api.as_str(),
             ui::safe(shown_model),
         );
     }
@@ -804,13 +804,6 @@ pub(super) async fn print_status_panel(
         )
     );
     Ok(())
-}
-
-fn api_name(api: Api) -> &'static str {
-    match api {
-        Api::OpenAi => "openai",
-        Api::Anthropic => "anthropic",
-    }
 }
 
 #[cfg(test)]

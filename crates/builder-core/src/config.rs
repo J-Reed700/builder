@@ -1,9 +1,11 @@
+pub mod host;
 pub mod import;
 pub mod layers;
 pub mod location;
 mod model_settings;
 pub mod overrides;
 pub mod pipeline;
+pub mod presets;
 mod validate;
 pub use layers::{
     PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, Source, Stack, load_project,
@@ -14,6 +16,7 @@ pub use overrides::{
     displayed_keys, supported_keys,
 };
 pub use pipeline::PipelineSettings;
+pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile, find_preset};
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
 pub use secret::Secret;
@@ -22,8 +25,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::Write;
+use std::str::FromStr;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -39,6 +43,13 @@ pub struct Profile {
     pub api_key_env: Option<String>,
     pub api_key: Option<Secret>,
     pub headers: BTreeMap<String, Secret>,
+    /// Request headers whose values come from environment variables, as
+    /// `header name = variable name` (`X-Tenant = "TENANT_ID"`). Like
+    /// `headers`, they are sent on every request; unlike a literal header the
+    /// value never appears in the file. Only the user's own config may set
+    /// them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_headers: BTreeMap<String, String>,
     pub roles: Vec<ModelRole>,
     /// Optional swap-minimizing macro-phase model/profile routing
     /// (`planner` → single swap → `implementer`, plus optional cloud `reviewer`).
@@ -62,11 +73,20 @@ pub struct Profile {
     /// A cap in USD on what one session may spend through this profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    /// How much hidden reasoning the model may spend. `None` leaves the
+    /// model's own default; each API translates a level its own way. See
+    /// [`ReasoningEffort`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// HTTP proxy and extra CA certificate for this profile's requests.
+    #[serde(skip_serializing_if = "TransportOptions::is_empty")]
+    pub transport: TransportOptions,
     pub stream: bool,
-    /// Ask streamed OpenAI-compatible responses to include token usage
-    /// (`stream_options.include_usage`), which calibrates the context budget.
-    /// Set false for servers that reject `stream_options`. Anthropic always
-    /// reports usage, so this does not apply there. Turning it off leaves the
+    /// Ask streamed Chat Completions responses (`api = "openai"`) to include
+    /// token usage (`stream_options.include_usage`), which calibrates the
+    /// context budget. Set false for servers that reject `stream_options`.
+    /// The other APIs always report usage in the stream and have no such
+    /// switch, so this does not apply to them. Turning it off leaves the
     /// estimate uncalibrated at the conservative byte count (about twice the
     /// real prompt), so automatic compaction starts earlier.
     pub stream_usage: bool,
@@ -93,6 +113,7 @@ impl Default for Profile {
             api_key_env: None,
             api_key: None,
             headers: BTreeMap::new(),
+            env_headers: BTreeMap::new(),
             roles: vec![ModelRole::Chat],
             routing: RoleRouting::default(),
             fallback: Vec::new(),
@@ -101,6 +122,8 @@ impl Default for Profile {
             models: BTreeMap::new(),
             pricing: None,
             max_cost_usd: None,
+            reasoning_effort: None,
+            transport: TransportOptions::default(),
             stream: true,
             stream_usage: true,
             tools: true,
@@ -118,25 +141,265 @@ impl Default for Profile {
 }
 /// The request/response protocol a profile's endpoint speaks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Api {
     /// OpenAI-compatible `/chat/completions` (llama.cpp, Ollama, vLLM, gateways).
     #[default]
+    #[serde(rename = "openai")]
     OpenAi,
+    /// OpenAI Responses API (`/responses`): reasoning items round-trip with
+    /// the history, and `store` is off so nothing is kept server-side.
+    #[serde(rename = "openai-responses")]
+    OpenAiResponses,
     /// Anthropic Messages API (`/messages`). Authenticates with a Claude API
     /// key (`x-api-key`) or a Claude Pro/Max OAuth token (`sk-ant-oat…`, sent
     /// as a bearer token with the OAuth beta), the same way pi and Claude Code
     /// do. Without a profile credential, `ANTHROPIC_OAUTH_TOKEN` and then
-    /// `ANTHROPIC_API_KEY` are used.
+    /// `ANTHROPIC_API_KEY` are used for the official host.
+    #[serde(rename = "anthropic")]
     Anthropic,
+    /// Google Gemini `generateContent` API (`x-goog-api-key`).
+    #[serde(rename = "gemini")]
+    Gemini,
 }
 impl Api {
+    pub const ALL: [Self; 4] = [
+        Self::OpenAi,
+        Self::OpenAiResponses,
+        Self::Anthropic,
+        Self::Gemini,
+    ];
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Top-level request-body keys the protocol sets itself. `extra_body` is
+    /// merged over the body, so letting it name one of these would replace
+    /// the conversation, the token budget, the tool choice or the stream
+    /// switch. Anything else, including `thinking` and `reasoning`, is the
+    /// user's to set.
+    pub fn reserved_body_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &[
+                "model",
+                "messages",
+                "stream",
+                "stream_options",
+                "tools",
+                "tool_choice",
+                "max_tokens",
+                "max_completion_tokens",
+                "n",
+                "system",
+            ],
+            Self::OpenAiResponses => &[
+                "model",
+                "input",
+                "instructions",
+                "stream",
+                "tools",
+                "tool_choice",
+                "max_output_tokens",
+                "store",
+                "previous_response_id",
+                "include",
+            ],
+            Self::Anthropic => &[
+                "model",
+                "messages",
+                "system",
+                "stream",
+                "tools",
+                "tool_choice",
+                "max_tokens",
+            ],
+            Self::Gemini => &[
+                "contents",
+                "systemInstruction",
+                "tools",
+                "toolConfig",
+                "generationConfig",
+            ],
+        }
+    }
+
+    /// Refuse an `extra_body` key this API sets itself.
+    pub fn check_body_key(self, key: &str) -> Result<()> {
+        ensure!(
+            !self.reserved_body_keys().contains(&key),
+            "extra_body cannot override '{key}': a {self} request sets it itself"
+        );
+        Ok(())
+    }
+
+    /// Whether any API reserves `key`. A setting typed before the profile's
+    /// API is known (a session override) is checked against all of them; the
+    /// profile's own API is enforced when the request is built.
+    pub fn is_reserved_body_key_anywhere(key: &str) -> bool {
+        Self::ALL
+            .iter()
+            .any(|api| api.reserved_body_keys().contains(&key))
+    }
+
+    /// The spelling used in config files, flags and displays.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+}
+impl std::fmt::Display for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl FromStr for Api {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|api| api.as_str().eq_ignore_ascii_case(text))
+            .with_context(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|api| api.as_str()).collect();
+                format!("api must be one of: {}", names.join(", "))
+            })
     }
 }
 /// Default endpoint for [`Api::Anthropic`] profiles.
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+
+/// How much hidden reasoning a model may spend on a reply.
+///
+/// The levels are the union of what the APIs accept; `builder-provider`
+/// translates each into the nearest thing the profile's API and model family
+/// support, clamping the rest (see its `effort` module for the per-API table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+impl ReasoningEffort {
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl FromStr for ReasoningEffort {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|effort| effort.as_str().eq_ignore_ascii_case(text))
+            .with_context(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|e| e.as_str()).collect();
+                format!("reasoning_effort must be one of: {}", names.join(", "))
+            })
+    }
+}
+
+/// Per-profile HTTP transport: an HTTP(S) proxy and an extra root
+/// certificate. Both are endpoint-bound: they decide who sees the traffic, so
+/// only the user's own config may set them.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransportOptions {
+    /// `http://` or `https://` proxy for every request of this profile. May
+    /// carry `user:password@`; that part is never shown (see
+    /// [`Self::redacted`]). SOCKS is not supported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    /// PEM file of an additional root certificate to trust, for a TLS-
+    /// intercepting proxy or a private CA.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+}
+impl TransportOptions {
+    pub fn is_empty(&self) -> bool {
+        self.proxy_url.is_none() && self.ca_cert_path.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(proxy) = &self.proxy_url {
+            let url = url::Url::parse(proxy).context("Invalid transport.proxy_url")?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+                "transport.proxy_url must be an http:// or https:// URL; SOCKS proxies are not supported"
+            );
+        }
+        ensure!(
+            self.ca_cert_path
+                .as_deref()
+                .is_none_or(|path| !path.trim().is_empty()),
+            "transport.ca_cert_path cannot be empty"
+        );
+        Ok(())
+    }
+
+    /// The proxy URL with its credentials replaced by `redacted`, which is
+    /// the only form that may appear in output or errors.
+    pub fn redacted_proxy_url(&self) -> Option<String> {
+        self.proxy_url.as_deref().map(|proxy| {
+            let Ok(mut url) = url::Url::parse(proxy) else {
+                return "[invalid proxy_url]".into();
+            };
+            if !url.username().is_empty() || url.password().is_some() {
+                let _ = url.set_username("redacted");
+                let _ = url.set_password(None);
+            }
+            url.to_string()
+        })
+    }
+
+    pub fn redacted(&self) -> Self {
+        Self {
+            proxy_url: self.redacted_proxy_url(),
+            ca_cert_path: self.ca_cert_path.clone(),
+        }
+    }
+}
+impl std::fmt::Debug for TransportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransportOptions")
+            .field("proxy_url", &self.redacted_proxy_url())
+            .field("ca_cert_path", &self.ca_cert_path)
+            .finish()
+    }
+}
 
 /// What happens to an assistant turn's reasoning when the history goes back
 /// to the server.
@@ -475,6 +738,7 @@ pub struct SessionRuntimeConfig {
     pub reasoning_history: ReasoningHistory,
     pub completion: CompletionOptions,
     pub extra_body: BTreeMap<String, serde_json::Value>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl SessionRuntimeConfig {
@@ -491,6 +755,7 @@ impl SessionRuntimeConfig {
             reasoning_history: profile.reasoning_history,
             completion: profile.completion.clone(),
             extra_body: profile.extra_body.clone(),
+            reasoning_effort: profile.reasoning_effort,
         }
     }
 
@@ -505,6 +770,11 @@ impl From<&Profile> for SessionRuntimeConfig {
     }
 }
 impl Profile {
+    /// Whether the endpoint is on this machine or its own network.
+    pub fn is_local(&self) -> bool {
+        host::is_local_url(&self.base_url)
+    }
+
     pub fn supports_chat(&self) -> bool {
         self.roles
             .iter()
@@ -544,14 +814,13 @@ impl Profile {
             "A model must have at least one role"
         );
         self.completion.validate()?;
-        let mut header_names = std::collections::BTreeSet::new();
-        for name in self.headers.keys() {
+        let mut header_names = BTreeSet::new();
+        for (name, value) in &self.headers {
             ensure!(
                 header_names.insert(validate_header_name(name)?),
                 "Duplicate custom header (names are case-insensitive)"
             );
-        }
-        for value in self.headers.values() {
+            value.validate()?;
             if let Secret::Literal(value) = value {
                 ensure!(
                     !value.bytes().any(|b| b == 127 || (b < 32 && b != b'\t')),
@@ -559,9 +828,23 @@ impl Profile {
                 );
             }
         }
-        for name in self.extra_body.keys() {
-            validate_extra_body_key(name)?;
+        for (name, var) in &self.env_headers {
+            ensure!(
+                header_names.insert(validate_header_name(name)?),
+                "Duplicate custom header (names are case-insensitive)"
+            );
+            ensure!(
+                secret::is_valid_env_var_name(var),
+                "env_headers.{name} must name an environment variable, not '{var}'"
+            );
         }
+        if let Some(secret) = &self.api_key {
+            secret.validate()?;
+        }
+        for name in self.extra_body.keys() {
+            self.api.check_body_key(name)?;
+        }
+        self.transport.validate()?;
         for (index, target) in self.fallback.iter().enumerate() {
             target.validate(&format!("fallback[{index}]"))?;
         }
@@ -570,7 +853,7 @@ impl Profile {
                 !model.trim().is_empty(),
                 "A per-model settings key cannot be empty"
             );
-            settings.validate(model)?;
+            settings.validate(model, self.api)?;
             self.effective_for_model(model)
                 .validate_budget()
                 .with_context(|| format!("models.\"{model}\""))?;
@@ -595,6 +878,7 @@ impl Profile {
         for value in result.headers.values_mut() {
             *value = value.redacted();
         }
+        result.transport = result.transport.redacted();
         result
     }
 
@@ -677,26 +961,6 @@ pub(crate) fn validate_base_url(base_url: &str) -> Result<()> {
             && url.query().is_none()
             && url.fragment().is_none(),
         "Keep credentials and query parameters out of base_url; use api_key_env"
-    );
-    Ok(())
-}
-
-pub(crate) fn validate_extra_body_key(name: &str) -> Result<()> {
-    ensure!(
-        !matches!(
-            name,
-            "model"
-                | "messages"
-                | "stream"
-                | "stream_options"
-                | "tools"
-                | "tool_choice"
-                | "max_tokens"
-                | "max_completion_tokens"
-                | "n"
-                | "system"
-        ),
-        "extra_body cannot override protocol field {name}"
     );
     Ok(())
 }

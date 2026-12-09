@@ -208,6 +208,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                         reasoning: None,
                         tool_calls: vec![call],
                         tool_call_id: None,
+                        provider_state: None,
                     };
                     store.append(&session, &message)?;
                     store.claim_tool(&session, "eval_plan")?;

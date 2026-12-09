@@ -3,7 +3,9 @@
 //! body, and how a response (streamed or not) becomes a validated [`Reply`].
 //! Transport, retries, and capability probes stay in [`crate::Endpoint`].
 mod anthropic;
+mod gemini;
 mod openai;
+mod openai_responses;
 
 use crate::{
     Event, SseDecoder,
@@ -11,9 +13,11 @@ use crate::{
     reply::Reply,
     sse::TruncatedUtf8,
 };
-use anyhow::Result;
-use builder_core::config::{Api, Profile, SessionRuntimeConfig};
-use builder_core::protocol::Message;
+use anyhow::{Result, ensure};
+use builder_core::config::{
+    Api, Profile, Secret, SessionRuntimeConfig, default_api_key_envs_for_profile,
+};
+use builder_core::protocol::{Message, Role, ToolCall};
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
@@ -43,7 +47,9 @@ pub(crate) struct Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Protocol {
     OpenAi,
+    OpenAiResponses,
     Anthropic { oauth: bool },
+    Gemini,
 }
 
 impl Protocol {
@@ -55,17 +61,45 @@ impl Protocol {
                 openai::authorize(profile, headers)?;
                 Self::OpenAi
             }
+            Api::OpenAiResponses => {
+                openai::authorize(profile, headers)?;
+                Self::OpenAiResponses
+            }
             Api::Anthropic => Self::Anthropic {
                 oauth: anthropic::authorize(profile, headers)?,
             },
+            Api::Gemini => {
+                gemini::authorize(profile, headers)?;
+                Self::Gemini
+            }
         })
     }
 
-    /// Generation path relative to the profile's base URL.
-    pub(crate) fn generate_path(self) -> &'static str {
+    pub(crate) fn api(self) -> Api {
         match self {
-            Self::OpenAi => "chat/completions",
-            Self::Anthropic { .. } => "messages",
+            Self::OpenAi => Api::OpenAi,
+            Self::OpenAiResponses => Api::OpenAiResponses,
+            Self::Anthropic { .. } => Api::Anthropic,
+            Self::Gemini => Api::Gemini,
+        }
+    }
+
+    /// Generation path relative to the profile's base URL. Gemini names the
+    /// model and the streaming mode in it, so it depends on the runtime.
+    pub(crate) fn generate_path(self, runtime: &SessionRuntimeConfig) -> Result<String> {
+        Ok(match self {
+            Self::OpenAi => "chat/completions".into(),
+            Self::OpenAiResponses => "responses".into(),
+            Self::Anthropic { .. } => "messages".into(),
+            Self::Gemini => gemini::generate_path(&runtime.model, runtime.stream)?,
+        })
+    }
+
+    /// The model-list path. Gemini pages its list at 50 by default.
+    pub(crate) fn models_path(self) -> &'static str {
+        match self {
+            Self::Gemini => "models?pageSize=1000",
+            _ => "models",
         }
     }
 
@@ -82,11 +116,27 @@ impl Protocol {
         tools: &[Value],
         options: &Options,
     ) -> Result<Request> {
+        // `extra_body` is merged over the body, so it must not name a key the
+        // protocol sets itself (the conversation, the token budget, the tool
+        // choice). Checked here so every protocol enforces its own list.
+        let reserved = self.api().reserved_body_keys();
+        if let Some(key) = runtime
+            .extra_body
+            .keys()
+            .find(|key| reserved.contains(&key.as_str()))
+        {
+            anyhow::bail!(
+                "extra_body cannot override '{key}': a {} request sets it itself",
+                self.api()
+            );
+        }
         match self {
             Self::OpenAi => openai::encode(runtime, messages, tools, options),
+            Self::OpenAiResponses => openai_responses::encode(runtime, messages, tools, options),
             Self::Anthropic { oauth } => {
                 anthropic::encode(runtime, messages, tools, options, oauth)
             }
+            Self::Gemini => gemini::encode(runtime, messages, tools, options),
         }
     }
 
@@ -98,11 +148,79 @@ impl Protocol {
     ) -> std::result::Result<Reply, Failure> {
         match (self, stream) {
             (Self::OpenAi, true) => openai::stream(response, emit).await,
+            (Self::OpenAiResponses, true) => openai_responses::stream(response, emit).await,
             (Self::Anthropic { .. }, true) => anthropic::stream(response, emit).await,
+            (Self::Gemini, true) => gemini::stream(response, emit).await,
             (Self::OpenAi, false) => openai::parse(&read_json(response).await?, emit),
+            (Self::OpenAiResponses, false) => {
+                openai_responses::parse(&read_json(response).await?, emit)
+            }
             (Self::Anthropic { .. }, false) => anthropic::parse(&read_json(response).await?, emit),
+            (Self::Gemini, false) => gemini::parse(&read_json(response).await?, emit),
         }
     }
+}
+
+/// The profile's credential: `api_key`, then `api_key_env`, then the ambient
+/// variables its official vendor host may be sent (see
+/// [`default_api_key_envs_for_profile`]). Profile settings override the
+/// environment, and a host that is not an official vendor gets no ambient key.
+pub(super) fn resolve_credential(profile: &Profile) -> Result<Option<String>> {
+    if let Some(secret) = &profile.api_key {
+        return secret.resolve().map(Some);
+    }
+    if let Some(env) = &profile.api_key_env {
+        return Secret::Environment { env: env.clone() }.resolve().map(Some);
+    }
+    Ok(default_api_key_envs_for_profile(profile)
+        .iter()
+        .find_map(|env| std::env::var(env).ok().filter(|v| !v.trim().is_empty())))
+}
+
+/// Empty tool-call arguments mean "no arguments": a zero-argument tool then
+/// validates the same whichever protocol produced the call.
+pub(super) fn normalize_tool_calls(calls: &mut [ToolCall]) {
+    for call in calls {
+        if call.function.arguments.trim().is_empty() {
+            call.function.arguments = "{}".into();
+        }
+    }
+}
+
+/// Split off the text of the leading system messages, which Anthropic, the
+/// Responses API and Gemini carry in a field of their own, from the rest of
+/// the conversation.
+pub(super) fn split_system(messages: &[Message]) -> Result<(Vec<&str>, &[Message])> {
+    let leading = messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let mut texts = Vec::new();
+    for message in &messages[..leading] {
+        ensure!(
+            message.tool_calls.is_empty() && message.tool_call_id.is_none(),
+            "Leading system messages must not contain tool metadata"
+        );
+        texts.extend(message.content.as_deref().filter(|t| !t.trim().is_empty()));
+    }
+    Ok((texts, &messages[leading..]))
+}
+
+/// The name, description and parameter schema of an OpenAI-style tool
+/// definition, with the defaults every protocol applies.
+pub(super) fn tool_parts(tool: &Value) -> (&Value, Value, Value) {
+    let function = tool.get("function").unwrap_or(tool);
+    (
+        &function["name"],
+        function
+            .get("description")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new())),
+        function
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+    )
 }
 
 /// How far a streamed reply has got, as judged by the protocol after each
@@ -194,28 +312,39 @@ async fn read_json(response: reqwest::Response) -> std::result::Result<Value, Fa
 }
 
 /// Classify the `error` object of an in-stream error event, for every
-/// protocol: `source` names who sent it ("Claude", "Endpoint").
+/// protocol: `source` names who sent it ("Claude", "Endpoint", "Gemini").
 ///
 /// Only server, overload, and rate-limit errors are worth another attempt;
 /// anything else (invalid request, quota, auth, unknown) would fail the same
-/// way again. The kind comes from `type`, `code`, or both, which servers send
-/// as a string (`overloaded_error`, `rate_limit_exceeded`), an HTTP-style
-/// number (`503`), or a numeric string (`"503"`).
+/// way again. The kind comes from `type`, `code`, `status`, or all of them,
+/// which servers send as a string (`overloaded_error`, `rate_limit_exceeded`,
+/// Gemini's `UNAVAILABLE`), an HTTP-style number (`503`), or a numeric string
+/// (`"503"`).
 pub(crate) fn in_stream_error(source: &str, error: &Value) -> Failure {
-    const TRANSIENT_KINDS: [&str; 4] = ["server_error", "api_error", "overloaded", "rate_limit"];
+    const TRANSIENT_KINDS: [&str; 8] = [
+        "server_error",
+        "api_error",
+        "overloaded",
+        "rate_limit",
+        // Gemini's canonical statuses.
+        "unavailable",
+        "resource_exhausted",
+        "internal",
+        "deadline_exceeded",
+    ];
     let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default();
-    let (kind, code) = (text("type"), text("code"));
+    let labels = [text("type"), text("code"), text("status")];
     let status = error.get("code").and_then(|code| {
         code.as_u64()
             .or_else(|| code.as_str().and_then(|s| s.parse().ok()))
     });
-    let transient = [kind, code]
-        .iter()
-        .any(|label| TRANSIENT_KINDS.iter().any(|marker| label.contains(marker)))
-        || status
-            .and_then(|status| u16::try_from(status).ok())
-            .is_some_and(retryable_status);
-    let label = [kind, code]
+    let transient = labels.iter().any(|label| {
+        let label = label.to_ascii_lowercase();
+        TRANSIENT_KINDS.iter().any(|marker| label.contains(marker))
+    }) || status
+        .and_then(|status| u16::try_from(status).ok())
+        .is_some_and(retryable_status);
+    let label = labels
         .into_iter()
         .find(|label| !label.is_empty())
         .map_or_else(
@@ -250,6 +379,23 @@ mod tests {
 
     const ANTHROPIC: Protocol = Protocol::Anthropic { oauth: false };
 
+    fn responses_stream(tail: &str) -> Vec<u8> {
+        format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m\",\"delta\":\"hi\"}}\n\n{tail}"
+        )
+        .into_bytes()
+    }
+
+    fn gemini_stream(tail: &str) -> Vec<u8> {
+        format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"hi\"}}]}}}}]}}\n\n{tail}"
+        )
+        .into_bytes()
+    }
+
+    const GEMINI_FINISH: &str =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n";
+
     fn openai_stream(tail: &str) -> Vec<u8> {
         format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n{tail}")
             .into_bytes()
@@ -263,7 +409,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_cut_mid_event_is_transient_for_both_protocols() {
+    async fn a_stream_cut_mid_event_is_transient_for_every_protocol() {
         let cut_in_json_openai = openai_stream("data: {\"choices\":[{\"delta\":{\"con");
         let cut_in_json_anthropic = anthropic_stream("data: {\"type\":\"message_de");
         let mut cut_in_char_openai =
@@ -271,11 +417,26 @@ mod tests {
         cut_in_char_openai.extend_from_slice(&"🦀".as_bytes()[..2]);
         let mut cut_in_char_anthropic = anthropic_stream("data: {\"type\":\"ping\",\"x\":\"");
         cut_in_char_anthropic.extend_from_slice(&"🦀".as_bytes()[..2]);
+        let mut cut_in_char_responses =
+            responses_stream("data: {\"type\":\"response.output_text.delta\",\"delta\":\"");
+        cut_in_char_responses.extend_from_slice(&"🦀".as_bytes()[..2]);
+        let mut cut_in_char_gemini = gemini_stream("data: {\"candidates\":[{\"x\":\"");
+        cut_in_char_gemini.extend_from_slice(&"🦀".as_bytes()[..2]);
         for (protocol, body) in [
             (Protocol::OpenAi, cut_in_json_openai),
             (ANTHROPIC, cut_in_json_anthropic),
             (Protocol::OpenAi, cut_in_char_openai),
             (ANTHROPIC, cut_in_char_anthropic),
+            (
+                Protocol::OpenAiResponses,
+                responses_stream("data: {\"type\":\"response.output_te"),
+            ),
+            (Protocol::OpenAiResponses, cut_in_char_responses),
+            (
+                Protocol::Gemini,
+                gemini_stream("data: {\"candidates\":[{\"con"),
+            ),
+            (Protocol::Gemini, cut_in_char_gemini),
         ] {
             let failure = decode(protocol, &body).await.unwrap_err();
             assert!(failure.retry, "{protocol:?}: {}", failure.reason);
@@ -310,6 +471,14 @@ mod tests {
             (json!({"code": "401"}), false),
             (json!({"code": 400}), false),
             (json!({"code": "soon"}), false),
+            // Gemini's canonical statuses, with and without a numeric code.
+            (json!({"code": 503, "status": "UNAVAILABLE"}), true),
+            (json!({"status": "UNAVAILABLE"}), true),
+            (json!({"status": "RESOURCE_EXHAUSTED"}), true),
+            (json!({"status": "INTERNAL"}), true),
+            (json!({"status": "DEADLINE_EXCEEDED"}), true),
+            (json!({"code": 400, "status": "INVALID_ARGUMENT"}), false),
+            (json!({"code": 403, "status": "PERMISSION_DENIED"}), false),
             (json!({}), false),
             (json!("something went wrong"), false),
         ];
@@ -317,6 +486,11 @@ mod tests {
             for (protocol, event) in [
                 (Protocol::OpenAi, json!({"error": error})),
                 (ANTHROPIC, json!({"type": "error", "error": error})),
+                (Protocol::Gemini, json!({"error": error})),
+                (
+                    Protocol::OpenAiResponses,
+                    json!({"type": "response.failed", "response": {"error": error}}),
+                ),
             ] {
                 let body = format!("data: {event}\n\n");
                 let failure = decode(protocol, body.as_bytes()).await.unwrap_err();
@@ -330,7 +504,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cut_after_the_finish_reason_keeps_the_complete_reply_for_both_protocols() {
+    async fn a_cut_after_the_finish_reason_keeps_the_complete_reply_for_the_protocols_that_have_one()
+     {
         let openai_finish = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
         let anthropic_finish =
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
@@ -341,7 +516,16 @@ mod tests {
             "{anthropic_finish}data: {{\"type\":\"ping\",\"x\":\""
         ));
         anthropic_char.extend_from_slice(&"🦀".as_bytes()[..2]);
+        let mut gemini_char = gemini_stream(&format!(
+            "{GEMINI_FINISH}data: {{\"usageMetadata\":{{\"x\":\""
+        ));
+        gemini_char.extend_from_slice(&"🦀".as_bytes()[..2]);
         for (protocol, body) in [
+            (
+                Protocol::Gemini,
+                gemini_stream(&format!("{GEMINI_FINISH}data: {{\"usageMeta")),
+            ),
+            (Protocol::Gemini, gemini_char),
             (
                 Protocol::OpenAi,
                 openai_stream(&format!("{openai_finish}data: {{\"usage\":{{\"prompt_tok")),

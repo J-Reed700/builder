@@ -405,9 +405,7 @@ pub(crate) fn run(
             let base_url = match (base_url, api) {
                 (Some(url), _) => url.clone(),
                 (None, config::Api::Anthropic) => config::ANTHROPIC_BASE_URL.into(),
-                (None, config::Api::OpenAi) => {
-                    anyhow::bail!("--base-url is required for OpenAI-compatible profiles")
-                }
+                (None, api) => anyhow::bail!("--base-url is required for api {api}"),
             };
             let profile = Profile {
                 api,
