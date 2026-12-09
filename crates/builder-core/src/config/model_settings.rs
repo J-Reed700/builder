@@ -1,7 +1,7 @@
 //! What a profile knows about one model it serves: tuned settings
 //! ([`ModelSettings`], under `[profiles.<name>.models."<id>"]`) and what the
 //! model costs ([`ModelPricing`]).
-use super::{Api, CompletionOptions, Profile, ReasoningHistory};
+use super::{Api, CompletionOptions, Profile, ReasoningEffort, ReasoningHistory};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -68,6 +68,10 @@ pub struct ModelSettings {
     pub max_output_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_history: Option<ReasoningHistory>,
+    /// How hard this model reasons, over the profile's level; `none` turns
+    /// reasoning off for a model whose profile asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +114,7 @@ impl ModelSettings {
             ("context_tokens", self.context_tokens.is_some()),
             ("max_output_tokens", self.max_output_tokens.is_some()),
             ("reasoning_history", self.reasoning_history.is_some()),
+            ("reasoning_effort", self.reasoning_effort.is_some()),
             ("stream", self.stream.is_some()),
             ("tools", self.tools.is_some()),
             (
@@ -151,6 +156,9 @@ impl ModelSettings {
         }
         if let Some(value) = self.reasoning_history {
             profile.reasoning_history = value;
+        }
+        if let Some(value) = self.reasoning_effort {
+            profile.reasoning_effort = Some(value);
         }
         if let Some(value) = self.stream {
             profile.stream = value;
