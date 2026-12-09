@@ -20,7 +20,10 @@ use std::io::{self, IsTerminal, Read};
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = app(Cli::parse()).await {
+    let result = app(Cli::parse()).await;
+    // The warm language-server pool is a static and is never dropped.
+    builder_tools::semantic::shutdown_global_pool().await;
+    if let Err(error) = result {
         eprintln!(
             "\n{} {}",
             style("error:").red().bold(),
