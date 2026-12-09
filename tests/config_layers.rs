@@ -454,3 +454,67 @@ fn a_project_cost_cap_needs_pricing_for_the_model_it_runs() {
         );
     }
 }
+
+#[test]
+fn builder_trust_pins_the_files_and_an_edit_untrusts_them_until_granted_again() {
+    let env = Env::new();
+    env.project_file(".builder.toml", "[pipeline]\nsubagents = false\n");
+    assert!(env.ok(&["trust"]).starts_with("Trusted "));
+    assert!(
+        env.config_text().contains("fingerprint"),
+        "{}",
+        env.config_text()
+    );
+    let shown = env.ok(&["config", "show", "--effective"]);
+    assert!(shown.contains("pipeline.subagents"), "{shown}");
+
+    env.project_file(".builder.toml", "[pipeline]\nsubagents = true\n");
+    let output = env.run(&["config", "show", "--effective"]);
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(out.contains("Project settings: none in effect"), "{out}");
+    assert!(err.contains("changed since you trusted it"), "{err}");
+    assert!(err.contains("builder trust"), "{err}");
+
+    env.ok(&["trust"]);
+    let shown = env.ok(&["config", "show", "--effective"]);
+    assert!(shown.contains("pipeline.subagents"), "{shown}");
+    assert_eq!(env.config_text().matches("fingerprint").count(), 1);
+
+    assert!(env.ok(&["untrust"]).starts_with("Removed trust"));
+    assert!(!env.config_text().contains("fingerprint"));
+    assert!(
+        env.ok(&["untrust"])
+            .trim_end()
+            .ends_with("was not trusted.")
+    );
+}
+
+#[test]
+fn builder_trust_takes_a_path_and_refuses_one_that_does_not_exist() {
+    let env = Env::new();
+    let other = tempfile::tempdir().unwrap();
+    let path = other.path().to_str().unwrap();
+    assert!(env.ok(&["trust", path]).starts_with("Trusted "));
+    assert!(env.config_text().contains("trusted_workspaces"));
+    let err = env.fails(&["trust", "/definitely/not/a/workspace"]);
+    assert!(err.contains("does not exist"), "{err}");
+}
+
+#[test]
+fn only_an_interactive_start_may_ask_and_without_a_terminal_it_does_not() {
+    let env = Env::new();
+    env.project_file(".builder/hooks.toml", "# hooks\n");
+    // A conversation without a terminal fails before any question.
+    let err = env.fails(&[]);
+    assert!(err.contains("requires a terminal"), "{err}");
+    assert!(!err.contains("[t]rust"), "{err}");
+    // A command that never prompts reports the notice instead.
+    let output = env.run(&["config", "show", "--effective"]);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("builder trust"), "{err}");
+    assert!(!err.contains("[t]rust"), "{err}");
+    assert!(!env.config_text().contains("trusted_workspaces"));
+}

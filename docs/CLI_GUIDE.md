@@ -45,6 +45,8 @@ Input history lasts for the current process. Submitted conversations remain dura
 | `builder run --session 5e20a117 "Now add tests"` | Continue a session in a script |
 | `builder export 5e20a117 --json` | Export full messages and tool calls |
 | `builder models` | Discover endpoint models |
+| `builder trust [PATH]` | Trust a workspace's own hooks, MCP servers and project settings, pinned to those files as they are now (default: the current workspace) |
+| `builder untrust [PATH]` | Remove that trust |
 | `builder doctor` | Validate config/storage/discovery and actively probe generation, JSON, and native/parallel tool calls |
 | `builder config show` | Inspect all profiles, credentials hidden |
 | `builder config show --effective` | Print the profile a session would run, and where each setting came from |
@@ -64,7 +66,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
+Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -173,7 +175,26 @@ The approval prompt also offers session grants. For a tool other than a shell co
 
 By default shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace (see the optional sandbox below). On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
 
-Hooks and MCP servers run commands, and project settings choose which of your profiles a session talks to, so a workspace's own `.builder/hooks.toml`, `.builder/mcp.json`, `.builder.toml`, `.builder/config.toml` and `.builder/config.local.toml` are ignored until you list its canonical path in `trusted_workspaces = ["/path/to/repo"]` in your user `config.toml`; an untrusted workspace that has any of these files prints a one-line notice naming them at startup and in `builder doctor`. One check decides for all of them, and an ignored file is not even read, so a malformed one cannot stop a session in an untrusted workspace. Your user-global `hooks.toml` and `mcp.json` always apply; they live in Builder's config directory, which follows `--home`/`BUILDER_HOME`, then `XDG_CONFIG_HOME`, then `~/.config/builder`. Trust is by path, not by content: a `git pull` or an unsandboxed shell command that rewrites a trusted workspace's `.builder/hooks.toml` or `mcp.json` takes effect at the next start without a prompt, so trust only repositories whose updates you review. File tools never read or write anything inside the config directory, even when the workspace contains it (a workspace of `~`).
+Hooks and MCP servers run commands, and project settings choose which of your profiles a session talks to, so a workspace's own `.builder/hooks.toml`, `.builder/mcp.json`, `.builder.toml`, `.builder/config.toml` and `.builder/config.local.toml` (the *gated files*) are ignored until you trust the workspace. One check decides for all of them, and an ignored file is not even read, so a malformed one cannot stop a session in an untrusted workspace. Your user-global `hooks.toml` and `mcp.json` always apply; they live in Builder's config directory, which follows `--home`/`BUILDER_HOME`, then `XDG_CONFIG_HOME`, then `~/.config/builder`.
+
+Trust is recorded only in your user `config.toml`, as `trusted_workspaces`. An entry is a path, or a path with a fingerprint:
+
+```toml
+trusted_workspaces = [
+  { path = "/work/repo", fingerprint = "9f2c..." },  # trust by content
+  "/work/legacy",                                    # trust by path
+]
+```
+
+A fingerprint is a SHA-256 over the gated files' paths and contents (a file that is absent counts too). While it matches, the workspace is trusted; if any gated file is edited, added or removed, for example by a `git pull`, the workspace is untrusted again until you grant it again. A plain path entry is **trust by path**: whatever the gated files say later is honored at the next start without a prompt, so list a workspace that way only if you review every update to it. `builder trust` always writes the fingerprint form.
+
+- `builder trust [PATH]` records the canonical path and the current fingerprint (default: the `-C` workspace). Run it again after reviewing a change.
+- `builder untrust [PATH]` removes the entry, whichever form it has.
+- `/trust` in a conversation does the same for the session's workspace and says it applies at the next start.
+- An interactive start (`builder`, `builder chat`, `builder resume`) in a workspace whose gated files are untrusted or changed stops before loading them and shows what they would do: each hook's event and command, each MCP server's name and command line, and the config keys the project files set (never their values), with "It changed since you trusted it." where that applies. Answer `t` to trust (the files then load in this same start); anything else, including Enter, is "not now" and the files stay ignored. What it shows is the workspace's own text, so control sequences are stripped, line breaks folded, secrets redacted and long lines clipped.
+- `builder run`, scheduled runs, `builder remote`, `builder models` and `builder doctor` never prompt. They ignore the gated files and print a one-line notice that names them and says to run `builder trust`.
+
+File tools never read or write anything inside the config directory, even when the workspace contains it (a workspace of `~`).
 
 A hooks file that fails to load blocks every tool call with the reason. `PreToolUse` hooks run for every tool call that no deny, plan mode or `--approval read-only` has refused already, read-only ones included, and receive the call as JSON on stdin with its raw, unredacted and untruncated arguments, so a guard sees the whole command or file content however long. Hook commands run with the workspace root as their working directory, which the agent can edit: point hooks at scripts by absolute path, outside the workspace. Hooks for a batch of parallel reads run concurrently, so a stateful hook must tolerate overlap. `PostToolUse` hooks run once for every tool call that ran, from the same place as `PreToolUse`: file and shell tools, reads, MCP tools, `read_skill`, subagents and worktree subagents, `research` (including `candidate_apply`), memory tools and `todo_write`. A call that was refused, blocked by a `PreToolUse` hook or declined by you does not run them. Each hook's output is appended to the call's result, so the model reads it in its next request, and a hook marked `run_on_error` also runs for a failed call and its output is appended to the error. A `research` result carries it in a `hook_feedback` field. A broken hooks file also blocks internal calls such as `/undo` and `/rewind`; fix or remove the file first. A research `candidate_test` and a worktree subagent run under the same hooks and sandbox policy as their parent.
 
@@ -259,7 +280,7 @@ A later layer wins for the setting it names. The project's values and the flags 
 
 ### Project settings
 
-A repository can ship `.builder.toml`, `.builder/config.toml` and `.builder/config.local.toml`. They are read in that order, only for a workspace in `trusted_workspaces` in your user config (an untrusted workspace's copies are ignored, with a notice), and all three have the same, deliberately small vocabulary. A cloned or downloaded repository can contain any of them, `.local` included, so none is treated as yours.
+A repository can ship `.builder.toml`, `.builder/config.toml` and `.builder/config.local.toml`. They are read in that order, only for a trusted workspace (see [workspace trust](#workspace-tools-and-permissions); an untrusted workspace's copies are ignored, with a notice), and all three have the same, deliberately small vocabulary. A cloned or downloaded repository can contain any of them, `.local` included, so none is treated as yours.
 
 ```toml
 default_profile = "cloud"            # one of your own profiles

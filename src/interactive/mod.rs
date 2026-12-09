@@ -197,6 +197,19 @@ pub(crate) async fn run(
                     report(&error);
                 }
             }
+            "/trust" => {
+                let said = crate::commands::trust::apply(
+                    &mut state.config,
+                    None,
+                    &state.config_home,
+                    agent.workspace.root(),
+                    config::TrustChange::Grant { reviewed: None },
+                );
+                match said {
+                    Ok(said) => println!("{said} It applies at the next start."),
+                    Err(error) => report(&error),
+                }
+            }
             "/memory" => {
                 stop_memory_task(&mut memory_task).await;
                 handle_memory_command(agent, &mut state, plain).await;

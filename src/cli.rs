@@ -116,6 +116,11 @@ pub enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
+    /// Trust a workspace's own hooks, MCP servers and project settings,
+    /// pinned to the files as they are now (default: the current workspace).
+    Trust { path: Option<PathBuf> },
+    /// Stop trusting a workspace (default: the current workspace).
+    Untrust { path: Option<PathBuf> },
     /// Check configuration, storage, and endpoint model discovery.
     Doctor,
     /// List models advertised by the active endpoint.
@@ -249,6 +254,17 @@ impl From<ImportFormat> for builder_core::config::import::Format {
 }
 
 impl Cli {
+    /// Whether this invocation starts a conversation at a terminal, the only
+    /// kind that may stop to ask the user anything (such as whether to trust
+    /// the workspace). `run`, `doctor`, `models` and every other command
+    /// never prompt.
+    pub fn is_interactive(&self) -> bool {
+        matches!(
+            self.command,
+            None | Some(Command::Chat { .. } | Command::Resume { .. })
+        )
+    }
+
     pub fn approval_mode(&self) -> ApprovalMode {
         if self.auto {
             ApprovalMode::Trust
@@ -294,6 +310,30 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["builder", "--auto", "--approval", "read-only"]).is_err());
+    }
+
+    #[test]
+    fn only_a_conversation_is_interactive() {
+        let interactive = |args: &[&str]| {
+            let mut argv = vec!["builder"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv).unwrap().is_interactive()
+        };
+        for args in [&[][..], &["chat"], &["chat", "hi"], &["resume"]] {
+            assert!(interactive(args), "{args:?}");
+        }
+        for args in [
+            &["run", "hi"][..],
+            &["doctor"],
+            &["models"],
+            &["daemon"],
+            &["remote"],
+            &["sessions"],
+            &["trust"],
+            &["untrust"],
+        ] {
+            assert!(!interactive(args), "{args:?}");
+        }
     }
 
     #[test]
