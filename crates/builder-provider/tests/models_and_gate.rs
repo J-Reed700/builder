@@ -582,6 +582,68 @@ async fn lazy_swap_does_not_poison_props_and_reprobes_automatically_after_swap()
 }
 
 #[tokio::test]
+async fn a_gate_reply_over_a_mebibyte_is_refused() {
+    use builder_provider::gate::GateSwitchError;
+
+    let (addr, server) = spawn_mock(|req| {
+        if req.target == "/gate/switch" {
+            let mut reply = MockReply::json(200, "OK", &json!({"status": "switched"}));
+            reply.body = format!("{{\"pad\":\"{}\"}}", "x".repeat(1024 * 1024));
+            return reply;
+        }
+        MockReply::not_found()
+    })
+    .await;
+    let ep = Endpoint::new(Profile {
+        base_url: format!("http://{addr}/v1"),
+        ..Profile::default()
+    })
+    .unwrap();
+    let error = ep.switch_gate_model("big").await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<GateSwitchError>(),
+            Some(GateSwitchError::Protocol { detail }) if detail.contains("exceeds 1 MiB")
+        ),
+        "{error:#}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_swap_goes_through_the_profiles_proxy_like_any_other_request() {
+    let (proxy, server) = spawn_mock(|req| {
+        if req.method == "POST" && req.target.ends_with("/gate/switch") {
+            return MockReply::json(
+                200,
+                "OK",
+                &json!({"status": "switched", "model": "big", "elapsed_s": 0.1}),
+            );
+        }
+        MockReply::not_found()
+    })
+    .await;
+    // Timeouts shorter than a swap needs, so the swap has a client of its own.
+    let ep = Endpoint::new(Profile {
+        base_url: "http://gate.invalid/v1".into(),
+        idle_timeout_secs: 1,
+        request_timeout_secs: 5,
+        transport: builder_core::config::TransportOptions {
+            proxy_url: Some(format!("http://{proxy}")),
+            ca_cert_path: None,
+        },
+        ..Profile::default()
+    })
+    .unwrap();
+    let switched = ep.switch_gate_model("big").await.unwrap();
+    assert_eq!(
+        switched.map(|result| result.status).as_deref(),
+        Some("switched")
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn switch_gate_model_retries_transient_errors_and_returns_typed_invalid_model() {
     use builder_provider::gate::GateSwitchError;
     use std::sync::atomic::AtomicUsize;

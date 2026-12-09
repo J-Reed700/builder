@@ -1,14 +1,17 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
 //! Authenticates like pi and Claude Code: API keys as `x-api-key`, Claude
 //! Pro/Max OAuth tokens as a bearer token with the OAuth beta and identity.
-use super::{Options, Progress, Request, in_stream_error, read_events, sensitive};
+use super::{
+    Options, Progress, Request, in_stream_error, read_events, resolve_credential, sensitive,
+    split_system, tool_parts,
+};
 use crate::{
-    Activity, Event, OutputLimit,
+    Activity, Event, OutputLimit, effort,
     failure::Failure,
     reply::{Reply, validate},
 };
-use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, Secret, SessionRuntimeConfig, ToolChoice};
+use anyhow::{Result, bail};
+use builder_core::config::{Profile, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
@@ -22,22 +25,6 @@ const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
 /// Claude Code (same identity pi sends).
 const OAUTH_USER_AGENT: &str = "claude-cli/2.1.280";
 const OAUTH_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-/// Environment fallbacks, in priority order, when the profile has no credential.
-const TOKEN_ENV: [&str; 2] = ["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"];
-
-/// The profile's credential: `api_key`, then `api_key_env`, then the standard
-/// Anthropic environment variables. Profile settings override the environment.
-fn token(profile: &Profile) -> Result<Option<String>> {
-    if let Some(secret) = &profile.api_key {
-        return secret.resolve().map(Some);
-    }
-    if let Some(env) = &profile.api_key_env {
-        return Secret::Environment { env: env.clone() }.resolve().map(Some);
-    }
-    Ok(TOKEN_ENV
-        .iter()
-        .find_map(|env| std::env::var(env).ok().filter(|v| !v.trim().is_empty())))
-}
 
 /// Adds Anthropic auth and version headers. Returns whether the credential is
 /// a subscription OAuth token, which changes the request body.
@@ -49,9 +36,9 @@ pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<bo
     if headers.contains_key(AUTHORIZATION) || headers.contains_key("x-api-key") {
         return Ok(false);
     }
-    let Some(token) = token(profile)? else {
+    let Some(token) = resolve_credential(profile)? else {
         bail!(
-            "No Claude credential. Set ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN, or run `builder config token`"
+            "No Claude credential. Set `api_key` or `api_key_env` on the profile, or, for api.anthropic.com, ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN"
         );
     };
     let token = token.trim();
@@ -170,25 +157,14 @@ pub(super) fn encode(
     options: &Options,
     oauth: bool,
 ) -> Result<Request> {
-    let leading = messages
-        .iter()
-        .take_while(|m| m.role == Role::System)
-        .count();
+    let (system_texts, conversation) = split_system(messages)?;
     let mut system: Vec<Value> = Vec::new();
     if oauth {
         system.push(text_block(OAUTH_IDENTITY));
     }
-    for message in &messages[..leading] {
-        ensure!(
-            message.tool_calls.is_empty() && message.tool_call_id.is_none(),
-            "Leading system messages must not contain tool metadata"
-        );
-        if let Some(text) = message.content.as_deref().filter(|t| !t.trim().is_empty()) {
-            system.push(text_block(text));
-        }
-    }
+    system.extend(system_texts.into_iter().map(text_block));
     let mut wire: Vec<Value> = Vec::with_capacity(messages.len());
-    for message in &messages[leading..] {
+    for message in conversation {
         let text = message.content.as_deref().filter(|t| !t.trim().is_empty());
         match message.role {
             // Later system messages are request-only context; the API has one
@@ -264,13 +240,8 @@ pub(super) fn encode(
         let mut defs: Vec<Value> = tools
             .iter()
             .map(|tool| {
-                let f = tool.get("function").unwrap_or(tool);
-                json!({
-                    "name": f["name"],
-                    "description": f.get("description").cloned().unwrap_or(json!("")),
-                    "input_schema": f.get("parameters").cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                })
+                let (name, description, schema) = tool_parts(tool);
+                json!({"name": name, "description": description, "input_schema": schema})
             })
             .collect();
         if let Some(last) = defs.last_mut() {
@@ -295,6 +266,15 @@ pub(super) fn encode(
     if !c.stop.is_empty() {
         body["stop_sequences"] = json!(c.stop);
     }
+    // The user's level, as a thinking block. The budget stays below
+    // `max_tokens`, which this never raises: the request's output allowance is
+    // the caller's to size. An `extra_body.thinking` replaces it.
+    if !options.suppress_thinking
+        && let Some(level) = runtime.reasoning_effort
+        && let Some(budget) = effort::anthropic_budget(level, options.max_output_tokens)
+    {
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    }
     for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
@@ -315,6 +295,12 @@ pub(super) fn encode(
         && let Some(object) = body.as_object_mut()
     {
         object.remove("thinking");
+    }
+    // Thinking takes no `top_k`, `top_p` outside 0.95..1 or `temperature`
+    // other than 1, so none is sent with it. Judged on the final body: it
+    // depends on whether the thinking survived the drop above.
+    if body.get("thinking").is_some_and(|t| t["type"] == "enabled") {
+        effort::drop_sampling(&mut body, ["temperature", "top_p", "top_k"]);
     }
     Ok(Request { body, prompt_bytes })
 }
@@ -583,6 +569,7 @@ pub(super) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::config::{Api, Secret};
 
     fn call(id: &str, args: &str) -> ToolCall {
         ToolCall {
@@ -812,5 +799,127 @@ mod tests {
         });
         assert!(result.unwrap_err().output_limit);
         assert_eq!(usage, [Some(40_312)]);
+    }
+
+    fn thinking_options(max_output_tokens: usize) -> Options {
+        Options {
+            max_output_tokens,
+            json_mode: false,
+            suppress_thinking: false,
+            llama_cpp: false,
+        }
+    }
+
+    fn sampled(effort: Option<builder_core::config::ReasoningEffort>) -> SessionRuntimeConfig {
+        let mut profile = Profile::default();
+        profile.completion.temperature = Some(0.6);
+        profile.completion.top_p = Some(0.9);
+        profile.completion.top_k = Some(40);
+        profile.reasoning_effort = effort;
+        SessionRuntimeConfig::from(&profile)
+    }
+
+    fn encode_user(runtime: &SessionRuntimeConfig, max: usize) -> Value {
+        encode(
+            runtime,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &thinking_options(max),
+            false,
+        )
+        .unwrap()
+        .body
+    }
+
+    #[test]
+    fn an_effort_becomes_a_budget_below_max_tokens_which_is_never_raised() {
+        use builder_core::config::ReasoningEffort::{High, Low, Medium};
+        let body = encode_user(&sampled(Some(Medium)), 16_384);
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 10_240})
+        );
+        assert_eq!(body["max_tokens"], 16_384);
+        let clamped = encode_user(&sampled(Some(High)), 8192);
+        assert_eq!(clamped["thinking"]["budget_tokens"], 7168);
+        assert_eq!(clamped["max_tokens"], 8192);
+        // A small allowance stays as granted, and with no room there is no thinking.
+        let small = encode_user(&sampled(Some(Low)), 1500);
+        assert!(small.get("thinking").is_none());
+        assert_eq!(small["max_tokens"], 1500);
+    }
+
+    #[test]
+    fn thinking_replaces_every_sampling_parameter_judged_on_the_final_body() {
+        use builder_core::config::ReasoningEffort::{Medium, None as Off};
+        let on = encode_user(&sampled(Some(Medium)), 16_384);
+        for key in ["temperature", "top_p", "top_k"] {
+            assert!(on.get(key).is_none(), "{key} with thinking on");
+        }
+        // Level off, or no room for thinking: the user's sampling goes through.
+        for body in [
+            encode_user(&sampled(Some(Off)), 16_384),
+            encode_user(&sampled(Some(Medium)), 1500),
+            encode_user(&sampled(None), 16_384),
+        ] {
+            assert_eq!(
+                (
+                    body["temperature"].clone(),
+                    body["top_p"].clone(),
+                    body["top_k"].clone()
+                ),
+                (json!(0.6), json!(0.9), json!(40))
+            );
+        }
+        // The user's own thinking block counts as on.
+        let mut own = sampled(None);
+        own.extra_body.insert(
+            "thinking".into(),
+            json!({"type": "enabled", "budget_tokens": 2048}),
+        );
+        assert!(encode_user(&own, 16_384).get("top_k").is_none());
+    }
+
+    #[test]
+    fn thinking_dropped_for_the_tool_history_keeps_sampling() {
+        use builder_core::config::ReasoningEffort::Medium;
+        let runtime = sampled(Some(Medium));
+        let assistant = Message {
+            tool_calls: vec![call("c1", "{}")],
+            ..Message::text(Role::Assistant, "")
+        };
+        let messages = [
+            Message::text(Role::User, "go"),
+            assistant,
+            Message::tool("c1", "r".into()),
+        ];
+        let body = encode(&runtime, &messages, &[], &thinking_options(16_384), false)
+            .unwrap()
+            .body;
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["top_k"], 40);
+        assert_eq!(body["max_tokens"], 16_384);
+    }
+
+    #[test]
+    fn an_ambient_credential_is_used_only_for_the_official_host_over_https() {
+        let profile = |base_url: &str| Profile {
+            api: Api::Anthropic,
+            base_url: base_url.into(),
+            ..Profile::default()
+        };
+        // Whatever the environment holds, a gateway is never handed it.
+        for base_url in [
+            "https://gateway.example.com/v1",
+            "http://api.anthropic.com/v1",
+            "http://localhost:4000/v1",
+        ] {
+            let mut headers = HeaderMap::new();
+            assert!(
+                authorize(&profile(base_url), &mut headers).is_err(),
+                "{base_url}"
+            );
+            assert!(headers.get("x-api-key").is_none() && headers.get(AUTHORIZATION).is_none());
+        }
     }
 }

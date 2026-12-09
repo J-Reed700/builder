@@ -1,7 +1,7 @@
 //! What a profile knows about one model it serves: tuned settings
 //! ([`ModelSettings`], under `[profiles.<name>.models."<id>"]`) and what the
 //! model costs ([`ModelPricing`]).
-use super::{CompletionOptions, Profile, ReasoningHistory, validate_extra_body_key};
+use super::{Api, CompletionOptions, Profile, ReasoningHistory};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -84,7 +84,7 @@ impl ModelSettings {
     /// Check what this entry says on its own. Whether its window and output
     /// budget fit together once laid over the profile is checked by
     /// [`Profile::validate`], which sees both.
-    pub fn validate(&self, model: &str) -> Result<()> {
+    pub fn validate(&self, model: &str, api: Api) -> Result<()> {
         ensure!(
             self.context_tokens != Some(0),
             "models.\"{model}\".context_tokens must be positive"
@@ -96,7 +96,7 @@ impl ModelSettings {
         self.completion.validate()?;
         self.extra_body
             .keys()
-            .try_for_each(|key| validate_extra_body_key(key))?;
+            .try_for_each(|key| api.check_body_key(key))?;
         if let Some(pricing) = &self.pricing {
             pricing.validate()?;
         }
@@ -273,8 +273,14 @@ output_per_million = 1.6
                 ..ModelSettings::default()
             },
         ] {
-            assert!(bad.validate("m").is_err(), "{bad:?}");
+            assert!(bad.validate("m", Api::OpenAi).is_err(), "{bad:?}");
         }
+        let gemini_body = ModelSettings {
+            extra_body: BTreeMap::from([("contents".into(), serde_json::json!([]))]),
+            ..ModelSettings::default()
+        };
+        assert!(gemini_body.validate("m", Api::Gemini).is_err());
+        assert!(gemini_body.validate("m", Api::OpenAi).is_ok());
         let mut profile = Profile::default();
         profile.models.insert(" ".into(), ModelSettings::default());
         assert!(profile.validate().is_err());

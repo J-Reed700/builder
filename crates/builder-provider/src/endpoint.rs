@@ -4,16 +4,18 @@
 //! shares the same guarantees.
 use crate::failure::{Failure, extract_http_error_detail, parse_retry_after};
 use crate::gate::{
-    GateStatus, GateSwitchResult, SwitchTransport, is_model_mismatch, parse_gate_status,
-    switch_model,
+    GateStatus, GateSwitchResult, SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS,
+    SwitchTransport, is_model_mismatch, parse_gate_status, switch_model,
 };
-use crate::models::{ModelCatalog, merge_model_catalog};
+use crate::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
 use crate::protocol::{Options, Protocol};
 use crate::reply::Reply;
 use crate::{Event, OutputLimit, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::{
-    config::{Api, Profile, SessionRuntimeConfig, ToolChoice},
+    config::{
+        Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice, TransportOptions,
+    },
     protocol::Message,
 };
 use futures_util::StreamExt;
@@ -62,14 +64,68 @@ enum ProbeOutcome {
     Transient,
 }
 
-/// Immutable HTTP transport state. Only rebuilt when URL, protocol, auth, or
-/// HTTP timeouts actually change — never on `/model`, `/set`, or `fit_context`.
+/// A profile's proxy and extra root certificate, as the client was built from
+/// them: the certificate's bytes, not just its path, so a replaced file forces
+/// a rebuild.
+#[derive(Debug, PartialEq, Eq)]
+struct Network {
+    options: TransportOptions,
+    ca_pem: Option<Vec<u8>>,
+}
+
+impl Network {
+    fn load(options: &TransportOptions) -> Result<Self> {
+        let ca_pem = options
+            .ca_cert_path
+            .as_deref()
+            .map(|path| {
+                std::fs::read(path)
+                    .with_context(|| format!("Failed to read CA certificate at {path}"))
+            })
+            .transpose()?;
+        Ok(Self {
+            options: options.clone(),
+            ca_pem,
+        })
+    }
+
+    fn apply(&self, mut builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        // Neither error names the proxy: its URL may carry a password.
+        if let Some(proxy) = &self.options.proxy_url {
+            let proxy = reqwest::Proxy::all(proxy).map_err(|_| {
+                anyhow::anyhow!("Invalid transport.proxy_url (not shown: it may hold credentials)")
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        if let (Some(pem), Some(path)) = (&self.ca_pem, &self.options.ca_cert_path) {
+            let certs = reqwest::Certificate::from_pem_bundle(pem)
+                .with_context(|| format!("Invalid PEM CA certificate at {path}"))?;
+            // A file with no certificate would be trusted as nothing at all.
+            ensure!(
+                !certs.is_empty(),
+                "Invalid PEM CA certificate at {path}: it holds no certificate"
+            );
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        Ok(builder)
+    }
+}
+
+/// Immutable HTTP transport state. Only rebuilt when URL, protocol, auth,
+/// proxy, certificate or HTTP timeouts actually change — never on `/model`,
+/// `/set`, or `fit_context`.
 struct TransportConfig {
     client: reqwest::Client,
+    /// The client for a model swap, which loads a model and outlasts the
+    /// timeouts of an ordinary request. `None` when `client`'s are long enough.
+    swap_client: Option<reqwest::Client>,
     api: Api,
     base_url: String,
     headers: HeaderMap,
     protocol: Protocol,
+    network: Network,
     connect_timeout_secs: u64,
     idle_timeout_secs: u64,
     request_timeout_secs: u64,
@@ -80,22 +136,34 @@ struct TransportConfig {
 
 impl TransportConfig {
     /// The request headers and protocol `profile` produces, with every
-    /// credential resolved: custom header secrets, the API key, its env var,
-    /// and any protocol fallback variables.
+    /// credential resolved: custom header secrets, headers read from the
+    /// environment, the API key, its env var, and any protocol fallback
+    /// variables.
     fn resolve_auth(profile: &Profile) -> Result<(HeaderMap, Protocol)> {
         let mut headers = HeaderMap::new();
-        for (name, secret) in &profile.headers {
-            let name = HeaderName::from_bytes(name.as_bytes())
+        let literal = profile
+            .headers
+            .iter()
+            .map(|(name, secret)| (name, secret.clone()));
+        let from_env = profile
+            .env_headers
+            .iter()
+            .map(|(name, env)| (name, Secret::Environment { env: env.clone() }));
+        for (name, secret) in literal.chain(from_env) {
+            let header = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| anyhow::anyhow!("Invalid custom header name"))?;
             ensure!(
-                !headers.contains_key(&name),
+                !headers.contains_key(&header),
                 "Duplicate custom header (names are case-insensitive)"
             );
-            let mut value = HeaderValue::from_str(&secret.resolve()?).map_err(|_| {
-                anyhow::anyhow!("Invalid custom header value; expected a single-line HTTP header")
+            let resolved = secret.resolve().with_context(|| format!("Header {name}"))?;
+            let mut value = HeaderValue::from_str(&resolved).map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid value for header {name}; expected a single-line HTTP header"
+                )
             })?;
             value.set_sensitive(true);
-            headers.insert(name, value);
+            headers.insert(header, value);
         }
         let protocol = Protocol::connect(profile, &mut headers)?;
         Ok((headers, protocol))
@@ -103,18 +171,37 @@ impl TransportConfig {
 
     fn from_profile(profile: &Profile) -> Result<Self> {
         let (headers, protocol) = Self::resolve_auth(profile)?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(profile.connect_timeout_secs))
-            .read_timeout(Duration::from_secs(profile.idle_timeout_secs))
-            .timeout(Duration::from_secs(profile.request_timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let network = Network::load(&profile.transport)?;
+        let client_with = |idle_timeout_secs: u64, request_timeout_secs: u64| {
+            let builder = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(profile.connect_timeout_secs))
+                .read_timeout(Duration::from_secs(idle_timeout_secs))
+                .timeout(Duration::from_secs(request_timeout_secs))
+                .redirect(reqwest::redirect::Policy::none());
+            network.apply(builder)?.build().map_err(|e| {
+                anyhow::anyhow!("Could not build the HTTP client: {}", e.without_url())
+            })
+        };
+        let client = client_with(profile.idle_timeout_secs, profile.request_timeout_secs)?;
+        let swap_client = (profile.idle_timeout_secs < SWITCH_READ_TIMEOUT_SECS
+            || profile.request_timeout_secs < SWITCH_REQUEST_TIMEOUT_SECS)
+            .then(|| {
+                client_with(
+                    profile.idle_timeout_secs.max(SWITCH_READ_TIMEOUT_SECS),
+                    profile
+                        .request_timeout_secs
+                        .max(SWITCH_REQUEST_TIMEOUT_SECS),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             client,
+            swap_client,
             api: profile.api,
             base_url: profile.base_url.clone(),
             headers,
             protocol,
+            network,
             connect_timeout_secs: profile.connect_timeout_secs,
             idle_timeout_secs: profile.idle_timeout_secs,
             request_timeout_secs: profile.request_timeout_secs,
@@ -123,8 +210,10 @@ impl TransportConfig {
     }
 
     /// Whether `profile` yields the same transport. Credentials are compared
-    /// by their resolved values, held in memory only, so a rotated env var or
-    /// token file forces a rebuild even though the profile text is unchanged.
+    /// by their resolved values, held in memory only (the API key, every
+    /// custom and env header, and the proxy URL with its password), so a
+    /// rotated env var or token file forces a rebuild even though the profile
+    /// text is unchanged.
     fn is_compatible_with(&self, profile: &Profile) -> bool {
         let Ok((headers, protocol)) = Self::resolve_auth(profile) else {
             return false;
@@ -136,6 +225,7 @@ impl TransportConfig {
             && self.request_timeout_secs == profile.request_timeout_secs
             && self.protocol == protocol
             && self.headers == headers
+            && Network::load(&profile.transport).is_ok_and(|network| network == self.network)
     }
 
     fn endpoint(&self, suffix: &str) -> String {
@@ -329,7 +419,7 @@ impl Endpoint {
         Ok(url)
     }
 
-    async fn read_bounded_bytes(
+    pub(crate) async fn read_bounded_bytes(
         response: reqwest::Response,
         max_bytes: usize,
         limit_label: &str,
@@ -360,11 +450,12 @@ impl Endpoint {
             .headers(self.transport.headers.clone())
     }
 
-    /// The endpoint's model list (`GET /models`; both protocols serve it).
+    /// The endpoint's model list as the server serves it (`GET /models`);
+    /// [`merge_model_catalog`] reads both the OpenAI and the Gemini shape.
     pub async fn models(&self) -> Result<Value> {
         // Errors drop the URL: it may carry credentials in its query string.
         let sanitize = |e: reqwest::Error| anyhow::Error::new(e.without_url());
-        self.request(reqwest::Method::GET, "models")
+        self.request(reqwest::Method::GET, self.transport.protocol.models_path())
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -480,11 +571,12 @@ impl Endpoint {
         let url = Self::append_segments(self.transport.root_url()?, &["gate", "switch"])?;
         let runtime = self.runtime();
         let transport = SwitchTransport {
-            client: &self.transport.client,
+            client: self
+                .transport
+                .swap_client
+                .as_ref()
+                .unwrap_or(&self.transport.client),
             headers: &self.transport.headers,
-            connect_timeout_secs: self.transport.connect_timeout_secs,
-            idle_timeout_secs: self.transport.idle_timeout_secs,
-            request_timeout_secs: self.transport.request_timeout_secs,
             max_attempts: runtime.max_attempts,
         };
         let result = switch_model(&transport, url, model).await?;
@@ -661,15 +753,13 @@ impl Endpoint {
 
     async fn attempt(
         &self,
+        path: &str,
         body: &Value,
         stream: bool,
         emit: &mut dyn FnMut(Event),
     ) -> std::result::Result<Reply, Failure> {
         let response = self
-            .request(
-                reqwest::Method::POST,
-                self.transport.protocol.generate_path(),
-            )
+            .request(reqwest::Method::POST, path)
             .json(body)
             .send()
             .await
@@ -764,14 +854,17 @@ impl Endpoint {
             max_output_tokens,
             json_mode,
             suppress_thinking: self.suppress_thinking,
-            // Probe only when it can change the request.
-            llama_cpp: self.suppress_thinking
+            // Probe only when it can change the request: llama.cpp is told to
+            // think no more through its chat template.
+            llama_cpp: (self.suppress_thinking
+                || runtime.reasoning_effort == Some(ReasoningEffort::None))
                 && self.props_for_model(&runtime.model).await.is_some(),
         };
         let request = self
             .transport
             .protocol
             .encode(runtime, messages, tools, &options)?;
+        let path = self.transport.protocol.generate_path(runtime)?;
         emit(Event::Prompt {
             bytes: request.prompt_bytes,
         });
@@ -782,7 +875,10 @@ impl Endpoint {
                 number,
                 maximum: runtime.max_attempts,
             });
-            match self.attempt(&request.body, runtime.stream, emit).await {
+            match self
+                .attempt(&path, &request.body, runtime.stream, emit)
+                .await
+            {
                 Ok(reply) => return Ok(reply),
                 Err(failure) => {
                     if !failure.retry || number == runtime.max_attempts {
@@ -948,4 +1044,79 @@ impl Provider for Endpoint {
             .await
             .map(|reply| reply.message)
     }
+}
+
+const PROFILE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What one profile can serve: its models as the server lists them, or, when
+/// it cannot be asked (offline, no credential, slow), the model the profile
+/// names, with the reason in `warnings`.
+async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Option<String>) {
+    let configured = || ProfileModel {
+        profile: name.to_owned(),
+        model: profile.model.clone(),
+        is_local: profile.is_local(),
+        active: false,
+        switching: false,
+        context_tokens: Some(profile.context_tokens),
+        max_output_tokens: Some(profile.max_output_tokens),
+    };
+    let listed = async {
+        let endpoint = Endpoint::new(profile.clone())?;
+        endpoint.discover_models().await
+    };
+    match tokio::time::timeout(PROFILE_DISCOVERY_TIMEOUT, listed).await {
+        Ok(Ok(catalog)) => {
+            let mut models: Vec<ProfileModel> = catalog
+                .models
+                .into_iter()
+                .map(|entry| ProfileModel {
+                    profile: name.to_owned(),
+                    is_local: profile.is_local(),
+                    model: entry.id,
+                    active: entry.active,
+                    switching: entry.switching,
+                    context_tokens: entry.context_tokens.or(Some(profile.context_tokens)),
+                    max_output_tokens: entry.max_output_tokens.or(Some(profile.max_output_tokens)),
+                })
+                .collect();
+            if !models
+                .iter()
+                .any(|m| m.model.eq_ignore_ascii_case(&profile.model))
+            {
+                models.push(configured());
+            }
+            (models, None)
+        }
+        Ok(Err(error)) => (
+            vec![configured()],
+            Some(format!("profile '{name}': {error:#}")),
+        ),
+        Err(_) => (
+            vec![configured()],
+            Some(format!(
+                "profile '{name}': model discovery timed out after {}s",
+                PROFILE_DISCOVERY_TIMEOUT.as_secs()
+            )),
+        ),
+    }
+}
+
+/// Ask each of `profiles` (name, profile) what it serves, concurrently and
+/// within a bounded time each. This sends the profile's credentials to its
+/// endpoint, so callers pass only the profiles the user chose to probe: the
+/// active one, one they selected, or all of them on request.
+pub async fn discover_profile_models(profiles: &[(&str, &Profile)]) -> ProfileCatalog {
+    let results = futures_util::future::join_all(
+        profiles
+            .iter()
+            .map(|(name, profile)| discover_one(name, profile)),
+    )
+    .await;
+    let mut catalog = ProfileCatalog::default();
+    for (models, warning) in results {
+        catalog.models.extend(models);
+        catalog.warnings.extend(warning);
+    }
+    catalog
 }

@@ -1,12 +1,15 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
-use super::{Options, Progress, Request, in_stream_error, read_events, sensitive};
+use super::{
+    Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
+    resolve_credential, sensitive,
+};
 use crate::{
-    Activity, Event, OutputLimit,
+    Activity, Event, OutputLimit, effort,
     failure::Failure,
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, Secret, SessionRuntimeConfig, ToolChoice};
+use builder_core::config::{Profile, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -15,18 +18,14 @@ use std::collections::BTreeMap;
 const OPEN_THINK: &str = "<think>";
 const CLOSE_THINK: &str = "</think>";
 
-/// Bearer auth from `api_key` or `api_key_env`. Explicit proxy auth wins, and
-/// a shadowed API-key env var need not exist.
+/// Bearer auth from `api_key`, `api_key_env`, or the ambient variable of the
+/// vendor host (see `resolve_credential`); shared by the Responses API.
+/// Explicit proxy auth wins, and a shadowed API-key env var need not exist.
 pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()> {
     if headers.contains_key(AUTHORIZATION) {
         return Ok(());
     }
-    let key = match (&profile.api_key, &profile.api_key_env) {
-        (Some(secret), _) => Some(secret.resolve()?),
-        (_, Some(env)) => Some(Secret::Environment { env: env.clone() }.resolve()?),
-        _ => None,
-    };
-    if let Some(key) = key {
+    if let Some(key) = resolve_credential(profile)? {
         headers.insert(
             AUTHORIZATION,
             sensitive(&format!("Bearer {key}"), "API key")?,
@@ -114,6 +113,17 @@ pub(super) fn encode(
             body[key] = value.clone();
         }
     }
+    // The user's explicit level, translated once for this API; nothing is sent
+    // unless one was set, because most servers speaking this API do not know
+    // the field. An `extra_body` entry for the same key replaces it.
+    if !options.suppress_thinking
+        && let Some(level) = runtime.reasoning_effort
+    {
+        match effort::chat(&runtime.model, level, options.llama_cpp) {
+            effort::Chat::Field(wire) => body["reasoning_effort"] = json!(wire),
+            effort::Chat::TemplateOff => switch_thinking_off(&mut body),
+        }
+    }
     for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
@@ -122,12 +132,28 @@ pub(super) fn encode(
     {
         // Only where the switch is understood: an explicit extra_body entry
         // or a server that answered the llama.cpp probe.
-        if !body["chat_template_kwargs"].is_object() {
-            body["chat_template_kwargs"] = json!({});
-        }
-        body["chat_template_kwargs"]["enable_thinking"] = json!(false);
+        switch_thinking_off(&mut body);
+    }
+    // A reasoning request takes no sampling parameters. A `reasoning_effort`
+    // the user wrote into `extra_body` is theirs, with the sampling they chose
+    // beside it: servers that take the field mostly take sampling too.
+    if !runtime.extra_body.contains_key("reasoning_effort")
+        && body
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .is_some_and(|level| level != "none")
+    {
+        effort::drop_sampling(&mut body, ["temperature", "top_p", "top_k"]);
     }
     Ok(Request { body, prompt_bytes })
+}
+
+/// The llama.cpp chat-template switch for thinking.
+fn switch_thinking_off(body: &mut Value) {
+    if !body["chat_template_kwargs"].is_object() {
+        body["chat_template_kwargs"] = json!({});
+    }
+    body["chat_template_kwargs"]["enable_thinking"] = json!(false);
 }
 
 /// Extract OpenAI `usage` and llama.cpp/Strata `timings` from a response or SSE chunk.
@@ -362,16 +388,6 @@ fn merge_stream_identifier(target: &mut String, incoming: &str) {
         incoming.clone_into(target);
     } else {
         target.push_str(incoming);
-    }
-}
-
-/// Normalize empty OpenAI tool-call arguments (`""` -> `"{}"`) so zero-arg
-/// tools validate identically across OpenAI-compatible and Anthropic servers.
-fn normalize_tool_calls(calls: &mut [ToolCall]) {
-    for call in calls {
-        if call.function.arguments.trim().is_empty() {
-            call.function.arguments = "{}".into();
-        }
     }
 }
 
@@ -1072,5 +1088,109 @@ mod tests {
         }
         assert!(acc.finalize(&mut emit).unwrap_err().output_limit);
         assert_eq!(usage, [Some(51_234)]);
+    }
+
+    fn effort_options(llama_cpp: bool) -> Options {
+        Options {
+            max_output_tokens: 1024,
+            json_mode: false,
+            suppress_thinking: false,
+            llama_cpp,
+        }
+    }
+
+    fn effort_body(
+        model: &str,
+        effort: Option<builder_core::config::ReasoningEffort>,
+        llama_cpp: bool,
+        customize: impl FnOnce(&mut SessionRuntimeConfig),
+    ) -> Value {
+        let mut runtime = SessionRuntimeConfig::from(&Profile {
+            model: model.into(),
+            reasoning_effort: effort,
+            ..Profile::default()
+        });
+        runtime.completion.temperature = Some(0.6);
+        runtime.completion.top_p = Some(0.9);
+        customize(&mut runtime);
+        encode(
+            &runtime,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &effort_options(llama_cpp),
+        )
+        .unwrap()
+        .body
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_the_user_set_one() {
+        use builder_core::config::ReasoningEffort::{High, Max, None as Off};
+        assert!(
+            effort_body("gpt-5.1", None, false, |_| {})
+                .get("reasoning_effort")
+                .is_none()
+        );
+        assert_eq!(
+            effort_body("gpt-5.1", Some(High), false, |_| {})["reasoning_effort"],
+            "high"
+        );
+        assert_eq!(
+            effort_body("gpt-5.1", Some(Max), false, |_| {})["reasoning_effort"],
+            "xhigh"
+        );
+        assert_eq!(
+            effort_body("gpt-5.1", Some(Off), false, |_| {})["reasoning_effort"],
+            "none"
+        );
+        // The levels an o-series model does not take clamp to ones it does.
+        assert_eq!(
+            effort_body("o3", Some(Off), false, |_| {})["reasoning_effort"],
+            "low"
+        );
+    }
+
+    #[test]
+    fn none_on_llama_cpp_flips_the_chat_template_instead() {
+        use builder_core::config::ReasoningEffort::None as Off;
+        let body = effort_body("qwen3", Some(Off), true, |_| {});
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(body.get("reasoning_effort").is_none());
+        // Sampling is untouched: thinking is off.
+        assert_eq!(body["temperature"], 0.6);
+    }
+
+    #[test]
+    fn a_reasoning_effort_replaces_sampling_unless_extra_body_owns_it() {
+        use builder_core::config::ReasoningEffort::{High, None as Off};
+        let on = effort_body("o3", Some(High), false, |_| {});
+        assert!(on.get("temperature").is_none() && on.get("top_p").is_none());
+        let off = effort_body("gpt-5.1", Some(Off), false, |_| {});
+        assert_eq!(off["temperature"], 0.6);
+        let own = effort_body("any", Some(High), false, |runtime| {
+            runtime
+                .extra_body
+                .insert("reasoning_effort".into(), json!("low"));
+        });
+        assert_eq!(own["reasoning_effort"], "low");
+        assert_eq!(own["temperature"], 0.6);
+    }
+
+    #[test]
+    fn a_derived_request_never_sends_reasoning_effort() {
+        use builder_core::config::ReasoningEffort::High;
+        let runtime = SessionRuntimeConfig::from(&Profile {
+            reasoning_effort: Some(High),
+            ..Profile::default()
+        });
+        let options = Options {
+            suppress_thinking: true,
+            ..effort_options(true)
+        };
+        let body = encode(&runtime, &[Message::text(Role::User, "hi")], &[], &options)
+            .unwrap()
+            .body;
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
     }
 }

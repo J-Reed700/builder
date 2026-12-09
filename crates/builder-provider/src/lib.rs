@@ -1,8 +1,9 @@
 //! Provider boundary and model transport. No UI or filesystem tools.
 //!
 //! [`Endpoint`] is the one transport for every configured model. The wire
-//! format it speaks (OpenAI-compatible or Anthropic Messages) is chosen by the
-//! profile's `api` and implemented in `protocol`.
+//! format it speaks (Chat Completions, the Responses API, Anthropic Messages
+//! or Gemini) is chosen by the profile's `api` and implemented in `protocol`.
+mod effort;
 mod endpoint;
 mod failure;
 pub mod gate;
@@ -16,9 +17,10 @@ use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     protocol::{Message, Usage},
 };
-pub use endpoint::Endpoint;
+pub use effort::describe as describe_effort;
+pub use endpoint::{Endpoint, discover_profile_models};
 pub use gate::{GateStatus, GateSwitchError, GateSwitchResult};
-pub use models::{ModelCatalog, ModelEntry};
+pub use models::{ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel};
 pub use reply::Reply;
 use serde_json::Value;
 pub use sse::SseDecoder;

@@ -150,6 +150,7 @@ fn tool_call_msg(id: &str, name: &str, args: Value) -> Message {
             },
         }],
         tool_call_id: None,
+        provider_state: None,
     }
 }
 
@@ -508,6 +509,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
                 },
             ],
             tool_call_id: None,
+            provider_state: None,
         },
         // 3) Model outputs plan prose
         answer_msg("Plan: create out.txt with final content."),

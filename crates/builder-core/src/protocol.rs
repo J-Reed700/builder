@@ -1,4 +1,6 @@
+use crate::config::Api;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +22,21 @@ impl std::fmt::Display for Role {
     }
 }
 
+/// Reasoning continuity a provider needs back with an assistant turn and that
+/// means nothing to anyone else: Gemini's thought signatures, the Responses
+/// API's encrypted reasoning items. Builder never reads `data`; it stores it
+/// with the message and hands it back to the API that produced it
+/// ([`Message::provider_state_for`]), never to another.
+///
+/// It is part of the durable history, so it persists and resumes with the
+/// session, counts toward prompt-size estimates (it is sent on every request),
+/// and is dropped when compaction replaces the turn with a summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderState {
+    pub api: Api,
+    pub data: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub role: Role,
@@ -32,6 +49,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Opaque reasoning state of an assistant turn; see [`ProviderState`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<ProviderState>,
 }
 
 impl Message {
@@ -42,6 +62,7 @@ impl Message {
             reasoning: None,
             tool_calls: vec![],
             tool_call_id: None,
+            provider_state: None,
         }
     }
     pub fn tool(id: &str, content: String) -> Self {
@@ -51,8 +72,19 @@ impl Message {
         }
     }
 
+    /// The provider state to replay when this turn goes to `api`: `None` when
+    /// there is none or it came from a different API.
+    pub fn provider_state_for(&self, api: Api) -> Option<&Value> {
+        self.provider_state
+            .as_ref()
+            .filter(|state| state.api == api)
+            .map(|state| &state.data)
+    }
+
     /// Serialized size of the representation that belongs in a future model
-    /// prompt. Reasoning is transcript-only and providers deliberately omit it.
+    /// prompt. Reasoning text is transcript-only and providers deliberately
+    /// omit it; provider state is replayed, so it counts (whichever API the
+    /// session is on, so a switch never makes the estimate too small).
     pub fn prompt_bytes(&self) -> Result<usize, serde_json::Error> {
         #[derive(Serialize)]
         struct PromptMessage<'a> {
@@ -62,6 +94,8 @@ impl Message {
             tool_calls: &'a [ToolCall],
             #[serde(skip_serializing_if = "Option::is_none")]
             tool_call_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            provider_state: Option<&'a ProviderState>,
         }
 
         serde_json::to_vec(&PromptMessage {
@@ -69,6 +103,7 @@ impl Message {
             content: self.content.as_deref(),
             tool_calls: &self.tool_calls,
             tool_call_id: self.tool_call_id.as_deref(),
+            provider_state: self.provider_state.as_ref(),
         })
         .map(|bytes| bytes.len())
     }
@@ -202,5 +237,67 @@ impl Usage {
                 None => self.timings = Some(other_timings),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn with_state(api: Api) -> Message {
+        Message {
+            provider_state: Some(ProviderState {
+                api,
+                data: json!({"calls": {"c1": "opaque-signature-bytes"}}),
+            }),
+            ..Message::text(Role::Assistant, "answer")
+        }
+    }
+
+    #[test]
+    fn provider_state_is_replayed_only_to_the_api_that_made_it() {
+        let message = with_state(Api::Gemini);
+        assert_eq!(
+            message.provider_state_for(Api::Gemini),
+            Some(&json!({"calls": {"c1": "opaque-signature-bytes"}}))
+        );
+        for api in [Api::OpenAi, Api::OpenAiResponses, Api::Anthropic] {
+            assert!(message.provider_state_for(api).is_none(), "{api}");
+        }
+        assert!(
+            Message::text(Role::Assistant, "x")
+                .provider_state_for(Api::Gemini)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_state_round_trips_and_is_absent_from_messages_without_it() {
+        let message = with_state(Api::OpenAiResponses);
+        let restored: Message =
+            serde_json::from_str(&serde_json::to_string(&message).unwrap()).unwrap();
+        assert_eq!(restored, message);
+        let plain = serde_json::to_string(&Message::text(Role::User, "hi")).unwrap();
+        assert!(!plain.contains("provider_state"), "{plain}");
+        // History stored before the field existed still loads.
+        let old: Message = serde_json::from_str(r#"{"role":"assistant","content":"x"}"#).unwrap();
+        assert!(old.provider_state.is_none());
+    }
+
+    #[test]
+    fn prompt_size_counts_provider_state_but_not_reasoning_text() {
+        let plain = Message::text(Role::Assistant, "answer");
+        let stateful = with_state(Api::Gemini);
+        let extra = stateful.prompt_bytes().unwrap() - plain.prompt_bytes().unwrap();
+        assert!(extra >= "opaque-signature-bytes".len(), "{extra}");
+        let reasoned = Message {
+            reasoning: Some("long hidden reasoning ".repeat(50)),
+            ..plain.clone()
+        };
+        assert_eq!(
+            reasoned.prompt_bytes().unwrap(),
+            plain.prompt_bytes().unwrap()
+        );
     }
 }
