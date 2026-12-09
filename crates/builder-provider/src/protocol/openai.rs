@@ -328,23 +328,35 @@ fn partial_tag_suffix_len(haystack: &str, needle: &str) -> usize {
     0
 }
 
-/// Merge a streaming `id` or `function.name` delta without duplicating servers
-/// that resend the full identifier on subsequent chunks, while never dropping
-/// incremental suffix fragments (such as `["edit", "_fil", "e"]`).
+/// Merge a streaming tool-call `id` or `function.name` delta.
+///
+/// The OpenAI format sends both whole in the first delta that carries them,
+/// but servers differ in what they send afterwards, and the wire gives no way
+/// to tell the cases apart, so this picks the reading that is right for each
+/// shape that can occur:
+/// - the first value is taken as is, and a later identical value is a resend;
+/// - a later value that extends the current one (`"e"` then `"edit"`) is a
+///   cumulative resend and replaces it;
+/// - anything else is an incremental fragment and is appended.
+///
+/// The rule is ambiguous exactly when a fragment equals the text so far or
+/// begins with all of it, because that reads as a resend or a cumulative
+/// value and the overlap is dropped instead of appended:
+/// - `"a"`, `"a"` for a true name `aa` gives `a`;
+/// - `"x"`, `"x_y"` for `xx_y` gives `x_y`;
+/// - `"ab"`, `"abc"` for `ababc` gives `abc`.
+///
+/// Servers that fragment identifiers split real tool names at token
+/// boundaries, and a name whose second fragment starts with its whole first
+/// fragment is not a name any tool has, so the rule stays as is.
 fn merge_stream_identifier(target: &mut String, incoming: &str) {
-    if incoming.is_empty() {
-        return;
-    }
     if target.is_empty() {
         target.push_str(incoming);
-    } else if target == incoming && target.len() > 1 {
-        // Repeated full-identifier resend; keep existing value.
-    } else if target.len() > 1 && incoming.starts_with(target.as_str()) {
-        // Cumulative resend containing the previous prefix plus new suffix.
-        target.clear();
-        target.push_str(incoming);
+    } else if incoming == target || incoming.is_empty() {
+        // A resend of what is already known.
+    } else if incoming.starts_with(target.as_str()) {
+        incoming.clone_into(target);
     } else {
-        // Genuine incremental fragment.
         target.push_str(incoming);
     }
 }
@@ -782,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_stream_identifier_preserves_incremental_suffix_fragments_and_skips_exact_resends() {
+    fn merge_stream_identifier_reads_resends_cumulative_values_and_fragments_correctly() {
         for (chunks, expected) in [
             (vec!["edit", "_fil", "e"], "edit_file"),
             (vec!["read", "_", "r", "ange"], "read_range"),
@@ -790,7 +802,11 @@ mod tests {
             (vec!["call_1", "call_1"], "call_1"),
             (vec!["list_files", "list_files"], "list_files"),
             (vec!["list", "list_files"], "list_files"),
-            (vec!["a", "a"], "aa"),
+            (vec!["e", "edit"], "edit"),
+            // A resend of the whole value after fragments.
+            (vec!["edit", "_file", "edit_file"], "edit_file"),
+            (vec!["te", "test_x"], "test_x"),
+            (vec!["a", "a"], "a"),
         ] {
             let mut merged = String::new();
             for chunk in &chunks {
