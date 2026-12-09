@@ -742,6 +742,15 @@ impl Config {
         }
         result
     }
+    /// The profile an agent starts on, resolved by `name` (the default when
+    /// `None`) with every reference it will follow checked: the one way every
+    /// start (a run, a schedule, a remote run, `/profile`) gets its profile.
+    pub fn profile_for_run(&self, name: Option<&str>) -> Result<(String, Profile)> {
+        let (name, profile) = self.profile(name)?;
+        self.check_references(&name)?;
+        Ok((name, profile))
+    }
+
     pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {
         let name = name.unwrap_or(&self.default_profile);
         match self.profiles.get(name) {
@@ -749,7 +758,12 @@ impl Config {
                 profile.validate()?;
                 Ok((name.into(), profile.clone()))
             }
-            None => bail!("Unknown profile '{name}'. Use builder config add."),
+            None => {
+                let known = self.profiles.keys().cloned().collect::<Vec<_>>().join(", ");
+                bail!(
+                    "Unknown profile '{name}'. Available profiles: {known}. Use builder config add."
+                )
+            }
         }
     }
 }
@@ -907,6 +921,24 @@ roles = ["chat"]
         );
         // Only the routing of the profile the run starts on is followed.
         config.check_references("claude").unwrap();
+    }
+
+    #[test]
+    fn a_profile_for_a_run_is_resolved_with_its_references_checked() {
+        let config = config_from(
+            "default_profile = \"local\"\n[profiles.local]\n[profiles.local.routing.planner]\nprofile = \"clod\"\n[profiles.claude]\n",
+        );
+        // The profile itself is fine; what it points at is not.
+        config.profile(Some("local")).unwrap();
+        let message = format!("{:#}", config.profile_for_run(None).unwrap_err());
+        assert!(message.contains("'clod'"), "{message}");
+        let (name, _) = config.profile_for_run(Some("claude")).unwrap();
+        assert_eq!(name, "claude");
+        let message = format!("{:#}", config.profile_for_run(Some("ghost")).unwrap_err());
+        assert!(
+            message.contains("Unknown profile 'ghost'") && message.contains("claude, local"),
+            "{message}"
+        );
     }
 
     #[test]

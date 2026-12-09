@@ -90,6 +90,42 @@ async fn invalid_run_inputs_never_create_sessions_or_reach_the_model() {
 }
 
 #[tokio::test]
+async fn a_run_on_a_profile_with_a_dangling_reference_never_reaches_the_model() {
+    let host = Host::new(vec![answer("never")], ApprovalMode::Ask).await;
+    // The profile the host runs on routes to a profile that is not in the
+    // config, as when someone removes it while the host is up.
+    let mut config = Config::load(host.home.path()).unwrap();
+    let name = config.default_profile.clone();
+    config.profiles.get_mut(&name).unwrap().routing.reviewer =
+        Some(builder_core::config::RoleTarget {
+            profile: Some("gone".into()),
+            model: None,
+        });
+    config.save(host.home.path()).unwrap();
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "operation": {"action":"message","prompt":"fixture"}
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 409);
+    assert!(
+        response.text().await.unwrap().contains("'gone'"),
+        "the error names the dangling profile"
+    );
+    assert!(host.requests.lock().unwrap().is_empty());
+    assert!(
+        host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn prompt_limit_is_in_utf8_bytes_and_accepts_the_exact_boundary() {
     let host = Host::new(vec![answer("boundary accepted")], ApprovalMode::Ask).await;
     // Keep the API byte boundary independent of the model context-budget limit.

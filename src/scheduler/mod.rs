@@ -90,7 +90,7 @@ async fn execute(
 ) -> Result<(RunStatus, String)> {
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
-    let (_, profile) = config.profile(Some(&definition.profile))?;
+    let (_, profile) = config.profile_for_run(Some(&definition.profile))?;
     ensure!(
         profile.supports_chat(),
         "Scheduled profile must support chat"

@@ -14,9 +14,9 @@ pub(crate) async fn run(
 ) -> Result<()> {
     crate::commands::config::validate_transient_override_scope(cli)?;
     let mut overrides = cli.profile_overrides()?;
+    let config = Config::load(&config_home)?;
+    let (_, base_profile) = config.profile_for_run(cli.profile.as_deref())?;
     if cli.model.is_some() {
-        let config = Config::load(&config_home)?;
-        let (_, base_profile) = config.profile(cli.profile.as_deref())?;
         let effective = overrides.apply_to(&base_profile)?;
         if let Ok(provider) = Endpoint::new(effective.clone())
             && let Some(canonical) = provider.resolve_model(&effective.model).await
