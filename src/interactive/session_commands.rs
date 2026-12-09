@@ -1,4 +1,5 @@
-//! Interactive session-control commands: `/profile`, `/plan`, `/escalate`, and `/status`.
+//! Interactive session-control commands: `/profile`, `/plan`, `/escalate`, `/undo`,
+//! `/rewind`, and `/status`.
 //!
 //! Extracted from `interactive::run` so session state transitions, profile
 //! switching, macro-phase routing, and status rendering stay orthogonal and
@@ -13,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{
         Agent, ApprovalMode, MacroPhaseRouter, RouteTransition, estimate_history_tokens, pending,
+        undo::UndoManager,
     },
     input::model::format_context_compact,
     ui,
@@ -350,6 +352,106 @@ async fn apply_interactive_transition(
         .cloned()
         .unwrap_or_else(|| transition.target_profile.clone());
     state.adopt_profile(store, &agent.session, transition.to_profile.clone(), base);
+    Ok(())
+}
+
+/// Parse `/rewind [--keep-files]`. Returns `keep_files`.
+pub(super) fn parse_rewind_args(command: &str) -> Result<bool> {
+    let rest = command.strip_prefix("/rewind").unwrap_or("").trim();
+    match rest {
+        "" => Ok(false),
+        "--keep-files" => Ok(true),
+        other => bail!("Unknown /rewind option {other:?}. Usage: /rewind [--keep-files]"),
+    }
+}
+
+/// Parse `/undo [n]`. Defaults to 1 turn.
+pub(super) fn parse_undo_args(command: &str) -> Result<usize> {
+    let rest = command.strip_prefix("/undo").unwrap_or("").trim();
+    if rest.is_empty() {
+        return Ok(1);
+    }
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 1 {
+        bail!("Usage: /undo [n] (where n is a positive integer number of turns)");
+    }
+    let turns: usize = parts[0]
+        .parse()
+        .ok()
+        .filter(|&n| n >= 1)
+        .context("Usage: /undo [n] (where n is a positive integer number of turns)")?;
+    Ok(turns)
+}
+
+/// Handle `/rewind [--keep-files]`: restores tracked workspace files by default
+/// (opt out with `--keep-files`) and restores the previous prompt into the composer.
+pub(super) fn handle_rewind_command(
+    command: &str,
+    agent: &Agent<Endpoint>,
+    store: &mut Store,
+    editor: &mut builder::input::Composer,
+) -> Result<()> {
+    let keep_files = parse_rewind_args(command)?;
+    let outcome = UndoManager::new(&agent.workspace).undo_turns(
+        store,
+        &agent.session,
+        1,
+        !keep_files,
+        true,
+    )?;
+    editor.set_draft(&outcome.prompt)?;
+    if keep_files {
+        println!(
+            "Last turn archived; previous message restored for editing. Enter sends it. Workspace changes were kept (--keep-files). View originals with /history archived."
+        );
+    } else if outcome.files.is_empty() {
+        println!(
+            "Last turn archived; previous message restored for editing. Enter sends it. View originals with /history archived."
+        );
+    } else {
+        println!(
+            "Last turn archived; previous message restored for editing. Enter sends it. {} View originals with /history archived.",
+            outcome.files.format_summary()
+        );
+    }
+    for warning in &outcome.files.warnings {
+        eprintln!("  Warning: {}", ui::safe(warning));
+    }
+    if outcome.uncertain > 0 {
+        eprintln!(
+            "An interrupted tool has an uncertain outcome. Inspect the workspace before sending the revised message."
+        );
+    }
+    Ok(())
+}
+
+/// Handle `/undo [n]`: restores tracked workspace files from the last `n` turns
+/// (default 1) and archives those conversation turns cleanly.
+pub(super) fn handle_undo_command(
+    command: &str,
+    agent: &Agent<Endpoint>,
+    store: &mut Store,
+) -> Result<()> {
+    let turns = parse_undo_args(command)?;
+    let outcome =
+        UndoManager::new(&agent.workspace).undo_turns(store, &agent.session, turns, true, false)?;
+    let label = if outcome.turns_undone == 1 {
+        "last turn".to_owned()
+    } else {
+        format!("last {} turns", outcome.turns_undone)
+    };
+    println!(
+        "Undid {label}. {} View originals with /history archived.",
+        outcome.files.format_summary()
+    );
+    for warning in &outcome.files.warnings {
+        eprintln!("  Warning: {}", ui::safe(warning));
+    }
+    if outcome.uncertain > 0 {
+        eprintln!(
+            "An interrupted tool has an uncertain outcome. Inspect the workspace before continuing."
+        );
+    }
     Ok(())
 }
 
@@ -755,5 +857,140 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(state.permissions.session_summary(), None);
+    }
+
+    #[test]
+    fn parse_rewind_and_undo_args_validate_flags_and_counts() {
+        assert!(!parse_rewind_args("/rewind").unwrap());
+        assert!(parse_rewind_args("/rewind --keep-files").unwrap());
+        assert!(parse_rewind_args("/rewind --unknown").is_err());
+
+        assert_eq!(parse_undo_args("/undo").unwrap(), 1);
+        assert_eq!(parse_undo_args("/undo 3").unwrap(), 3);
+        assert!(parse_undo_args("/undo 0").is_err());
+        assert!(parse_undo_args("/undo -1").is_err());
+        assert!(parse_undo_args("/undo abc").is_err());
+        assert!(parse_undo_args("/undo 1 2").is_err());
+    }
+
+    #[tokio::test]
+    async fn rewind_restores_files_by_default_and_keep_files_preserves_disk() {
+        use builder_core::store::TurnFileCheckpointInput;
+        use builder_tools::Action;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        std::fs::write(workspace_dir.path().join("note.txt"), "original\n").unwrap();
+
+        let workspace = Workspace::new(workspace_dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("rewind-cmd", "local", workspace_dir.path(), "system")
+            .unwrap();
+        let profile = Profile {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "test".into(),
+            ..Profile::default()
+        };
+        let agent = Agent {
+            extensions: None,
+            provider: Endpoint::new(profile.clone()).unwrap(),
+            memory: None,
+            profile,
+            workspace: workspace.clone(),
+            session: session.clone(),
+            approval: ApprovalMode::Trust,
+            max_rounds: None,
+        };
+
+        // Turn 1: edit note.txt
+        store
+            .append(&session, &Message::text(Role::User, "first edit"))
+            .unwrap();
+        let t1 = store.latest_user_seq(&session).unwrap();
+        workspace
+            .inspect(&Action::ReadFile {
+                path: "note.txt".into(),
+                start_line: None,
+                end_line: None,
+            })
+            .unwrap();
+        workspace
+            .execute(&Action::EditFile {
+                path: "note.txt".into(),
+                old: "original".into(),
+                new: "turn1".into(),
+            })
+            .await
+            .unwrap();
+        for rec in workspace.take_mutations() {
+            store
+                .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                    session_id: &session,
+                    turn_id: t1,
+                    path: &rec.relative_path,
+                    existed: rec.existed,
+                    backup_path: rec.backup_path.as_deref(),
+                    before_sha256: rec.before_sha256.as_deref(),
+                    after_sha256: Some(&rec.after_sha256),
+                })
+                .unwrap();
+        }
+        store
+            .append(&session, &Message::text(Role::Assistant, "ok 1"))
+            .unwrap();
+
+        // Turn 2: edit note.txt again
+        store
+            .append(&session, &Message::text(Role::User, "second edit"))
+            .unwrap();
+        let t2 = store.latest_user_seq(&session).unwrap();
+        workspace
+            .execute(&Action::EditFile {
+                path: "note.txt".into(),
+                old: "turn1".into(),
+                new: "turn2".into(),
+            })
+            .await
+            .unwrap();
+        for rec in workspace.take_mutations() {
+            store
+                .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                    session_id: &session,
+                    turn_id: t2,
+                    path: &rec.relative_path,
+                    existed: rec.existed,
+                    backup_path: rec.backup_path.as_deref(),
+                    before_sha256: rec.before_sha256.as_deref(),
+                    after_sha256: Some(&rec.after_sha256),
+                })
+                .unwrap();
+        }
+        store
+            .append(&session, &Message::text(Role::Assistant, "ok 2"))
+            .unwrap();
+
+        // `/rewind --keep-files` archives turn 2, restores draft, leaves disk at "turn2\n".
+        let mut editor = builder::input::Composer::default();
+        handle_rewind_command("/rewind --keep-files", &agent, &mut store, &mut editor).unwrap();
+        assert_eq!(
+            store.composer_draft(&session).unwrap().as_deref(),
+            Some("second edit")
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_dir.path().join("note.txt")).unwrap(),
+            "turn2\n"
+        );
+
+        // Default `/rewind` archives turn 1 and restores note.txt back to "original\n".
+        handle_rewind_command("/rewind", &agent, &mut store, &mut editor).unwrap();
+        assert_eq!(
+            store.composer_draft(&session).unwrap().as_deref(),
+            Some("first edit")
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_dir.path().join("note.txt")).unwrap(),
+            "original\n"
+        );
     }
 }
