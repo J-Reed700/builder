@@ -253,7 +253,7 @@ async fn app(cli: Cli) -> Result<()> {
     } else {
         let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
         builder::instructions::InstructionLoader::new(workspace.root(), Some(&config_home))
-            .append_static_instructions(&mut system)?;
+            .append_static_instructions(&mut system);
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,

@@ -273,7 +273,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             };
             let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.display());
             crate::instructions::InstructionLoader::new(&workspace, Some(&options.config_home))
-                .append_static_instructions(&mut system)?;
+                .append_static_instructions(&mut system);
             store.create(prompt, &name, &workspace, &system)?
         };
         let guard = store.lock(&session)?;

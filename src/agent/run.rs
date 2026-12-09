@@ -12,6 +12,7 @@ use super::{
     Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL,
     RunOptions, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
+use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
@@ -185,6 +186,7 @@ async fn run_loop<P: Provider>(
     }
     let mut runtime = SessionRuntimeConfig::from_profile(&access.as_ref().profile);
     let mut state = LoopState::default();
+    let mut reported_warnings = ReportedWarnings::default();
 
     for round in 0.. {
         if access.as_ref().max_rounds.is_some_and(|cap| round >= cap) {
@@ -282,6 +284,7 @@ async fn run_loop<P: Provider>(
                     todo_packet: round_plan.todo_packet.take(),
                     effective_context_tokens,
                     plan_mode,
+                    reported_warnings: &mut reported_warnings,
                 },
                 allowance.tokens(),
                 emit,
