@@ -70,9 +70,10 @@ impl OutputAllowance {
 
     /// Ends the current response and re-arms its one retry, at the allowance
     /// kept so far. A response spans its retries, which loop back to the
-    /// request, so this is called once when a response succeeds (or a new
-    /// response, such as a report, begins), never at the top of the retry
-    /// loop: that would allow unbounded growth.
+    /// request, so this is called once when a response completes, whether it
+    /// is then saved or rejected for another try (or when a new response, such
+    /// as a report, begins), never at the top of the retry loop: that would
+    /// allow unbounded growth.
     pub(super) fn next_response(&mut self) {
         self.retried = false;
     }

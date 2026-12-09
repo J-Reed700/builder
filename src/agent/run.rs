@@ -337,6 +337,9 @@ async fn run_loop<P: Provider>(
 
         match result {
             Ok(message) => {
+                // A response that completes ends here, whether it is saved or
+                // rejected for another try: the next one earns its own retry.
+                allowance.next_response();
                 match handle_model_response(
                     access.as_ref(),
                     store,
@@ -351,7 +354,7 @@ async fn run_loop<P: Provider>(
                 )? {
                     ResponseOutcome::Continue => continue,
                     ResponseOutcome::Done => return Ok(()),
-                    ResponseOutcome::Committed => allowance.next_response(),
+                    ResponseOutcome::Committed => {}
                 }
             }
             Err(error) => {
