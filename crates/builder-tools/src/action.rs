@@ -199,12 +199,29 @@ impl Action {
         }
     }
 
-    /// Reads the workspace without changing it: safe to run beside other
-    /// inspections and to close as retryable if interrupted.
+    /// Reads the workspace or the installed skills without changing anything:
+    /// safe to run beside other inspections and to close as retryable if
+    /// interrupted.
     pub fn is_inspection(&self) -> bool {
         matches!(
             self,
-            Self::ListFiles { .. } | Self::ReadFile { .. } | Self::Search { .. }
+            Self::ListFiles { .. }
+                | Self::ReadFile { .. }
+                | Self::Search { .. }
+                | Self::ReadSkill { .. }
+        )
+    }
+
+    /// Whether this action rewrites a workspace file. Every edit tool is
+    /// listed here, so a new one cannot be forgotten by a caller that
+    /// matches on tool names.
+    pub fn is_file_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteFile { .. }
+                | Self::EditFile { .. }
+                | Self::MultiEdit { .. }
+                | Self::ApplyPatch { .. }
         )
     }
 

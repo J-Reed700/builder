@@ -750,29 +750,110 @@ fn step_focus_counts_calls_on_the_current_item_until_the_plan_or_a_file_moves() 
 }
 
 #[test]
-fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading() {
-    for tool in [
-        "write_file",
-        "edit_file",
-        "multi_edit",
-        "shell",
-        "todo_write",
-    ] {
-        assert!(FocusStage::Read.offers(tool), "{tool}");
-        assert!(FocusStage::Edit.offers(tool), "{tool}");
+fn a_failed_apply_patch_asks_for_the_files_current_text_and_a_skill_read_is_fresh_evidence() {
+    let mut history = vec![Message::text(Role::User, "fix it")];
+    let mut outcomes = Outcomes::new();
+    exchange(
+        &mut history,
+        &mut outcomes,
+        "p1",
+        "apply_patch",
+        json!({"path":"a.rs","patch":"--- a\n+++ a\n"}),
+        "ERROR: the patch does not apply",
+        Some(ToolOutcome::Failed),
+    );
+    assert!(step_focus(&history, &outcomes).edit_failed);
+
+    assert!(
+        no_progress_streak_after_read_skill(),
+        "a first read of a skill is new evidence, as any other inspection"
+    );
+}
+
+fn no_progress_streak_after_read_skill() -> bool {
+    let mut history = vec![Message::text(Role::User, "task")];
+    let mut outcomes = Outcomes::new();
+    for id in ["s1", "s2"] {
+        exchange(
+            &mut history,
+            &mut outcomes,
+            id,
+            "shell",
+            json!({"command": id}),
+            "ok",
+            Some(ToolOutcome::Succeeded),
+        );
     }
-    assert!(FocusStage::Read.offers("read_file"));
-    assert!(!FocusStage::Edit.offers("read_file"));
-    for tool in [
-        "search",
-        "list_files",
-        "code_search",
-        "subagent",
-        "research",
-        "memory_search",
+    let stalled = no_progress_streak(&history, &outcomes);
+    exchange(
+        &mut history,
+        &mut outcomes,
+        "k1",
+        "read_skill",
+        json!({"name":"deploy"}),
+        "skill body",
+        Some(ToolOutcome::Succeeded),
+    );
+    no_progress_streak(&history, &outcomes) == 0 && stalled == 2
+}
+
+#[test]
+fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading() {
+    let decode = |name: &str, arguments: serde_json::Value| {
+        builder_tools::Action::from_call(&ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: arguments.to_string(),
+            },
+        })
+        .unwrap()
+    };
+    for (tool, arguments) in [
+        ("write_file", serde_json::json!({"path":"a","content":"b"})),
+        (
+            "edit_file",
+            serde_json::json!({"path":"a","old":"b","new":"c"}),
+        ),
+        (
+            "multi_edit",
+            serde_json::json!({"path":"a","edits":[{"old":"b","new":"c"}]}),
+        ),
+        (
+            "apply_patch",
+            serde_json::json!({"path":"a","patch":"--- a\n+++ a\n"}),
+        ),
+        ("shell", serde_json::json!({"command":"cargo test"})),
+        ("shell_bg", serde_json::json!({"command":"cargo test"})),
+        ("shell_logs", serde_json::json!({"id":"j"})),
+        ("shell_stop", serde_json::json!({"id":"j"})),
+        ("todo_write", serde_json::json!({"todos":[]})),
     ] {
-        assert!(!FocusStage::Read.offers(tool), "{tool}");
-        assert!(!FocusStage::Edit.offers(tool), "{tool}");
+        let action = decode(tool, arguments);
+        assert!(FocusStage::Read.offers(&action), "{tool}");
+        assert!(FocusStage::Edit.offers(&action), "{tool}");
+    }
+    let read = decode("read_file", serde_json::json!({"path":"a"}));
+    assert!(FocusStage::Read.offers(&read));
+    assert!(!FocusStage::Edit.offers(&read));
+    for (tool, arguments) in [
+        ("search", serde_json::json!({"query":"q"})),
+        ("list_files", serde_json::json!({})),
+        ("code_search", serde_json::json!({"query":"q"})),
+        (
+            "subagent",
+            serde_json::json!({"description":"d","prompt":"p"}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"status"}}),
+        ),
+        ("memory_search", serde_json::json!({"query":"q"})),
+    ] {
+        let action = decode(tool, arguments);
+        assert!(!FocusStage::Read.offers(&action), "{tool}");
+        assert!(!FocusStage::Edit.offers(&action), "{tool}");
     }
     assert!(FocusStage::Read < FocusStage::Edit);
 }

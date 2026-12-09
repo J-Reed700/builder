@@ -36,11 +36,20 @@ pub const SYSTEM: &str = "You are Builder, a careful and capable coding agent wo
 /// messages at the start alone; the label keeps the model from reading it as a
 /// new instruction. Tests and tooling skip messages that start with it.
 pub const RUNTIME_CONTEXT_HEADER: &str = "[Builder runtime context, not a user request: reference for this round only; the conversation above is the task]";
+/// The words every plan-mode refusal starts with, spelled once for both
+/// constants below.
+macro_rules! plan_mode_refusal_prefix {
+    () => {
+        "NOT RUN: Plan mode is active"
+    };
+}
 /// Prefix shared by plan-mode mechanical tool refusals.
-pub const PLAN_MODE_REFUSAL_PREFIX: &str = "NOT RUN: Plan mode is active";
+pub const PLAN_MODE_REFUSAL_PREFIX: &str = plan_mode_refusal_prefix!();
 /// Tool refusal returned when a model attempts a write or shell call during `/plan` mode.
-pub const PLAN_MODE_REFUSAL: &str =
-    "NOT RUN: Plan mode is active — run /plan off to execute edits/commands";
+pub const PLAN_MODE_REFUSAL: &str = concat!(
+    plan_mode_refusal_prefix!(),
+    " — run /plan off to execute edits/commands"
+);
 /// Trailing runtime instruction injected while interactive `/plan` mode is active.
 /// Keeps system prompt and tool JSON schemas 100% static for KV prefix caching.
 pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off.";
