@@ -9,7 +9,8 @@ use builder::{
 };
 use builder_core::{
     config::{
-        Config, OverrideAction, Profile, ProfileOverrides, describe_profile_setting, supported_keys,
+        Config, OverrideAction, Profile, ProfileOverrides, describe_profile_setting,
+        displayed_keys, supported_keys,
     },
     store::Store,
 };
@@ -663,23 +664,7 @@ fn print_effective_settings(
     overrides: &ProfileOverrides,
 ) {
     let mut rows = vec![ui::panel::section("Profile")];
-    let display_keys = [
-        "model",
-        "base_url",
-        "api",
-        "stream",
-        "stream_usage",
-        "tools",
-        "context_tokens",
-        "max_output_tokens",
-        "auto_compact",
-        "compact_at_percent",
-        "max_attempts",
-        "connect_timeout_secs",
-        "idle_timeout_secs",
-        "request_timeout_secs",
-        "reasoning_history",
-    ];
+    let (sampling_keys, display_keys) = displayed_keys();
     for key in display_keys {
         if let Some(val) = describe_profile_setting(&agent.profile, key) {
             let tag = match overrides.get(key) {
@@ -692,15 +677,7 @@ fn print_effective_settings(
     }
 
     rows.push(ui::panel::section("Sampling (completion.*)"));
-    for key in [
-        "completion.temperature",
-        "completion.top_p",
-        "completion.top_k",
-        "completion.min_p",
-        "completion.presence_penalty",
-        "completion.frequency_penalty",
-        "completion.stop",
-    ] {
+    for key in sampling_keys {
         if let Some(val) = describe_profile_setting(&agent.profile, key) {
             let tag = match overrides.get(key) {
                 Some(OverrideAction::Set(_)) => " (override)",
@@ -740,11 +717,8 @@ fn print_effective_settings(
     if !pipeline_overrides.is_empty() {
         rows.push(ui::panel::section("Pipeline Overrides"));
         for (key, _) in pipeline_overrides {
-            if let Some(val) = describe_profile_setting(&agent.profile, key) {
-                rows.push(ui::panel::field(
-                    key.to_owned(),
-                    format!("{val} (override)"),
-                ));
+            if let Some(val) = describe_profile_setting(&agent.profile, &key) {
+                rows.push(ui::panel::field(key.clone(), format!("{val} (override)")));
             }
         }
     }
@@ -800,6 +774,27 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn displayed_keys_follow_the_override_catalog() {
+        let (sampling, plain) = displayed_keys();
+        // Every catalog entry lands in exactly one list, in catalog order, so a
+        // setting added to the catalog is shown without touching this file.
+        let catalog: Vec<&str> = supported_keys().iter().map(|(key, _)| *key).collect();
+        let position = |key: &str| catalog.iter().position(|k| *k == key).unwrap();
+        assert!(plain.windows(2).all(|w| position(w[0]) < position(w[1])));
+        assert!(sampling.windows(2).all(|w| position(w[0]) < position(w[1])));
+        assert_eq!(plain.first(), Some(&"model"));
+        assert_eq!(plain.last(), Some(&"reasoning_history"));
+        assert!(plain.iter().all(|key| !key.contains('.')));
+        assert_eq!(sampling.first(), Some(&"completion.temperature"));
+        assert_eq!(sampling.last(), Some(&"completion.stop"));
+        assert_eq!(
+            plain.len() + sampling.len() + 4,
+            catalog.len(),
+            "everything but the completion shortcut and the three open-ended patterns"
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -2,7 +2,9 @@ pub mod import;
 pub mod location;
 pub mod overrides;
 pub mod pipeline;
-pub use overrides::{OverrideAction, ProfileOverrides, describe_profile_setting, supported_keys};
+pub use overrides::{
+    OverrideAction, ProfileOverrides, describe_profile_setting, displayed_keys, supported_keys,
+};
 pub use pipeline::PipelineSettings;
 mod secret;
 pub use secret::Secret;

@@ -810,3 +810,64 @@ async fn session_overrides_persist_and_restore_on_resume() {
         assert_eq!(req["reasoning_effort"], "high", "turn {idx}: {req}");
     }
 }
+
+#[tokio::test]
+async fn resume_drops_a_saved_override_that_no_longer_validates_and_keeps_the_rest() {
+    let server = spawn_gate(default_gate_state()).await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    write_config(
+        home.path(),
+        &server.base_url,
+        "qwen3.8-flash-next",
+        262144,
+        300,
+        Some(0.6),
+        Some(0.85),
+    );
+    let first = run_cli(
+        home.path(),
+        workspace.path(),
+        &["--set", "temperature=0.25", "run", "first turn"],
+    )
+    .await;
+    assert!(first.status.success());
+    let store = builder_core::store::Store::open(home.path()).unwrap();
+    let session_id = store.sessions().unwrap()[0].id.clone();
+    drop(store);
+
+    // A later Builder version removed one setting and tightened another's range.
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let saved: String = conn
+        .query_row("SELECT overrides FROM session_overrides", [], |r| r.get(0))
+        .unwrap();
+    let mut saved: Value = serde_json::from_str(&saved).unwrap();
+    saved["entries"]["retired_setting"] = json!({"action": "set", "value": "1"});
+    saved["entries"]["compact_at_percent"] = json!({"action": "set", "value": "999"});
+    conn.execute(
+        "UPDATE session_overrides SET overrides=?1",
+        [saved.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let resumed = run_cli(
+        home.path(),
+        workspace.path(),
+        &["run", "--session", &session_id, "second turn"],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&resumed.stderr);
+    assert!(resumed.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("dropped saved override retired_setting")
+            && stderr.contains("dropped saved override compact_at_percent"),
+        "each dropped override is named: {stderr}"
+    );
+    let guard = server.state.lock().unwrap();
+    assert_eq!(
+        guard.chat_requests.last().unwrap()["temperature"],
+        0.25,
+        "the still-valid override applies"
+    );
+}

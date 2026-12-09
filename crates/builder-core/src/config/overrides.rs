@@ -6,7 +6,7 @@
 //! delegates field validation directly to [`Profile::validate`].
 use super::{Api, PipelineSettings, Profile, ReasoningHistory, validate_extra_body_key};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{collections::BTreeMap, str::FromStr, sync::OnceLock};
 
@@ -18,7 +18,6 @@ pub enum FieldPatch<T> {
     /// Explicitly clear the field so server/config defaults take over.
     Unset,
 }
-impl<T: Eq> Eq for FieldPatch<T> {}
 
 /// Strongly-typed runtime patch for a [`Profile`].
 ///
@@ -51,8 +50,6 @@ pub struct ProfilePatch {
     pub extra_body: BTreeMap<String, FieldPatch<Value>>,
     pub pipeline: BTreeMap<String, String>,
 }
-// All f64 fields in `ProfilePatch` are validated finite (`is_finite()`).
-impl Eq for ProfilePatch {}
 
 /// Canonical display/wire action for a single runtime override entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,13 +62,12 @@ pub enum OverrideAction {
 }
 
 /// Ordered collection of typed profile overrides that apply atomically onto a
-/// [`Profile`]. Backed by [`ProfilePatch`] with a derived wire/display index so
-/// callers borrowing `&OverrideAction` and persisted `session_overrides` JSON
-/// rows stay 100% backward-compatible.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// [`Profile`]. The [`ProfilePatch`] is the only state; the `key -> action`
+/// entries used for display and for the persisted `session_overrides` JSON rows
+/// are derived from it on demand, so the two can never disagree.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProfileOverrides {
     patch: ProfilePatch,
-    entries: BTreeMap<String, OverrideAction>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,22 +78,9 @@ struct WireOverrides {
 impl Serialize for ProfileOverrides {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         WireOverrides {
-            entries: self.entries.clone(),
+            entries: self.patch.to_entries(),
         }
         .serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for ProfileOverrides {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let wire = WireOverrides::deserialize(d)?;
-        let mut overrides = Self::default();
-        for (key, action) in wire.entries {
-            overrides
-                .apply_wire_entry(&key, action)
-                .map_err(serde::de::Error::custom)?;
-        }
-        Ok(overrides)
     }
 }
 
@@ -294,6 +277,24 @@ pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
     })
 }
 
+/// The keys the effective-settings panel lists, as `(sampling, plain)` and
+/// each in catalog order. Taken from each field's group, so a new setting
+/// appears without a second list and the open-ended `extra_body.*` and
+/// `pipeline.*` patterns never do.
+pub fn displayed_keys() -> (Vec<&'static str>, Vec<&'static str>) {
+    let keys = |wanted: fn(Group) -> bool| {
+        FIELD_SPECS
+            .iter()
+            .filter(|spec| wanted(spec.group))
+            .map(|spec| spec.key)
+            .collect()
+    };
+    (
+        keys(|group| group != Group::Scalar),
+        keys(|group| group == Group::Scalar),
+    )
+}
+
 /// Format the effective value of `key` on `profile` for status and `/set` displays.
 pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> {
     let canonical = canonicalize_key(key).ok()?;
@@ -394,18 +395,23 @@ impl ProfilePatch {
             }
         }
         for (sub, patch) in &self.extra_body {
-            let action = match patch {
-                FieldPatch::Set(v) => {
-                    OverrideAction::Set(serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
-                }
-                FieldPatch::Unset => OverrideAction::Unset,
-            };
-            entries.insert(format!("extra_body.{sub}"), action);
+            entries.insert(format!("extra_body.{sub}"), extra_body_action(patch));
         }
         for (sub, val) in &self.pipeline {
             entries.insert(format!("pipeline.{sub}"), OverrideAction::Set(val.clone()));
         }
         entries
+    }
+
+    /// The override recorded for one canonical key, without building the rest.
+    fn entry(&self, canonical_key: &str) -> Option<OverrideAction> {
+        if let Some(sub) = canonical_key.strip_prefix("extra_body.") {
+            self.extra_body.get(sub).map(extra_body_action)
+        } else if let Some(sub) = canonical_key.strip_prefix("pipeline.") {
+            self.pipeline.get(sub).cloned().map(OverrideAction::Set)
+        } else {
+            find_spec(canonical_key).and_then(|spec| (spec.format_patch)(self))
+        }
     }
 }
 
@@ -416,34 +422,85 @@ impl ProfileOverrides {
     pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> {
         describe_profile_setting(profile, key)
     }
+    /// Rebuild overrides persisted as wire JSON on top of `base`. This is the
+    /// only way saved overrides are read back, and it never depends on the
+    /// order the entries are stored in.
+    ///
+    /// Every entry is parsed on its own first; one whose key was renamed or
+    /// removed, or whose value no longer parses, is dropped. The rest are then
+    /// added to `base` until none more can be: each pass adds every remaining
+    /// entry that keeps the effective profile valid, so entries that are only
+    /// valid together (a larger context with a larger output budget) are all
+    /// kept. Entries still unusable after that conflict with the current
+    /// profile and are dropped. Returns what was kept and one message per
+    /// dropped entry, and fails only when the JSON itself cannot be read.
+    pub fn restore(json: &str, base: &Profile) -> Result<(Self, Vec<String>)> {
+        let wire: WireOverrides =
+            serde_json::from_str(json).context("Invalid saved session overrides")?;
+        let mut dropped = Vec::new();
+        let mut pending: Vec<(String, Self, String)> = Vec::new();
+        for (key, action) in wire.entries {
+            let mut entry = Self::default();
+            match entry.apply_wire_entry(&key, action) {
+                Ok(()) => pending.push((key, entry, String::new())),
+                Err(error) => dropped.push(format!("{key}: {error:#}")),
+            }
+        }
+
+        let mut restored = Self::default();
+        loop {
+            let before = pending.len();
+            pending.retain_mut(|(_, entry, last_error)| {
+                let mut candidate = restored.clone();
+                candidate.merge_from(entry);
+                match candidate.apply_to(base) {
+                    Ok(_) => {
+                        restored = candidate;
+                        false
+                    }
+                    Err(error) => {
+                        *last_error = format!("{error:#}");
+                        true
+                    }
+                }
+            });
+            if pending.len() == before {
+                break;
+            }
+        }
+        dropped.extend(
+            pending
+                .into_iter()
+                .map(|(key, _, error)| format!("{key}: {error}")),
+        );
+        Ok((restored, dropped))
+    }
     /// Inspect the underlying strongly-typed [`ProfilePatch`].
     pub fn patch(&self) -> &ProfilePatch {
         &self.patch
     }
     /// Construct [`ProfileOverrides`] directly from a [`ProfilePatch`].
     pub fn from_patch(patch: ProfilePatch) -> Self {
-        let entries = patch.to_entries();
-        Self { patch, entries }
+        Self { patch }
     }
     pub fn merge_from(&mut self, other: &Self) {
         self.patch.merge_from(&other.patch);
-        self.entries = self.patch.to_entries();
     }
     pub fn clear(&mut self) {
         self.patch.clear();
-        self.entries.clear();
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.patch.is_empty()
     }
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.patch.len()
     }
-    pub fn get(&self, key: &str) -> Option<&OverrideAction> {
-        self.entries.get(&canonicalize_key(key).ok()?)
+    pub fn get(&self, key: &str) -> Option<OverrideAction> {
+        self.patch.entry(&canonicalize_key(key).ok()?)
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &OverrideAction)> {
-        self.entries.iter().map(|(k, v)| (k.as_str(), v))
+    /// Every override as its canonical key and action, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (String, OverrideAction)> {
+        self.patch.to_entries().into_iter()
     }
     /// Return a new [`Profile`] with all overrides applied and validated via [`Profile::validate`].
     pub fn apply_to(&self, base: &Profile) -> Result<Profile> {
@@ -505,7 +562,6 @@ impl ProfileOverrides {
                 find_spec(&key).ok_or_else(|| anyhow::anyhow!("Unknown setting key '{key}'"))?;
             (spec.parse_into)(&mut self.patch, trimmed)?
         };
-        self.entries = self.patch.to_entries();
         Ok((key, action))
     }
 
@@ -561,7 +617,6 @@ impl ProfileOverrides {
                 "Cannot unset '{canonical}'; only completion sampling fields and extra_body.* keys can be unset (use reset to revert an override to config.toml)"
             );
         };
-        self.entries = self.patch.to_entries();
         Ok(affected)
     }
 
@@ -586,9 +641,6 @@ impl ProfileOverrides {
                 }
             }
         };
-        if changed {
-            self.entries = self.patch.to_entries();
-        }
         Ok(changed)
     }
 
@@ -605,13 +657,21 @@ impl ProfileOverrides {
                     self.patch
                         .extra_body
                         .insert(sub.to_owned(), FieldPatch::Set(parsed));
-                    self.entries = self.patch.to_entries();
                 } else {
                     self.parse_and_apply(&format!("{canonical}={val}"))?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn extra_body_action(patch: &FieldPatch<Value>) -> OverrideAction {
+    match patch {
+        FieldPatch::Set(v) => {
+            OverrideAction::Set(serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+        }
+        FieldPatch::Unset => OverrideAction::Unset,
     }
 }
 
@@ -847,7 +907,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             overrides.get("stream_usage"),
-            Some(&OverrideAction::Set("false".into()))
+            Some(OverrideAction::Set("false".into()))
         );
         let effective = overrides.apply_to(&base).unwrap();
         assert!(!effective.stream_usage);
@@ -887,7 +947,7 @@ mod tests {
         assert_eq!(overrides.len(), 14);
         assert_eq!(
             overrides.get("base_url"),
-            Some(&OverrideAction::Set("https://example.test/v1".into()))
+            Some(OverrideAction::Set("https://example.test/v1".into()))
         );
         assert_eq!(overrides.patch().api, Some(Api::Anthropic));
         assert_eq!(overrides.patch().stream, Some(false));
@@ -1198,7 +1258,8 @@ mod tests {
             "\"none\""
         );
 
-        let decoded: ProfileOverrides = serde_json::from_str(&json).unwrap();
+        let (decoded, dropped) = ProfileOverrides::restore(&json, &sample_profile()).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
         assert_eq!(decoded, overrides);
         assert_eq!(decoded.patch().temperature, Some(FieldPatch::Set(0.3)));
         assert_eq!(decoded.patch().top_p, Some(FieldPatch::Unset));
@@ -1224,11 +1285,120 @@ mod tests {
     }
 
     #[test]
-    fn wire_deserialize_rejects_corrupted_values() {
+    fn restore_drops_corrupted_values_instead_of_failing() {
         let bad = r#"{"entries":{"compact_at_percent":{"action":"set","value":"999"}}}"#;
-        assert!(serde_json::from_str::<ProfileOverrides>(bad).is_err());
+        let (restored, dropped) = ProfileOverrides::restore(bad, &sample_profile()).unwrap();
+        assert!(restored.is_empty());
+        assert!(dropped[0].starts_with("compact_at_percent:"), "{dropped:?}");
 
         let bad_unset = r#"{"entries":{"model":{"action":"unset"}}}"#;
-        assert!(serde_json::from_str::<ProfileOverrides>(bad_unset).is_err());
+        let (restored, dropped) = ProfileOverrides::restore(bad_unset, &sample_profile()).unwrap();
+        assert!(restored.is_empty());
+        assert!(dropped[0].starts_with("model:"), "{dropped:?}");
+    }
+
+    #[test]
+    fn rows_saved_before_the_entries_were_derived_still_load_and_save_unchanged() {
+        // Frozen copy of the stored format: one flat `entries` map.
+        let stored = r#"{"entries":{
+            "completion.temperature":{"action":"set","value":"0.3"},
+            "completion.top_p":{"action":"unset"},
+            "extra_body.seed":{"action":"set","value":"42"},
+            "model":{"action":"set","value":"qwen4"},
+            "pipeline.subagents":{"action":"set","value":"false"}
+        }}"#;
+        let (loaded, dropped) = ProfileOverrides::restore(stored, &sample_profile()).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(loaded.len(), 5);
+        assert_eq!(
+            loaded.get("model"),
+            Some(OverrideAction::Set("qwen4".into()))
+        );
+        assert_eq!(loaded.get("top_p"), Some(OverrideAction::Unset));
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::from_str::<Value>(stored).unwrap()
+        );
+    }
+
+    #[test]
+    fn restore_keeps_valid_entries_and_names_each_dropped_one() {
+        let stored = r#"{"entries":{
+            "retired_setting":{"action":"set","value":"1"},
+            "compact_at_percent":{"action":"set","value":"999"},
+            "model":{"action":"set","value":"qwen4"},
+            "completion.temperature":{"action":"set","value":"0.3"}
+        }}"#;
+        let (restored, dropped) = ProfileOverrides::restore(stored, &sample_profile()).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(
+            restored.get("model"),
+            Some(OverrideAction::Set("qwen4".into()))
+        );
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert!(dropped.iter().any(|d| d.starts_with("retired_setting:")));
+        assert!(dropped.iter().any(|d| d.starts_with("compact_at_percent:")));
+        assert!(ProfileOverrides::restore("not json", &sample_profile()).is_err());
+    }
+
+    #[test]
+    fn restore_drops_an_entry_that_only_conflicts_with_the_current_profile() {
+        // Valid alone, but the profile it now lands on cannot take it.
+        let stored = r#"{"entries":{"max_output_tokens":{"action":"set","value":"900000"}}}"#;
+        let mut profile = sample_profile();
+        profile.context_tokens = 8192;
+        let (restored, dropped) = ProfileOverrides::restore(stored, &profile).unwrap();
+        assert!(restored.is_empty());
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    /// Entries that are valid only together must survive in either key order.
+    fn pair_stored(first: (&str, &str), second: (&str, &str)) -> String {
+        format!(
+            r#"{{"entries":{{"{}":{{"action":"set","value":"{}"}},"{}":{{"action":"set","value":"{}"}}}}}}"#,
+            first.0, first.1, second.0, second.1
+        )
+    }
+
+    #[test]
+    fn restore_keeps_entries_that_are_only_valid_together_in_either_key_order() {
+        // The base has a large context and output budget. A 4096 context alone
+        // cannot hold that output budget, but it can hold the 2048 one.
+        let mut base = sample_profile();
+        base.context_tokens = 196_608;
+        base.max_output_tokens = 8192;
+        let alone = r#"{"entries":{"context_tokens":{"action":"set","value":"4096"}}}"#;
+        assert_eq!(ProfileOverrides::restore(alone, &base).unwrap().1.len(), 1);
+
+        for stored in [
+            pair_stored(("context_tokens", "4096"), ("max_output_tokens", "2048")),
+            pair_stored(("max_output_tokens", "2048"), ("context_tokens", "4096")),
+        ] {
+            let (restored, dropped) = ProfileOverrides::restore(&stored, &base).unwrap();
+            assert!(dropped.is_empty(), "{stored} dropped {dropped:?}");
+            let effective = restored.apply_to(&base).unwrap();
+            assert_eq!(effective.context_tokens, 4096);
+            assert_eq!(effective.max_output_tokens, 2048);
+        }
+    }
+
+    #[test]
+    fn restore_drops_only_the_entry_that_cannot_be_valid() {
+        let mut base = sample_profile();
+        base.context_tokens = 196_608;
+        base.max_output_tokens = 8192;
+        let stored = r#"{"entries":{
+            "context_tokens":{"action":"set","value":"4096"},
+            "max_output_tokens":{"action":"set","value":"2048"},
+            "temperature":{"action":"set","value":"0.3"},
+            "max_attempts":{"action":"set","value":"0"}
+        }}"#;
+        let (restored, dropped) = ProfileOverrides::restore(stored, &base).unwrap();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].starts_with("max_attempts:"), "{dropped:?}");
+        let effective = restored.apply_to(&base).unwrap();
+        assert_eq!(effective.context_tokens, 4096);
+        assert_eq!(effective.max_output_tokens, 2048);
+        assert_eq!(effective.completion.temperature, Some(0.3));
     }
 }

@@ -1,6 +1,6 @@
 //! Session creation, lookup, and lifetime ownership.
 use super::{Session, SessionGuard, Store, now, private_lock_options, touch};
-use crate::config::ProfileOverrides;
+use crate::config::{Profile, ProfileOverrides};
 use crate::protocol::{Message, Role};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
@@ -113,8 +113,15 @@ impl Store {
         Ok(())
     }
 
-    /// Load persisted runtime overrides for a session, or empty defaults if none.
-    pub fn session_overrides(&self, id: &str) -> Result<ProfileOverrides> {
+    /// Load persisted runtime overrides for a session against the profile they
+    /// will apply to, or empty defaults if none. An override that no longer
+    /// validates is dropped, not fatal: the second value describes each one so
+    /// the caller can tell the user.
+    pub fn session_overrides(
+        &self,
+        id: &str,
+        base: &Profile,
+    ) -> Result<(ProfileOverrides, Vec<String>)> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -124,8 +131,23 @@ impl Store {
             )
             .optional()?;
         match raw {
-            Some(json) => serde_json::from_str(&json).context("Invalid saved session overrides"),
-            None => Ok(ProfileOverrides::default()),
+            Some(json) => ProfileOverrides::restore(&json, base),
+            None => Ok((ProfileOverrides::default(), Vec::new())),
         }
+    }
+
+    /// [`Self::session_overrides`] for resuming a session: when entries were
+    /// dropped, the saved row is rewritten with what was kept (or deleted when
+    /// nothing was), so the same warning is not repeated on every resume.
+    pub fn restore_session_overrides(
+        &mut self,
+        id: &str,
+        base: &Profile,
+    ) -> Result<(ProfileOverrides, Vec<String>)> {
+        let (restored, dropped) = self.session_overrides(id, base)?;
+        if !dropped.is_empty() {
+            self.save_session_overrides(id, &restored)?;
+        }
+        Ok((restored, dropped))
     }
 }
