@@ -275,6 +275,7 @@ async fn run_loop<P: Provider>(
                 store,
                 RequestContext {
                     messages,
+                    history: &history,
                     definitions: &definitions,
                     parallel_notice: parallel_notice.as_ref(),
                     remaining,

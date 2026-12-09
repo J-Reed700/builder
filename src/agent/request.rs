@@ -10,9 +10,13 @@ use builder_core::{
 };
 use builder_provider::Provider;
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(super) struct RequestContext<'a> {
     pub messages: Vec<Message>,
+    /// The session's whole journal, archived messages included, loaded once
+    /// for the round.
+    pub history: &'a [Message],
     pub definitions: &'a [Value],
     pub parallel_notice: Option<&'a Message>,
     /// Rounds left under an explicit cap.
@@ -28,6 +32,12 @@ pub(super) struct RequestContext<'a> {
 }
 
 impl<P: Provider> Agent<P> {
+    /// Whether the model is offered `research` `history_read`, the one way to
+    /// page back an original that a compacted prompt no longer carries.
+    fn offers_history_read(&self) -> bool {
+        self.profile.tools && self.profile.pipeline.operation_enabled("history_read")
+    }
+
     pub(super) async fn prepare_request(
         &self,
         store: &mut Store,
@@ -37,6 +47,7 @@ impl<P: Provider> Agent<P> {
     ) -> Result<(Vec<Message>, RequestSize)> {
         let RequestContext {
             mut messages,
+            history: journal,
             definitions,
             parallel_notice,
             remaining,
@@ -100,10 +111,7 @@ impl<P: Provider> Agent<P> {
             )));
         let plan_notice =
             plan_mode.then(|| Message::text(Role::System, super::PLAN_MODE_NOTICE.to_owned()));
-        let touched_paths = match store.history_messages(&self.session) {
-            Ok(history) => crate::instructions::touched_paths_from_messages(&history),
-            Err(_) => crate::instructions::touched_paths_from_messages(&messages),
-        };
+        let touched_paths = crate::instructions::touched_paths_from_messages(journal);
         let dynamic = crate::instructions::InstructionLoader::for_workspace(self.workspace.root())
             .dynamic_packet(&touched_paths, reported_warnings);
         for warning in dynamic.warnings {
@@ -169,7 +177,12 @@ impl<P: Provider> Agent<P> {
             // Cheap, zero-LLM deterministic micro-compaction first: collapse
             // superseded file reads and fold aged bulky tool outputs in the
             // outbound projection while keeping the SQLite journal lossless.
-            let tool_seqs = store.tool_result_seqs(&self.session).unwrap_or_default();
+            // Name the exact `history_read` call only when the model has it.
+            let tool_seqs = if self.offers_history_read() {
+                store.tool_result_seqs(&self.session)?
+            } else {
+                HashMap::new()
+            };
             let (micro_messages, stats) = super::compaction::micro_compact_messages_with_seqs(
                 &messages,
                 &tool_seqs,
@@ -179,7 +192,7 @@ impl<P: Provider> Agent<P> {
             if stats.changed() && stats.after_tokens < stats.before_tokens {
                 messages = micro_messages;
                 emit(AgentEvent::MemoryNotice(format!(
-                    "Micro-compacted outbound context ({} -> {} est. tokens; {} superseded read(s), {} folded aged output(s); full originals remain in history_read)",
+                    "Micro-compacted outbound context ({} -> {} est. tokens; {} superseded read(s), {} folded aged output(s); full originals remain in the saved history)",
                     stats.before_tokens,
                     stats.after_tokens,
                     stats.superseded_reads,

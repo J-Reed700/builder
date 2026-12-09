@@ -267,6 +267,16 @@ fn assistant_tool_call(id: &str, name: &str, args: Value) -> Message {
 
 #[tokio::test]
 async fn micro_compaction_avoids_full_llm_compaction_and_keeps_sqlite_history_lossless() {
+    micro_compaction_scenario(true).await;
+}
+
+/// Without the `research` tool the folded output must not promise one.
+#[tokio::test]
+async fn micro_compaction_names_no_tool_when_history_read_is_not_offered() {
+    micro_compaction_scenario(false).await;
+}
+
+async fn micro_compaction_scenario(research: bool) {
     // Only 1 response needed because micro-compaction prevents full LLM summarization!
     let server = start_mock_server(vec![text_response("Final verified answer.")]).await;
 
@@ -278,7 +288,8 @@ async fn micro_compaction_avoids_full_llm_compaction_and_keeps_sqlite_history_lo
         .unwrap();
 
     // Budget: 16_000 tokens, threshold at 75% = 12_000 tokens.
-    let profile = test_profile(&server.url, 16_000);
+    let mut profile = test_profile(&server.url, 16_000);
+    profile.pipeline.enabled = research;
     let agent = Agent {
         extensions: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
@@ -377,7 +388,14 @@ async fn micro_compaction_avoids_full_llm_compaction_and_keeps_sqlite_history_lo
         .unwrap();
     assert!(aged_outbound.contains("AGED_HEAD_1"));
     assert!(aged_outbound.contains("AGED_TAIL_1"));
-    assert!(aged_outbound.contains(&format!("history_read(seq={aged_1_seq}, offset=0)")));
+    if research {
+        assert!(aged_outbound.contains(&format!(
+            "research tool with request {{\"operation\":\"history_read\",\"seq\":{aged_1_seq},\"offset\":0}}"
+        )));
+    } else {
+        assert!(!aged_outbound.contains("history_read"), "{aged_outbound}");
+        assert!(aged_outbound.contains("saved history"), "{aged_outbound}");
+    }
 
     // Recent rounds stay verbatim in outbound request.
     let recent_outbound = outbound

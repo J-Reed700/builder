@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 /// deterministic micro-compaction.
 pub const MICRO_COMPACT_RECENT_ROUNDS: usize = 4;
 /// Byte threshold above which aged tool outputs are folded into a compact
-/// head+tail excerpt with a `history_read` reference pointer.
+/// head+tail excerpt.
 pub const MICRO_COMPACT_BULKY_BYTES: usize = 2 * 1024;
 const MICRO_COMPACT_FOLD_HEAD_BYTES: usize = 240;
 const MICRO_COMPACT_FOLD_TAIL_BYTES: usize = 200;
@@ -26,9 +26,10 @@ const MICRO_COMPACT_FOLD_TAIL_BYTES: usize = 200;
 /// Summary of what deterministic micro-compaction changed in an outbound prompt projection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MicroCompactStats {
-    /// Older `read_file` results collapsed because the same path/range was later re-read or edited.
+    /// Aged `read_file` results collapsed because a later read returned their
+    /// lines or a later edit changed the file.
     pub superseded_reads: usize,
-    /// Aged bulky tool outputs folded into compact head+tail + `history_read` pointers.
+    /// Aged bulky tool outputs folded into a compact head and tail.
     pub folded_outputs: usize,
     /// Estimated tokens in the message list before micro-compaction.
     pub before_tokens: usize,
@@ -51,23 +52,27 @@ struct ReadObservation {
     msg_idx: usize,
     raw_path: String,
     norm_path: String,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
+    /// First and last line number of the result, when it has numbered lines.
     returned_range: Option<(usize, usize)>,
 }
 
 /// Fast, zero-LLM deterministic micro-compaction over an outbound message
 /// projection (never mutating the lossless SQLite journal).
 ///
-/// 1. Collapses earlier `read_file` results that were superseded by a later
-///    covering read or a later successful edit of the same file into a 1-line
-///    tombstone pointing to `history_read`.
-/// 2. Folds aged tool outputs older than the last `recent_rounds` assistant
-///    rounds whose body exceeds `bulky_bytes` into a compact head+tail +
-///    `history_read` pointer.
-/// 3. Preserves system prompts, user messages/pins, safety-critical tool
-///    outcomes (`DENIED:`, `ERROR:`, `CANCELLED:`, `Execution uncertain`),
-///    and the most recent `recent_rounds` verbatim.
+/// Only results older than the last `recent_rounds` assistant rounds are ever
+/// changed; those rounds and everything in them stay verbatim whatever later
+/// rules would say. Of the older results:
+///
+/// 1. A `read_file` result is collapsed into a 1-line tombstone when a later
+///    read *returned* all of its lines, or a later successful edit changed the
+///    file after it was read.
+/// 2. A tool output whose body exceeds `bulky_bytes` is folded into a compact
+///    head and tail.
+///
+/// System prompts, user messages and pins, and safety-critical tool outcomes
+/// (`DENIED:`, `ERROR:`, `CANCELLED:`, `NOT RUN:`, `Execution uncertain`) are
+/// never touched. Each tombstone and fold says where the original is only when
+/// `tool_seqs` knows its message.
 pub fn micro_compact_messages(
     messages: &[Message],
     recent_rounds: usize,
@@ -76,8 +81,10 @@ pub fn micro_compact_messages(
     micro_compact_messages_with_seqs(messages, &HashMap::new(), recent_rounds, bulky_bytes)
 }
 
-/// Same as [`micro_compact_messages`], enriched with exact SQLite `messages.seq`
-/// IDs keyed by `tool_call_id` so pointers cite `history_read(seq=<N>, offset=0)`.
+/// Same as [`micro_compact_messages`], with the `messages.seq` of tool results
+/// keyed by `tool_call_id`, so a tombstone or fold can name the exact
+/// `research` `history_read` call that returns the original. Pass an empty map
+/// when the model has no such tool: the text then promises none.
 pub fn micro_compact_messages_with_seqs(
     messages: &[Message],
     tool_seqs: &HashMap<String, i64>,
@@ -116,6 +123,10 @@ pub fn micro_compact_messages_with_seqs(
         if msg.role != Role::Tool {
             continue;
         }
+        // The recent window comes before every rule below.
+        if !(round_of[idx] > 0 && round_of[idx] + recent_rounds <= total_rounds) {
+            continue;
+        }
         let Some(content) = msg.content.as_deref() else {
             continue;
         };
@@ -134,8 +145,7 @@ pub fn micro_compact_messages_with_seqs(
             continue;
         }
 
-        let is_aged = round_of[idx] > 0 && round_of[idx] + recent_rounds <= total_rounds;
-        if is_aged && content.len() > bulky_bytes {
+        if content.len() > bulky_bytes {
             let tool_name = call_id
                 .and_then(|id| calls.get(id))
                 .map(|call| call.function.name.as_str());
@@ -173,35 +183,27 @@ fn collect_read_and_mutation_events(
         let Ok(action) = Action::from_call(call) else {
             continue;
         };
-        match action {
-            Action::ReadFile {
-                path,
-                start_line,
-                end_line,
-            } => {
-                reads.push(ReadObservation {
-                    msg_idx: idx,
-                    norm_path: normalize_tool_path(&path),
-                    raw_path: path,
-                    start_line,
-                    end_line,
-                    returned_range: parse_returned_line_range(content),
-                });
-            }
-            Action::WriteFile { path, .. }
-            | Action::EditFile { path, .. }
-            | Action::MultiEdit { path, .. }
-            | Action::ApplyPatch { path, .. }
-                if !content.starts_with("UNCHANGED:") =>
-            {
-                mutations.push((idx, normalize_tool_path(&path)));
-            }
-            _ => {}
+        if let Action::ReadFile { path, .. } = &action {
+            reads.push(ReadObservation {
+                msg_idx: idx,
+                norm_path: normalize_tool_path(path),
+                raw_path: path.clone(),
+                returned_range: parse_returned_line_range(content),
+            });
+        } else if action.is_file_mutation()
+            && !content.starts_with("UNCHANGED:")
+            && let Some(path) = action.target_path()
+        {
+            mutations.push((idx, normalize_tool_path(path)));
         }
     }
     (reads, mutations)
 }
 
+/// Reads whose content a later message makes redundant: an edit of the same
+/// file after the read, or a later read of the file that returned every line
+/// the earlier one returned. Whether the later read *asked for* those lines
+/// does not matter, because a read can return less than it asked for.
 fn find_superseded_read_indices(
     reads: &[ReadObservation],
     mutations: &[(usize, String)],
@@ -211,37 +213,18 @@ fn find_superseded_read_indices(
         let later_mutation = mutations
             .iter()
             .any(|(m_idx, path)| *m_idx > earlier.msg_idx && *path == earlier.norm_path);
-        let later_covering_read = reads[pos + 1..]
-            .iter()
-            .any(|later| later.norm_path == earlier.norm_path && read_supersedes(later, earlier));
+        let later_covering_read = reads[pos + 1..].iter().any(|later| {
+            later.norm_path == earlier.norm_path
+                && matches!(
+                    (later.returned_range, earlier.returned_range),
+                    (Some((ls, le)), Some((es, ee))) if ls <= es && le >= ee
+                )
+        });
         if later_mutation || later_covering_read {
             superseded.insert(earlier.msg_idx, earlier.raw_path.clone());
         }
     }
     superseded
-}
-
-fn read_supersedes(later: &ReadObservation, earlier: &ReadObservation) -> bool {
-    if later.start_line == earlier.start_line && later.end_line == earlier.end_line {
-        return true;
-    }
-    if let (Some((ls, le)), Some((es, ee))) = (later.returned_range, earlier.returned_range)
-        && ls <= es
-        && le >= ee
-    {
-        return true;
-    }
-    if let (Some(ls), Some(le), Some(es), Some(ee)) = (
-        later.start_line,
-        later.end_line,
-        earlier.start_line,
-        earlier.end_line,
-    ) && ls <= es
-        && le >= ee
-    {
-        return true;
-    }
-    false
 }
 
 fn assign_assistant_rounds(messages: &[Message]) -> (Vec<usize>, usize) {
@@ -263,8 +246,7 @@ fn is_protected_tool_result(content: &str) -> bool {
         || content.starts_with("NOT RUN:")
         || content.starts_with("[superseded read of ")
         || content.contains("Execution uncertain")
-        || content.contains("; use history_read(")
-        || content.contains("; use history_search / history_read")
+        || content.contains(FOLD_MARKER)
 }
 
 fn normalize_tool_path(path: &str) -> String {
@@ -290,25 +272,35 @@ fn parse_returned_line_range(content: &str) -> Option<(usize, usize)> {
     Some((first, last))
 }
 
-fn superseded_read_tombstone(path: &str, seq: Option<i64>) -> String {
+/// How a model that offers `research` `history_read` gets an original back:
+/// the exact call arguments. Without a known message, no tool is promised.
+fn original_pointer(seq: Option<i64>) -> String {
     match seq {
         Some(seq) => format!(
-            "[superseded read of {path}; see later read/edit or use history_read(seq={seq}, offset=0)]"
+            "the original is returned by the research tool with request {{\"operation\":\"history_read\",\"seq\":{seq},\"offset\":0}}"
         ),
-        None => format!("[superseded read of {path}; see later read/edit or use history_read]"),
+        None => "the original stays in the saved history".to_owned(),
     }
 }
+
+fn superseded_read_tombstone(path: &str, seq: Option<i64>) -> String {
+    format!(
+        "[superseded read of {path}; a later read or edit replaced it; {}]",
+        original_pointer(seq)
+    )
+}
+
+/// Opens the marker that [`fold_bulky_tool_output`] leaves in the middle of a
+/// folded output, so a second pass recognizes its own work.
+const FOLD_MARKER: &str = "\n[... folded ";
 
 fn fold_bulky_tool_output(content: &str, tool_name: Option<&str>, seq: Option<i64>) -> String {
     let total_lines = content.lines().count();
     let total_bytes = content.len();
     let label = tool_name.unwrap_or("tool");
-    let pointer = match seq {
-        Some(seq) => format!("history_read(seq={seq}, offset=0)"),
-        None => "history_search / history_read".to_owned(),
-    };
     let marker = format!(
-        "\n[... folded {label} output ({total_lines} lines, {total_bytes} bytes); use {pointer} to inspect full original ...]\n"
+        "{FOLD_MARKER}{label} output ({total_lines} lines, {total_bytes} bytes); {} ...]\n",
+        original_pointer(seq)
     );
 
     let mut head_end = MICRO_COMPACT_FOLD_HEAD_BYTES.min(content.len());
@@ -1330,11 +1322,11 @@ mod tests {
         msg
     }
 
-    fn numbered_file(path: &str, lines: usize) -> String {
+    fn numbered_range(path: &str, first: usize, last: usize) -> String {
         let mut out = format!(
-            "File: \"{path}\" · {lines} total lines · 4000 bytes\nSource-SHA256: deadbeef\nLine format: number|source.\n"
+            "File: \"{path}\" · 4000 bytes\nSource-SHA256: deadbeef\nLine format: number|source.\n"
         );
-        for i in 1..=lines {
+        for i in first..=last {
             out.push_str(&format!(
                 "{i:>5}|fn line_{i}() {{ let value = \"padding-content-{i:04}\"; }}\n"
             ));
@@ -1342,80 +1334,243 @@ mod tests {
         out
     }
 
+    /// One assistant round: a call and its result.
+    fn round(
+        messages: &mut Vec<builder_core::protocol::Message>,
+        id: &str,
+        name: &str,
+        args: serde_json::Value,
+        result: String,
+    ) {
+        messages.push(tool_call_msg(id, name, args));
+        messages.push(builder_core::protocol::Message::tool(id, result));
+    }
+
+    fn result<'a>(messages: &'a [builder_core::protocol::Message], id: &str) -> &'a str {
+        messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+            .and_then(|m| m.content.as_deref())
+            .unwrap()
+    }
+
+    fn is_tombstone(text: &str) -> bool {
+        text.starts_with("[superseded read of ")
+    }
+
     #[test]
-    fn micro_compact_deduplicates_superseded_file_reads_and_keeps_latest_verbatim() {
-        use super::{
-            MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, micro_compact_messages,
-        };
-        use builder_core::protocol::{Message, Role};
+    fn a_read_is_covered_only_by_a_later_read_that_returned_its_lines() {
+        use super::micro_compact_messages;
         use serde_json::json;
+        let mut messages = Vec::new();
+        // Whole-file read, then a later request for the same range that came
+        // back truncated: the later read does not hold the early lines.
+        round(
+            &mut messages,
+            "full",
+            "read_file",
+            json!({"path": "src/a.rs", "start_line": 1, "end_line": 60}),
+            numbered_range("src/a.rs", 1, 60),
+        );
+        round(
+            &mut messages,
+            "cut",
+            "read_file",
+            json!({"path": "src/a.rs", "start_line": 1, "end_line": 60}),
+            numbered_range("src/a.rs", 1, 20),
+        );
+        // A narrower earlier read is covered by a later wider one even though
+        // the requests differ.
+        round(
+            &mut messages,
+            "narrow",
+            "read_file",
+            json!({"path": "src/b.rs", "start_line": 10, "end_line": 30}),
+            numbered_range("src/b.rs", 10, 30),
+        );
+        round(
+            &mut messages,
+            "wide",
+            "read_file",
+            json!({"path": "src/b.rs"}),
+            numbered_range("src/b.rs", 1, 60),
+        );
+        // Identical returned lines of another file do not cover this one.
+        round(
+            &mut messages,
+            "other",
+            "read_file",
+            json!({"path": "src/c.rs"}),
+            numbered_range("src/c.rs", 1, 60),
+        );
+        round(
+            &mut messages,
+            "last",
+            "read_file",
+            json!({"path": "src/d.rs"}),
+            numbered_range("src/d.rs", 1, 60),
+        );
+        let (out, stats) = micro_compact_messages(&messages, 1, usize::MAX);
+        assert!(
+            !is_tombstone(result(&out, "full")),
+            "the cut-off read kept lines 21-60 alive"
+        );
+        assert!(
+            !is_tombstone(result(&out, "cut")),
+            "the latest read of the file"
+        );
+        assert!(is_tombstone(result(&out, "narrow")));
+        assert!(!is_tombstone(result(&out, "wide")));
+        assert!(!is_tombstone(result(&out, "other")));
+        assert!(!is_tombstone(result(&out, "last")));
+        assert_eq!(stats.superseded_reads, 1);
+    }
 
-        let large_a = numbered_file("src/a.rs", 60);
-        let large_b = numbered_file("src/b.rs", 60);
-        let messages = vec![
-            Message::text(Role::System, "system rules"),
-            Message::text(Role::User, "User pin: preserve exact API contract."),
-            // Round 1: read src/a.rs (will be superseded by later identical read)
-            tool_call_msg(
-                "r1",
-                "read_file",
-                json!({"path": "src/a.rs", "start_line": 1, "end_line": 60}),
-            ),
-            Message::tool("r1", large_a.clone()),
-            // Round 2: read src/b.rs (will be superseded by edit_file of src/b.rs)
-            tool_call_msg("r2", "read_file", json!({"path": "src/b.rs"})),
-            Message::tool("r2", large_b.clone()),
-            // Round 3: re-read src/a.rs (latest read of src/a.rs -> must stay verbatim)
-            tool_call_msg(
-                "r3",
-                "read_file",
-                json!({"path": "src/a.rs", "start_line": 1, "end_line": 60}),
-            ),
-            Message::tool("r3", large_a.clone()),
-            // Round 4: edit src/b.rs (supersedes r2!)
-            tool_call_msg(
-                "e1",
+    #[test]
+    fn an_edit_invalidates_only_older_reads_and_never_the_recent_window() {
+        use super::micro_compact_messages;
+        use serde_json::json;
+        let edit = |messages: &mut Vec<_>, id: &str| {
+            round(
+                messages,
+                id,
                 "edit_file",
-                json!({"path": "src/b.rs", "old": "a", "new": "b"}),
-            ),
-            Message::tool("e1", "Wrote 4000 bytes to src/b.rs.".into()),
-        ];
+                json!({"path": "src/a.rs", "old": "a", "new": "b"}),
+                "Wrote 4000 bytes to src/a.rs.".into(),
+            );
+        };
+        let mut messages = Vec::new();
+        round(
+            &mut messages,
+            "before",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
+        );
+        edit(&mut messages, "edit");
+        round(
+            &mut messages,
+            "after",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
+        );
+        // A read of a changed file inside the recent window stays, though an
+        // edit followed it.
+        round(
+            &mut messages,
+            "recent",
+            "read_file",
+            json!({"path": "src/e.rs"}),
+            numbered_range("src/e.rs", 1, 60),
+        );
+        round(
+            &mut messages,
+            "recent_edit",
+            "edit_file",
+            json!({"path": "src/e.rs", "old": "a", "new": "b"}),
+            "Wrote 4000 bytes to src/e.rs.".into(),
+        );
+        // Four rounds stay verbatim: `recent`, `recent_edit` and two more.
+        let (out, stats) = micro_compact_messages(&messages, 2, usize::MAX);
+        assert!(is_tombstone(result(&out, "before")), "older than the edit");
+        assert!(!is_tombstone(result(&out, "after")), "read after the edit");
+        assert!(
+            !is_tombstone(result(&out, "recent")),
+            "inside the protected window"
+        );
+        assert_eq!(stats.superseded_reads, 1);
+        // The same history with a wider window protects the first read too.
+        let (kept, stats) = micro_compact_messages(&messages, 6, usize::MAX);
+        assert!(!is_tombstone(result(&kept, "before")));
+        assert!(!stats.changed());
+    }
 
-        let (compacted, stats) = micro_compact_messages(
-            &messages,
-            MICRO_COMPACT_RECENT_ROUNDS,
-            MICRO_COMPACT_BULKY_BYTES,
+    #[test]
+    fn the_recent_window_is_verbatim_even_for_a_bulky_or_superseded_result() {
+        use super::micro_compact_messages;
+        use serde_json::json;
+        let mut messages = Vec::new();
+        for id in ["a", "b", "c"] {
+            round(
+                &mut messages,
+                id,
+                "read_file",
+                json!({"path": "src/a.rs"}),
+                numbered_range("src/a.rs", 1, 60),
+            );
+        }
+        // Every read is covered by a later one, but with a window of three
+        // rounds none of them is old enough to change.
+        let (out, stats) = micro_compact_messages(&messages, 3, 100);
+        assert_eq!(out, messages);
+        assert!(!stats.changed());
+    }
+
+    #[test]
+    fn a_tombstone_names_the_real_call_only_when_the_tool_is_offered() {
+        use super::micro_compact_messages_with_seqs;
+        use serde_json::json;
+        let mut messages = Vec::new();
+        round(
+            &mut messages,
+            "old",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
         );
-        assert_eq!(stats.superseded_reads, 2);
-        assert_eq!(stats.folded_outputs, 0);
-        assert!(stats.after_tokens < stats.before_tokens / 2, "{stats:?}");
-        // User pin untouched
-        assert_eq!(
-            compacted[1].content.as_deref(),
-            Some("User pin: preserve exact API contract.")
+        round(
+            &mut messages,
+            "new",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
         );
-        // r1 collapsed to 1-line tombstone
-        assert!(
-            compacted[3].content.as_deref().unwrap().starts_with(
-                "[superseded read of src/a.rs; see later read/edit or use history_read]"
+        round(
+            &mut messages,
+            "log",
+            "shell",
+            json!({"command": "cargo test"}),
+            "log line padding padding\n".repeat(200),
+        );
+        round(
+            &mut messages,
+            "tail",
+            "shell",
+            json!({"command": "true"}),
+            "ok".into(),
+        );
+        let seqs = std::collections::HashMap::from([("old".into(), 7), ("log".into(), 9)]);
+        let (offered, _) = micro_compact_messages_with_seqs(&messages, &seqs, 1, 1024);
+        let call = |seq: i64| {
+            format!(
+                "research tool with request {{\"operation\":\"history_read\",\"seq\":{seq},\"offset\":0}}"
             )
-        );
-        // r2 collapsed to 1-line tombstone because e1 edited src/b.rs
+        };
         assert!(
-            compacted[5].content.as_deref().unwrap().starts_with(
-                "[superseded read of src/b.rs; see later read/edit or use history_read]"
-            )
+            result(&offered, "old").contains(&call(7)),
+            "{}",
+            result(&offered, "old")
         );
-        // r3 (latest read) stays 100% verbatim
-        assert_eq!(compacted[7].content.as_deref(), Some(large_a.as_str()));
-        // Running a second time is a deterministic no-op.
-        let (again, stats2) = micro_compact_messages(
-            &compacted,
-            MICRO_COMPACT_RECENT_ROUNDS,
-            MICRO_COMPACT_BULKY_BYTES,
+        assert!(
+            result(&offered, "log").contains(&call(9)),
+            "{}",
+            result(&offered, "log")
         );
-        assert!(!stats2.changed());
-        assert_eq!(again, compacted);
+
+        let (silent, stats) =
+            micro_compact_messages_with_seqs(&messages, &std::collections::HashMap::new(), 1, 1024);
+        assert!(stats.changed());
+        for id in ["old", "log"] {
+            let text = result(&silent, id);
+            assert!(!text.contains("history_read"), "{text}");
+            assert!(!text.contains("research"), "{text}");
+        }
+        // A second pass recognizes its own tombstones and folds.
+        let (again, stats) =
+            micro_compact_messages_with_seqs(&silent, &Default::default(), 1, 1024);
+        assert!(!stats.changed());
+        assert_eq!(again, silent);
     }
 
     #[test]
@@ -1499,7 +1654,7 @@ mod tests {
         assert_eq!(stats.folded_outputs, 1);
         assert!(stats.saved_tokens() > 1500, "{stats:?}");
 
-        // Aged bulky output s1 was folded with head, tail, and exact history_read(seq=...) pointer.
+        // Aged bulky output s1 was folded with head, tail, and the exact history_read call.
         let s1_msg = compacted
             .iter()
             .find(|m| m.tool_call_id.as_deref() == Some("s1"))
@@ -1508,7 +1663,9 @@ mod tests {
         assert!(s1_text.contains("HEAD_MARKER_OLD"), "{s1_text}");
         assert!(s1_text.contains("TAIL_MARKER_OLD"), "{s1_text}");
         assert!(
-            s1_text.contains(&format!("history_read(seq={s1_seq}, offset=0)")),
+            s1_text.contains(&format!(
+                "research tool with request {{\"operation\":\"history_read\",\"seq\":{s1_seq},\"offset\":0}}"
+            )),
             "{s1_text}"
         );
 
