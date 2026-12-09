@@ -26,11 +26,8 @@ pub struct Renderer {
     tool_started_at: Option<std::time::Instant>,
     tools: usize,
     reflow: stream::Reflow,
+    /// The calibrated size of the latest request, from `AgentEvent::PromptSize`.
     prompt_tokens: usize,
-    /// Wire bytes of the latest request, and the server's tokens per byte
-    /// from the last request that reported usage.
-    prompt_bytes: usize,
-    tokens_per_byte: Option<f64>,
     model_activity: Option<ModelActivity>,
     /// Tools started and not yet finished; more than one means a parallel group.
     running: Vec<(String, String)>,
@@ -47,6 +44,8 @@ struct SubagentStatus {
 }
 
 const NO_MODEL_ACTIVITY: u64 = u64::MAX;
+/// The status while compacting, when a request's size would be stale or absent.
+const SUMMARIZING: &str = "Summarizing context · originals retained · ctrl+c cancel";
 
 #[derive(Clone)]
 struct ModelActivity(Arc<AtomicU64>);
@@ -97,8 +96,6 @@ impl Renderer {
             tools: 0,
             reflow: stream::Reflow::default(),
             prompt_tokens: 0,
-            prompt_bytes: 0,
-            tokens_per_byte: None,
             model_activity: None,
             running: Vec::new(),
             subagents: std::collections::BTreeMap::new(),
@@ -107,8 +104,14 @@ impl Renderer {
     pub fn event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Model(event) => self.model_event(event),
+            // A main request is starting, so any compaction before it is over,
+            // including one that failed or was cancelled without `Compacted`.
+            AgentEvent::PromptSize { tokens } => {
+                self.compacting = false;
+                self.prompt_tokens = tokens;
+            }
             AgentEvent::AutoCompact {
-                messages,
+                conversation,
                 overhead,
                 reserved,
                 threshold,
@@ -116,13 +119,13 @@ impl Renderer {
             } => {
                 self.finish_stream();
                 self.clear_spinner();
-                let total = messages + overhead + reserved;
+                let total = conversation + overhead + reserved;
                 let percent = total * 100 / context_tokens.max(1);
                 eprintln!(
                     "\n  {}",
                     theme::muted(&format!(
                         "Context {percent}% full · compacting {} conversation + {} tools + {} response reserve",
-                        token_count(messages),
+                        token_count(conversation),
                         token_count(overhead),
                         token_count(reserved)
                     ))
@@ -577,29 +580,9 @@ impl Renderer {
     }
     fn model_event(&mut self, event: Event) {
         match event {
-            // The agent's conservative estimator until the server reports
-            // usage, then its measured density, so the waiting states and the
-            // compaction notice quote comparable numbers.
-            Event::Prompt { bytes } => {
-                self.prompt_bytes = bytes;
-                self.prompt_tokens = self.tokens_per_byte.map_or(bytes.div_ceil(2), |rate| {
-                    (bytes as f64 * rate).ceil() as usize
-                });
-            }
-            Event::Usage(usage) => {
-                if let Some(tokens) = usage.effective_prompt_tokens()
-                    && let Ok(tokens) = usize::try_from(tokens)
-                {
-                    self.prompt_tokens = tokens;
-                    // Tool schemas count in the usage but not in the bytes,
-                    // which inflates the rate for a short conversation; it
-                    // never exceeds the estimator's two bytes per token.
-                    if self.prompt_bytes > 0 {
-                        self.tokens_per_byte =
-                            Some((tokens as f64 / self.prompt_bytes as f64).min(0.5));
-                    }
-                }
-            }
+            // Raw sizes: the agent's `PromptSize` event carries the
+            // calibrated one.
+            Event::Prompt { .. } | Event::Usage(_) => {}
             Event::PromptProgress { processed, total } => {
                 self.record_model_activity();
                 if !self.compacting
@@ -625,7 +608,7 @@ impl Renderer {
                 let size = self.prompt_size();
                 if let Some(spinner) = &self.spinner {
                     let message = if self.compacting {
-                        "Summarizing context · originals retained · ctrl+c cancel".to_owned()
+                        SUMMARIZING.to_owned()
                     } else {
                         match activity {
                             Activity::Connected => {
@@ -662,8 +645,14 @@ impl Renderer {
                         );
                         self.heading_printed = true;
                     }
-                    let size = self.prompt_size();
-                    self.start_spinner(format!("Sending {size} · ctrl+c cancel"), true);
+                    // Summary fragment requests have no `PromptSize` event, so
+                    // the main request's size would be stale here.
+                    let message = if self.compacting {
+                        SUMMARIZING.to_owned()
+                    } else {
+                        format!("Sending {} · ctrl+c cancel", self.prompt_size())
+                    };
+                    self.start_spinner(message, true);
                 }
             }
             Event::Delta(text) => {
@@ -892,7 +881,10 @@ mod timing_tests {
 #[cfg(test)]
 mod event_tests {
     use super::*;
-    use builder_core::todo::{Item, List, Status};
+    use builder_core::{
+        protocol::Usage,
+        todo::{Item, List, Status},
+    };
 
     fn hide(renderer: &Renderer) {
         if let Some(spinner) = &renderer.spinner {
@@ -937,12 +929,71 @@ mod event_tests {
     }
 
     #[test]
+    fn a_summary_fragment_request_does_not_quote_the_main_requests_size() {
+        let mut renderer = Renderer::new(true);
+        renderer.event(AgentEvent::PromptSize { tokens: 90_000 });
+        renderer.event(AgentEvent::Compacting {
+            before: 70_000,
+            context_tokens: 100_000,
+        });
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 3,
+        }));
+        let message = renderer.spinner.as_ref().expect("a spinner").message();
+        assert!(message.starts_with("Summarizing context"), "{message}");
+        renderer.event(AgentEvent::Compacted {
+            before: 70_000,
+            after: 10_000,
+            context_tokens: 100_000,
+        });
+        renderer.event(AgentEvent::PromptSize { tokens: 20_000 });
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 3,
+        }));
+        let message = renderer.spinner.as_ref().expect("a spinner").message();
+        assert!(
+            message.starts_with("Sending a ~20k-token prompt"),
+            "{message}"
+        );
+        hide(&renderer);
+    }
+
+    #[test]
+    fn a_request_after_an_abandoned_compaction_shows_its_size() {
+        let mut renderer = Renderer::new(true);
+        renderer.event(AgentEvent::Compacting {
+            before: 70_000,
+            context_tokens: 100_000,
+        });
+        renderer.event(AgentEvent::PromptSize { tokens: 30_000 });
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 3,
+        }));
+        let message = renderer.spinner.as_ref().expect("a spinner").message();
+        assert!(
+            message.starts_with("Sending a ~30k-token prompt"),
+            "{message}"
+        );
+        hide(&renderer);
+    }
+
+    #[test]
     fn prompt_size_and_running_message_describe_the_current_work() {
         let mut renderer = Renderer::new(true);
         assert_eq!(renderer.prompt_size(), "the conversation");
-        renderer.model_event(Event::Prompt { bytes: 1500 });
+        renderer.event(AgentEvent::PromptSize { tokens: 750 });
         assert_eq!(renderer.prompt_size(), "a ~750-token prompt");
-        renderer.model_event(Event::Prompt { bytes: 300_000 });
+        renderer.event(AgentEvent::PromptSize { tokens: 150_000 });
+        assert_eq!(renderer.prompt_size(), "a ~150k-token prompt");
+        // Raw sizes are not the calibrated one and are not shown.
+        renderer.model_event(Event::Prompt { bytes: 1500 });
+        renderer.model_event(Event::Usage(Usage {
+            prompt_tokens: Some(10),
+            ..Usage::default()
+        }));
         assert_eq!(renderer.prompt_size(), "a ~150k-token prompt");
 
         renderer.running = vec![running("read_file", "src/main.rs")];
@@ -1168,7 +1219,7 @@ mod event_tests {
         });
 
         renderer.event(AgentEvent::AutoCompact {
-            messages: 70_000,
+            conversation: 70_000,
             overhead: 8_000,
             reserved: 4_000,
             threshold: 75_000,

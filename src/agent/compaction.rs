@@ -881,6 +881,9 @@ impl<P: Provider> Agent<P> {
         };
         let sent = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
         let before = sent(&original);
+        // The same server count the request budget uses, so these notices
+        // agree with the automatic-compaction trigger that precedes them.
+        let calibration = self.load_calibration(store);
         let boundary = find_tail_boundary(&original, &self.profile, before);
 
         // Do not shrink a single new user prompt or silently shorten instructions.
@@ -913,7 +916,7 @@ impl<P: Provider> Agent<P> {
         let tail_users = collect_tail_users(&original, latest_user, boundary);
 
         emit(AgentEvent::Compacting {
-            before: self.calibration.tokens(before),
+            before: calibration.conversation(before),
             context_tokens: self.profile.context_tokens,
         });
         let protected_users = self.user_memory(store, &tail_users, emit).await?;
@@ -992,8 +995,8 @@ impl<P: Provider> Agent<P> {
         );
         store.checkpoint(&self.session, &original, &context)?;
         emit(AgentEvent::Compacted {
-            before: self.calibration.tokens(before),
-            after: self.calibration.tokens(after),
+            before: calibration.conversation(before),
+            after: calibration.conversation(after),
             context_tokens: self.profile.context_tokens,
         });
         Ok(true)

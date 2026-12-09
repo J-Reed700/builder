@@ -851,7 +851,6 @@ mod tests {
             .create("test", "local", workspace.path(), "sys")
             .unwrap();
         let mut agent = Agent {
-            calibration: Default::default(),
             extensions: None,
             provider: Endpoint::new(effective.clone()).unwrap(),
             memory: None,

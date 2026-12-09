@@ -339,6 +339,12 @@ impl<P: Provider> Agent<P> {
             &format!("subagent · {}", description.trim()),
             SYSTEM,
         )?;
+        self.seed_calibration(
+            &mut child_store,
+            &session,
+            &profile,
+            &mut *emit.borrow_mut(),
+        );
         child_store.append(&session, &Message::text(Role::User, prompt))?;
 
         let child = Agent {
@@ -352,8 +358,6 @@ impl<P: Provider> Agent<P> {
             // It investigates until it answers, its context is full, or the
             // focus guard ends a stalled search; then it reports.
             max_rounds: None,
-            // Same server and tokenizer: start from the parent's measurement.
-            calibration: self.calibration.clone(),
             profile,
             // A delegated report is not a current source read by the parent.
             // Keep its observations separate so a child cannot silently bless
@@ -451,6 +455,12 @@ impl<P: Provider> Agent<P> {
             &format!("subagent [worktree] · {}", req.description.trim()),
             WORKTREE_SYSTEM,
         )?;
+        self.seed_calibration(
+            &mut child_store,
+            &session,
+            &profile,
+            &mut *emit.borrow_mut(),
+        );
         child_store.append(&session, &Message::text(Role::User, req.prompt))?;
 
         let child = Agent {
@@ -462,8 +472,6 @@ impl<P: Provider> Agent<P> {
             memory: None,
             extensions: None,
             max_rounds: None,
-            // Same server and tokenizer: start from the parent's measurement.
-            calibration: self.calibration.clone(),
             profile,
             workspace: builder_tools::Workspace::new(&worktree.workspace_root())?,
             session: session.clone(),
@@ -594,11 +602,9 @@ impl<P: Provider> Agent<P> {
                         &error.to_string(),
                     )?;
                     let larger = budget.saturating_mul(2).min(65536).min(
-                        self.profile.context_tokens.saturating_sub(
-                            self.calibration
-                                .tokens(super::estimate_history_tokens(&messages, &self.profile))
-                                + 1024,
-                        ),
+                        self.profile
+                            .context_tokens
+                            .saturating_sub(self.tool_free_tokens(store, &messages) + 1024),
                     );
                     if error.is::<builder_provider::OutputLimit>()
                         && budget == self.profile.max_output_tokens

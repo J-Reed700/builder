@@ -3,7 +3,7 @@
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_core::{
     config::Profile,
-    protocol::{Function, Message, Role, ToolCall},
+    protocol::{Function, Message, Role, ToolCall, Usage},
     store::{Store, ToolOutcome},
 };
 use builder_provider::{Event, Provider};
@@ -23,6 +23,9 @@ struct Router {
     /// Output allowance of each request, in order.
     budgets: Mutex<Vec<usize>>,
     overlap: Option<tokio::sync::Barrier>,
+    /// When set, the parent's replies report this share of its request
+    /// (numerator, denominator), as a server does after counting the prompt.
+    parent_usage: Option<(usize, usize)>,
 }
 
 /// A scripted reply with this content fails as a truncated response.
@@ -41,6 +44,7 @@ impl Router {
             requests: Mutex::new(vec![]),
             budgets: Mutex::new(vec![]),
             overlap: None,
+            parent_usage: None,
         }
     }
     fn child_requests(&self) -> Vec<(Vec<Message>, Vec<Value>)> {
@@ -83,7 +87,7 @@ impl Provider for Router {
         &self,
         messages: &[Message],
         tools: &[Value],
-        _: &mut dyn FnMut(Event),
+        emit: &mut dyn FnMut(Event),
     ) -> anyhow::Result<Message> {
         let prompt = messages
             .iter()
@@ -124,6 +128,14 @@ impl Provider for Router {
         };
         if reply.content.as_deref() == Some(OUTPUT_LIMIT) {
             return Err(builder_provider::OutputLimit.into());
+        }
+        if let (false, Some((share, of))) = (child, self.parent_usage) {
+            let raw = builder::agent::estimate_tokens(messages)
+                + serde_json::to_vec(tools).unwrap().len() / 2;
+            emit(Event::Usage(Usage {
+                prompt_tokens: Some((raw * share / of) as u64),
+                ..Usage::default()
+            }));
         }
         Ok(reply)
     }
@@ -197,7 +209,6 @@ impl Fixture {
             session: self.session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(6),
-            calibration: Default::default(),
         }
     }
 
@@ -221,6 +232,7 @@ impl Fixture {
                         actions,
                         ..
                     } => events.push(format!("progress {description} {actions}")),
+                    AgentEvent::MemoryNotice(text) => events.push(format!("notice {text}")),
                     _ => {}
                 },
                 &mut |_| panic!("subagents and reads need no approval"),
@@ -549,6 +561,96 @@ async fn a_truncated_report_is_retried_with_more_room() {
     // Parent, tool round, truncated report, larger report, parent.
     let budgets = agent.provider.budgets.lock().unwrap().clone();
     assert_eq!(budgets[2..4], [default, default * 2]);
+}
+
+#[tokio::test]
+async fn a_subagent_starts_from_the_parents_prompt_calibration() {
+    let mut f = Fixture::new();
+    let prompt = "Read notes.";
+    // A subagent that fills its window reports instead of investigating. Its
+    // first request is judged on the conversation alone: its system prompt
+    // plus the task, which the estimator counts as `raw`. The window below
+    // puts the report threshold where `raw` plus the room reserved for a
+    // response and its retry just reaches it, so the raw estimate ends the
+    // run before it starts. The server counted the parent's request at half
+    // its estimate, and the parent's measurement carries over to the child
+    // (whose conversation is shorter than the parent's), so the child's first
+    // request is about half of `raw` and fits with room to spare.
+    let raw = builder::agent::estimate_tokens(&[
+        Message::text(Role::System, builder::agent::subagent::SYSTEM),
+        Message::text(Role::User, prompt),
+    ]);
+    let (context_tokens, compact_at_percent) = (20_000, 20);
+    let threshold = context_tokens * compact_at_percent / 100;
+    // The allowance is doubled for the retry, so reserve half of what is left.
+    let max_output_tokens = (threshold - raw).div_ceil(2);
+    let reserved = 2 * max_output_tokens;
+    let profile = Profile {
+        context_tokens,
+        max_output_tokens,
+        compact_at_percent: compact_at_percent as u8,
+        auto_compact: false,
+        ..Profile::default()
+    };
+    assert!(
+        raw + reserved >= threshold && raw * 3 / 4 + reserved < threshold,
+        "premise: raw {raw} + {reserved} must reach {threshold}; three quarters of it must not"
+    );
+    let task = delegate("sub", "look", prompt);
+    let mut router = Router::new(
+        vec![
+            calls(&[(&task.0, task.1, task.2)]),
+            Message::text(Role::Assistant, "Used the report."),
+        ],
+        vec![(prompt, vec![Message::text(Role::Assistant, "Looked.")])],
+    );
+    router.parent_usage = Some((1, 2));
+    let agent = f.agent(profile, router);
+    f.run(&agent).await.0.unwrap();
+    // It investigated (with tools) rather than going straight to a report.
+    let children = agent.provider.child_requests();
+    assert_eq!(children.len(), 1);
+    assert!(!children[0].1.is_empty(), "the first request had no tools");
+    let report = f.store.tool_result(&f.session, "sub").unwrap().unwrap();
+    assert!(report.contains("Looked."), "{report}");
+}
+
+#[tokio::test]
+async fn a_subagent_still_runs_when_the_parents_calibration_cannot_be_copied() {
+    let mut f = Fixture::new();
+    // The parent's own sample saves; only the child's insert is refused.
+    rusqlite::Connection::open(f.home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse_child_samples BEFORE INSERT ON usage_samples
+             WHEN NEW.session_id != '{}'
+             BEGIN SELECT RAISE(ABORT, 'read-only'); END;",
+            f.session
+        ))
+        .unwrap();
+    let task = delegate("sub", "look", "Look around.");
+    let mut router = Router::new(
+        vec![
+            calls(&[(&task.0, task.1, task.2)]),
+            Message::text(Role::Assistant, "Used the report."),
+        ],
+        vec![(
+            "Look around.",
+            vec![Message::text(Role::Assistant, "Nothing odd.")],
+        )],
+    );
+    router.parent_usage = Some((1, 2));
+    let agent = f.agent(Profile::default(), router);
+    let (result, events) = f.run(&agent).await;
+    result.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.starts_with("notice Prompt-size calibration not copied")),
+        "{events:?}"
+    );
+    let report = f.store.tool_result(&f.session, "sub").unwrap().unwrap();
+    assert!(report.contains("Nothing odd."), "{report}");
 }
 
 #[tokio::test]

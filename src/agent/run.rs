@@ -9,8 +9,8 @@ use super::progress::{
 };
 use super::routing::{RoundSignal, RouteTransition, TransitionReason, has_implementation_activity};
 use super::{
-    Agent, AgentEvent, ApprovalMode, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL, RunOptions,
-    estimate_history_tokens, pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, ApprovalMode, MIN_PROBED_CONTEXT, PLAN_MODE_REFUSAL, RunOptions, pending,
+    request::RequestContext, subagent_slots,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
@@ -250,11 +250,7 @@ async fn run_loop<P: Provider>(
         };
         // Room for the answer and its one larger retry.
         if budget_end == BudgetEnd::Report
-            && access
-                .as_ref()
-                .calibration
-                .tokens(estimate_history_tokens(&messages, &access.as_ref().profile))
-                + 2 * output_budget
+            && access.as_ref().tool_free_tokens(store, &messages) + 2 * output_budget
                 >= effective_context_tokens
                     * usize::from(access.as_ref().profile.compact_at_percent)
                     / 100
@@ -263,7 +259,7 @@ async fn run_loop<P: Provider>(
         }
 
         let remaining = access.as_ref().max_rounds.map(|cap| cap - round);
-        let (request_messages, estimate) = access
+        let (request_messages, raw) = access
             .as_ref()
             .prepare_request(
                 store,
@@ -295,8 +291,12 @@ async fn run_loop<P: Provider>(
                 &definitions,
                 output_budget,
                 &mut |event| {
-                    if let Event::Usage(usage) = &event {
-                        reported = usage.effective_prompt_tokens();
+                    // A later report without prompt tokens, such as an
+                    // output-only delta, must not erase an earlier count.
+                    if let Event::Usage(usage) = &event
+                        && let Some(tokens) = usage.effective_prompt_tokens()
+                    {
+                        reported = Some(usize::try_from(tokens).unwrap_or(usize::MAX));
                     }
                     if force_conclusion {
                         match event {
@@ -310,12 +310,19 @@ async fn run_loop<P: Provider>(
             )
             .await;
         // Even a response cut off at the output limit reports its prompt.
-        if let Some(tokens) = reported {
-            access
-                .as_ref()
-                .calibration
-                .observe(estimate, usize::try_from(tokens).unwrap_or(usize::MAX));
-        }
+        // Calibration is advisory: failing to save it must not lose the
+        // response.
+        let recorded = reported.and_then(|reported| {
+            match access.as_ref().record_usage(store, raw, reported) {
+                Ok(calibration) => Some(calibration),
+                Err(error) => {
+                    emit(AgentEvent::MemoryNotice(format!(
+                        "Prompt-size calibration not saved: {error:#}"
+                    )));
+                    None
+                }
+            }
+        });
 
         match result {
             Ok(message) => {
@@ -350,10 +357,14 @@ async fn run_loop<P: Provider>(
                 // One bounded retry per response with more generation room.
                 // Partial text and tool calls from the failed attempt stay
                 // discarded.
-                let larger = output_budget.saturating_mul(2).min(65536).min(
-                    effective_context_tokens
-                        .saturating_sub(access.as_ref().calibration.tokens(estimate) + 1024),
-                );
+                let input = recorded
+                    .unwrap_or_else(|| access.as_ref().load_calibration(store))
+                    .count(raw)
+                    .total();
+                let larger = output_budget
+                    .saturating_mul(2)
+                    .min(65536)
+                    .min(effective_context_tokens.saturating_sub(input + 1024));
                 if error.is::<OutputLimit>() && !recovered_output && larger > output_budget {
                     recovered_output = true;
                     output_budget = larger;
