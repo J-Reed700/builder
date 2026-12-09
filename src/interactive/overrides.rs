@@ -1,0 +1,821 @@
+//! Interactive `/model` and `/set` runtime handlers and `llama-gate` pre-warm helpers.
+use anyhow::{Context, Result, bail, ensure};
+use builder::{
+    agent::Agent,
+    input::model::{ModelPick, choose, format_context_compact, model_badges},
+    ui,
+};
+use builder_core::config::{
+    Config, OverrideAction, Profile, ProfileOverrides, describe_profile_setting, supported_keys,
+};
+use builder_provider::{Endpoint, GateStatus, ModelCatalog};
+use console::style;
+use std::io::{self, IsTerminal};
+use std::path::Path;
+
+/// Split a slash-command argument tail into tokens, respecting single/double
+/// quotes, backslash escapes, and unquoted JSON `{...}` / `[...]` values.
+pub(crate) fn split_args(input: &str) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '{' | '[' => {
+                in_token = true;
+                current.push(ch);
+                let mut depth = 1usize;
+                let mut in_json_str = false;
+                let mut escaped = false;
+                for inner in chars.by_ref() {
+                    current.push(inner);
+                    if in_json_str {
+                        if escaped {
+                            escaped = false;
+                        } else if inner == '\\' {
+                            escaped = true;
+                        } else if inner == '"' {
+                            in_json_str = false;
+                        }
+                        continue;
+                    }
+                    match inner {
+                        '"' => in_json_str = true,
+                        '{' | '[' => depth += 1,
+                        '}' | ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(
+                    !in_json_str && depth == 0,
+                    "Unclosed JSON value in command arguments"
+                );
+            }
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(inner);
+                }
+                ensure!(closed, "Unclosed single quote in command arguments");
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if inner == '\\'
+                        && let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\')
+                        && let Some(consumed) = chars.next()
+                    {
+                        current.push(consumed);
+                    } else {
+                        current.push(inner);
+                    }
+                }
+                ensure!(closed, "Unclosed double quote in command arguments");
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                } else {
+                    current.push('\\');
+                }
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+/// Pre-warm `llama-gate` for `chosen` when `gate` advertises it in its switcher
+/// and it is not already active. Ctrl+C cancels waiting and leaves the session
+/// override intact for lazy switching on the next request.
+pub(crate) async fn prewarm_gate_if_needed(
+    endpoint: &Endpoint,
+    gate: Option<&GateStatus>,
+    chosen: &str,
+) -> Result<()> {
+    let Some(gate) = gate else {
+        return Ok(());
+    };
+    let is_switchable = gate
+        .switcher_models
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(chosen));
+    if !is_switchable {
+        return Ok(());
+    }
+    let already_active = gate
+        .active_model
+        .as_deref()
+        .is_some_and(|active| active.eq_ignore_ascii_case(chosen));
+    if already_active {
+        return Ok(());
+    }
+
+    eprintln!(
+        "  Switching llama-gate to {} (this can take ~1-2 min; Ctrl+C to skip pre-warm)...",
+        ui::safe(chosen)
+    );
+    tokio::select! {
+        result = endpoint.switch_gate_model(chosen) => match result {
+            Ok(Some(res)) => {
+                if res.status == "already_active" {
+                    println!("  Model '{}' is already loaded.", ui::safe(&res.model));
+                } else {
+                    println!(
+                        "  Switched llama-gate to '{}' in {:.1}s.",
+                        ui::safe(&res.model),
+                        res.elapsed_s
+                    );
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                let message = format!("{err:#}");
+                if message.contains("(400 ") {
+                    Err(err)
+                } else {
+                    eprintln!(
+                        "  {} llama-gate switch failed: {} (continuing with session selection)",
+                        style("!").yellow(),
+                        ui::safe(&message)
+                    );
+                    Ok(())
+                }
+            }
+        },
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            println!(
+                "  Pre-warm cancelled; {} is selected for this session (llama-gate will switch on next request).",
+                ui::safe(chosen)
+            );
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn print_model_catalog(catalog: &ModelCatalog, current_model: &str) {
+    if let Some(gate) = &catalog.gate {
+        let active = gate.active_model.as_deref().unwrap_or("none");
+        let slots = gate
+            .total_slots
+            .map_or_else(String::new, |s| format!(" · {s} slots"));
+        let ctx = gate
+            .per_slot_context
+            .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)));
+        let switching = gate
+            .switching_to
+            .as_deref()
+            .map_or_else(String::new, |t| format!(" · switching -> {t}"));
+        println!(
+            "\n  llama-gate · active: {}{switching}{slots}{ctx}",
+            ui::safe(active)
+        );
+    }
+    if catalog.models.is_empty() {
+        println!("\n  No models advertised by server.");
+    } else {
+        println!();
+        for entry in &catalog.models {
+            let badges = model_badges(entry, current_model);
+            if badges.is_empty() {
+                println!("  {}", ui::safe(&entry.id));
+            } else {
+                println!("  {}  {}", ui::safe(&entry.id), ui::safe(&badges));
+            }
+        }
+    }
+    println!(
+        "\n  Usage: /model <id-or-alias> [--no-switch|--lazy] [--save] | /model reset | /model save\n"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_model_command(
+    arg_str: &str,
+    plain: bool,
+    agent: &mut Agent<Endpoint>,
+    config_home: &Path,
+    profile_name: &str,
+    config: &mut Config,
+    base_profile: &mut Profile,
+    overrides: &mut ProfileOverrides,
+) -> Result<()> {
+    let args = split_args(arg_str)?;
+    if args.is_empty() {
+        let catalog = agent.provider.discover_models().await?;
+        let config_model = overrides
+            .get("model")
+            .is_some()
+            .then_some(base_profile.model.as_str());
+        if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() {
+            match choose(&catalog, &agent.profile.model, config_model)? {
+                ModelPick::Selected(chosen) => {
+                    apply_model_selection(
+                        &chosen,
+                        Some(&catalog),
+                        false,
+                        false,
+                        agent,
+                        config_home,
+                        profile_name,
+                        config,
+                        base_profile,
+                        overrides,
+                    )
+                    .await?;
+                }
+                ModelPick::ResetToConfig => {
+                    reset_model_override(agent, base_profile, overrides).await?;
+                }
+                ModelPick::Cancelled => {
+                    println!("Model unchanged ({}).", ui::safe(&agent.profile.model));
+                }
+            }
+        } else {
+            print_model_catalog(&catalog, &agent.profile.model);
+        }
+        return Ok(());
+    }
+
+    if args[0].eq_ignore_ascii_case("reset") {
+        ensure!(args.len() == 1, "Usage: /model reset");
+        reset_model_override(agent, base_profile, overrides).await?;
+        return Ok(());
+    }
+    if args[0].eq_ignore_ascii_case("save") {
+        ensure!(args.len() == 1, "Usage: /model save");
+        let target_model = agent.profile.model.clone();
+        persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
+            profile.model = target_model.clone();
+            Ok(())
+        })?;
+        let _ = overrides.reset_key("model");
+        println!(
+            "Saved model '{}' for profile '{}' to config.toml.",
+            ui::safe(&base_profile.model),
+            ui::safe(profile_name)
+        );
+        return Ok(());
+    }
+
+    let mut query: Option<String> = None;
+    let mut no_switch = false;
+    let mut save = false;
+    for arg in args {
+        match arg.as_str() {
+            "--no-switch" | "--lazy" => no_switch = true,
+            "--save" => save = true,
+            other if other.starts_with('-') => {
+                bail!("Unknown flag '{other}' for /model (supported: --no-switch, --lazy, --save)");
+            }
+            _ => {
+                ensure!(
+                    query.is_none(),
+                    "Expected a single model ID or alias (plus optional --no-switch / --save)"
+                );
+                query = Some(arg);
+            }
+        }
+    }
+    let query = query.context("Usage: /model <id-or-alias> [--no-switch|--lazy] [--save]")?;
+    let catalog = agent.provider.discover_models().await.ok();
+    let resolved = resolve_candidate_model(agent, catalog.as_ref(), &query).await;
+    apply_model_selection(
+        &resolved,
+        catalog.as_ref(),
+        no_switch,
+        save,
+        agent,
+        config_home,
+        profile_name,
+        config,
+        base_profile,
+        overrides,
+    )
+    .await
+}
+
+async fn resolve_candidate_model(
+    agent: &Agent<Endpoint>,
+    catalog: Option<&ModelCatalog>,
+    query: &str,
+) -> String {
+    if let Some(canonical) = agent.provider.resolve_model(query).await {
+        return canonical;
+    }
+    if let Some(cat) = catalog {
+        if let Some(entry) = cat.models.iter().find(|m| m.id.eq_ignore_ascii_case(query)) {
+            return entry.id.clone();
+        }
+        if let Some(gate) = &cat.gate
+            && let Some(id) = gate
+                .switcher_models
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(query))
+        {
+            return id.clone();
+        }
+    }
+    query.to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_model_selection(
+    chosen: &str,
+    catalog: Option<&ModelCatalog>,
+    no_switch: bool,
+    save: bool,
+    agent: &mut Agent<Endpoint>,
+    config_home: &Path,
+    profile_name: &str,
+    config: &mut Config,
+    base_profile: &mut Profile,
+    overrides: &mut ProfileOverrides,
+) -> Result<()> {
+    let mut candidate = overrides.clone();
+    candidate.set_model(chosen)?;
+    let effective = candidate.apply_to(base_profile)?;
+    let new_endpoint = Endpoint::new(effective.clone())?;
+
+    let gate = match catalog.and_then(|c| c.gate.as_ref()) {
+        Some(g) => Some(g.clone()),
+        None => new_endpoint.gate_status().await,
+    };
+    if !no_switch {
+        prewarm_gate_if_needed(&new_endpoint, gate.as_ref(), chosen).await?;
+    }
+
+    *overrides = candidate;
+    let fit = agent.reconfigure(effective, new_endpoint).await?;
+
+    let mut saved_label = if overrides.get("model").is_some() {
+        "session override"
+    } else {
+        "matches config.toml"
+    };
+    if save {
+        let model_to_save = agent.profile.model.clone();
+        match persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
+            profile.model = model_to_save.clone();
+            Ok(())
+        }) {
+            Ok(()) => {
+                let _ = overrides.reset_key("model");
+                saved_label = "saved to config.toml";
+            }
+            Err(err) => {
+                eprintln!(
+                    "  {} Model active for session, but could not save to config.toml: {}",
+                    style("!").yellow(),
+                    ui::safe(&format!("{err:#}"))
+                );
+            }
+        }
+    }
+
+    print_model_switch_summary(agent, saved_label, fit.is_some(), gate.as_ref());
+    if let Some(gate) = &gate
+        && !gate.switcher_models.is_empty()
+        && !gate
+            .switcher_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(chosen))
+    {
+        println!(
+            "  note: '{}' is not in llama-gate's switcher list; requests will run on whichever model is currently loaded\n",
+            ui::safe(chosen)
+        );
+    }
+    Ok(())
+}
+
+async fn reset_model_override(
+    agent: &mut Agent<Endpoint>,
+    base_profile: &Profile,
+    overrides: &mut ProfileOverrides,
+) -> Result<()> {
+    let mut candidate = overrides.clone();
+    let changed = candidate.reset_key("model")?;
+    if !changed {
+        println!(
+            "Model is already using config.toml ({}).",
+            ui::safe(&base_profile.model)
+        );
+        return Ok(());
+    }
+    let effective = candidate.apply_to(base_profile)?;
+    let new_endpoint = Endpoint::new(effective.clone())?;
+    let gate = new_endpoint.gate_status().await;
+    *overrides = candidate;
+    let fit = agent.reconfigure(effective, new_endpoint).await?;
+    print_model_switch_summary(agent, "reset to config.toml", fit.is_some(), gate.as_ref());
+    Ok(())
+}
+
+fn print_model_switch_summary(
+    agent: &Agent<Endpoint>,
+    origin_label: &str,
+    fitted: bool,
+    gate: Option<&GateStatus>,
+) {
+    let fitted_note = if fitted { " (server-fitted)" } else { "" };
+    println!(
+        "\n  Model: {} ({origin_label}) · {} ctx{fitted_note} · {} max output",
+        ui::safe(&agent.profile.model),
+        ui::panel::count(agent.profile.context_tokens),
+        ui::panel::count(agent.profile.max_output_tokens),
+    );
+    if has_pinned_completion(&agent.profile) {
+        println!("  Tip: /set completion=auto to use model server defaults");
+    }
+    if gate.is_some_and(|g| !g.switcher_models.is_empty()) && agent.profile.idle_timeout_secs < 240
+    {
+        println!(
+            "  {} idle_timeout_secs is {}s; llama-gate swaps can take 50–125s+. Tip: /set idle_timeout_secs=300",
+            style("!").yellow(),
+            agent.profile.idle_timeout_secs
+        );
+    }
+    println!();
+}
+
+fn has_pinned_completion(profile: &Profile) -> bool {
+    let c = &profile.completion;
+    c.temperature.is_some()
+        || c.top_p.is_some()
+        || c.top_k.is_some()
+        || c.min_p.is_some()
+        || c.presence_penalty.is_some()
+        || c.frequency_penalty.is_some()
+        || !c.stop.is_empty()
+}
+
+pub(crate) async fn handle_set_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    config_home: &Path,
+    profile_name: &str,
+    config: &mut Config,
+    base_profile: &mut Profile,
+    overrides: &mut ProfileOverrides,
+) -> Result<()> {
+    let args = split_args(arg_str)?;
+    if args.is_empty() {
+        print_effective_settings(agent, profile_name, overrides);
+        return Ok(());
+    }
+
+    match args[0].as_str() {
+        "save" => {
+            ensure!(args.len() == 1, "Usage: /set save");
+            let snapshot = overrides.clone();
+            persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
+                *profile = snapshot.apply_to(profile)?;
+                Ok(())
+            })?;
+            overrides.clear();
+            let effective = base_profile.clone();
+            agent.reconfigure_endpoint(effective).await?;
+            println!(
+                "Saved effective settings for '{}' to config.toml and cleared runtime overrides.",
+                ui::safe(profile_name)
+            );
+            return Ok(());
+        }
+        "reset" => {
+            let mut candidate = overrides.clone();
+            let summary = if args.len() == 1 {
+                if candidate.is_empty() {
+                    println!("No active runtime overrides to reset.");
+                    return Ok(());
+                }
+                candidate.clear();
+                "all overrides".to_owned()
+            } else {
+                let mut reset_keys = Vec::new();
+                for key in &args[1..] {
+                    if candidate.reset_key(key)? {
+                        reset_keys.push(key.clone());
+                    }
+                }
+                if reset_keys.is_empty() {
+                    println!("No matching runtime overrides were active.");
+                    return Ok(());
+                }
+                reset_keys.join(", ")
+            };
+            apply_override_candidate(candidate, agent, base_profile, overrides).await?;
+            println!("Reset {summary} to config.toml defaults.");
+            return Ok(());
+        }
+        "unset" => {
+            ensure!(args.len() >= 2, "Usage: /set unset <KEY> [KEY2 ...]");
+            let mut candidate = overrides.clone();
+            let mut affected = Vec::new();
+            for key in &args[1..] {
+                affected.extend(candidate.unset_field(key)?);
+            }
+            apply_override_candidate(candidate, agent, base_profile, overrides).await?;
+            println!(
+                "Unset {} (server defaults now apply for this session).",
+                ui::safe(&affected.join(", "))
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let mut candidate = overrides.clone();
+    candidate.apply_assignments(&args)?;
+    apply_override_candidate(candidate, agent, base_profile, overrides).await?;
+    println!(
+        "\n  Updated runtime settings for '{}' ({} active override{}):",
+        ui::safe(profile_name),
+        overrides.len(),
+        if overrides.len() == 1 { "" } else { "s" }
+    );
+    for (key, action) in overrides.iter() {
+        let rendered = match action {
+            OverrideAction::Set(val) => format!("{key}={val}"),
+            OverrideAction::Unset => format!("{key}=unset (server default)"),
+        };
+        println!("    {}", ui::safe(&rendered));
+    }
+    println!(
+        "  Context: {} · max output: {}\n",
+        ui::panel::count(agent.profile.context_tokens),
+        ui::panel::count(agent.profile.max_output_tokens)
+    );
+    Ok(())
+}
+
+async fn apply_override_candidate(
+    candidate: ProfileOverrides,
+    agent: &mut Agent<Endpoint>,
+    base_profile: &Profile,
+    overrides: &mut ProfileOverrides,
+) -> Result<()> {
+    let effective = candidate.apply_to(base_profile)?;
+    let new_endpoint = Endpoint::new(effective.clone())?;
+    *overrides = candidate;
+    agent.reconfigure(effective, new_endpoint).await?;
+    Ok(())
+}
+
+fn print_effective_settings(
+    agent: &Agent<Endpoint>,
+    profile_name: &str,
+    overrides: &ProfileOverrides,
+) {
+    let mut rows = vec![ui::panel::section("Profile")];
+    let display_keys = [
+        "model",
+        "base_url",
+        "api",
+        "stream",
+        "tools",
+        "context_tokens",
+        "max_output_tokens",
+        "auto_compact",
+        "compact_at_percent",
+        "max_attempts",
+        "connect_timeout_secs",
+        "idle_timeout_secs",
+        "request_timeout_secs",
+        "reasoning_history",
+    ];
+    for key in display_keys {
+        if let Some(val) = describe_profile_setting(&agent.profile, key) {
+            let tag = match overrides.get(key) {
+                Some(OverrideAction::Set(_)) => " (override)",
+                Some(OverrideAction::Unset) => " (unset override)",
+                None => " (config.toml)",
+            };
+            rows.push(ui::panel::field(key, format!("{val}{tag}")));
+        }
+    }
+
+    rows.push(ui::panel::section("Sampling (completion.*)"));
+    for key in [
+        "completion.temperature",
+        "completion.top_p",
+        "completion.top_k",
+        "completion.min_p",
+        "completion.presence_penalty",
+        "completion.frequency_penalty",
+        "completion.stop",
+    ] {
+        if let Some(val) = describe_profile_setting(&agent.profile, key) {
+            let tag = match overrides.get(key) {
+                Some(OverrideAction::Set(_)) => " (override)",
+                Some(OverrideAction::Unset) => " (unset override)",
+                None => " (config.toml)",
+            };
+            rows.push(ui::panel::field(key, format!("{val}{tag}")));
+        }
+    }
+
+    let mut extra_keys: std::collections::BTreeSet<String> =
+        agent.profile.extra_body.keys().cloned().collect();
+    for (key, _) in overrides.iter() {
+        if let Some(sub) = key.strip_prefix("extra_body.") {
+            extra_keys.insert(sub.to_owned());
+        }
+    }
+    if !extra_keys.is_empty() {
+        rows.push(ui::panel::section("Extra Body"));
+        for sub in extra_keys {
+            let full = format!("extra_body.{sub}");
+            let val =
+                describe_profile_setting(&agent.profile, &full).unwrap_or_else(|| "unset".into());
+            let tag = match overrides.get(&full) {
+                Some(OverrideAction::Set(_)) => " (override)",
+                Some(OverrideAction::Unset) => " (unset override)",
+                None => " (config.toml)",
+            };
+            rows.push(ui::panel::field(full, format!("{val}{tag}")));
+        }
+    }
+
+    let pipeline_overrides: Vec<_> = overrides
+        .iter()
+        .filter(|(k, _)| k.starts_with("pipeline."))
+        .collect();
+    if !pipeline_overrides.is_empty() {
+        rows.push(ui::panel::section("Pipeline Overrides"));
+        for (key, _) in pipeline_overrides {
+            if let Some(val) = describe_profile_setting(&agent.profile, key) {
+                rows.push(ui::panel::field(
+                    key.to_owned(),
+                    format!("{val} (override)"),
+                ));
+            }
+        }
+    }
+
+    rows.push(ui::panel::section("Usage"));
+    rows.push(ui::panel::note(
+        "/set KEY=VALUE ... | /set unset KEY | /set reset [KEY] | /set save",
+    ));
+    let key_names: Vec<&str> = supported_keys().iter().map(|(k, _)| *k).collect();
+    rows.push(ui::panel::note(format!("Keys: {}", key_names.join(", "))));
+
+    println!(
+        "\n{}",
+        ui::panel::render(
+            "Runtime Settings",
+            &format!("profile {}", ui::safe(profile_name)),
+            &rows,
+            ui::panel::width(),
+        )
+    );
+}
+
+fn persist_profile_update<F>(
+    config_home: &Path,
+    profile_name: &str,
+    config: &mut Config,
+    base_profile: &mut Profile,
+    mut update: F,
+) -> Result<()>
+where
+    F: FnMut(&mut Profile) -> Result<()>,
+{
+    let mut latest = Config::load(config_home)?;
+    let profile = latest
+        .profiles
+        .get_mut(profile_name)
+        .context("Session profile no longer exists")?;
+    let expected = serde_json::to_value(&*base_profile)?;
+    let actual = serde_json::to_value(&*profile)?;
+    ensure!(
+        actual == expected,
+        "Profile '{}' in config.toml changed elsewhere; reload before saving",
+        profile_name
+    );
+    update(profile)?;
+    profile.validate()?;
+    let updated_base = profile.clone();
+    latest.save(config_home)?;
+    *base_profile = updated_base;
+    *config = latest;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_args_handles_quotes_escapes_and_json_values() {
+        assert_eq!(
+            split_args(r#"model=qwen4 reasoning_effort=none extra_body.chat_template_kwargs={"enable_thinking":false} stop="END, STOP" single='a b'"#).unwrap(),
+            vec![
+                "model=qwen4",
+                "reasoning_effort=none",
+                r#"extra_body.chat_template_kwargs={"enable_thinking":false}"#,
+                "stop=END, STOP",
+                "single=a b",
+            ]
+        );
+        assert_eq!(
+            split_args(r#"extra_body.chat_template_kwargs='{"enable_thinking": false}'"#).unwrap(),
+            vec![r#"extra_body.chat_template_kwargs={"enable_thinking": false}"#]
+        );
+        assert_eq!(
+            split_args(r#"completion.stop=["<|im_end|>", "END"] extra_body.chat_template_kwargs={"enable_thinking": false}"#).unwrap(),
+            vec![
+                r#"completion.stop=["<|im_end|>", "END"]"#,
+                r#"extra_body.chat_template_kwargs={"enable_thinking": false}"#,
+            ]
+        );
+        assert!(split_args("stop=\"unclosed").is_err());
+        assert!(split_args("stop='unclosed").is_err());
+        assert!(split_args("extra_body.x={\"a\":1").is_err());
+    }
+
+    #[tokio::test]
+    async fn model_reset_and_save_reject_extra_arguments_without_changing_model() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let base_profile = Profile::default();
+        let mut config = Config {
+            memory: Default::default(),
+            default_profile: "local".into(),
+            profiles: std::collections::BTreeMap::from([("local".into(), base_profile.clone())]),
+        };
+        config.save(home.path()).unwrap();
+
+        let mut base = base_profile.clone();
+        let mut overrides = ProfileOverrides::default();
+        overrides.set_model("qwen4-35b-a3b-ud-q6_k_xl").unwrap();
+        let effective = overrides.apply_to(&base).unwrap();
+        let mut agent = Agent {
+            provider: Endpoint::new(effective.clone()).unwrap(),
+            memory: None,
+            profile: effective,
+            workspace: builder_tools::Workspace::new(workspace.path()).unwrap(),
+            session: builder_core::store::Store::open(home.path())
+                .unwrap()
+                .create("test", "local", workspace.path(), "sys")
+                .unwrap(),
+            approval: builder::agent::ApprovalMode::ReadOnly,
+            max_rounds: None,
+        };
+
+        for (bad_args, expected) in [
+            ("reset --save", "Usage: /model reset"),
+            ("save --lazy", "Usage: /model save"),
+        ] {
+            let err = handle_model_command(
+                bad_args,
+                true,
+                &mut agent,
+                home.path(),
+                "local",
+                &mut config,
+                &mut base,
+                &mut overrides,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
+            assert_eq!(base.model, base_profile.model);
+            assert!(overrides.get("model").is_some());
+        }
+    }
+}
