@@ -13,7 +13,7 @@ use builder_core::{
     store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
-use builder_tools::{Action, Risk};
+use builder_tools::{Action, Risk, permission_rules::Verdict};
 
 impl<P: Provider> Agent<P> {
     pub(super) async fn recover_tools(
@@ -344,11 +344,10 @@ impl<P: Provider> Agent<P> {
                 name: call.function.name.clone(),
                 detail: detail.clone(),
             });
-            let refusal = (plan_mode
-                && action
-                    .as_ref()
-                    .is_ok_and(|action| matches!(action.risk(), Risk::Write | Risk::Execute)))
-            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
+            let refusal = action
+                .as_ref()
+                .ok()
+                .and_then(|action| self.admission_refusal(action, plan_mode));
             admitted.push(Admitted {
                 call,
                 action,
@@ -357,6 +356,34 @@ impl<P: Provider> Agent<P> {
             });
         }
         Ok(admitted)
+    }
+
+    /// The refusals decided before any hook runs, so a call that was never going
+    /// to run is not shown to one. They are the first two steps of the decision
+    /// every tool call goes through, in this order:
+    ///
+    /// 1. a `[permissions]` deny refuses it, in every approval mode, for every
+    ///    caller, and nothing after this can undo that;
+    /// 2. the `PreToolUse` hooks ([`Self::gate_with_hooks`]) may refuse it. A hook
+    ///    only restricts: its `Allow` means it has no objection, not that the
+    ///    call is approved, so it cannot lift a deny;
+    /// 3. plan mode refuses a write or an execution, and so does
+    ///    [`ApprovalMode::ReadOnly`] ([`Self::execute`]);
+    /// 4. a `[permissions]` ask puts the call to the user even under
+    ///    [`ApprovalMode::Trust`], and refuses it where nobody can be asked;
+    /// 5. session grants and `[permissions]` allow entries approve it;
+    /// 6. the approval mode decides what is left.
+    ///
+    /// Steps 1 and 3 are decided here, at admission, for the reason above.
+    /// Steps 4 to 6 are in [`Self::execute`] and the callback it is given.
+    fn admission_refusal(&self, action: &Action, plan_mode: bool) -> Option<String> {
+        if let Verdict::Deny(reason) = self.workspace.permissions().verdict(action) {
+            return Some(format!(
+                "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it; choose a different action or ask the user."
+            ));
+        }
+        (plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute))
+            .then(|| super::PLAN_MODE_REFUSAL.to_owned())
     }
 
     fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
@@ -448,10 +475,14 @@ impl<P: Provider> Agent<P> {
                 );
             }
         };
+        let asked = self.workspace.permissions().verdict(action) == Verdict::Ask;
         let allowed = match (action.risk(), self.approval) {
-            (Risk::Read, _) | (_, ApprovalMode::Trust) => true,
+            (Risk::Read, _) => true,
             (_, ApprovalMode::ReadOnly) => false,
             (_, ApprovalMode::Ask) => approve(action),
+            // Only a configured ask is put to `approve` under trust, so a
+            // caller with nobody to ask answers no.
+            (_, ApprovalMode::Trust) => !asked || approve(action),
         };
         if !allowed {
             return (

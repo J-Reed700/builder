@@ -355,11 +355,10 @@ impl<P: Provider> Agent<P> {
                     // A delegated report is not a current source read by the parent.
                     // Keep its observations separate so a child cannot silently bless
                     // the parent's stale write after another actor changes a file.
-                    // The child enforces the parent's hooks; reloading them here
-                    // would drop a trusted workspace's hooks, which only the parent
-                    // knows are trusted.
-                    workspace: builder_tools::Workspace::new(self.workspace.root())?
-                        .with_hooks(self.workspace.hooks().clone()),
+                    // The child runs under the parent's hooks and permission rules;
+                    // reloading them here would drop a trusted workspace's hooks,
+                    // which only the parent knows are trusted.
+                    workspace: self.workspace.child_at(self.workspace.root())?,
                     session: session.clone(),
                     approval: ApprovalMode::ReadOnly,
                 };
@@ -509,12 +508,15 @@ impl<P: Provider> Agent<P> {
                         });
                     }
                 };
-                let mut allow_isolated = |_: &builder_tools::Action| true;
+                // A worktree child runs unattended under trust, so the only call it
+                // makes to `approve` is for a configured `ask`, which has no one to
+                // answer it.
+                let mut nobody_to_ask = |_: &builder_tools::Action| false;
                 let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
                     Box::pin(child.run_until(
                         &mut child_store,
                         &mut forward,
-                        &mut allow_isolated,
+                        &mut nobody_to_ask,
                         BudgetEnd::Report,
                         &mut allowance,
                     ));

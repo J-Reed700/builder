@@ -13,44 +13,14 @@
 
 use builder::{agent::ApprovalMode, ui};
 use builder_core::config::PermissionsConfig;
-use builder_tools::{Action, Risk};
+use builder_tools::{Action, Risk, command_words, permission_rules::starts_with_words};
 use console::style;
 use std::{
     collections::BTreeSet,
     io::{self, IsTerminal, Write},
 };
 
-/// Multi-subcommand executables for which `[p]refix` captures `<bin> <subcmd>`
-/// (e.g. `"cargo test"`, `"git status"`) rather than the bare binary name.
-const SUBCOMMAND_BINARIES: &[&str] = &[
-    "apt",
-    "brew",
-    "bundle",
-    "bunx",
-    "cargo",
-    "docker",
-    "dotnet",
-    "gh",
-    "git",
-    "go",
-    "kubectl",
-    "mix",
-    "npm",
-    "npx",
-    "pip",
-    "pipx",
-    "pnpm",
-    "podman",
-    "poetry",
-    "rails",
-    "rustup",
-    "systemctl",
-    "uv",
-    "uvx",
-    "yarn",
-];
-
-/// Subcommands of [`SUBCOMMAND_BINARIES`] that run whatever they are handed,
+/// Subcommands of the subcommand CLIs (`builder_tools::command_words::is_subcommand_cli`) that run whatever they are handed,
 /// so `<bin> <subcmd>` would approve arbitrary code. (`bun` is not listed:
 /// every `bun` command is unprefixable.)
 const CODE_RUNNING_SUBCOMMANDS: &[(&str, &[&str])] = &[
@@ -72,14 +42,12 @@ const CODE_RUNNING_SUBCOMMANDS: &[(&str, &[&str])] = &[
 /// command through them, so `[p]refix` grants only the exact command. A
 /// trailing `*` matches any suffix (`python3.12`, `mkfs.ext4`).
 ///
-/// Each group holds the binaries whose arguments can run arbitrary commands,
-/// except [`DESTRUCTIVE`], which names binaries that destroy data or move it
-/// off the machine.
+/// Shells, wrappers, launchers and the builtins that run text are not listed
+/// here: [`command_words::runs_other_commands`] names them, because the
+/// deny/ask rules need the same set. These groups hold the other binaries whose
+/// arguments can run arbitrary commands, and [`DESTRUCTIVE`], which names
+/// binaries that destroy data or move it off the machine.
 const UNPREFIXABLE_GROUPS: &[&[&str]] = &[
-    // Shells.
-    &[
-        "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "busybox",
-    ],
     // Interpreters.
     &[
         "python*",
@@ -94,16 +62,8 @@ const UNPREFIXABLE_GROUPS: &[&[&str]] = &[
         "osascript",
         "java",
     ],
-    // Wrappers and launchers.
-    &[
-        "env", "sudo", "doas", "su", "nice", "ionice", "nohup", "setsid", "timeout", "time",
-        "watch", "stdbuf", "flock", "chroot", "unshare", "nsenter", "strace", "ltrace", "script",
-        "expect", "xargs", "parallel", "ssh",
-    ],
     // Stream editors with exec features, and build runners whose targets are code.
     &["awk", "gawk", "mawk", "nawk", "sed", "tar", "make", "just"],
-    // Shell builtins.
-    &["eval", "exec", "command", "builtin", "source", "."],
     DESTRUCTIVE,
 ];
 
@@ -113,37 +73,21 @@ const DESTRUCTIVE: &[&str] = &[
 ];
 
 fn is_unprefixable(binary: &str) -> bool {
-    UNPREFIXABLE_GROUPS
-        .iter()
-        .flat_map(|group| group.iter())
-        .any(|pattern| {
-            pattern
-                .strip_suffix('*')
-                .map_or(*pattern == binary, |stem| binary.starts_with(stem))
-        })
+    command_words::runs_other_commands(binary)
+        || UNPREFIXABLE_GROUPS
+            .iter()
+            .flat_map(|group| group.iter())
+            .any(|pattern| {
+                pattern
+                    .strip_suffix('*')
+                    .map_or(*pattern == binary, |stem| binary.starts_with(stem))
+            })
 }
 
 fn runs_code(binary: &str, subcommand: &str) -> bool {
     CODE_RUNNING_SUBCOMMANDS
         .iter()
         .any(|(bin, subs)| *bin == binary && subs.contains(&subcommand))
-}
-
-/// The program a command word names: quotes and backslashes removed, and the
-/// directory dropped from a path (`/bin/"sh"` is `sh`). `None` when the word
-/// is not a literal name because it contains an expansion, glob, assignment,
-/// redirection or other shell metacharacter, so what runs cannot be known.
-fn binary_name(word: &str) -> Option<String> {
-    let literal: String = word
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
-        .collect();
-    if literal.contains([
-        '$', '`', '*', '?', '[', ']', '{', '}', '~', '=', '<', '>', '(', ')',
-    ]) {
-        return None;
-    }
-    Some(literal.rsplit('/').next().unwrap_or(&literal).to_owned())
 }
 
 /// What `[p]refix` would grant for a shell command.
@@ -270,7 +214,7 @@ impl PermissionPolicy {
         &mut self,
         mode: ApprovalMode,
         action: &Action,
-        mut prompt: F,
+        prompt: F,
     ) -> bool
     where
         F: FnMut(&Action, Option<&ShellGrant>) -> ApprovalChoice,
@@ -278,12 +222,25 @@ impl PermissionPolicy {
         match self.evaluate(mode, action) {
             PolicyDecision::Allow => true,
             PolicyDecision::Deny => false,
-            PolicyDecision::Prompt => {
-                let grant = shell_command(action).and_then(shell_grant);
-                let choice = prompt(action, grant.as_ref());
-                self.record_choice(action, grant, choice)
-            }
+            PolicyDecision::Prompt => self.ask_with(action, prompt),
         }
+    }
+
+    /// Put an action to the user whatever the grants and allowlists say: a
+    /// `[permissions]` ask outranks them. Whether the action needs asking at
+    /// all is decided by the caller.
+    pub(crate) fn ask_with<F>(&mut self, action: &Action, mut prompt: F) -> bool
+    where
+        F: FnMut(&Action, Option<&ShellGrant>) -> ApprovalChoice,
+    {
+        let grant = shell_command(action).and_then(shell_grant);
+        let choice = prompt(action, grant.as_ref());
+        self.record_choice(action, grant, choice)
+    }
+
+    /// [`Self::ask_with`] on the terminal.
+    pub(crate) fn ask_interactive(&mut self, action: &Action) -> bool {
+        self.ask_with(action, prompt_terminal)
     }
 
     /// Authorize an action interactively on the terminal. Returns `false` when
@@ -371,7 +328,7 @@ impl PermissionPolicy {
                 .config_shell_prefixes
                 .iter()
                 .chain(self.session_shell_prefixes.iter())
-                .any(|prefix| matches_token_prefix(command, prefix))
+                .any(|prefix| starts_with_words(command.split_whitespace(), prefix, false))
     }
 }
 
@@ -388,19 +345,6 @@ fn normalize_prefix(prefix: &str) -> String {
     prefix.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn matches_token_prefix(command: &str, prefix: &str) -> bool {
-    if prefix.is_empty() {
-        return false;
-    }
-    let mut cmd_tokens = command.split_whitespace();
-    for expected in prefix.split_whitespace() {
-        if cmd_tokens.next() != Some(expected) {
-            return false;
-        }
-    }
-    true
-}
-
 /// What `[p]refix` grants for a simple shell command, or `None` for compound
 /// commands (`&&`, `||`, `;`, `|`, subshells, redirections) and commands whose
 /// first word is not a literal program name (`$SHELL`, `FOO=1 cmd`, a glob).
@@ -410,7 +354,7 @@ fn matches_token_prefix(command: &str, prefix: &str) -> bool {
 /// exact command: a subcommand CLI with a leading flag (`git -C . push`) or a
 /// code-running subcommand (`cargo run`, `npm exec`), a binary in
 /// [`UNPREFIXABLE_GROUPS`], and any command whose program is written with
-/// quotes or backslashes. The binary is classified by [`binary_name`], so
+/// quotes or backslashes. The binary is classified by [`command_words::literal_program`], so
 /// `"sh"`, `\sh` and `/bin/sh` are all `sh`. An exact grant keeps the command
 /// as written, trimmed at both ends and nothing else.
 pub(crate) fn shell_grant(command: &str) -> Option<ShellGrant> {
@@ -420,12 +364,12 @@ pub(crate) fn shell_grant(command: &str) -> Option<ShellGrant> {
     let command = command.trim();
     let mut tokens = command.split_whitespace();
     let first = tokens.next()?;
-    let binary = binary_name(first)?;
+    let binary = command_words::literal_program(first)?;
     let exact = || ShellGrant::Exact(command.to_owned());
     if first.contains(['"', '\'', '\\']) || is_unprefixable(&binary) {
         return Some(exact());
     }
-    if SUBCOMMAND_BINARIES.contains(&binary.as_str()) {
+    if command_words::is_subcommand_cli(&binary) {
         return Some(match tokens.next() {
             Some(second)
                 if second
@@ -994,6 +938,34 @@ mod tests {
         assert_eq!(
             parse_approval_choice("maybe", true, true),
             ApprovalChoice::No
+        );
+    }
+
+    #[test]
+    fn a_configured_ask_is_put_to_the_user_whatever_the_grants_and_allowlists_say() {
+        let mut policy = PermissionPolicy::from_config(&PermissionsConfig {
+            allow_shell_prefixes: vec!["cargo test".into()],
+            ..Default::default()
+        });
+        assert!(
+            policy.authorize_with(ApprovalMode::Ask, &shell("cargo test"), |_, _| {
+                panic!("an allowed command is not prompted for")
+            })
+        );
+        let mut prompts = 0;
+        assert!(!policy.ask_with(&shell("cargo test"), |_, _| {
+            prompts += 1;
+            ApprovalChoice::No
+        }));
+        assert_eq!(prompts, 1);
+
+        // A session grant does not lift it either, and answering still records
+        // what the user chose.
+        policy.ask_with(&edit("a.rs"), |_, _| ApprovalChoice::Always);
+        assert!(!policy.ask_with(&edit("a.rs"), |_, _| ApprovalChoice::No));
+        assert_eq!(
+            policy.evaluate(ApprovalMode::Ask, &edit("a.rs")),
+            PolicyDecision::Allow
         );
     }
 }
