@@ -47,6 +47,82 @@ enum HunkOp {
 struct UnifiedHunk {
     old_start: Option<usize>,
     ops: Vec<HunkOp>,
+    /// A `\ No newline at end of file` marker follows a context or deleted line:
+    /// the old file's final line has no terminator.
+    old_unterminated: bool,
+    /// The marker follows a context or inserted line: the new file's final line
+    /// has no terminator.
+    new_unterminated: bool,
+}
+
+/// One line of a file: its text without the terminator, and that terminator.
+#[derive(Debug, Clone)]
+struct Line {
+    text: String,
+    /// The terminator the line had in the original file. `None` for lines the
+    /// patch introduces and for an unterminated final line; both take the file's
+    /// dominant ending if they end up terminated.
+    eol: Option<&'static str>,
+}
+
+impl Line {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            eol: None,
+        }
+    }
+}
+
+/// Split `text` into lines, remembering each line's own terminator so lines a
+/// patch does not touch are written back byte for byte.
+fn split_lines(text: &str) -> Vec<Line> {
+    text.split_inclusive('\n')
+        .map(|segment| match segment.strip_suffix('\n') {
+            Some(body) => match body.strip_suffix('\r') {
+                Some(body) => Line {
+                    text: body.to_owned(),
+                    eol: Some("\r\n"),
+                },
+                None => Line {
+                    text: body.to_owned(),
+                    eol: Some("\n"),
+                },
+            },
+            None => Line::new(segment),
+        })
+        .collect()
+}
+
+/// How to write lines back: the file's dominant line ending for lines without
+/// one of their own, and whether the final line is terminated.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    /// `"\r\n"` when most of the file's terminated lines end in CRLF, otherwise `"\n"`.
+    eol: &'static str,
+    trailing_newline: bool,
+}
+
+impl Layout {
+    fn detect(text: &str, lines: &[Line]) -> Self {
+        let terminated = lines.iter().filter(|l| l.eol.is_some()).count();
+        let crlf = lines.iter().filter(|l| l.eol == Some("\r\n")).count();
+        Self {
+            eol: if crlf * 2 > terminated { "\r\n" } else { "\n" },
+            trailing_newline: text.ends_with('\n'),
+        }
+    }
+
+    fn join(self, lines: &[Line]) -> String {
+        let mut text = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            text.push_str(&line.text);
+            if i + 1 < lines.len() || self.trailing_newline {
+                text.push_str(line.eol.unwrap_or(self.eol));
+            }
+        }
+        text
+    }
 }
 
 /// Apply a unified-diff patch string to `original`, returning the updated file
@@ -58,8 +134,8 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
         "Patch contains no hunks (expected one or more `@@ ... @@` sections)"
     );
 
-    let had_trailing_newline = original.ends_with('\n');
-    let mut lines: Vec<String> = split_lines_preserving_empty(original);
+    let mut lines = split_lines(original);
+    let mut layout = Layout::detect(original, &lines);
     let mut line_delta: isize = 0;
     let mut fuzzy_hunks = 0usize;
 
@@ -72,15 +148,6 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
                 HunkOp::Insert(_) => None,
             })
             .collect();
-        let replacement: Vec<String> = hunk
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                HunkOp::Context(s) | HunkOp::Insert(s) => Some(s.clone()),
-                HunkOp::Delete(_) => None,
-            })
-            .collect();
-
         // Pure insertion hunk (no context/delete lines): anchor at old_start.
         if expected_old.is_empty() {
             let insert_at = hunk
@@ -91,8 +158,9 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
                 })
                 .unwrap_or(lines.len())
                 .min(lines.len());
-            lines.splice(insert_at..insert_at, replacement.iter().cloned());
-            line_delta += replacement.len() as isize;
+            let inserted = new_side(hunk, &[]);
+            line_delta += inserted.len() as isize;
+            lines.splice(insert_at..insert_at, inserted);
             continue;
         }
 
@@ -108,17 +176,22 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
         }
 
         let end = matched_at + expected_old.len();
-        lines.splice(matched_at..end, replacement.iter().cloned());
+        let replacement = new_side(hunk, &lines[matched_at..end]);
         line_delta += replacement.len() as isize - expected_old.len() as isize;
+        lines.splice(matched_at..end, replacement);
     }
 
-    let mut updated = lines.join("\n");
-    if (had_trailing_newline || patch_ends_with_newline(patch)) && !lines.is_empty() {
-        updated.push('\n');
+    // The original's terminator state stands unless the patch says otherwise: a
+    // new-side marker removes the terminator, an old-side-only marker means the
+    // patch adds one (the final line gained a terminator).
+    if hunks.iter().any(|h| h.new_unterminated) {
+        layout.trailing_newline = false;
+    } else if original.is_empty() || hunks.iter().any(|h| h.old_unterminated) {
+        layout.trailing_newline = true;
     }
 
     Ok(PatchOutcome {
-        content: updated,
+        content: layout.join(&lines),
         hunks_applied: hunks.len(),
         fuzzy_hunks,
     })
@@ -130,8 +203,8 @@ pub fn apply_line_edits(original: &str, edits: &[LineEdit]) -> Result<PatchOutco
         (1..=MAX_PATCH_EDITS).contains(&edits.len()),
         "apply_patch edits takes 1–{MAX_PATCH_EDITS} line edits"
     );
-    let had_trailing_newline = original.ends_with('\n');
-    let mut lines: Vec<String> = split_lines_preserving_empty(original);
+    let mut lines = split_lines(original);
+    let layout = Layout::detect(original, &lines);
     let total_lines = lines.len();
 
     // Validate all ranges first and reject overlaps.
@@ -159,8 +232,13 @@ pub fn apply_line_edits(original: &str, edits: &[LineEdit]) -> Result<PatchOutco
             total_lines
         );
         if let Some(expected) = &edit.expected_old {
-            let actual = lines[edit.start_line - 1..edit.end_line].join("\n");
-            let expected_norm = expected.trim_end_matches('\n');
+            let actual = lines[edit.start_line - 1..edit.end_line]
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected_norm = expected.replace("\r\n", "\n");
+            let expected_norm = expected_norm.trim_end_matches('\n');
             if actual != expected_norm {
                 bail!(
                     "Edit {} failed verification at lines {}–{}.\nExpected:\n{}\nActual:\n{}",
@@ -192,40 +270,40 @@ pub fn apply_line_edits(original: &str, edits: &[LineEdit]) -> Result<PatchOutco
     for (_, edit) in indexed.into_iter().rev() {
         let start = edit.start_line - 1;
         let end = edit.end_line;
-        let replacement: Vec<String> = if edit.new_text.is_empty() {
+        let replacement: Vec<Line> = if edit.new_text.is_empty() {
             Vec::new()
         } else {
             let stripped = edit.new_text.strip_suffix('\n').unwrap_or(&edit.new_text);
-            stripped.split('\n').map(str::to_owned).collect()
+            stripped
+                .split('\n')
+                .map(|l| Line::new(l.strip_suffix('\r').unwrap_or(l)))
+                .collect()
         };
         lines.splice(start..end, replacement);
     }
 
-    let mut updated = lines.join("\n");
-    if had_trailing_newline && !lines.is_empty() {
-        updated.push('\n');
-    }
-
     Ok(PatchOutcome {
-        content: updated,
+        content: layout.join(&lines),
         hunks_applied: edits.len(),
         fuzzy_hunks: 0,
     })
 }
 
-fn split_lines_preserving_empty(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let stripped = text.strip_suffix('\n').unwrap_or(text);
-    stripped
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+/// The lines a hunk leaves in place of the `old` lines it matched. Context
+/// keeps the file's own line, terminator included; only inserted lines are new.
+fn new_side(hunk: &UnifiedHunk, old: &[Line]) -> Vec<Line> {
+    let mut old = old.iter();
+    hunk.ops
+        .iter()
+        .filter_map(|op| match op {
+            HunkOp::Context(_) => old.next().cloned(),
+            HunkOp::Delete(_) => {
+                old.next();
+                None
+            }
+            HunkOp::Insert(text) => Some(Line::new(text)),
+        })
         .collect()
-}
-
-fn patch_ends_with_newline(patch: &str) -> bool {
-    !patch.contains("\\ No newline at end of file")
 }
 
 fn parse_unified_diff(patch: &str) -> Result<Vec<UnifiedHunk>> {
@@ -242,6 +320,8 @@ fn parse_unified_diff(patch: &str) -> Result<Vec<UnifiedHunk>> {
             current = Some(UnifiedHunk {
                 old_start,
                 ops: Vec::new(),
+                old_unterminated: false,
+                new_unterminated: false,
             });
             continue;
         }
@@ -259,6 +339,15 @@ fn parse_unified_diff(patch: &str) -> Result<Vec<UnifiedHunk>> {
         }
         let hunk = current.as_mut().expect("active hunk");
         if line.starts_with("\\ No newline at end of file") {
+            match hunk.ops.last() {
+                Some(HunkOp::Delete(_)) => hunk.old_unterminated = true,
+                Some(HunkOp::Insert(_)) => hunk.new_unterminated = true,
+                Some(HunkOp::Context(_)) => {
+                    hunk.old_unterminated = true;
+                    hunk.new_unterminated = true;
+                }
+                None => {}
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix(' ') {
@@ -303,7 +392,7 @@ fn parse_hunk_header(line: &str) -> Result<Option<usize>> {
 }
 
 fn locate_hunk(
-    lines: &[String],
+    lines: &[Line],
     expected: &[&str],
     target_idx: Option<usize>,
     hunk_num: usize,
@@ -361,7 +450,7 @@ fn locate_hunk(
     let actual_preview = lines[preview_start..preview_end]
         .iter()
         .enumerate()
-        .map(|(offset, l)| format!("{:>5}|{}", preview_start + offset + 1, l))
+        .map(|(offset, l)| format!("{:>5}|{}", preview_start + offset + 1, l.text))
         .collect::<Vec<_>>()
         .join("\n");
     let expected_preview = expected
@@ -376,18 +465,18 @@ fn locate_hunk(
     );
 }
 
-fn slice_matches_exact(actual: &[String], expected: &[&str]) -> bool {
+fn slice_matches_exact(actual: &[Line], expected: &[&str]) -> bool {
     actual
         .iter()
         .zip(expected.iter())
-        .all(|(a, e)| a.as_str() == *e)
+        .all(|(a, e)| a.text == *e)
 }
 
-fn slice_matches_trim_end(actual: &[String], expected: &[&str]) -> bool {
+fn slice_matches_trim_end(actual: &[Line], expected: &[&str]) -> bool {
     actual
         .iter()
         .zip(expected.iter())
-        .all(|(a, e)| a.trim_end() == e.trim_end())
+        .all(|(a, e)| a.text.trim_end() == e.trim_end())
 }
 
 #[cfg(test)]
@@ -489,5 +578,116 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Overlapping line edits"), "{err}");
+    }
+
+    #[test]
+    fn unified_diff_keeps_missing_final_newline() {
+        let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+c\n";
+        let out = apply_unified_diff("a\nb", diff).unwrap();
+        assert_eq!(out.content, "a\nc");
+    }
+
+    #[test]
+    fn unified_diff_honors_explicit_newline_markers() {
+        // New side explicitly unterminated: terminator removed.
+        let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+c\n\\ No newline at end of file\n";
+        assert_eq!(apply_unified_diff("a\nb\n", diff).unwrap().content, "a\nc");
+        // Old side only unterminated: the patch adds the terminator.
+        let diff = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n";
+        assert_eq!(apply_unified_diff("a\nb", diff).unwrap().content, "a\nc\n");
+    }
+
+    #[test]
+    fn line_edits_keep_missing_final_newline() {
+        let edits = vec![LineEdit {
+            start_line: 2,
+            end_line: 2,
+            new_text: "c".into(),
+            expected_old: None,
+        }];
+        assert_eq!(apply_line_edits("a\nb", &edits).unwrap().content, "a\nc");
+    }
+
+    #[test]
+    fn unified_diff_preserves_crlf_endings() {
+        let original = "one\r\ntwo\r\nthree\r\n";
+        let diff = "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
+        let out = apply_unified_diff(original, diff).unwrap();
+        assert_eq!(out.content, "one\r\nTWO\r\nthree\r\n");
+    }
+
+    #[test]
+    fn line_edits_preserve_crlf_endings_and_lf_files_stay_lf() {
+        let edits = vec![LineEdit {
+            start_line: 2,
+            end_line: 2,
+            new_text: "TWO\nTWO_B".into(),
+            expected_old: Some("two".into()),
+        }];
+        let out = apply_line_edits("one\r\ntwo\r\nthree", &edits).unwrap();
+        assert_eq!(out.content, "one\r\nTWO\r\nTWO_B\r\nthree");
+        let out = apply_line_edits("one\ntwo\nthree\n", &edits).unwrap();
+        assert_eq!(out.content, "one\nTWO\nTWO_B\nthree\n");
+    }
+
+    #[test]
+    fn unified_diff_keeps_each_untouched_lines_own_ending() {
+        let original = "a\r\nb\nc\r\nd\ne\n";
+        let diff = "@@ -2,3 +2,3 @@\n b\n-c\n+C\n d\n";
+        let out = apply_unified_diff(original, diff).unwrap();
+        // CRLF and LF are tied, so the changed line takes LF; every other line
+        // keeps what it had.
+        assert_eq!(out.content, "a\r\nb\nC\nd\ne\n");
+
+        // Dominant CRLF: the new line is CRLF, untouched LF lines stay LF.
+        let original = "a\nb\r\nc\r\nd\r\n";
+        let diff = "@@ -2,2 +2,2 @@\n b\n-c\n+C\n";
+        let out = apply_unified_diff(original, diff).unwrap();
+        assert_eq!(out.content, "a\nb\r\nC\r\nd\r\n");
+    }
+
+    #[test]
+    fn line_edits_keep_each_untouched_lines_own_ending() {
+        let edits = vec![LineEdit {
+            start_line: 1,
+            end_line: 1,
+            new_text: "A".into(),
+            expected_old: None,
+        }];
+        let out = apply_line_edits("a\nb\r\nc\r\nd\r\n", &edits).unwrap();
+        assert_eq!(out.content, "A\r\nb\r\nc\r\nd\r\n");
+        let out = apply_line_edits("a\r\nb\nc\nd\n", &edits).unwrap();
+        assert_eq!(out.content, "A\nb\nc\nd\n");
+        let out = apply_line_edits("a\r\nb\nc\nd\r", &edits).unwrap();
+        assert_eq!(out.content, "A\nb\nc\nd\r");
+    }
+
+    #[test]
+    fn unified_diff_handles_empty_and_newline_only_files() {
+        let diff = "@@ -0,0 +1,2 @@\n+one\n+two\n";
+        assert_eq!(apply_unified_diff("", diff).unwrap().content, "one\ntwo\n");
+
+        let diff = "@@ -1 +1,2 @@\n \n+x\n";
+        assert_eq!(
+            apply_unified_diff("\r\n", diff).unwrap().content,
+            "\r\nx\r\n"
+        );
+    }
+
+    #[test]
+    fn unified_diff_appends_after_an_unterminated_crlf_line() {
+        let diff = "@@ -1,2 +1,3 @@\n a\n b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n";
+        let out = apply_unified_diff("a\r\nb", diff).unwrap();
+        assert_eq!(out.content, "a\r\nb\r\nc");
+    }
+
+    #[test]
+    fn unified_diff_context_marker_keeps_the_final_line_unterminated() {
+        let diff = "@@ -1,2 +1,2 @@\n-a\n+A\n b\n\\ No newline at end of file\n";
+        assert_eq!(apply_unified_diff("a\nb", diff).unwrap().content, "A\nb");
+        assert_eq!(
+            apply_unified_diff("a\r\nb", diff).unwrap().content,
+            "A\r\nb"
+        );
     }
 }
