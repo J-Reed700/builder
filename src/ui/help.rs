@@ -45,6 +45,18 @@ pub fn help(width: usize) -> String {
             "List available profiles or switch active profile mid-session",
         ),
         panel::field(
+            "/connect",
+            "Add a profile from a built-in provider preset (/connect <preset> [name])",
+        ),
+        panel::field(
+            "/effort",
+            "Show what the reasoning effort sends, or set it (/effort <level>|unset)",
+        ),
+        panel::field(
+            "/approval",
+            "Show or change the approval mode (/approval ask|read-only|trust)",
+        ),
+        panel::field(
             "/plan",
             "Toggle plan mode (/plan on|off|execute); blocks writes & shell while planning",
         ),

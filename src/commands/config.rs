@@ -109,7 +109,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
             Some(crate::cli::Command::Config {
                 command: ConfigCommand::Add { .. }
             })
-        ) && (cli.model.is_some() || cli.base_url.is_some()))
+        ) && (cli.model.is_some() || cli.base_url.is_some() || cli.effort.is_some()))
     {
         ensure!(
             matches!(
@@ -127,7 +127,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                         }
                 )
             ),
-            "Transient --model, --base-url, and --set overrides only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate."
+            "Transient --model, --base-url, --effort, and --set overrides only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate."
         );
     }
     if cli.pipeline.is_empty() {
