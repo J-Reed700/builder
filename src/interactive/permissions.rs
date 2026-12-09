@@ -551,6 +551,7 @@ mod tests {
         let policy = PermissionPolicy::from_config(&PermissionsConfig {
             allow_shell_prefixes: vec!["cargo test".into(), "git status".into()],
             allow_tools: vec![],
+            ..Default::default()
         });
         assert_eq!(
             policy.evaluate(ApprovalMode::Ask, &shell("cargo test")),
@@ -592,6 +593,7 @@ mod tests {
         let mut policy = PermissionPolicy::from_config(&PermissionsConfig {
             allow_shell_prefixes: vec!["cargo test".into()],
             allow_tools: vec!["edit_file".into(), "write_file".into(), "shell".into()],
+            ..Default::default()
         });
         // Even if session approvals are populated, ReadOnly ALWAYS denies writes/exec.
         policy.session_tools.push(("edit_file".into(), Risk::Write));

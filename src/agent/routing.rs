@@ -705,6 +705,7 @@ mod tests {
                     model: None,
                 }),
                 escalate_on_stall: true,
+                ..Default::default()
             },
             ..Profile::default()
         };

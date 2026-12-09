@@ -596,6 +596,7 @@ mod tests {
             trusted_workspaces: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), base_profile.clone())]),
+            ..Default::default()
         };
         let mut overrides = ProfileOverrides::default();
         overrides

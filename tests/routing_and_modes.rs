@@ -185,6 +185,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
                 model: None,
             }),
             escalate_on_stall: true,
+            ..Default::default()
         },
         ..Profile::default()
     };
@@ -329,6 +330,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
                 model: None,
             }),
             escalate_on_stall: true,
+            ..Default::default()
         },
         ..Profile::default()
     };
@@ -469,6 +471,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             }),
             reviewer: None,
             escalate_on_stall: false,
+            ..Default::default()
         },
         ..Profile::default()
     };
@@ -903,6 +906,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
         permissions: PermissionsConfig {
             allow_shell_prefixes: vec!["printf".into()],
             allow_tools: vec![],
+            ..Default::default()
         },
         trusted_workspaces: Default::default(),
         default_profile: "local".into(),
@@ -914,6 +918,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
                 ..Profile::default()
             },
         )]),
+        ..Default::default()
     };
     config.save(home.path()).unwrap();
 
@@ -1073,6 +1078,7 @@ sys.exit(proc.wait())
                             model: None,
                         }),
                         escalate_on_stall: true,
+                        ..Default::default()
                     },
                     ..Profile::default()
                 },
@@ -1086,6 +1092,7 @@ sys.exit(proc.wait())
                 },
             ),
         ]),
+        ..Default::default()
     };
     config.save(home.path()).unwrap();
 
@@ -1260,6 +1267,7 @@ sys.exit(proc.wait())
                 ..Profile::default()
             },
         )]),
+        ..Default::default()
     };
     config.save(home.path()).unwrap();
 
@@ -1344,6 +1352,7 @@ fn routed_local_profile() -> Profile {
                 model: None,
             }),
             escalate_on_stall: true,
+            ..Default::default()
         },
         ..Profile::default()
     }
