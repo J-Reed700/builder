@@ -33,6 +33,9 @@ pub enum Activity {
 
 #[derive(Debug)]
 pub enum Event {
+    /// The serialized size of the request just sent, for measurement (evals
+    /// and tests read it). The UI does not show it: the prompt size on display
+    /// is the agent's calibrated `AgentEvent::PromptSize`.
     Prompt {
         bytes: usize,
     },
