@@ -454,13 +454,36 @@ fn gateway_warns_only_when_header_auth_has_neither_secret_nor_trusted_proxies() 
         Gateway::new(GatewayOptions {
             origin: "https://builder.example.com".into(),
             identity_header: Some("Remote-User".into()),
-            proxy_secret: Some("valid-secret".into()),
+            proxy_secret: Some("valid-proxy-secret-value".into()),
             proxy_secret_header: Some("bad header name".into()),
             trusted_proxies: Vec::new(),
             data: data.path().into(),
         })
         .is_err()
     );
+}
+
+#[test]
+fn proxy_secret_must_be_long_enough_and_free_of_edge_whitespace() {
+    let data = tempfile::tempdir().unwrap();
+    let build = |secret: &str| {
+        Gateway::new(GatewayOptions {
+            origin: "https://builder.example.com".into(),
+            identity_header: Some("Remote-User".into()),
+            proxy_secret: Some(secret.into()),
+            proxy_secret_header: None,
+            trusted_proxies: Vec::new(),
+            data: data.path().into(),
+        })
+    };
+    assert!(build("exactly-16-bytes").is_ok());
+    for (secret, why) in [
+        ("short-secret", "shorter than 16 bytes"),
+        (" leading-whitespace-secret", "leading whitespace"),
+        ("trailing-whitespace-secret\n", "trailing whitespace"),
+    ] {
+        assert!(build(secret).is_err(), "{why}");
+    }
 }
 
 #[tokio::test]
@@ -585,7 +608,7 @@ async fn trusted_proxy_allowlist_enforces_peer_ip_and_fails_closed_without_conne
     // Allowlist including loopback AND a shared secret enforces BOTH.
     let (_data, allowed_origin, allowed_server) = start_custom(
         connection::HOST_LIMITS,
-        Some("both-required".into()),
+        Some("both-required-secret".into()),
         None,
         vec!["loopback".into()],
     )
@@ -604,7 +627,7 @@ async fn trusted_proxy_allowlist_enforces_peer_ip_and_fails_closed_without_conne
         client
             .get(format!("{allowed_origin}/api/gateway/status"))
             .header("Remote-User", "owner")
-            .header("X-Builder-Proxy-Secret", "both-required")
+            .header("X-Builder-Proxy-Secret", "both-required-secret")
             .send()
             .await
             .unwrap()

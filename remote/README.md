@@ -170,7 +170,8 @@ Pairing credentials and conversations are preserved.
   tunnel.
 - Do not publish port 8080 directly to the internet. The supplied Compose file
   binds it to `127.0.0.1` by default.
-- On a shared Docker proxy network, set `BUILDER_GATEWAY_PROXY_SECRET` (sent by
+- On a shared Docker proxy network, set `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes, with no leading
+  or trailing whitespace, or the gateway refuses to start; sent by
   your proxy in `X-Builder-Proxy-Secret` or `BUILDER_GATEWAY_PROXY_SECRET_HEADER`)
   and/or `BUILDER_GATEWAY_TRUSTED_PROXIES` (comma-separated IPs, CIDRs, or
   `loopback`) so peer containers cannot spoof `Remote-User`. The gateway logs a

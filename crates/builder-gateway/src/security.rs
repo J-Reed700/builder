@@ -123,10 +123,20 @@ pub(super) fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
         .map(|info| info.0.ip())
 }
 
+/// Shortest proxy secret accepted: guessing it must not be practical for a
+/// peer that can reach the gateway port.
+const MIN_PROXY_SECRET_BYTES: usize = 16;
+
 pub(super) fn validate_proxy_secret(secret: &str) -> Result<()> {
     ensure!(
-        !secret.trim().is_empty(),
-        "BUILDER_GATEWAY_PROXY_SECRET cannot be whitespace-only"
+        secret.len() >= MIN_PROXY_SECRET_BYTES,
+        "BUILDER_GATEWAY_PROXY_SECRET must be at least {MIN_PROXY_SECRET_BYTES} bytes"
+    );
+    // Proxies and HTTP stacks trim header values, so a secret with edge
+    // whitespace could never match what the proxy actually sends.
+    ensure!(
+        secret.trim() == secret,
+        "BUILDER_GATEWAY_PROXY_SECRET cannot start or end with whitespace"
     );
     HeaderValue::from_str(secret)
         .context("BUILDER_GATEWAY_PROXY_SECRET must contain valid HTTP header characters")?;

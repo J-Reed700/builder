@@ -584,7 +584,8 @@ disables modes above the ceiling.
 All API reads/writes authenticate with an owner-private random token. Mutations
 also require the configured exact browser Origin; there is no cookie auth, CORS,
 or credential-bearing URL. When fronted by `builder-gateway` with header-based
-reverse-proxy auth, `BUILDER_GATEWAY_PROXY_SECRET` (constant-time checked against
+reverse-proxy auth, `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes with no edge whitespace, else
+the gateway refuses to start; constant-time checked against
 `X-Builder-Proxy-Secret` or `BUILDER_GATEWAY_PROXY_SECRET_HEADER`) and
 `BUILDER_GATEWAY_TRUSTED_PROXIES` (peer IP/CIDR allowlist) fail closed with HTTP 403
 when configured, and the gateway emits a startup warning if header auth is enabled

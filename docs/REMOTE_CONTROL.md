@@ -26,7 +26,7 @@ Caddy, Nginx, Traefik, HAProxy, Pangolin/Newt, and authenticated tunnel services
 - terminate HTTPS and forward HTTP plus WebSocket upgrades to port 8080;
 - protect browser routes with authentication;
 - replace any client-supplied identity header with a stable signed-in user value, matching `BUILDER_GATEWAY_AUTH_HEADER`;
-- inject a shared proxy secret header matching `BUILDER_GATEWAY_PROXY_SECRET` (default header `X-Builder-Proxy-Secret`, customizable via `BUILDER_GATEWAY_PROXY_SECRET_HEADER`) and/or connect from an IP listed in `BUILDER_GATEWAY_TRUSTED_PROXIES` so other containers on a shared Docker network cannot spoof the identity header; and
+- inject a shared proxy secret header matching `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes, with no leading or trailing whitespace; the gateway refuses to start otherwise; default header `X-Builder-Proxy-Secret`, customizable via `BUILDER_GATEWAY_PROXY_SECRET_HEADER`) and/or connect from an IP listed in `BUILDER_GATEWAY_TRUSTED_PROXIES` so other containers on a shared Docker network cannot spoof the identity header; and
 - let `/api/gateway/connect` bypass interactive login. Builder authenticates that route with a single-use invitation or saved 256-bit device credential.
 
 Set `BUILDER_GATEWAY_ORIGIN` to the exact browser origin, with no path or trailing slash. Never expose port 8080 directly to the internet.
