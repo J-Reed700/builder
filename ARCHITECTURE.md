@@ -682,6 +682,69 @@ selected profile's routing, and the memory extraction and embedding profiles
 when memory is enabled (embedding only for the remote backend).
 
 
+## Layered configuration and trust
+
+`builder-core::config::layers` is the one place a session's profile is computed.
+`Stack::open(user_config, project_files, requested_profile)` folds a trusted
+project's settings over the user's config and selects the profile (an explicit
+choice, else the project's `default_profile`, else the user's);
+`Stack::resolve(session_overrides, cli_overrides)` returns the effective profile
+and a `Provenance` map from each setting that did not come from the user's own
+profile to the layer that set it. Startup and resume, `doctor` and
+`config show --effective` all call these two functions, so none of them has a
+precedence rule of its own, and the commands that switch profile or model are
+meant to as well. From lowest to highest: the user's profile; the entry for the
+model the session ends up on (`Profile::effective_for_model`, chosen after the
+upper layers have picked the model); the project; the session's overrides; the
+command-line flags.
+
+The layers are carried by `ProfileOverrides`, which holds the session's own
+`ProfilePatch` and, beside it, a project patch beneath and a flag patch above.
+`ProfileOverrides::apply_to` is the only function that orders them. Everything
+that lists, serializes or saves overrides (`iter`, `len`, the wire JSON,
+`Store::save_session_overrides`) sees the session's patch alone, so a project
+value or a flag cannot reach the database; `apply_to_stored` writes a session's
+overrides onto a stored profile for `/set save` and `config set` without the
+model entry, the project or the flags. `restore` still rebuilds saved overrides
+against the user's profile and is a fixpoint, unaffected by the layers.
+
+Config writers never see the layered view. `Stack::config()` is the user's config
+with the project's additions folded in, for reading permissions, sandbox settings,
+aliases and favorites; every change to `config.toml` still goes through
+`Config::update` on a `Config` loaded from the user file only, so the project's
+values cannot be copied into it. `Config::add_profile` is the single place a
+profile is created (it refuses an existing name), for `config add` and any
+other creator.
+
+Trust is one function, `builder_tools::trust::is_trusted`, asked about the
+canonical workspace root against `trusted_workspaces`, which exists only in the
+user's config (a project file that carries the key is rejected like any other
+key outside its allow-list). It gates `.builder/hooks.toml`, `.builder/mcp.json`
+and the three project settings files alike, and `trust::untrusted_notice` is the
+one notice that names whichever of them an untrusted workspace has. `main.rs`
+loads the user config, decides trust from it, loads the project files only if
+trusted (`config::load_project`), then opens the stack. A file in an untrusted
+workspace is not read at all.
+
+A project file is parsed into `ProjectConfig`, whose fields are the whole
+allow-list and which rejects every other key with `deny_unknown_fields`: choose
+among the user's own profiles (`default_profile`, `[routing]`, `[aliases]`,
+`favorites`), set `[pipeline]` values, or tighten (`max_cost_usd` can only lower,
+`[permissions]` adds `deny_*`/`ask_*` and keeps a subset of `allow_*`,
+`[sandbox]` can only turn isolation on). Values that name a profile are checked
+against the user's profiles when the stack opens, and the parse error names the
+key and the file but never quotes the file. Per-model settings, pricing, fallbacks,
+endpoints, credentials, headers, transport and extra body fields are not in it.
+
+`Profile::max_cost_usd` without a price for the running model is refused by
+`Profile::check_cost_cap`, called with `Config::check_profile_references` where
+an agent starts and by `config validate`. `PermissionsConfig` (allow, deny and
+ask lists) and `SandboxConfig` are data with validation; the sandbox table is
+read by `SandboxPolicy::from_config_and_env`, which shares one on/off spelling
+table with the two `BUILDER_SANDBOX*` variables, while enforcement of the deny
+and ask lists belongs to the tool-execution pipeline.
+
+
 ## Durable scheduling
 
 `builder-core::schedule` owns typed definitions, closed lifecycle states, and pure
