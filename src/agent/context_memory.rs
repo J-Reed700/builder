@@ -2,13 +2,13 @@
 use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens};
 use anyhow::{Result, ensure};
 use builder_core::{
+    markers::MEMORY_SNAPSHOT_HEADER,
     protocol::{Message, Role},
     store::{AttemptOutcome, Store},
 };
 use builder_provider::Provider;
 use serde::{Deserialize, Serialize};
 
-const MARKER: &str = "[Source-backed user memory v1]\n";
 const VERBATIM_BYTES: usize = 4096;
 const MEMORY_BYTES: usize = 8192;
 const MAX_PINS: usize = 32;
@@ -128,7 +128,7 @@ impl<P: Provider> Agent<P> {
             .find(|m| m.role != Role::System)
             .filter(|m| m.role == Role::Assistant)
             .and_then(|m| m.content.as_deref())
-            .and_then(|s| s.strip_prefix(MARKER));
+            .and_then(|s| s.strip_prefix(MEMORY_SNAPSHOT_HEADER));
         let bytes = serde_json::to_vec(&users)?.len();
         if saved.is_none() && bytes <= VERBATIM_BYTES {
             return Ok(users[..users.len() - tail_users.len()].to_vec());
@@ -233,7 +233,10 @@ impl<P: Provider> Agent<P> {
         Ok(vec![
             Message::text(
                 Role::Assistant,
-                format!("{MARKER}{}", serde_json::to_string(&memory)?),
+                format!(
+                    "{MEMORY_SNAPSHOT_HEADER}{}",
+                    serde_json::to_string(&memory)?
+                ),
             ),
             Message::text(
                 Role::Assistant,

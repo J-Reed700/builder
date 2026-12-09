@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Config,
+    markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
 };
@@ -123,7 +124,10 @@ async fn execute(
         max_rounds: None,
     };
     agent.fit_context().await;
-    agent.submit(store, &definition.prompt)?;
+    agent.submit(
+        store,
+        &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
+    )?;
     agent.run(store, &mut |_| {}, &mut |_| false).await?;
     ensure!(
         !pending(&store.messages(&agent.session)?),
