@@ -654,6 +654,117 @@ async fn a_subagent_still_runs_when_the_parents_calibration_cannot_be_copied() {
 }
 
 #[tokio::test]
+async fn a_report_starts_from_the_allowance_its_run_grew_to() {
+    let mut f = Fixture::new();
+    let task = delegate("sub", "dig deep", "Keep reading.");
+    let router = Router::new(
+        vec![
+            calls(&[(&task.0, task.1, task.2)]),
+            Message::text(Role::Assistant, "Used the report."),
+        ],
+        vec![(
+            "Keep reading.",
+            vec![
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                calls(&[
+                    ("a", "read_file", json!({"path":"a.txt"})),
+                    ("b", "read_file", json!({"path":"b.txt"})),
+                ]),
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                Message::text(Role::Assistant, "Report written with more room."),
+            ],
+        )],
+    );
+    let profile = crowded(&f);
+    let default = profile.max_output_tokens;
+    let agent = f.agent(profile, router);
+    f.run(&agent).await.0.unwrap();
+    let report = f.store.tool_result(&f.session, "sub").unwrap().unwrap();
+    assert!(
+        report.contains("Report written with more room."),
+        "{report}"
+    );
+    // Parent, cut-off round, larger round, report from that allowance, its
+    // larger retry, parent. The run's last response succeeded, which already
+    // re-armed the allowance, so the report may grow once more even though
+    // the run itself had grown.
+    let budgets = agent.provider.budgets.lock().unwrap().clone();
+    assert_eq!(budgets[1..4], [default, default * 2, default * 2]);
+    // The report's retry would double 8,192 to 16,384, but only 10,787 fits:
+    // the 24,576 window less the 1,024 headroom and the child's 12,765-token
+    // history.
+    assert_eq!(budgets[4], 10_787, "{budgets:?}");
+}
+
+#[tokio::test]
+async fn a_subagent_starts_from_its_profiles_allowance_even_after_the_parent_grew() {
+    let mut f = Fixture::new();
+    let task = delegate("sub", "look", "Look around.");
+    let router = Router::new(
+        vec![
+            Message::text(Role::Assistant, OUTPUT_LIMIT),
+            calls(&[(&task.0, task.1, task.2)]),
+            Message::text(Role::Assistant, "Used the report."),
+        ],
+        vec![(
+            "Look around.",
+            vec![Message::text(Role::Assistant, "Nothing odd.")],
+        )],
+    );
+    let profile = Profile::default();
+    let default = profile.max_output_tokens;
+    let agent = f.agent(profile, router);
+    f.run(&agent).await.0.unwrap();
+    // Parent, its larger retry, which delegates, then the child.
+    let budgets = agent.provider.budgets.lock().unwrap().clone();
+    assert_eq!(budgets[..3], [default, default * 2, default], "{budgets:?}");
+}
+
+#[tokio::test]
+async fn a_report_gets_its_own_growth_step_after_a_run_that_retried_in_vain() {
+    let mut f = Fixture::new();
+    let task = delegate("sub", "dig deep", "Keep reading.");
+    let router = Router::new(
+        vec![
+            calls(&[(&task.0, task.1, task.2)]),
+            Message::text(Role::Assistant, "Used the report."),
+        ],
+        vec![(
+            "Keep reading.",
+            vec![
+                // The run's response is cut off, its one larger retry is cut
+                // off too, and the run stops with the allowance spent.
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                // The report is a new response: cut off once, it may grow.
+                Message::text(Role::Assistant, OUTPUT_LIMIT),
+                Message::text(Role::Assistant, "Report written with more room."),
+            ],
+        )],
+    );
+    // A small starting allowance keeps every doubling well inside the window.
+    let profile = Profile {
+        max_output_tokens: 4096,
+        ..Profile::default()
+    };
+    let default = profile.max_output_tokens;
+    let agent = f.agent(profile, router);
+    f.run(&agent).await.0.unwrap();
+    let report = f.store.tool_result(&f.session, "sub").unwrap().unwrap();
+    assert!(
+        report.contains("Report written with more room."),
+        "{report}"
+    );
+    // Parent, cut-off round, its retry, report from the grown allowance, the
+    // report's own larger retry, parent.
+    let budgets = agent.provider.budgets.lock().unwrap().clone();
+    assert_eq!(
+        budgets[1..5],
+        [default, default * 2, default * 2, default * 4]
+    );
+}
+
+#[tokio::test]
 async fn a_subagent_that_cannot_write_a_report_returns_its_evidence() {
     let mut f = Fixture::new();
     let task = delegate("sub", "dig deep", "Keep reading.");

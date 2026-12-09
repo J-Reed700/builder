@@ -1,6 +1,8 @@
 //! Explicit, durable context checkpoints and zero-LLM deterministic micro-compaction.
+use super::allowance::OutputAllowance;
 use crate::agent::{
-    Agent, AgentEvent, SummaryStage, estimate_history_tokens, estimate_tokens, pending,
+    Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_tokens, estimate_tokens,
+    pending,
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::{
@@ -595,7 +597,7 @@ fn working_budget(
     let threshold = context_tokens * usize::from(compact_at_percent) / 100;
     (threshold.min(before) / 2)
         .saturating_sub(fixed)
-        .min(context_tokens.saturating_sub(fixed + max_output_tokens + 1024))
+        .min(context_tokens.saturating_sub(fixed + max_output_tokens + CONTEXT_HEADROOM))
 }
 
 /// The size a handoff is expected to reach, in bytes. Models keep well below
@@ -761,7 +763,8 @@ fn build_fragment_request(
         Message::text(Role::System, instructions),
         Message::text(Role::User, header),
     ];
-    let available = context_tokens.saturating_sub(reserved + estimate_tokens(&base) + 1024);
+    let available =
+        context_tokens.saturating_sub(reserved + estimate_tokens(&base) + CONTEXT_HEADROOM);
     ensure!(
         available > 256,
         "Context budget too small for compaction; history is intact"
@@ -923,10 +926,9 @@ impl<P: Provider> Agent<P> {
         let inventory_cost = estimate_tokens(&[Message::text(Role::Assistant, &inventory)]);
         // Reserve retry headroom before choosing fragments so a length failure
         // can retry identical input with a larger output allowance.
-        let reserved = initial_budget
-            .saturating_mul(2)
-            .min(self.profile.context_tokens / 2)
-            .min(32768);
+        let reserved = OutputAllowance::new(initial_budget)
+            .largest_output()
+            .min(self.profile.context_tokens / 2);
         let retained =
             collect_retained_messages(&systems, &protected_users, &original, latest_user, boundary);
         ensure!(
@@ -934,7 +936,7 @@ impl<P: Provider> Agent<P> {
                 + self.profile.max_output_tokens
                 + summary_limit
                 + inventory_cost
-                + 1024
+                + CONTEXT_HEADROOM
                 < self.profile.context_tokens,
             "Context budget: system and active user instructions leave no room for a summary. Original history is intact."
         );
@@ -1077,7 +1079,7 @@ impl<P: Provider> Agent<P> {
         params: FragmentSummaryParams<'_>,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<String> {
-        let mut budget = params.initial_budget;
+        let mut allowance = OutputAllowance::new(params.initial_budget);
         let mut shortened = false;
         loop {
             let attempt = store.begin_attempt(&self.session)?;
@@ -1086,7 +1088,7 @@ impl<P: Provider> Agent<P> {
             emit(params.progress.event(stage, prefill_reported));
             let result = self
                 .provider
-                .complete_with_budget(&request, &[], budget, &mut |event| {
+                .complete_with_budget(&request, &[], allowance.tokens(), &mut |event| {
                     match &event {
                         Event::PromptProgress { processed, total } => {
                             prefill_reported = true;
@@ -1178,8 +1180,14 @@ impl<P: Provider> Agent<P> {
                 }
                 Err(error) => {
                     store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
-                    if error.is::<OutputLimit>() && budget < params.reserved {
-                        budget = params.reserved;
+                    // The fragment was sized so `reserved` fits beside its input;
+                    // a compaction request carries no runtime block.
+                    if error.is::<OutputLimit>()
+                        && let Some(budget) =
+                            allowance.grow(self.profile.context_tokens.saturating_sub(
+                                estimate_tokens(&request).saturating_add(CONTEXT_HEADROOM),
+                            ))
+                    {
                         emit(AgentEvent::OutputRecovery { budget });
                         continue;
                     }

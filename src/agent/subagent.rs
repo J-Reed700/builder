@@ -3,7 +3,8 @@
 //! captured file changes and bounded diff for worktree mode), so broad
 //! investigations or isolated edits never flood or corrupt the parent's context.
 use crate::agent::{
-    Agent, AgentEvent, ApprovalMode, SubagentActivity,
+    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
+    allowance::OutputAllowance,
     run::BudgetEnd,
     worktree::{ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
 };
@@ -367,6 +368,7 @@ impl<P: Provider> Agent<P> {
             approval: ApprovalMode::ReadOnly,
         };
 
+        let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
         let mut progress = Progress::default();
         let reporting = Cell::new(false);
         let mut forward = |event: AgentEvent| {
@@ -383,17 +385,26 @@ impl<P: Provider> Agent<P> {
         };
         let mut deny = |_: &builder_tools::Action| false;
         // Parent and child share this future type; boxing breaks the cycle.
-        let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
-            Box::pin(child.run_until(&mut child_store, &mut forward, &mut deny, BudgetEnd::Report));
+        let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> = Box::pin(child.run_until(
+            &mut child_store,
+            &mut forward,
+            &mut deny,
+            BudgetEnd::Report,
+            &mut allowance,
+        ));
         let outcome = run.await;
         reporting.set(true);
         let written = match outcome {
             Ok(()) => match final_answer(&child_store.messages(&session)?) {
                 Some(answer) => Ok(answer),
-                None => child.report(&mut child_store, &mut forward).await,
+                None => {
+                    child
+                        .report(&mut child_store, &mut forward, &mut allowance)
+                        .await
+                }
             },
             Err(stopped) => child
-                .report(&mut child_store, &mut forward)
+                .report(&mut child_store, &mut forward, &mut allowance)
                 .await
                 .with_context(|| format!("its run had stopped: {stopped:#}")),
         };
@@ -478,6 +489,7 @@ impl<P: Provider> Agent<P> {
             approval: ApprovalMode::Trust,
         };
 
+        let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
         let mut progress = Progress::default();
         let reporting = Cell::new(false);
         let mut forward = |event: AgentEvent| {
@@ -498,16 +510,21 @@ impl<P: Provider> Agent<P> {
             &mut forward,
             &mut allow_isolated,
             BudgetEnd::Report,
+            &mut allowance,
         ));
         let outcome = run.await;
         reporting.set(true);
         let written = match outcome {
             Ok(()) => match final_answer(&child_store.messages(&session)?) {
                 Some(answer) => Ok(answer),
-                None => child.report(&mut child_store, &mut forward).await,
+                None => {
+                    child
+                        .report(&mut child_store, &mut forward, &mut allowance)
+                        .await
+                }
             },
             Err(stopped) => child
-                .report(&mut child_store, &mut forward)
+                .report(&mut child_store, &mut forward, &mut allowance)
                 .await
                 .with_context(|| format!("its run had stopped: {stopped:#}")),
         };
@@ -569,19 +586,27 @@ impl<P: Provider> Agent<P> {
 
     /// The tool-free request for the child's report, after its tool rounds,
     /// a full context, or a failed run. Pending calls are closed first so the
-    /// request is well formed. Like a normal round, a response cut off by the
-    /// output limit is retried once with more room: a reasoning model can
-    /// spend the whole default allowance before it writes anything.
-    async fn report(&self, store: &mut Store, emit: &mut dyn FnMut(AgentEvent)) -> Result<String> {
+    /// request is well formed. It starts from the allowance the run grew to
+    /// and, like a normal round, retries a response cut off by the output
+    /// limit once with more room: a reasoning model can spend the whole
+    /// allowance before it writes anything.
+    async fn report(
+        &self,
+        store: &mut Store,
+        emit: &mut dyn FnMut(AgentEvent),
+        allowance: &mut OutputAllowance,
+    ) -> Result<String> {
         store.interrupt_turn(&self.session, Some(CONCLUDE))?;
         let messages = store.messages(&self.session)?;
         let runtime = SessionRuntimeConfig::from_profile(&self.profile);
-        let mut budget = self.profile.max_output_tokens;
+        // The report is a new response, even after a run that stopped on a
+        // retried one.
+        allowance.next_response();
         let (attempt, message) = loop {
             let attempt = store.begin_attempt(&self.session)?;
             let response = self
                 .provider
-                .complete_with_runtime(&runtime, &messages, &[], budget, &mut |event| {
+                .complete_with_runtime(&runtime, &messages, &[], allowance.tokens(), &mut |event| {
                     emit(AgentEvent::Model(event))
                 })
                 .await;
@@ -601,16 +626,16 @@ impl<P: Provider> Agent<P> {
                         builder_core::store::AttemptOutcome::Failed,
                         &error.to_string(),
                     )?;
-                    let larger = budget.saturating_mul(2).min(65536).min(
-                        self.profile
-                            .context_tokens
-                            .saturating_sub(self.tool_free_tokens(store, &messages) + 1024),
-                    );
                     if error.is::<builder_provider::OutputLimit>()
-                        && budget == self.profile.max_output_tokens
-                        && larger > budget
+                        && allowance
+                            .grow(
+                                self.profile.context_tokens.saturating_sub(
+                                    self.tool_free_tokens(store, &messages)
+                                        .saturating_add(CONTEXT_HEADROOM),
+                                ),
+                            )
+                            .is_some()
                     {
-                        budget = larger;
                         continue;
                     }
                     return Err(error);
