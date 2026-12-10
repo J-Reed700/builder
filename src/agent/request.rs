@@ -111,6 +111,7 @@ impl<P: Provider> Agent<P> {
             plan_mode,
             reported_warnings,
         } = context;
+        self.mark_refused_images(&mut messages);
         let memory_packet = if let Some(memory) = &self.memory {
             match memory
                 .packet_with_todos(
@@ -260,6 +261,7 @@ impl<P: Provider> Agent<P> {
                 self.checkpoint_context(store, emit, effective_context_tokens)
                     .await?;
                 messages = store.messages(&self.session)?;
+                self.mark_refused_images(&mut messages);
             }
         }
         // Optional packets are omitted in this order until the request fits or
@@ -318,6 +320,7 @@ impl<P: Provider> Agent<P> {
         // the convention the runtime continuation already uses.
         messages.extend(block.message());
         messages.extend(continuation);
+        self.load_images(store, &mut messages, emit)?;
         emit(AgentEvent::PromptSize { tokens: sending });
         Ok((messages, estimate))
     }
