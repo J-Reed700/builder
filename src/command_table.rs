@@ -161,6 +161,13 @@ pub const COMMANDS: &[Command] = &[
         true,
     ),
     row(
+        "/routing",
+        Configuration,
+        "Choose the model or profile for each role (planner, implementer, reviewer, small)",
+        "/routing [role target|role unset|stall on|off|reset|save]",
+        true,
+    ),
+    row(
         "/set",
         Configuration,
         "Override profile, sampling, or pipeline settings",

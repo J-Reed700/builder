@@ -48,7 +48,7 @@
 
 use anyhow::{Result, bail, ensure};
 use builder_core::{
-    config::{Admission, Api, Profile, ProfileOverrides, RoleRouting, RoleTarget},
+    config::{Admission, Api, Profile, ProfileOverrides, ROUTING_ROLES, RoleRouting, RoleTarget},
     research::Phase,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,6 +131,32 @@ pub struct ResolvedTarget {
     /// True when targeting a different profile or endpoint (for example a local
     /// model to a cloud API) rather than another model on the active endpoint.
     pub is_cross_profile: bool,
+}
+
+/// One role of [`RoleTable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRow {
+    pub role: &'static str,
+    /// The target as written (`model`, `profile/model` or `profile/`), if set.
+    pub target: Option<String>,
+    pub resolved: Option<RoleResolved>,
+    /// Why the session would not adopt this target, if it would not.
+    pub refusal: Option<String>,
+}
+
+/// The profile and model a role's target resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleResolved {
+    pub profile: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+/// The session's roles as the router would use them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleTable {
+    pub rows: Vec<RoleRow>,
+    pub escalate_on_stall: bool,
 }
 
 /// A concrete model or profile switch requested by [`MacroPhaseRouter`].
@@ -402,8 +428,21 @@ impl MacroPhaseRouter {
         &self.active_profile_name
     }
 
+    /// Whether the agent is on another profile than the session's own, which
+    /// a role's target put it on: the agent's profile is that one's, not what
+    /// the session's base and overrides build.
+    pub fn is_away_from_home(&self) -> bool {
+        self.active_profile_name != self.home_profile_name
+    }
+
     pub fn active_model(&self) -> &str {
         &self.active_model
+    }
+
+    /// The model the session's own profile runs, which is not the active
+    /// model while a role's target has the agent on another profile.
+    pub fn home_model(&self) -> &str {
+        &self.home_profile.model
     }
 
     /// Switches of model on the endpoint already in use.
@@ -441,6 +480,108 @@ impl MacroPhaseRouter {
             self.generation += 1;
             base_url.clone_into(&mut self.active_base_url);
             self.active_api = api;
+        }
+    }
+
+    /// Tell the router the roles the session runs now, after a setting changed
+    /// them (`/set routing.planner=`, `/routing`).
+    ///
+    /// The phase in progress takes its role again on the next round only when
+    /// the target of the role active now changed: a user's model choice
+    /// stands through any other routing change (`/routing stall on`, a role
+    /// that is not the current phase's). A role whose target was set again is
+    /// forgiven an earlier failure, as choosing a profile explicitly forgets
+    /// them.
+    pub fn sync_external_routing(&mut self, routing: &RoleRouting) {
+        if self.home_profile.routing == *routing {
+            return;
+        }
+        self.generation += 1;
+        let phase = self.standing.phase;
+        let active_changed =
+            phase_target(&self.home_profile.routing, phase) != phase_target(routing, phase);
+        let changed: Vec<RoleTarget> = ROUTING_ROLES
+            .into_iter()
+            .filter(|role| self.home_profile.routing.target(role) != routing.target(role))
+            .filter_map(|role| routing.target(role).cloned())
+            .collect();
+        let reviewer_changed = self.home_profile.routing.reviewer != routing.reviewer;
+        self.home_profile.routing.clone_from(routing);
+        for target in changed {
+            if let Ok(resolved) = self.resolve_target(&target) {
+                self.unavailable
+                    .remove(&(resolved.profile_name, resolved.profile.model));
+            }
+        }
+        // A session on the reviewer stays there whatever the phase's entry
+        // says ([`Self::propose_round`]), so only another phase is entered again.
+        if active_changed && phase != MacroPhase::Review {
+            self.standing.entered = false;
+        }
+        // What was said or latched about the old reviewer does not hold for a
+        // new one: its refusal is told afresh, and a latch from a reviewer
+        // that could not be used (the phase is not the reviewer's) ends.
+        if reviewer_changed {
+            self.standing.refusal_told = false;
+            if phase != MacroPhase::Review {
+                self.standing.escalated = false;
+            }
+        }
+    }
+
+    /// Tell the router the session's own profile as it is now, after a setting
+    /// changed it while the agent is on another profile: the roles as
+    /// [`Self::sync_external_routing`] takes them, and every other setting,
+    /// which the agent takes up again where it returns to this profile.
+    pub fn sync_external_home(&mut self, profile: &Profile) {
+        self.sync_external_routing(&profile.routing);
+        self.generation += 1;
+        self.home_profile.clone_from(profile);
+    }
+
+    /// What each role resolves to, and whether the session would refuse it.
+    /// The refusal is what the router itself would meet: a target that does
+    /// not resolve, or one [`Admission`] refuses (the same check every
+    /// proposed move passes), so no second copy of the rules exists.
+    pub fn role_table(&self) -> RoleTable {
+        let routing = self.routing();
+        let rows = ROUTING_ROLES
+            .into_iter()
+            .map(|role| {
+                let Some(target) = routing.target(role) else {
+                    return RoleRow {
+                        role,
+                        target: None,
+                        resolved: None,
+                        refusal: None,
+                    };
+                };
+                let mut row = RoleRow {
+                    role,
+                    target: Some(target.to_string()),
+                    resolved: None,
+                    refusal: None,
+                };
+                match self.resolve_target(target) {
+                    Ok(resolved) => {
+                        row.refusal = self
+                            .admitted(&resolved)
+                            .err()
+                            .map(|error| format!("{error:#}"));
+                        row.resolved = Some(RoleResolved {
+                            profile: resolved.profile_name,
+                            model: resolved.profile.model,
+                            base_url: resolved.profile.base_url,
+                        });
+                    }
+                    Err(error) => row.refusal = Some(format!("{error:#}")),
+                }
+                row
+            })
+            .collect();
+        RoleTable {
+            rows,
+            escalate_on_stall: routing.escalate_on_stall,
         }
     }
 
@@ -852,6 +993,15 @@ impl MacroPhaseRouter {
     }
 }
 
+/// The target of the role `phase` runs on, if one is set.
+fn phase_target(routing: &RoleRouting, phase: MacroPhase) -> Option<&RoleTarget> {
+    match phase {
+        MacroPhase::Plan => routing.planner.as_ref(),
+        MacroPhase::Implement => routing.implementer.as_ref(),
+        MacroPhase::Review => routing.reviewer.as_ref(),
+    }
+}
+
 /// Whether the round's durable signals say the task moved from planning to
 /// implementing: a todo list, or a file changed or a check run
 /// ([`Phase::Implement`], [`Phase::Verify`]).
@@ -1187,6 +1337,84 @@ mod tests {
     }
 
     #[test]
+    fn a_new_reviewer_is_not_held_to_the_latch_of_one_that_could_not_be_used() {
+        let (local, mut profiles) = local_and_cloud_profiles();
+        let claude = profiles.remove("claude").unwrap();
+        let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+        assert!(observe(&mut router, implementing()).is_some());
+        let stalled = RoundSignal {
+            stall_recoveries: 2,
+            ..Default::default()
+        };
+        let proposal = router.propose_round(stalled.clone()).unwrap();
+        assert!(proposal.notice().is_some());
+        router.commit(proposal).unwrap();
+        assert!(router.standing.escalated);
+
+        // The reviewer is pointed at a profile that exists: the next stall
+        // escalates to it without waiting for the phase to change.
+        profiles.insert("second".into(), claude);
+        router.refresh_profiles(profiles);
+        let mut routing = local.routing;
+        routing.reviewer = Some(RoleTarget::parse("second/").unwrap());
+        router.sync_external_routing(&routing);
+        assert!(!router.standing.escalated);
+        let transition = observe(&mut router, stalled).expect("escalates");
+        assert_eq!(transition.to_profile, "second");
+    }
+
+    #[test]
+    fn a_refusal_is_told_again_for_a_new_reviewer() {
+        let (local, mut profiles) = local_and_cloud_profiles();
+        let claude = profiles["claude"].clone();
+        profiles.insert("second".into(), claude);
+        let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles)
+            .with_admission(Admission::new(|name: &str, _: &Profile, _: bool| {
+                anyhow::ensure!(name == "local", "'{name}' has no pricing");
+                Ok(())
+            }));
+        assert!(observe(&mut router, implementing()).is_some());
+        let stalled = RoundSignal {
+            stall_recoveries: 2,
+            ..Default::default()
+        };
+        let first = router.propose_round(stalled.clone()).unwrap();
+        assert!(first.notice().unwrap().contains("claude"));
+        router.commit(first).unwrap();
+        assert!(
+            router
+                .propose_round(stalled.clone())
+                .unwrap()
+                .notice()
+                .is_none()
+        );
+
+        let mut routing = local.routing;
+        routing.reviewer = Some(RoleTarget::parse("second/").unwrap());
+        router.sync_external_routing(&routing);
+        let again = router.propose_round(stalled).unwrap();
+        assert!(
+            again.notice().unwrap().contains("second"),
+            "{:?}",
+            again.notice()
+        );
+    }
+
+    #[test]
+    fn changing_the_reviewer_on_the_reviewer_does_not_reopen_the_phase() {
+        let mut router = router();
+        let proposal = router.propose_escalation(None).unwrap();
+        router.commit(proposal).unwrap();
+        assert_eq!(router.phase(), MacroPhase::Review);
+        let mut routing = router.routing().clone();
+        routing.reviewer = Some(RoleTarget::parse("claude/other").unwrap());
+        router.sync_external_routing(&routing);
+        // `propose_round` keeps a session on the reviewer whatever `entered`
+        // says, so it is left as it was and the latch holds.
+        assert!(router.standing.entered && router.standing.escalated);
+    }
+
+    #[test]
     fn escalation_stands_in_plan_mode_until_the_phase_changes() {
         let mut router = router();
         let proposal = router.propose_plan_mode(true).unwrap();
@@ -1370,6 +1598,31 @@ mod tests {
     }
 
     #[test]
+    fn the_role_table_reports_the_admissions_own_refusal() {
+        let (mut local, profiles) = local_and_cloud_profiles();
+        local.routing = RoleRouting {
+            planner: Some(RoleTarget::parse("claude/").unwrap()),
+            reviewer: Some(RoleTarget::parse("ghost/").unwrap()),
+            escalate_on_stall: true,
+            ..RoleRouting::default()
+        };
+        let router = MacroPhaseRouter::new("local".into(), local, profiles)
+            .with_admission(refusing_claude());
+        let table = router.role_table();
+        assert!(table.escalate_on_stall);
+        let planner = &table.rows[0];
+        assert_eq!(planner.resolved.as_ref().unwrap().profile, "claude");
+        assert_eq!(
+            planner.refusal.as_deref(),
+            Some("max_cost_usd is set but 'claude' has no pricing")
+        );
+        assert!(table.rows[1].target.is_none() && table.rows[1].refusal.is_none());
+        let reviewer = &table.rows[2];
+        assert!(reviewer.resolved.is_none());
+        assert!(reviewer.refusal.as_ref().unwrap().contains("ghost"));
+    }
+
+    #[test]
     fn a_target_the_session_would_refuse_is_never_proposed() {
         // Failover: the only fallback is refused, so the failure ends the run
         // instead of moving the agent where the session cannot follow.
@@ -1516,5 +1769,68 @@ mod tests {
         assert!(router.on_active_endpoint("local", &running));
         // The config's own copy is now the one that looks like a move.
         assert!(!router.on_active_endpoint("local", &router.home_profile));
+    }
+
+    fn with_routing(router: &MacroPhaseRouter, edit: impl FnOnce(&mut RoleRouting)) -> RoleRouting {
+        let mut routing = router.routing().clone();
+        edit(&mut routing);
+        routing
+    }
+
+    #[test]
+    fn a_routing_change_keeps_the_users_model_unless_it_moves_the_active_role() {
+        let (local, profiles) = local_and_cloud_profiles();
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+        // The user chose a model in the planning phase: it stands.
+        router.sync_external_model("chosen".into());
+        let stands = |router: &MacroPhaseRouter| {
+            router
+                .propose_round(planning(Phase::Locate))
+                .unwrap()
+                .transition()
+                .is_none()
+        };
+        assert!(stands(&router));
+        // `/routing stall off`: no role changed.
+        let routing = with_routing(&router, |r| r.escalate_on_stall = false);
+        router.sync_external_routing(&routing);
+        assert!(stands(&router));
+        // A role that is not the active phase's.
+        let routing = with_routing(&router, |r| r.implementer = None);
+        router.sync_external_routing(&routing);
+        assert!(stands(&router));
+        // The planner is the active role: its new target is taken.
+        let routing = with_routing(&router, |r| {
+            r.planner = Some(RoleTarget::parse("claude/").unwrap());
+        });
+        router.sync_external_routing(&routing);
+        let proposal = router.propose_round(planning(Phase::Locate)).unwrap();
+        assert_eq!(proposal.transition().unwrap().to_profile, "claude");
+    }
+
+    #[test]
+    fn setting_a_role_target_again_forgives_its_earlier_failure() {
+        let mut router = failing_over_router();
+        fail_over(&mut router);
+        // The planner's target failed and is not returned to.
+        router.sync_external_model("chosen".into());
+        let routing = with_routing(&router, |r| {
+            r.reviewer = Some(RoleTarget::parse("claude/").unwrap());
+        });
+        router.sync_external_routing(&routing);
+        let planner_only = |router: &MacroPhaseRouter| {
+            router
+                .propose_round(planning(Phase::Locate))
+                .unwrap()
+                .transition()
+                .map(|t| t.to_model.clone())
+        };
+        assert_eq!(planner_only(&router), None);
+        // Setting the planner (to the same place, spelled out) is a choice.
+        let routing = with_routing(&router, |r| {
+            r.planner = Some(RoleTarget::parse("local/qwen4-27b").unwrap());
+        });
+        router.sync_external_routing(&routing);
+        assert_eq!(planner_only(&router).as_deref(), Some("qwen4-27b"));
     }
 }

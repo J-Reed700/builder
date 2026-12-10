@@ -8,6 +8,7 @@ mod maintenance;
 mod model_menu;
 mod overrides;
 mod permissions;
+mod routing;
 mod session_commands;
 
 pub(crate) use driver::drive;
@@ -19,6 +20,7 @@ use self::{
     driver::drive_foreground,
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
+    routing::handle_routing_command,
     session_commands::{
         SessionState, handle_approval_command, handle_connect_command, handle_escalate_command,
         handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
@@ -294,6 +296,14 @@ pub(crate) async fn run(
                 stop_memory_task(&mut memory_task).await;
                 let arg_str = command.strip_prefix("/effort").unwrap_or("");
                 if let Err(error) = handle_effort_command(arg_str, agent, store, &mut state).await {
+                    report(&error);
+                }
+            }
+            command if command == "/routing" || command.starts_with("/routing ") => {
+                stop_memory_task(&mut memory_task).await;
+                let arg_str = command.strip_prefix("/routing").unwrap_or("");
+                if let Err(error) = handle_routing_command(arg_str, agent, store, &mut state).await
+                {
                     report(&error);
                 }
             }
