@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
     let mut evaluated = 0usize;
     let mut failed = 0usize;
     for case in cases {
-        let workspace = Workspace::new(&case.workspace)?;
+        let workspace = Workspace::read_only(&case.workspace)?;
         validate_sources(&case, &workspace)?;
         let mut snapshot = None;
         for &(graph_hops, semantic) in &variants {
@@ -196,7 +196,7 @@ mod tests {
     fn changed_labels_are_rejected_before_evaluation() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.rs"), "fn before() {}\n").unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::read_only(root.path()).unwrap();
         let mut case = Case {
             id: "stale".into(),
             expectation: Expectation::default(),

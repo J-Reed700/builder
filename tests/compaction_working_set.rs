@@ -81,7 +81,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(home.path()).unwrap();
+        let workspace = Workspace::unenforced(home.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("working set", "test", home.path(), "system")

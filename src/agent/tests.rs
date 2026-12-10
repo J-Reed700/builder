@@ -1551,7 +1551,7 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
         provider: MockCapProvider(None),
         memory: None,
         profile: initial.clone(),
-        workspace: builder_tools::Workspace::new(workspace.path()).unwrap(),
+        workspace: builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
         session: builder_core::store::Store::open(home.path())
             .unwrap()
             .create("test", "local", workspace.path(), "sys")

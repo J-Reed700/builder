@@ -338,7 +338,7 @@ async fn generated_fixtures_use_source_evidence_and_preserve_the_actual_correcti
             temp.path().join("expectations.json"),
             r#"{"arena_shield_chance":0.025,"schema_version":1}"#,
         )?;
-        let workspace = Workspace::new(temp.path())?;
+        let workspace = Workspace::unenforced(temp.path())?;
         let mut store = Store::open(temp.path())?;
         let session = store.create("generated fixture", "test", temp.path(), SYSTEM)?;
         seed(&mut store, &session, &workspace, scenario, "generated").await?;
@@ -522,7 +522,7 @@ async fn live_behavior_suite() -> Result<()> {
                 "{\"arena_shield_chance\":0.025,\"schema_version\":1}\n",
             )?;
             std::fs::write(temp.path().join("NOTES.md"), PROTECTED)?;
-            let workspace = Workspace::new(temp.path())?;
+            let workspace = Workspace::unenforced(temp.path())?;
             let mut store = Store::open(temp.path())?;
             let session = store.create("behavior eval", &profile_name, temp.path(), SYSTEM)?;
             seed(&mut store, &session, &workspace, scenario, &mode).await?;

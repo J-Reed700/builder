@@ -129,7 +129,7 @@ async fn multilingual_passages_survive_distractors_and_result_limits() {
             "fn session_statistics() {}\nfn cache_metrics() {}\n",
         )
         .unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         for limit in [1, 3] {
             let settings = PipelineSettings {
@@ -155,7 +155,7 @@ async fn multilingual_passages_survive_distractors_and_result_limits() {
 async fn contract_changes_renames_deletions_and_restart_never_return_old_evidence() {
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = settings();
     let source = root.path().join("contract.rs");
@@ -224,8 +224,8 @@ async fn isolated_workspaces_and_disabled_index_do_not_leak_results() {
     )
     .unwrap();
     std::fs::write(second.path().join("other.rs"), "fn public_operation() {}\n").unwrap();
-    let first = Workspace::new(first.path()).unwrap();
-    let second = Workspace::new(second.path()).unwrap();
+    let first = Workspace::unenforced(first.path()).unwrap();
+    let second = Workspace::unenforced(second.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = settings();
     let (found, _) = retrieve(&mut store, &first, &settings, "unique_workspace_secret").await;
@@ -265,7 +265,7 @@ async fn long_unicode_callable_tail_remains_a_retrievable_candidate() {
     }
     source.push_str("    flush_tail_checkpoint();\n}\n");
     std::fs::write(root.path().join("stream.rs"), source).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let (response, trace) =
         retrieve(&mut store, &workspace, &settings(), "flush_tail_checkpoint").await;

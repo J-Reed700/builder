@@ -25,7 +25,7 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
         "// unrelated fixture line\n".repeat(400)
     );
     std::fs::write(temp.path().join("rates.js"), &source)?;
-    let workspace = Workspace::new(temp.path())?;
+    let workspace = Workspace::unenforced(temp.path())?;
     let mut store = Store::open(temp.path())?;
     let session = store.create(
         "live disposable progress check",
@@ -144,7 +144,7 @@ async fn stalled_session_recovery_completes_run_with_multiple_edits() -> anyhow:
         memory: None,
         provider: Endpoint::new(profile.clone())?,
         profile,
-        workspace: Workspace::new(temp.path())?,
+        workspace: Workspace::unenforced(temp.path())?,
         session: session.clone(),
         approval: ApprovalMode::Ask,
         max_rounds: Some(40),

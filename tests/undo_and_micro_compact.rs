@@ -162,7 +162,7 @@ async fn agent_turn_linked_checkpoints_support_undo_rewind_and_backup_pruning() 
     let workspace_dir = tempfile::tempdir().unwrap();
     std::fs::write(workspace_dir.path().join("lib.rs"), "alpha\none\n").unwrap();
 
-    let workspace = Workspace::new(workspace_dir.path())
+    let workspace = Workspace::unenforced(workspace_dir.path())
         .unwrap()
         .with_backup_policy(BackupRetentionPolicy {
             max_count: 2,
@@ -296,7 +296,7 @@ async fn micro_compaction_scenario(research: bool) {
         provider: Endpoint::new(profile.clone()).unwrap(),
         memory: None,
         profile,
-        workspace: Workspace::new(workspace_dir.path()).unwrap(),
+        workspace: Workspace::unenforced(workspace_dir.path()).unwrap(),
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),

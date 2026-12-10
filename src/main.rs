@@ -13,7 +13,7 @@ use builder_core::{
     store::Store,
 };
 use builder_provider::Endpoint;
-use builder_tools::Workspace;
+use builder_tools::{Workspace, WorkspacePolicy};
 use clap::Parser;
 use cli::{Cli, Command};
 use console::style;
@@ -321,13 +321,13 @@ async fn app(cli: Cli) -> Result<()> {
             "Interactive mode requires a terminal. Use builder run - for piped input."
         );
     }
+    let gate = config::Gate::read(workspace_dir, &config.trusted_workspaces)?;
     let workspace = Workspace::open(
         workspace_dir,
-        &config.trusted_workspaces,
+        &gate,
         &config_home,
-        &stack.config().sandbox,
-    )?
-    .with_permissions(&stack.config().permissions);
+        WorkspacePolicy::of(stack.config()),
+    )?;
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
     }

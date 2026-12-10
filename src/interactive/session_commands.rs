@@ -956,7 +956,7 @@ mod tests {
     /// A session on profile `local` whose reviewer is the profile `cloud`.
     fn session_with_reviewer() -> Session {
         let home = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(home.path()).unwrap();
+        let workspace = Workspace::unenforced(home.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("s", "local", home.path(), "system").unwrap();
         store
@@ -1795,7 +1795,7 @@ mod tests {
         let workspace_dir = tempfile::tempdir().unwrap();
         std::fs::write(workspace_dir.path().join("note.txt"), "original\n").unwrap();
 
-        let workspace = Workspace::new(workspace_dir.path()).unwrap();
+        let workspace = Workspace::unenforced(workspace_dir.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("rewind-cmd", "local", workspace_dir.path(), "system")

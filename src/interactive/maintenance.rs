@@ -166,7 +166,7 @@ pub(super) fn start_memory_task(
                         builder::memory::MemoryRuntime::extraction_provider(&extraction_profile)?,
                         extraction_profile,
                         separate_endpoint,
-                        Workspace::new(&workspace)?,
+                        Workspace::read_only(&workspace)?,
                         Store::open(&home)?,
                     ))
                 })();
@@ -360,7 +360,7 @@ mod tests {
             "pub fn shield() -> f32 { 0.025 }\n",
         )
         .unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("idle worker", "test", root.path(), SYSTEM)
@@ -515,7 +515,7 @@ mod tests {
             "pub fn shield() -> f32 { 0.025 }\n",
         )
         .unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("slot guard", "local", root.path(), SYSTEM)
@@ -710,7 +710,7 @@ mod tests {
             "pub fn shield() -> f32 { 0.025 }\n",
         )
         .unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("gate-swap guard", "local", root.path(), SYSTEM)

@@ -241,7 +241,7 @@ impl Fixture {
             .create(
                 "parent",
                 "test",
-                Workspace::new(root.path()).unwrap().root(),
+                Workspace::unenforced(root.path()).unwrap().root(),
                 SYSTEM,
             )
             .unwrap();
@@ -267,7 +267,7 @@ impl Fixture {
             provider: router,
             memory: None,
             profile,
-            workspace: Workspace::new(self.root.path()).unwrap(),
+            workspace: Workspace::unenforced(self.root.path()).unwrap(),
             session: self.session.clone(),
             approval,
             max_rounds: Some(6),
@@ -866,7 +866,7 @@ async fn apply_to_parent_refuses_sensitive_paths_atomically() {
         }
         fs::write(&target, "SECRET=top-secret\n").unwrap();
 
-        let workspace = Workspace::new(repo.path()).unwrap();
+        let workspace = Workspace::unenforced(repo.path()).unwrap();
         let outcome = wt.apply_to_parent(&workspace, &mut |_| Ok(())).await;
         let err = outcome
             .error
@@ -904,7 +904,7 @@ async fn apply_to_parent_refuses_parent_symlink_directory_and_target() {
     fs::create_dir_all(wt.path().join("linked_dir")).unwrap();
     fs::write(wt.path().join("linked_dir/pwned.txt"), "escaped!\n").unwrap();
 
-    let workspace = Workspace::new(repo.path()).unwrap();
+    let workspace = Workspace::unenforced(repo.path()).unwrap();
     let err = wt
         .apply_to_parent(&workspace, &mut |_| Ok(()))
         .await

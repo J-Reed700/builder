@@ -114,7 +114,7 @@ async fn many_user_turns_keep_active_context_bounded() -> Result<()> {
                 max_output_tokens: 16384,
                 ..Profile::default()
             },
-            workspace: Workspace::new(temp.path())?,
+            workspace: Workspace::unenforced(temp.path())?,
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(1),
@@ -168,7 +168,7 @@ async fn live_many_turns_preserve_early_middle_and_recent_findings() -> Result<(
         provider: Endpoint::new(profile.clone())?,
         memory: None,
         profile,
-        workspace: Workspace::new(temp.path())?,
+        workspace: Workspace::unenforced(temp.path())?,
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),

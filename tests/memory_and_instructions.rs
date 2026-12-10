@@ -145,7 +145,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     )
     .unwrap();
 
-    let workspace = Workspace::new(workspace_dir.path()).unwrap();
+    let workspace = Workspace::unenforced(workspace_dir.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
 
     let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
@@ -236,7 +236,7 @@ async fn episodic_extraction_learns_from_user_corrections_shell_fixes_and_ranks_
 {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("build.rs"), "fn main() {}\n").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store
         .create("episodic", "local", workspace.root(), SYSTEM)
@@ -415,7 +415,7 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
         )
         .unwrap();
         std::fs::write(workspace_dir.path().join("a.txt"), "a\n").unwrap();
-        let workspace = Workspace::new(workspace_dir.path()).unwrap();
+        let workspace = Workspace::unenforced(workspace_dir.path()).unwrap();
         let session = store
             .create("warnings", "local", workspace.root(), SYSTEM)
             .unwrap();
@@ -466,7 +466,7 @@ fn consolidation_deduplicates_decays_stale_notes_enforces_cap_and_preserves_pins
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("lib.rs"), "pub fn init() {}\n").unwrap();
     std::fs::write(dir.path().join("old.rs"), "pub fn legacy() {}\n").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store
         .create("consolidation", "local", workspace.root(), SYSTEM)

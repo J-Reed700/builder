@@ -65,7 +65,7 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
     let home = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -81,7 +81,11 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
     assert!(result.to_string().contains("0.025"));
     assert!(
         memory
-            .search(&store, &Workspace::new(other.path()).unwrap(), "shield")
+            .search(
+                &store,
+                &Workspace::unenforced(other.path()).unwrap(),
+                "shield"
+            )
             .await
             .unwrap()["notes"]
             .as_array()
@@ -140,7 +144,7 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
 async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_evidence() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -230,7 +234,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
 async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -296,7 +300,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
 async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_task() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -363,7 +367,7 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
 async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -414,7 +418,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
     for uncertain in [false, true] {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-        let workspace = Workspace::new(home.path()).unwrap();
+        let workspace = Workspace::unenforced(home.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
         store
@@ -476,7 +480,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
 async fn automatic_packet_is_bounded_even_with_large_preferences_and_task() {
     use builder_core::memory::{Memory, MemoryKind, TaskState};
     let home = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -541,7 +545,7 @@ async fn live_embedding_index_survives_restart_and_retrieves_in_another_session(
     config.memory.document_prefix = "search_document: ".into();
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -634,7 +638,7 @@ async fn hybrid_indexing_is_durable_and_endpoint_failure_falls_back_without_losi
     config.memory.embedding_profile = Some("embedding-test".into());
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -690,7 +694,7 @@ async fn hybrid_indexing_is_durable_and_endpoint_failure_falls_back_without_losi
 async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintenance() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "old source").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("memory failures", "local", home.path(), SYSTEM)
@@ -789,7 +793,7 @@ async fn embedding_deadline_opens_circuit_and_preserves_lexical_results() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("timeout", "local", home.path(), SYSTEM)
@@ -843,7 +847,7 @@ async fn default_local_memory_never_contacts_a_saved_remote_profile() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("local default", "local", workspace.root(), SYSTEM)
@@ -906,7 +910,7 @@ async fn local_semantic_vectors_persist_and_retrieve_offline() {
         "A mechanic repairs automobile engines. Bread dough uses flour and yeast.",
     )
     .unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("offline", "local", workspace.root(), SYSTEM)
@@ -953,7 +957,7 @@ async fn local_semantic_vectors_persist_and_retrieve_offline() {
 async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_retries() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "shield_chance is 0.025").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("single read", "local", home.path(), SYSTEM)
@@ -1011,7 +1015,7 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
 async fn automatic_extraction_revises_stale_findings_instead_of_conflicting() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "shield_chance is 0.025").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("stale finding", "local", home.path(), SYSTEM)
@@ -1056,7 +1060,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         "pub fn shield_drop_rate() -> f32 { 0.025 }\n",
     )
     .unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("index navigation", "local", home.path(), SYSTEM)

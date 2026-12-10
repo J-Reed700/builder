@@ -964,7 +964,7 @@ while True:
         let (spawn_log, events_log, crash_flag) =
             (&mock.spawn_log, &mock.events_log, &mock.crash_flag);
 
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let pool = LspPool::new(Duration::from_secs(60), 4);
         let settings = builder_core::config::PipelineSettings::default();
         let req = definition_request(&mock);
@@ -1030,7 +1030,7 @@ while True:
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
         let mock = write_mock_lsp();
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let pool = LspPool::new(Duration::from_millis(100), 4);
         let settings = builder_core::config::PipelineSettings::default();
         let req = definition_request(&mock);
@@ -1097,7 +1097,7 @@ while True:
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
         let mock = write_mock_lsp();
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let pool = LspPool::new(Duration::from_millis(50), 4);
         let settings = builder_core::config::PipelineSettings::default();
 

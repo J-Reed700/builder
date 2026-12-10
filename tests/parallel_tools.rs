@@ -55,7 +55,7 @@ fn setup() -> (tempfile::TempDir, tempfile::TempDir, Store, String) {
         .create(
             "parallel",
             "test",
-            Workspace::new(root.path()).unwrap().root(),
+            Workspace::unenforced(root.path()).unwrap().root(),
             SYSTEM,
         )
         .unwrap();
@@ -76,7 +76,7 @@ fn agent(
         provider: Replies(Mutex::new(replies)),
         memory: None,
         profile,
-        workspace: Workspace::new(root).unwrap(),
+        workspace: Workspace::unenforced(root).unwrap(),
         session: session.into(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),

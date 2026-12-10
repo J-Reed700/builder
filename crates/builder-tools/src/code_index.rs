@@ -603,7 +603,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.path().join("ignored.bin"), [0, 159, 146, 150]).unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let first = capture(&workspace, &PipelineSettings::default()).unwrap();
         assert_eq!(first.files.len(), 1);
         assert!(
@@ -630,7 +630,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.rs"), "fn a() {}\n").unwrap();
         std::fs::write(root.path().join("b.rs"), "fn b() {}\n").unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let settings = PipelineSettings {
             code_index_max_files: 1,
             ..Default::default()

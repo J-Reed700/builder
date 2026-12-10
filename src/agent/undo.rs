@@ -451,7 +451,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("existing.txt"), "v0\n").unwrap();
 
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
 
@@ -620,7 +620,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.txt"), "before\n").unwrap();
 
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("undo-warn", "local", dir.path(), "system")
@@ -756,7 +756,7 @@ mod tests {
     async fn externally_deleting_a_created_file_keeps_its_content_recoverable() {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
         store
@@ -804,7 +804,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "a0\n").unwrap();
         std::fs::write(dir.path().join("b.txt"), "b0\n").unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
         store
@@ -845,7 +845,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "a0\n").unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
         store
@@ -887,7 +887,7 @@ mod tests {
         fn with_workspace(configure: impl FnOnce(Workspace) -> Workspace) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let home = tempfile::tempdir().unwrap();
-            let workspace = configure(Workspace::new(dir.path()).unwrap());
+            let workspace = configure(Workspace::unenforced(dir.path()).unwrap());
             let mut store = Store::open(home.path()).unwrap();
             let session = store.create("undo", "local", dir.path(), "system").unwrap();
             store

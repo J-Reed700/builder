@@ -78,7 +78,7 @@ impl Fixture {
             .create(
                 "todo",
                 "test",
-                Workspace::new(root.path()).unwrap().root(),
+                Workspace::unenforced(root.path()).unwrap().root(),
                 SYSTEM,
             )
             .unwrap();
@@ -105,7 +105,7 @@ impl Fixture {
             },
             memory: None,
             profile,
-            workspace: Workspace::new(self.root.path()).unwrap(),
+            workspace: Workspace::unenforced(self.root.path()).unwrap(),
             session: self.session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(8),
@@ -336,7 +336,7 @@ async fn an_unfinished_list_supersedes_extracted_next_actions() {
         )
         .unwrap();
     let memory = MemoryRuntime::lexical();
-    let workspace = Workspace::new(f.root.path()).unwrap();
+    let workspace = Workspace::unenforced(f.root.path()).unwrap();
     let packet = |todos| memory.packet_with_todos(&f.store, &f.session, &workspace, todos);
     let active = packet(true).await.unwrap().content.unwrap();
     assert!(!active.contains("EXTRACTED-PROPOSAL"), "{active}");

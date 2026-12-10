@@ -34,10 +34,17 @@ tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
 
+[features]
+# `Workspace::unenforced` and `WorkspacePolicy::unenforced`, for tests only.
+# Tests enable it through a dev-dependency, so no build of the application
+# contains a way to run tool calls with no policy.
+test-support = []
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["signal", "process"] }
 
 [dev-dependencies]
+builder-tools = { path = ".", features = ["test-support"] }
 builder-core = { path = "../builder-core", features = ["test-support"] }
 tempfile = "3"
 # The crate's own tests must build without relying on feature unification

@@ -234,7 +234,7 @@ mod tests {
     /// A session with `findings` large assistant turns; a follow-up user
     /// message makes the earlier turns "older" context that can be summarized.
     fn agent(home: &std::path::Path, url: &str, findings: usize) -> Agent<Endpoint> {
-        let workspace = Workspace::new(home).unwrap();
+        let workspace = Workspace::unenforced(home).unwrap();
         let mut store = Store::open(home).unwrap();
         let session = store.create("compaction", "local", home, "system").unwrap();
         store

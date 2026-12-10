@@ -258,7 +258,7 @@ mod tests {
             memory: None,
             extensions: None,
             profile: profile.clone(),
-            workspace: Workspace::new(home).unwrap(),
+            workspace: Workspace::unenforced(home).unwrap(),
             session: session.to_owned(),
             approval: ApprovalMode::Trust,
             max_rounds: None,

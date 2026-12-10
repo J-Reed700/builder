@@ -1,8 +1,10 @@
 //! End-to-end integration tests for Wave 1–3 security hardening, frontier
 //! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
 
-use builder_core::config::{TrustedWorkspace, trust};
-use builder_tools::{Action, LineEdit, Risk, SandboxPolicy, Workspace, definitions, env, redact};
+use builder_core::config::{Gate, TrustedWorkspace};
+use builder_tools::{
+    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions, env, redact,
+};
 
 #[tokio::test]
 async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
@@ -21,7 +23,7 @@ async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
     std::fs::write(dir.path().join("credentials.json"), "{\"secret\":\"x\"}\n").unwrap();
     std::fs::write(dir.path().join("visible.rs"), "fn needle() {}\n").unwrap();
 
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     // Direct resolve and read_file deny every secret file.
     for blocked in [
@@ -112,7 +114,7 @@ async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
 #[tokio::test]
 async fn shell_scrubs_env_and_redacts_secrets_on_success_and_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     // Every env key observed inside `sh -c` must satisfy the safe allowlist
     // (plus standard POSIX shell built-ins like SHLVL / _ / PWD).
@@ -171,7 +173,7 @@ async fn regex_case_insensitive_and_context_search_works() {
         "line 1\nfn HandleAuth() {}\nline 3\nline 4\nline 5\nfn handle_retry_42() {}\nline 7\n",
     )
     .unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     let out = workspace
         .execute(&Action::Search {
@@ -209,7 +211,7 @@ async fn regex_case_insensitive_and_context_search_works() {
 #[tokio::test]
 async fn write_file_auto_creates_missing_parent_dirs_inside_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     workspace
         .execute(&Action::WriteFile {
@@ -253,7 +255,7 @@ async fn apply_patch_supports_unified_diff_and_line_edits_with_backups_and_occ()
         "fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n",
     )
     .unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     // Unobserved file rejects patch (OCC).
     let err = workspace
@@ -315,7 +317,7 @@ async fn apply_patch_supports_unified_diff_and_line_edits_with_backups_and_occ()
 #[tokio::test]
 async fn large_shell_output_spills_to_disk_and_can_be_read_with_read_file() {
     let dir = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     // Generate > 20 KiB of numbered lines with a secret in the middle.
     let cmd = "i=1; while [ $i -le 450 ]; do echo \"log-line-$i payload-0123456789abcdef0123456789\"; if [ $i -eq 200 ]; then echo \"MID_SECRET=sk-ant-api03-abcdefghijklmnop1234567890\"; fi; i=$((i+1)); done";
@@ -367,7 +369,7 @@ async fn large_shell_output_spills_to_disk_and_can_be_read_with_read_file() {
 #[tokio::test]
 async fn background_shell_tools_start_tail_and_stop_cleanly() {
     let dir = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     let started = workspace
         .execute(&Action::ShellBg {
@@ -529,7 +531,7 @@ const PEM_SOURCE: &str = "const A: u8 = 1;\n-----BEGIN OPENSSH PRIVATE KEY-----\
 async fn read_file_and_search_redact_multiline_pem_and_keep_line_numbers() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("keys.txt"), PEM_SOURCE).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
 
     let read_out = workspace.execute(&read("keys.txt")).await.unwrap();
     assert!(!read_out.contains("b3BlbnNzaC1rZXk"), "{read_out}");
@@ -576,7 +578,7 @@ async fn failed_edit_hints_do_not_quote_secrets() {
         "name = a\nkey = sk-ant-api03-abcdefghijklmnop1234567890\nname = b\n",
     )
     .unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     // The anchor line matches exactly once, so the error quotes the source
     // that follows it.
     let error = workspace
@@ -605,15 +607,26 @@ fn write_hooks(dir: &std::path::Path, source: &str) -> Workspace {
 fn pinned(dir: &std::path::Path) -> TrustedWorkspace {
     TrustedWorkspace::Pinned {
         path: dir.to_owned(),
-        fingerprint: trust::fingerprint(dir),
+        fingerprint: Gate::read(dir, &[]).unwrap().fingerprint().to_owned(),
     }
+}
+
+/// A workspace opened with the gate read for `dir` against `trusted`.
+#[cfg(unix)]
+fn open_with(
+    dir: &std::path::Path,
+    trusted: &[TrustedWorkspace],
+    config_dir: &std::path::Path,
+) -> Workspace {
+    let gate = Gate::read(dir, trusted).unwrap();
+    Workspace::open(dir, &gate, config_dir, WorkspacePolicy::unenforced()).unwrap()
 }
 
 /// A workspace trusted to run its own `.builder/hooks.toml`, with no user
 /// configuration directory to load.
 #[cfg(unix)]
 fn trusted_workspace(dir: &std::path::Path) -> Workspace {
-    Workspace::open(dir, &[pinned(dir)], &no_user_config(), &Default::default()).unwrap()
+    open_with(dir, &[pinned(dir)], &no_user_config())
 }
 
 #[cfg(unix)]
@@ -741,8 +754,7 @@ async fn untrusted_workspace_ignores_its_hooks_and_says_so() {
     assert!(trusted.config_trusted());
     assert!(trusted.notices().is_empty());
 
-    let untrusted =
-        Workspace::open(dir.path(), &[], &no_user_config(), &Default::default()).unwrap();
+    let untrusted = open_with(dir.path(), &[], &no_user_config());
     assert!(!untrusted.config_trusted());
     assert!(untrusted.hooks().is_empty());
     let notices = untrusted.notices();
@@ -764,15 +776,7 @@ fn a_hooks_file_edited_after_it_was_trusted_is_ignored_with_a_notice() {
     let dir = tempfile::tempdir().unwrap();
     write_hooks(dir.path(), GUARD_SECRETS);
     let entry = pinned(dir.path());
-    let open = || {
-        Workspace::open(
-            dir.path(),
-            std::slice::from_ref(&entry),
-            &no_user_config(),
-            &Default::default(),
-        )
-        .unwrap()
-    };
+    let open = || open_with(dir.path(), std::slice::from_ref(&entry), &no_user_config());
     assert!(open().config_trusted());
     std::fs::write(dir.path().join(".builder/hooks.toml"), "# edited\n").unwrap();
     let edited = open();
@@ -827,7 +831,7 @@ async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
     )
     .unwrap();
     std::fs::write(home.path().join("notes.txt"), "super-secret-provider-key").unwrap();
-    let workspace = Workspace::open(home.path(), &[], &config_dir, &Default::default()).unwrap();
+    let workspace = open_with(home.path(), &[], &config_dir);
 
     let read = workspace
         .execute(&Action::ReadFile {
@@ -884,13 +888,7 @@ async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit
         "[[pre_tool_use]]\nname = \"user-guard\"\ntools = [\"shell\"]\ncommand = 'exit 1'\n",
     )
     .unwrap();
-    let workspace = Workspace::open(
-        workspace_dir.path(),
-        &[],
-        config_dir.path(),
-        &Default::default(),
-    )
-    .unwrap();
+    let workspace = open_with(workspace_dir.path(), &[], config_dir.path());
     assert_eq!(
         workspace.config_dir(),
         config_dir.path().canonicalize().unwrap()
@@ -926,12 +924,20 @@ fn a_child_workspace_enforces_the_permission_rules_of_its_parent() {
     use builder_tools::permission_rules::Verdict;
     let parent_dir = tempfile::tempdir().unwrap();
     let child_dir = tempfile::tempdir().unwrap();
-    let parent = Workspace::new(parent_dir.path())
-        .unwrap()
-        .with_permissions(&PermissionsConfig {
-            deny_shell_prefixes: vec!["rm".into()],
-            ..Default::default()
-        });
+    let gate = Gate::read(parent_dir.path(), &[]).unwrap();
+    let parent = Workspace::open(
+        parent_dir.path(),
+        &gate,
+        &std::path::PathBuf::from("/nonexistent/builder-config"),
+        WorkspacePolicy {
+            permissions: PermissionsConfig {
+                deny_shell_prefixes: vec!["rm".into()],
+                ..Default::default()
+            },
+            ..WorkspacePolicy::unenforced()
+        },
+    )
+    .unwrap();
     let denied = Action::Shell {
         command: "nice rm x".into(),
         timeout_secs: None,
@@ -946,6 +952,64 @@ fn a_child_workspace_enforces_the_permission_rules_of_its_parent() {
         Verdict::Deny(_)
     ));
     // A workspace opened without rules has none.
-    let plain = Workspace::new(child_dir.path()).unwrap();
+    let plain = Workspace::unenforced(child_dir.path()).unwrap();
     assert_eq!(plain.permissions().verdict(&denied), Verdict::Pass);
+}
+
+#[test]
+fn a_gate_read_for_another_workspace_is_refused() {
+    let one = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let gate = Gate::read(one.path(), &[]).unwrap();
+    let error = Workspace::open(
+        other.path(),
+        &gate,
+        std::path::Path::new("/nonexistent/builder-config"),
+        WorkspacePolicy::unenforced(),
+    )
+    .err()
+    .expect("a gate for another root must not open this one");
+    assert!(
+        error.to_string().contains("trust gate was read for"),
+        "{error}"
+    );
+}
+
+#[test]
+fn opening_a_workspace_enforces_the_policy_it_is_given() {
+    use builder_core::config::PermissionsConfig;
+    use builder_tools::permission_rules::Verdict;
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::read(dir.path(), &[]).unwrap();
+    let denied = Action::Shell {
+        command: "rm x".into(),
+        timeout_secs: None,
+    };
+    let open = |policy| {
+        Workspace::open(
+            dir.path(),
+            &gate,
+            std::path::Path::new("/nonexistent/builder-config"),
+            policy,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        open(WorkspacePolicy {
+            permissions: PermissionsConfig {
+                deny_shell_prefixes: vec!["rm".into()],
+                ..Default::default()
+            },
+            ..WorkspacePolicy::unenforced()
+        })
+        .permissions()
+        .verdict(&denied),
+        Verdict::Deny(_)
+    ));
+    assert!(matches!(
+        open(WorkspacePolicy::unenforced())
+            .permissions()
+            .verdict(&denied),
+        Verdict::Pass
+    ));
 }

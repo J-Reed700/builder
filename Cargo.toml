@@ -57,6 +57,7 @@ tower = { version = "0.5", features = ["util"] }
 url = "2"
 
 [dev-dependencies]
+builder-tools = { path = "crates/builder-tools", features = ["test-support"] }
 builder-core = { path = "crates/builder-core", features = ["test-support"] }
 # The real gateway, paired in-process with the host connector in tests only.
 builder-gateway = { path = "crates/builder-gateway" }

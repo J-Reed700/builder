@@ -233,6 +233,15 @@ fn shell_call(command: &str) -> Value {
 }
 impl Host {
     async fn new(responses: Vec<Value>, approval: ApprovalMode) -> Self {
+        Self::with_project(responses, approval, None).await
+    }
+    /// A host whose workspace carries `project` as its `.builder.toml` and is
+    /// trusted by path, as `builder trust` would leave it.
+    async fn with_project(
+        responses: Vec<Value>,
+        approval: ApprovalMode,
+        project: Option<&str>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -277,6 +286,14 @@ impl Host {
         config
             .profiles
             .insert(config.default_profile.clone(), profile);
+        if let Some(project) = project {
+            std::fs::write(workspace.path().join(".builder.toml"), project).unwrap();
+            config
+                .trusted_workspaces
+                .push(builder_core::config::TrustedWorkspace::Path(
+                    workspace.path().canonicalize().unwrap(),
+                ));
+        }
         config.save(home.path()).unwrap();
         let model = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1513,4 +1530,45 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
     control.shutdown().await;
     server.abort();
     host.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_remote_run() {
+    // Under `--approval trust` nothing asks, so only the project's deny rule
+    // can stop `touch`; the host must open its workspace from the stack that
+    // carries the project, not from the user's config alone.
+    let run = |project: Option<&'static str>| async move {
+        let host = Host::with_project(
+            vec![shell_call("touch marker"), answer("Finished")],
+            ApprovalMode::Trust,
+            project,
+        )
+        .await;
+        host.start(None).await;
+        host.phase(&["complete", "failed"]).await;
+        host.workspace.path().join("marker").exists()
+    };
+    assert!(
+        run(None).await,
+        "without the project's rule the command runs"
+    );
+    assert!(
+        !run(Some("[permissions]\ndeny_shell_prefixes = [\"touch\"]\n")).await,
+        "the trusted project's deny rule must refuse it"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_run_reports_what_it_ignored_in_an_untrusted_workspace() {
+    let host = Host::new(vec![answer("Finished")], ApprovalMode::Trust).await;
+    // Never trusted, so the project's file is ignored; the status must say so.
+    std::fs::write(
+        host.workspace.path().join(".builder.toml"),
+        "[permissions]\ndeny_shell_prefixes = [\"touch\"]\n",
+    )
+    .unwrap();
+    host.start(None).await;
+    let state = host.phase(&["complete", "failed"]).await;
+    let notices = state["notices"].to_string();
+    assert!(notices.contains("untrusted workspace"), "{state}");
 }

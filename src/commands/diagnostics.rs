@@ -5,7 +5,7 @@ use builder_core::{
     store::Store,
 };
 use builder_provider::{Endpoint, discover_profile_models, models::merge_model_catalog};
-use builder_tools::Workspace;
+use builder_tools::{Workspace, WorkspacePolicy};
 use std::path::Path;
 
 /// `builder models --all`: what every chat profile's server serves, one line
@@ -76,11 +76,12 @@ pub(crate) async fn run(
             profile.base_url
         );
         super::config::print_effective(stack, resolved)?;
+        let gate = builder_core::config::Gate::read(workspace, &config.trusted_workspaces)?;
         let workspace = Workspace::open(
             workspace,
-            &config.trusted_workspaces,
+            &gate,
             config_home,
-            &stack.config().sandbox,
+            WorkspacePolicy::of(stack.config()),
         )?;
         for notice in workspace.notices() {
             println!("! {}", ui::safe(&notice));

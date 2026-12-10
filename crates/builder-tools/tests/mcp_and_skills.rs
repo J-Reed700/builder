@@ -534,7 +534,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
     assert!(!disk.contains("sk-ant-api03"));
     assert!(disk.contains("[REDACTED:ANTHROPIC_KEY]"));
 
-    let workspace = Workspace::new(ws_dir.path()).unwrap();
+    let workspace = Workspace::unenforced(ws_dir.path()).unwrap();
     let read_back = workspace
         .execute(&Action::ReadFile {
             path: spilled_rel.clone(),
