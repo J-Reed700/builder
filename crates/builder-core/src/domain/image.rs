@@ -508,8 +508,35 @@ pub trait ImageRepository {
     fn expire_images_unused_since(&self, cutoff: i64) -> anyhow::Result<usize>;
 }
 
+/// Pictures for tests, here and in the store's: behind `test-support` so a
+/// test elsewhere can draw the same screenshot-like image.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
+    use std::io::Cursor;
+
+    /// Blocks, thin lines and a dithered gradient, like a screenshot of an
+    /// app: sharp edges and a little noise, so shrinking it really saves bytes.
+    pub fn screenshot(width: u32, height: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let block = ((x / 40) + (y / 30)) % 5;
+            let line = y % 16 == 0 && x % 200 < 150;
+            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).rotate_left(7) % 4;
+            let v = if line { 20 } else { 120 + block as u8 * 10 };
+            let slope = ((x + y) / 24 % 64) as u8;
+            image::Rgb([v + slope, v / 2 + noise as u8 * 2, 200 - slope])
+        })
+    }
+
+    pub fn encode(picture: &image::RgbImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        picture.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::fixtures::{encode, screenshot};
     use super::*;
 
     /// A 1x1... header-only PNG of the given size (the pixel data is absent).
@@ -776,25 +803,6 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("limited")
         );
-    }
-
-    /// Blocks, thin lines and a dithered gradient, like a screenshot of an
-    /// app: sharp edges and a little noise, so shrinking it really saves bytes.
-    pub(crate) fn screenshot(width: u32, height: u32) -> image::RgbImage {
-        image::RgbImage::from_fn(width, height, |x, y| {
-            let block = ((x / 40) + (y / 30)) % 5;
-            let line = y % 16 == 0 && x % 200 < 150;
-            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).rotate_left(7) % 4;
-            let v = if line { 20 } else { 120 + block as u8 * 10 };
-            let slope = ((x + y) / 24 % 64) as u8;
-            image::Rgb([v + slope, v / 2 + noise as u8 * 2, 200 - slope])
-        })
-    }
-
-    pub(crate) fn encode(picture: &image::RgbImage, format: image::ImageFormat) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        picture.write_to(&mut out, format).unwrap();
-        out.into_inner()
     }
 
     fn size_of(data: &[u8]) -> (u32, u32) {

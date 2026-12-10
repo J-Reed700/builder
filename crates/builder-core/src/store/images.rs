@@ -243,8 +243,8 @@ mod tests {
     fn an_oversized_picture_is_stored_shrunk_and_once() {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let original = crate::domain::image::tests::encode(
-            &crate::domain::image::tests::screenshot(2400, 1600),
+        let original = crate::domain::image::fixtures::encode(
+            &crate::domain::image::fixtures::screenshot(2400, 1600),
             image::ImageFormat::Png,
         );
         let first = put(&mut store, "big.png", &original);
