@@ -480,6 +480,40 @@ impl RoleTarget {
         Ok(target)
     }
 
+    /// The profile this target names, as a run would use it: the profile
+    /// `home_name` (which is `home`, as the caller holds it) when the target
+    /// names none, else the named one from `profiles`, with the target's model
+    /// laid over it. The one place a target becomes a profile, for routing
+    /// roles, fallbacks and the utility target alike. The result is validated
+    /// and must be able to chat.
+    pub fn resolve(
+        &self,
+        home_name: &str,
+        home: &Profile,
+        profiles: &BTreeMap<String, Profile>,
+    ) -> Result<(String, Profile)> {
+        let name = self.profile.as_deref().unwrap_or(home_name);
+        let mut profile = if name == home_name {
+            home.clone()
+        } else {
+            profiles
+                .get(name)
+                .cloned()
+                .with_context(|| format!("Target profile '{name}' does not exist in config"))?
+        };
+        if let Some(model) = &self.model {
+            profile.model.clone_from(model);
+        }
+        profile
+            .validate()
+            .with_context(|| format!("Target '{self}'"))?;
+        ensure!(
+            profile.supports_chat(),
+            "Target profile '{name}' does not support chat"
+        );
+        Ok((name.to_owned(), profile))
+    }
+
     pub fn validate(&self, role_name: &str) -> Result<()> {
         ensure!(
             !self.is_empty(),
@@ -940,6 +974,28 @@ impl Profile {
         models
     }
 
+    /// The profile for utility calls (compaction, memory extraction) under
+    /// `routing.small`, or `None` when none is set. This profile is named
+    /// `name`; the target is resolved against `profiles` like every other
+    /// target, and one that cannot be resolved is an error, never a silent
+    /// fall back to the profile in use.
+    pub fn resolve_small(
+        &self,
+        name: &str,
+        profiles: &BTreeMap<String, Profile>,
+    ) -> Result<Option<Profile>> {
+        self.routing
+            .small
+            .as_ref()
+            .map(|target| {
+                target
+                    .resolve(name, self, profiles)
+                    .map(|(_, profile)| profile)
+                    .context("routing.small")
+            })
+            .transpose()
+    }
+
     /// A cost cap can only be enforced against a known price. Checked where an
     /// agent starts, by [`Config::check_run`].
     pub fn check_cost_cap(&self) -> Result<()> {
@@ -1357,15 +1413,6 @@ impl Config {
         Ok(name.to_owned())
     }
 
-    /// The profile an agent starts on, resolved by `name` (the default when
-    /// `None`) with every reference it will follow checked: the one way every
-    /// start (a run, a schedule, a remote run, `/profile`) gets its profile.
-    pub fn profile_for_run(&self, name: Option<&str>) -> Result<(String, Profile)> {
-        let (name, profile) = self.profile(name)?;
-        self.check_run(&name, &profile)?;
-        Ok((name, profile))
-    }
-
     /// Add the built-in preset `preset` (by id or alias) as profile `name`,
     /// which defaults to the preset's id, through [`Config::add_profile`]: an
     /// existing profile is never replaced. `config connect` and `/connect`
@@ -1566,21 +1613,16 @@ roles = ["chat"]
     }
 
     #[test]
-    fn a_profile_for_a_run_is_resolved_with_its_references_checked() {
+    fn a_run_is_refused_on_a_profile_whose_references_do_not_resolve() {
         let config = config_from(
             "default_profile = \"local\"\n[profiles.local]\n[profiles.local.routing.planner]\nprofile = \"clod\"\n[profiles.claude]\n",
         );
         // The profile itself is fine; what it points at is not.
-        config.profile(Some("local")).unwrap();
-        let message = format!("{:#}", config.profile_for_run(None).unwrap_err());
+        let (name, profile) = config.profile(Some("local")).unwrap();
+        let message = format!("{:#}", config.check_run(&name, &profile).unwrap_err());
         assert!(message.contains("'clod'"), "{message}");
-        let (name, _) = config.profile_for_run(Some("claude")).unwrap();
-        assert_eq!(name, "claude");
-        let message = format!("{:#}", config.profile_for_run(Some("ghost")).unwrap_err());
-        assert!(
-            message.contains("Unknown profile 'ghost'") && message.contains("claude, local"),
-            "{message}"
-        );
+        let (name, profile) = config.profile(Some("claude")).unwrap();
+        config.check_run(&name, &profile).unwrap();
     }
 
     #[test]
@@ -2060,6 +2102,71 @@ allow_shell_prefixes = ["cargo test"]
             profile.max_cost_usd = Some(bad);
             assert!(profile.validate().is_err(), "{bad}");
         }
+    }
+
+    fn small_profiles() -> (Profile, BTreeMap<String, Profile>) {
+        let mut local = Profile::default();
+        local.routing.small = Some(RoleTarget {
+            profile: Some("tiny".into()),
+            model: Some("tiny-model".into()),
+        });
+        let tiny = Profile {
+            model: "tiny-default".into(),
+            ..Profile::default()
+        };
+        let profiles = BTreeMap::from([("local".into(), local.clone()), ("tiny".into(), tiny)]);
+        (local, profiles)
+    }
+
+    #[test]
+    fn the_small_target_resolves_like_any_other_with_its_model_laid_over_its_profile() {
+        let (local, profiles) = small_profiles();
+        let small = local.resolve_small("local", &profiles).unwrap().unwrap();
+        assert_eq!(small.model, "tiny-model");
+        assert!(
+            Profile::default()
+                .resolve_small("local", &profiles)
+                .unwrap()
+                .is_none()
+        );
+        // A target without a profile is the profile it is read from, as it runs.
+        let mut same = Profile::default();
+        same.routing.small = Some(RoleTarget {
+            profile: None,
+            model: Some("m".into()),
+        });
+        let small = same.resolve_small("local", &profiles).unwrap().unwrap();
+        assert_eq!(small.model, "m");
+    }
+
+    #[test]
+    fn an_unresolvable_small_target_is_an_error_and_never_the_active_profile() {
+        let (mut local, mut profiles) = small_profiles();
+        profiles.remove("tiny");
+        let error = format!("{:#}", local.resolve_small("local", &profiles).unwrap_err());
+        assert!(
+            error.contains("routing.small") && error.contains("'tiny'"),
+            "{error}"
+        );
+        // Nor does a profile that cannot chat stand in for it.
+        profiles.insert(
+            "tiny".into(),
+            Profile {
+                roles: vec![ModelRole::Embed],
+                ..Profile::default()
+            },
+        );
+        assert!(local.resolve_small("local", &profiles).is_err());
+        // The check an agent makes where it starts refuses it too.
+        let config = Config {
+            profiles,
+            ..Config::default()
+        };
+        local.routing.small = Some(RoleTarget {
+            profile: Some("gone".into()),
+            model: None,
+        });
+        assert!(config.check_profile_references("local", &local).is_err());
     }
 
     #[test]

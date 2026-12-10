@@ -271,6 +271,7 @@ impl Fixture {
             session: self.session.clone(),
             approval,
             max_rounds: Some(6),
+            utility: None,
         }
     }
 }

@@ -70,6 +70,10 @@ pub(super) fn start_compaction(
     let home = home.to_path_buf();
     let config = config.clone();
     let profile = agent.profile.clone();
+    let utility = agent
+        .utility
+        .as_ref()
+        .map(|utility| utility.profile.clone());
     let workspace = agent.workspace.clone();
     let session = agent.session.clone();
     let approval = agent.approval;
@@ -85,7 +89,7 @@ pub(super) fn start_compaction(
                 let mut store = Store::open(&home)?;
                 let memory = builder::memory::MemoryRuntime::from_config(&config)?;
                 let provider = Endpoint::new(profile.clone())?;
-                let compact_agent = Agent {
+                let mut compact_agent = Agent {
                     extensions: None,
                     provider,
                     memory,
@@ -94,7 +98,9 @@ pub(super) fn start_compaction(
                     session,
                     approval,
                     max_rounds,
+                    utility: None,
                 };
+                compact_agent.route_utility_to(utility)?;
                 let event_state = worker_state.clone();
                 let session_for_interrupt = compact_agent.session.clone();
                 let mut renderer = ui::Renderer::new(true);
@@ -265,6 +271,7 @@ mod tests {
             session,
             approval: ApprovalMode::Trust,
             max_rounds: None,
+            utility: None,
         }
     }
 

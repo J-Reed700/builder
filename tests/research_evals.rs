@@ -188,6 +188,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                     } else {
                         Some(MemoryRuntime::lexical())
                     },
+                    utility: None,
                 };
                 agent.submit(&mut store,&format!("{} Only src/lib.rs and tests/regression.rs may be changed. The only allowed executable check is exactly cargo test --offline --quiet. No external services or commits. Finish by reporting checked and unverified behavior.",case.request))?;
                 if mode == "research" {

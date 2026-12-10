@@ -277,7 +277,7 @@ async fn app(cli: Cli) -> Result<()> {
                 if !same_profile {
                     // Another profile is a different endpoint: the session
                     // starts on it whole, with only the chosen model.
-                    (stack, _) = commands::config::open_stack(
+                    (stack, _) = builder::startup::open_stack(
                         &config,
                         workspace_dir,
                         Some(&chosen_profile),
@@ -386,10 +386,16 @@ async fn app(cli: Cli) -> Result<()> {
         session,
         approval: cli.approval_mode(),
         max_rounds,
+        utility: None,
     };
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
+    agent.route_utility_to(
+        agent
+            .profile
+            .resolve_small(&profile_name, &stack.config().profiles)?,
+    )?;
     if let Some(fit) = agent.context_fit().await {
         eprintln!("{}", fit.notice());
     }

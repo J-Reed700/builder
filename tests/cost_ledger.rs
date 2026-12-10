@@ -107,6 +107,7 @@ fn fixture(profile: Profile, provider: Priced) -> Fixture {
         session,
         approval: ApprovalMode::Trust,
         max_rounds: None,
+        utility: None,
     };
     agent.submit(&mut store, "go").unwrap();
     Fixture {
@@ -241,4 +242,55 @@ async fn compaction_bills_its_memory_handoff_and_its_summary() {
     }
     assert!(f.agent.compact(&mut f.store, &mut |_| {}).await.unwrap());
     assert!(f.store.session_spend(&f.agent.session).unwrap() >= 6.0);
+}
+
+#[tokio::test]
+async fn compaction_runs_on_the_utility_target_and_is_billed_at_its_price() {
+    let mut f = fixture(
+        priced_profile(None),
+        Priced::new(&[], million_in_million_out()),
+    );
+    let mut small = priced_profile(None);
+    small.model = "small-model".into();
+    small.context_tokens = 16384;
+    small.max_output_tokens = 2048;
+    f.agent.profile.context_tokens = 16384;
+    f.agent.profile.max_output_tokens = 2048;
+    f.agent.utility = Some(Box::new(Agent {
+        extensions: None,
+        provider: Priced::new(
+            &[r#"{"add":[],"retire":[]}"#, "handoff", "handoff", "handoff"],
+            million_in_million_out(),
+        ),
+        memory: None,
+        profile: small,
+        workspace: f.agent.workspace.clone(),
+        session: f.agent.session.clone(),
+        approval: ApprovalMode::Trust,
+        max_rounds: None,
+        utility: None,
+    }));
+    for turn in 0..16 {
+        f.store
+            .append(
+                &f.agent.session,
+                &Message::text(Role::Assistant, "x".repeat(2000)),
+            )
+            .unwrap();
+        f.store
+            .append(
+                &f.agent.session,
+                &Message::text(Role::User, format!("turn {turn} {}", "y".repeat(300))),
+            )
+            .unwrap();
+    }
+    assert!(f.agent.compact(&mut f.store, &mut |_| {}).await.unwrap());
+    assert_eq!(
+        *f.agent.provider.requests.lock().unwrap(),
+        0,
+        "the session's own model was not asked"
+    );
+    let costs = f.store.session_costs(&f.agent.session).unwrap();
+    assert_eq!(costs.len(), 1);
+    assert_eq!(costs[0].model, "small-model");
 }

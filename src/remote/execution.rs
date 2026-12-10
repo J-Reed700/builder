@@ -17,7 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use builder_core::{
-    config::Config,
+    config::{Config, ProfileOverrides},
     store::{SessionGuard, Store},
 };
 use builder_provider::{Activity, Endpoint, Event};
@@ -242,15 +242,6 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile) {
             ensure!(fixed == selected, "The host fixes the endpoint profile");
         }
-        let (name, base_profile) = config.profile_for_run(
-            options
-                .profile
-                .as_deref()
-                .or(request.profile.as_deref())
-                .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
-        )?;
-        let profile = options.effective_profile(&config, &name, &base_profile)?;
-        ensure!(profile.supports_chat(), "Select a chat profile");
         // A saved chat is pinned to the folder it was created in; a new chat
         // resolves its folder from the request (the host root when omitted).
         let workspace = match &existing {
@@ -265,6 +256,26 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             }
             None => chat_folder(options, request.workspace.as_deref())?,
         };
+        let (stack, _) = crate::startup::open_stack(
+            &config,
+            &workspace,
+            options
+                .profile
+                .as_deref()
+                .or(request.profile.as_deref())
+                .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
+        )?;
+        let name = stack.name().to_owned();
+        let resolved = stack.resolve(
+            ProfileOverrides::default(),
+            &options.flags_for(&config, &name)?,
+        )?;
+        stack.config().check_run(stack.name(), &resolved.profile)?;
+        let profile = resolved.profile;
+        ensure!(profile.supports_chat(), "Select a chat profile");
+        let small = profile.resolve_small(&name, &config.profiles)?;
+        // The project's tightenings are part of the config this run reads.
+        let config = stack.config().clone();
         let session = if let Some(session) = existing {
             session.id
         } else {
@@ -278,21 +289,21 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         };
         let guard = store.lock(&session)?;
         Ok((
-            store, guard, config, profile, session, request, workspace, permit, gate,
+            store, guard, config, profile, small, session, request, workspace, permit, gate,
         ))
     })
     .await;
-    let (store, guard, config, profile, session, request, workspace, permit, gate) = match prepared
-    {
-        Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => return failure(error),
-        Err(_) => {
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not prepare session",
-            );
-        }
-    };
+    let (store, guard, config, profile, small, session, request, workspace, permit, gate) =
+        match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => return failure(error),
+            Err(_) => {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not prepare session",
+                );
+            }
+        };
     let run_id = request.request_id.clone();
     let operation = operation_name(&request.operation);
     let (cancel, receiver) = watch::channel(false);
@@ -351,6 +362,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             guard,
                             config,
                             profile,
+                            small,
                             request,
                             workspace,
                             approval,
@@ -426,6 +438,8 @@ struct RunInput {
     guard: SessionGuard,
     config: Config,
     profile: builder_core::config::Profile,
+    /// Where the agent's utility calls go (`routing.small`).
+    small: Option<builder_core::config::Profile>,
     request: RunRequest,
     workspace: PathBuf,
     approval: ApprovalMode,
@@ -443,6 +457,7 @@ async fn drive(
         guard,
         config,
         profile,
+        small,
         request,
         workspace,
         approval,
@@ -451,7 +466,7 @@ async fn drive(
     if profile.tools && profile.pipeline.todos {
         run.snapshot.lock().unwrap().todos = store.todos(&session)?;
     }
-    let agent = Agent {
+    let mut agent = Agent {
         memory: MemoryRuntime::from_config(&config)?,
         extensions: None,
         provider: Endpoint::new(profile.clone())?,
@@ -466,7 +481,9 @@ async fn drive(
         .with_permissions(&config.permissions),
         session: session.clone(),
         approval,
+        utility: None,
     };
+    agent.route_utility_to(small)?;
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation
@@ -528,8 +545,11 @@ async fn drive(
         }
     }
     if maintenance && let Some(memory) = &agent.memory {
-        let (extraction_profile, separate_endpoint) =
-            crate::memory::resolve_extraction_profile(&config, &agent.profile)?;
+        let (extraction_profile, separate_endpoint) = crate::memory::resolve_extraction_profile(
+            &config,
+            &agent.profile,
+            agent.utility_profile(),
+        )?;
         let extraction_profile = extraction_profile.clone();
         let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
         tokio::select! {

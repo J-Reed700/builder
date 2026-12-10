@@ -209,6 +209,7 @@ impl Fixture {
             session: self.session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(6),
+            utility: None,
         }
     }
 

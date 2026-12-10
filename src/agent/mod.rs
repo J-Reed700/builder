@@ -22,7 +22,7 @@ use builder_core::{
     protocol::{Message, Role},
     store::Store,
 };
-use builder_provider::Provider;
+use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
 pub use compaction::{
     MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, MicroCompactStats,
@@ -104,6 +104,12 @@ pub struct Agent<P> {
     /// `None` runs until the work is done, the user stops it, or a loop guard
     /// ends a run that has stalled.
     pub max_rounds: Option<usize>,
+    /// Where utility calls go (compaction and the user-memory handoff that
+    /// comes with it): the `routing.small` target, which routing never moves
+    /// the session to. It is an agent of its own on the same session and
+    /// workspace, so it is never routed and its calls are billed at its own
+    /// model's price. `None` leaves those calls to this agent's own model.
+    pub utility: Option<Box<Agent<P>>>,
 }
 
 impl<P> Agent<P> {
@@ -253,6 +259,40 @@ impl<P: Provider> Agent<P> {
             let _ = self.provider.switch_model(&transition.to_model).await?;
         }
         self.switch_profile(profile).await
+    }
+}
+
+impl Agent<Endpoint> {
+    /// Send utility calls to `small`, the profile `routing.small` resolves to
+    /// (see [`Profile::resolve_small`]), or back to this agent's own model
+    /// when it is `None`. Call it where an agent starts and whenever the
+    /// profile its routing is read from changes.
+    pub fn route_utility_to(&mut self, small: Option<Profile>) -> Result<()> {
+        self.utility = small
+            .map(|profile| {
+                profile.validate()?;
+                Ok::<_, anyhow::Error>(Box::new(Agent {
+                    provider: Endpoint::new(profile.clone())?,
+                    memory: None,
+                    extensions: None,
+                    profile,
+                    workspace: self.workspace.clone(),
+                    session: self.session.clone(),
+                    approval: self.approval,
+                    max_rounds: None,
+                    utility: None,
+                }))
+            })
+            .transpose()?;
+        Ok(())
+    }
+
+    /// The profile utility calls run on: the `routing.small` target when one
+    /// is routed to, else this agent's own.
+    pub fn utility_profile(&self) -> &Profile {
+        self.utility
+            .as_deref()
+            .map_or(&self.profile, |utility| &utility.profile)
     }
 }
 

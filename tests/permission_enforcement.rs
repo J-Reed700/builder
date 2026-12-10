@@ -92,6 +92,7 @@ async fn run(
         session: session.clone(),
         approval,
         max_rounds: Some(4),
+        utility: None,
     };
     agent.submit(&mut store, "go").unwrap();
     let mut approvals = 0;

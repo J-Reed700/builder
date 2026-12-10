@@ -376,6 +376,7 @@ for line in sys.stdin:
         session: ro_session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(4),
+        utility: None,
     }
     .with_extensions(ro_runtime);
     ro_agent
@@ -469,6 +470,7 @@ for line in sys.stdin:
         session: plan_session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     }
     .with_extensions(plan_runtime);
     let mut plan_router = builder::agent::MacroPhaseRouter::new(
@@ -528,6 +530,7 @@ for line in sys.stdin:
         session: ask_session.clone(),
         approval: ApprovalMode::Ask,
         max_rounds: Some(4),
+        utility: None,
     }
     .with_extensions(ask_runtime);
     let mut prompted_tools = Vec::new();
@@ -572,6 +575,7 @@ for line in sys.stdin:
         session: trust_session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     }
     .with_extensions(trust_runtime);
     trust_agent
@@ -719,6 +723,7 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     }
     .with_extensions(ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap());
     agent
@@ -829,6 +834,7 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     };
     let mut router = MacroPhaseRouter::new("test".into(), Profile::default(), Default::default());
     let proposal = router.propose_plan_mode(true).unwrap();

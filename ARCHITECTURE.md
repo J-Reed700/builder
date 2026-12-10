@@ -686,10 +686,12 @@ byte-level difference (a comment edit counts), reloading the caller so a retry
 works. Whenever an update fails (a conflict, the caller's own refusal, the
 write), the caller is reloaded with the file as it is, so reopening a menu
 starts from current settings. `Config::load` does not check that profile references resolve, so the
-`builder config` commands can repair a dangling one. `Config::profile_for_run`
-resolves the profile an agent starts on and runs `Config::check_references`; it
-is used at every start (interactive and `run`, the remote host and each remote
-run, each scheduled run, `/profile`), before the server is asked anything.
+`builder config` commands can repair a dangling one. Every start resolves its
+profile through the config stack (`startup::open_stack`, or `startup::start_profile`
+for a start with no session overrides to restore) and runs `Config::check_run`
+(`check_references` plus the cost cap's price) on what the stack resolved: at
+interactive and `run` start, the remote host and each remote run, each
+scheduled run, and `/profile`, before the server is asked anything.
 `doctor` reports the check's result instead, and checks only what that run follows: the
 selected profile's routing, and the memory extraction and embedding profiles
 when memory is enabled (embedding only for the remote backend).

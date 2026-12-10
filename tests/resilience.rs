@@ -186,6 +186,7 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     };
     let mut notices = 0;
     agent
@@ -307,6 +308,7 @@ async fn twelve_distinct_successful_reads_keep_discovery_tools_available() {
         session,
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
+        utility: None,
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -380,6 +382,7 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let mut recoveries = 0;
     agent
@@ -449,6 +452,7 @@ async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit()
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -545,6 +549,7 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(20),
+        utility: None,
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -613,6 +618,7 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     };
     let mut visible = String::new();
     agent
@@ -688,6 +694,7 @@ async fn repeated_shell_loop_is_answered_not_run_at_the_fourth_request_after_res
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "Answer without looping").unwrap();
     assert!(
@@ -778,6 +785,7 @@ async fn repeated_calls_inside_one_batch_run_to_the_limit_and_the_rest_are_answe
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
+        utility: None,
     };
     agent.submit(&mut store, "Do bounded work").unwrap();
     agent
@@ -840,6 +848,7 @@ async fn oversized_tool_batch_is_rejected_as_a_whole_before_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
+        utility: None,
     };
     agent.submit(&mut store, "Do bounded work").unwrap();
     let error = agent
@@ -901,6 +910,7 @@ async fn saved_repeated_shell_is_answered_not_run_on_resume() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -967,6 +977,7 @@ async fn saved_oversized_batch_is_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1020,6 +1031,7 @@ async fn saved_duplicate_call_ids_are_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1069,6 +1081,7 @@ async fn saved_empty_call_id_is_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1118,6 +1131,7 @@ async fn saved_non_function_call_is_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1165,6 +1179,7 @@ async fn interrupted_claim_takes_precedence_over_saved_structure_validation() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1232,6 +1247,7 @@ async fn saved_call_cannot_reuse_an_earlier_generation_id_or_result() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1276,6 +1292,7 @@ async fn fresh_duplicate_call_ids_are_rejected_as_a_whole() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "Run bounded work").unwrap();
     let error = agent
@@ -1342,6 +1359,7 @@ async fn finished_tool_missing_from_legacy_projection_is_restored_without_reexec
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let mut tool_starts = 0;
     agent
@@ -1422,6 +1440,7 @@ async fn uncertain_finished_projection_is_restored_then_pauses_without_dispatch(
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1502,6 +1521,7 @@ async fn completed_legacy_oversized_batch_can_resume_to_final_without_reexecutio
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let mut tool_starts = 0;
     agent
@@ -1567,6 +1587,7 @@ async fn interrupted_claim_takes_precedence_over_saved_repetition_guard() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1636,6 +1657,7 @@ async fn uncertain_shell_cannot_be_replayed_with_a_new_id_or_timeout_on_retry() 
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let first_error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1706,6 +1728,7 @@ async fn denied_shell_cannot_be_replayed_under_a_new_call_id() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "Run the command").unwrap();
     agent
@@ -1778,6 +1801,7 @@ async fn giant_read_returns_a_bounded_opening_then_a_targeted_read() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     };
     agent
         .submit(&mut store, "Inspect the relevant function")
@@ -1822,6 +1846,7 @@ async fn read_inventory_survives_repeated_compaction_and_restart_even_if_model_f
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     };
     agent.submit(&mut store, "Implement the change").unwrap();
     for (id, path, result) in [
@@ -2072,6 +2097,7 @@ async fn interrupted_tool_is_not_reexecuted_on_resume() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -2123,6 +2149,7 @@ async fn completed_tool_is_not_repeated_when_next_generation_fails() {
         // Stay outside the last-five-round notice: a new run refreshes that
         // ephemeral budget, while the conversation and retry body stay intact.
         max_rounds: Some(10),
+        utility: None,
     };
     agent.submit(&mut store, "write the file").unwrap();
     assert!(
@@ -2174,6 +2201,7 @@ async fn context_overflow_preserves_every_message_without_contacting_endpoint() 
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
+        utility: None,
     };
     agent.submit(&mut store, &"x".repeat(10_000)).unwrap();
     assert!(
@@ -2217,6 +2245,7 @@ async fn read_only_denies_model_mutations_and_records_denial() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "write").unwrap();
     agent
@@ -2262,6 +2291,7 @@ async fn cancelled_generation_leaves_durable_pending_turn() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "keep this request").unwrap();
     assert!(
@@ -2521,6 +2551,7 @@ async fn follow_up_after_interruption_cancels_queued_tools_and_uses_new_instruct
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "Implement the change").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -2569,6 +2600,7 @@ async fn steering_persists_new_prompt_but_halts_for_uncertain_execution_even_in_
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "write").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -2630,6 +2662,7 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "abandoned task").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -2690,6 +2723,7 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent
         .submit(&mut store, "Implement only Arena changes; do not commit.")
@@ -2789,6 +2823,7 @@ async fn compaction_preserves_exact_user_contract_and_corrections_despite_bad_su
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
     let request =
         r#"Set chance to 0.00625. Preserve current damage. Return only JSON: {"damage":number}."#;
@@ -2865,6 +2900,7 @@ async fn failed_compaction_never_changes_context_or_dispatches_summary_tools() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "old goal").unwrap();
     store
@@ -2929,6 +2965,7 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "original goal").unwrap();
     let evidence = Message::text(Role::Assistant, "source 🦀\n".repeat(9000));
@@ -3001,6 +3038,7 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(8),
+            utility: None,
         };
         agent.submit(&mut store, "write").unwrap();
         let result = agent
@@ -3051,6 +3089,7 @@ async fn cancelled_compaction_keeps_active_context_unchanged() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "task").unwrap();
     store
@@ -3092,6 +3131,7 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "task").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -3164,6 +3204,7 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(5),
+            utility: None,
         };
         agent.submit(&mut store, "Inspect source").unwrap();
         store
@@ -3261,6 +3302,7 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "Old request").unwrap();
     store
@@ -3317,6 +3359,7 @@ async fn larger_compaction_generation_budget_does_not_allow_an_oversized_handoff
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "Old request").unwrap();
     store
@@ -3367,6 +3410,7 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
+        utility: None,
     };
     agent.submit(&mut store, "Original goal").unwrap();
     store
@@ -3465,6 +3509,7 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
                 session: session.clone(),
                 approval: ApprovalMode::Trust,
                 max_rounds: Some(4),
+                utility: None,
             };
             agent.submit(&mut store, "answer this").unwrap();
             let before = store.messages(&session).unwrap().len();
@@ -3536,6 +3581,7 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
                 session: session.clone(),
                 approval: ApprovalMode::Trust,
                 max_rounds: Some(4),
+                utility: None,
             };
             agent.submit(&mut store, "make a change").unwrap();
             let before = serde_json::to_value(store.messages(&session).unwrap()).unwrap();
@@ -3599,6 +3645,7 @@ async fn failed_model_request_during_progress_recovery_preserves_full_context() 
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(4),
+            utility: None,
         };
         assert!(
             agent
@@ -3646,6 +3693,7 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
+        utility: None,
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read-only policy"))
@@ -3735,6 +3783,7 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(16),
+            utility: None,
         };
         let result = agent.run(&mut store, &mut |_| {}, &mut |_| true).await;
         let requests = server.mock.requests.lock().unwrap();
@@ -3833,6 +3882,7 @@ async fn invalid_research_loop_keeps_recovery_guidance_until_the_model_recovers(
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(12),
+            utility: None,
         };
         let result = agent
             .run(&mut store, &mut |_| {}, &mut |_| {
@@ -3882,6 +3932,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
+        utility: None,
     };
     agent.submit(&mut store, "Inspect the contract").unwrap();
     agent
@@ -4002,6 +4053,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(20),
+            utility: None,
         };
         agent
             .run(&mut store, &mut |_| {}, &mut |_| {
@@ -4087,6 +4139,7 @@ async fn recorded_outcomes_distinguish_real_edits_noops_and_execution_errors() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
+        utility: None,
     };
     agent.submit(&mut store, "Write the file").unwrap();
     agent
@@ -4127,6 +4180,7 @@ async fn productive_work_passes_twenty_rounds_and_budget_pause_resumes_pending_c
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(21),
+        utility: None,
     };
     agent
         .submit(&mut store, "Perform the requested writes and verify.")
@@ -4275,6 +4329,7 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(1),
+        utility: None,
     };
     let mut fractions = Vec::new();
     let mut compacted = false;
@@ -4329,6 +4384,7 @@ async fn malformed_tool_json_retries_and_succeeds_within_max_attempts() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
+        utility: None,
     };
     agent.submit(&mut store, "inspect").unwrap();
     let mut retries = 0usize;
@@ -4383,6 +4439,7 @@ async fn sse_eof_without_trailing_blank_line_still_commits_reply() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
+        utility: None,
     };
     agent.submit(&mut store, "hello").unwrap();
     agent
@@ -4446,6 +4503,7 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(8),
+        utility: None,
     };
     agent.submit(&mut store, "read a.txt and answer").unwrap();
     let mut recoveries = Vec::new();
@@ -4517,6 +4575,7 @@ async fn a_rejected_response_still_ends_the_response_so_the_next_one_may_grow() 
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(10),
+        utility: None,
     };
     agent.submit(&mut store, "answer").unwrap();
     let error = agent
@@ -4577,6 +4636,7 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
+        utility: None,
     };
     let background = "a".repeat(26_000);
     agent.submit(&mut store, &background).unwrap();
@@ -4653,6 +4713,7 @@ fn session_agent(
         session: session.to_owned(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(max_rounds),
+        utility: None,
     }
 }
 
@@ -4960,6 +5021,7 @@ async fn real_usage_and_timings_surface_through_agent_events() {
         session,
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
+        utility: None,
     };
     agent.submit(&mut store, "ping").unwrap();
     let mut usages = Vec::new();
@@ -5107,6 +5169,7 @@ async fn a_later_usage_report_without_prompt_tokens_keeps_the_earlier_count() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
+        utility: None,
     };
     first.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
     let counted = raw_tokens(&store, &session);
