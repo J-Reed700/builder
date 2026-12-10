@@ -2,7 +2,7 @@
 //! the side-effect-free inspection entry.
 
 use super::{MAX_FILE, MAX_OUTPUT, SPILL_THRESHOLD_BYTES, Workspace, maybe_spill, truncate};
-use crate::{Action, redact, text::truncate_bytes};
+use crate::{Action, security::redact, text::truncate_bytes};
 use anyhow::{Context, Result, bail, ensure};
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -405,7 +405,7 @@ impl Workspace {
 /// Declarations with line numbers for a file too large to read whole. Rows
 /// use `L<line> <name>` so they are never mistaken for numbered source.
 fn outline(path: &str, content: &str) -> String {
-    let entries = crate::code_index::outline(Path::new(path), content);
+    let entries = crate::code::index::outline(Path::new(path), content);
     if entries.is_empty() {
         return String::new();
     }

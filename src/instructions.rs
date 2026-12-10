@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::domain::protocol::{Message, Role};
-use builder_tools::{Action, redact};
+use builder_tools::{Action, security::redact};
 use std::{
     collections::{BTreeSet, HashSet},
     fs,

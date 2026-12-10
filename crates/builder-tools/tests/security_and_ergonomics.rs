@@ -3,7 +3,8 @@
 
 use builder_core::config::{Gate, TrustedWorkspace};
 use builder_tools::{
-    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions, env, redact,
+    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions, security::env,
+    security::redact,
 };
 
 #[tokio::test]
@@ -106,7 +107,7 @@ async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
     );
 
     // Research snapshot succeeds cleanly even when .env files exist in repo.
-    let snapshot = builder_tools::research::Snapshot::capture(&workspace).unwrap();
+    let snapshot = builder_tools::code::research::Snapshot::capture(&workspace).unwrap();
     assert!(!snapshot.hash.is_empty());
 }
 
@@ -494,11 +495,11 @@ fn registry_definitions_expose_new_tools_and_risks() {
     // Verify sandbox policy and redact re-exports are ergonomic.
     assert_eq!(
         SandboxPolicy::default().mode,
-        builder_tools::sandbox::SandboxMode::Disabled
+        builder_tools::security::sandbox::SandboxMode::Disabled
     );
     assert_eq!(
         SandboxPolicy::strict().mode,
-        builder_tools::sandbox::SandboxMode::Enabled
+        builder_tools::security::sandbox::SandboxMode::Enabled
     );
     assert!(redact::contains_secret("AKIAIOSFODNN7EXAMPLE"));
     assert_eq!(
@@ -809,10 +810,11 @@ command = 'echo "shell is forbidden" >&2; exit 1'
         old: "x".into(),
         new: "y".into(),
     };
-    let error = builder_tools::research::candidate(&workspace, &[patch], "echo candidate", Some(5))
-        .await
-        .unwrap_err()
-        .to_string();
+    let error =
+        builder_tools::code::research::candidate(&workspace, &[patch], "echo candidate", Some(5))
+            .await
+            .unwrap_err()
+            .to_string();
     assert!(
         error.contains("Blocked by PreToolUse hook 'no-shell'"),
         "{error}"
@@ -946,7 +948,7 @@ async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit
 #[test]
 fn a_child_workspace_enforces_the_permission_rules_of_its_parent() {
     use builder_core::config::PermissionsConfig;
-    use builder_tools::permission_rules::Verdict;
+    use builder_tools::security::permission_rules::Verdict;
     let parent_dir = tempfile::tempdir().unwrap();
     let child_dir = tempfile::tempdir().unwrap();
     let gate = Gate::read(parent_dir.path(), &[]).unwrap();
@@ -1046,7 +1048,7 @@ fn a_gate_read_for_another_workspace_is_refused() {
 #[test]
 fn opening_a_workspace_enforces_the_policy_it_is_given() {
     use builder_core::config::PermissionsConfig;
-    use builder_tools::permission_rules::Verdict;
+    use builder_tools::security::permission_rules::Verdict;
     let dir = tempfile::tempdir().unwrap();
     let gate = Gate::read(dir.path(), &[]).unwrap();
     let denied = Action::Shell {

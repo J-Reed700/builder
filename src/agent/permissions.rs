@@ -13,7 +13,7 @@
 
 use super::ApprovalMode;
 use builder_core::config::PermissionsConfig;
-use builder_tools::{Action, Risk, command_words, permission_rules::starts_with_words};
+use builder_tools::{Action, Risk, command_words, security::permission_rules::starts_with_words};
 use std::collections::BTreeSet;
 
 /// Subcommands of the subcommand CLIs (`builder_tools::command_words::is_subcommand_cli`) that run whatever they are handed,

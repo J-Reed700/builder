@@ -533,7 +533,7 @@ impl<P: Provider> Agent<P> {
             .await?;
         let changed_files = worktree.changed_files()?;
         let raw_diff = worktree.diff()?;
-        let redacted_diff = builder_tools::redact::redact_secrets(&raw_diff);
+        let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
 
         let finished = written.is_ok();
         let (prefix, summary_body) = match written {
@@ -1253,7 +1253,7 @@ mod worktree_child_tests {
             .unwrap();
         assert_eq!(
             open.sandbox().mode,
-            builder_tools::sandbox::SandboxMode::Disabled
+            builder_tools::security::sandbox::SandboxMode::Disabled
         );
     }
 

@@ -55,7 +55,7 @@ fn sample(definition: &Value) -> Option<Action> {
 fn defined() -> Vec<Value> {
     let mut tools = crate::definitions();
     tools.extend(crate::memory_definitions());
-    tools.push(crate::skills::read_skill_tool_definition());
+    tools.push(crate::extensions::skills::read_skill_tool_definition());
     tools
 }
 

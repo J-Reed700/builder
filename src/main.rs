@@ -23,7 +23,7 @@ use std::io::{self, IsTerminal, Read};
 async fn main() {
     let result = app(Cli::parse()).await;
     // The warm language-server pool is a static and is never dropped.
-    builder_tools::semantic::shutdown_global_pool().await;
+    builder_tools::code::semantic::shutdown_global_pool().await;
     if let Err(error) = result {
         eprintln!(
             "\n{} {}",

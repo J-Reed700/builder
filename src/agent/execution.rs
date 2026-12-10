@@ -15,7 +15,7 @@ use builder_core::{
 use builder_provider::Provider;
 use builder_tools::{
     Action, FileMutationRecord, Risk, Workspace,
-    permission_rules::{UserApproval, Verdict},
+    security::permission_rules::{UserApproval, Verdict},
 };
 
 impl<P: Provider> Agent<P> {

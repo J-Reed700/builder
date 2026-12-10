@@ -27,7 +27,7 @@
 //! unrecognized value, [`wrap_shell_command`] fails: a requested sandbox never
 //! silently degrades to an unsandboxed command.
 
-use crate::env;
+use crate::security::env;
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{SandboxConfig, trust};
 use std::{

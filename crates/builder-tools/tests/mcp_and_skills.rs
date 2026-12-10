@@ -1,10 +1,10 @@
 use builder_tools::{
     Action, Workspace,
-    mcp::{
+    extensions::mcp::{
         McpClient, McpConfig, McpManager, McpServerConfig, McpToolSpec, is_mcp_tool_name,
         parse_namespaced_tool,
     },
-    skills::{MAX_SKILL_FILE_BYTES, SkillRegistry, SkillScope},
+    extensions::skills::{MAX_SKILL_FILE_BYTES, SkillRegistry, SkillScope},
 };
 use serde_json::json;
 use std::{

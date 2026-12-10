@@ -24,7 +24,7 @@ use axum::{
 };
 use builder_core::domain::image::ImageRef;
 use builder_core::{files::regular_file, store::Store};
-use builder_tools::{is_sensitive_path, redact::redact_secrets};
+use builder_tools::{is_sensitive_path, security::redact::redact_secrets};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
 use serde_json::json;

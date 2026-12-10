@@ -6,8 +6,8 @@
 
 use anyhow::Result;
 use builder_tools::{
-    mcp::{McpManager, McpServerStatus, ToolDefinition, is_mcp_tool_name},
-    skills::{SkillMetadata, SkillRegistry, SkillWarning, read_skill_tool_definition},
+    extensions::mcp::{McpManager, McpServerStatus, ToolDefinition, is_mcp_tool_name},
+    extensions::skills::{SkillMetadata, SkillRegistry, SkillWarning, read_skill_tool_definition},
 };
 use serde::Serialize;
 use serde_json::Value;

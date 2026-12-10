@@ -1,9 +1,9 @@
 use crate::{
     Action, Risk,
-    hooks::{HookContext, HookRunner, PreToolDecision},
-    permission_rules::{PermissionRules, UserApproval, Verdict},
-    redact,
-    sandbox::SandboxPolicy,
+    extensions::hooks::{HookContext, HookRunner, PreToolDecision},
+    security::permission_rules::{PermissionRules, UserApproval, Verdict},
+    security::redact,
+    security::sandbox::SandboxPolicy,
 };
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
@@ -218,7 +218,7 @@ impl Workspace {
     }
 
     /// The workspace's `.builder/mcp.json` as the trust gate read and honored
-    /// it, for [`crate::mcp::McpManager::from_paths`]: absent unless trusted.
+    /// it, for [`crate::extensions::mcp::McpManager::from_paths`]: absent unless trusted.
     pub fn honored_mcp(&self) -> &Gated {
         &self.mcp
     }

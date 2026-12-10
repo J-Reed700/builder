@@ -945,7 +945,7 @@ async fn cancelled_language_server_cannot_leave_its_process_group_running() {
     )
     .unwrap();
     let server_args = vec![script.to_string_lossy().into_owned()];
-    let future = builder_tools::semantic::query(
+    let future = builder_tools::code::semantic::query(
         &f.workspace,
         "sh",
         &server_args,

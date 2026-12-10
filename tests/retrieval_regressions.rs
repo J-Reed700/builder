@@ -27,7 +27,7 @@ fn settings() -> PipelineSettings {
     }
 }
 // Index paths are `/`-joined on every platform (see
-// `builder_tools::code_index::capture`), so labels use them unchanged.
+// `builder_tools::code::index::capture`), so labels use them unchanged.
 fn label(path: &str, start: usize, end: usize) -> Region {
     Region {
         path: path.into(),

@@ -6,10 +6,10 @@
 //! zero-overhead no-op.
 //!
 //! Security & reliability invariants:
-//! - Child processes run with [`crate::env::apply_scrubbed_env`] plus only the
+//! - Child processes run with [`crate::security::env::apply_scrubbed_env`] plus only the
 //!   explicit per-server `env` overrides declared in `mcp.json`.
 //! - Every JSON-RPC request has a bounded deadline (`timeout_secs`, default 30s).
-//! - Tool outputs are mechanically redacted via [`crate::redact::redact_secrets`]
+//! - Tool outputs are mechanically redacted via [`crate::security::redact::redact_secrets`]
 //!   and bounded in size, spilling oversized outputs (> 12 KiB) to
 //!   `<workspace>/.builder/tool-outputs/mcp-<id>.log` so the model can inspect
 //!   slices via `read_file` without blowing context.
@@ -19,7 +19,8 @@
 //!   to preserve prompt KV-cache stability across turns.
 
 use crate::{
-    env, redact,
+    security::env,
+    security::redact,
     text::{head_tail_excerpt, truncate_bytes},
     workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
 };

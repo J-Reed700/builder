@@ -12,7 +12,7 @@ use builder_core::{
 };
 use builder_tools::{
     Workspace,
-    research::{self as execution, Snapshot},
+    code::research::{self as execution, Snapshot},
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;

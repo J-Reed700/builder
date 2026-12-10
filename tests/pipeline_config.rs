@@ -782,7 +782,7 @@ fn research_operations(definition: &Value) -> Vec<Value> {
 
 #[test]
 fn research_schemas_reject_cross_operation_fields_and_require_decoder_inputs() {
-    let definition = builder_tools::research::definition();
+    let definition = builder_tools::code::research::definition();
     let request = &definition["function"]["parameters"]["properties"]["request"];
     assert!(
         request.get("properties").is_none(),
@@ -906,7 +906,8 @@ fn runtime_budgets_default_migrate_validate_and_persist() {
 
 #[test]
 fn research_wire_schema_exposes_arguments_and_decoder_keeps_operation_contracts() {
-    let tool = builder_tools::research::definition_with_settings(&PipelineSettings::default());
+    let tool =
+        builder_tools::code::research::definition_with_settings(&PipelineSettings::default());
     let request = &tool["function"]["parameters"]["properties"]["request"];
     let wire = serde_json::to_string(request).unwrap();
     let roundtrip: Value = serde_json::from_str(&wire).unwrap();

@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 /// (`http://user:pass@proxy:3128`): builds behind an authenticated proxy fail
 /// without it. This is a decided trade-off, not an oversight. The credential
 /// is masked wherever tool output shows it, because the URL-userinfo pattern in
-/// [`crate::redact`] redacts the password; a command that deliberately encodes
+/// [`crate::security::redact`] redacts the password; a command that deliberately encodes
 /// the variable before printing it can still leak it.
 const ALLOWED_EXACT: &[&str] = &[
     "PATH",

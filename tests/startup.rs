@@ -106,7 +106,7 @@ fn an_untrusted_projects_system_prompt_never_reaches_the_prompt() {
 
 #[test]
 fn a_trusted_projects_deny_and_sandbox_reach_the_workspace_a_run_opens() {
-    use builder_tools::{Action, Workspace, WorkspacePolicy, permission_rules::Verdict};
+    use builder_tools::{Action, Workspace, WorkspacePolicy, security::permission_rules::Verdict};
     // The scheduler and remote open their workspace from `stack.config()`,
     // so this is the config they enforce.
     let dir =

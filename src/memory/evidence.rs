@@ -8,7 +8,7 @@ use builder_core::{
     domain::protocol::{Message, Role, ToolCall},
     store::Store,
 };
-use builder_tools::{Action, Workspace, redact};
+use builder_tools::{Action, Workspace, security::redact};
 use std::collections::HashMap;
 
 /// A captured explicit user correction or persistent preference with durable provenance.

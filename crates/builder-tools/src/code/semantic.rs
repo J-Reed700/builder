@@ -17,7 +17,7 @@
 //! Starting a language server remains an `Execute` action and never runs as an
 //! implicit read-only subprocess.
 
-use crate::{Workspace, env, redact, research::Snapshot};
+use crate::{Workspace, code::research::Snapshot, security::env, security::redact};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::domain::research::SymbolFeature;
 use serde_json::{Value, json};

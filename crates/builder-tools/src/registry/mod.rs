@@ -1,3 +1,9 @@
+//! The tool catalog: definitions and their schemas, the action a call
+//! parses into, how a call is shown, and the memory tool schemas.
+pub(crate) mod action;
+pub(crate) mod display;
+pub(crate) mod memory;
+
 use crate::{
     MAX_EDITS, MAX_PATCH_EDITS, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
 };
@@ -114,8 +120,8 @@ pub fn definitions_with_pipeline_and_phase(
     ];
     if settings.enabled {
         tools.push(match phase {
-            Some(phase) => crate::research::definition_with_phase(settings, phase),
-            None => crate::research::definition_with_settings(settings),
+            Some(phase) => crate::code::research::definition_with_phase(settings, phase),
+            None => crate::code::research::definition_with_settings(settings),
         });
     }
     if settings.todos {
