@@ -302,3 +302,85 @@ fn fixed_calendar_time_runs_once_during_the_fall_overlap() {
         Some(timestamp("2026-11-02T01:30:00-06:00"))
     );
 }
+
+#[test]
+fn a_repeated_request_id_returns_the_first_schedule_and_creates_one_row() {
+    use builder_core::store::RequestedSchedule;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let request = uuid::Uuid::new_v4().to_string();
+    let RequestedSchedule::Created(first) = store
+        .schedule_create_once(&definition(home.path()), 1000, &request, 50)
+        .unwrap()
+    else {
+        panic!("the first request creates");
+    };
+    // Even a different definition, a later clock and a restart answer with the first.
+    drop(store);
+    let mut store = Store::open(home.path()).unwrap();
+    let mut other = definition(home.path());
+    other.prompt = "something else".into();
+    let RequestedSchedule::Existing(again) = store
+        .schedule_create_once(&other, 9000, &request, 50)
+        .unwrap()
+    else {
+        panic!("a repeat returns the schedule it made");
+    };
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.definition.prompt, "Inspect recent failures");
+    assert_eq!(store.schedules().unwrap().len(), 1);
+    // The memory of the request outlives the schedule's deletion.
+    store.schedule_pause(&first.id, true, 2000).unwrap();
+    assert!(matches!(
+        store
+            .schedule_create_once(&definition(home.path()), 3000, &request, 50)
+            .unwrap(),
+        RequestedSchedule::Existing(_)
+    ));
+    assert!(store.schedules().unwrap().is_empty());
+}
+
+#[test]
+fn a_workspace_holds_at_most_the_requested_number_of_schedules() {
+    use builder_core::store::RequestedSchedule;
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let mut ids = vec![];
+    for _ in 0..3 {
+        let RequestedSchedule::Created(schedule) = store
+            .schedule_create_once(
+                &definition(home.path()),
+                1000,
+                &uuid::Uuid::new_v4().to_string(),
+                3,
+            )
+            .unwrap()
+        else {
+            panic!("under the cap");
+        };
+        ids.push(schedule.id);
+    }
+    let over = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        store
+            .schedule_create_once(&definition(home.path()), 1000, &over, 3)
+            .unwrap(),
+        RequestedSchedule::AtLimit(3)
+    ));
+    // Another workspace has its own allowance, and a deleted schedule frees one.
+    assert!(matches!(
+        store
+            .schedule_create_once(&definition(elsewhere.path()), 1000, &over, 3)
+            .unwrap(),
+        RequestedSchedule::Created(_)
+    ));
+    store.schedule_pause(&ids[0], true, 2000).unwrap();
+    let again = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        store
+            .schedule_create_once(&definition(home.path()), 1000, &again, 3)
+            .unwrap(),
+        RequestedSchedule::Created(_)
+    ));
+}
