@@ -12,14 +12,13 @@ use builder_core::{
     domain::code_index::{CodeChunk, CodeQuerySource, CodeQueryTelemetry},
     domain::memory::cosine,
     domain::protocol::{Message, Role},
-    store::Store,
 };
 use builder_tools::Workspace;
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 
 pub async fn search(
-    store: &mut Store,
+    store: &mut impl CodeIndexRepository,
     session: &str,
     workspace: &Workspace,
     embeddings: Option<&EmbeddingRuntime>,
@@ -42,7 +41,7 @@ pub async fn search(
 
 /// Developer evaluation trace; candidate metadata is kept outside model context.
 pub async fn search_with_trace(
-    store: &mut Store,
+    store: &mut impl CodeIndexRepository,
     session: &str,
     workspace: &Workspace,
     embeddings: Option<&EmbeddingRuntime>,
@@ -412,7 +411,7 @@ pub async fn search_with_trace(
 /// cannot wait on or fail behind a publishing writer. Stale candidates are
 /// skipped and left for maintenance, which is already rescanning the change.
 pub fn packet(
-    store: &Store,
+    store: &(impl CodeIndexRepository + MemoryRepository),
     session: &str,
     workspace: &Workspace,
     settings: &PipelineSettings,
