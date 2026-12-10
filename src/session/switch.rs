@@ -372,3 +372,41 @@ impl Session {
         }
     }
 }
+
+/// Why [`switch_stored`] did not move the chat.
+pub enum NotSwitched {
+    /// The profile cannot run as chosen; the error says why.
+    Refused(anyhow::Error),
+    /// The chat's record could not be written.
+    Store(anyhow::Error),
+}
+
+/// Move a chat kept in the store to the profile `stack` was opened on, on
+/// `model` when given (a model of that profile): the profile whole, as
+/// [`Session::switch_profile_and_model`] takes another profile, so the chat's
+/// old overrides end and a chosen model is its one override. `flags` are the
+/// host's flags for that profile. What the chat would run must be one a
+/// session may start on, and only then is the record saved; ending the chat's
+/// grants is the caller's.
+pub fn switch_stored(
+    store: &mut Store,
+    session: &str,
+    stack: &Stack,
+    model: Option<String>,
+    flags: &ProfileOverrides,
+) -> Result<(), NotSwitched> {
+    let mut overrides = ProfileOverrides::default();
+    if let Some(model) = model {
+        overrides.set_model(model).map_err(NotSwitched::Refused)?;
+    }
+    let running = stack
+        .resolve(overrides.clone(), flags)
+        .map_err(NotSwitched::Refused)?
+        .profile;
+    stack
+        .config()
+        .check_run(stack.name(), &running)
+        .map_err(NotSwitched::Refused)?;
+    super::save_record(store, session, stack.name(), stack.base(), &overrides)
+        .map_err(NotSwitched::Store)
+}

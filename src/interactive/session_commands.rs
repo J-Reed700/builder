@@ -805,29 +805,6 @@ mod tests {
         assert!(state.permissions.session_summary().is_some());
     }
 
-    #[test]
-    fn the_router_reads_its_roles_from_the_profile_the_stack_resolved() {
-        let home = tempfile::tempdir().unwrap();
-        let stored = Profile::default();
-        // What a trusted project's `[routing]` becomes in the resolved stack.
-        let mut overrides = ProfileOverrides::default();
-        overrides
-            .parse_and_apply("routing.reviewer=project-reviewer")
-            .unwrap();
-        let mut config = Config::default();
-        config.profiles.insert("local".into(), stored.clone());
-        let state = crate::interactive::session_for_tests(home.path(), config, "local", overrides);
-        assert_eq!(
-            state
-                .router
-                .routing()
-                .reviewer
-                .as_ref()
-                .and_then(|t| t.model.as_deref()),
-            Some("project-reviewer")
-        );
-    }
-
     /// A session on `local`, whose planner is another model, served by a
     /// scripted `llama-gate` that starts on `parent`.
     #[cfg(unix)]
@@ -1500,16 +1477,6 @@ mod tests {
             assert_eq!(agent.approval, ApprovalMode::ReadOnly);
         }
         handle_approval_command("read-only", &mut agent, &state).unwrap();
-    }
-
-    #[test]
-    fn a_change_to_the_overrides_reaches_what_admission_reads_without_a_publish_step() {
-        let mut session = session_with_reviewer();
-        let state = &mut session.state;
-        state.overrides_mut().set_model("edited-model").unwrap();
-        let shared = state.inputs.lock().unwrap();
-        assert_eq!(shared.overrides, *state.overrides());
-        assert!(shared.overrides.get("model").is_some());
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub use route::{
     Escalated, NotEscalated, StoredChat, ends_grants, enter_plan_mode_for_run, escalate_stored,
     router_for,
 };
-pub use switch::{ApplyTransition, Moved, Switch};
+pub use switch::{ApplyTransition, Moved, NotSwitched, Switch, switch_stored};
 
 use crate::agent::{ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
 use anyhow::{Context, Result};
@@ -287,4 +287,56 @@ pub fn save_record(
     overrides: &ProfileOverrides,
 ) -> Result<()> {
     store.save_session_profile(session, profile_name, &base.endpoint_key(), overrides)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session on profile `local` of `config`, with no project layer and no
+    /// flags, its agent running `overrides` over the profile.
+    fn session_on(config: Config, overrides: ProfileOverrides) -> Session {
+        let stack = Stack::open(&config, &[], Some("local")).unwrap();
+        let running = overrides.apply_to(stack.base()).unwrap();
+        let typed = TypedFlags::for_stack(ProfileOverrides::default(), &stack);
+        Session::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            config,
+            stack,
+            typed,
+            overrides,
+            &running,
+        )
+    }
+
+    #[test]
+    fn the_router_reads_its_roles_from_the_profile_the_stack_resolved() {
+        // What a trusted project's `[routing]` becomes in the resolved stack.
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("routing.reviewer=project-reviewer")
+            .unwrap();
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), Profile::default());
+        let session = session_on(config, overrides);
+        assert_eq!(
+            session
+                .router
+                .routing()
+                .reviewer
+                .as_ref()
+                .and_then(|t| t.model.as_deref()),
+            Some("project-reviewer")
+        );
+    }
+
+    #[test]
+    fn a_change_to_the_overrides_reaches_what_admission_reads_without_a_publish_step() {
+        let mut session = session_on(Config::default(), ProfileOverrides::default());
+        session.overrides_mut().set_model("edited-model").unwrap();
+        let shared = session.inputs.lock().unwrap();
+        assert_eq!(shared.overrides, *session.overrides());
+        assert!(shared.overrides.get("model").is_some());
+    }
 }

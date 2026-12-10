@@ -6,7 +6,7 @@ use super::{
     session::{self, Admitted, ChatProfile, OverrideEdit},
 };
 use crate::agent::undo::UndoManager;
-use crate::session::{NotEscalated, StoredChat, escalate_stored};
+use crate::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -496,20 +496,20 @@ fn apply(
             )?;
             let stack = ChatProfile::open(&config, &gate, Some(&profile))
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            // The profile whole: what was set for the old one does not follow.
-            let mut overrides = ProfileOverrides::default();
-            if let Some(text) = &model {
-                overrides
-                    .set_model(session::model_on(&stack, &profile, text)?)
-                    .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            let model = model
+                .as_deref()
+                .map(|text| session::model_on(&stack, &profile, text))
+                .transpose()?;
+            let flags = options
+                .flags_for(stack.config(), &profile)
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            match switch_stored(store, id, &stack, model, &flags) {
+                Ok(()) => {}
+                Err(NotSwitched::Refused(error)) => {
+                    return Err(ApiError::bad_request(format!("{error:#}")));
+                }
+                Err(NotSwitched::Store(error)) => return Err(error.into()),
             }
-            let running = ChatProfile::effective(options, &stack, &overrides)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            stack
-                .config()
-                .check_run(&profile, &running)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            crate::session::save_record(store, id, &profile, stack.base(), &overrides)?;
             shared.end_grants(id);
             session::view(options, &config, store, &store.session(id)?)?
         }
