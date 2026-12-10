@@ -324,10 +324,10 @@ impl ProfileOverrides {
         ROUTING_KEYS.iter().copied().find(|key| *key == canonical)
     }
     /// Whether a remote client may set `key` for its own chat: the settings
-    /// that drive or tune a model, never one that changes where requests go,
-    /// whose credentials or certificates they carry, or what the host's owner
-    /// capped ([`Scope::Destination`]). A key that names nothing known is not
-    /// settable. `model` is chosen through the model grammar, not here.
+    /// that drive or tune a model, never one that changes where requests go or
+    /// whose credentials or certificates they carry ([`Scope::Destination`]).
+    /// A key that names nothing known is not settable. `model` is chosen
+    /// through the model grammar, not here.
     /// Destination keys are always endpoint-bound; the model keys are bound
     /// too yet settable, so the two answers differ only for them.
     ///
