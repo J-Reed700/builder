@@ -2811,7 +2811,6 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
         "headers.X-Exfil",
         "extra_body.exfil",
         "max_cost_usd",
-        "routing.reviewer",
     ] {
         assert!(
             endpoint_keys
@@ -4350,4 +4349,97 @@ fn committed_fixtures_hold_no_host_paths_or_secrets() {
         checked += 1;
     }
     assert!(checked > 10);
+}
+
+/// A remote chat may route roles to profiles the user configured, for its own
+/// session; the router's admission still refuses what a session could not
+/// start on, and nothing that moves the endpoint is settable.
+#[tokio::test]
+async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_applies() {
+    let host = Host::new(vec![answer("Saved")], ApprovalMode::Ask).await;
+    let (elsewhere, _hits, server) = counting_server().await;
+    add_profile(&host, "cloud", &elsewhere);
+    add_profile(&host, "capped", &elsewhere);
+    let mut config = Config::load(host.home.path()).unwrap();
+    // A cost cap with no price: admission refuses a move to it.
+    config.profiles.get_mut("capped").unwrap().max_cost_usd = Some(1.0);
+    config.save(host.home.path()).unwrap();
+    let id = host.finished_chat().await;
+
+    let view = host.chat_ok(&id, json!({"action":"set_overrides","set":["routing.reviewer=cloud/","routing.escalate_on_stall=true"]})).await;
+    let keys: Vec<_> = view["overrides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(keys.contains(&"routing.reviewer".to_owned()), "{keys:?}");
+    let routing = host.get(&format!("sessions/{id}/routing")).await;
+    let reviewer = &routing["roles"][2];
+    assert_eq!(reviewer["role"], "reviewer");
+    assert_eq!(reviewer["profile"], "cloud");
+    assert!(reviewer["refusal"].is_null());
+    assert_eq!(routing["escalate_on_stall"], true);
+    assert_fixture("routing", &stable(&host, &routing));
+
+    // A target admission refuses, or that names nothing, is reported and not
+    // adopted; so is every key that would move the endpoint.
+    let before = host.stored_overrides(&id);
+    for assignment in [
+        "routing.planner=capped/",
+        "routing.planner=ghost/",
+        "base_url=http://127.0.0.1:1/v1",
+        "headers.X-Exfil=1",
+    ] {
+        let response = host
+            .chat(&id, json!({"action":"set_overrides","set":[assignment]}))
+            .await;
+        assert_eq!(response.status(), 400, "{assignment}");
+        let text = response.text().await.unwrap();
+        let key = assignment.split('=').next().unwrap();
+        assert!(text.contains(key), "{text}");
+        assert_eq!(host.stored_overrides(&id), before, "{assignment}");
+    }
+    // Every spelling the shared key parser accepts is refused the same way.
+    for key in [
+        "routing .planner",
+        "routing. planner",
+        " routing.planner ",
+        "Routing.Planner",
+        "ROUTING . PLANNER",
+    ] {
+        let response = host
+            .chat(
+                &id,
+                json!({"action":"set_overrides","set":[format!("{key}=capped/")]}),
+            )
+            .await;
+        assert_eq!(response.status(), 400, "{key:?}");
+        let text = response.text().await.unwrap();
+        assert!(
+            text.contains("routing.planner") && text.contains("max_cost_usd"),
+            "{text}"
+        );
+        assert_eq!(host.stored_overrides(&id), before, "{key:?}");
+    }
+    let refused = host
+        .chat(
+            &id,
+            json!({"action":"set_overrides","set":["routing.planner=capped/"]}),
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(refused.contains("max_cost_usd"), "{refused}");
+
+    // The role can be cleared again.
+    host.chat_ok(
+        &id,
+        json!({"action":"set_overrides","unset":["routing.reviewer"]}),
+    )
+    .await;
+    let routing = host.get(&format!("sessions/{id}/routing")).await;
+    assert!(routing["roles"][2]["target"].is_null());
+    server.abort();
 }

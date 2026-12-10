@@ -14,8 +14,8 @@ pub use layers::{
 };
 pub use model_settings::{ModelPricing, ModelSettings};
 pub use overrides::{
-    DisplayedKeys, OverrideAction, ProfileOverrides, describe_override, describe_profile_setting,
-    displayed_keys, supported_keys,
+    DisplayedKeys, OverrideAction, ProfileOverrides, ROUTING_KEYS, ROUTING_ROLES,
+    describe_override, describe_profile_setting, displayed_keys, supported_keys,
 };
 pub use pipeline::PipelineSettings;
 pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile, find_preset};
@@ -587,6 +587,16 @@ pub struct RoleRouting {
 }
 
 impl RoleRouting {
+    /// The target of the role named in [`ROUTING_ROLES`].
+    pub fn target(&self, role: &str) -> Option<&RoleTarget> {
+        match role {
+            "planner" => self.planner.as_ref(),
+            "implementer" => self.implementer.as_ref(),
+            "reviewer" => self.reviewer.as_ref(),
+            "small" => self.small.as_ref(),
+            _ => None,
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.planner.is_none()
             && self.implementer.is_none()

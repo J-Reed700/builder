@@ -357,6 +357,17 @@
 <button id="switch-profile" type="button">Switch profile</button>
 <button id="escalate-btn" class="quiet" type="button">Escalate to reviewer</button>
 </div>
+<div id="routing-section">
+<div class="section-label">ROLE ROUTING</div>
+<p>Send a phase of this chat to another configured profile or model. This chat only; the host's config.toml is not changed.</p>
+<div id="routing-roles" class="cards">
+</div>
+<label class="row" for="routing-stall">
+<input id="routing-stall" type="checkbox">
+Escalate to the reviewer when a run stalls</label>
+<p id="routing-status" role="status" hidden>
+</p>
+</div>
 <div class="section-label">SESSION OVERRIDES</div>
 <div id="overrides-list" class="cards">
 </div>

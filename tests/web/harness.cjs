@@ -78,6 +78,7 @@ async function boot(options = {}) {
     if (history) return response({ entries: messages.get(history[1]) || [], next_before: null });
     const detail = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (detail && method === 'GET') return response(details.get(detail[1]));
+    if (/^\/api\/sessions\/[^/]+\/routing$/.test(url.pathname)) return response(structuredClone(options.routing ?? fixture('routing')));
     if (url.pathname === '/api/commands') return response(fixture('commands'));
     if (url.pathname === '/api/folders') return response({ path: '', parent: null, folders: ['src', 'docs'], limited: false });
     throw new Error(`Unexpected ${method} ${url.pathname}`);

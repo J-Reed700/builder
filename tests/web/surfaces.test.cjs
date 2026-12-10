@@ -695,3 +695,98 @@ test('every remote command row has a client handler', () => {
     expect([row.name, keys.has(row.name)]).toEqual([row.name, true]);
   }
 });
+
+describe('role routing in the settings dialog', () => {
+  const open = async () => {
+    await ready(); app.details.get('one').model = 'qwen3'; app.details.get('one').profile = 'local';
+    await app.poll(); route('/api/models', models());
+    app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 9 }]; await app.poll();
+    await app.click('settings-open');
+  };
+  test('renders one dropdown per role from the server targets, and the stall toggle', async () => {
+    await open();
+    const routing = fixture('routing');
+    expect(app.calls.findLast(c => c.path === '/api/sessions/one/routing')).toBeTruthy();
+    expect([...app.get('routing-roles').querySelectorAll('select')].map(s => s.id)).toEqual(routing.roles.map(r => `routing-${r.role}`));
+    const reviewer = app.get('routing-reviewer');
+    expect(reviewer.value).toBe('cloud/');
+    const values = [...reviewer.options].map(o => o.value);
+    expect(values[0]).toBe('');
+    for (const t of routing.targets) { expect(values).toContain(`${t.profile}/`); for (const m of t.models) expect(values).toContain(`${t.profile}/${m}`); }
+    expect(app.get('routing-stall').checked).toBe(routing.escalate_on_stall);
+  });
+  test('each dropdown is labelled by its role', async () => {
+    await open();
+    for (const role of fixture('routing').roles) {
+      const labels = [...app.get(`routing-${role.role}`).labels];
+      expect(labels.map(l => l.textContent)).toEqual([role.role]);
+      expect(labels[0].isConnected).toBe(true);
+    }
+  });
+  test('the roles of the chat that was open are gone while the models load', async () => {
+    await open();
+    expect(app.get('routing-roles').querySelectorAll('select')).toHaveLength(4);
+    await app.click('settings-close');
+    const pending = deferred(); app.override(c => c.path === '/api/models', () => pending.promise);
+    await app.click('settings-open');
+    expect(app.get('routing-roles').querySelectorAll('select')).toHaveLength(0);
+    expect(app.get('routing-stall').disabled).toBe(true);
+    pending.resolve(response(models())); await app.flush();
+    expect(app.get('routing-roles').querySelectorAll('select')).toHaveLength(4);
+    expect(app.get('routing-stall').disabled).toBe(false);
+  });
+  test('choosing, unsetting and toggling send the set_overrides request the host reads', async () => {
+    await open(); route('/api/sessions/one', {}, 200, 'POST');
+    await app.change('routing-planner', 'cloud/qwen3:8b');
+    expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', set: ['routing.planner=cloud/qwen3:8b'] });
+    await app.change('routing-reviewer', '');
+    expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', set: ['routing.reviewer=unset'] });
+    expect(text('routing-status')).toBe('reviewer is unset for this chat.');
+    app.get('routing-stall').checked = false; await app.change('routing-stall', 'x');
+    expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', set: ['routing.escalate_on_stall=false'] });
+  });
+  test('a session change that cannot reload the roles says so beside them and still reports the change', async () => {
+    await open();
+    route('/api/sessions/one', fixture('session'), 200, 'POST');
+    route('/api/sessions/one/routing', { error: 'host is restarting' }, 503);
+    await app.click('overrides-clear');
+    expect(text('settings-status')).toContain('cleared');
+    expect(text('routing-status')).toContain('host is restarting');
+  });
+  test('a target the host refuses is shown inline and the control returns to what is stored', async () => {
+    await open();
+    route('/api/sessions/one', { error: "routing.planner cannot be set: max_cost_usd is set but 'capped' has no pricing" }, 400, 'POST');
+    await app.change('routing-planner', 'capped/');
+    expect(text('routing-status')).toContain('max_cost_usd');
+    expect(app.get('routing-status').getAttribute('data-tone')).toBe('refused');
+    expect(app.get('routing-planner').value).toBe('');
+  });
+  test('a refusal stays on screen when an unrelated setting changes', async () => {
+    await open();
+    route('/api/sessions/one', { error: "routing.planner cannot be set: max_cost_usd is set but 'capped' has no pricing" }, 400, 'POST');
+    await app.change('routing-planner', 'capped/');
+    route('/api/sessions/one', fixture('session'), 200, 'POST');
+    await app.click('overrides-clear');
+    expect(text('routing-status')).toContain('max_cost_usd');
+  });
+  test('when the roles cannot be loaded the stall toggle is off and disabled, not left as clicked', async () => {
+    await ready(); app.details.get('one').model = 'qwen3'; app.details.get('one').profile = 'local';
+    await app.poll(); route('/api/models', models());
+    route('/api/sessions/one/routing', { error: 'host is restarting' }, 503);
+    await app.click('settings-open');
+    expect(text('routing-status')).toContain('host is restarting');
+    expect(app.get('routing-stall').checked).toBe(false);
+    expect(app.get('routing-stall').disabled).toBe(true);
+  });
+  test('without a chat the role section is hidden', async () => {
+    app = await boot(); await app.login(); route('/api/models', models());
+    await app.click('settings-open');
+    expect(app.get('routing-section').hidden).toBe(true);
+  });
+  test('a stored target admission now refuses is shown beside its role', async () => {
+    app = await boot({ routing: { ...fixture('routing'), roles: fixture('routing').roles.map(r => r.role === 'reviewer' ? { ...r, refusal: 'no pricing' } : r) } });
+    await app.login(); await app.open();
+    await app.click('settings-open');
+    expect(text('routing-roles')).toContain('Refused: no pricing');
+  });
+});

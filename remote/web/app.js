@@ -54,7 +54,7 @@ function press(id) {
 }
 const COMMAND_ACTIONS = {
   '/status': () => setInspector(true), '/todo': () => setInspector(true),
-  '/model': () => openSettings(), '/profile': () => openSettings(),
+  '/model': () => openSettings(), '/profile': () => openSettings(), '/routing': () => openSettings(),
   '/plan': () => press('plan-toggle'), '/escalate': () => escalate(),
   '/schedule': () => openSchedules(), '/memory': () => openMemory(),
   '/clear': () => openSession(null), '/retry': () => press('retry'),
@@ -838,6 +838,7 @@ const status = (id, message) => { $(id).textContent = message; $(id).hidden = fa
 async function setOverrides(change, done) {
   await api(`sessions/${selected}`, { action: 'set_overrides', ...change });
   await Promise.all([metadata(), sessions()]); renderSettings(); status('settings-status', done);
+  if ($('settings-dialog').open && selected) await loadRouting(true).catch(e => routingStatus(e.message, true));
 }
 function card(title, tags, actions, text) {
   const node = el('div', 'card'), row = el('div', 'card-row'), head = el('div', 'card-title');
@@ -854,6 +855,55 @@ function renderSettings() {
   const rows = info.overrides.map(o => card(`${o.key} = ${o.value}`, [], [button('Remove', guard(() => setOverrides({ unset: [o.key] }, `Removed ${o.key}.`)), 'quiet')]));
   $('overrides-list').replaceChildren(...(rows.length ? rows : [empty('No overrides: this chat uses its profile as configured.')]));
 }
+// ---- Role routing: each role's target is an override of this chat, set through set_overrides ----
+let routing = null, routingVersion = 0;
+const routingStatus = (message, refused) => { const node = $('routing-status'); node.textContent = message; node.hidden = !message; if (refused) node.setAttribute('data-tone', 'refused'); else node.removeAttribute('data-tone'); };
+function routingOptions(data, current) {
+  const options = [new Option('unset', '')];
+  for (const t of data.targets) {
+    options.push(new Option(`${t.profile}: profile default model`, `${t.profile}/`));
+    for (const m of t.models) options.push(new Option(`${t.profile}/${m}`, `${t.profile}/${m}`));
+  }
+  if (current && !options.some(o => o.value === current)) options.push(new Option(current, current));
+  return options;
+}
+function renderRouting() {
+  // Without a stored answer there is nothing to toggle: never leave a control showing a state the host did not give.
+  $('routing-stall').disabled = !routing;
+  if (!routing) { $('routing-roles').replaceChildren(); $('routing-stall').checked = false; return; }
+  const rows = routing.roles.map(role => {
+    const node = el('div', 'card'), select = el('select'), label = el('label', '', role.role);
+    select.id = `routing-${role.role}`; label.setAttribute('for', select.id);
+    select.append(...routingOptions(routing, role.target)); select.value = role.target ?? '';
+    select.onchange = () => setRole(role, select.value);
+    const head = el('div', 'card-row'), title = el('div', 'card-title');
+    title.append(label);
+    if (role.model) title.append(tag(`${role.profile} · ${role.model}`));
+    head.append(title, select); node.append(head);
+    if (role.refusal) { const why = el('p', 'routing-refusal', `Refused: ${role.refusal}`); why.setAttribute('role', 'alert'); node.append(why); }
+    return node;
+  });
+  $('routing-roles').replaceChildren(...rows);
+  $('routing-stall').checked = routing.escalate_on_stall;
+}
+async function loadRouting(keepStatus) {
+  const version = ++routingVersion;
+  if (!keepStatus) routingStatus('');
+  const data = await api(`sessions/${selected}/routing`);
+  if (version !== routingVersion) return;
+  routing = data; renderRouting();
+}
+// A refusal comes back as an error from the host: show it beside the roles and put the controls back to what is stored.
+async function changeRouting(change, done) {
+  try {
+    await api(`sessions/${selected}`, { action: 'set_overrides', ...change });
+    await Promise.all([metadata(), sessions()]); renderSettings(); await loadRouting(); routingStatus(done, false);
+  } catch (e) { routingStatus(e.message, true); renderRouting(); }
+}
+// An unset role is a setting of this chat (`key=unset`, as `/routing <role> unset` writes it), not a return to config.toml, so what the host then shows is what was chosen.
+const setRole = (role, value) => changeRouting({ set: [`${role.key}=${value || 'unset'}`] }, value ? `${role.role} now goes to ${value}.` : `${role.role} is unset for this chat.`);
+$('routing-stall').onchange = () => changeRouting({ set: [`routing.escalate_on_stall=${$('routing-stall').checked}`] }, `Stall escalation is ${$('routing-stall').checked ? 'on' : 'off'}.`);
+
 async function loadModels() {
   const version = ++modelsVersion;
   const data = await api('models' + (selected ? `?session=${encodeURIComponent(selected)}` : ''));
@@ -868,24 +918,28 @@ async function loadModels() {
   $('models-list').replaceChildren(...(rows.length ? rows : [empty('The profile reports no models.')]));
 }
 async function openSettings() {
+  // The roles on screen belong to the chat that was open before: take them away at once, and make a load still on its way for that chat unwelcome, so nothing of it can be clicked while the models load.
   setDrawer(false); $('settings-status').hidden = true; renderSettings();
+  routingVersion++; routing = null; renderRouting(); $('routing-section').hidden = !selected;
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
   try { await loadModels(); } catch (e) { error(e.message); }
+  if (selected) try { await loadRouting(); } catch (e) { routingStatus(e.message, true); }
 }
+
 async function escalate() {
   if (!selected) { notice('Open a chat to escalate it.'); return; }
   try {
     const result = await api(`sessions/${selected}`, { action: 'escalate' });
     await Promise.all([metadata(), sessions()]);
     notice(`Escalated to ${result.profile} (${result.model})${result.overrides_cleared ? '; this chat\'s overrides were cleared.' : '.'}`);
-    if ($('settings-dialog').open) { renderSettings(); await loadModels(); }
+    if ($('settings-dialog').open) { renderSettings(); await loadModels(); await loadRouting(); }
   } catch (e) { error(e.message); }
 }
 $('settings-open').onclick = () => openSettings();
 $('settings-close').onclick = () => $('settings-dialog').close();
 $('switch-profile').onclick = guard(async () => {
   const result = await api(`sessions/${selected}`, { action: 'switch_profile', profile: $('settings-profile').value });
-  info = result; await Promise.all([metadata(), sessions()]); renderSettings(); await loadModels();
+  info = result; await Promise.all([metadata(), sessions()]); renderSettings(); await loadModels(); await loadRouting();
   status('settings-status', `Switched to ${$('settings-profile').value}. Overrides and approval grants were cleared.`);
 });
 $('escalate-btn').onclick = () => escalate();

@@ -26,6 +26,11 @@
       "usage": "/escalate"
     },
     {
+      "name": "/routing",
+      "summary": "Choose the model or profile for each role (planner, implementer, reviewer, small)",
+      "usage": "/routing [role target|role unset|stall on|off|reset|save]"
+    },
+    {
       "name": "/schedule",
       "summary": "Persistent automations and execution history",
       "usage": "/schedule"
