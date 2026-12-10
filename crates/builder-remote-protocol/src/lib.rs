@@ -216,15 +216,115 @@ mod tests {
             } else {
                 "text/"
             }));
-            for line in body.lines().filter(|line| line.starts_with("import ")) {
-                let from = line.rsplit('\'').nth(1).unwrap();
-                imported.insert(from.trim_start_matches('.').to_owned());
-            }
+            imported.extend(imports(body));
         }
         for (path, ..) in WEB_CLIENT.iter().filter(|(path, ..)| path.ends_with(".js")) {
             assert!(
                 *path == "/app.js" || imported.contains(*path),
                 "{path} is served but nothing imports it"
+            );
+        }
+    }
+
+    /// The modules a script imports, as served paths: the quoted specifier that
+    /// ends each static `import ... from '<path>';` or `import '<path>';`
+    /// statement, whatever its quotes or line breaks.
+    fn imports(body: &str) -> Vec<String> {
+        body.match_indices("import ")
+            .filter(|(at, _)| *at == 0 || body[..*at].ends_with('\n'))
+            .filter_map(|(at, _)| {
+                let statement = body[at..].split(';').next()?;
+                let end = statement.rfind(['\'', '"'])?;
+                let start = statement[..end].rfind(['\'', '"'])?;
+                Some(statement[start + 1..end].trim_start_matches('.').to_owned())
+            })
+            .collect()
+    }
+
+    /// The modules of one import cycle, in order, or `None` when the graph has none.
+    fn cycle(graph: &std::collections::BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
+        fn visit(
+            node: &str,
+            graph: &std::collections::BTreeMap<String, Vec<String>>,
+            path: &mut Vec<String>,
+            done: &mut std::collections::BTreeSet<String>,
+        ) -> Option<Vec<String>> {
+            if let Some(at) = path.iter().position(|seen| seen == node) {
+                let mut found = path[at..].to_vec();
+                found.push(node.to_owned());
+                return Some(found);
+            }
+            if !done.insert(node.to_owned()) {
+                return None;
+            }
+            path.push(node.to_owned());
+            for next in graph.get(node).into_iter().flatten() {
+                if let Some(found) = visit(next, graph, path, done) {
+                    return Some(found);
+                }
+            }
+            path.pop();
+            None
+        }
+        let mut done = std::collections::BTreeSet::new();
+        graph
+            .keys()
+            .find_map(|node| visit(node, graph, &mut Vec::new(), &mut done))
+    }
+
+    #[test]
+    fn imports_read_every_static_form_the_client_uses() {
+        let body = "import { a } from './one.js';\nimport {\n  b,\n  c,\n} from \"./two.js\";\nimport './three.js';\nconst text = 'import x from \"./no.js\"';\n";
+        assert_eq!(imports(body), ["/one.js", "/two.js", "/three.js"]);
+    }
+
+    #[test]
+    fn a_cycle_is_reported_with_its_modules_and_a_tree_is_not() {
+        let graph = |edges: &[(&str, &[&str])]| {
+            edges
+                .iter()
+                .map(|(from, to)| {
+                    (
+                        (*from).to_owned(),
+                        to.iter().map(|name| (*name).to_owned()).collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            cycle(&graph(&[
+                ("/a.js", &["/b.js"]),
+                ("/b.js", &["/c.js"]),
+                ("/c.js", &["/a.js"])
+            ])),
+            Some(vec![
+                "/a.js".into(),
+                "/b.js".into(),
+                "/c.js".into(),
+                "/a.js".into()
+            ])
+        );
+        assert_eq!(
+            cycle(&graph(&[
+                ("/a.js", &["/b.js", "/c.js"]),
+                ("/b.js", &["/c.js"]),
+                ("/c.js", &[])
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_web_client_imports_form_no_cycle() {
+        let graph = WEB_CLIENT
+            .iter()
+            .filter(|(path, ..)| path.ends_with(".js"))
+            .map(|(path, _, body)| ((*path).to_owned(), imports(body)))
+            .collect();
+        if let Some(found) = cycle(&graph) {
+            panic!(
+                "the web client's modules import each other in a cycle: {}",
+                found.join(" -> ")
             );
         }
     }
