@@ -258,6 +258,13 @@ pub const COMMANDS: &[Command] = &[
         "/attach PATH",
         true,
     ),
+    row(
+        "/image",
+        Conversation,
+        "Send a picture (PNG, JPEG, GIF, WebP) to the model; a dragged-in image path is attached too",
+        "/image PATH",
+        false,
+    ),
     row("/exit", Session, "Save and leave", "/exit", false),
 ];
 

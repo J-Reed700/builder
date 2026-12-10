@@ -1098,6 +1098,95 @@ async fn config_commands_add_select_show_and_update_profiles() {
 }
 
 #[tokio::test]
+async fn run_attaches_only_the_images_named_with_image_and_never_those_in_the_text() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        20_480,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.get_mut("local").unwrap().max_output_tokens = 2_000;
+    config.save(home.path()).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(4u32.to_be_bytes());
+    png.extend(3u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    std::fs::write(workspace.path().join("shot.png"), png).unwrap();
+    // A name that looks like a picture but is not one.
+    std::fs::write(workspace.path().join("fake.png"), "text").unwrap();
+    let user_messages = |home: &std::path::Path| {
+        let store = Store::open(home).unwrap();
+        store
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .flat_map(|session| store.messages(&session.id).unwrap())
+            .filter(|m| m.role == Role::User)
+            .collect::<Vec<_>>()
+    };
+
+    // A path in the prompt, which a script or a pipe may have written, is
+    // only text: nothing is read from disk or sent.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--auto", "run", "what is in shot.png?"],
+    )
+    .await;
+    assert_eq!(ok(&output), "Done.\n");
+    let sent = user_messages(home.path());
+    assert_eq!(sent[0].content.as_deref(), Some("what is in shot.png?"));
+    assert!(sent[0].images.is_empty());
+    assert!(!stderr(&output).contains("attached"), "{}", stderr(&output));
+
+    // `--image` attaches it, with the path kept in the text.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--auto", "run", "what is in it?", "--image", "shot.png"],
+    )
+    .await;
+    assert_eq!(ok(&output), "Done.\n");
+    assert!(stderr(&output).contains("shot.png"), "{}", stderr(&output));
+    let sent = user_messages(home.path());
+    let user = sent
+        .iter()
+        .find(|m| !m.images.is_empty())
+        .expect("an attached message");
+    assert_eq!(
+        user.content.as_deref(),
+        Some("what is in it?\nshot.png [image attached]")
+    );
+    assert_eq!(
+        (user.images[0].width, user.images[0].height),
+        (Some(4), Some(3))
+    );
+
+    // An image that cannot be used fails the run and nothing is sent.
+    let before = user_messages(home.path()).len();
+    for bad in ["fake.png", "missing.png"] {
+        let refused = builder(
+            home.path(),
+            workspace.path(),
+            &["--auto", "run", "and this?", "--image", bad],
+        )
+        .await;
+        assert!(!refused.status.success(), "{bad}");
+    }
+    assert!(
+        user_messages(home.path())
+            .iter()
+            .all(|m| m.content.as_deref() != Some("and this?\nfake.png [image attached]")),
+        "the refused prompt was saved"
+    );
+    assert_eq!(user_messages(home.path()).len(), before);
+}
+
+#[tokio::test]
 async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_prompts() {
     let server = serve(
         Tools::Faithful,
