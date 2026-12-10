@@ -198,9 +198,15 @@ pub(crate) async fn prewarm_gate_if_needed(
     }
 }
 
-/// `/effort` is `/set reasoning_effort`: the `/set` arguments for `arg_str`,
-/// or `None` when it only asks what the level does.
-pub(crate) fn effort_as_set(arg_str: &str) -> Result<Option<String>> {
+/// What `/effort` was asked: nothing (show it), a level, or `unset`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EffortRequest {
+    Show,
+    Set(ReasoningEffort),
+    Unset,
+}
+
+pub(crate) fn parse_effort(arg_str: &str) -> Result<EffortRequest> {
     let args = split_args(arg_str)?;
     ensure!(
         args.len() <= 1,
@@ -208,13 +214,38 @@ pub(crate) fn effort_as_set(arg_str: &str) -> Result<Option<String>> {
         effort_levels()
     );
     let Some(arg) = args.first() else {
-        return Ok(None);
+        return Ok(EffortRequest::Show);
     };
     if matches!(arg.to_ascii_lowercase().as_str(), "unset" | "auto") {
-        return Ok(Some("unset reasoning_effort".into()));
+        return Ok(EffortRequest::Unset);
     }
-    let level: ReasoningEffort = arg.parse()?;
-    Ok(Some(format!("reasoning_effort={level}")))
+    Ok(EffortRequest::Set(arg.parse()?))
+}
+
+/// `/effort [level|unset]`: the session's reasoning effort as an override of
+/// its profile, then what the level sends.
+pub(crate) async fn handle_effort_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+) -> Result<()> {
+    let mut candidate = state.overrides().clone();
+    match parse_effort(arg_str)? {
+        EffortRequest::Show => {
+            print_effort(agent);
+            return Ok(());
+        }
+        EffortRequest::Set(level) => candidate.set_reasoning_effort(level),
+        EffortRequest::Unset => {
+            candidate.unset_field("reasoning_effort")?;
+        }
+    }
+    state
+        .apply_override_candidate(candidate, agent, store)
+        .await?;
+    print_effort(agent);
+    Ok(())
 }
 
 fn effort_levels() -> String {
@@ -224,7 +255,7 @@ fn effort_levels() -> String {
 
 /// What the session's reasoning effort sends, in the words of the table the
 /// encoders use.
-pub(crate) fn print_effort(agent: &Agent<Endpoint>) {
+fn print_effort(agent: &Agent<Endpoint>) {
     let effect = match agent.profile.reasoning_effort {
         Some(level) => format!(
             "{level}: {}",
@@ -922,20 +953,17 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
-    fn effort_is_a_set_of_the_reasoning_key() {
-        assert_eq!(effort_as_set("").unwrap(), None);
+    fn effort_requests_parse_to_a_level_unset_or_a_look() {
+        assert_eq!(parse_effort("").unwrap(), EffortRequest::Show);
         assert_eq!(
-            effort_as_set("HIGH").unwrap().as_deref(),
-            Some("reasoning_effort=high")
+            parse_effort("HIGH").unwrap(),
+            EffortRequest::Set(ReasoningEffort::High)
         );
         for clear in ["unset", "auto"] {
-            assert_eq!(
-                effort_as_set(clear).unwrap().as_deref(),
-                Some("unset reasoning_effort")
-            );
+            assert_eq!(parse_effort(clear).unwrap(), EffortRequest::Unset);
         }
-        assert!(effort_as_set("high low").is_err());
-        let error = format!("{:#}", effort_as_set("turbo").unwrap_err());
+        assert!(parse_effort("high low").is_err());
+        let error = format!("{:#}", parse_effort("turbo").unwrap_err());
         assert!(error.contains("xhigh"), "{error}");
     }
 

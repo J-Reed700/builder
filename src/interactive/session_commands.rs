@@ -2606,6 +2606,37 @@ mod tests {
         assert_eq!(agent.approval, ApprovalMode::ReadOnly);
     }
 
+    #[tokio::test]
+    async fn effort_sets_and_unsets_the_override_without_going_through_set_text() {
+        use super::super::overrides::handle_effort_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, ProfileOverrides::default());
+        handle_effort_command("high", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.profile.reasoning_effort,
+            Some(builder_core::config::ReasoningEffort::High)
+        );
+        let (saved, _) = store
+            .session_overrides(&agent.session, state.stack.base())
+            .unwrap();
+        assert!(saved.get("reasoning_effort").is_some());
+        handle_effort_command("unset", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.reasoning_effort, None);
+        assert!(
+            handle_effort_command("turbo", &mut agent, &mut store, &mut state)
+                .await
+                .is_err()
+        );
+    }
+
     /// Rewrite the user's config.toml in `home`, as an editor would.
     fn edit_config(home: &std::path::Path, edit: impl FnOnce(&mut Config)) {
         let mut config = Config::load(home).unwrap();

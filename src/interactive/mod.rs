@@ -18,7 +18,7 @@ use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
     driver::drive_foreground,
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
-    overrides::{effort_as_set, handle_model_command, handle_set_command, print_effort},
+    overrides::{handle_effort_command, handle_model_command, handle_set_command},
     session_commands::{
         SessionState, handle_approval_command, handle_connect_command, handle_escalate_command,
         handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
@@ -288,35 +288,21 @@ pub(crate) async fn run(
                     report(&error);
                 }
             }
-            command
-                if command == "/set"
-                    || command.starts_with("/set ")
-                    || command == "/effort"
-                    || command.starts_with("/effort ") =>
-            {
+            command if command == "/effort" || command.starts_with("/effort ") => {
                 stop_memory_task(&mut memory_task).await;
-                let effort = command.strip_prefix("/effort");
-                let set_arguments = match effort.map(effort_as_set) {
-                    Some(Ok(Some(arguments))) => arguments,
-                    Some(Ok(None)) => {
-                        print_effort(agent);
-                        continue;
-                    }
-                    Some(Err(error)) => {
-                        report(&error);
-                        continue;
-                    }
-                    None => command.strip_prefix("/set").unwrap_or("").to_owned(),
-                };
-                let arg_str = set_arguments.as_str();
+                let arg_str = command.strip_prefix("/effort").unwrap_or("");
+                if let Err(error) = handle_effort_command(arg_str, agent, store, &mut state).await {
+                    report(&error);
+                }
+            }
+            command if command == "/set" || command.starts_with("/set ") => {
+                stop_memory_task(&mut memory_task).await;
+                let arg_str = command.strip_prefix("/set").unwrap_or("");
                 let model_before = agent.profile.model.clone();
                 if let Err(error) = handle_set_command(arg_str, agent, store, &mut state).await {
                     report(&error);
                 } else {
                     state.note_model_choice(&model_before, &agent.profile.model);
-                    if effort.is_some() {
-                        print_effort(agent);
-                    }
                 }
             }
             "/status" => {
