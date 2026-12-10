@@ -20,7 +20,7 @@ use super::{Config, ConfigBaseline, PROJECT_FILES};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// The workspace's own hooks file.
@@ -37,13 +37,66 @@ pub fn gated_files() -> impl Iterator<Item = &'static str> {
 
 /// One `trusted_workspaces` entry. Written as a plain string for a path and as
 /// `{ path, fingerprint }` for a pinned one; both are read either way.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum TrustedWorkspace {
     /// Trust by path: the workspace's files are honored whatever they say.
     Path(PathBuf),
     /// Trust by content: honored only while [`fingerprint`] still matches.
     Pinned { path: PathBuf, fingerprint: String },
+}
+
+/// Read by hand rather than as an untagged enum, so a mistyped entry is an
+/// error that says which entry and what it lacks instead of "data did not
+/// match any variant".
+impl<'de> Deserialize<'de> for TrustedWorkspace {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        struct Entry;
+        impl<'de> Visitor<'de> for Entry {
+            type Value = TrustedWorkspace;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a path string or { path, fingerprint }")
+            }
+
+            fn visit_str<E: Error>(self, path: &str) -> Result<Self::Value, E> {
+                Ok(TrustedWorkspace::Path(path.into()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut path, mut fingerprint) = (None::<PathBuf>, None::<String>);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "path" => path = Some(map.next_value()?),
+                        "fingerprint" => fingerprint = Some(map.next_value()?),
+                        other => {
+                            return Err(A::Error::custom(format!(
+                                "a trusted_workspaces entry has the unknown key `{other}`; \
+                                 it takes `path` and `fingerprint`"
+                            )));
+                        }
+                    }
+                }
+                let Some(path) = path else {
+                    return Err(A::Error::custom(
+                        "a trusted_workspaces entry in table form needs a `path`",
+                    ));
+                };
+                let Some(fingerprint) = fingerprint else {
+                    return Err(A::Error::custom(format!(
+                        "the trusted_workspaces entry for {} is missing `fingerprint`; \
+                         write the path alone to trust it by path, or run `builder trust` \
+                         to pin it",
+                        path.display()
+                    )));
+                };
+                Ok(TrustedWorkspace::Pinned { path, fingerprint })
+            }
+        }
+        deserializer.deserialize_any(Entry)
+    }
 }
 
 impl TrustedWorkspace {
@@ -161,6 +214,416 @@ pub fn untrusted_notice(root: &Path, state: TrustState) -> Option<String> {
             root.display()
         )
     })
+}
+
+/// The most of one gated file that is read. A larger file is refused, not
+/// truncated: the part that was not read could say anything.
+pub(crate) const MAX_GATED_BYTES: u64 = 1024 * 1024;
+
+/// Why a gated path that exists was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A symbolic link, or a path with one in it.
+    Symlink,
+    /// Not a regular file (a directory, a FIFO, a device).
+    NotAFile,
+    /// A parent that should be a directory is not one.
+    ParentNotADirectory,
+    /// Over [`MAX_GATED_BYTES`].
+    TooLarge,
+    /// The OS refused to inspect or read it.
+    Unreadable(ErrorKind),
+    /// It was swapped for another file while it was being read.
+    Changed,
+}
+
+impl Refusal {
+    /// What the fingerprint records: a fixed code per kind, never the
+    /// wording of the message, so rewording one never stales a pin.
+    fn code(self) -> u8 {
+        match self {
+            Self::Symlink => 1,
+            Self::NotAFile => 2,
+            Self::ParentNotADirectory => 3,
+            Self::TooLarge => 4,
+            Self::Unreadable(_) => 5,
+            Self::Changed => 6,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink => f.write_str("is a symbolic link, which is not followed"),
+            Self::NotAFile => f.write_str("is not a regular file"),
+            Self::ParentNotADirectory => f.write_str("is under a path that is not a directory"),
+            Self::TooLarge => f.write_str("is larger than 1 MiB"),
+            Self::Unreadable(kind) => write!(f, "cannot be read ({kind:?})"),
+            Self::Changed => f.write_str("changed while it was being read"),
+        }
+    }
+}
+
+/// What the gate found at one gated path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gated {
+    /// There is nothing at the path.
+    Absent,
+    /// The file's bytes, read once.
+    Bytes(Vec<u8>),
+    /// There is something at the path that is not read (see [`Refusal`]). It
+    /// counts as present for the fingerprint and the notice, and no loader
+    /// honors it.
+    Refused(Refusal),
+}
+
+impl Gated {
+    fn is_present(&self) -> bool {
+        *self != Self::Absent
+    }
+
+    /// The file as text for a loader: `None` when absent, an error naming
+    /// `file` when it was refused or is not UTF-8.
+    pub fn text(&self, file: impl std::fmt::Display) -> Result<Option<&str>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Refused(why) => anyhow::bail!("{file} {why}"),
+            Self::Bytes(bytes) => std::str::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| anyhow::anyhow!("{file} is not valid UTF-8")),
+        }
+    }
+}
+
+/// Read the gated file `relative` under the canonical `root` once, as a
+/// regular file of at most [`MAX_GATED_BYTES`], never through a symbolic link.
+///
+/// On unix every component is opened with `openat` from a directory fd, with
+/// `O_NOFOLLOW` (and `O_DIRECTORY` for a parent), so a component swapped for a
+/// link while this runs is refused instead of followed, and the file is read
+/// only through the fd it was checked on: no path is looked up twice. Elsewhere
+/// the path is checked, opened and read, and then required to canonicalize to
+/// itself, which narrows the race but does not close it.
+#[cfg(unix)]
+fn read_gated(root: &Path, relative: &str) -> Gated {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, open, openat},
+        sys::stat::{Mode, SFlag, fstatat},
+    };
+    use std::os::fd::OwnedFd;
+
+    /// What is at `name` in `dir`, without following it, for naming the
+    /// refusal after an open failed.
+    fn kind_at(dir: &OwnedFd, name: &str) -> Option<SFlag> {
+        let stat = fstatat(dir, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
+        Some(SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT)
+    }
+    let unreadable = |errno: Errno| Refusal::Unreadable(std::io::Error::from(errno).kind());
+
+    let mut dir = match open(
+        root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(errno) => return Gated::Refused(unreadable(errno)),
+    };
+    let parts: Vec<&str> = relative.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        if index + 1 < parts.len() {
+            let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            match openat(&dir, *part, flags, Mode::empty()) {
+                Ok(next) => dir = next,
+                Err(Errno::ENOENT) => return Gated::Absent,
+                Err(errno) => {
+                    return Gated::Refused(match kind_at(&dir, part) {
+                        Some(SFlag::S_IFLNK) => Refusal::Symlink,
+                        Some(SFlag::S_IFDIR) | None => unreadable(errno),
+                        Some(_) => Refusal::ParentNotADirectory,
+                    });
+                }
+            }
+            continue;
+        }
+        // O_NONBLOCK keeps a FIFO from hanging the open; it does nothing to a
+        // regular file.
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let file = match openat(&dir, *part, flags, Mode::empty()) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(Errno::ENOENT) => return Gated::Absent,
+            Err(errno) => {
+                return Gated::Refused(match kind_at(&dir, part) {
+                    Some(SFlag::S_IFLNK) => Refusal::Symlink,
+                    Some(SFlag::S_IFREG) | None => unreadable(errno),
+                    Some(_) => Refusal::NotAFile,
+                });
+            }
+        };
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            return Gated::Refused(Refusal::NotAFile);
+        }
+        let mut bytes = Vec::new();
+        return match (&file).take(MAX_GATED_BYTES + 1).read_to_end(&mut bytes) {
+            Err(error) => Gated::Refused(Refusal::Unreadable(error.kind())),
+            Ok(_) if bytes.len() as u64 > MAX_GATED_BYTES => Gated::Refused(Refusal::TooLarge),
+            Ok(_) => Gated::Bytes(bytes),
+        };
+    }
+    Gated::Absent
+}
+
+#[cfg(not(unix))]
+fn read_gated(root: &Path, relative: &str) -> Gated {
+    let mut path = root.to_owned();
+    let parts: Vec<&str> = relative.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        path.push(part);
+        let last = index + 1 == parts.len();
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Gated::Absent,
+            Err(error) => return Gated::Refused(Refusal::Unreadable(error.kind())),
+            Ok(meta) if meta.file_type().is_symlink() => return Gated::Refused(Refusal::Symlink),
+            Ok(meta) if last && !meta.is_file() => return Gated::Refused(Refusal::NotAFile),
+            Ok(meta) if !last && !meta.is_dir() => {
+                return Gated::Refused(Refusal::ParentNotADirectory);
+            }
+            Ok(_) => {}
+        }
+    }
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_GATED_BYTES + 1).read_to_end(&mut bytes));
+    match read {
+        Err(error) if error.kind() == ErrorKind::NotFound => Gated::Absent,
+        Err(error) => Gated::Refused(Refusal::Unreadable(error.kind())),
+        Ok(_) if bytes.len() as u64 > MAX_GATED_BYTES => Gated::Refused(Refusal::TooLarge),
+        // Best effort: a link swapped in along the way makes the path resolve
+        // somewhere other than where it names.
+        Ok(_) if path.canonicalize().ok().as_deref() != Some(path.as_path()) => {
+            Gated::Refused(Refusal::Changed)
+        }
+        Ok(_) => Gated::Bytes(bytes),
+    }
+}
+
+/// A name that is not a gated file is a bug in the caller, not an absent file:
+/// it would silently honor nothing.
+fn assert_gated(relative: &str) {
+    assert!(
+        gated_files().any(|file| file == relative),
+        "{relative} is not a gated file"
+    );
+}
+
+/// The gated files of one workspace, read once, and what the user's config
+/// says about them. See the module doc.
+#[derive(Debug, Clone)]
+pub struct Gate {
+    root: PathBuf,
+    /// In [`gated_files`] order; empty for [`Self::unread`].
+    files: Vec<(&'static str, Gated)>,
+    fingerprint: String,
+    state: TrustState,
+    /// False for [`Gate::unread`], which can never be trusted or granted.
+    read: bool,
+}
+
+impl Gate {
+    /// Read `root`'s gated files and decide, against `trusted`, whether they
+    /// may be honored. `root` is canonicalized.
+    pub fn read(root: &Path, trusted: &[TrustedWorkspace]) -> Result<Self> {
+        let root = root.canonicalize().context("Workspace does not exist")?;
+        ensure!(root.is_dir(), "Workspace must be a directory");
+        let files: Vec<_> = gated_files()
+            .map(|relative| (relative, read_gated(&root, relative)))
+            .collect();
+        let fingerprint = fingerprint_of(&files);
+        let mut gate = Self {
+            root,
+            files,
+            fingerprint,
+            state: TrustState::Untrusted,
+            read: true,
+        };
+        gate.retrust(trusted);
+        Ok(gate)
+    }
+
+    /// A gate that read nothing and honors nothing, for a workspace whose own
+    /// `.builder` configuration is never wanted, such as a subagent's worktree.
+    /// It has no fingerprint and cannot be granted.
+    pub fn unread(root: &Path) -> Result<Self> {
+        let root = root.canonicalize().context("Workspace does not exist")?;
+        ensure!(root.is_dir(), "Workspace must be a directory");
+        Ok(Self {
+            root,
+            files: Vec::new(),
+            fingerprint: String::new(),
+            state: TrustState::Untrusted,
+            read: false,
+        })
+    }
+
+    /// The canonical workspace root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn state(&self) -> TrustState {
+        self.state
+    }
+
+    /// Whether the gated files may be honored.
+    pub fn is_trusted(&self) -> bool {
+        self.state.is_trusted()
+    }
+
+    /// Decide the state again from the same bytes, against a changed list,
+    /// as after a grant. Nothing is read.
+    pub fn retrust(&mut self, trusted: &[TrustedWorkspace]) {
+        let mut listed = false;
+        self.state = TrustState::Untrusted;
+        if !self.read {
+            return;
+        }
+        for entry in trusted.iter().filter(|entry| entry.names(&self.root)) {
+            match entry {
+                TrustedWorkspace::Path(_) => {
+                    self.state = TrustState::Trusted;
+                    return;
+                }
+                TrustedWorkspace::Pinned { fingerprint, .. } => {
+                    if *fingerprint == self.fingerprint {
+                        self.state = TrustState::Trusted;
+                        return;
+                    }
+                    listed = true;
+                }
+            }
+        }
+        if listed {
+            self.state = TrustState::Changed;
+        }
+    }
+
+    /// SHA-256 over the sorted (relative path, content or absence) pairs of
+    /// the gated files as they were read. A file that is added, removed or
+    /// edited changes it; an absent file and an empty one differ. Computed
+    /// once, from the same bytes the review and the loaders use.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// What was found at gated path `relative`, whether or not it is trusted:
+    /// for the review, which shows what trusting would honor.
+    pub fn file(&self, relative: &str) -> &Gated {
+        assert_gated(relative);
+        const ABSENT: &Gated = &Gated::Absent;
+        self.files
+            .iter()
+            .find(|(file, _)| *file == relative)
+            .map_or(ABSENT, |(_, found)| found)
+    }
+
+    /// `relative` for a loader: what [`Self::file`] found when the workspace
+    /// is trusted, and nothing when it is not.
+    pub fn honored(&self, relative: &str) -> &Gated {
+        assert_gated(relative);
+        const ABSENT: &Gated = &Gated::Absent;
+        if self.is_trusted() {
+            self.file(relative)
+        } else {
+            ABSENT
+        }
+    }
+
+    /// The gated files that are there, in [`gated_files`] order.
+    pub fn present(&self) -> Vec<&'static str> {
+        self.files
+            .iter()
+            .filter(|(_, found)| found.is_present())
+            .map(|(file, _)| *file)
+            .collect()
+    }
+
+    /// One-line notice naming the gated files of a workspace that is not
+    /// trusted that are being ignored, and how to trust it; `None` when there
+    /// are none.
+    pub fn notice(&self) -> Option<String> {
+        let present = self.present();
+        (!present.is_empty() && !self.is_trusted()).then(|| {
+            let why = if self.state == TrustState::Changed {
+                "changed since you trusted it"
+            } else {
+                "untrusted"
+            };
+            let command = match shell_quote(&self.root) {
+                Some(path) => format!("run `builder trust {path}`"),
+                // A path that cannot be quoted faithfully is not printed as a command.
+                None => "run `builder trust` from inside that directory".to_owned(),
+            };
+            format!(
+                "Ignoring {} in this {why} workspace; {command} to honor it.",
+                present.join(" and "),
+            )
+        })
+    }
+}
+
+/// `path` as one shell word in single quotes, so a copied command cannot
+/// run anything the path contains. `None` unless every character is plain
+/// printable ASCII: a path with anything else cannot be shown and quoted
+/// faithfully at once.
+fn shell_quote(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    text.chars()
+        .all(|c| c.is_ascii_graphic() || c == ' ')
+        .then(|| format!("'{}'", text.replace('\'', "'\\''")))
+}
+
+/// Untrusted text for a terminal, injectively: printable ASCII passes, a
+/// backslash is doubled, and every other character (controls, format and
+/// bidi characters, combining marks, look-alike spaces, private-use and
+/// unassigned characters, and every other non-ASCII character, letters
+/// included) is written as `\u{..}`. Nothing in the result can hide, reorder,
+/// overlay or erase anything, and the escapes cannot be forged: a real
+/// backslash is always doubled.
+pub fn escape_untrusted(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            c => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+        }
+    }
+    out
+}
+
+fn fingerprint_of(files: &[(&'static str, Gated)]) -> String {
+    let mut sorted: Vec<&(&str, Gated)> = files.iter().collect();
+    sorted.sort_unstable_by_key(|(relative, _)| *relative);
+    let mut hasher = Sha256::new();
+    for (relative, found) in sorted {
+        hasher.update((relative.len() as u64).to_le_bytes());
+        hasher.update(relative.as_bytes());
+        match found {
+            Gated::Absent => hasher.update([0]),
+            Gated::Bytes(bytes) => {
+                hasher.update([1]);
+                hasher.update(Sha256::digest(bytes));
+            }
+            // Its own tag, so no file content can collide with it, and a fixed
+            // code, so rewording a message cannot stale a pin.
+            Gated::Refused(why) => hasher.update([2, why.code()]),
+        }
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// What [`Config::change_trust`] does to a workspace's entry.
@@ -502,5 +965,300 @@ mod tests {
             !notice.contains("mcp.json") && !notice.contains("hooks.toml"),
             "{notice}"
         );
+    }
+
+    fn gate(root: &Path, trusted: &[TrustedWorkspace]) -> Gate {
+        Gate::read(root, trusted).unwrap()
+    }
+
+    fn state(root: &Path, trusted: &[TrustedWorkspace]) -> TrustState {
+        gate(root, trusted).state()
+    }
+
+    #[test]
+    fn a_gate_holds_the_bytes_it_read_whatever_the_files_say_later() {
+        let dir = workspace_with(&[(HOOKS_FILE, "benign")]);
+        let root = dir.path().canonicalize().unwrap();
+        let read = gate(&root, &[TrustedWorkspace::Path(root.clone())]);
+        let before = read.fingerprint().to_owned();
+        std::fs::write(root.join(HOOKS_FILE), "swapped").unwrap();
+        std::fs::write(root.join(MCP_FILE), "{}").unwrap();
+        assert_eq!(read.honored(HOOKS_FILE), &Gated::Bytes(b"benign".to_vec()));
+        assert_eq!(read.honored(MCP_FILE), &Gated::Absent);
+        assert_eq!(read.fingerprint(), before);
+        assert_eq!(read.present(), [HOOKS_FILE]);
+    }
+
+    #[test]
+    fn an_untrusted_gate_honors_nothing_but_still_shows_what_it_found() {
+        let dir = workspace_with(&[(HOOKS_FILE, "a")]);
+        let read = gate(dir.path(), &[]);
+        assert_eq!(read.honored(HOOKS_FILE), &Gated::Absent);
+        assert_eq!(read.file(HOOKS_FILE), &Gated::Bytes(b"a".to_vec()));
+    }
+
+    /// A thread swaps `.builder` between a real directory and a link to a
+    /// directory outside the workspace while this one reads the gate. A read
+    /// may find the file or not, but it must never return the outside bytes.
+    /// Before the path was opened component by component this accepted them
+    /// about once a second.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_while_reading_is_never_followed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let outside = workspace_with(&[("hooks.toml", "OUTSIDE")]);
+        let dir = workspace_with(&[(HOOKS_FILE, "INSIDE")]);
+        let root = dir.path().canonicalize().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (root, outside, stop) = (root.clone(), outside.path().to_owned(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::rename(root.join(".builder"), root.join(".real"));
+                    let _ = std::os::unix::fs::symlink(&outside, root.join(".builder"));
+                    let _ = std::fs::remove_file(root.join(".builder"));
+                    let _ = std::fs::rename(root.join(".real"), root.join(".builder"));
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let (mut reads, mut escaped) = (0, 0);
+        while started.elapsed() < std::time::Duration::from_millis(1500) {
+            if let Gated::Bytes(bytes) = Gate::read(&root, &[]).unwrap().file(HOOKS_FILE)
+                && bytes != b"INSIDE"
+            {
+                escaped += 1;
+            }
+            reads += 1;
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert_eq!(
+            escaped, 0,
+            "{escaped} of {reads} reads followed the swapped link"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gated_paths_are_never_followed_through_links_nor_read_unbounded() {
+        use std::os::unix::fs::symlink;
+        let outside = workspace_with(&[("secret", "outside the workspace")]);
+        let dir = workspace_with(&[]);
+        std::fs::create_dir(dir.path().join(".builder")).unwrap();
+        symlink(
+            outside.path().join("secret"),
+            dir.path().join(".builder/hooks.toml"),
+        )
+        .unwrap();
+        symlink("/dev/zero", dir.path().join(".builder.toml")).unwrap();
+        let read = gate(dir.path(), &[]);
+        for file in [HOOKS_FILE, ".builder.toml"] {
+            let Gated::Refused(why) = read.file(file) else {
+                panic!("{file} was read: {:?}", read.file(file));
+            };
+            assert_eq!(*why, Refusal::Symlink);
+        }
+        assert!(
+            read.present().contains(&HOOKS_FILE),
+            "a refused file is present"
+        );
+
+        // A linked directory is not followed either.
+        let linked = workspace_with(&[]);
+        symlink(outside.path(), linked.path().join(".builder")).unwrap();
+        std::fs::write(outside.path().join("hooks.toml"), "x").unwrap();
+        assert!(matches!(
+            gate(linked.path(), &[]).file(HOOKS_FILE),
+            Gated::Refused(_)
+        ));
+
+        // A directory where a file belongs and a file over the limit are refused.
+        let heavy = workspace_with(&[]);
+        std::fs::create_dir(heavy.path().join(".builder.toml")).unwrap();
+        std::fs::create_dir(heavy.path().join(".builder")).unwrap();
+        std::fs::write(
+            heavy.path().join(MCP_FILE),
+            vec![b' '; MAX_GATED_BYTES as usize + 1],
+        )
+        .unwrap();
+        let read = gate(heavy.path(), &[]);
+        assert!(matches!(read.file(".builder.toml"), Gated::Refused(_)));
+        assert_eq!(read.file(MCP_FILE), &Gated::Refused(Refusal::TooLarge));
+        // A file at exactly the limit is read.
+        std::fs::write(
+            heavy.path().join(MCP_FILE),
+            vec![b' '; MAX_GATED_BYTES as usize],
+        )
+        .unwrap();
+        assert!(matches!(
+            gate(heavy.path(), &[]).file(MCP_FILE),
+            Gated::Bytes(bytes) if bytes.len() as u64 == MAX_GATED_BYTES
+        ));
+    }
+
+    #[test]
+    fn a_refused_file_changes_the_fingerprint_and_is_never_text_for_a_loader() {
+        let dir = workspace_with(&[]);
+        let empty = fingerprint(dir.path());
+        std::fs::create_dir(dir.path().join(".builder.toml")).unwrap();
+        let read = gate(dir.path(), &[]);
+        assert_ne!(read.fingerprint(), empty);
+        let error = read
+            .file(".builder.toml")
+            .text(".builder.toml")
+            .unwrap_err();
+        assert!(format!("{error}").contains("not a regular file"), "{error}");
+        assert!(Gated::Bytes(vec![0xff]).text("x").is_err());
+        assert_eq!(Gated::Absent.text("x").unwrap(), None);
+    }
+
+    #[test]
+    fn a_refusal_hashes_a_fixed_code_that_no_file_content_can_collide_with() {
+        // A regular file whose bytes spell out the old prose hashed the same
+        // as a refused one; now a refusal has its own tag.
+        let linked = workspace_with(&[]);
+        std::fs::create_dir(linked.path().join(".builder")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/null", linked.path().join(MCP_FILE)).unwrap();
+        #[cfg(unix)]
+        {
+            let lookalike = workspace_with(&[(
+                MCP_FILE,
+                "refused: is a symbolic link, which is not followed",
+            )]);
+            assert_ne!(fingerprint(linked.path()), fingerprint(lookalike.path()));
+        }
+        // The fingerprint depends on the kind, not the wording: two files
+        // refused for the same reason in different places hash alike.
+        let fp = |gated: Gated| fingerprint_of(&[(MCP_FILE, gated)]);
+        assert_eq!(
+            fp(Gated::Refused(Refusal::Unreadable(
+                ErrorKind::PermissionDenied
+            ))),
+            fp(Gated::Refused(Refusal::Unreadable(ErrorKind::TimedOut)))
+        );
+        let kinds = [
+            Refusal::Symlink,
+            Refusal::NotAFile,
+            Refusal::ParentNotADirectory,
+            Refusal::TooLarge,
+            Refusal::Unreadable(ErrorKind::Other),
+            Refusal::Changed,
+        ];
+        for (i, a) in kinds.iter().enumerate() {
+            for b in &kinds[..i] {
+                assert_ne!(fp(Gated::Refused(*a)), fp(Gated::Refused(*b)));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pin_made_before_a_gated_file_became_a_link_goes_stale() {
+        let dir = workspace_with(&[(HOOKS_FILE, "a")]);
+        let root = dir.path().canonicalize().unwrap();
+        let entries = pinned(&root);
+        std::fs::remove_file(root.join(HOOKS_FILE)).unwrap();
+        std::fs::write(root.join("elsewhere"), "a").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join(HOOKS_FILE)).unwrap();
+        assert_eq!(state(&root, &entries), TrustState::Changed);
+    }
+
+    #[test]
+    fn a_parent_that_is_not_a_directory_is_refused_not_absent() {
+        let dir = workspace_with(&[]);
+        std::fs::write(dir.path().join(".builder"), "a file").unwrap();
+        let read = gate(dir.path(), &[]);
+        assert_eq!(
+            read.file(HOOKS_FILE),
+            &Gated::Refused(Refusal::ParentNotADirectory)
+        );
+        assert!(read.notice().is_some());
+    }
+
+    #[test]
+    fn escaping_is_injective_and_leaves_only_printable_ascii() {
+        // A real escape and text that looks like one stay apart.
+        assert_eq!(escape_untrusted("a\u{1b}b"), r"a\u{1b}b");
+        assert_eq!(escape_untrusted(r"a\u{1b}b"), r"a\\u{1b}b");
+        assert_eq!(escape_untrusted(r"C:\users"), r"C:\\users");
+        assert_ne!(
+            escape_untrusted("\\\u{202e}"),
+            escape_untrusted(r"\\u{202e}")
+        );
+        assert_ne!(escape_untrusted("\u{202e}"), escape_untrusted(r"\u{202e}"));
+        // Every scalar value: combining marks, format, bidi, spaces, private
+        // use, unassigned, letters and all.
+        for code in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(code) else {
+                continue;
+            };
+            let shown = escape_untrusted(&c.to_string());
+            assert!(
+                shown.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+                "U+{code:04X} leaves {shown:?}"
+            );
+        }
+        for code in [
+            0x338u32, 0x1D173, 0x13430, 0x1BCA0, 0xFFFC, 0x202E, 0x200B, 0xE000,
+        ] {
+            let c = char::from_u32(code).unwrap().to_string();
+            assert_eq!(escape_untrusted(&c), format!("\\u{{{code:x}}}"));
+        }
+    }
+
+    #[test]
+    fn a_malformed_entry_is_named_instead_of_matching_no_variant() {
+        let base = "default_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
+        for (entry, expected) in [
+            ("{ path = \"/work/b\" }", "/work/b is missing `fingerprint`"),
+            ("{ fingerprint = \"abc\" }", "needs a `path`"),
+            (
+                "{ path = \"/a\", fingerprint = \"x\", extra = 1 }",
+                "unknown key `extra`",
+            ),
+        ] {
+            let source = format!("trusted_workspaces = [{entry}]\n{base}");
+            let error = toml::from_str::<Config>(&source).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected} missing from: {error}");
+            assert!(!error.contains("any variant"), "{error}");
+        }
+        let error = toml::from_str::<Config>(&format!("trusted_workspaces = [5]\n{base}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("path string"), "{error}");
+    }
+
+    #[test]
+    fn the_notices_command_quotes_the_path_so_a_copy_cannot_run_it() {
+        let base = tempfile::tempdir().unwrap();
+        for name in ["x$(touch pwned)", "it's `here` $HOME; rm -rf x", "a b"] {
+            let dir = base.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(".builder.toml"), "").unwrap();
+            let root = dir.canonicalize().unwrap();
+            let notice = gate(&root, &[]).notice().unwrap();
+            let quoted = format!("'{}'", root.display().to_string().replace('\'', "'\\''"));
+            assert!(
+                notice.contains(&format!("`builder trust {quoted}`")),
+                "{notice}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_with_a_line_break_is_not_offered_as_a_command() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("a\nb");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(".builder.toml"), "").unwrap();
+        let notice = gate(&dir, &[]).notice().unwrap();
+        assert!(
+            !notice.contains('\n') && !notice.contains("a\nb"),
+            "{notice}"
+        );
+        assert!(notice.contains("from inside that directory"), "{notice}");
     }
 }
