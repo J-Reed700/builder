@@ -126,3 +126,28 @@ test('history failures can be retried from the visible earlier-messages control'
   await app.click('older'); expect(app.get('error').textContent).toBe('history offline');
   await app.change('archived', 'on'); expect(app.get('error').textContent).toBe('history offline');
 });
+
+test('a message with pictures lists each by name, size and dimensions', async () => {
+  await ready();
+  const user = entry(5, 'user', 'What is this?');
+  user.message.images = [{ name: 'shots/ui.png', media_type: 'image/png', bytes: 2048, hash: 'x', width: 4, height: 3 }];
+  app.messages.get('one').push(user);
+  await app.open();
+  const text = app.get('messages').textContent;
+  expect(text).toContain('shots/ui.png · 2.0 KB · 4×3');
+  expect(text).toContain('What is this?');
+});
+
+test('a picture whose bytes expired shows the marker the server sent instead of its details', async () => {
+  await ready();
+  const user = entry(5, 'user', 'What is this?');
+  user.message.images = [
+    { name: 'gone.png', media_type: 'image/png', bytes: 2048, hash: 'old', width: 4, height: 3 },
+    { name: 'kept.png', media_type: 'image/png', bytes: 1024, hash: 'new' },
+  ];
+  user.image_markers = { old: '[image no longer stored: gone.png]' };
+  app.messages.get('one').push(user);
+  await app.open();
+  const items = [...app.get('messages').querySelectorAll('.message-images li')].map(li => li.textContent);
+  expect(items).toEqual(['[image no longer stored: gone.png]', 'kept.png · 1.0 KB']);
+});

@@ -703,3 +703,142 @@ async fn only_a_failure_another_attempt_could_cure_is_transient_once_attempts_ru
         assert!(error.to_string().contains(&status.to_string()), "{error:#}");
     }
 }
+
+fn with_picture() -> Message {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
+    let mut image = builder_core::image::ImageRef::describe("shot.png", &png).unwrap();
+    image.data = Some(std::sync::Arc::new(png));
+    user("what is this?").with_images(vec![image])
+}
+
+/// What an error looks like on the wire, through each protocol's own parsing.
+#[tokio::test]
+async fn a_server_that_cannot_see_is_told_apart_from_one_that_dislikes_a_picture() {
+    let openai = |message: &str| json!({"error": {"message": message}}).to_string();
+    let anthropic = |message: &str| {
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+            .to_string()
+    };
+    // (api, status, body, a refusal of images?)
+    let cases = [
+        (
+            Api::OpenAi,
+            400,
+            openai("Invalid content type. image_url is only supported by certain models."),
+            true,
+        ),
+        (
+            Api::OpenAi,
+            400,
+            openai("unknown variant `image_url`, expected `text`"),
+            true,
+        ),
+        (
+            Api::OpenAi,
+            400,
+            openai("At most 0 image(s) may be provided in one request."),
+            true,
+        ),
+        (
+            Api::OpenAi,
+            500,
+            openai(
+                "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj",
+            ),
+            true,
+        ),
+        (
+            Api::OpenAi,
+            500,
+            openai("this model is missing data required for image input"),
+            true,
+        ),
+        (
+            Api::OpenAi,
+            501,
+            openai("image input is not supported"),
+            true,
+        ),
+        (
+            Api::OpenAiResponses,
+            400,
+            openai("This model does not support image input"),
+            true,
+        ),
+        (
+            Api::Anthropic,
+            400,
+            anthropic("This model does not support vision"),
+            true,
+        ),
+        // The model sees; this request is too big, or a picture is bad.
+        (Api::Anthropic, 413, anthropic("request_too_large"), false),
+        (
+            Api::Anthropic,
+            400,
+            anthropic("image exceeds 5 MB maximum: 7340032 bytes"),
+            false,
+        ),
+        (
+            Api::OpenAi,
+            400,
+            openai("Too many images in request: at most 20 images may be provided"),
+            false,
+        ),
+        (Api::OpenAi, 413, openai("Request entity too large"), false),
+        (
+            Api::OpenAi,
+            400,
+            openai("ZeroDivisionError: division by zero"),
+            false,
+        ),
+        (
+            Api::OpenAi,
+            400,
+            openai("Invalid revision for model"),
+            false,
+        ),
+    ];
+    for (api, status, body, refused) in cases {
+        let body_text = body.clone();
+        let server = Server::start(move |_| Reply {
+            status,
+            content_type: "application/json",
+            body: body_text.clone(),
+        })
+        .await;
+        let mut profile = profile(api, &server, "/v1", "m", "k");
+        // A 500 is retryable by status: a refusal must not wait out backoff.
+        profile.max_attempts = 3;
+        let endpoint = Endpoint::new(profile).unwrap();
+        let error = endpoint
+            .complete(&[with_picture()], &tools(), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.is::<builder_provider::ImagesRejected>(),
+            refused,
+            "{api:?} {status} {body}: {error}"
+        );
+        if refused || status == 400 || status == 413 {
+            assert_eq!(server.requests().len(), 1, "{status} {body} was retried");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_image_refusal_needs_images_in_the_request() {
+    let server = Server::start(|_| Reply {
+        status: 400,
+        content_type: "application/json",
+        body: json!({"error": {"message": "image input is not supported"}}).to_string(),
+    })
+    .await;
+    let endpoint = Endpoint::new(profile(Api::OpenAi, &server, "/v1", "m", "k")).unwrap();
+    let error = endpoint
+        .complete(&[user("hi")], &tools(), &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(!error.is::<builder_provider::ImagesRejected>());
+}

@@ -466,7 +466,12 @@ function renderMessages() {
       const failed = m.role === 'tool' && /^(NOT RUN:|Error:|Blocked|Failed|exit [1-9])/i.test(content.trim());
       const summary = m.role === 'system' ? 'Workspace instructions' : failed ? 'Tool blocked / error' : `Tool result · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`;
       article.append(fold(entry.seq, 'result', summary, content, failed ? 'result-err' : ''));
-    } else article.append(el('pre', '', m.content || ''));
+    } else {
+      // Pictures sent with a message show by name, size and dimensions, never as bytes;
+      // one whose bytes expired shows the server's marker (the text the model was sent) instead.
+      if (m.images?.length) { const list = el('ul', 'message-images'); list.append(...m.images.map(image => el('li', '', entry.image_markers?.[image.hash] ?? `${image.name} · ${fmtBytes(image.bytes)}${image.width && image.height ? ` · ${image.width}×${image.height}` : ''}`))); article.append(list); }
+      article.append(el('pre', '', m.content || ''));
+    }
     fragment.append(article);
   }
   $('messages').replaceChildren(fragment); $('older').hidden = nextBefore === null || viewLimited;

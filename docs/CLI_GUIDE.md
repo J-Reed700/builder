@@ -69,7 +69,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/routing`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
+Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/routing`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/image PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -78,6 +78,21 @@ Use `/cancel` after pausing to end the pending response without sending another 
 `/undo` and `/rewind` restore files from per-turn checkpoints that Builder records when its file tools edit, write or create a file: edited files return to their content before the turn, files the turn created are deleted, and a warning names any file that was changed outside Builder since. Content found on disk that Builder did not write (an edit of yours, or a file you recreated after the turn deleted it) is first saved under `.builder/backups/` and reported with its backup path; if it cannot be saved, or a file's own pre-turn backup is missing, the undo stops before changing anything. Only file content is restored, not permissions. **Shell commands, files changed by other processes, and other tool side effects are not rolled back**, and `/rewind --keep-files` skips the restore. The original transcript is retained in `/history archived`, and old tool IDs remain reserved. An interrupted tool with an uncertain outcome still stops for inspection—even with `--auto`. When a follow-up discovers that condition, the new message is saved; inspect the workspace and use `/retry` to continue.
 
 `/attach` sends small files (up to 200 lines and 12 KiB of formatted output) through the workspace read tool into the conversation. For larger files, send the path and describe the relevant question so the agent can search and read a targeted range. Project instructions and rules are loaded separately; see [Instructions and rules](#instructions-and-rules).
+
+### Sending images
+
+Pictures go to the model with your message. In the interactive composer, drag an image file into the terminal or type its path and the file is attached: backslash-escaped spaces, quotes, `file://` URLs and `~` all work. Only a path that ends in `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp`, names an existing file and holds an image is attached; anything else, such as a path in prose that is missing or is not an image, stays plain text and never blocks the message. The path stays in the message the model sees (`/tmp/logo.png [image attached]`), so it still knows where the file lives, and the transcript shows one line per attachment with its name, size and dimensions. Relative paths (`./`, `../` or a bare `assets/logo.png`) resolve against the session's workspace.
+
+`/image PATH [message]` attaches explicitly: the file may have any name, is judged by its content, and if it cannot be used the error says why and nothing is sent. `builder run "<prompt>" --image PATH` (repeatable, also on `builder chat "<prompt>"`) does the same for a prompt given on the command line. Text that comes from a script never attaches anything by itself: `run "<prompt>"`, `run -` (stdin) and the first prompt of an interactive launch leave every path in the text alone, so a pipeline cannot upload a local file by naming it.
+
+- Formats are PNG, JPEG, GIF and WebP, recognised by their content, not the extension. Because you chose the path, it may be outside the workspace; the model's own file tools stay inside it.
+- An image may be up to 5 MiB, and one message up to 20 MiB and 20 images. A request sends the newest 20 images (20 MiB); older ones go as `[earlier image omitted: <name>]`.
+- A picture larger than the models use (more than 1568 px on its long side or 1.15 megapixels) is scaled down when you attach it, and the smaller copy is what is stored and sent: a JPEG stays a JPEG (quality 85), a PNG, GIF (first frame) or WebP becomes a PNG, and EXIF orientation is applied. Re-encoding drops the picture's metadata (EXIF, GPS, colour profile). A picture already within those limits is stored byte for byte. A picture over 16384 px on a side or 50 megapixels is refused.
+- Pictures expire. A picture is used when you attach it and when a request carries it. Each time Builder starts (`chat`, `run`, `remote`, the scheduler daemon and so on), pictures unused for `image_retention_days` days (default 30, a top-level setting of your own `config.toml`; 0 keeps them forever) are deleted from the database, and the space is given back: the file shrinks and the write-ahead log is truncated. Only time since last use counts; messages are not scanned. The conversation keeps its reference, so `/rewind` and resume work, but a picture that has expired is sent to the model, and shown in the web transcript, as `[image no longer stored: <name>]`. `builder doctor` prints one line with the picture count, their size and the setting.
+- Image bytes are kept once each in the session database, and the conversation holds only a reference. If a stored picture is missing or fails its checksum it is sent as `[image no longer stored: <name>]` and you are told once. Each image is counted in the context estimate from its pixel size under the model's protocol (Anthropic about width x height / 750, OpenAI tiles of 512 px, Gemini tiles of 768 px).
+- If the model cannot see images, the server refuses the request. Builder then sends it again once with each image replaced by `[image omitted: <name> - this model does not accept images]`, tells you, and keeps sending markers for that model and server for the rest of the session. A refusal about size or the number of images is an ordinary error and does not switch images off. Summaries made by `/compact` carry the markers, never the pictures.
+- `/rewind` and `/undo` name the pictures of every message they go back past, since the restored draft is text.
+- If the model itself calls `read_file` on an image it is told that the file is an image it cannot read as text, and that you can attach it.
 
 ## Instructions and rules
 
@@ -255,6 +270,10 @@ Conversations and tool output are stored in plaintext locally; endpoint keys are
 
 ```toml
 default_profile = "local"
+# Days a picture you attached may go unused before it is deleted from the
+# session database (0 keeps every picture). Your own file only: a project
+# cannot set it. See "Sending images".
+image_retention_days = 30
 
 [profiles.local]
 base_url = "http://localhost:11434/v1"
@@ -350,7 +369,7 @@ allow_network = false                # only false
 
 What a project may do is choosing among your own profiles (every profile it names must exist in your config), setting `[pipeline]` values, adding text to the system prompt with `system_prompt` (up to 16 KiB; a session keeps the prompt it started with, so a change applies to sessions started afterwards, not to resumed ones, and subagents do not receive it), and tightening: `max_cost_usd` lowers your cap (or sets one where you have none), `[permissions]` adds `deny_*` and `ask_*` entries (each entry is checked as yours are: an entry that can never match, such as a blank one, a wildcard or one with a line break, is an error naming the file) and `allow_*` lists keep only the entries your own list also has, `[sandbox]` can switch the sandbox on and the network off. A project alias may not redefine one of yours. When more than one file sets the same thing, the later file wins, except that caps take the lowest and lists accumulate. A project file that is invalid (a forbidden key after a `git pull`, say) stops every command in that workspace; `builder doctor` and `builder models` still run, without the project's settings, and report the file's error (`doctor` then exits nonzero, as it does for any problem it prints; a start-up error that is not the project's, such as an unknown `--profile`, is reported as itself).
 
-Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
+Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `image_retention_days`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
 
 ### Aliases, favorites and per-model settings
 

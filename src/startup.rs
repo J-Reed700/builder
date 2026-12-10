@@ -111,3 +111,21 @@ pub fn resumed_overrides(
     }
     Ok((restored, warnings))
 }
+
+/// Housekeeping every process that holds sessions does once as it starts:
+/// delete the pictures unused for `config.image_retention_days` days and give
+/// their space back. It runs on a store the caller has open; a failure is
+/// reported and never stops the start, since the next start tries again.
+pub fn expire_images(store: &Store, config: &Config) {
+    if let Err(error) = store.expire_images(config.image_retention_days) {
+        eprintln!("Could not remove unused images: {error:#}");
+    }
+}
+
+/// [`expire_images`] for a process that does not otherwise open the store at
+/// start: the scheduler daemon and the remote server.
+pub fn expire_images_in(home: &Path, config: &Config) {
+    if let Ok(store) = Store::open(home) {
+        expire_images(&store, config);
+    }
+}
