@@ -174,9 +174,7 @@ impl Workspace {
             gate.root().display(),
             root.display()
         );
-        let config_dir = config_dir
-            .canonicalize()
-            .unwrap_or_else(|_| config_dir.to_owned());
+        let config_dir = paths::canonicalize_existing_prefix(config_dir);
         let hooks = HookRunner::load_for_workspace(gate.honored(trust::HOOKS_FILE), &config_dir);
         Ok(Self {
             observed: Arc::new(Mutex::new(HashMap::new())),

@@ -72,6 +72,28 @@ impl Workspace {
     }
 }
 
+/// `path` spelled the way [`Workspace::resolve`] spells what is inside the
+/// workspace: its deepest existing ancestor canonicalized (so `/var` reads as
+/// `/private/var` on macOS) with the components that do not exist yet
+/// re-attached. A directory that is not created yet still compares equal to
+/// the paths beneath it once it is.
+pub(super) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return path.to_owned();
+        };
+        missing.push(name);
+        existing = parent;
+    }
+    let mut canonical = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_owned());
+    canonical.extend(missing.into_iter().rev());
+    canonical
+}
+
 /// Resolve a non-existent path inside `root` by walking up to the deepest
 /// existing ancestor (rejecting any dangling symlink along the way),
 /// canonicalizing that ancestor, and re-attaching the remaining normal
