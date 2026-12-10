@@ -253,6 +253,13 @@ impl Shared {
             policy.lock().unwrap().clear_session_grants();
         }
     }
+    /// Drop `session`'s policy when it holds no grant, so a chat that never
+    /// asked for one leaves nothing in the map.
+    fn forget_ungranted(&self, session: &str) {
+        self.policies.lock().unwrap().retain(|id, policy| {
+            id != session || policy.lock().unwrap().session_summary().is_some()
+        });
+    }
     /// Drop `session`'s policy, with its grants, when the chat is archived or
     /// gone, so the map follows the chats that can still run.
     fn forget_grants(&self, session: &str) {
