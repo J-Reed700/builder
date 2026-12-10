@@ -21,6 +21,18 @@ impl Store {
     /// Close pending calls without executing them, and optionally commit a new
     /// instruction in the same transaction. Claimed calls remain uncertain.
     pub fn interrupt_turn(&mut self, id: &str, next: Option<&str>) -> Result<usize> {
+        self.interrupt_turn_with_context(id, next, None)
+    }
+
+    /// [`Self::interrupt_turn`] for a new instruction that comes with request
+    /// context (see [`Self::turn_context`]), committed with it or not at all.
+    /// `context` is meaningful only with `next`.
+    pub fn interrupt_turn_with_context(
+        &mut self,
+        id: &str,
+        next: Option<&str>,
+        context: Option<&str>,
+    ) -> Result<usize> {
         if let Some(prompt) = next {
             ensure!(!prompt.trim().is_empty(), "Prompt is empty");
         }
@@ -28,7 +40,10 @@ impl Store {
         let tx = self.journal_transaction()?;
         let uncertain = close_pending(&tx, id, &messages)?;
         if let Some(prompt) = next {
-            insert_message(&tx, id, &Message::text(Role::User, prompt))?;
+            let seq = insert_message(&tx, id, &Message::text(Role::User, prompt))?;
+            if let Some(context) = context {
+                super::turn_context::save(&tx, id, seq, context)?;
+            }
             tx.execute("DELETE FROM composer_drafts WHERE session_id=?1", [id])?;
         }
         touch(&tx, id)?;
