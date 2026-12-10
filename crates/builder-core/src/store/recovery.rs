@@ -21,7 +21,11 @@ impl Store {
     /// Close pending calls without executing them, and optionally commit a new
     /// instruction in the same transaction. Claimed calls remain uncertain.
     pub fn interrupt_turn(&mut self, id: &str, next: Option<&str>) -> Result<usize> {
-        self.interrupt_turn_with_context(id, next, None)
+        self.interrupt_with(
+            id,
+            next.map(|prompt| Message::text(Role::User, prompt)),
+            None,
+        )
     }
 
     /// [`Self::interrupt_turn`] for a new instruction that comes with request
@@ -33,14 +37,32 @@ impl Store {
         next: Option<&str>,
         context: Option<&str>,
     ) -> Result<usize> {
-        if let Some(prompt) = next {
-            ensure!(!prompt.trim().is_empty(), "Prompt is empty");
+        self.interrupt_with(
+            id,
+            next.map(|prompt| Message::text(Role::User, prompt)),
+            context,
+        )
+    }
+
+    /// [`Self::interrupt_turn_with_context`] with the new instruction as a
+    /// whole user message, so it can carry images.
+    pub fn interrupt_with(
+        &mut self,
+        id: &str,
+        next: Option<Message>,
+        context: Option<&str>,
+    ) -> Result<usize> {
+        if let Some(message) = &next {
+            ensure!(
+                !message.content.as_deref().unwrap_or("").trim().is_empty(),
+                "Prompt is empty"
+            );
         }
         let messages = self.messages(id)?;
         let tx = self.journal_transaction()?;
         let uncertain = close_pending(&tx, id, &messages)?;
-        if let Some(prompt) = next {
-            let seq = insert_message(&tx, id, &Message::text(Role::User, prompt))?;
+        if let Some(message) = next {
+            let seq = insert_message(&tx, id, &message)?;
             if let Some(context) = context {
                 super::turn_context::save(&tx, id, seq, context)?;
             }

@@ -8,6 +8,7 @@ mod events;
 mod execution;
 pub use execution::Approval;
 mod guard;
+mod images;
 pub mod permissions;
 mod progress;
 mod request;
@@ -117,6 +118,8 @@ pub struct Agent<P> {
     /// Per agent, so a note shown in one session, subagent or scheduled run is
     /// still shown in the next.
     pub notes_shown: request_notes::Shown,
+    /// The servers and models that have refused images (see [`images`]).
+    pub image_refusals: images::ImageRefusals,
 }
 
 impl<P> Agent<P> {
@@ -144,6 +147,7 @@ impl<P> Agent<P> {
             max_rounds,
             utility: None,
             notes_shown: Default::default(),
+            image_refusals: Default::default(),
         }
     }
 
@@ -256,8 +260,33 @@ impl<P: Provider> Agent<P> {
         prompt: &str,
         context: Option<&str>,
     ) -> Result<()> {
+        self.submit_with_images_and_context(store, prompt, Vec::new(), context)
+    }
+
+    /// [`Self::submit`] with pictures, already in the store's blob table
+    /// ([`Store::put_image`]).
+    pub fn submit_with_images(
+        &self,
+        store: &mut Store,
+        prompt: &str,
+        images: Vec<builder_core::image::ImageRef>,
+    ) -> Result<()> {
+        self.submit_with_images_and_context(store, prompt, images, None)
+    }
+
+    /// Both: pictures and request context for this turn.
+    pub fn submit_with_images_and_context(
+        &self,
+        store: &mut Store,
+        prompt: &str,
+        images: Vec<builder_core::image::ImageRef>,
+        context: Option<&str>,
+    ) -> Result<()> {
         ensure!(!prompt.trim().is_empty(), "Prompt is empty");
-        let uncertain = store.interrupt_turn_with_context(&self.session, Some(prompt), context)?;
+        builder_core::image::check_total(images.iter().map(|image| image.bytes))
+            .map_err(anyhow::Error::msg)?;
+        let message = Message::text(Role::User, prompt).with_images(images);
+        let uncertain = store.interrupt_with(&self.session, Some(message), context)?;
         ensure!(
             uncertain == 0,
             "Your new message is saved. An interrupted tool has an uncertain outcome; inspect the workspace, then /retry to continue with your new instruction."

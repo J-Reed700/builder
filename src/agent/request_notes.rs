@@ -52,7 +52,7 @@ pub struct Shown(Mutex<HashSet<(String, String, String)>>);
 
 impl Shown {
     /// Whether `note` is new for `key`; remembers it.
-    fn first_time(&self, key: &(String, String), note: &str) -> bool {
+    pub(super) fn first_time(&self, key: &(String, String), note: &str) -> bool {
         self.0.lock().expect("notice set poisoned").insert((
             key.0.clone(),
             key.1.clone(),

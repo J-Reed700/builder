@@ -241,6 +241,18 @@ impl std::fmt::Display for TransientFailure {
 }
 impl std::error::Error for TransientFailure {}
 
+/// The server refused the request because of the images in it: the model
+/// cannot see. Nothing is retried here; the agent sends the request again with
+/// each image replaced by a text marker, and remembers.
+#[derive(Debug)]
+pub struct ImagesRejected(pub String);
+impl std::fmt::Display for ImagesRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ImagesRejected {}
+
 /// A response exhausted its generation budget. Partial output is never usable.
 #[derive(Debug)]
 pub struct OutputLimit;
