@@ -198,6 +198,25 @@ The host's configured `--approval` mode (`read-only`, `ask`, or `trust`) is a ha
 
 The configured proxy identity is required for every browser API request. Browser mutations also require the exact configured gateway Origin. The connector route accepts only the versioned Builder wire protocol, limits messages and request concurrency, and authenticates credentials in constant time. Pairing and device secrets are never placed in gateway logs by Builder.
 
+## Files, attachments, schedules and diagnostics
+
+Every route below sits behind the same token, origin and body-limit layer as the rest of `/api/*`, and `workspace` is always a folder relative to the host root (as `GET /api/folders` returns it; omitted means the root). Errors are `{"error": "..."}`.
+
+**File policy.** One policy serves `GET /api/files`, `GET /api/file` and run attachments. A path is served only when none of its components starts with a dot (so no dotfiles, `.git` or `.builder`), it is not a sensitive path (the list agent file tools use: `.env*`, SSH and cloud credentials, `.docker/config.json`, `.kube/config`, `*.tfvars`, Terraform state, `.vault-token`, `.config/gh/hosts.yml`, `.builder/config.local.toml`, `.builder/hooks.toml`, `.builder/mcp.json`, keys and certificates), and it stays inside the chat's folder and is still visible after symlinks are followed. The opened file handle is checked against the resolved path, so a link swapped in after the check cannot lead outside. Builder's own configuration directory is never served. Secrets in served text are redacted.
+
+- `GET /api/files?workspace=&path=` returns `{"path", "entries": [{"name", "kind": "file"|"dir", "size"}], "truncated"}`, directories first, then by name. It lists nothing the reader would refuse.
+- `GET /api/file?workspace=&path=` returns `{"path", "content", "truncated"}`; content is cut at 64 KiB. A hidden or sensitive path, or a link that leaves the folder, is 403; a missing path 404; a path that is absolute or climbs with `..` 400; a binary file (a NUL byte or invalid UTF-8) 413.
+
+**Attachments.** `POST /api/run` accepts `attachments: ["relative/path", ...]` (at most 16 paths, message operations only), read under the file policy relative to the chat's folder. They total at most 256 KiB; more is 413 and nothing is created, and no file is truncated. The saved user message is the prompt alone. The files go to the model as a context block with every request of that turn, in code fences longer than any run of backticks inside the file, and with no later turn. The transcript, the export and the draft a rewind returns show the prompt only; rewinding the turn drops its files.
+
+**Schedules.** A schedule outlives the browser and runs unattended, so every change is checked against the host's `--approval` ceiling: `read-only` refuses create, pause, resume and delete with 403; `ask` and `trust` allow them. Listing stays open.
+
+- `GET /api/schedules?workspace=` lists the schedules at or below that folder (the host root when omitted), with `cadence`, `prompt`, `profile`, `workspace`, `next_due`, `state` and `last_status`.
+- `POST /api/schedules` takes `{"request_id": "<uuid>", "workspace"?, "cadence", "prompt", "profile"?}`. The cadence uses the grammar of `builder schedule add`, written as one string with a required keyword: `every 30m`, `in 20m`, `at 2026-10-01T09:00:00-05:00`, or `cron 0 9 * * 1-5 [America/Chicago]` (five fields, then an optional IANA timezone, UTC by default). A bare `30m` or bare cron expression is 400. The profile must be configured, support chat, and pass the same check a run does; the schedule is read-only with a 30-minute timeout. A folder holds at most 50 schedules (409 above that). `request_id` is remembered durably: repeating it returns the original schedule with 200, creating nothing, even after a restart or after the schedule was deleted; a new schedule is 201.
+- `POST /api/schedules/{id}` takes `{"action": "pause"|"resume"|"delete"}` and returns the schedule, or `{"deleted": true}`. A schedule outside the host root, or a deleted one, is 404.
+
+**Diagnostics.** `GET /api/diagnostics` returns `{"checks": [{"name", "status": "ok"|"warn"|"fail", "detail"}]}`, built by the function that builds `builder doctor`'s configuration, storage, profile, workspace and extension lines (no model probes). MCP servers appear as `mcp server <name>` with the program name only, never its path or arguments. A configuration or extension file that fails to load is a `fail` check. The endpoint URL and storage path stay on the host.
+
 ## Failure and recovery rules
 
 - The browser and gateway never replay a POST. If the gateway loses the host before receiving its acknowledgement, it returns an explicit uncertain-result error and tells the user to inspect the chat.
