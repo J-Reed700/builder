@@ -1,7 +1,7 @@
 // Memories: project scope, real kinds only.
 import { api } from './api.js';
 import { $, button, card, empty, error, guard, status, tag } from './dom.js';
-import { setDrawer } from './shell.js';
+import { setDrawer } from './drawer.js';
 import { folderOf, workspaceQuery } from './state.js';
 
 let memoriesVersion = 0, memoryTimer;

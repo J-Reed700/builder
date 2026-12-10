@@ -3,10 +3,11 @@ import { api } from './api.js';
 import { $, button, card, el, empty, error, guard, notice, status, tag } from './dom.js';
 import { loadModels } from './models.js';
 import { metadata, sessions } from './sessions.js';
-import { setDrawer } from './shell.js';
+import { setDrawer } from './drawer.js';
 import { app } from './state.js';
 
 let routing = null, routingVersion = 0;
+const useModel = id => setOverrides({ model: id }, `This chat now uses ${id}.`);
 export async function setOverrides(change, done) {
   await api(`sessions/${app.selected}`, { action: 'set_overrides', ...change });
   await Promise.all([metadata(), sessions()]); renderSettings(); status('settings-status', done);
@@ -71,7 +72,7 @@ export async function openSettings() {
   setDrawer(false); $('settings-status').hidden = true; renderSettings();
   routingVersion++; routing = null; renderRouting(); $('routing-section').hidden = !app.selected;
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
-  try { await loadModels(); } catch (e) { error(e.message); }
+  try { await loadModels(useModel); } catch (e) { error(e.message); }
   if (app.selected) try { await loadRouting(); } catch (e) { routingStatus(e.message, true); }
 }
 export async function escalate() {
@@ -80,14 +81,14 @@ export async function escalate() {
     const result = await api(`sessions/${app.selected}`, { action: 'escalate' });
     await Promise.all([metadata(), sessions()]);
     notice(`Escalated to ${result.profile} (${result.model})${result.overrides_cleared ? '; this chat\'s overrides were cleared.' : '.'}`);
-    if ($('settings-dialog').open) { renderSettings(); await loadModels(); await loadRouting(); }
+    if ($('settings-dialog').open) { renderSettings(); await loadModels(useModel); await loadRouting(); }
   } catch (e) { error(e.message); }
 }
 $('settings-open').onclick = () => openSettings();
 $('settings-close').onclick = () => $('settings-dialog').close();
 $('switch-profile').onclick = guard(async () => {
   const result = await api(`sessions/${app.selected}`, { action: 'switch_profile', profile: $('settings-profile').value });
-  app.info = result; await Promise.all([metadata(), sessions()]); renderSettings(); await loadModels(); await loadRouting();
+  app.info = result; await Promise.all([metadata(), sessions()]); renderSettings(); await loadModels(useModel); await loadRouting();
   status('settings-status', `Switched to ${$('settings-profile').value}. Overrides and approval grants were cleared.`);
 });
 $('escalate-btn').onclick = () => escalate();

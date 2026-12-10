@@ -41,6 +41,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/chat.js"),
     ),
     (
+        "/composer.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/composer.js"),
+    ),
+    (
         "/connection.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/connection.js"),
@@ -56,9 +61,19 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/dom.js"),
     ),
     (
+        "/drawer.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/drawer.js"),
+    ),
+    (
         "/files.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/files.js"),
+    ),
+    (
+        "/inspector.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/inspector.js"),
     ),
     (
         "/manage.js",
