@@ -1276,7 +1276,6 @@ mod worktree_child_tests {
 #[cfg(test)]
 mod child_model_tests {
     use super::*;
-    use builder_core::domain::session::SessionRepository;
     use builder_core::store::Store;
     use builder_core::{config::ModelSettings, domain::protocol::Function};
     use std::sync::Mutex;

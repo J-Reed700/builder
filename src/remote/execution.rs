@@ -1171,7 +1171,6 @@ fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::session::SessionRepository;
 
     fn options_with_approval(approval: ApprovalMode) -> RemoteOptions {
         RemoteOptions {

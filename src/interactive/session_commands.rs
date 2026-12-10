@@ -729,7 +729,6 @@ mod tests {
     use builder_core::config::{
         Config, Profile, ProfileOverrides, Stack, TypedFlags, dropped_flags_notice,
     };
-    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         config::{RoleRouting, RoleTarget},
         domain::protocol::{Message, Role},

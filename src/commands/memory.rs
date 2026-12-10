@@ -324,7 +324,6 @@ pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::memory::MemoryRepository;
 
     struct Home {
         _dir: tempfile::TempDir,
