@@ -74,20 +74,30 @@ async fn app(cli: Cli) -> Result<()> {
         commands::config::run(command, &cli, &mut config, &mut baseline, &config_home)?;
         return Ok(());
     }
-    if let Some(Command::Trust { path } | Command::Untrust { path }) = &cli.command {
-        let change = if matches!(cli.command, Some(Command::Trust { .. })) {
-            config::TrustChange::Grant { reviewed: None }
-        } else {
-            config::TrustChange::Revoke
-        };
+    if let Some(Command::Trust { path, yes }) = &cli.command {
         let workspace = path.as_deref().unwrap_or(&cli.workspace);
-        let said = commands::trust::apply(
+        let said = commands::trust::grant(
             &mut config,
             Some(&mut baseline),
             &config_home,
             workspace,
-            change,
+            &mut commands::trust::Prompt {
+                yes: *yes,
+                can_prompt: commands::trust::may_prompt(
+                    io::stdin().is_terminal(),
+                    io::stderr().is_terminal(),
+                ),
+                input: &mut io::stdin().lock(),
+                output: &mut io::stderr(),
+            },
         )?;
+        println!("{}", said.message());
+        return Ok(());
+    }
+    if let Some(Command::Untrust { path }) = &cli.command {
+        let workspace = path.as_deref().unwrap_or(&cli.workspace);
+        let said =
+            commands::trust::revoke(&mut config, Some(&mut baseline), &config_home, workspace)?;
         println!("{said}");
         return Ok(());
     }
@@ -163,13 +173,17 @@ async fn app(cli: Cli) -> Result<()> {
         .map(|s| s.workspace.as_path())
         .unwrap_or(&cli.workspace);
     let interactive = cli.is_interactive();
-    if interactive && io::stdin().is_terminal() {
-        // The one place Builder asks about trust; everything else only reports.
-        commands::trust::offer(&mut config, &mut baseline, &config_home, workspace_dir)?;
+    // The one read of the workspace's gated files for this start: the trust
+    // prompt, the project settings, the hooks and the MCP servers all use it.
+    let mut gate = config::Gate::read(workspace_dir, &config.trusted_workspaces)?;
+    if interactive
+        && commands::trust::may_prompt(io::stdin().is_terminal(), io::stderr().is_terminal())
+    {
+        // The one place Builder asks about trust at start; everything else
+        // only reports. The review goes to stderr, so both ends must be a
+        // terminal or the user would answer a prompt they cannot see.
+        commands::trust::offer(&mut config, &mut baseline, &config_home, &mut gate)?;
     }
-    // The one read of the workspace's gated files for this start: the project
-    // settings, the hooks and the MCP servers all come from it.
-    let gate = config::Gate::read(workspace_dir, &config.trusted_workspaces)?;
     // The user's config decides whether this workspace is trusted; a trusted
     // workspace's project settings join the stack, an untrusted one's are
     // ignored (and `Workspace::notices` says so below).

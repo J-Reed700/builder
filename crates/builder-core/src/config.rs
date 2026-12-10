@@ -18,7 +18,7 @@ pub use overrides::{
 };
 pub use pipeline::PipelineSettings;
 pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile, find_preset};
-pub use trust::{Gate, Gated, Refusal, TrustChange, TrustState, TrustedWorkspace};
+pub use trust::{Gate, Gated, TrustChange, TrustState, TrustedWorkspace};
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
 pub use secret::Secret;

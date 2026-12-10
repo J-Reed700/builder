@@ -98,7 +98,7 @@ deny_shell_prefixes = ["rm"]
 #[test]
 fn an_untrusted_workspace_has_no_project_layer_and_says_what_it_ignored() {
     let env = Env::new();
-    // Even files that would be refused if read are never read.
+    // Even files that would be refused if parsed are never parsed.
     env.project_file(".builder.toml", PROJECT);
     env.project_file(
         ".builder/config.toml",
@@ -459,7 +459,7 @@ fn a_project_cost_cap_needs_pricing_for_the_model_it_runs() {
 fn builder_trust_pins_the_files_and_an_edit_untrusts_them_until_granted_again() {
     let env = Env::new();
     env.project_file(".builder.toml", "[pipeline]\nsubagents = false\n");
-    assert!(env.ok(&["trust"]).starts_with("Trusted "));
+    assert!(env.ok(&["trust", "--yes"]).starts_with("Trusted "));
     assert!(
         env.config_text().contains("fingerprint"),
         "{}",
@@ -478,7 +478,7 @@ fn builder_trust_pins_the_files_and_an_edit_untrusts_them_until_granted_again() 
     assert!(err.contains("changed since you trusted it"), "{err}");
     assert!(err.contains("builder trust"), "{err}");
 
-    env.ok(&["trust"]);
+    env.ok(&["trust", "--yes"]);
     let shown = env.ok(&["config", "show", "--effective"]);
     assert!(shown.contains("pipeline.subagents"), "{shown}");
     assert_eq!(env.config_text().matches("fingerprint").count(), 1);
@@ -497,9 +497,9 @@ fn builder_trust_takes_a_path_and_refuses_one_that_does_not_exist() {
     let env = Env::new();
     let other = tempfile::tempdir().unwrap();
     let path = other.path().to_str().unwrap();
-    assert!(env.ok(&["trust", path]).starts_with("Trusted "));
+    assert!(env.ok(&["trust", path, "--yes"]).starts_with("Trusted "));
     assert!(env.config_text().contains("trusted_workspaces"));
-    let err = env.fails(&["trust", "/definitely/not/a/workspace"]);
+    let err = env.fails(&["trust", "/definitely/not/a/workspace", "--yes"]);
     assert!(err.contains("does not exist"), "{err}");
 }
 
@@ -517,4 +517,38 @@ fn only_an_interactive_start_may_ask_and_without_a_terminal_it_does_not() {
     assert!(err.contains("builder trust"), "{err}");
     assert!(!err.contains("[t]rust"), "{err}");
     assert!(!env.config_text().contains("trusted_workspaces"));
+}
+
+#[test]
+fn builder_trust_without_a_terminal_pins_nothing_it_was_not_shown() {
+    let env = Env::new();
+    env.project_file(".builder/hooks.toml", "# hooks\n");
+    // stdin is not a terminal here: there is no one to review and confirm.
+    let err = env.fails(&["trust"]);
+    assert!(err.contains("--yes"), "{err}");
+    assert!(
+        !env.config_text().contains("trusted_workspaces"),
+        "{}",
+        env.config_text()
+    );
+    // A workspace with nothing gated has nothing to review.
+    let bare = tempfile::tempdir().unwrap();
+    assert!(
+        env.ok(&["trust", bare.path().to_str().unwrap()])
+            .starts_with("Trusted ")
+    );
+}
+
+#[test]
+fn builder_untrust_removes_a_workspace_that_was_deleted() {
+    let env = Env::new();
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("gone");
+    std::fs::create_dir(&path).unwrap();
+    let text = path.to_str().unwrap();
+    env.ok(&["trust", text, "--yes"]);
+    assert!(env.config_text().contains("fingerprint"));
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(env.ok(&["untrust", text]).starts_with("Removed trust"));
+    assert!(!env.config_text().contains("fingerprint"));
 }

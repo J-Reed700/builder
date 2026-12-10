@@ -203,15 +203,27 @@ pub(crate) async fn run(
                 }
             }
             "/trust" => {
-                let said = crate::commands::trust::apply(
+                // The same review and question as `builder trust`.
+                let said = crate::commands::trust::grant(
                     &mut state.config,
                     None,
                     &state.config_home,
                     agent.workspace.root(),
-                    config::TrustChange::Grant { reviewed: None },
+                    &mut crate::commands::trust::Prompt {
+                        yes: false,
+                        can_prompt: crate::commands::trust::may_prompt(
+                            io::stdin().is_terminal(),
+                            io::stderr().is_terminal(),
+                        ),
+                        input: &mut io::stdin().lock(),
+                        output: &mut io::stderr(),
+                    },
                 );
                 match said {
-                    Ok(said) => println!("{said} It applies at the next start."),
+                    Ok(crate::commands::trust::Granted::Declined) => {
+                        println!("{}", crate::commands::trust::Granted::Declined.message())
+                    }
+                    Ok(pinned) => println!("{} It applies at the next start.", pinned.message()),
                     Err(error) => report(&error),
                 }
             }
