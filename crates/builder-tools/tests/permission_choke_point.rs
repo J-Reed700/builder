@@ -140,7 +140,13 @@ async fn a_worktree_child_cannot_run_what_its_parent_refuses() {
         let child = parent.child_at(child_dir.path()).unwrap();
         let command = format!("touch {}", marker.display());
         assert!(child.execute(&shell(&command)).await.is_err());
-        assert!(child.execute_gated(&shell(&command)).await.is_err());
+        assert!(
+            child
+                .execute_recorded(&shell(&command), None)
+                .await
+                .result
+                .is_err()
+        );
         assert!(!marker.exists());
     }
 }
@@ -156,7 +162,13 @@ async fn shell_bg_is_refused_like_shell() {
             command: command.clone(),
         };
         assert!(workspace.execute(&action).await.is_err());
-        assert!(workspace.execute_gated(&action).await.is_err());
+        assert!(
+            workspace
+                .execute_recorded(&action, None)
+                .await
+                .result
+                .is_err()
+        );
     }
     // `deny_tools = ["shell"]` names the tool, not a program.
     let workspace = workspace(
@@ -186,8 +198,9 @@ async fn an_answered_ask_runs_but_a_deny_never_does() {
 
     let asked = workspace(dir.path(), ask("touch"));
     asked
-        .execute_approved(&shell(&command), yes())
+        .execute_recorded(&shell(&command), Some(yes()))
         .await
+        .result
         .unwrap();
     assert!(marker.exists(), "an approved ask did not run");
     std::fs::remove_file(&marker).unwrap();
@@ -195,8 +208,9 @@ async fn an_answered_ask_runs_but_a_deny_never_does() {
     let denied = workspace(dir.path(), deny("touch"));
     assert!(
         denied
-            .execute_approved(&shell(&command), yes())
+            .execute_recorded(&shell(&command), Some(yes()))
             .await
+            .result
             .is_err()
     );
     assert!(!marker.exists(), "approval lifted a deny");
@@ -331,7 +345,13 @@ async fn an_entry_for_shell_covers_shell_bg_at_the_choke_point() {
         },
     ] {
         let workspace = workspace(dir.path(), rules);
-        assert!(workspace.execute_gated(&action).await.is_err());
+        assert!(
+            workspace
+                .execute_recorded(&action, None)
+                .await
+                .result
+                .is_err()
+        );
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!marker.exists(), "a covered background command ran");
