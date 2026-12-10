@@ -2,18 +2,25 @@
 
 mod auth;
 mod catalog;
-// Its callers are the mutating routes the PR #19 port adds; this allow goes
-// with the first of them.
-#[allow(dead_code)]
 mod ceiling;
+mod commands;
 pub mod connection;
+mod diagnostics;
+mod error;
 mod execution;
+mod files;
+mod memory;
+mod schedules;
+mod session;
 
 use self::auth::{authenticate, headers, load_token};
-use crate::agent::ApprovalMode;
+use crate::agent::{
+    ApprovalMode,
+    permissions::{ApprovalChoice, PermissionPolicy},
+};
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
-use builder_core::config::{Config, ProfileOverrides};
+use builder_core::config::{Config, PermissionsConfig, ProfileOverrides};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -81,10 +88,29 @@ enum Phase {
     Failed,
 }
 
+/// What the approval card may offer beyond allowing this one action: exactly
+/// what [`PermissionPolicy`] would remember, in its own words.
+#[derive(Clone, Serialize)]
+struct GrantOffer {
+    label: String,
+}
+
 #[derive(Clone, Serialize)]
 struct ApprovalRequest {
     id: String,
+    tool: String,
     description: String,
+    /// `None` when the policy offers no session grant for this action.
+    grant: Option<GrantOffer>,
+}
+
+/// The latest response's token use and speed, as the model server reported it.
+#[derive(Clone, Default, Serialize)]
+struct SnapshotUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    tok_per_sec: Option<f64>,
 }
 
 #[derive(Default, Serialize)]
@@ -115,9 +141,13 @@ struct Snapshot {
     /// The session's current todo list, refreshed whenever the agent records one.
     todos: Option<builder_core::todo::List>,
     approval: Option<ApprovalRequest>,
+    usage: SnapshotUsage,
     error: Option<String>,
+    /// What answering the pending approval with `scope: "grant"` records.
     #[serde(skip)]
-    reply: Option<mpsc::SyncSender<bool>>,
+    offered: Option<ApprovalChoice>,
+    #[serde(skip)]
+    reply: Option<mpsc::SyncSender<ApprovalChoice>>,
     #[serde(skip)]
     cancel: Option<watch::Sender<bool>>,
 }
@@ -144,12 +174,53 @@ struct Registry {
 
 struct Shared {
     options: RemoteOptions,
+    /// The host's own paths, to keep out of what a browser is shown.
+    paths: error::HostPaths,
     token: String,
     registry: Mutex<Registry>,
+    /// Session approvals, one policy per chat. They are kept in memory only: a
+    /// host restart forgets them. See [`Shared::policy`].
+    policies: Mutex<HashMap<String, Arc<Mutex<PermissionPolicy>>>>,
     starts: Arc<Semaphore>,
     closing: AtomicBool,
     worker: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    /// Memory searches in flight, which may call the embedding endpoint.
+    searches: Arc<Semaphore>,
+}
+
+impl Shared {
+    /// The approvals granted in `session` and the config's allow lists as
+    /// they are now. A chat keeps its policy from one run to the next, so a
+    /// grant lasts for the chat, while the allow lists follow the config that
+    /// each run reads.
+    fn policy(
+        &self,
+        session: &str,
+        permissions: &PermissionsConfig,
+    ) -> Arc<Mutex<PermissionPolicy>> {
+        let policy = self
+            .policies
+            .lock()
+            .unwrap()
+            .entry(session.to_owned())
+            .or_default()
+            .clone();
+        policy.lock().unwrap().reload_config(permissions);
+        policy
+    }
+    /// End every grant of `session`: they were given for the profile it was
+    /// on.
+    fn end_grants(&self, session: &str) {
+        if let Some(policy) = self.policies.lock().unwrap().get(session) {
+            policy.lock().unwrap().clear_session_grants();
+        }
+    }
+    /// Drop `session`'s policy, with its grants, when the chat is archived or
+    /// gone, so the map follows the chats that can still run.
+    fn forget_grants(&self, session: &str) {
+        self.policies.lock().unwrap().remove(session);
+    }
 }
 
 /// Dropping the owner cancels the host worker, including a pending approval.
@@ -190,13 +261,16 @@ impl RemoteControl {
         let token = load_token(&options.home)?;
         Ok(Self {
             shared: Arc::new(Shared {
+                paths: error::HostPaths::of(&options),
                 options,
                 token,
                 registry: Mutex::new(Registry::default()),
+                policies: Mutex::new(HashMap::new()),
                 starts: Arc::new(Semaphore::new(1)),
                 closing: AtomicBool::new(false),
                 worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
                 readers: Arc::new(Semaphore::new(16)),
+                searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
             }),
         })
     }
@@ -212,11 +286,20 @@ impl RemoteControl {
     pub fn router(&self) -> Router {
         let api = Router::new()
             .merge(catalog::router())
+            .merge(commands::router())
             .merge(execution::router())
+            .merge(memory::router())
+            .merge(diagnostics::router())
+            .merge(files::router())
+            .merge(schedules::router())
             .layer(DefaultBodyLimit::max(128 * 1024))
             .route_layer(middleware::from_fn_with_state(
                 self.shared.clone(),
                 authenticate,
+            ))
+            .layer(middleware::from_fn_with_state(
+                self.shared.clone(),
+                error::normalize,
             ));
         Router::new()
             .merge(api)

@@ -178,7 +178,68 @@ The global `--model`, `--base-url`, `--set KEY=VALUE` and `--pipeline KEY=VALUE`
 
 `--profile` also fixes the profile for every chat. The profile list shows the effective model for each profile.
 
-Chats started through the browser run without extensions: they start no MCP servers and load no skills, and the host's `[permissions]` allowlists do not apply; the browser's approval flow and the host's `--approval` ceiling decide.
+Chats started through the browser load skills and MCP servers through the same trust-gated loader as the terminal. A workspace's `.builder/mcp.json` is honored only when the workspace is in the user config's `trusted_workspaces`; otherwise it is ignored, never spawned, and the run's notices say so.
+
+## Chats: runs, settings, approvals and undo
+
+### `/api/run` fields
+
+Besides `request_id`, `session`, `operation`, `profile`, `workspace` and `approval`:
+
+- `model`: a model for the chat, in the grammar of `/model` on the chat's own profile. It is saved as the chat's `model` override. A `<profile>/<model>` that names another profile is a 400; use `switch_profile`.
+- `overrides`: `["key=value", ...]`, saved with the chat. Keys that are refused (below) are a 400 that names the key, and nothing is created or saved.
+- `plan_mode`: plan mode for this run only. Writes and shell execution are blocked, as with `/plan on`. Nothing is stored.
+
+A saved chat runs on its own profile. Sending a different `profile` for it is a 400 that points to `switch_profile`.
+
+### Remote override rule
+
+A remote client may drive and tune the model of its own chat, never choose where requests go. Settings fall into three scopes. The settings that **drive any model** (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) and the settings **tuned for one model** (`temperature` and the other sampling keys, `reasoning_effort`, `context_tokens`, `max_output_tokens`, `stream_usage`, `reasoning_history`) are accepted. **Destination** keys are refused with a 400 naming the key, whichever route carries them: `base_url`, `api`, `api_key_env`, `headers.*`, `env_headers.*`, `extra_body.*`, the `completion` shortcut, `routing.*` and `max_cost_usd`. So are keys that name nothing known. The host's own `--model`, `--base-url` and `--set` flags always win over a chat's overrides.
+
+The profile and overrides of a chat are stored with the chat, written and read under its session lock, so `builder resume` and a host restart see the same state.
+
+### `GET /api/sessions/{id}` and `POST /api/sessions/{id}`
+
+`GET` adds `id`, `title`, `profile`, `model` (the effective model), `overrides` (`[{"key","value"}]`, header values redacted), `archived` and `tip` to the existing fields. `profile_error` appears instead of `model` when the profile no longer resolves.
+
+`POST` takes an `action`. A chat that is running answers every one with 409.
+
+| action | fields | result |
+|---|---|---|
+| `rename`, `archive`, `cancel`, `rewind` | as before | as before |
+| `set_overrides` | `model?`, `set?`, `unset?`, `clear?` (applied in that order) | the `GET` body |
+| `switch_profile` | `profile`, `model?` | the `GET` body. Takes the profile whole: its overrides are cleared and the chat's session grants end. Unknown profile 404, non-chat profile 400. |
+| `escalate` | none | `{"profile","model","overrides_cleared"}`. The router's `/escalate` decision: a move to another endpoint takes the target profile whole and clears overrides and grants (`overrides_cleared: true`); a model swap on the same endpoint keeps both. Nothing to escalate to is a 409 with the router's message. |
+| `undo` | `expected_tip`, `turns` (default 1, at most 100), `restore_files` (default false), `confirm?` | `{"undone","restored","tip"}` |
+
+**What the ceiling gates.** The `--approval` ceiling gates mutation of the workspace, schedules and memories, nothing else. Renaming, archiving, cancelling and rewinding a chat, changing its overrides, `switch_profile` and `escalate` stay available under `read-only`: they touch no workspace file. A profile move can send later chat content to another endpoint, but only one the host's own configuration lists, and a switch still passes the same cost-cap check (`Config::check_run`) a run does. A host that must not do that fixes the endpoint profile with `--profile`. The `ask` confirmation on undo is a guard against a mis-click in the browser, not a boundary: whoever holds the token is the user and may send `confirm: true` at once.
+
+**Overrides.** `model` is chosen only through the `model` field (its `profile/model` grammar is checked); `set: ["model=..."]` is 400. Each `key=value` is at most 4 KiB, a model name at most 256 bytes, and `set` and `unset` together at most 32 per request. Values go through the same validation `/set` uses, so `pipeline.*` budgets and the like keep their ranges. `pipeline.*` is deliberately settable remotely, including the quality gates (`completion_gate`, `verification`, `review`): they describe how the host drives a model, and the token holder is the user.
+
+**Page and token.** The token is stored in the browser's `localStorage` when the user asks to remember it; the page's CSP (`script-src 'self'`) is the defence. The `Host` header is not checked, because the token cannot be read from another origin and a check would break reverse proxies that rewrite it.
+
+### Undo and the host ceiling
+
+| host `--approval` | undo without `restore_files` | undo with `restore_files` |
+|---|---|---|
+| `read-only` | allowed | 403 |
+| `ask` | allowed | 409 `{"error", "needs_confirmation": true, "files": [...]}` until the request is repeated with `confirm: true`; then it restores |
+| `trust` | allowed | restores |
+
+`files` lists only the files a restore would change or delete, compared with what is on disk now. When none would change, `ask` needs no confirmation.
+
+### Approvals
+
+`GET /api/status` shows a pending `approval` as `{"id","tool","description","grant"}` and a `usage` object (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `tok_per_sec`, each possibly `null`).
+
+`grant` is `null` when the policy offers no session grant, and the card must say what it would grant, in the policy's words:
+
+- shell: `` `cargo test` with any arguments `` for a program that can be grouped, or ``exactly `<command>` `` for everything else. Interpreters, shells and wrappers (`python`, `bash`, `env`, `sudo`, `xargs` and the like), commands with a leading flag or a code-running subcommand, and compound commands are never offered a prefix. A compound command is offered no grant at all.
+- any other tool: ``every `write_file` call at write risk``.
+
+`POST /api/approval` takes `{"run_id","approval_id","allow","scope"}`. `scope` is `once` (the default) or `grant`. `grant` is a 400 unless the pending approval offered one, and `allow: false` ignores `scope`.
+
+Session grants are kept in the host's memory only, one policy per chat, and do not survive a host restart. They end when the chat switches profile, when an escalate crosses to another endpoint, when the chat is archived or deleted, and when a run moves to another endpoint. They last across runs of the same chat otherwise. `[permissions]` allow lists and asks apply as in the terminal, and `read-only` is never overridden by a grant.
 
 ## Direct local mode
 
@@ -197,6 +258,25 @@ The web interface manages saved chats, folders below the workspace root, profile
 The host's configured `--approval` mode (`read-only`, `ask`, or `trust`) is a hard ceiling that no browser or API request can raise. Each run may keep the host's mode or tighten it (for example, `trust → ask → read-only`), while attempts to escalate (such as requesting `trust` from a host started with `--approval ask`) are rejected with HTTP 403, and a mode that does not exist (anything other than `ask`, `read-only` or `trust`) with HTTP 400. Gateway ownership authenticates access; it is not an operating-system sandbox. Tool processes use the account running Builder.
 
 The configured proxy identity is required for every browser API request. Browser mutations also require the exact configured gateway Origin. The connector route accepts only the versioned Builder wire protocol, limits messages and request concurrency, and authenticates credentials in constant time. Pairing and device secrets are never placed in gateway logs by Builder.
+
+## Files, attachments, schedules and diagnostics
+
+Every route below sits behind the same token, origin and body-limit layer as the rest of `/api/*`, and `workspace` is always a folder relative to the host root (as `GET /api/folders` returns it; omitted means the root). Every error, including a malformed body, a wrong content type, an oversized body or an unknown query field, is `{"error": "..."}`. A chat that is missing, malformed or outside the root is 404 on every route. Paths in errors are relative to the folder, or `~` for the host's home, never absolute.
+
+**File policy.** One policy serves `GET /api/files`, `GET /api/file` and run attachments. A path is served only when none of its components starts with a dot (so no dotfiles, `.git` or `.builder`), it is not a sensitive path (the list agent file tools use: `.env*`, SSH and cloud credentials, `.docker/config.json`, `.kube/config`, `*.tfvars`, Terraform state, `.vault-token`, `.config/gh/hosts.yml`, `.builder/config.local.toml`, `.builder/hooks.toml`, `.builder/mcp.json`, keys and certificates), and it stays inside the chat's folder and is still visible after symlinks are followed. The opened file handle is checked against the resolved path, so a link swapped in after the check cannot lead outside. Builder's own configuration directory is never served. Files that `.gitignore`, `.ignore` or the global git excludes list are neither listed nor read, a regular file with more than one hard link is refused (a second name may point outside the folder), and a FIFO, socket or device is refused without being opened. A NUL byte or other malformed path is 400. Redaction is a pattern match on common secret shapes, not a secret scanner: do not expose a folder that holds secrets in files these rules do not cover.
+
+- `GET /api/files?workspace=&path=` returns `{"path", "entries": [{"name", "kind": "file"|"dir", "size"}], "truncated"}`, directories first, then by name. It lists nothing the reader would refuse.
+- `GET /api/file?workspace=&path=` returns `{"path", "content", "truncated"}`; content is cut at 64 KiB. A hidden or sensitive path, or a link that leaves the folder, is 403; a missing path 404; a path that is absolute or climbs with `..` 400; a binary file (a NUL byte or invalid UTF-8) 413.
+
+**Attachments.** `POST /api/run` accepts `attachments: ["relative/path", ...]` (at most 16 paths, message operations only), read under the file policy relative to the chat's folder. They total at most 256 KiB, counted as raw bytes read before redaction (a redacted file can only grow, so it cannot get past the cap); more is 413 and nothing is created, and no file is truncated. The saved user message is the prompt alone. The files go to the model as a context block with every request of that turn, in code fences longer than any run of backticks inside the file, and with no later turn. The transcript, the export and the draft a rewind returns show the prompt only; rewinding the turn drops its files.
+
+**Schedules.** A schedule outlives the browser and runs unattended, so every change is checked against the host's `--approval` ceiling: `read-only` refuses create, pause, resume and delete with 403; `ask` and `trust` allow them. A schedule runs with its own `access`, which every schedule body shows: resuming one whose `access` is `trust` is 403 unless the host itself is `trust`. Listing stays open.
+
+- `GET /api/schedules?workspace=` lists the schedules at or below that folder (the host root when omitted), with `cadence`, `prompt`, `profile`, `workspace`, `next_due`, `state` and `last_status`.
+- `POST /api/schedules` takes `{"request_id": "<uuid>", "workspace"?, "cadence", "prompt", "profile"?}`. The cadence uses the grammar of `builder schedule add`, written as one string with a required keyword: `every 30m`, `in 20m`, `at 2026-10-01T09:00:00-05:00`, or `cron 0 9 * * 1-5 [America/Chicago]` (five fields, then an optional IANA timezone, UTC by default). A bare `30m` or bare cron expression is 400. The profile must be configured, support chat, and pass the same check a run does; the schedule is read-only with a 30-minute timeout. A folder holds at most 50 schedules and the host at most 200 in all (409 above either; the one-minute floor on a cadence stays, so cost is bounded by the total). A `request_id` repeated with a different cadence, prompt, folder or profile is 409 rather than answering with the first body. `request_id` is remembered durably: repeating it returns the original schedule with 200, creating nothing, even after a restart or after the schedule was deleted; a new schedule is 201.
+- `POST /api/schedules/{id}` takes `{"action": "pause"|"resume"|"delete"}` and returns the schedule, or `{"deleted": true}`. A schedule outside the host root, or a deleted one, is 404.
+
+**Diagnostics.** `GET /api/diagnostics` returns `{"checks": [{"name", "status": "ok"|"warn"|"fail", "detail"}]}`, built by the function that builds `builder doctor`'s configuration, storage, profile, workspace and extension lines (no model probes). MCP servers appear as `mcp server <name>` with the program name only, never its path or arguments. A configuration or extension file that fails to load is a `fail` check. The endpoint URL and storage path stay on the host, and the host's home and configuration paths appear as `~`.
 
 ## Failure and recovery rules
 
@@ -235,3 +315,18 @@ Stopping the gateway container does not delete its named volume. `docker compose
 | `/api/*` | Authenticated, bounded relay to the connected host's existing remote API. |
 
 The direct host API retains its existing routes and response contracts. A successful `POST /api/run` returns 202 after the host accepts it. Transport errors are never an idempotency guarantee.
+
+## Memory
+
+Remote memory is project scope only. `GET /api/memories?workspace=<folder>&query=<text>` lists the active notes for that folder (omitted means the host root; the folder must be inside it). With `query` it runs the same search as `builder memory search`.
+
+```json
+{"memories": [{"key": "...", "kind": "finding", "text": "...", "pinned": false,
+  "evidence": "file", "confidence": 0.4, "created_at": "RFC3339"}]}
+```
+
+A plain listing marks `stale` with the same check a search uses. `kind` is `finding` or `preference`; `evidence` is the strongest stored evidence kind (`file`, `command`, `user`) or `null`; `confidence` is the decayed value consolidation prunes by.
+
+`POST /api/memories` takes `{"workspace"?: "...", "action": "pin" | "unpin" | "forget", "key": "..."}` or `{"action": "consolidate"}`. Pin, unpin and forget return `{"key": "...", "done": true}`; consolidate returns `{"report": {"scanned", "merged_duplicates", "pruned_stale", "pruned_capacity", "preserved_pins"}}`. An unknown key is 404, bad input 400. Every change is a `Mutation::Memory` under the host's `--approval` ceiling: a `read-only` host answers 403.
+
+`@user` preferences are never listed, changed or forgotten remotely (a key that exists only as a preference is a 404), and there is no remember action: project notes are written by the agent with evidence, and a client cannot plant a preference that would follow the user into other workspaces.

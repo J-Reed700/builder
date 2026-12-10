@@ -1,0 +1,5 @@
+{
+  "profile": "cloud",
+  "model": "qwen3:8b",
+  "overrides_cleared": true
+}

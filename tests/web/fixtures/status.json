@@ -1,0 +1,76 @@
+{
+  "workspace": "<workspace>",
+  "root": "<workspace>",
+  "approval_mode": "ask",
+  "approval_ceiling": "ask",
+  "approval_locked": false,
+  "state": {
+    "phase": "awaiting_approval",
+    "task_outcome": null,
+    "approval_mode": "ask",
+    "operation": "message",
+    "compacting": false,
+    "run_id": "<id-1>",
+    "session": "<id-2>",
+    "preview": "",
+    "preview_limited": false,
+    "thinking": "",
+    "transcript_version": 5,
+    "notices": [
+      "Model connected",
+      "Running shell"
+    ],
+    "todos": null,
+    "approval": {
+      "id": "<id-3>",
+      "tool": "shell",
+      "description": "shell · cargo test --workspace",
+      "grant": {
+        "label": "`cargo test` with any arguments"
+      }
+    },
+    "usage": {
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "cached_tokens": null,
+      "tok_per_sec": null
+    },
+    "error": null
+  },
+  "states": [
+    {
+      "phase": "awaiting_approval",
+      "task_outcome": null,
+      "approval_mode": "ask",
+      "operation": "message",
+      "compacting": false,
+      "run_id": "<id-1>",
+      "session": "<id-2>",
+      "preview": "",
+      "preview_limited": false,
+      "thinking": "",
+      "transcript_version": 5,
+      "notices": [
+        "Model connected",
+        "Running shell"
+      ],
+      "todos": null,
+      "approval": {
+        "id": "<id-3>",
+        "tool": "shell",
+        "description": "shell · cargo test --workspace",
+        "grant": {
+          "label": "`cargo test` with any arguments"
+        }
+      },
+      "usage": {
+        "prompt_tokens": null,
+        "completion_tokens": null,
+        "cached_tokens": null,
+        "tok_per_sec": null
+      },
+      "error": null
+    }
+  ],
+  "max_concurrent_runs": 4
+}

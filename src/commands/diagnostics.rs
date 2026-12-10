@@ -97,50 +97,31 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let (profile_name, profile) = (stack.name(), &resolved.profile);
     if doctor {
-        match references {
-            Some(error) => println!(
-                "✗ configuration references: {}",
-                ui::safe(&format!("{error:#}"))
-            ),
-            None => println!("✓ configuration valid"),
-        }
-        println!(
-            "✓ durable storage: {}\n✓ profile: {}\n  endpoint: {}",
-            home.display(),
-            ui::safe(profile_name),
-            profile.base_url
-        );
-        println!("  credential: {}", ui::safe(&credential_source(profile)));
-        super::config::print_effective(stack, resolved)?;
         let workspace = Workspace::open(
             gate.root(),
             gate,
             config_home,
             WorkspacePolicy::of(stack.config()),
         )?;
-        for notice in workspace.notices() {
-            println!("! {}", ui::safe(&notice));
+        let checks = builder::doctor::static_checks(builder::doctor::StaticChecks {
+            references,
+            home,
+            profile_name,
+            endpoint: &profile.base_url,
+            workspace: &workspace,
+            config_home,
+        })
+        .await;
+        for check in &checks {
+            println!("{}", check.terminal);
+            // The effective settings belong right under the profile.
+            if check.name == "endpoint" {
+                println!("  credential: {}", ui::safe(&credential_source(profile)));
+                super::config::print_effective(stack, resolved)?;
+            }
         }
         for warning in bare_trust_warnings(&stack.config().trusted_workspaces) {
             println!("! {}", ui::safe(&warning));
-        }
-        match builder::mcp_bridge::ExtensionRuntime::load(
-            Some(config_home),
-            workspace.root(),
-            workspace.honored_mcp(),
-        ) {
-            Ok(extensions) => {
-                let status = extensions.list_status().await;
-                if !status.is_empty() {
-                    println!("✓ extensions:\n{}", ui::safe(&status.render()));
-                }
-            }
-            Err(error) => {
-                println!(
-                    "! extensions configuration error: {}",
-                    ui::safe(&format!("{error:#}"))
-                );
-            }
         }
     }
     let (models_result, gate) = tokio::join!(provider.models(), provider.gate_status());

@@ -146,7 +146,7 @@ test.each([true, false])('approval %s carries the exact run and approval identif
   await phase('awaiting_approval', { approval: { id: 'approval-one', description: 'write result.txt' } });
   app.override(c => c.path === '/api/approval', () => { app.state.states[0].approval = null; return response({}); });
   await app.click(allow ? 'allow' : 'deny');
-  expect(app.posts('/api/approval')[0].body).toEqual({ run_id: 'run-one', approval_id: 'approval-one', allow });
+  expect(app.posts('/api/approval')[0].body).toEqual({ run_id: 'run-one', approval_id: 'approval-one', allow, ...(allow ? { scope: 'once' } : {}) });
   expect(app.get('approval').hidden).toBe(true);
   expect(app.get('allow').disabled).toBe(false);
   await app.click('allow'); expect(app.posts('/api/approval')).toHaveLength(1);

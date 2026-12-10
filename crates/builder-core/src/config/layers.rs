@@ -205,6 +205,14 @@ impl SessionInputs {
         )
     }
 
+    /// What the shared inputs hold now.
+    pub fn read(shared: &Mutex<Self>) -> Self {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Inputs a session keeps up to date.
     pub fn shared(overrides: &ProfileOverrides, flags: TypedFlags) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
@@ -660,21 +668,103 @@ impl Stack {
     pub fn admission(&self, user: Config, inputs: Arc<Mutex<SessionInputs>>) -> Admission {
         let stack = self.clone();
         Admission::new(move |name, profile, same_endpoint| {
-            let inputs = inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            // On the endpoint the agent is on, the session's overrides and all
-            // its flags stay; anywhere else the move is derived like any
-            // switch to another endpoint ([`Self::switched_to`]).
-            let kept = same_endpoint.then_some(&inputs.overrides);
-            let switched =
-                stack.switched_to(&user, name, Some(&profile.model), &inputs.flags, kept)?;
-            switched
-                .stack
-                .config()
-                .check_run(name, &switched.resolved.profile)
+            stack
+                .target_profile(
+                    &user,
+                    name,
+                    &profile.model,
+                    same_endpoint,
+                    &SessionInputs::read(&inputs),
+                )
+                .map(|_| ())
         })
+    }
+
+    /// The profile a session on this stack runs when it moves to profile
+    /// `name` on `model`, and the one place a cost cap reaches it. On the
+    /// endpoint the agent is on, the session's overrides and all its flags
+    /// stay; anywhere else the move is derived like any switch to another
+    /// endpoint ([`Self::switched_to`]), so the project's cap applies and the
+    /// session's own does not follow. A target a session would refuse to start
+    /// on ([`Config::check_run`]) is an error. The router's admission, the
+    /// utility target and the extraction target all go through here.
+    ///
+    /// # Errors
+    /// The target cannot be derived, or a session could not start on it.
+    pub fn target_profile(
+        &self,
+        user: &Config,
+        name: &str,
+        model: &str,
+        same_endpoint: bool,
+        inputs: &SessionInputs,
+    ) -> Result<Profile> {
+        let kept = same_endpoint.then_some(&inputs.overrides);
+        let switched = self.switched_to(user, name, Some(model), &inputs.flags, kept)?;
+        switched
+            .stack
+            .config()
+            .check_run(name, &switched.resolved.profile)?;
+        Ok(switched.resolved.profile)
+    }
+
+    /// The profile utility calls (compaction, the user-memory handoff) run on
+    /// for a session whose profile is this stack's and runs as `running`: what
+    /// `running.routing.small` resolves to, or `None` when it is unset. A
+    /// target on the session's own profile is the running profile with
+    /// another model; any other is derived by [`Self::target_profile`], so its
+    /// cost cap is the one a role switch to it would run under.
+    ///
+    /// # Errors
+    /// The target does not resolve, or a session could not start on it.
+    pub fn utility_target(
+        &self,
+        user: &Config,
+        running: &Profile,
+        inputs: &SessionInputs,
+    ) -> Result<Option<Profile>> {
+        let Some(target) = &running.routing.small else {
+            return Ok(None);
+        };
+        let derive = || {
+            let (name, profile) = target.resolve(&self.name, running, &user.profiles)?;
+            if name == self.name {
+                user.check_run(&name, &profile)?;
+                Ok(profile)
+            } else {
+                self.target_profile(user, &name, &profile.model, false, inputs)
+            }
+        };
+        derive().map(Some).context("routing.small")
+    }
+
+    /// The profile `memory.extraction_profile` names, derived by
+    /// [`Self::target_profile`] like a role target, or `None` when the setting
+    /// is unset.
+    ///
+    /// # Errors
+    /// The profile does not exist, or a session could not start on it.
+    pub fn extraction_target(
+        &self,
+        user: &Config,
+        inputs: &SessionInputs,
+    ) -> Result<Option<Profile>> {
+        let Some(name) = user
+            .memory
+            .extraction_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(None);
+        };
+        let stored = user
+            .profiles
+            .get(name)
+            .with_context(|| format!("Unknown memory.extraction_profile '{name}'"))?;
+        self.target_profile(user, name, &stored.model, name == self.name, inputs)
+            .map(Some)
+            .context("memory.extraction_profile")
     }
 
     /// Where an alias in [`Self::config`] came from, for the notice that says
@@ -1460,6 +1550,72 @@ fast = "local/small"
             .admission(user(), none)
             .check("cloud", &cloud, false)
             .unwrap();
+    }
+
+    #[test]
+    fn utility_and_extraction_targets_run_under_the_cap_a_role_switch_would() {
+        let mut config = user();
+        config.profiles.get_mut("local").unwrap().routing.small = Some(RoleTarget {
+            profile: Some("cheap".into()),
+            model: None,
+        });
+        config.profiles.insert(
+            "cheap".into(),
+            Profile {
+                base_url: "https://cheap.example.test/v1".into(),
+                model: "cheap-model".into(),
+                pricing: Some(ModelPricing::default()),
+                ..Profile::default()
+            },
+        );
+        config.memory.extraction_profile = Some("cheap".into());
+        let stack = Stack::open(
+            &config,
+            &[file(".builder.toml", "max_cost_usd = 2.0")],
+            None,
+        )
+        .unwrap();
+        let running = resolve(&stack).profile;
+        let none = SessionInputs::default();
+
+        // The project's cap follows the call to the other profile, as it
+        // follows a role switch to it.
+        let small = stack.utility_target(&config, &running, &none).unwrap();
+        assert_eq!(small.unwrap().max_cost_usd, Some(2.0));
+        let extraction = stack.extraction_target(&config, &none).unwrap();
+        assert_eq!(extraction.unwrap().max_cost_usd, Some(2.0));
+
+        // A target with no price cannot be held to the cap, so it is refused.
+        config.profiles.get_mut("cheap").unwrap().pricing = None;
+        let error = stack.utility_target(&config, &running, &none).unwrap_err();
+        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+        let error = stack.extraction_target(&config, &none).unwrap_err();
+        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+
+        // Another model on the session's own profile keeps the session's cap.
+        let mut overrides = ProfileOverrides::default();
+        overrides.parse_and_apply("max_cost_usd=1").unwrap();
+        let session = stack
+            .resolve(overrides, &ProfileOverrides::default())
+            .unwrap();
+        let mut running = session.profile;
+        running.routing.small = Some(RoleTarget {
+            profile: None,
+            model: Some("tiny".into()),
+        });
+        running.models.insert(
+            "tiny".into(),
+            ModelSettings {
+                pricing: Some(ModelPricing::default()),
+                ..ModelSettings::default()
+            },
+        );
+        let small = stack.utility_target(&config, &running, &none).unwrap();
+        let small = small.unwrap();
+        assert_eq!(
+            (small.model.as_str(), small.max_cost_usd),
+            ("tiny", Some(1.0))
+        );
     }
 
     #[test]

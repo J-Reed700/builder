@@ -176,6 +176,15 @@ impl Api {
         *self == Self::default()
     }
 
+    /// Whether a server speaking this API may be a llama.cpp or `llama-gate`
+    /// host that exposes `/props`, `/gate/status` and `/embeddings`. Only the
+    /// OpenAI-compatible chat API may; hosted Claude, Gemini and the
+    /// Responses API have none of them, so nothing is probed and there is no
+    /// local KV cache to protect.
+    pub fn has_server_extensions(self) -> bool {
+        matches!(self, Self::OpenAi)
+    }
+
     /// Top-level request-body keys the protocol sets itself. `extra_body` is
     /// merged over the body, so letting it name one of these would replace
     /// the conversation, the token budget, the tool choice or the stream
@@ -1303,12 +1312,16 @@ impl Config {
     /// `baseline`, `mutate` refused, or the write failed, the file's current
     /// contents are loaded into `self` and `baseline`, so retrying the command
     /// starts from what is on disk.
+    ///
+    /// A save whose directory could not be flushed afterwards still succeeded:
+    /// the second value is the warning for the caller to report, `None` when
+    /// the flush worked or nothing was written.
     pub fn update<T>(
         &mut self,
         home: &Path,
         mut baseline: Option<&mut ConfigBaseline>,
         mutate: impl FnOnce(&mut Config) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, Option<String>)> {
         let _lock = Self::lock(home)?;
         let (latest, current) = Self::load_with_baseline(home)?;
         if let Some(expected) = baseline.as_deref_mut()
@@ -1324,18 +1337,19 @@ impl Config {
             let output = mutate(&mut staged)?;
             let after = toml::to_string_pretty(&staged)?;
             if after != before || current.0.is_none() {
-                Self::write(home, &after)?;
-                return Ok((output, Some(after)));
+                let warning = Self::write(home, &after)?;
+                return Ok((output, Some((after, warning))));
             }
             Ok((output, None))
         })();
         match saved {
             Ok((output, written)) => {
-                if let (Some(baseline), Some(after)) = (baseline, written) {
+                let (after, warning) = written.unzip();
+                if let (Some(baseline), Some(after)) = (baseline, after) {
                     *baseline = ConfigBaseline::of(Some(&after));
                 }
                 *self = staged;
-                Ok(output)
+                Ok((output, warning.flatten()))
             }
             // Whatever refused the edit (a conflict the caller detected, a
             // validation, the write), the caller's copy was what it was based
@@ -1379,17 +1393,18 @@ impl Config {
     /// [`Config::update`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn save(&self, home: &Path) -> Result<()> {
-        Self::write(home, &toml::to_string_pretty(self)?)
+        Self::write(home, &toml::to_string_pretty(self)?)?;
+        Ok(())
     }
 
-    fn write(home: &Path, source: &str) -> Result<()> {
+    fn write(home: &Path, source: &str) -> Result<Option<String>> {
         ensure!(
             source.len() <= 1024 * 1024,
             "Config exceeds the 1 MiB limit; existing config unchanged"
         );
         ensure_home(home)?;
         let tmp = home.join(format!("config-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Option<String>> {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -1403,9 +1418,15 @@ impl Config {
             // The file has changed once the rename has happened, so a
             // directory that cannot be flushed afterwards is not a failed
             // write: the new config is in place, only its survival of a crash
-            // is in doubt.
-            let _unflushed = crate::atomic_file::replace_file(&tmp, &home.join("config.toml"))?;
-            Ok(())
+            // is in doubt, so the caller is told rather than refused.
+            let path = home.join("config.toml");
+            let unflushed = crate::atomic_file::replace_file(&tmp, &path)?;
+            Ok(unflushed.map(|error| {
+                format!(
+                    "`{}` was saved but its directory could not be flushed to disk: {error}",
+                    path.display()
+                )
+            }))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -1834,12 +1855,13 @@ roles = ["chat"]
     fn update_saves_the_edit_and_moves_the_baseline_to_the_saved_bytes() {
         let home = tempfile::tempdir().unwrap();
         let (mut config, mut baseline) = saved_default(home.path());
-        config
+        let ((), warning) = config
             .update(home.path(), Some(&mut baseline), |latest| {
                 latest.profiles.get_mut("local").unwrap().model = "qwen4".into();
                 Ok(())
             })
             .unwrap();
+        assert_eq!(warning, None);
         assert_eq!(config.profiles["local"].model, "qwen4");
         let (reloaded, loaded_baseline) = Config::load_with_baseline(home.path()).unwrap();
         assert_eq!(reloaded.profiles["local"].model, "qwen4");
@@ -1868,7 +1890,10 @@ roles = ["chat"]
         });
 
         drop(unflushable);
-        result.expect("the file was replaced, so the update did not fail");
+        let ((), warning) = result.expect("the file was replaced, so the update did not fail");
+        let warning = warning.expect("the caller is told the directory was not flushed");
+        assert!(warning.contains("could not be flushed"), "{warning}");
+        assert!(warning.contains("config.toml"), "{warning}");
         assert_eq!(config.profiles["local"].model, "qwen4");
         let (reloaded, loaded_baseline) = Config::load_with_baseline(home.path()).unwrap();
         assert_eq!(reloaded.profiles["local"].model, "qwen4");
@@ -1961,10 +1986,11 @@ roles = ["chat"]
         let home = tempfile::tempdir().unwrap();
         let (mut config, mut baseline) = saved_default(home.path());
         let before = std::fs::read(home.path().join("config.toml")).unwrap();
-        let result: Result<()> = config.update(home.path(), Some(&mut baseline), |latest| {
-            latest.default_profile = "half-applied".into();
-            bail!("refused")
-        });
+        let result: Result<((), Option<String>)> =
+            config.update(home.path(), Some(&mut baseline), |latest| {
+                latest.default_profile = "half-applied".into();
+                bail!("refused")
+            });
         assert!(result.is_err());
         assert_eq!(
             std::fs::read(home.path().join("config.toml")).unwrap(),

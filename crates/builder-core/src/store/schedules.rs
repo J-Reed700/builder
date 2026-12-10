@@ -42,6 +42,18 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
+/// What [`Store::schedule_create_once`] did.
+#[derive(Debug)]
+pub enum RequestedSchedule {
+    Created(Schedule),
+    /// The request had been made before; this is the schedule it created.
+    Existing(Schedule),
+    /// The workspace already holds this many schedules.
+    AtLimit(usize),
+    /// All workspaces together already hold this many schedules.
+    AtTotalLimit(usize),
+}
+
 /// Exclusive process lifetime ownership, released when the guard drops and
 /// closes the file. Never unlink this file: doing so would allow a second owner
 /// to lock a new inode while the first is still running.
@@ -73,6 +85,65 @@ impl Store {
             params![id, serde_json::to_string(definition)?, next, now],
         )?;
         self.schedule_get(&id)
+    }
+    /// Create a schedule for a client that may repeat the request, such as
+    /// one behind a gateway that never replays a write and so cannot know
+    /// whether a lost reply meant success. `request_id` is remembered durably
+    /// with the schedule it made: asking again returns that schedule and
+    /// creates nothing, even after a restart and even if the schedule has
+    /// since been paused or deleted. A workspace that already has
+    /// `max_per_workspace` schedules (deleted ones excluded) gets no more, and
+    /// neither does a store that already holds `max_total` in all.
+    pub fn schedule_create_once(
+        &mut self,
+        definition: &Definition,
+        now: i64,
+        request_id: &str,
+        max_per_workspace: usize,
+        max_total: usize,
+    ) -> Result<RequestedSchedule> {
+        definition.validate()?;
+        let next = definition.cadence.first(now)?;
+        let tx = self.journal_transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT schedule_id FROM schedule_requests WHERE request_id=?1",
+                [request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            drop(tx);
+            return Ok(RequestedSchedule::Existing(self.schedule_get(&id)?));
+        }
+        let held: usize = tx.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE state!='deleted'
+             AND json_extract(definition,'$.workspace')=?1",
+            [definition.workspace.to_string_lossy()],
+            |row| row.get(0),
+        )?;
+        if held >= max_per_workspace {
+            return Ok(RequestedSchedule::AtLimit(held));
+        }
+        let total: usize = tx.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE state!='deleted'",
+            [],
+            |row| row.get(0),
+        )?;
+        if total >= max_total {
+            return Ok(RequestedSchedule::AtTotalLimit(total));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO schedules VALUES (?1,?2,'active',?3,?4)",
+            params![id, serde_json::to_string(definition)?, next, now],
+        )?;
+        tx.execute(
+            "INSERT INTO schedule_requests(request_id,schedule_id) VALUES (?1,?2)",
+            params![request_id, id],
+        )?;
+        tx.commit()?;
+        Ok(RequestedSchedule::Created(self.schedule_get(&id)?))
     }
     pub fn schedules(&self) -> Result<Vec<Schedule>> {
         let mut stmt = self.conn.prepare("SELECT id,definition,state,next_due FROM schedules WHERE state!='deleted' ORDER BY next_due,id")?;
@@ -297,3 +368,9 @@ CREATE UNIQUE INDEX schedule_occurrence ON schedule_runs(schedule_id,occurrence)
 CREATE UNIQUE INDEX schedule_inflight ON schedule_runs(schedule_id) WHERE status IN ('queued','running');
 CREATE INDEX schedule_history ON schedule_runs(schedule_id,occurrence DESC);
 PRAGMA user_version=15;";
+
+/// One row per `request_id` a remote client has used to create a schedule.
+pub(super) const REQUEST_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS schedule_requests (
+ request_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL REFERENCES schedules(id));
+PRAGMA user_version=21;";

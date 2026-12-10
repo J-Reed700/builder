@@ -16,8 +16,8 @@
 //! Deterministic consolidation (`consolidate_memories`) always remains safe to run
 //! even when LLM extraction is deferred.
 
-use anyhow::{Context, Result};
-use builder_core::config::{Api, Config, Profile};
+use anyhow::Result;
+use builder_core::config::Profile;
 use builder_provider::{Endpoint, GateStatus, Provider, gate};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
@@ -52,31 +52,21 @@ impl IdleExtractionDecision {
     }
 }
 
-/// Resolve the profile used for background memory extraction: the one
-/// `memory.extraction_profile` names, else `utility`, the profile utility
-/// calls run on (`routing.small`, or the foreground's own when none is set).
+/// Resolve the profile used for background memory extraction: `named`, the
+/// profile `memory.extraction_profile` names as the session derives it
+/// ([`builder_core::config::Stack::extraction_target`]), else `utility`, the
+/// profile utility calls run on (`routing.small`, or the foreground's own when
+/// none is set).
 ///
 /// Returns `(profile, true)` when that profile is on a different endpoint
 /// than `foreground`, and `(profile, false)` when extraction shares the
 /// foreground's server.
 pub fn resolve_extraction_profile<'a>(
-    config: &'a Config,
+    named: Option<&'a Profile>,
     foreground: &Profile,
     utility: &'a Profile,
 ) -> Result<(&'a Profile, bool)> {
-    let chosen = match config
-        .memory
-        .extraction_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(name) => config
-            .profiles
-            .get(name)
-            .with_context(|| format!("Unknown memory.extraction_profile '{name}'"))?,
-        None => utility,
-    };
+    let chosen = named.unwrap_or(utility);
     chosen.validate()?;
     Ok((
         chosen,
@@ -161,9 +151,12 @@ pub fn evaluate_idle_extraction_guard(
             reason: "extraction profile has its own endpoint".into(),
         };
     }
-    if input.profile.api == Api::Anthropic {
+    if !input.profile.api.has_server_extensions() {
         return IdleExtractionDecision::Allow {
-            reason: "cloud Anthropic API endpoint".into(),
+            reason: format!(
+                "{} API has no local server cache to evict",
+                input.profile.api
+            ),
         };
     }
 
@@ -189,7 +182,7 @@ pub async fn check_idle_extraction_guard(
     profile: &Profile,
     separate_endpoint: bool,
 ) -> IdleExtractionDecision {
-    if profile.api == Api::Anthropic {
+    if !profile.api.has_server_extensions() {
         return evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
             profile,
             gate: None,
@@ -210,6 +203,7 @@ pub async fn check_idle_extraction_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::config::Api;
 
     fn local_profile(model: &str) -> Profile {
         Profile {
@@ -340,28 +334,50 @@ mod tests {
     }
 
     #[test]
+    fn every_api_with_no_server_extensions_is_allowed_on_the_same_grounds() {
+        for api in [Api::Anthropic, Api::Gemini, Api::OpenAiResponses] {
+            let profile = Profile {
+                api,
+                ..local_profile("any")
+            };
+            let decision = evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
+                profile: &profile,
+                gate: None,
+                probed_slots: None,
+                separate_endpoint: false,
+            });
+            assert_eq!(
+                decision.reason(),
+                format!("{api} API has no local server cache to evict")
+            );
+        }
+        let local = evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
+            profile: &local_profile("any"),
+            gate: None,
+            probed_slots: None,
+            separate_endpoint: false,
+        });
+        assert!(
+            local.reason().contains("advertised no slot limit"),
+            "{local:?}"
+        );
+    }
+
+    #[test]
     fn an_extraction_profile_on_the_foreground_endpoint_is_guarded_like_it() {
         let foreground = local_profile("qwen4-35b-a3b");
-        let mut config = Config::default();
         // Same server, spelled differently, with a different model.
-        config.profiles.insert(
-            "extractor".into(),
-            Profile {
-                base_url: "HTTP://127.0.0.1:8080/v1/".into(),
-                ..local_profile("qwen4-8b")
-            },
-        );
-        config.profiles.insert(
-            "elsewhere".into(),
-            Profile {
-                base_url: "http://10.0.0.9:8080/v1".into(),
-                ..local_profile("qwen4-8b")
-            },
-        );
+        let extractor = Profile {
+            base_url: "HTTP://127.0.0.1:8080/v1/".into(),
+            ..local_profile("qwen4-8b")
+        };
+        let elsewhere = Profile {
+            base_url: "http://10.0.0.9:8080/v1".into(),
+            ..local_profile("qwen4-8b")
+        };
 
-        config.memory.extraction_profile = Some("extractor".into());
         let (shared, separate) =
-            resolve_extraction_profile(&config, &foreground, &foreground).unwrap();
+            resolve_extraction_profile(Some(&extractor), &foreground, &foreground).unwrap();
         assert!(!separate);
         let decision = evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
             profile: shared,
@@ -371,9 +387,8 @@ mod tests {
         });
         assert!(!decision.should_extract(), "{decision:?}");
 
-        config.memory.extraction_profile = Some("elsewhere".into());
         let (other, separate) =
-            resolve_extraction_profile(&config, &foreground, &foreground).unwrap();
+            resolve_extraction_profile(Some(&elsewhere), &foreground, &foreground).unwrap();
         assert!(separate);
         let decision = evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
             profile: other,
@@ -391,20 +406,15 @@ mod tests {
             base_url: "http://10.0.0.9:8080/v1".into(),
             ..local_profile("qwen4-8b")
         };
-        let mut config = Config::default();
-        let (chosen, separate) =
-            resolve_extraction_profile(&config, &foreground, &utility).unwrap();
+        let (chosen, separate) = resolve_extraction_profile(None, &foreground, &utility).unwrap();
         assert_eq!(chosen.model, "qwen4-8b");
         assert!(
             separate,
             "the utility target is guarded as its own endpoint"
         );
 
-        config
-            .profiles
-            .insert("named".into(), local_profile("named-model"));
-        config.memory.extraction_profile = Some("named".into());
-        let (chosen, _) = resolve_extraction_profile(&config, &foreground, &utility).unwrap();
+        let named = local_profile("named-model");
+        let (chosen, _) = resolve_extraction_profile(Some(&named), &foreground, &utility).unwrap();
         assert_eq!(chosen.model, "named-model");
     }
 

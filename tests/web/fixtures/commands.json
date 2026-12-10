@@ -1,0 +1,79 @@
+{
+  "commands": [
+    {
+      "name": "/status",
+      "summary": "Context usage and session details",
+      "usage": "/status"
+    },
+    {
+      "name": "/model",
+      "summary": "Switch model or view server models",
+      "usage": "/model [name]"
+    },
+    {
+      "name": "/profile",
+      "summary": "List or switch profiles mid-session",
+      "usage": "/profile [name]"
+    },
+    {
+      "name": "/plan",
+      "summary": "Toggle plan mode (inspect and design without edits)",
+      "usage": "/plan [on|off|execute]"
+    },
+    {
+      "name": "/escalate",
+      "summary": "Escalate to the reviewer profile",
+      "usage": "/escalate"
+    },
+    {
+      "name": "/schedule",
+      "summary": "Persistent automations and execution history",
+      "usage": "/schedule"
+    },
+    {
+      "name": "/memory",
+      "summary": "Local memory settings and model setup",
+      "usage": "/memory"
+    },
+    {
+      "name": "/todo",
+      "summary": "Show the agent's current todo list",
+      "usage": "/todo"
+    },
+    {
+      "name": "/retry",
+      "summary": "Continue an unfinished turn",
+      "usage": "/retry"
+    },
+    {
+      "name": "/compact",
+      "summary": "Summarize context; preserve original history",
+      "usage": "/compact"
+    },
+    {
+      "name": "/cancel",
+      "summary": "Cancel pending work and keep the conversation",
+      "usage": "/cancel"
+    },
+    {
+      "name": "/undo",
+      "summary": "Undo the last turn(s) and restore workspace files",
+      "usage": "/undo [N]"
+    },
+    {
+      "name": "/rewind",
+      "summary": "Edit the previous message and restore its files (--keep-files to keep)",
+      "usage": "/rewind [--keep-files]"
+    },
+    {
+      "name": "/clear",
+      "summary": "Start a fresh conversation; archive the current one",
+      "usage": "/clear"
+    },
+    {
+      "name": "/attach",
+      "summary": "Attach a file from this workspace",
+      "usage": "/attach PATH"
+    }
+  ]
+}

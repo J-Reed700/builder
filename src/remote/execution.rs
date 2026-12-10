@@ -1,14 +1,21 @@
 use super::{
-    ApprovalRequest, FinishRun, MAX_RETAINED_CHATS, MAX_RUNS, Phase, RemoteOptions, Run, Shared,
-    Snapshot,
+    ApprovalRequest, FinishRun, GrantOffer, MAX_RETAINED_CHATS, MAX_RUNS, Phase, RemoteOptions,
+    Run, Shared, Snapshot, SnapshotUsage,
     auth::{failure, problem},
     catalog::{chat_folder, scoped_session},
+    error::ApiError,
+    session::{self, ChatProfile, OverrideEdit},
 };
 use crate::{
-    agent::{Agent, AgentEvent, ApprovalMode, SubagentActivity},
+    agent::{
+        Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentActivity,
+        changes_trust_boundary,
+        permissions::{ApprovalChoice, PermissionPolicy, ShellGrant},
+    },
+    mcp_bridge::ExtensionRuntime,
     memory::MemoryRuntime,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::State,
@@ -156,6 +163,28 @@ struct RunRequest {
     workspace: Option<String>,
     /// `ask`, `read-only`, or `trust` for this run; defaults to the host's `--approval`.
     approval: Option<String>,
+    /// Workspace files sent to the model with this message, never saved in it.
+    #[serde(default)]
+    attachments: Vec<String>,
+    /// A model for the chat, in the grammar of `/model` on its profile. Saved
+    /// as the chat's `model` override.
+    model: Option<String>,
+    /// `key=value` overrides saved with the chat. Keys bound to the model
+    /// server are refused.
+    overrides: Option<Vec<String>>,
+    /// Plan mode for this run only: writes and shell execution are blocked.
+    #[serde(default)]
+    plan_mode: bool,
+}
+
+impl RunRequest {
+    fn edit(&self) -> OverrideEdit<'_> {
+        OverrideEdit {
+            set: self.overrides.as_deref().unwrap_or(&[]),
+            model: self.model.as_deref(),
+            ..Default::default()
+        }
+    }
 }
 
 async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest>) -> Response {
@@ -167,6 +196,21 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     {
         return problem(StatusCode::BAD_REQUEST, "Prompt must contain 1–65536 bytes");
     }
+    if let Err(error) = session::check_edit(&request.edit()) {
+        return error.into_response();
+    }
+    let attachments = match super::files::load_attachments(
+        &shared,
+        matches!(request.operation, RunAction::Message { .. }),
+        request.session.as_deref(),
+        request.workspace.as_deref(),
+        &request.attachments,
+    )
+    .await
+    {
+        Ok(attachments) => attachments,
+        Err(error) => return error.into_response(),
+    };
     // Serialize only admission/storage preparation. Model runs remain independent.
     let gate = match shared.starts.clone().acquire_owned().await {
         Ok(gate) => gate,
@@ -224,7 +268,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         }
     };
     let worker_shared = shared.clone();
-    let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+    let prepared = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let options = &worker_shared.options;
         let mut store = Store::open(&options.home)?;
         let config = Config::load(&options.config_home)?;
@@ -233,24 +277,36 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             .as_deref()
             .map(|id| scoped_session(&store, options, id))
             .transpose()?;
-        if let Some(session) = &existing {
-            ensure!(
-                !store.chat_archived(&session.id)?,
-                "Restore this archived chat before continuing"
-            );
+        if let Some(session) = &existing
+            && store.chat_archived(&session.id)?
+        {
+            return Err(ApiError::conflict(
+                "Restore this archived chat before continuing",
+            ));
         }
-        if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile) {
-            ensure!(fixed == selected, "The host fixes the endpoint profile");
+        if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile)
+            && fixed != selected
+        {
+            return Err(ApiError::conflict("The host fixes the endpoint profile"));
+        }
+        // A saved chat runs on its own profile, which only `switch_profile`
+        // changes; a new chat takes the one it asks for.
+        if let (Some(session), Some(selected)) = (&existing, &request.profile)
+            && &session.profile != selected
+            && options.profile.is_none()
+        {
+            return Err(ApiError::bad_request(
+                "A saved chat keeps its profile; change it with switch_profile",
+            ));
         }
         // A saved chat is pinned to the folder it was created in; a new chat
         // resolves its folder from the request (the host root when omitted).
         let workspace = match &existing {
             Some(session) => {
-                if request.workspace.is_some() {
-                    ensure!(
-                        chat_folder(options, request.workspace.as_deref())? == session.workspace,
-                        "A saved chat keeps its folder"
-                    );
+                if request.workspace.is_some()
+                    && chat_folder(options, request.workspace.as_deref())? != session.workspace
+                {
+                    return Err(ApiError::conflict("A saved chat keeps its folder"));
                 }
                 session.workspace.clone()
             }
@@ -258,51 +314,75 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         };
         // Read once here; the run's workspace is opened from the same bytes.
         let trust_gate = builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?;
-        let (stack, _) = crate::startup::open_stack(
-            &config,
-            &trust_gate,
-            options
-                .profile
-                .as_deref()
-                .or(request.profile.as_deref())
-                .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
-        )?;
+        let requested = options
+            .profile
+            .as_deref()
+            .or(existing.as_ref().map(|s| s.profile.as_str()))
+            .or(request.profile.as_deref());
+        let stack = ChatProfile::open(&config, &trust_gate, requested)?;
         let name = stack.name().to_owned();
-        let resolved = stack.resolve(
-            ProfileOverrides::default(),
-            &options.flags_for(&config, &name)?,
-        )?;
-        stack.config().check_run(stack.name(), &resolved.profile)?;
-        // The router proposes only moves the session could start on, as every
-        // other run does (the user's config, with the flags this chat has).
-        let admission = stack.admission(
-            config.clone(),
-            builder_core::config::SessionInputs::fixed(
-                &ProfileOverrides::default(),
-                &options.flags_for(&config, &name)?,
-            ),
-        );
-        let profile = resolved.profile;
-        ensure!(profile.supports_chat(), "Select a chat profile");
-        let small = profile.resolve_small(&name, &config.profiles)?;
-        // The project's tightenings are part of the config this run reads.
-        let config = stack.config().clone();
-        let session = if let Some(session) = existing {
-            session.id
+        let edit = request.edit();
+        let changes = request.model.is_some() || request.overrides.is_some();
+        let (session, guard, overrides) = if let Some(session) = existing {
+            // Read the overrides under the lock, so a change made through
+            // `set_overrides` meanwhile is not overwritten by this run's.
+            let guard = store.lock(&session.id)?;
+            let (mut overrides, _dropped) = store.session_overrides(&session.id, stack.base())?;
+            if changes {
+                session::edit_overrides(options, &stack, &mut overrides, &edit)?;
+                store.save_session_profile(
+                    &session.id,
+                    &name,
+                    &stack.base().endpoint_key(),
+                    &overrides,
+                )?;
+            }
+            (session.id, guard, overrides)
         } else {
+            // Everything is checked before the chat exists: a refused override
+            // or an unrunnable profile creates nothing.
+            let mut overrides = ProfileOverrides::default();
+            if changes {
+                session::edit_overrides(options, &stack, &mut overrides, &edit)?;
+            }
+            let profile = ChatProfile::effective(options, &stack, &overrides)?;
+            stack.config().check_run(&name, &profile)?;
             let RunAction::Message { prompt } = &request.operation else {
-                anyhow::bail!("Retry requires a saved session");
+                return Err(ApiError::conflict("Retry requires a saved session"));
             };
             let system =
                 crate::startup::system_prompt(&stack, &workspace, &options.config_home, None);
-            store.create(prompt, &name, &workspace, &system)?
+            let id = store.create(prompt, &name, &workspace, &system)?;
+            let guard = store.lock(&id)?;
+            if changes {
+                store.save_session_profile(&id, &name, &stack.base().endpoint_key(), &overrides)?;
+            }
+            (id, guard, overrides)
         };
-        let guard = store.lock(&session)?;
+        let profile = ChatProfile::effective(options, &stack, &overrides)?;
+        stack.config().check_run(&name, &profile)?;
+        if !profile.supports_chat() {
+            return Err(ApiError::conflict("Select a chat profile"));
+        }
+        // The router proposes only moves the session could start on, as every
+        // other run does (the user's config, with the chat's overrides and the
+        // flags this chat has), and utility and extraction calls run under the
+        // same derivation.
+        let inputs = builder_core::config::SessionInputs::fixed(
+            &overrides,
+            &options.flags_for(&config, &name)?,
+        );
+        let snapshot = builder_core::config::SessionInputs::read(&inputs);
+        let small = stack.utility_target(&config, &profile, &snapshot)?;
+        let extraction = stack.extraction_target(&config, &snapshot)?;
+        let admission = stack.admission(config.clone(), inputs);
+        // The project's tightenings are part of the config this run reads.
+        let config = stack.config().clone();
         Ok((
             store,
             guard,
             config,
-            (name, profile, small, admission),
+            (name, profile, small, extraction, admission),
             session,
             request,
             workspace,
@@ -316,7 +396,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, small, admission),
+        (name, profile, small, extraction, admission),
         session,
         request,
         workspace,
@@ -325,7 +405,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         gate,
     ) = match prepared {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => return failure(error),
+        Ok(Err(error)) => return error.into_response(),
         Err(_) => {
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -393,11 +473,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             profile_name: name,
                             profile,
                             small,
+                            extraction,
                             admission,
                             request,
                             workspace,
                             trust_gate,
                             approval,
+                            attachments,
                         },
                         receiver,
                         started,
@@ -473,6 +555,8 @@ struct RunInput {
     profile: builder_core::config::Profile,
     /// Where the agent's utility calls go (`routing.small`).
     small: Option<builder_core::config::Profile>,
+    /// The profile `memory.extraction_profile` names, derived like a role target.
+    extraction: Option<builder_core::config::Profile>,
     /// What the router may move the run to ([`builder_core::config::Stack::admission`]).
     admission: builder_core::config::Admission,
     request: RunRequest,
@@ -480,6 +564,7 @@ struct RunInput {
     /// The workspace's gated files as read when the run was prepared.
     trust_gate: builder_core::config::Gate,
     approval: ApprovalMode,
+    attachments: super::files::Attachments,
 }
 
 async fn drive(
@@ -496,64 +581,104 @@ async fn drive(
         profile_name,
         profile,
         small,
+        extraction,
         admission,
         request,
         workspace,
         trust_gate,
         approval,
+        attachments,
     } = input;
     let session = run.snapshot.lock().unwrap().session.clone().unwrap();
     if profile.tools && profile.pipeline.todos {
         run.snapshot.lock().unwrap().todos = store.todos(&session)?;
     }
+    let policy = shared.policy(&session, &config.permissions);
+    let workspace = Workspace::open(
+        &workspace,
+        &trust_gate,
+        &shared.options.config_home,
+        builder_tools::WorkspacePolicy::of(&config),
+    )?;
+    {
+        let mut state = run.snapshot.lock().unwrap();
+        for notice in workspace.notices() {
+            push_notice(&mut state, notice);
+        }
+    }
+    // Workspace MCP servers and skills load through the one trust-gated
+    // loader: an untrusted workspace's `.builder/mcp.json` is ignored, never
+    // spawned. A failure is a notice, as in the terminal.
+    let extensions = ExtensionRuntime::load(
+        Some(&shared.options.config_home),
+        workspace.root(),
+        workspace.honored_mcp(),
+    );
     let mut agent = Agent::new(
         Endpoint::new(profile.clone())?,
         profile,
-        Workspace::open(
-            &workspace,
-            &trust_gate,
-            &shared.options.config_home,
-            builder_tools::WorkspacePolicy::of(&config),
-        )?,
+        workspace,
         session.clone(),
         approval,
         shared.options.max_rounds,
     )
     .with_memory(MemoryRuntime::from_config(&config)?);
     agent.route_utility_to(small)?;
-    // What this run ignored or could not load shows in its status.
-    run.snapshot
-        .lock()
-        .unwrap()
-        .notices
-        .extend(agent.workspace.notices());
-    let mut router = crate::agent::MacroPhaseRouter::new(
-        profile_name,
-        agent.profile.clone(),
-        config.profiles.clone(),
-    )
-    .with_admission(admission);
+    match extensions {
+        Ok(extensions) => agent = agent.with_extensions(extensions),
+        Err(error) => push_notice(
+            &mut run.snapshot.lock().unwrap(),
+            format!("Extensions unavailable: {error:#}"),
+        ),
+    }
+    let mut router =
+        MacroPhaseRouter::new(profile_name, agent.profile.clone(), config.profiles.clone())
+            .with_admission(admission);
+    // Plan mode is the router's, for this run: the same proposal `/plan on`
+    // makes, applied before the message is sent.
+    if request.plan_mode
+        && let Err(error) = enter_plan_mode(&mut router, &mut agent, &policy).await
+    {
+        let _ = started.send(Err(format!("{error:#}")));
+        return Err(error);
+    }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation
-        && let Err(error) = agent.submit(&mut store, prompt)
+        && let Err(error) =
+            agent.submit_with_context(&mut store, prompt, attachments.context().as_deref())
     {
         let _ = started.send(Err(format!("{error:#}")));
         return Err(error);
     }
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
-    let mut emit = |event| event_update(&run, event);
+    let mut emit = |event: AgentEvent| {
+        end_grants_on_profile_change(&event, &policy);
+        event_update(&run, event)
+    };
     let approval_cancel = cancel.clone();
-    let mut approve = |approval: &crate::agent::Approval<'_>| ask(&run, approval, &approval_cancel);
+    let mut approve = |asked: &crate::agent::Approval<'_>| {
+        let mut policy = policy.lock().unwrap();
+        let mut prompt = |action: &Action, grant: Option<&ShellGrant>| {
+            prompt_browser(&run, action, grant, &approval_cancel)
+        };
+        // The agent decided at admission whether a configured ask applies; it
+        // is put to the user whatever the grants say.
+        if asked.ask_reason.is_some() {
+            policy.ask_with(asked.action, &mut prompt)
+        } else {
+            policy.authorize_with(approval, asked.action, &mut prompt)
+        }
+    };
     let result = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => None,
         result = tokio::time::timeout(Duration::from_secs(3600), async {
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
             else {
-                let router = router.is_active().then_some(&mut router);
-                agent.run_with_options(&mut store, &mut emit, &mut approve, crate::agent::RunOptions { router }).await
+                let router = (request.plan_mode || router.is_active()).then_some(&mut router);
+                agent.run_with_options(&mut store, &mut emit, &mut approve, RunOptions { router }).await
             }
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
@@ -598,7 +723,7 @@ async fn drive(
     }
     if maintenance && let Some(memory) = &agent.memory {
         let (extraction_profile, separate_endpoint) = crate::memory::resolve_extraction_profile(
-            &config,
+            extraction.as_ref(),
             &agent.profile,
             agent.utility_profile(),
         )?;
@@ -636,6 +761,10 @@ async fn drive(
     // which `manage_chat` and `start` saw a finished phase but still found the
     // chat running; on Windows, closing the database kept that window open
     // long enough for both to reject the request.
+    if let Some(extensions) = &agent.extensions {
+        extensions.shutdown().await;
+    }
+    settle_grants(&shared, &policy, &store, &session);
     drop(store);
     drop(guard);
     run.done.store(true, Ordering::Release);
@@ -649,12 +778,23 @@ fn event_update(run: &Run, event: AgentEvent) {
     let mut state = run.snapshot.lock().unwrap();
     if !matches!(
         event,
-        AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_))
+        AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_) | Event::Usage(_))
             | AgentEvent::CompactionProgress { .. }
     ) {
         state.transcript_version += 1;
     }
     match event {
+        AgentEvent::Model(Event::Usage(usage)) => {
+            state.usage = SnapshotUsage {
+                prompt_tokens: usage.effective_prompt_tokens(),
+                completion_tokens: usage.effective_completion_tokens(),
+                cached_tokens: usage.effective_cached_tokens(),
+                tok_per_sec: usage
+                    .timings
+                    .as_ref()
+                    .and_then(|timings| timings.predicted_per_second),
+            };
+        }
         AgentEvent::Model(Event::Delta(text)) => {
             if state.preview.len() + text.len() <= 64 * 1024 {
                 state.preview.push_str(&text);
@@ -781,36 +921,122 @@ fn event_update(run: &Run, event: AgentEvent) {
     }
 }
 
-fn ask(run: &Run, action: &Action, cancel: &watch::Receiver<bool>) -> bool {
+fn push_notice(state: &mut Snapshot, notice: String) {
+    if state.notices.len() == 32 {
+        state.notices.pop_front();
+    }
+    state.notices.push_back(notice);
+}
+
+/// Session approvals were granted for the profile that was running. A route
+/// transition to another endpoint changes the trust boundary, so they end
+/// there; a model swap on the same endpoint keeps them.
+fn end_grants_on_profile_change(event: &AgentEvent, policy: &Mutex<PermissionPolicy>) {
+    if let AgentEvent::PhaseRouted { same_endpoint, .. } = event
+        && changes_trust_boundary(*same_endpoint)
+    {
+        policy.lock().unwrap().clear_session_grants();
+    }
+}
+
+/// `/plan on` for one run, through the router's propose, apply and commit.
+async fn enter_plan_mode(
+    router: &mut MacroPhaseRouter,
+    agent: &mut Agent<Endpoint>,
+    policy: &Mutex<PermissionPolicy>,
+) -> Result<()> {
+    let proposal = router.propose_plan_mode(true)?;
+    let transition = proposal.transition().cloned();
+    if let Some(transition) = &transition {
+        agent.apply_transition(transition).await?;
+    }
+    router.commit(proposal)?;
+    if transition
+        .as_ref()
+        .is_some_and(|transition| changes_trust_boundary(transition.same_endpoint))
+    {
+        policy.lock().unwrap().clear_session_grants();
+    }
+    Ok(())
+}
+
+/// When a run ends, a chat that was deleted or archived keeps no grants, and a
+/// chat without any needs no policy kept for it.
+fn settle_grants(shared: &Shared, policy: &Mutex<PermissionPolicy>, store: &Store, session: &str) {
+    let gone = store.session(session).is_err() || store.chat_archived(session).unwrap_or(false);
+    if gone {
+        shared.forget_grants(session);
+    } else if policy.lock().unwrap().session_summary().is_none() {
+        shared.policies.lock().unwrap().remove(session);
+    }
+}
+
+/// Put `action` to the browser. The card offers a session grant only when the
+/// policy has one for this action, worded as the policy words it: for shell,
+/// the command prefix or exact command `grant` is, and never anything for a
+/// command that cannot be prefix-granted; for another tool, every call of it
+/// at this risk.
+fn prompt_browser(
+    run: &Run,
+    action: &Action,
+    grant: Option<&ShellGrant>,
+    cancel: &watch::Receiver<bool>,
+) -> ApprovalChoice {
     let description = action.description();
     // Never ask a user to authorize a clipped action.
     if description.len() > 128 * 1024 {
-        return false;
+        return ApprovalChoice::No;
     }
+    let is_shell = matches!(action, Action::Shell { .. } | Action::ShellBg { .. });
+    let offer = if is_shell {
+        grant.map(|grant| (grant.label(), ApprovalChoice::Prefix))
+    } else {
+        Some((
+            format!(
+                "every `{}` call at {} risk",
+                action.tool_name(),
+                format!("{:?}", action.risk()).to_lowercase()
+            ),
+            ApprovalChoice::Always,
+        ))
+    };
     let id = Uuid::new_v4().to_string();
     let (send, receive) = mpsc::sync_channel(1);
     {
         let mut state = run.snapshot.lock().unwrap();
         state.phase = Phase::AwaitingApproval;
-        state.approval = Some(ApprovalRequest { id, description });
+        state.approval = Some(ApprovalRequest {
+            id,
+            tool: action.tool_name().to_owned(),
+            description,
+            grant: offer.as_ref().map(|(label, _)| GrantOffer {
+                label: label.clone(),
+            }),
+        });
+        state.offered = offer.map(|(_, choice)| choice);
         state.reply = Some(send);
     }
     let deadline = Instant::now() + Duration::from_secs(120);
-    let allowed = loop {
+    let choice = loop {
         if *cancel.borrow() || Instant::now() >= deadline {
-            break false;
+            break ApprovalChoice::No;
         }
         match receive.recv_timeout(Duration::from_millis(100)) {
-            Ok(allowed) => break allowed && !*cancel.borrow(),
+            Ok(choice) if *cancel.borrow() => {
+                let _ = choice;
+                break ApprovalChoice::No;
+            }
+            Ok(choice) => break choice,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break ApprovalChoice::No,
         }
     };
     let mut state = run.snapshot.lock().unwrap();
     state.approval = None;
+    state.offered = None;
     state.reply = None;
     state.phase = Phase::Running;
-    allowed
+    choice
 }
 
 #[derive(Deserialize)]
@@ -837,6 +1063,17 @@ struct ApprovalReply {
     run_id: String,
     approval_id: String,
     allow: bool,
+    /// `once` allows this action; `grant` also records the grant the card
+    /// offered. Ignored when `allow` is false.
+    #[serde(default)]
+    scope: ApprovalScope,
+}
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalScope {
+    #[default]
+    Once,
+    Grant,
 }
 async fn approval(
     State(shared): State<Arc<Shared>>,
@@ -855,10 +1092,23 @@ async fn approval(
             "Approval is stale or the run is paused",
         );
     }
+    let choice = match (request.allow, request.scope) {
+        (false, _) => ApprovalChoice::No,
+        (true, ApprovalScope::Once) => ApprovalChoice::Yes,
+        (true, ApprovalScope::Grant) => match state.offered {
+            Some(offered) => offered,
+            None => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "This action was offered no session grant; allow it once",
+                );
+            }
+        },
+    };
     let Some(reply) = state.reply.take() else {
         return problem(StatusCode::CONFLICT, "Approval already answered");
     };
-    match reply.try_send(request.allow) {
+    match reply.try_send(choice) {
         Ok(()) => Json(json!({"accepted":true})).into_response(),
         Err(_) => problem(StatusCode::CONFLICT, "Approval expired"),
     }
@@ -891,6 +1141,35 @@ mod tests {
             origin: "http://127.0.0.1:7432".into(),
             started_on: None,
         }
+    }
+
+    #[test]
+    fn a_usage_report_reaches_the_snapshot_without_moving_the_transcript() {
+        use builder_core::protocol::{Timings, Usage};
+        let run = Run {
+            snapshot: Mutex::new(Snapshot::default()),
+            done: AtomicBool::new(false),
+        };
+        event_update(
+            &run,
+            AgentEvent::Model(Event::Usage(Usage {
+                prompt_tokens: Some(120),
+                completion_tokens: Some(30),
+                cached_tokens: Some(100),
+                timings: Some(Timings {
+                    predicted_per_second: Some(42.5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        );
+        let state = run.snapshot.lock().unwrap();
+        let usage = serde_json::to_value(&state.usage).unwrap();
+        assert_eq!(
+            usage,
+            json!({"prompt_tokens":120,"completion_tokens":30,"cached_tokens":100,"tok_per_sec":42.5})
+        );
+        assert_eq!(state.transcript_version, 0);
     }
 
     #[test]
