@@ -1,0 +1,240 @@
+//! Styling escapes that Builder adds after sanitizing: how wide text is with
+//! them in it, and which attributes they leave in force. One reader of the
+//! sequence, for the wrapper that must not split or count them and for the
+//! renderer that must close and reopen them at a line break.
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Text,
+    /// After `ESC`.
+    Start,
+    /// After `ESC [`, reading parameters.
+    Csi,
+}
+
+/// What one grapheme of text is.
+pub enum Step<'a> {
+    /// Visible, taking this many terminal cells.
+    Cells(usize),
+    /// Part of an escape sequence that sets no style.
+    Escape,
+    /// The last of a styling sequence, with its parameters (`1;38;5;153`).
+    Sgr(&'a str),
+}
+
+/// Reads text one grapheme at a time and tells escapes from visible text.
+#[derive(Default)]
+pub struct Ansi {
+    state: State,
+    params: String,
+}
+
+impl Ansi {
+    pub fn feed(&mut self, grapheme: &str) -> Step<'_> {
+        match (&self.state, grapheme) {
+            (State::Text, "\x1b") => {
+                self.state = State::Start;
+                Step::Escape
+            }
+            (State::Start, "[") => {
+                self.state = State::Csi;
+                self.params.clear();
+                Step::Escape
+            }
+            (State::Csi, g) => {
+                if g.chars().next().is_some_and(|c| ('@'..='~').contains(&c)) {
+                    self.state = State::Text;
+                    if g == "m" {
+                        return Step::Sgr(&self.params);
+                    }
+                } else {
+                    self.params.push_str(g);
+                }
+                Step::Escape
+            }
+            _ => {
+                self.state = State::Text;
+                Step::Cells(grapheme.width())
+            }
+        }
+    }
+}
+
+/// The grapheme clusters of `text`. Plain ASCII (without the `\r\n` pair,
+/// which is one cluster) is one cluster per byte, which skips the Unicode
+/// tables for the common case.
+pub fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    let (bytes, rest) = if text.is_ascii() && !text.contains('\r') {
+        (text.len(), "")
+    } else {
+        (0, text)
+    };
+    (0..bytes)
+        .map(move |i| &text[i..=i])
+        .chain(rest.graphemes(true))
+}
+
+/// The text attributes in force at some point of styled text.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Sgr {
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    /// The parameters that set each colour, as they were written
+    /// (`38;5;75`, `38;2;1;2;3`, `31`).
+    foreground: Option<String>,
+    background: Option<String>,
+}
+
+impl Sgr {
+    /// What the styling escapes in `text` leave in force.
+    #[cfg(test)]
+    pub fn of(text: &str) -> Self {
+        let mut state = Self::default();
+        let mut ansi = Ansi::default();
+        for grapheme in pieces(text) {
+            if let Step::Sgr(params) = ansi.feed(grapheme) {
+                state.apply(params);
+            }
+        }
+        state
+    }
+
+    /// Take in one styling sequence's parameters.
+    pub fn apply(&mut self, params: &str) {
+        let mut codes = params.split(';');
+        while let Some(code) = codes.next() {
+            match code {
+                "" | "0" => *self = Self::default(),
+                "1" => self.bold = true,
+                "2" => self.dim = true,
+                "3" => self.italic = true,
+                "4" => self.underline = true,
+                "9" => self.strike = true,
+                "22" => (self.bold, self.dim) = (false, false),
+                "23" => self.italic = false,
+                "24" => self.underline = false,
+                "29" => self.strike = false,
+                "39" => self.foreground = None,
+                "49" => self.background = None,
+                "38" => self.foreground = Self::colour(code, &mut codes),
+                "48" => self.background = Self::colour(code, &mut codes),
+                _ => match code.parse::<u8>() {
+                    Ok(30..=37 | 90..=97) => self.foreground = Some(code.to_owned()),
+                    Ok(40..=47 | 100..=107) => self.background = Some(code.to_owned()),
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// An extended colour: `5;N` (palette) or `2;R;G;B`, after `38` or `48`.
+    /// Its parameters are not attributes, so they are read here and not as
+    /// codes of their own.
+    fn colour<'a>(set: &str, codes: &mut impl Iterator<Item = &'a str>) -> Option<String> {
+        let kind = codes.next()?;
+        let count = match kind {
+            "5" => 1,
+            "2" => 3,
+            _ => return None,
+        };
+        let values: Vec<&str> = codes.take(count).collect();
+        (values.len() == count).then(|| format!("{set};{kind};{}", values.join(";")))
+    }
+
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The escapes that put these attributes back.
+    pub fn reopen(&self) -> String {
+        let mut out = String::new();
+        for (on, code) in [
+            (self.bold, "1"),
+            (self.dim, "2"),
+            (self.italic, "3"),
+            (self.underline, "4"),
+            (self.strike, "9"),
+        ] {
+            if on {
+                out.push_str(&format!("\x1b[{code}m"));
+            }
+        }
+        for colour in [&self.foreground, &self.background].into_iter().flatten() {
+            out.push_str(&format!("\x1b[{colour}m"));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn widths(text: &str) -> Vec<usize> {
+        let mut ansi = Ansi::default();
+        pieces(text)
+            .map(|g| match ansi.feed(g) {
+                Step::Cells(n) => n,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pieces_are_the_grapheme_clusters_on_either_path() {
+        for text in [
+            "",
+            "plain ascii",
+            "a\r\nb",
+            "e\u{301} \u{4e2d}",
+            "\x1b[1mx\x1b[0m",
+        ] {
+            let clusters: Vec<&str> = text.graphemes(true).collect();
+            assert_eq!(pieces(text).collect::<Vec<_>>(), clusters, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn escapes_take_no_cells_and_text_takes_its_width() {
+        assert_eq!(
+            widths("\x1b[1;38;5;153mhi\x1b[0m"),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]
+        );
+        assert_eq!(widths("a\u{4e2d}"), [1, 2]);
+        // An escape that is not a sequence is not swallowed.
+        assert_eq!(widths("\x1bx"), [0, 1]);
+    }
+
+    #[test]
+    fn the_extended_colour_forms_are_read_whole() {
+        let state = Sgr::of("\x1b[38;5;75m\x1b[48;2;1;2;3m\x1b[1m");
+        assert_eq!(
+            state.reopen(),
+            "\x1b[1m\x1b[38;5;75m\x1b[48;2;1;2;3m",
+            "{state:?}"
+        );
+        // The parameters of a colour are not taken for attributes.
+        let state = Sgr::of("\x1b[38;2;1;2;3m");
+        assert_eq!(state.reopen(), "\x1b[38;2;1;2;3m");
+        let state = Sgr::of("\x1b[38;5;3;4;9m");
+        assert_eq!(state.reopen(), "\x1b[4m\x1b[9m\x1b[38;5;3m");
+        // A cut-short colour sets nothing.
+        assert!(Sgr::of("\x1b[48;2;1;2m").is_plain());
+        assert!(Sgr::of("\x1b[38;5m").is_plain());
+    }
+
+    #[test]
+    fn each_reset_ends_only_its_attribute() {
+        let state = Sgr::of("\x1b[1;3;4;9;31;42m\x1b[22m\x1b[23m\x1b[24m\x1b[29m\x1b[39m");
+        assert_eq!(state.reopen(), "\x1b[42m");
+        assert!(Sgr::of("\x1b[1;38;5;1m\x1b[0m").is_plain());
+        assert!(Sgr::of("\x1b[1m\x1b[m").is_plain());
+        assert!(Sgr::of("\x1b[42m\x1b[49m").is_plain());
+    }
+}
