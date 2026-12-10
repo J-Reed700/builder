@@ -1,0 +1,29 @@
+{
+  "id": "<id-1>",
+  "title": "Do the fixture task",
+  "profile": "local",
+  "model": "qwen-remote",
+  "overrides": [
+    {
+      "key": "model",
+      "value": "qwen-remote"
+    },
+    {
+      "key": "stream",
+      "value": "false"
+    }
+  ],
+  "archived": false,
+  "tip": 9,
+  "session": {
+    "id": "<id-1>",
+    "title": "Do the fixture task",
+    "profile": "local",
+    "workspace": "<workspace>",
+    "updated_at": 0
+  },
+  "folder": "",
+  "pending": false,
+  "draft": null,
+  "draft_too_large": false
+}
