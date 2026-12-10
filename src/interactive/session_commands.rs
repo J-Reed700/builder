@@ -231,60 +231,96 @@ pub(super) async fn handle_profile_command(
         return Ok(());
     }
     ensure!(args.len() == 1, "Usage: /profile [name]");
-    let target_name = &args[0];
-    let (_, target_profile) = state.config.profile_for_run(Some(target_name))?;
-    ensure!(
-        target_profile.supports_chat(),
-        "Profile '{target_name}' does not support chat (embedding/reranking only)"
-    );
-
-    let previous_name = state.profile_name.clone();
-    let same_endpoint = state
-        .router
-        .on_active_endpoint(target_name, &target_profile);
-    let applied = if same_endpoint {
-        state.overrides.apply_to(&target_profile)?
-    } else {
-        target_profile.clone()
-    };
-    agent.switch_profile(applied).await?;
-    let fit = agent.context_fit().await;
-    if changes_trust_boundary(same_endpoint) {
-        state.adopt_profile(store, &agent.session, target_name.clone(), target_profile);
-    } else {
-        state.reload_profile(target_profile);
-    }
     state
-        .router
-        .sync_external_profile_switch(state.profile_name.clone(), agent.profile.clone());
+        .switch_profile_and_model(agent, store, &args[0], None)
+        .await
+}
 
-    let window = agent.effective_context().await;
-    let output = agent.fitted_output(window);
-    let api_label = agent.profile.api.as_str();
-    let fitted_note = if fit.is_some() {
-        " (server-fitted)"
-    } else {
-        ""
-    };
-    if previous_name == state.profile_name {
-        println!(
-            "\n  Profile: {} ({api_label} · {} · {} ctx{fitted_note} · {} max output) · conversation preserved\n",
-            ui::safe(&state.profile_name),
+impl SessionState {
+    /// Move the session to profile `name`, on `model` when given and else on
+    /// the profile's own model: what `/profile` and a `/model` choice of
+    /// another profile both do. A move to another endpoint takes the profile
+    /// whole, so the session's overrides and approvals end with the old one
+    /// ([`changes_trust_boundary`]); a chosen model is then the session's one
+    /// override. A move to a profile on the endpoint the session is on keeps
+    /// its overrides and approvals, and a chosen model joins them. The router
+    /// treats the move as the user's choice, which stands until the phase
+    /// changes.
+    pub(super) async fn switch_profile_and_model(
+        &mut self,
+        agent: &mut Agent<Endpoint>,
+        store: &mut Store,
+        name: &str,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let (_, target) = self.config.profile(Some(name))?;
+        ensure!(
+            target.supports_chat(),
+            "Profile '{name}' does not support chat (embedding/reranking only)"
+        );
+        let same_endpoint = self.router.on_active_endpoint(name, &target);
+        let mut overrides = if same_endpoint {
+            self.overrides.clone()
+        } else {
+            ProfileOverrides::default()
+        };
+        if let Some(model) = model {
+            if model == target.model {
+                overrides.reset_key("model")?;
+            } else {
+                overrides.set_model(model)?;
+            }
+        }
+        let effective = overrides.apply_to(&target)?;
+        self.config.check_run(name, &effective)?;
+
+        let previous_name = self.profile_name.clone();
+        agent.switch_profile(effective).await?;
+        let fit = agent.context_fit().await;
+        if changes_trust_boundary(same_endpoint) {
+            self.adopt_profile(store, &agent.session, name.to_owned(), target);
+            if !overrides.is_empty() {
+                self.overrides = overrides;
+                store.save_session_overrides(&agent.session, &self.overrides)?;
+            }
+        } else {
+            self.reload_profile(target);
+            if model.is_some() {
+                self.overrides = overrides;
+                store.save_session_overrides(&agent.session, &self.overrides)?;
+            }
+        }
+        self.router
+            .sync_external_profile_switch(self.profile_name.clone(), agent.profile.clone());
+
+        let window = agent.effective_context().await;
+        let output = agent.fitted_output(window);
+        let api_label = agent.profile.api.as_str();
+        let fitted_note = if fit.is_some() {
+            " (server-fitted)"
+        } else {
+            ""
+        };
+        let summary = format!(
+            "{api_label} · {} · {} ctx{fitted_note} · {} max output",
             ui::safe(&agent.profile.model),
             ui::panel::count(window),
             ui::panel::count(output),
         );
-    } else {
-        println!(
-            "\n  Switched profile: {} → {} ({api_label} · {} · {} ctx{fitted_note} · {} max output) · conversation preserved\n",
-            ui::safe(&previous_name),
-            ui::safe(&state.profile_name),
-            ui::safe(&agent.profile.model),
-            ui::panel::count(window),
-            ui::panel::count(output),
-        );
+        if previous_name == self.profile_name {
+            println!(
+                "\n  Profile: {} ({summary}) · conversation preserved\n",
+                ui::safe(&self.profile_name)
+            );
+        } else {
+            println!(
+                "\n  Switched profile: {} → {} ({summary}) · conversation preserved\n",
+                ui::safe(&previous_name),
+                ui::safe(&self.profile_name)
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn print_profile_list(state: &SessionState, agent: &Agent<Endpoint>) {
@@ -808,6 +844,7 @@ pub(super) async fn print_status_panel(
 
 #[cfg(test)]
 mod tests {
+    use super::super::overrides::handle_model_command;
     use super::super::permissions::ApprovalChoice;
     use super::*;
     use builder::agent::ApprovalMode;
@@ -1461,6 +1498,71 @@ mod tests {
         assert!(proposal.transition().is_none());
         assert_eq!(state.router.phase(), MacroPhase::Plan);
         assert_eq!(state.router.active_model(), "other");
+    }
+
+    #[tokio::test]
+    async fn typed_model_text_moves_to_a_named_profile_or_stays_on_this_one() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        state.config.save(&state.config_home).unwrap();
+        let edit = builder_tools::Action::EditFile {
+            path: "a.rs".into(),
+            old: "a".into(),
+            new: "b".into(),
+        };
+        state
+            .permissions
+            .authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
+
+        // A prefix that is no profile belongs to the id: still local, one override.
+        handle_model_command(
+            "meta-llama/llama-3",
+            true,
+            &mut agent,
+            &mut store,
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(agent.profile.model, "meta-llama/llama-3");
+        assert!(state.overrides.get("model").is_some());
+        assert!(state.permissions.session_summary().is_some());
+
+        // `<profile>/<model>` moves the session whole to that profile.
+        handle_model_command("cloud/special", true, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.profile_name, "cloud");
+        assert_eq!(state.base_profile.model, "cloud-model");
+        assert_eq!(agent.profile.model, "special");
+        assert_eq!(state.overrides.len(), 1, "only the chosen model");
+        assert_eq!(state.permissions.session_summary(), None);
+        assert_eq!(state.router.active_profile_name(), "cloud");
+        let (saved, _) = store
+            .session_overrides(&agent.session, &state.base_profile)
+            .unwrap();
+        assert_eq!(saved, state.overrides);
+
+        // `<profile>/` is that profile's own model, with no override.
+        handle_model_command("local/", true, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(agent.profile.model, "local-model");
+        assert!(state.overrides.is_empty());
+
+        // Saving is for the current profile, so it cannot ride on another's model.
+        let error =
+            handle_model_command("cloud/x --save", true, &mut agent, &mut store, &mut state)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("--save"), "{error}");
+        assert_eq!(state.profile_name, "local");
     }
 
     #[test]

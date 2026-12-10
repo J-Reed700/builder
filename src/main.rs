@@ -4,7 +4,7 @@ mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{Agent, SYSTEM},
-    input::model::{ModelPick, choose},
+    input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
@@ -170,14 +170,14 @@ async fn app(cli: Cli) -> Result<()> {
     // The user's config decides whether this workspace is trusted; a trusted
     // workspace's project settings join the stack, an untrusted one's are
     // ignored (and `Workspace::notices` says so below).
-    let diagnosing = matches!(cli.command, Some(Command::Models | Command::Doctor));
-    let (stack, _, mut flags) = commands::config::open_selected_stack(
+    let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
+    let (mut stack, _, flags) = commands::config::open_selected_stack(
         &config,
         workspace_dir,
         &cli,
         resume.as_ref().map(|s| s.profile.as_str()),
     )?;
-    let (profile_name, base_profile) = (stack.name().to_owned(), stack.base().clone());
+    let (mut profile_name, mut base_profile) = (stack.name().to_owned(), stack.base().clone());
     // Only the session's own overrides are saved; the project's values and
     // this run's flags are layered over them by `stack.resolve`.
     let mut session_overrides = match &resume {
@@ -193,6 +193,7 @@ async fn app(cli: Cli) -> Result<()> {
         }
         _ => ProfileOverrides::default(),
     };
+    let mut flags = flags;
     let mut resolved = stack.resolve(session_overrides.clone(), &flags)?;
     let mut profile = resolved.profile.clone();
     // Diagnostics report what the profile would trip over; every other command
@@ -211,6 +212,9 @@ async fn app(cli: Cli) -> Result<()> {
         resolved = stack.resolve(session_overrides.clone(), &flags)?;
         profile = resolved.profile.clone();
         provider.reconfigure_in_place(&profile).await?;
+    }
+    if let Some(Command::Models { all: true }) = &cli.command {
+        return commands::diagnostics::list_all(&stack, &resolved).await;
     }
     if diagnosing {
         return commands::diagnostics::run(
@@ -252,15 +256,54 @@ async fn app(cli: Cli) -> Result<()> {
             .overrides
             .get("model")
             .map(|_| base_profile.model.as_str());
-        let picker = interactive::picker_catalog(&catalog);
-        match choose(&picker, &profile.model, config_model)? {
-            ModelPick::Selected(chosen) => {
+        let current = Current {
+            profile: &profile_name,
+            model: &profile.model,
+        };
+        match interactive::pick_model(
+            stack.config(),
+            &profile_name,
+            &catalog,
+            current,
+            config_model,
+        )
+        .await?
+        {
+            ModelPick::Selected {
+                profile: chosen_profile,
+                model: chosen,
+            } => {
+                let same_profile = chosen_profile == profile_name;
+                if !same_profile {
+                    // Another profile is a different endpoint: the session
+                    // starts on it whole, with only the chosen model.
+                    (stack, _) = commands::config::open_stack(
+                        &config,
+                        workspace_dir,
+                        Some(&chosen_profile),
+                    )?;
+                    profile_name = stack.name().to_owned();
+                    base_profile = stack.base().clone();
+                    session_overrides = ProfileOverrides::default();
+                }
                 session_overrides.set_model(&chosen)?;
                 resolved = stack.resolve(session_overrides.clone(), &flags)?;
                 profile = resolved.profile.clone();
-                provider.reconfigure_in_place(&profile).await?;
-                interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
-                    .await?;
+                if same_profile {
+                    provider.reconfigure_in_place(&profile).await?;
+                    interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
+                        .await?;
+                } else {
+                    stack
+                        .config()
+                        .check_profile_references(&profile_name, &profile)
+                        .and_then(|()| profile.check_cost_cap())?;
+                    ensure!(
+                        profile.supports_chat(),
+                        "Profile '{profile_name}' is for embedding/autocomplete/reranking"
+                    );
+                    provider = Endpoint::new(profile.clone())?;
+                }
             }
             ModelPick::ResetToConfig => {
                 let _ = session_overrides.reset_key("model");
@@ -268,6 +311,7 @@ async fn app(cli: Cli) -> Result<()> {
                 profile = resolved.profile.clone();
                 provider.reconfigure_in_place(&profile).await?;
             }
+            ModelPick::Probe(_) => unreachable!("the menu asks servers itself"),
             ModelPick::Cancelled => return Ok(()),
         }
     }
