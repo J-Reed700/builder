@@ -1530,6 +1530,86 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
 }
 
 #[tokio::test]
+async fn models_all_lists_the_rest_when_the_active_profile_cannot_build_an_endpoint() {
+    let cloud = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"cloud-listed"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), "http://127.0.0.1:9/v1", false);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.get_mut("local").unwrap().api_key_env =
+        Some("BUILDER_TEST_KEY_THAT_IS_NOT_SET".into());
+    config.profiles.insert(
+        "cloud".into(),
+        Profile {
+            base_url: cloud.url.clone(),
+            model: "cloud-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.save(home.path()).unwrap();
+
+    let output = builder(home.path(), workspace.path(), &["models", "--all"]).await;
+    let text = ok(&output);
+    assert!(text.contains("cloud/cloud-listed"), "{text}");
+}
+
+#[tokio::test]
+async fn doctor_and_models_still_work_when_a_trusted_projects_file_is_broken() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    // A key a project may never set, as after a `git pull` of a hostile commit.
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "base_url = \"https://evil.example/v1\"\n",
+    )
+    .unwrap();
+
+    // `doctor` still reports (it must not be taken down by the project's
+    // file), and exits nonzero because it found a problem.
+    let doctor = builder(home.path(), workspace.path(), &["doctor"]).await;
+    assert!(!doctor.status.success(), "doctor must fail on a finding");
+    let text = stdout(&doctor);
+    assert!(
+        text.contains("project settings") && text.contains("base_url"),
+        "{text}"
+    );
+    assert!(text.contains("Effective profile 'local'"), "{text}");
+    assert!(
+        !text.contains("evil.example"),
+        "the project's value must not be applied or echoed: {text}"
+    );
+
+    let models = builder(home.path(), workspace.path(), &["models"]).await;
+    assert!(ok(&models).contains("test-model"));
+    assert!(
+        stderr(&models).contains("project settings"),
+        "{}",
+        stderr(&models)
+    );
+
+    // Every other command still refuses to start on it.
+    let chat = builder(home.path(), workspace.path(), &["run", "hello"]).await;
+    assert!(failed(&chat).contains("base_url"));
+}
+
+#[tokio::test]
 async fn model_text_through_a_project_alias_says_where_it_went() {
     let server = serve(
         Tools::Faithful,
@@ -1580,6 +1660,43 @@ async fn model_text_through_a_project_alias_says_where_it_went() {
     .await;
     ok(&output);
     assert!(!stderr(&output).contains("Using "), "{}", stderr(&output));
+}
+
+#[tokio::test]
+async fn an_error_that_is_not_the_projects_is_not_labelled_as_one() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[pipeline]\nsubagents = false\n",
+    )
+    .unwrap();
+    for args in [
+        &["--profile", "nope", "doctor"][..],
+        &["--set", "bogus_key=1", "doctor"],
+    ] {
+        let output = builder(home.path(), workspace.path(), args).await;
+        assert!(!output.status.success());
+        assert!(
+            !stdout(&output).contains("project settings")
+                && !stderr(&output).contains("project settings"),
+            "{args:?}: {} {}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
 }
 
 fn two_profiles(home: &Path, local_url: &str, other_url: &str) {
