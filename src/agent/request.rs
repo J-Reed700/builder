@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use builder_core::{
     protocol::{Message, Role},
     research::Phase,
-    store::Store,
+    store::{Store, ToolOutcome},
 };
 use builder_provider::Provider;
 use serde_json::Value;
@@ -17,6 +17,8 @@ pub(super) struct RequestContext<'a> {
     /// The session's whole journal, archived messages included, loaded once
     /// for the round.
     pub history: &'a [Message],
+    /// The stored outcome of every call in the journal.
+    pub outcomes: &'a HashMap<String, ToolOutcome>,
     pub definitions: &'a [Value],
     pub parallel_notice: Option<&'a Message>,
     /// Rounds left under an explicit cap.
@@ -94,6 +96,7 @@ impl<P: Provider> Agent<P> {
         let RequestContext {
             mut messages,
             history: journal,
+            outcomes,
             definitions,
             parallel_notice,
             remaining,
@@ -222,6 +225,7 @@ impl<P: Provider> Agent<P> {
             let (micro_messages, stats) = super::compaction::micro_compact_messages_with_seqs(
                 &messages,
                 &tool_seqs,
+                outcomes,
                 super::compaction::MICRO_COMPACT_RECENT_ROUNDS,
                 super::compaction::MICRO_COMPACT_BULKY_BYTES,
             );

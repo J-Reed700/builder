@@ -1825,7 +1825,8 @@ async fn read_inventory_survives_repeated_compaction_and_restart_even_if_model_f
     };
     agent.submit(&mut store, "Implement the change").unwrap();
     for (id, path, result) in [
-        ("legacy", "old.ts", "  480  old source\n  481  next source"),
+        // A result from before reads carried a metadata header.
+        ("legacy", "old.ts", "  480|old source\n  481|next source"),
         (
             "new",
             "new.ts",
