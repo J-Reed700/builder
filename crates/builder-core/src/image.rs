@@ -4,7 +4,7 @@
 use crate::config::Api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::Path, sync::Arc};
+use std::{borrow::Cow, io::Cursor, io::Read, path::Path, sync::Arc};
 
 /// The largest single image.
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
@@ -17,6 +17,18 @@ pub const MAX_REQUEST_IMAGES: usize = 20;
 /// The most image bytes one request carries.
 pub const MAX_REQUEST_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
+
+/// The long side the models use: Anthropic scales anything larger down to it,
+/// and OpenAI's 768 px short side is within it for any ordinary aspect ratio.
+const FIT_LONG_SIDE: u32 = 1568;
+/// The area the models use, in pixels (Anthropic's server-side resize).
+const FIT_AREA: u64 = 1_150_000;
+/// The longest side a picture may claim before it is refused undecoded.
+const MAX_SIDE: u32 = 16384;
+/// The most pixels a picture may claim before it is refused undecoded.
+const MAX_PIXELS: u64 = 50_000_000;
+/// The JPEG quality a shrunken JPEG is saved at.
+const JPEG_QUALITY: u8 = 85;
 
 /// What a picture of unknown size is estimated as: a large one.
 const FALLBACK_SIDE: u32 = 1568;
@@ -131,6 +143,81 @@ impl ImageRef {
             _ => format!("{}: {size}", self.name),
         }
     }
+}
+
+/// `data` as it should be stored: unchanged when it already fits what the
+/// models use (long side at most 1568 px and area at most 1,150,000 px), else
+/// scaled down to fit, so the store and every request carry the pixels a model
+/// reads and no more.
+///
+/// A picture that is shrunk is decoded and encoded again, which drops its
+/// metadata (EXIF, GPS position, colour profile, text chunks) along with the
+/// pixels it no longer needs. EXIF orientation is applied first, so a phone
+/// photo is not stored sideways. A JPEG stays a JPEG (quality 85); a PNG, GIF
+/// (its first frame) or WebP becomes a PNG. If the encoded result is not
+/// smaller than `data`, `data` is kept as it is.
+///
+/// The size is read from the header first, and a picture that claims more than
+/// 16384 px on a side or 50 million pixels is refused before anything is
+/// decoded; the decoder is also given those limits. A picture whose header
+/// cannot be read is kept as it is.
+pub fn fit_for_models(data: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    let Some((width, height)) = dimensions(data) else {
+        return Ok(Cow::Borrowed(data));
+    };
+    let pixels = u64::from(width) * u64::from(height);
+    if width > MAX_SIDE || height > MAX_SIDE || pixels > MAX_PIXELS {
+        return Err(format!(
+            "The image is {width}x{height} px; at most {MAX_SIDE} px on a side and {} megapixels are accepted",
+            MAX_PIXELS / 1_000_000
+        ));
+    }
+    if width.max(height) <= FIT_LONG_SIDE && pixels <= FIT_AREA {
+        return Ok(Cow::Borrowed(data));
+    }
+    let shrunk = shrink(data).map_err(|e| format!("The image could not be read: {e}"))?;
+    Ok(if shrunk.len() < data.len() {
+        Cow::Owned(shrunk)
+    } else {
+        Cow::Borrowed(data)
+    })
+}
+
+fn shrink(data: &[u8]) -> image::ImageResult<Vec<u8>> {
+    use image::{ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType};
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(512 * MIB);
+    let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    reader.limits(limits);
+    let format = reader.format();
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    let (w, h) = (f64::from(picture.width()), f64::from(picture.height()));
+    let scale = (f64::from(FIT_LONG_SIDE) / w.max(h))
+        .min((FIT_AREA as f64 / (w * h)).sqrt())
+        .min(1.0);
+    let side = |v: f64| ((v * scale).floor() as u32).max(1);
+    let picture = picture.resize_exact(side(w), side(h), FilterType::Lanczos3);
+    let mut out = Cursor::new(Vec::new());
+    if format == Some(ImageFormat::Jpeg) {
+        let rgb = image::DynamicImage::ImageRgb8(picture.to_rgb8());
+        rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out,
+            JPEG_QUALITY,
+        ))?;
+    } else {
+        use image::codecs::png::{CompressionType, FilterType as Filter, PngEncoder};
+        picture.write_with_encoder(PngEncoder::new_with_quality(
+            &mut out,
+            CompressionType::Default,
+            Filter::Adaptive,
+        ))?;
+    }
+    Ok(out.into_inner())
 }
 
 /// What a `width` x `height` picture costs in prompt tokens under `api`.
@@ -357,7 +444,7 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A 1x1... header-only PNG of the given size (the pixel data is absent).
@@ -568,5 +655,145 @@ mod tests {
                 .unwrap_err()
                 .contains("limited")
         );
+    }
+
+    /// Blocks, thin lines and a dithered gradient, like a screenshot of an
+    /// app: sharp edges and a little noise, so shrinking it really saves bytes.
+    pub(crate) fn screenshot(width: u32, height: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let block = ((x / 40) + (y / 30)) % 5;
+            let line = y % 16 == 0 && x % 200 < 150;
+            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).rotate_left(7) % 4;
+            let v = if line { 20 } else { 120 + block as u8 * 10 };
+            let slope = ((x + y) / 24 % 64) as u8;
+            image::Rgb([v + slope, v / 2 + noise as u8 * 2, 200 - slope])
+        })
+    }
+
+    pub(crate) fn encode(picture: &image::RgbImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        picture.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    fn size_of(data: &[u8]) -> (u32, u32) {
+        let picture = image::load_from_memory(data).unwrap();
+        (picture.width(), picture.height())
+    }
+
+    fn fits(width: u32, height: u32) -> bool {
+        width.max(height) <= 1568 && u64::from(width) * u64::from(height) <= 1_150_000
+    }
+
+    #[test]
+    fn a_picture_within_the_limits_is_stored_unchanged() {
+        for data in [
+            encode(&screenshot(1000, 1000), image::ImageFormat::Png),
+            encode(&screenshot(1568, 700), image::ImageFormat::Jpeg),
+            png(1568, 733),
+        ] {
+            assert!(matches!(fit_for_models(&data).unwrap(), Cow::Borrowed(_)));
+        }
+        // Unreadable header: kept as it is, not guessed at.
+        let mut data = b"GIF89a".to_vec();
+        data.extend([0; 4]);
+        assert!(matches!(fit_for_models(&data).unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_large_png_comes_out_within_both_limits_as_a_png_in_proportion() {
+        let original = encode(&screenshot(3000, 2000), image::ImageFormat::Png);
+        let fitted = fit_for_models(&original).unwrap();
+        assert_eq!(media_type(&fitted), Some("image/png"));
+        let (w, h) = size_of(&fitted);
+        assert!(fits(w, h), "{w}x{h}");
+        // 3:2 survives to within a pixel of rounding.
+        assert!((f64::from(w) / f64::from(h) - 1.5).abs() < 0.01, "{w}x{h}");
+        assert!(fitted.len() < original.len());
+        eprintln!(
+            "screenshot-like 3000x2000 PNG: {} bytes -> {} bytes ({w}x{h})",
+            original.len(),
+            fitted.len()
+        );
+    }
+
+    #[test]
+    fn a_tall_picture_is_held_to_the_area_limit_too() {
+        // Long side 1500 fits, but 1500x1000 is 1.5 MP.
+        let fitted = fit_for_models(&encode(&screenshot(1500, 1000), image::ImageFormat::Png))
+            .unwrap()
+            .into_owned();
+        let (w, h) = size_of(&fitted);
+        assert!(fits(w, h), "{w}x{h}");
+    }
+
+    #[test]
+    fn a_large_jpeg_stays_a_jpeg_and_a_shrunk_gif_becomes_a_png() {
+        let jpeg = encode(&screenshot(2000, 1200), image::ImageFormat::Jpeg);
+        let fitted = fit_for_models(&jpeg).unwrap();
+        assert_eq!(media_type(&fitted), Some("image/jpeg"));
+        let (w, h) = size_of(&fitted);
+        assert!(fits(w, h), "{w}x{h}");
+        // A palette GIF is often smaller than any PNG of it, and then it is
+        // kept; when it is shrunk, the first frame comes out as a PNG.
+        let gif = encode(&screenshot(1700, 900), image::ImageFormat::Gif);
+        let shrunk = shrink(&gif).unwrap();
+        assert_eq!(media_type(&shrunk), Some("image/png"));
+        let (w, h) = size_of(&shrunk);
+        assert!(fits(w, h), "{w}x{h}");
+    }
+
+    /// `jpeg` with an EXIF block that says "orientation = `orientation`".
+    fn with_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+        let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01".to_vec();
+        exif.extend([0, orientation, 0, 0, 0, 0, 0, 0]);
+        let mut out = jpeg[..2].to_vec();
+        out.extend([0xFF, 0xE1]);
+        out.extend((exif.len() as u16 + 2).to_be_bytes());
+        out.extend(exif);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn exif_orientation_is_applied_when_a_photo_is_shrunk() {
+        let jpeg = encode(&screenshot(2000, 1000), image::ImageFormat::Jpeg);
+        let upright = fit_for_models(&jpeg).unwrap();
+        let (w, h) = size_of(&upright);
+        assert!(w > h, "{w}x{h}");
+        let turned = fit_for_models(&with_orientation(&jpeg, 6))
+            .unwrap()
+            .into_owned();
+        let (tw, th) = size_of(&turned);
+        assert!(th > tw, "{tw}x{th}");
+        assert_eq!((tw, th), (h, w));
+        assert!(fits(tw, th));
+    }
+
+    #[test]
+    fn a_header_that_claims_an_absurd_size_is_refused_undecoded() {
+        let error = fit_for_models(&png(100_000, 100_000)).unwrap_err();
+        assert!(error.contains("100000x100000"), "{error}");
+        // Within a side limit, but over 50 megapixels.
+        assert!(fit_for_models(&png(10_000, 6_000)).is_err());
+        assert!(fit_for_models(&png(16_385, 10)).is_err());
+        // Over the shrink threshold with a truncated body: decoding fails
+        // with a message instead of panicking.
+        let error = fit_for_models(&png(4000, 3000)).unwrap_err();
+        assert!(error.contains("could not be read"), "{error}");
+    }
+
+    #[test]
+    fn the_token_estimate_follows_the_stored_dimensions() {
+        let original = encode(&screenshot(3000, 2000), image::ImageFormat::Png);
+        let fitted = fit_for_models(&original).unwrap();
+        let (w, h) = size_of(&fitted);
+        let image = ImageRef::describe("shot.png", &fitted).unwrap();
+        assert_eq!((image.width, image.height), (Some(w), Some(h)));
+        assert_eq!(
+            image.estimated_tokens(Api::Anthropic),
+            image_tokens(Api::Anthropic, w, h)
+        );
+        assert!(image.estimated_tokens(Api::OpenAi) <= image_tokens(Api::OpenAi, 3000, 2000));
     }
 }
