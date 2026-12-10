@@ -113,7 +113,7 @@ async fn app(cli: Cli) -> Result<()> {
         if let Some(format) = service {
             print!(
                 "{}",
-                builder_app::scheduling::service::render(
+                commands::service::render(
                     *format,
                     &std::env::current_exe()?,
                     cli.home.as_deref(),

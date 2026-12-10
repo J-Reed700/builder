@@ -181,7 +181,6 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
             &[
                 &["rusqlite"],
                 &["builder_store"],
-                &["super", "store"],
                 &["reqwest"],
                 &["tokio"],
                 &["console"],
@@ -195,12 +194,15 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
 #[test]
 fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
     // builder-app is the application: it never reaches a frontend, whether the
-    // terminal, the remote host or the gateway, nor a terminal or server crate.
+    // terminal, the remote host or the gateway, nor a terminal, command-line or
+    // server crate. So the session service in it returns data that both the
+    // terminal and the remote host present in their own way.
     let frontends = [
         "builder",
         "builder-gateway",
         "builder-remote-protocol",
         "axum",
+        "clap",
         "console",
         "crossterm",
         "indicatif",
@@ -237,27 +239,6 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
             assert_boundaries(&file, &[&["crate", "memory"]]);
         }
     }
-}
-
-/// The session service returns data to both frontends, the terminal and the
-/// remote host, so it may use neither of them, their presentation, or the
-/// crates they draw and serve with.
-#[test]
-fn session_service_does_not_depend_on_frontends() {
-    assert_boundaries(
-        &root().join("crates/builder-app/src/session"),
-        &[
-            &["builder", "terminal", "ui"],
-            &["builder", "terminal", "input"],
-            &["builder", "presentation"],
-            &["builder", "remote"],
-            &["console"],
-            &["crossterm"],
-            &["indicatif"],
-            &["axum"],
-            &["builder_gateway"],
-        ],
-    );
 }
 
 #[test]
@@ -315,13 +296,11 @@ fn workspace_dependencies_follow_the_inward_rule() {
             "builder-provider" | "builder-tools" | "builder-embedding" => {
                 &["builder-core", "builder-config"]
             }
-            // The application still names the concrete Store in places; drop
-            // builder-store here once every caller goes through the domain's
-            // repository traits.
+            // The application reaches storage only through the domain's
+            // repository traits; the frontends open the store and hand it in.
             "builder-app" => &[
                 "builder-core",
                 "builder-config",
-                "builder-store",
                 "builder-provider",
                 "builder-tools",
                 "builder-embedding",
