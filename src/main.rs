@@ -189,6 +189,7 @@ async fn app(cli: Cli) -> Result<()> {
     // ignored (and `Workspace::notices` says so below).
     let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
     let resumed_profile = resume.as_ref().map(|s| s.profile.as_str());
+    let mut project_problem = false;
     // The one place the active server is asked what it serves, and only for a
     // project's alias that would move `--model` to another profile.
     let (served, served_notice) =
@@ -197,7 +198,33 @@ async fn app(cli: Cli) -> Result<()> {
         eprintln!("{said}");
     }
     let (mut stack, _, flags) =
-        commands::config::open_selected_stack(&config, &gate, &cli, resumed_profile, &served)?;
+        match commands::config::open_selected_stack(&config, &gate, &cli, resumed_profile, &served)
+        {
+            Ok(opened) => opened,
+            // A broken project file must not take `doctor` and `models` down
+            // with it: they run without the project's settings and say so. Only
+            // when the same start works without the project's layer is the
+            // project at fault; any other error is the user's own and stops here.
+            Err(error) if diagnosing => {
+                let opened = commands::config::open_selected_stack_ignoring_project(
+                    &config,
+                    &gate,
+                    &cli,
+                    resumed_profile,
+                    &served,
+                )
+                .map_err(|own| own.context("Could not open the selected profile"))?;
+                project_problem = true;
+                let problem = format!("project settings: {error:#}");
+                if matches!(cli.command, Some(Command::Doctor)) {
+                    println!("✗ {}", ui::safe(&problem));
+                } else {
+                    eprintln!("! {}", ui::safe(&problem));
+                }
+                opened
+            }
+            Err(error) => return Err(error),
+        };
     let mut profile_name = stack.name().to_owned();
     // Only the session's own overrides are saved; the project's values and
     // this run's flags are layered over them by `stack.resolve`.
@@ -221,6 +248,11 @@ async fn app(cli: Cli) -> Result<()> {
         Err(error) if diagnosing => Some(error),
         checked => checked.map(|()| None)?,
     };
+    // Each profile's failure to build an endpoint is a warning of its own, so
+    // an active profile that cannot build one does not stop the listing.
+    if let Some(Command::Models { all: true }) = &cli.command {
+        return commands::diagnostics::list_all(&stack, &resolved).await;
+    }
     let mut provider = Endpoint::new(profile.clone())?;
     if cli.model.is_some()
         && !cli.pick_model
@@ -232,16 +264,14 @@ async fn app(cli: Cli) -> Result<()> {
         profile = resolved.profile.clone();
         provider.reconfigure_in_place(&profile).await?;
     }
-    if let Some(Command::Models { all: true }) = &cli.command {
-        return commands::diagnostics::list_all(&stack, &resolved).await;
-    }
     // What was typed, and the endpoint it was typed for: a session that moves
     // to another profile keeps only the portable part, and gets all of it
     // back on returning here.
     let typed = TypedFlags::for_stack(flags.clone(), &stack);
     if diagnosing {
-        return commands::diagnostics::run(
-            matches!(cli.command, Some(Command::Doctor)),
+        let doctor = matches!(cli.command, Some(Command::Doctor));
+        commands::diagnostics::run(
+            doctor,
             references.as_ref(),
             &home,
             &config_home,
@@ -250,7 +280,14 @@ async fn app(cli: Cli) -> Result<()> {
             &provider,
             &mut store,
         )
-        .await;
+        .await?;
+        // `doctor` prints each failure it finds; it must also say so in its
+        // exit status, so a script can tell.
+        ensure!(
+            !doctor || (references.is_none() && !project_problem),
+            "doctor found a problem; see the lines marked ✗ above"
+        );
+        return Ok(());
     }
     ensure!(
         profile.supports_chat(),

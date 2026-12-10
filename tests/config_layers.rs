@@ -208,17 +208,22 @@ fn a_trusted_project_file_outside_the_allow_list_is_an_error_naming_the_key_and_
         ),
     ] {
         env.project_file(relative, snippet);
-        for args in [
-            &["config", "show", "--effective"][..],
-            &["doctor"],
-            &["run", "hello"],
-        ] {
+        for args in [&["config", "show", "--effective"][..], &["run", "hello"]] {
             let err = env.fails(args);
             assert!(
                 err.contains(key) && err.contains(relative),
                 "{args:?} / {snippet}: {err}"
             );
         }
+        // `doctor` still runs, without the project's settings, and reports it
+        // (this endpoint is unreachable, so it ends with that failure as well).
+        let report = String::from_utf8_lossy(&env.run(&["doctor"]).stdout).into_owned();
+        assert!(
+            report.contains("project settings")
+                && report.contains(key)
+                && report.contains(relative),
+            "doctor / {snippet}: {report}"
+        );
         std::fs::remove_file(env.workspace.path().join(relative)).unwrap();
     }
 }

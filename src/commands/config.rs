@@ -36,6 +36,24 @@ pub(crate) fn open_selected_stack(
     })
 }
 
+/// [`open_selected_stack`] for `doctor` and `models`, which must still work
+/// when a trusted project's file is broken (a forbidden key after a `git
+/// pull`): the stack opens through a gate that read nothing and honors
+/// nothing ([`Gate::unread`]), so no project file is read at all. An error
+/// from this is not the project's.
+pub(crate) fn open_selected_stack_ignoring_project(
+    config: &Config,
+    gate: &Gate,
+    cli: &Cli,
+    fallback_profile: Option<&str>,
+    served: &[String],
+) -> Result<(Stack, Option<String>, ProfileOverrides)> {
+    let unread = Gate::unread(gate.root())?;
+    open_selected_stack_with(config, cli, fallback_profile, served, |profile| {
+        open_stack(config, &unread, profile)
+    })
+}
+
 /// Whether a project's alias moved `resolution` to another profile than the
 /// stack's own.
 fn moved_by_project_alias(stack: &Stack, resolution: &ModelResolution) -> bool {
