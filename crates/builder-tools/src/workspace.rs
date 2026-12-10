@@ -426,7 +426,8 @@ impl Workspace {
         let rel = resolved.strip_prefix(&self.root)?;
         ensure!(
             !rel.components()
-                .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".builder"))),
+                .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".builder")))
+                && !builder_core::config::trust::is_gated_path(rel),
             "Builder metadata and .git internals are protected"
         );
         ensure!(

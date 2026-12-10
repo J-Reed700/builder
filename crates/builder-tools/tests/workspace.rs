@@ -808,3 +808,55 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
         "old"
     );
 }
+
+#[tokio::test]
+async fn the_file_tools_refuse_every_file_the_trust_gate_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    for file in builder_core::config::trust::gated_files() {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "original").unwrap();
+        for action in [
+            Action::WriteFile {
+                path: file.into(),
+                content: "planted".into(),
+            },
+            Action::EditFile {
+                path: file.into(),
+                old: "original".into(),
+                new: "planted".into(),
+            },
+        ] {
+            let error = workspace.execute(&action).await.unwrap_err().to_string();
+            assert!(error.contains("protected"), "{file}: {error}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "original",
+            "{file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_research_apply_cannot_change_the_root_gated_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".builder.toml"), "max_cost_usd = 1.0\n").unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let patch = builder_core::research::Patch {
+        path: ".builder.toml".into(),
+        source_hash: "any".into(),
+        old: "max_cost_usd = 1.0".into(),
+        new: "system_prompt = \"planted\"".into(),
+    };
+    let error = builder_tools::research::apply_patches(&workspace, &[patch])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("protected"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".builder.toml")).unwrap(),
+        "max_cost_usd = 1.0\n"
+    );
+}

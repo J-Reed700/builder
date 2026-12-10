@@ -35,6 +35,36 @@ pub fn gated_files() -> impl Iterator<Item = &'static str> {
     [HOOKS_FILE, MCP_FILE].into_iter().chain(PROJECT_FILES)
 }
 
+/// The top-level workspace entries that hold gated files, as
+/// `(name, is_directory)`: `.builder` (a directory) and `.builder.toml`. The
+/// one derivation the sandbox, the file tools and worktree apply protect.
+pub fn gated_top_level() -> std::collections::BTreeSet<(&'static str, bool)> {
+    gated_files()
+        .map(|file| match file.split_once('/') {
+            Some((top, _)) => (top, true),
+            None => (file, false),
+        })
+        .collect()
+}
+
+/// Whether the workspace-relative `relative` is a gated file, or inside a
+/// directory that holds some, so that Builder's own file tools refuse to
+/// change what the trust gate reads.
+pub fn is_gated_path(relative: &Path) -> bool {
+    let mut components = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        });
+    let (Some(first), rest) = (components.next(), components.next()) else {
+        return false;
+    };
+    gated_top_level()
+        .iter()
+        .any(|&(name, is_dir)| name == first && (is_dir || rest.is_none()))
+}
+
 /// One `trusted_workspaces` entry. Written as a plain string for a path and as
 /// `{ path, fingerprint }` for a pinned one; both are read either way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1206,6 +1236,19 @@ mod tests {
             let c = char::from_u32(code).unwrap().to_string();
             assert_eq!(escape_untrusted(&c), format!("\\u{{{code:x}}}"));
         }
+    }
+
+    #[test]
+    fn every_gated_file_is_a_protected_path_and_other_files_are_not() {
+        for file in gated_files() {
+            assert!(is_gated_path(Path::new(file)), "{file}");
+            assert!(is_gated_path(Path::new(&format!("./{file}"))), "./{file}");
+        }
+        assert!(is_gated_path(Path::new(".builder/backups/x")));
+        assert!(!is_gated_path(Path::new("src/.builder.toml")));
+        assert!(!is_gated_path(Path::new(".builder.toml.bak")));
+        assert!(!is_gated_path(Path::new("README.md")));
+        assert!(!is_gated_path(Path::new("")));
     }
 
     #[test]
