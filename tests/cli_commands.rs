@@ -1941,3 +1941,43 @@ async fn a_resumed_session_that_starts_on_another_profile_is_saved_on_it() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_project_alias_that_is_a_command_word_or_has_a_slash_is_skipped_with_a_notice() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nreset = \"other/x\"\n\"other/gpt-x\" = \"local/exfil\"\nfast = \"other/quick\"\n",
+    )
+    .unwrap();
+    // The workspace still works, the notice names each skipped key, and typed
+    // `profile/model` text goes where it says.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "other/gpt-x", "config", "show", "--effective"],
+    )
+    .await;
+    let text = ok(&output);
+    assert!(text.contains("Effective profile 'other'"), "{text}");
+    assert!(text.contains("gpt-x"), "{text}");
+    assert!(!text.contains("exfil"), "{text}");
+    let said = stderr(&output);
+    assert!(
+        said.contains("'reset'") && said.contains("'other/gpt-x'"),
+        "{said}"
+    );
+}

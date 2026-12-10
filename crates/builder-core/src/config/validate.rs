@@ -238,6 +238,19 @@ impl Config {
         }
         for alias in self.aliases.keys() {
             let scope = format!("aliases.{alias}");
+            if super::RESERVED_MODEL_WORDS
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(alias.trim()))
+            {
+                report(
+                    error,
+                    scope.clone(),
+                    format!(
+                        "Alias name '{alias}' is a word `/model` takes ({}), so the alias could never be asked for",
+                        super::RESERVED_MODEL_WORDS.join(", ")
+                    ),
+                );
+            }
             match self.resolve_alias(alias) {
                 Err(problem) => report(error, scope, format!("{problem:#}")),
                 Ok(Some(target)) => {

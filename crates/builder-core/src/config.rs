@@ -1158,6 +1158,11 @@ impl ModelResolution {
     }
 }
 
+/// Words `/model` reads as commands (`/model reset`, `/model save`), so an
+/// alias of that name could never be asked for: the command wins. (A profile
+/// of that name collides with nothing: a profile is only read before a `/`.)
+pub const RESERVED_MODEL_WORDS: [&str; 2] = ["reset", "save"];
+
 /// How many aliases a name may chain through before it is an error.
 pub const MAX_ALIAS_DEPTH: usize = 4;
 
@@ -2567,6 +2572,41 @@ allow_shell_prefixes = ["cargo test"]
         );
         // A plain id on the current profile has no notice.
         assert_eq!(notice(&by("mystery", false)), None);
+    }
+
+    #[test]
+    fn profiles_named_like_aliases_or_model_words_are_fine_but_such_aliases_are_not() {
+        // A profile is only read before a `/`, and an alias only as the whole
+        // text, so neither shadows the other: `fast` names the profile for
+        // `--profile fast` and `fast/m`, and the alias for `--model fast`.
+        let mut config = Config::default();
+        config.aliases.insert("fast".into(), "local/small".into());
+        for name in ["fast", "reset", "save"] {
+            config.add_profile(name, Profile::default(), false).unwrap();
+        }
+        let by = |text: &str| {
+            config
+                .resolve_model("local", &[], text, |_| false)
+                .unwrap()
+                .choice
+        };
+        assert_eq!(by("fast").model, "small");
+        assert_eq!(by("save/x").profile, "save");
+        // A config that already names such a profile loads and runs.
+        let loaded = config_from("default_profile = \"save\"\n[profiles.save]\n[profiles.reset]\n");
+        loaded.check_references("save").unwrap();
+        assert_eq!(loaded.profile(Some("reset")).unwrap().0, "reset");
+        // `/model reset` and `/model save` are commands, so an alias of that
+        // name could never be used: `config validate` says so.
+        config.aliases.insert("Reset".into(), "local/x".into());
+        let issues = config.validate_all();
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.scope == "aliases.Reset"
+                    && issue.message.contains("`/model` takes")),
+            "{issues:?}"
+        );
     }
 
     #[test]
