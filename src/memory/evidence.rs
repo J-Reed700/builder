@@ -2,10 +2,9 @@
 //! active journal entries and current workspace files.
 use super::{MemoryRuntime, bounded};
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::memory::MemoryRepository;
 use builder_core::{
     domain::markers::is_runtime_synthesized,
-    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryRepository, digest},
     domain::protocol::{Message, Role, ToolCall},
 };
 use builder_tools::{Action, Workspace, security::redact};

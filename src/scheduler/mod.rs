@@ -8,12 +8,11 @@ use crate::{
     ui,
 };
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::schedule::ScheduleRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, ProfileOverrides, SessionInputs},
     domain::markers::SCHEDULED_PROMPT_HEADER,
-    domain::schedule::{Access, Run, RunStatus, Schedule},
+    domain::schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
+    domain::session::SessionRepository,
 };
 use builder_provider::Endpoint;
 use builder_tools::{Workspace, WorkspacePolicy};

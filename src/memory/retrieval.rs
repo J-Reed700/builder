@@ -1,11 +1,10 @@
 //! Memory ranking, freshness filtering, and bounded context packets.
 use super::{MemoryRuntime, bounded};
 use anyhow::{Result, ensure};
-use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
-    domain::memory::{Memory, cosine},
+    domain::memory::{Memory, MemoryRepository, cosine},
     domain::protocol::{Message, Role},
+    domain::session::SessionRepository,
 };
 use builder_tools::Workspace;
 use serde_json::{Value, json};

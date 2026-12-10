@@ -5,12 +5,11 @@ use super::{
     scope,
 };
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::research::ResearchRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::PipelineSettings,
     domain::protocol::{Message, Role},
-    domain::research::Request,
+    domain::research::{Request, ResearchRepository},
+    domain::session::SessionRepository,
 };
 use builder_provider::Provider;
 use builder_tools::{

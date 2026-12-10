@@ -17,8 +17,7 @@ use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig, ToolChoice},
-    domain::execution::AttemptOutcome,
-    domain::execution::ToolOutcome,
+    domain::execution::{AttemptOutcome, ToolOutcome},
     domain::protocol::{Message, Role, ToolCall},
     domain::research::Phase,
     domain::todo::List as TodoList,

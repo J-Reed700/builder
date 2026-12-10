@@ -19,9 +19,11 @@
 //! would not be a measurement of that request's conversation and overhead.
 use super::{Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens};
 use anyhow::Result;
-use builder_core::domain::usage::UsageRepository;
 use builder_core::{
-    config::Profile, domain::memory::digest, domain::protocol::Message, domain::usage::UsageSample,
+    config::Profile,
+    domain::memory::digest,
+    domain::protocol::Message,
+    domain::usage::{UsageRepository, UsageSample},
 };
 use builder_provider::Provider;
 
@@ -262,10 +264,10 @@ impl<P: Provider> Agent<P> {
 mod tests {
     use super::{Calibration, RequestSize, source};
     use crate::agent::{Agent, AgentEvent, ApprovalMode};
-    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         config::{Api, Profile},
         domain::memory::digest,
+        domain::session::SessionRepository,
         store::{Store, UsageSample},
     };
     use builder_provider::Endpoint;
