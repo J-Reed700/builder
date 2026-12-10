@@ -752,6 +752,20 @@ impl ProfilePatch {
     }
 }
 
+/// The routing roles, in the order the role table lists them.
+pub const ROUTING_ROLES: [&str; 4] = ["planner", "implementer", "reviewer", "small"];
+
+/// Every `routing.*` key. A remote client may set them despite their
+/// Destination scope: the one explicit exception in
+/// [`ProfileOverrides::is_remotely_settable`].
+pub const ROUTING_KEYS: [&str; 5] = [
+    "routing.planner",
+    "routing.implementer",
+    "routing.reviewer",
+    "routing.small",
+    "routing.escalate_on_stall",
+];
+
 impl ProfileOverrides {
     /// Whether the session's overrides may be written to the session store.
     /// The store keeps them in plain text, so a header value that is a
@@ -797,6 +811,13 @@ impl ProfileOverrides {
     pub fn is_endpoint_bound(key: &str) -> bool {
         Self::scope_of(key).is_none_or(|scope| scope != Scope::Host)
     }
+    /// The canonical `routing.*` key `raw` names, by the same parsing
+    /// [`Self::apply_assignments`] uses (so `routing .planner` and
+    /// `Routing.Planner` are `routing.planner`), or `None` for any other key.
+    pub fn routing_key(raw: &str) -> Option<&'static str> {
+        let canonical = canonicalize_key(raw).ok()?;
+        ROUTING_KEYS.iter().copied().find(|key| *key == canonical)
+    }
     /// Whether a remote client may set `key` for its own chat: the settings
     /// that drive or tune a model, never one that changes where requests go,
     /// whose credentials or certificates they carry, or what the host's owner
@@ -804,7 +825,16 @@ impl ProfileOverrides {
     /// settable. `model` is chosen through the model grammar, not here.
     /// Destination keys are always endpoint-bound; the model keys are bound
     /// too yet settable, so the two answers differ only for them.
+    ///
+    /// One named exception: the role routing keys ([`ROUTING_KEYS`]).
+    /// A role target can only name a profile the user already configured,
+    /// the same reach `switch_profile` gives a remote chat, and the router's
+    /// admission still applies to it. Their scope stays Destination, which
+    /// is what keeps them from following a flag to another endpoint.
     pub fn is_remotely_settable(key: &str) -> bool {
+        if Self::routing_key(key).is_some() {
+            return true;
+        }
         Self::scope_of(key).is_some_and(|scope| scope != Scope::Destination)
     }
     /// Drop the session's overrides that describe one particular model or
@@ -1981,11 +2011,6 @@ mod tests {
             "api",
             "api_key_env",
             "max_cost_usd",
-            "routing.planner",
-            "routing.implementer",
-            "routing.reviewer",
-            "routing.small",
-            "routing.escalate_on_stall",
             "completion",
             "headers.X-Org",
             "env_headers.X-Org",
@@ -2012,6 +2037,38 @@ mod tests {
             assert!(ProfileOverrides::is_remotely_settable(key), "{key}");
         }
         assert!(!ProfileOverrides::is_remotely_settable("no_such_setting"));
+        // The role routing keys are the one named exception: settable
+        // remotely, yet still Destination scope, so still endpoint-bound.
+        // One spelling rule: the shared parser's, with `routing_key` its answer.
+        for spelled in ["routing .planner", "Routing. Planner", " routing.planner "] {
+            assert_eq!(
+                ProfileOverrides::routing_key(spelled),
+                Some("routing.planner")
+            );
+            assert!(ProfileOverrides::is_remotely_settable(spelled), "{spelled}");
+        }
+        assert_eq!(ProfileOverrides::routing_key("temperature"), None);
+        assert_eq!(ProfileOverrides::routing_key("routing.nope"), None);
+        // The key list and the role list agree.
+        let from_roles: Vec<String> = ROUTING_ROLES
+            .iter()
+            .map(|r| format!("routing.{r}"))
+            .collect();
+        assert_eq!(from_roles, ROUTING_KEYS[..4]);
+        for key in ROUTING_KEYS {
+            assert!(ProfileOverrides::is_remotely_settable(key), "{key}");
+            assert!(ProfileOverrides::is_endpoint_bound(key), "{key}");
+            assert!(ProfileOverrides::scope_of(key) == Some(Scope::Destination));
+        }
+        // Every other Destination key is still refused remotely.
+        for spec in FIELD_SPECS.iter().filter(|s| s.scope == Scope::Destination) {
+            assert_eq!(
+                ProfileOverrides::is_remotely_settable(spec.key),
+                ROUTING_KEYS.contains(&spec.key),
+                "{}",
+                spec.key
+            );
+        }
         // Everything but the host-driving keys stays bound to its endpoint.
         for spec in FIELD_SPECS {
             assert_eq!(
