@@ -1611,15 +1611,18 @@ mod tests {
                 end_line: None,
             })
             .unwrap();
-        workspace
-            .execute(&Action::EditFile {
-                path: "note.txt".into(),
-                old: "original".into(),
-                new: "turn1".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::EditFile {
+                    path: "note.txt".into(),
+                    old: "original".into(),
+                    new: "turn1".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
                     session_id: &session,
@@ -1641,15 +1644,18 @@ mod tests {
             .append(&session, &Message::text(Role::User, "second edit"))
             .unwrap();
         let t2 = store.latest_user_seq(&session).unwrap();
-        workspace
-            .execute(&Action::EditFile {
-                path: "note.txt".into(),
-                old: "turn1".into(),
-                new: "turn2".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::EditFile {
+                    path: "note.txt".into(),
+                    old: "turn1".into(),
+                    new: "turn2".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
                     session_id: &session,
