@@ -820,6 +820,31 @@ command = 'echo "shell is forbidden" >&2; exit 1'
 }
 
 #[tokio::test]
+async fn file_tools_refuse_a_configuration_directory_that_does_not_exist_yet() {
+    // The tempdir is spelled through a symlink on macOS (`/var` for
+    // `/private/var`), and the directory is not created, so it cannot be
+    // canonicalized as given.
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join("custom/builder-home");
+    assert!(!config_dir.exists());
+    let workspace = open_with(home.path(), &[], &config_dir);
+
+    let write = workspace
+        .execute(&Action::WriteFile {
+            path: "custom/builder-home/hooks.toml".into(),
+            content: "[[pre_tool_use]]\n".into(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        write.contains("Builder's configuration directory"),
+        "{write}"
+    );
+    assert!(!config_dir.exists());
+}
+
+#[tokio::test]
 async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
     // A workspace of `~` contains `~/.config/builder`, wherever it resolves.
     let home = tempfile::tempdir().unwrap();
