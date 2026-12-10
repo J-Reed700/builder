@@ -1,6 +1,7 @@
 //! State/provenance tests, deliberately separate from model selection accuracy.
 use anyhow::Result;
 use builder::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
