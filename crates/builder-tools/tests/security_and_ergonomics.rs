@@ -443,14 +443,19 @@ command = 'echo "verified:$BUILDER_TOOL_PATH"'
     );
     assert!(blocked.contains("policy denied command"), "{blocked}");
 
-    // PostToolUse runs after write_file on *.rs and appends compact feedback.
-    let receipt = workspace
-        .execute(&Action::WriteFile {
-            path: "src/ok.rs".into(),
-            content: "pub fn ok() {}\n".into(),
-        })
+    // PostToolUse runs after write_file on *.rs and gives compact feedback,
+    // which the application appends to the result. `execute` runs none.
+    let write = Action::WriteFile {
+        path: "src/ok.rs".into(),
+        content: "pub fn ok() {}\n".into(),
+    };
+    let output = workspace.execute(&write).await.unwrap();
+    assert!(!output.contains("[hook:"), "{output}");
+    let feedback = workspace
+        .post_tool_use(&write, true, &output)
         .await
         .unwrap();
+    let receipt = Workspace::with_post_feedback(output, &feedback);
     assert!(receipt.contains("[hook:verify-rs ok]"), "{receipt}");
     assert!(receipt.contains("verified:src/ok.rs"), "{receipt}");
 }
@@ -730,10 +735,10 @@ tools = ["list_files"]
 command = 'echo "VERDICT-MARKER"'
 "#,
     );
-    let output = workspace
-        .execute(&Action::ListFiles { glob: None })
-        .await
-        .unwrap();
+    let list = Action::ListFiles { glob: None };
+    let output = workspace.execute(&list).await.unwrap();
+    let feedback = workspace.post_tool_use(&list, true, &output).await.unwrap();
+    let output = Workspace::with_post_feedback(output, &feedback);
     assert!(output.len() <= 32 * 1024, "{}", output.len());
     assert!(
         output.contains("[output truncated]"),
@@ -1050,4 +1055,50 @@ fn opening_a_workspace_enforces_the_policy_it_is_given() {
             .verdict(&denied),
         Verdict::Pass
     ));
+}
+
+/// The file tools refuse gated and git-internal paths whatever their case, also
+/// when the entry does not exist yet (a case-insensitive volume would open it).
+#[tokio::test]
+async fn file_tools_refuse_gated_and_git_paths_in_any_case() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+    std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    for root in [dir.path(), fresh.path()] {
+        let workspace = Workspace::unenforced(root).unwrap();
+        for path in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".git/info/attributes",
+            ".GIT/Config",
+            ".Git/HOOKS/pre-commit",
+            ".git/INFO/attributes",
+            ".BUILDER/hooks.toml",
+            ".Builder.toml",
+            ".builder/MCP.json",
+        ] {
+            let write = workspace
+                .execute(&Action::WriteFile {
+                    path: path.into(),
+                    content: "x".into(),
+                })
+                .await;
+            assert!(write.is_err(), "write_file {path} succeeded");
+            let edit = workspace
+                .execute(&Action::EditFile {
+                    path: path.into(),
+                    old: "[core]".into(),
+                    new: "[core]\nfsmonitor = x".into(),
+                })
+                .await;
+            assert!(edit.is_err(), "edit_file {path} succeeded");
+        }
+        assert!(!root.join(".BUILDER").exists() && !root.join(".Builder.toml").exists());
+        assert!(!root.join(".git/info/attributes").exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+        "[core]\n"
+    );
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 fn commands(line: &str) -> Vec<String> {
-    resolve(line, false)
+    resolve(line)
         .commands
         .iter()
         .map(|command| command.join(" "))
@@ -13,7 +13,8 @@ fn runs(line: &str, command: &str) -> bool {
 }
 
 fn is_opaque(line: &str) -> bool {
-    !resolve(line, false).opaque.is_empty()
+    let resolved = resolve(line);
+    !resolved.opaque.is_empty() || !resolved.blind.is_empty()
 }
 
 #[test]
@@ -21,12 +22,19 @@ fn a_path_and_quotes_reduce_to_the_program_name() {
     for line in [
         "/bin/rm x",
         "./rm x",
+        // A local script named `rm` is read as `rm`: a rule over-matches it,
+        // which is the safe side.
+        "~/bin/rm x",
         "'rm' x",
         "\"rm\" x",
         "\\rm x",
         "r\"\"m x",
         "r\\m x",
         "/usr/bin/../bin/'r'm x",
+        "$'\\x72m' x",
+        "$'\\162\\155' x",
+        "$'r\\x6d' x",
+        "gxargs rm x",
     ] {
         assert!(runs(line, "rm x"), "{line}");
     }
@@ -83,9 +91,9 @@ fn compound_commands_are_walked() {
     ] {
         assert!(runs(line, "rm x"), "{line:?}: {:?}", commands(line));
         assert!(
-            resolve(line, false).opaque.is_empty(),
+            resolve(line).opaque.is_empty(),
             "{line:?}: {:?}",
-            resolve(line, false).opaque
+            resolve(line).opaque
         );
     }
 }
@@ -170,11 +178,7 @@ fn wrappers_are_seen_through_with_their_options() {
         "timeout 5 nice -n 5 sudo -u a env X=1 nohup rm x",
     ] {
         assert!(runs(line, "rm x"), "{line:?}: {:?}", commands(line));
-        assert!(
-            !is_opaque(line),
-            "{line:?}: {:?}",
-            resolve(line, false).opaque
-        );
+        assert!(!is_opaque(line), "{line:?}: {:?}", resolve(line).opaque);
     }
 }
 
@@ -214,11 +218,7 @@ fn a_shell_given_a_string_has_the_string_parsed() {
         "env FOO=1 bash -c 'rm x'",
     ] {
         assert!(runs(line, "rm x"), "{line:?}: {:?}", commands(line));
-        assert!(
-            !is_opaque(line),
-            "{line:?}: {:?}",
-            resolve(line, false).opaque
-        );
+        assert!(!is_opaque(line), "{line:?}: {:?}", resolve(line).opaque);
     }
 }
 
@@ -257,7 +257,6 @@ fn what_cannot_be_known_is_reported_opaque() {
         "${X} x",
         "r? x",
         "{rm,ls} x",
-        "$'\\x72m' x",
         "eval 'rm x'",
         "source ./a.sh",
         ". ./a.sh",
@@ -283,11 +282,7 @@ fn what_cannot_be_known_is_reported_opaque() {
         "find . -exec $X {} +",
         "true )",
     ] {
-        assert!(
-            is_opaque(line),
-            "{line:?} resolved: {:?}",
-            resolve(line, false)
-        );
+        assert!(is_opaque(line), "{line:?} resolved: {:?}", resolve(line));
     }
 }
 
@@ -304,27 +299,18 @@ fn plain_commands_are_not_opaque() {
         "[ -f a ] && echo yes",
         "grep -rn 'a(b' src",
     ] {
-        assert!(
-            !is_opaque(line),
-            "{line:?}: {:?}",
-            resolve(line, false).opaque
-        );
+        assert!(!is_opaque(line), "{line:?}: {:?}", resolve(line).opaque);
     }
 }
 
 #[test]
-fn case_insensitive_resolution_lowercases_the_program() {
-    let out = resolve("RM -rf x; SUDO Rm y", true);
+fn program_names_are_always_lowercased() {
+    let out = resolve("RM -rf x; SUDO Rm y");
     assert!(
         out.commands
             .contains(&vec!["rm".into(), "-rf".into(), "x".into()])
     );
     assert!(out.commands.contains(&vec!["rm".into(), "y".into()]));
-    assert!(
-        resolve("RM x", false)
-            .commands
-            .contains(&vec!["RM".into(), "x".into()])
-    );
 }
 
 #[test]
@@ -349,7 +335,7 @@ fn literal_program_refuses_expansions() {
 fn programs_that_run_other_commands_are_known() {
     for program in [
         "sh", "bash", "env", "sudo", "xargs", "chrt", "busybox", "ssh", "eval", "source", ".",
-        "exec", "command",
+        "exec", "command", "tmux", "npx", "taskset", "coproc", "toybox", "pwsh",
     ] {
         assert!(runs_other_commands(program), "{program}");
     }
@@ -357,4 +343,18 @@ fn programs_that_run_other_commands_are_known() {
         assert!(!runs_other_commands(program), "{program}");
     }
     assert!(is_subcommand_cli("git") && !is_subcommand_cli("rm"));
+}
+
+#[test]
+fn no_program_is_in_two_of_the_kind_tables() {
+    for launcher in LAUNCHERS {
+        assert!(
+            !SUBCOMMAND_CLIS.iter().any(|(name, _)| name == launcher),
+            "{launcher} is in LAUNCHERS and SUBCOMMAND_CLIS; set `starts_command` instead"
+        );
+        assert!(matches!(kind_of(launcher), Kind::Launcher), "{launcher}");
+    }
+    assert!(matches!(kind_of("uv"), Kind::SubcommandCli(o) if o.starts_command));
+    assert!(runs_other_commands("uv") && runs_other_commands("tmux"));
+    assert!(!runs_other_commands("git"));
 }

@@ -328,7 +328,7 @@ impl PermissionPolicy {
                 .config_shell_prefixes
                 .iter()
                 .chain(self.session_shell_prefixes.iter())
-                .any(|prefix| starts_with_words(command.split_whitespace(), prefix, false))
+                .any(|prefix| starts_with_words(command.split_whitespace(), prefix))
     }
 }
 

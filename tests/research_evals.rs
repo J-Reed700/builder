@@ -237,7 +237,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                             AgentEvent::ToolStarted { .. } => tools += 1,
                             _ => {}
                         },
-                        &mut allowed,
+                        &mut |approval: &builder::agent::Approval<'_>| allowed(approval),
                     ),
                 )
                 .await;

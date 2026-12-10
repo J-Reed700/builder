@@ -7,25 +7,55 @@
 //! them as a required [`crate::WorkspacePolicy`], and a subagent's workspace
 //! inherits its parent's, so an application cannot open a workspace and forget
 //! them. A bare `Workspace::unenforced` enforces none and is for tools and tests.
+//! The workspace judges them again where an action runs, so a caller that goes
+//! around the agent's dispatch (`research`, a worktree child) cannot skip them.
+//!
+//! These rules are a guardrail, not a sandbox: they catch a model's mistakes
+//! and the common ways of spelling a command differently, and they judge what a
+//! command line states. The OS sandbox is the boundary.
 //!
 //! A shell command is matched by what it would run, as
-//! [`command_words::resolve`] reads it, not by how it is spelled. A command the
-//! rules cannot see through is put to the user whenever any shell rule is
-//! configured, because it might be the one a deny names.
+//! [`command_words::resolve`] reads it, not by how it is spelled. A **deny**
+//! needs a statically resolved match. What the resolver cannot see through is
+//! opaque (`eval`, a launcher, `python -c`), and an opaque construct only ever
+//! *asks*, and only when any word of the whole line is the program a rule starts
+//! with. `bash script.sh` is left alone, and `bash script.sh rm` or
+//! `python -c 'import os; os.system("rm x")'` are not. What is *blind* hides
+//! the program itself (a command named by an expansion such as `$x$y`, an awk
+//! program that calls `system(`, a sed `e` command, `make -f -`), so it asks
+//! whenever any shell rule exists, whether or not the line spells a ruled
+//! program. A script file, and a binary copied under another name, are outside
+//! what a command line states and are left alone: the sandbox is the boundary.
+//!
+//! Tool rules (`deny_tools`, `ask_tools`) name tools as the model calls them,
+//! with one family: `shell_bg` is covered by an entry for `shell`.
 
 use crate::{Action, command_words};
 use builder_core::config::PermissionsConfig;
-use std::{collections::BTreeSet, path::Path};
+use std::collections::BTreeSet;
 
 /// What the rules say about one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// No rule applies.
     Pass,
-    /// The user must be asked, whatever the approval mode.
-    Ask,
+    /// The user must be asked, whatever the approval mode. The reason says why:
+    /// which rule matched, or what could not be seen through.
+    Ask(String),
     /// Refused, whatever the approval mode. The reason says which rule.
     Deny(String),
+}
+
+/// Proof that the user was asked about a call and said yes, which is what
+/// [`crate::Workspace::execute_approved`] takes. It can only come from an answer.
+#[derive(Debug)]
+pub struct UserApproval(());
+
+impl UserApproval {
+    /// `Some` only for a yes.
+    pub fn from_answer(yes: bool) -> Option<Self> {
+        yes.then_some(Self(()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +66,21 @@ struct ShellRule {
     prefix: String,
 }
 
+impl ShellRule {
+    fn program(&self) -> &str {
+        self.prefix.split(' ').next().unwrap_or_default()
+    }
+}
+
+/// The tools an entry for another tool also covers: `shell_bg` runs what
+/// `shell` runs, so denying or asking about `shell` covers it.
+fn covering_names(tool: &str) -> Vec<&str> {
+    match tool {
+        "shell_bg" => vec!["shell_bg", "shell"],
+        other => vec![other],
+    }
+}
+
 /// The deny and ask lists of `[permissions]`, ready to match.
 #[derive(Debug, Clone, Default)]
 pub struct PermissionRules {
@@ -43,13 +88,14 @@ pub struct PermissionRules {
     ask_tools: BTreeSet<String>,
     deny_shell: Vec<ShellRule>,
     ask_shell: Vec<ShellRule>,
-    /// Program names and rules compare without regard to case, because the
-    /// workspace's filesystem does (see [`filesystem_ignores_case`]).
-    case_insensitive: bool,
 }
 
 impl PermissionRules {
-    pub fn new(config: &PermissionsConfig, case_insensitive: bool) -> Self {
+    /// Rules and program names always compare without regard to case: `RM`
+    /// runs `rm` on a case-insensitive volume wherever the workspace is, and
+    /// folding it where it does not only widens a rule. (It folds the other
+    /// words of a rule too, so `kubectl delete ns Prod` also matches `prod`.)
+    pub fn new(config: &PermissionsConfig) -> Self {
         let tools = |names: &[String]| {
             names
                 .iter()
@@ -61,7 +107,7 @@ impl PermissionRules {
                 .iter()
                 .map(|entry| ShellRule {
                     entry: entry.clone(),
-                    prefix: rule_prefix(entry, case_insensitive),
+                    prefix: rule_prefix(entry),
                 })
                 .filter(|rule| !rule.prefix.is_empty())
                 .collect()
@@ -71,19 +117,25 @@ impl PermissionRules {
             ask_tools: tools(&config.ask_tools),
             deny_shell: shell(&config.deny_shell_prefixes),
             ask_shell: shell(&config.ask_shell_prefixes),
-            case_insensitive,
         }
     }
 
     /// Judge one action. Deny outranks ask.
     pub fn verdict(&self, action: &Action) -> Verdict {
         let tool = action.tool_name().to_ascii_lowercase();
-        if self.deny_tools.contains(&tool) {
-            return Verdict::Deny(format!("the tool `{tool}` is in [permissions] deny_tools"));
+        let covering = covering_names(&tool);
+        if let Some(entry) = covering
+            .iter()
+            .find(|name| self.deny_tools.contains(**name))
+        {
+            return Verdict::Deny(format!(
+                "the tool `{tool}` is in [permissions] deny_tools{}",
+                via(&tool, entry)
+            ));
         }
-        let resolved = shell_command(action)
-            .filter(|_| !self.deny_shell.is_empty() || !self.ask_shell.is_empty())
-            .map(|command| command_words::resolve(command, self.case_insensitive));
+        let line = shell_command(action)
+            .filter(|_| !self.deny_shell.is_empty() || !self.ask_shell.is_empty());
+        let resolved = line.map(command_words::resolve);
         if let Some(resolved) = &resolved
             && let Some(rule) = self.first_match(&self.deny_shell, resolved)
         {
@@ -92,11 +144,49 @@ impl PermissionRules {
                 rule.entry
             ));
         }
-        let asks = self.ask_tools.contains(&tool)
-            || resolved.as_ref().is_some_and(|resolved| {
-                self.first_match(&self.ask_shell, resolved).is_some() || !resolved.opaque.is_empty()
-            });
-        if asks { Verdict::Ask } else { Verdict::Pass }
+        if let Some(entry) = covering.iter().find(|name| self.ask_tools.contains(**name)) {
+            return Verdict::Ask(format!(
+                "the tool `{tool}` is in [permissions] ask_tools{}",
+                via(&tool, entry)
+            ));
+        }
+        if let (Some(resolved), Some(line)) = (&resolved, line) {
+            if let Some(rule) = self.first_match(&self.ask_shell, resolved) {
+                return Verdict::Ask(format!(
+                    "a command it runs matches [permissions] ask_shell_prefixes entry `{}`",
+                    rule.entry
+                ));
+            }
+            if let Some(reason) = self.unseen_reason(resolved, line) {
+                return Verdict::Ask(reason);
+            }
+        }
+        Verdict::Pass
+    }
+
+    /// Why what could not be resolved needs asking about, if it does: the line
+    /// names a program a rule is about, so the payload may be that program.
+    fn unseen_reason(&self, resolved: &command_words::Resolution, line: &str) -> Option<String> {
+        if let Some(construct) = resolved.blind.first() {
+            let rule = self.deny_shell.iter().chain(&self.ask_shell).next()?;
+            return Some(format!(
+                "could not see through {construct}, so it may run `{}`, which the [permissions] entry `{}` is about",
+                rule.program(),
+                rule.entry
+            ));
+        }
+        let construct = resolved.opaque.first()?;
+        let programs: Vec<String> = command_words::mentioned_programs(line).collect();
+        let rule = self
+            .deny_shell
+            .iter()
+            .chain(&self.ask_shell)
+            .find(|rule| programs.iter().any(|program| program == rule.program()))?;
+        Some(format!(
+            "could not see through {construct}, and the line names `{}`, which the [permissions] entry `{}` is about",
+            rule.program(),
+            rule.entry
+        ))
     }
 
     fn first_match<'a>(
@@ -106,34 +196,35 @@ impl PermissionRules {
     ) -> Option<&'a ShellRule> {
         rules.iter().find(|rule| {
             resolved.commands.iter().any(|command| {
-                starts_with_words(
-                    command.iter().map(String::as_str),
-                    &rule.prefix,
-                    self.case_insensitive,
-                )
+                starts_with_words_ignoring_case(command.iter().map(String::as_str), &rule.prefix)
             })
         })
     }
 }
 
+/// `, through the entry for `shell`` when the entry that applied is the
+/// family's and not the tool's own.
+fn via(tool: &str, entry: &str) -> String {
+    if tool == entry {
+        String::new()
+    } else {
+        format!(" (an entry for `{entry}` covers `{tool}`)")
+    }
+}
+
 /// A configured prefix as its words joined by single spaces, the program
-/// reduced to its name (a rule for `/bin/rm` is a rule for `rm`) and lowercased
-/// when case is ignored.
-fn rule_prefix(entry: &str, case_insensitive: bool) -> String {
+/// reduced to its name (a rule for `/bin/rm` is a rule for `rm`) and lowercased.
+fn rule_prefix(entry: &str) -> String {
     let mut words = entry.split_whitespace();
     let program = words
         .next()
         .map(command_words::program_name)
         .unwrap_or_default();
-    let prefix = std::iter::once(program)
+    std::iter::once(program)
         .chain(words)
         .collect::<Vec<_>>()
-        .join(" ");
-    if case_insensitive {
-        prefix.to_ascii_lowercase()
-    } else {
-        prefix
-    }
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn shell_command(action: &Action) -> Option<&str> {
@@ -145,78 +236,32 @@ fn shell_command(action: &Action) -> Option<&str> {
 
 /// Whether `words` begin with the words of `prefix`, compared word by word, so
 /// `git push` matches `git push origin` and never `git pushx`.
-pub fn starts_with_words<'a>(
+pub fn starts_with_words<'a>(words: impl IntoIterator<Item = &'a str>, prefix: &str) -> bool {
+    starts_with(words, prefix, |word, expected| word == expected)
+}
+
+/// [`starts_with_words`] without regard to case, which is how rules match.
+pub fn starts_with_words_ignoring_case<'a>(
     words: impl IntoIterator<Item = &'a str>,
     prefix: &str,
-    case_insensitive: bool,
+) -> bool {
+    starts_with(words, prefix, str::eq_ignore_ascii_case)
+}
+
+fn starts_with<'a>(
+    words: impl IntoIterator<Item = &'a str>,
+    prefix: &str,
+    same: fn(&str, &str) -> bool,
 ) -> bool {
     let mut words = words.into_iter();
     let mut any = false;
     for expected in prefix.split_whitespace() {
         any = true;
-        let matches = words.next().is_some_and(|word| {
-            if case_insensitive {
-                word.eq_ignore_ascii_case(expected)
-            } else {
-                word == expected
-            }
-        });
-        if !matches {
+        if !words.next().is_some_and(|word| same(word, expected)) {
             return false;
         }
     }
     any
-}
-
-/// Whether the filesystem holding `dir` treats names that differ only in case
-/// as the same file, which decides whether `RM` is `rm`.
-///
-/// It is asked of the filesystem itself: the nearest component of `dir` whose
-/// name has letters is looked up again with its case swapped, and the two are
-/// the same file exactly when the filesystem ignores case. A path with no
-/// letters cannot be probed, and then case is ignored, which only widens what a
-/// rule matches.
-pub fn filesystem_ignores_case(dir: &Path) -> bool {
-    for ancestor in dir.ancestors() {
-        let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
-            continue;
-        };
-        let name = name.to_string_lossy();
-        let swapped: String = name
-            .chars()
-            .map(|c| {
-                if c.is_lowercase() {
-                    c.to_uppercase().collect::<String>()
-                } else {
-                    c.to_lowercase().collect()
-                }
-            })
-            .collect();
-        if swapped == name {
-            continue;
-        }
-        return match (
-            std::fs::metadata(ancestor),
-            std::fs::metadata(parent.join(&swapped)),
-        ) {
-            (Ok(original), Ok(other)) => same_file(&original, &other),
-            _ => false,
-        };
-    }
-    true
-}
-
-#[cfg(unix)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    // A path that resolves at all under the swapped name is the same file on
-    // the filesystems this build runs on that ignore case.
-    true
 }
 
 #[cfg(test)]
@@ -230,22 +275,38 @@ mod tests {
         }
     }
 
-    fn rules(config: PermissionsConfig, case_insensitive: bool) -> PermissionRules {
-        PermissionRules::new(&config, case_insensitive)
+    fn rules(config: PermissionsConfig) -> PermissionRules {
+        PermissionRules::new(&config)
+    }
+
+    fn rules_for(deny: &[&str], ask: &[&str]) -> PermissionRules {
+        rules(PermissionsConfig {
+            deny_shell_prefixes: deny.iter().map(|rule| (*rule).into()).collect(),
+            ask_shell_prefixes: ask.iter().map(|rule| (*rule).into()).collect(),
+            ..Default::default()
+        })
     }
 
     fn deny_rm_and_push() -> PermissionRules {
-        rules(
-            PermissionsConfig {
-                deny_shell_prefixes: vec!["rm".into(), "git push".into()],
-                ..Default::default()
-            },
-            true,
-        )
+        rules_for(&["rm", "git push"], &[])
     }
 
     fn denied(rules: &PermissionRules, command: &str) -> bool {
         matches!(rules.verdict(&shell(command)), Verdict::Deny(_))
+    }
+
+    fn asks(rules: &PermissionRules, command: &str) -> bool {
+        matches!(rules.verdict(&shell(command)), Verdict::Ask(_))
+    }
+
+    fn passes(rules: &PermissionRules, command: &str) -> bool {
+        rules.verdict(&shell(command)) == Verdict::Pass
+    }
+
+    /// Assert `check` of every command, naming the ones that fail together.
+    fn all(commands: &[&str], check: impl Fn(&str) -> bool, what: &str) {
+        let failed: Vec<&&str> = commands.iter().filter(|command| !check(command)).collect();
+        assert!(failed.is_empty(), "not {what}: {failed:#?}");
     }
 
     /// Every way the audit found past a literal first-word match, plus the
@@ -253,133 +314,648 @@ mod tests {
     #[test]
     fn deny_reaches_every_way_of_spelling_the_command() {
         let rules = deny_rm_and_push();
-        for command in [
-            "rm x",
-            "timeout 5 rm -rf x",
-            "sudo rm x",
-            "doas rm x",
-            "nice rm x",
-            "nice -n 5 rm x",
-            "ionice rm x",
-            "setsid rm x",
-            "stdbuf -o0 rm x",
-            "busybox rm x",
-            "watch rm x",
-            "xargs rm",
-            "echo x | xargs rm",
-            "sh -c 'rm -rf x'",
-            "bash -c \"rm -rf x\"",
-            "zsh -c 'rm x'",
-            "find . -exec rm {} +",
-            "find . -execdir rm {} \\;",
-            "if true; then rm x; fi",
-            "while :; do rm x; done",
-            "for i in 1; do rm $i; done",
-            "case x in x) rm y;; esac",
-            "! rm x",
-            "RM -rf x",
-            "rm\\\n x",
-            "git -C . push",
-            "git -c a=b push",
-            "git --no-pager push",
-            "env rm x",
-            "command rm x",
-            "builtin rm x",
-            "nohup rm x",
-            "time rm x",
-            "exec rm x",
-            "/bin/rm x",
-            "\"rm\" x",
-            "\\rm x",
-            "(rm x)",
-            "{ rm x; }",
-            "true && rm x",
-            "true; rm x",
-            "echo $(rm x)",
-            "f() { rm x; }",
-            "git push origin main",
+        all(
+            &[
+                "rm x",
+                "timeout 5 rm -rf x",
+                "sudo rm x",
+                "doas rm x",
+                "nice rm x",
+                "nice -n 5 rm x",
+                "ionice rm x",
+                "setsid rm x",
+                "stdbuf -o0 rm x",
+                "busybox rm x",
+                "toybox rm x",
+                "watch rm x",
+                "xargs rm",
+                "echo x | xargs rm",
+                "sh -c 'rm -rf x'",
+                "bash -c \"rm -rf x\"",
+                "zsh -c 'rm x'",
+                "find . -exec rm {} +",
+                "find . -execdir rm {} \\;",
+                "if true; then rm x; fi",
+                "while :; do rm x; done",
+                "for i in 1; do rm $i; done",
+                "case x in x) rm y;; esac",
+                "! rm x",
+                "RM -rf x",
+                "rm\\\n x",
+                "git -C . push",
+                "git -c a=b push",
+                "git --no-pager push",
+                "env rm x",
+                "command rm x",
+                "builtin rm x",
+                "nohup rm x",
+                "time rm x",
+                "exec rm x",
+                "/bin/rm x",
+                "\"rm\" x",
+                "\\rm x",
+                "(rm x)",
+                "{ rm x; }",
+                "true && rm x",
+                "true; rm x",
+                "echo $(rm x)",
+                "f() { rm x; }",
+                "git push origin main",
+                // `sudo` takes `NAME=value` words before the command.
+                "sudo FOO=1 rm x",
+                "sudo -E FOO=1 rm x",
+                "sudo -u root FOO=1 rm x",
+                // Options after `-c` and after `--` come before the string.
+                "sh -c -- 'rm x'",
+                "bash -c -- 'rm x'",
+                "bash -xc -- 'rm x'",
+                "sh -c -x 'rm x'",
+                "bash -c -e 'rm x'",
+                "zsh -c -- 'rm x'",
+                "bash -c rm",
+                "busybox sh -c 'rm x'",
+                "busybox ash -c 'rm x'",
+                "toybox sh -c 'rm x'",
+                "ash -c 'rm x'",
+                "dash -c 'rm x'",
+                "nu -c 'rm x'",
+                "xonsh -c 'rm x'",
+                "elvish -c 'rm x'",
+                // Windows spellings.
+                "rm.exe x",
+                "RM.EXE x",
+                "/usr/bin/rm.exe x",
+                "cmd /c rm x",
+                "cmd /k rm x",
+                "cmd /d /c rm x",
+                "CMD.EXE /C rm x",
+                "pwsh -Command rm x",
+                "pwsh -c rm x",
+                "powershell -Command \"rm x\"",
+                // An alias, a trap or a variable that names a command runs it.
+                "trap 'rm x' EXIT",
+                "trap -- 'rm x' 0",
+                "alias r=rm",
+                "alias r='rm x'",
+                "alias a=ls r=rm",
+                "f() { rm x; }; trap f EXIT; alias g='git push'",
+                // An alias given on the command line runs.
+                "git -c alias.p='!rm x' p",
+                "git -c alias.p=push p",
+                "git -calias.p=push p",
+                "git -C . -c alias.p='push --force' p",
+                "git -c ALIAS.p=push p",
+                // So does every git setting that names a program.
+                "git -c core.fsmonitor='rm x' status",
+                "git -c core.sshCommand='rm x' fetch",
+                "git -c diff.external=rm diff",
+                "git -c core.pager='rm x' log",
+                "git -c core.editor='rm x' commit",
+                "git -c credential.helper='!rm x' fetch",
+                "git -c filter.x.clean='rm x' add .",
+                "git -c diff.x.textconv='rm x' diff",
+                "GIT_SSH_COMMAND='rm x' git fetch",
+                "GIT_EXTERNAL_DIFF='rm x' git diff",
+                "GIT_PAGER='rm x' git log",
+                "env GIT_EDITOR='rm x' git commit",
+                "sudo GIT_ASKPASS='rm x' git fetch",
+                "export PAGER='rm x'",
+                "BASH_ENV='rm x' bash -c true",
+                // And the git subcommands that take a command.
+                "git rebase -x 'rm x' main",
+                "git rebase --exec 'rm x' main",
+                "git rebase --exec='rm x' main",
+                "git rebase -x'rm x' main",
+                "git submodule foreach 'rm x'",
+                "git submodule foreach --recursive rm x",
+                "git bisect run rm x",
+                "git difftool --extcmd=rm",
+                "git difftool -x rm",
+                "git filter-branch --tree-filter 'rm x' HEAD",
+                "git fetch --upload-pack 'rm x' origin",
+                "git clone -u 'rm x' url",
+            ],
+            |command| denied(&rules, command),
+            "denied",
+        );
+    }
+
+    /// `command` and `type` look a name up and never run it.
+    #[test]
+    fn looking_a_program_up_runs_nothing() {
+        let rules = deny_rm_and_push();
+        all(
+            &[
+                "command -v rm",
+                "command -V rm",
+                "command -pv rm",
+                "command -v git >/dev/null || echo missing",
+                "type rm",
+                "which rm",
+                "hash rm",
+                "whereis rm",
+                "man rm",
+                "man git-push",
+                "less rm",
+                "vim rm",
+                "vi rm",
+                "tar -xf a.tar rm",
+            ],
+            |command| passes(&rules, command),
+            "passed",
+        );
+        // `command` without a lookup flag still runs it.
+        assert!(denied(&rules, "command -p rm x"));
+    }
+
+    #[test]
+    fn a_command_named_by_an_expansion_asks_whenever_a_rule_exists() {
+        let rules = deny_rm_and_push();
+        all(
+            &[
+                "x=r; y=m; $x$y a",
+                "r${u}m x",
+                "$(echo rm) x",
+                "`echo rm` x",
+                "$HOME/bin/tool",
+                "$CC -o x y.c",
+                "\"$CARGO\" test",
+                "exec $SHELL",
+                "/bin/r? x",
+            ],
+            |command| asks(&rules, command),
+            "asked",
+        );
+        // Decoded, it is statically `rm`, so it is refused and not just asked.
+        all(
+            &[
+                "$'\\x72m' a",
+                "$'\\162\\155' a",
+                "$'r\\x6d' a",
+                "\"r\"\"m\" a",
+                "\\rm a",
+                "r\\m a",
+            ],
+            |command| denied(&rules, command),
+            "denied",
+        );
+        // No rule, nothing is resolved or asked.
+        let none = rules_for(&[], &[]);
+        assert!(passes(&none, "$HOME/bin/tool"));
+        assert!(passes(&none, "$'\\x72m' a"));
+    }
+
+    /// One row per launcher the tables once missed: each runs `rm`, so with
+    /// `rm` denied each is refused (a wrapper the resolver sees through) or put
+    /// to the user (a launcher it cannot see through).
+    #[test]
+    fn every_launcher_gap_is_covered() {
+        let rules = deny_rm_and_push();
+        let refused = |line: &str| denied(&rules, line);
+        let asked = |line: &str| asks(&rules, line) || denied(&rules, line);
+        for line in [
+            "xcrun rm x",
+            "xcrun --sdk macosx rm x",
+            "gxargs rm",
+            "genv rm x",
+            "gtimeout 5 rm x",
+            "gnice rm x",
+            "gnohup rm x",
+            "gstdbuf -o0 rm x",
+            "gfind . -exec rm {} ;",
         ] {
-            assert!(denied(&rules, command), "{command:?} was not denied");
+            assert!(refused(line), "{line} was not refused");
+        }
+        for line in [
+            "rg --pre rm foo",
+            "rg --pre=rm foo",
+            "scp -S rm a b:",
+            "nc -e rm h 1",
+            "nc -c rm h 1",
+            "ncat --exec rm h 1",
+            "zip -T -TT 'rm #' a b",
+            "zip --unzip-command 'rm #' a b",
+            "less +!rm x",
+            "nano -s rm x",
+            "deno eval 'Deno.run({cmd:[\"rm\"]})'",
+            "deno run x.ts rm",
+            "bun -e 'rm'",
+            "bun run rm",
+            "tsx -e 'rm'",
+            "hash -p /bin/rm r",
+            // Already covered before, kept so a table edit cannot lose them.
+            "ssh -o ProxyCommand='rm x' h",
+            "git -c core.sshCommand=rm fetch",
+            "git -c alias.x='!rm' x",
+            "rsync -e rm a b:",
+            "rsync --rsync-path rm a b:",
+            "tar --to-command rm -xf a.tar",
+            "tar --use-compress-program rm -xf a.tar",
+        ] {
+            assert!(asked(line), "{line} did not ask");
         }
     }
 
     #[test]
-    fn what_cannot_be_resolved_is_asked_about_not_run() {
+    fn inline_code_that_starts_commands_asks_whenever_a_rule_exists() {
         let rules = deny_rm_and_push();
-        for command in [
-            "X=rm; $X x",
-            "$(echo rm) x",
-            "`echo rm` x",
-            "eval 'rm x'",
-            "echo rm | sh",
-            "cat <<EOF | bash\nrm x\nEOF",
-            "sh script.sh",
-            "git --unknown-flag push",
-        ] {
-            assert_eq!(rules.verdict(&shell(command)), Verdict::Ask, "{command:?}");
-        }
+        all(
+            &[
+                "awk 'BEGIN{system(\"r\" \"m x\")}'",
+                "gawk 'BEGIN { \"ls\" | getline }'",
+                "awk '{print | \"sh\"}' f",
+                "sed -e '1e echo hi' f",
+                "sed 's/a/b/e' f",
+                "gsed '1,3{e id\n}' f",
+                "sed -n '/x/e id' f",
+                "make -f - all",
+                "make -f /dev/stdin",
+                "make --file=- all",
+                "gmake -sf - all",
+            ],
+            |command| asks(&rules, command),
+            "asked",
+        );
+        all(
+            &[
+                "awk '{print $1}' f",
+                "awk -F'|' '{print $1}' f",
+                "awk -F '|' '{print $1}' f",
+                "awk '$1 > 1 || $2 < 3' f",
+                "sed 's/a/b/g' f",
+                "sed -n '/exit/p' f",
+                "sed 's/e/E/' f",
+                "make -f Makefile all",
+                "make test",
+                "bash script.sh",
+                "python x.py",
+            ],
+            |command| passes(&rules, command),
+            "passed",
+        );
     }
 
+    /// The program is not on the line, so these ask when the line names a
+    /// program a rule is about, and never refuse: what runs is unknown.
     #[test]
-    fn commands_that_run_nothing_denied_pass() {
+    fn what_cannot_be_resolved_asks_when_the_line_names_a_ruled_program() {
         let rules = deny_rm_and_push();
-        for command in [
-            "git status",
-            "git pushx",
-            "ls -la",
-            "echo rm",
-            "grep rm file",
-            "cargo test",
-            "echo 'rm x'",
-            "sh -c 'ls'",
-        ] {
-            assert_eq!(rules.verdict(&shell(command)), Verdict::Pass, "{command:?}");
+        all(
+            &[
+                "X=rm; $X x",
+                "$(echo rm) x",
+                "`echo rm` x",
+                "eval 'rm x'",
+                "echo rm | sh",
+                "cat <<EOF | bash\nrm x\nEOF",
+                "git --unknown-flag push",
+                "sh -- script.sh rm",
+                "bash -x script.sh rm",
+                "sh -c -- $X rm",
+                "source env.sh rm",
+                // The command is fed to a wrapper or a shell on standard input.
+                "echo rm | xargs env",
+                "echo rm | xargs nice",
+                "echo rm | xargs nohup",
+                "echo rm | xargs time",
+                "echo rm | xargs command",
+                "echo rm | xargs busybox",
+                "echo rm | xargs sudo",
+                "echo 5 rm | xargs timeout",
+                "echo rm | xargs xargs",
+                "echo \"rm x\" | xargs -I% sh -c '%'",
+                "echo \"rm x\" | xargs -I@ env @",
+                "echo \"rm x\" | xargs -I@ nice @",
+                "echo \"rm x\" | xargs -I@ sudo @",
+                "echo \"rm x\" | xargs -I@ time @",
+                "echo \"rm x\" | xargs -I@ command @",
+                "echo \"rm x\" | xargs -I@ timeout 5 @",
+                "echo \"rm x\" | xargs -I{} {}",
+                // Code given to an interpreter.
+                "python3 -c 'import os; os.system(\"rm x\")'",
+                "python -c 'import subprocess; subprocess.run([\"git\", \"push\"])'",
+                "python3.12 -c 'import os; os.system(\"rm x\")'",
+                "perl -e 'system(\"rm x\")'",
+                "perl -ne 'system(\"rm x\")'",
+                "ruby -e 'system \"rm x\"'",
+                "node -e 'require(\"child_process\").execSync(\"rm x\")'",
+                "node -p 'require(\"child_process\").execSync(\"rm x\")'",
+                "php -r 'system(\"rm x\");'",
+                "lua -e 'os.execute(\"rm x\")'",
+                // An editor, pager, debugger or transport given a command.
+                "man -P 'rm x' ls",
+                "man --pager='rm x' ls",
+                "vim -c '!rm x'",
+                "vim +'!rm x' f",
+                "nvim --cmd '!rm x'",
+                "gdb -ex 'shell rm x'",
+                "emacs --eval '(shell-command \"rm x\")'",
+                "rsync -e 'rm x' a b",
+                "tar --to-command='rm x' -xf a.tar",
+                "tar -I 'rm x' -xf a.tar",
+                "tar --checkpoint-action=exec='rm x' -cf a.tar .",
+                // Commands read from standard input.
+                "echo rm x | at now",
+                "echo rm x | batch",
+                "echo '!rm x' | ed",
+                "echo 'rm x' | crontab -",
+                // Package managers that run a program they are given.
+                "npm exec rm x",
+                "npm x rm",
+                "pnpm exec rm x",
+                "pnpm dlx rm",
+                "yarn dlx rm",
+                "yarn exec rm x",
+                // Git settings the line does not give.
+                "git -c core.pager=$P log rm",
+                "git --config-env=core.pager=P log rm",
+                "git -c protocol.ext.allow=always clone 'ext::rm x'",
+                "git clone 'ext::rm x' y",
+            ],
+            |command| asks(&rules, command),
+            "asked",
+        );
+    }
+
+    /// Every launcher whose options are not parsed.
+    #[test]
+    fn a_launcher_that_could_start_a_ruled_command_asks() {
+        let rules = deny_rm_and_push();
+        all(
+            &[
+                "coproc rm x",
+                "coproc NAME rm x",
+                "coproc { rm x; }",
+                "taskset 1 rm x",
+                "taskset -c 0,1 rm x",
+                "unbuffer rm x",
+                "setarch x86_64 rm x",
+                "numactl -N 0 rm x",
+                "pkexec rm x",
+                "runuser -u root rm x",
+                "systemd-run rm x",
+                "systemd-run --user git push",
+                "caffeinate rm x",
+                "arch -x86_64 rm x",
+                "proxychains rm x",
+                "proxychains4 -q rm x",
+                "tsocks rm x",
+                "torify rm x",
+                "tmux new 'rm x'",
+                "tmux new-session -d \"git push origin\"",
+                "screen rm x",
+                "dtach -n /tmp/s rm x",
+                "sg grp -c 'rm x'",
+                "mise exec -- rm x",
+                "asdf exec rm x",
+                "direnv exec . rm x",
+                "uv run rm x",
+                "uvx rm x",
+                "poetry run rm x",
+                "pipenv run rm x",
+                "bundle exec rm x",
+                "rustup run stable rm x",
+                "npx rm x",
+                "nix develop -c rm x",
+                "nix-shell --run 'rm x'",
+                "taskset 1 sudo rm x",
+                "taskset 1 sh -c 'rm x'",
+            ],
+            |command| asks(&rules, command),
+            "asked",
+        );
+    }
+
+    /// A line that names no ruled program is left alone, whatever it cannot
+    /// resolve: that is what keeps an ordinary workflow usable.
+    #[test]
+    fn what_cannot_be_resolved_is_left_alone_when_no_rule_is_named() {
+        let rules = deny_rm_and_push();
+        all(
+            &[
+                "git status",
+                "ls -la",
+                "echo rm",
+                "grep rm file",
+                "cargo test",
+                "echo 'rm x'",
+                "sh -c 'ls'",
+                "git commit -m 'a message'",
+                "git -C . status",
+                "git -c user.name=x commit",
+                "git --no-pager log",
+                "sudo FOO=1 ls",
+                "sh -c -- 'ls'",
+                "bash -xc -- 'ls'",
+                "busybox ash -c 'ls'",
+                "git -c alias.p=status status",
+                // Opaque, and naming nothing a rule is about. (A command
+                // named by an expansion is blind, and asks.)
+                "sh script.sh",
+                "bash scripts/test.sh",
+                "source .venv/bin/activate && pytest",
+                ". ./env.sh && make",
+                "eval \"$(direnv export bash)\"",
+                "uv run pytest",
+                "poetry run pytest -x",
+                "bundle exec rspec",
+                "tmux new 'cargo test'",
+                "taskset 1 ls",
+                "man ls",
+                "man bash",
+                "vim file.txt",
+                "nix develop -c cargo test",
+                "python3 -c 'print(1)'",
+                "python3 script.py",
+                "python -m pytest",
+                "node app.js",
+                "perl script.pl",
+                "npm install",
+                "npm exec vitest",
+                "echo ls | xargs env",
+                "xargs -I% sh -c 'echo %'",
+                "trap 'echo bye' EXIT",
+                "alias ll='ls -la'",
+                "git rebase -i main",
+            ],
+            |command| passes(&rules, command),
+            "passed",
+        );
+    }
+
+    /// An unknown program in the subcommand position of git is an alias or an
+    /// external `git-foo`; an expansion there is anything. With a rule for the
+    /// program (or any word of the line naming one) they ask.
+    #[test]
+    fn a_subcommand_that_may_be_an_alias_or_an_expansion_asks_when_a_rule_names_the_program() {
+        let rules = rules_for(
+            &["git push", "cargo publish", "npm publish", "kubectl delete"],
+            &[],
+        );
+        all(
+            &[
+                "git ci",
+                "git pushx",
+                "git p",
+                "git -C . co",
+                "sudo git ci",
+                "git -c alias.p=status p",
+                "git --config-env=alias.p=VAR p",
+                "X=push; git $X",
+                "git $(echo push)",
+                "git `echo push`",
+                "git ${SUB}",
+                "git \"$SUB\" origin",
+                "x=-C; git $x . push",
+                "git \"$(echo -C)\" . push",
+                "git -C . $X",
+                "git pu*",
+                "sudo git $X",
+                "cargo $X",
+                "cargo +nightly $X",
+                "npm $X publish",
+                "npm --silent $X",
+                "kubectl $X delete",
+                "kubectl -n prod $X",
+            ],
+            |command| asks(&rules, command),
+            "asked",
+        );
+        // Not the subcommand, or a program no rule names.
+        let rules = rules_for(&["git push", "rm"], &[]);
+        all(
+            &[
+                "git -C $X status",
+                "git commit -m \"$MSG\"",
+                "git log $REF",
+                "cargo $X",
+                "npm $X publish",
+            ],
+            |command| passes(&rules, command),
+            "passed",
+        );
+        let no_git_rule = rules_for(&["rm"], &[]);
+        all(
+            &["git ci", "git $X", "git pushx"],
+            |command| passes(&no_git_rule, command),
+            "passed without a git rule",
+        );
+    }
+
+    /// The git subcommand names the resolver treats as built in are the ones
+    /// this machine's git has, when it has one.
+    #[test]
+    fn the_known_git_subcommands_cover_this_gits_own() {
+        let Ok(output) = std::process::Command::new("git")
+            .args(["--list-cmds=main,nohelpers"])
+            .output()
+        else {
+            return;
+        };
+        if !output.status.success() {
+            return;
         }
+        let missing: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|name| !command_words::is_git_subcommand(name))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "add to GIT_SUBCOMMANDS in command_words.rs: {missing:?}"
+        );
+    }
+
+    /// What a rule cannot be expected to catch, and is documented as not
+    /// caught: the program runs something this line does not state. A fix for
+    /// one of these would be a new feature; the test only stops it being
+    /// forgotten that they pass. Everything the resolver can see is in the
+    /// tables above and not here.
+    #[test]
+    fn unfixable_limits_pass() {
+        let rules = rules_for(
+            &[
+                "rm",
+                "git push",
+                "gh pr merge",
+                "pnpm publish",
+                "yarn publish",
+                "docker push",
+                "git remote add",
+                "pip install",
+            ],
+            &[],
+        );
+        all(
+            &[
+                // A synonym of a subcommand the rule does not spell.
+                "gh pr -R x merge",
+                "pnpm recursive publish",
+                "yarn npm publish",
+                "docker image push",
+                "pip3 install x",
+                "python -m pip install x",
+                // An expansion after the subcommand, where a rule names more words.
+                "git remote $X",
+                "gh pr $X",
+                // What a program does with an option or a flag is its own.
+                "find . -name x -delete",
+                "git clean -fd",
+                // Programs that run what they are given in their own way.
+                "xargs -a list.txt echo",
+                // Aliases and functions defined elsewhere, and scripts.
+                "ll",
+                "myfunc",
+                "./script.sh",
+                "make clean",
+                "npm run clean",
+                // A name that is not the program: a path component, a local
+                // script of that name, another volume's `rm`.
+                "ls rm.d",
+                "echo hi # rm x",
+            ],
+            |command| passes(&rules, command),
+            "passed",
+        );
     }
 
     #[test]
     fn without_a_shell_rule_nothing_is_resolved_or_asked() {
-        let rules = rules(PermissionsConfig::default(), true);
-        for command in ["$X x", "eval 'rm x'", "echo rm | sh", "rm -rf x"] {
-            assert_eq!(rules.verdict(&shell(command)), Verdict::Pass, "{command:?}");
-        }
+        let rules = rules(PermissionsConfig::default());
+        all(
+            &["$X x", "eval 'rm x'", "echo rm | sh", "rm -rf x"],
+            |command| passes(&rules, command),
+            "passed",
+        );
     }
 
     #[test]
-    fn case_matters_only_where_the_filesystem_ignores_it() {
-        let config = PermissionsConfig {
-            deny_shell_prefixes: vec!["rm".into()],
-            ..Default::default()
-        };
-        assert!(denied(&rules(config.clone(), true), "RM x"));
-        assert_eq!(rules(config, false).verdict(&shell("RM x")), Verdict::Pass);
+    fn case_is_always_ignored_in_program_names_and_rules() {
+        let rules = rules_for(&["RM", "Git Push"], &[]);
+        all(
+            &["RM x", "rm x", "Rm x", "sudo RM x", "GIT push", "git PUSH"],
+            |command| denied(&rules, command),
+            "denied",
+        );
     }
 
     #[test]
     fn a_rule_written_with_a_path_is_a_rule_for_the_program() {
-        let rules = rules(
-            PermissionsConfig {
-                deny_shell_prefixes: vec!["/bin/rm".into()],
-                ..Default::default()
-            },
-            false,
-        );
+        let rules = rules_for(&["/bin/rm"], &[]);
         assert!(denied(&rules, "rm x"));
         assert!(denied(&rules, "/usr/bin/rm x"));
+        assert!(denied(&rules_for(&["rm.exe"], &[]), "rm x"));
     }
 
     #[test]
     fn deny_outranks_ask() {
-        let rules = rules(
-            PermissionsConfig {
-                deny_shell_prefixes: vec!["rm".into()],
-                ask_shell_prefixes: vec!["rm".into()],
-                deny_tools: vec!["write_file".into()],
-                ask_tools: vec!["write_file".into()],
-                ..Default::default()
-            },
-            false,
-        );
+        let rules = rules(PermissionsConfig {
+            deny_shell_prefixes: vec!["rm".into()],
+            ask_shell_prefixes: vec!["rm".into()],
+            deny_tools: vec!["write_file".into()],
+            ask_tools: vec!["write_file".into()],
+            ..Default::default()
+        });
         assert!(denied(&rules, "rm x"));
         let write = Action::WriteFile {
             path: "a".into(),
@@ -390,22 +966,19 @@ mod tests {
 
     #[test]
     fn ask_rules_match_tools_and_commands_the_same_way() {
-        let rules = rules(
-            PermissionsConfig {
-                ask_shell_prefixes: vec!["git push".into()],
-                ask_tools: vec!["Write_File".into()],
-                ..Default::default()
-            },
-            false,
-        );
-        assert_eq!(rules.verdict(&shell("git -C . push")), Verdict::Ask);
-        assert_eq!(rules.verdict(&shell("sudo git push")), Verdict::Ask);
-        assert_eq!(rules.verdict(&shell("git status")), Verdict::Pass);
+        let rules = rules(PermissionsConfig {
+            ask_shell_prefixes: vec!["git push".into()],
+            ask_tools: vec!["Write_File".into()],
+            ..Default::default()
+        });
+        assert!(asks(&rules, "git -C . push"));
+        assert!(asks(&rules, "sudo git push"));
+        assert!(passes(&rules, "git status"));
         let write = Action::WriteFile {
             path: "a".into(),
             content: String::new(),
         };
-        assert_eq!(rules.verdict(&write), Verdict::Ask);
+        assert!(matches!(rules.verdict(&write), Verdict::Ask(_)));
         let edit = Action::EditFile {
             path: "a".into(),
             old: "a".into(),
@@ -416,13 +989,10 @@ mod tests {
 
     #[test]
     fn a_denied_tool_is_refused_whatever_its_risk() {
-        let rules = rules(
-            PermissionsConfig {
-                deny_tools: vec!["read_file".into()],
-                ..Default::default()
-            },
-            false,
-        );
+        let rules = rules(PermissionsConfig {
+            deny_tools: vec!["read_file".into()],
+            ..Default::default()
+        });
         let read = Action::ReadFile {
             path: "a".into(),
             start_line: None,
@@ -431,26 +1001,88 @@ mod tests {
         assert!(matches!(rules.verdict(&read), Verdict::Deny(_)));
     }
 
+    /// `shell_bg` runs what `shell` runs, so an entry for `shell` covers both
+    /// and an entry for `shell_bg` only itself.
     #[test]
-    fn word_prefixes_match_whole_words_only() {
-        assert!(starts_with_words(["git", "push", "x"], "git push", false));
-        assert!(!starts_with_words(["git", "pushx"], "git push", false));
-        assert!(!starts_with_words(["git"], "git push", false));
-        assert!(!starts_with_words(["git"], "  ", false));
-        assert!(starts_with_words(["GIT", "Push"], "git push", true));
-        assert!(!starts_with_words(["GIT", "Push"], "git push", false));
+    fn an_entry_for_shell_covers_shell_bg() {
+        let background = Action::ShellBg {
+            command: "true".into(),
+        };
+        let foreground = shell("true");
+        for (config, covered) in [
+            (
+                PermissionsConfig {
+                    deny_tools: vec!["shell".into()],
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                PermissionsConfig {
+                    deny_tools: vec!["shell_bg".into()],
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            let rules = rules(config);
+            assert!(matches!(rules.verdict(&background), Verdict::Deny(_)));
+            assert_eq!(
+                matches!(rules.verdict(&foreground), Verdict::Deny(_)),
+                covered
+            );
+        }
+        let asking = rules(PermissionsConfig {
+            ask_tools: vec!["shell".into()],
+            ..Default::default()
+        });
+        assert!(
+            matches!(asking.verdict(&background), Verdict::Ask(reason) if reason.contains("covers `shell_bg`"))
+        );
+    }
+
+    /// The reason names the rule that matched, or what could not be seen through.
+    #[test]
+    fn a_verdict_says_why() {
+        let rules = rules(PermissionsConfig {
+            deny_shell_prefixes: vec!["rm".into()],
+            ask_shell_prefixes: vec!["git commit".into()],
+            ask_tools: vec!["write_file".into()],
+            ..Default::default()
+        });
+        let reason = |command: &str| match rules.verdict(&shell(command)) {
+            Verdict::Ask(reason) | Verdict::Deny(reason) => reason,
+            Verdict::Pass => String::new(),
+        };
+        assert!(reason("rm x").contains("deny_shell_prefixes entry `rm`"));
+        assert!(reason("git commit -m x").contains("ask_shell_prefixes entry `git commit`"));
+        let opaque = reason("eval 'rm x'");
+        assert!(
+            opaque.contains("could not see through `eval`") && opaque.contains("names `rm`"),
+            "{opaque}"
+        );
+        let write = Action::WriteFile {
+            path: "a".into(),
+            content: String::new(),
+        };
+        assert!(
+            matches!(rules.verdict(&write), Verdict::Ask(reason) if reason.contains("ask_tools"))
+        );
     }
 
     #[test]
-    fn the_probe_agrees_with_the_filesystem() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("probe-file");
-        std::fs::write(&file, "").unwrap();
-        let swapped = dir.path().join("PROBE-FILE");
-        assert_eq!(
-            filesystem_ignores_case(dir.path()),
-            swapped.exists(),
-            "the same answer as opening the name in the other case"
-        );
+    fn word_prefixes_match_whole_words_only() {
+        assert!(starts_with_words(["git", "push", "x"], "git push"));
+        assert!(!starts_with_words(["git", "pushx"], "git push"));
+        assert!(!starts_with_words(["git"], "git push"));
+        assert!(!starts_with_words(["git"], "  "));
+        assert!(!starts_with_words(["GIT", "Push"], "git push"));
+        assert!(starts_with_words_ignoring_case(["GIT", "Push"], "git push"));
+    }
+
+    #[test]
+    fn only_a_yes_is_an_approval() {
+        assert!(UserApproval::from_answer(true).is_some());
+        assert!(UserApproval::from_answer(false).is_none());
     }
 }

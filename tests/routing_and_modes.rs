@@ -252,7 +252,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             routed_events.push((phase, profile, model, same_endpoint));
         }
     };
-    let mut approve = |_: &builder_tools::Action| true;
+    let mut approve = |_: &builder::agent::Approval<'_>| true;
 
     agent
         .run_with_options(
@@ -404,7 +404,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
             routed_events.push((phase, profile, model, same_endpoint));
         }
     };
-    let mut approve = |_: &builder_tools::Action| true;
+    let mut approve = |_: &builder::agent::Approval<'_>| true;
 
     agent
         .run_with_options(
@@ -548,7 +548,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         .submit(&mut store, "Plan how to update files")
         .unwrap();
     let mut emit = |_: AgentEvent| {};
-    let mut approve = |_: &builder_tools::Action| true;
+    let mut approve = |_: &builder::agent::Approval<'_>| true;
     agent
         .run_with_options(
             &mut store,
@@ -852,7 +852,7 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
     };
 
     let mut emit = |_: AgentEvent| {};
-    let mut approve = |_: &builder_tools::Action| false;
+    let mut approve = |_: &builder::agent::Approval<'_>| false;
 
     // Turn 1 on local endpoint
     agent

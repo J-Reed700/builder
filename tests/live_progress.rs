@@ -78,7 +78,7 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
                 AgentEvent::ProgressNudge { .. } => notices += 1,
                 _ => {}
             },
-            &mut |action| matches!(action, Action::EditFile { path, .. } if path == "rates.js"),
+            &mut |action| matches!(&**action, Action::EditFile { path, .. } if path == "rates.js"),
         ),
     )
     .await??;
@@ -169,7 +169,12 @@ async fn stalled_session_recovery_completes_run_with_multiple_edits() -> anyhow:
                 }
                 _ => {}
             },
-            &mut |action| matches!(action, Action::EditFile { .. } | Action::WriteFile { .. }),
+            &mut |action| {
+                matches!(
+                    &**action,
+                    Action::EditFile { .. } | Action::WriteFile { .. }
+                )
+            },
         ),
     )
     .await?;

@@ -16,15 +16,24 @@
 //! - the global options of a subcommand CLI are skipped to reach the
 //!   subcommand (`git -C . push` is `git push`).
 //!
-//! Whatever cannot be known statically is reported in [`Resolution::opaque`]
-//! instead of being guessed: a command named by an expansion, `eval`, a shell
-//! that reads a script from a file or from standard input, a launcher this
-//! module cannot see through, an option it does not understand, or text it
-//! cannot parse. A caller that must be sure treats `opaque` as "ask".
+//! # What the resolver cannot see
 //!
-//! Code that runs inside an interpreter (`python -c`), a script, a Makefile, an
-//! alias or a shell function defined elsewhere is outside what a command line
-//! states, and is not resolved.
+//! A line is never guessed at. What the resolver cannot determine statically
+//! is reported in [`Resolution::opaque`], and that is the one way it says so: a
+//! command named by an expansion, `eval`, `source`, a shell reading a script or
+//! standard input, a launcher or an interpreter given code, `xargs` fed a
+//! command, a git setting or subcommand that names a program, an option it does
+//! not understand, text that does not parse. The program such a payload runs is
+//! not on the line, so a caller that has rules cannot refuse it, only ask, and
+//! only when the line gives a reason to: when any word of the whole line is the
+//! program a rule starts with ([`mentioned_programs`]).
+//!
+//! A command that is resolved statically ([`Resolution::commands`]) can be
+//! matched, and so refused.
+//!
+//! What is outside a command line altogether (a script file, a Makefile, a
+//! shell function or alias defined elsewhere, an `npm` script) is not
+//! resolved and is not reported either.
 
 /// The commands a line may run, and what could not be resolved.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,15 +42,32 @@ pub struct Resolution {
     /// arguments. A wrapper contributes an entry for itself and one for what it
     /// runs, and a subcommand CLI one for its subcommand without global options.
     pub commands: Vec<Vec<String>>,
-    /// Why part of the line cannot be known, one reason per occurrence.
+    /// What part of the line could not be known, as a phrase for a message
+    /// (`` `eval`, which runs text this line does not contain ``), one entry per
+    /// occurrence.
     pub opaque: Vec<String>,
+    /// What could not be known whatever the rest of the line says: a command
+    /// named by an expansion (`$x$y`), inline code that starts commands
+    /// (`awk 'BEGIN{system(..)}'`, `sed 1e`, `make -f -`). Unlike
+    /// [`opaque`](Self::opaque), it is not tied to a program the line names,
+    /// because the name is exactly what is hidden.
+    pub blind: Vec<String>,
 }
 
-/// Resolve `line`. With `case_insensitive`, program names are lowercased, for a
-/// filesystem where `RM` runs `rm`.
-pub fn resolve(line: &str, case_insensitive: bool) -> Resolution {
+/// Every program a line names, for a payload that cannot be seen: its words split at
+/// anything that is not part of a name, reduced to a program name and
+/// lowercased, so `X=rm`, `rm)` and `/bin/RM` all name `rm`.
+pub fn mentioned_programs(line: &str) -> impl Iterator<Item = String> + '_ {
+    line.split(|c: char| !(c.is_alphanumeric() || "._-+/\\".contains(c)))
+        .filter(|word| !word.is_empty())
+        .map(|word| program_name(word).to_ascii_lowercase())
+}
+
+/// Resolve `line`. Program names are always lowercased, because `RM` runs `rm`
+/// on a case-insensitive volume wherever the workspace lives, and reading it as
+/// `rm` where it does not only over-matches a rule.
+pub fn resolve(line: &str) -> Resolution {
     let mut resolver = Resolver {
-        case_insensitive,
         out: Resolution::default(),
     };
     resolver.line(line, 0);
@@ -50,8 +76,20 @@ pub fn resolve(line: &str, case_insensitive: bool) -> Resolution {
 
 /// The program a command word names: the directory dropped from a path
 /// (`/bin/sh` is `sh`). The word must already be free of quotes.
+///
+/// A Windows executable suffix (`.exe`, `.cmd`, `.bat`, `.com`) is dropped, so
+/// `rm.exe` is `rm`.
 pub fn program_name(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
+    let name = word.rsplit('/').next().unwrap_or(word);
+    for suffix in [".exe", ".cmd", ".bat", ".com"] {
+        if name.len() > suffix.len()
+            && name.is_char_boundary(name.len() - suffix.len())
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
 }
 
 /// The program a command word names once quotes and backslashes are removed
@@ -75,10 +113,20 @@ pub fn literal_program(word: &str) -> Option<String> {
 /// approving the program approves them too: shells, the wrappers [`resolve`]
 /// unwraps, the launchers it cannot see through, and `eval`, `source` and `.`.
 pub fn runs_other_commands(program: &str) -> bool {
+    let program = canonical(program);
     is_shell(program)
         || WRAPPERS.iter().any(|wrapper| wrapper.name == program)
         || OPAQUE_LAUNCHERS.contains(&program)
+        || LAUNCHERS.contains(&program)
+        || SUBCOMMAND_CLIS
+            .iter()
+            .any(|(name, options)| *name == program && options.starts_command)
         || OPAQUE_BUILTINS.contains(&program)
+}
+
+/// Whether `name` is a subcommand git itself provides.
+pub fn is_git_subcommand(name: &str) -> bool {
+    GIT_SUBCOMMANDS.contains(&name)
 }
 
 /// Whether `program` is a command-line tool whose subcommand follows its global

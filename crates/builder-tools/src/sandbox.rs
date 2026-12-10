@@ -59,16 +59,12 @@ const HIDDEN_HOME_FILES: &[&str] = &[
     ".cargo/credentials",
 ];
 
-/// Git paths that stay read-only inside the sandbox, because git later runs
-/// whatever they contain outside it.
-const PROTECTED_GIT_PATHS: &[&str] = &[".git/hooks", ".git/config"];
-
 /// Every workspace-relative path that stays read-only inside the sandbox.
 fn protected_relative_paths() -> Vec<&'static str> {
     trust::gated_top_level()
         .into_iter()
         .map(|(entry, _)| entry)
-        .chain(PROTECTED_GIT_PATHS.iter().copied())
+        .chain(trust::PROTECTED_GIT_PATHS.iter().copied())
         .collect()
 }
 
@@ -124,6 +120,18 @@ fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
     let git = workspace_root.join(".git");
     if git.is_dir() {
         std::fs::create_dir_all(git.join("hooks"))?;
+        // An empty file, so there is something to bind read-only: otherwise a
+        // sandboxed command could create `info/attributes` itself.
+        std::fs::create_dir_all(git.join("info"))?;
+        let attributes = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(git.join("info/attributes"));
+        if let Err(error) = attributes
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
         for module in submodule_git_dirs(&git) {
             std::fs::create_dir_all(module.join("hooks"))?;
         }
@@ -544,7 +552,7 @@ mod tests {
         assert!(repo.path().join(".builder").is_dir());
         assert!(repo.path().join(".git/hooks").is_dir());
         let args = args_for(repo.path(), &SandboxPolicy::strict());
-        for relative in [".builder", ".git/hooks"] {
+        for relative in [".builder", ".git/hooks", ".git/info/attributes"] {
             let path = text(&repo.path().join(relative));
             assert!(
                 mount_at(&args, "--ro-bind", &path, &path).is_some(),
@@ -750,7 +758,7 @@ mod tests {
             let top = file.split('/').next().unwrap();
             assert!(protected.contains(&top), "{file} is not protected ({top})");
         }
-        for git in PROTECTED_GIT_PATHS {
+        for git in trust::PROTECTED_GIT_PATHS {
             assert!(protected.contains(git));
         }
         // An absent root-level gated file is not bound: only existing paths can be.

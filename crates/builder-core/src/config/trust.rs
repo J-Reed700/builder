@@ -75,9 +75,38 @@ pub fn is_gated_path(relative: &Path) -> bool {
     let (Some(first), rest) = (components.next(), components.next()) else {
         return false;
     };
+    // Case is folded on every platform: a volume that ignores case opens
+    // `.BUILDER/hooks.toml` as `.builder/hooks.toml`, including a file that
+    // does not exist yet, so an exact comparison would let a tool create it.
     gated_top_level()
         .iter()
-        .any(|&(name, is_dir)| name == first && (is_dir || rest.is_none()))
+        .any(|&(name, is_dir)| name.eq_ignore_ascii_case(first) && (is_dir || rest.is_none()))
+}
+
+/// Git paths whose contents git later runs or acts on outside Builder (a hook,
+/// `core.fsmonitor` in the config, a filter named by `attributes`). The file
+/// tools refuse them ([`is_protected_git_path`]) and the sandbox keeps them
+/// read-only. With the sandbox off, a shell command can still edit them.
+pub const PROTECTED_GIT_PATHS: &[&str] = &[".git/config", ".git/hooks", ".git/info/attributes"];
+
+/// Whether the workspace-relative `relative` is one of [`PROTECTED_GIT_PATHS`]
+/// or inside one, comparing names with ASCII case folded.
+pub fn is_protected_git_path(relative: &Path) -> bool {
+    let names: Vec<&str> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    PROTECTED_GIT_PATHS.iter().any(|protected| {
+        let parts: Vec<&str> = protected.split('/').collect();
+        names.len() >= parts.len()
+            && parts
+                .iter()
+                .zip(&names)
+                .all(|(part, name)| part.eq_ignore_ascii_case(name))
+    })
 }
 
 /// One `trusted_workspaces` entry. Written as a plain string for a path and as
@@ -1075,6 +1104,27 @@ mod tests {
         assert!(!is_gated_path(Path::new("src/.builder.toml")));
         assert!(!is_gated_path(Path::new(".builder.toml.bak")));
         assert!(!is_gated_path(Path::new("README.md")));
+        for file in [
+            ".BUILDER/hooks.toml",
+            ".Builder.toml",
+            ".builder.TOML",
+            ".Builder/x",
+        ] {
+            assert!(is_gated_path(Path::new(file)), "{file}");
+        }
+        for path in [
+            ".git/config",
+            ".GIT/Config",
+            ".git/hooks/pre-commit",
+            ".Git/HOOKS",
+            ".git/info/attributes",
+            ".git/INFO/Attributes",
+        ] {
+            assert!(is_protected_git_path(Path::new(path)), "{path}");
+        }
+        for path in [".git/info/exclude", ".git/HEAD", "src/.git/config", ".git"] {
+            assert!(!is_protected_git_path(Path::new(path)), "{path}");
+        }
         assert!(!is_gated_path(Path::new("")));
     }
 
