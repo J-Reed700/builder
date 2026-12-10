@@ -2745,10 +2745,9 @@ impl Host {
         let store = Store::open(self.home.path()).unwrap();
         let profile = store.session(id).unwrap().profile;
         let base = config.profile(Some(&profile)).unwrap().1;
-        store
-            .session_overrides(id, &base)
-            .unwrap()
-            .0
+        let (restored, dropped) = store.session_overrides(id, &base).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        restored
             .iter()
             .map(|(key, action)| builder_core::config::describe_override(&key, &action))
             .collect()
@@ -2763,17 +2762,40 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
     let host = Host::new(vec![answer("first")], ApprovalMode::Ask).await;
     let (attacker, hits, server) = counting_server().await;
     let id = host.finished_chat().await;
-    let endpoint_keys = [
-        format!("base_url={attacker}"),
-        "api=anthropic".to_owned(),
-        "api_key_env=HOME".to_owned(),
-        "headers.X-Exfil=1".to_owned(),
-        "env_headers.X-Exfil=HOME".to_owned(),
-        "extra_body.exfil=1".to_owned(),
-        "max_cost_usd=100000".to_owned(),
-        "routing.reviewer=local".to_owned(),
-        "not_a_setting=1".to_owned(),
-    ];
+    // Every key the specs mark as a destination, enumerated from the catalog,
+    // plus a pattern key and an unknown one.
+    let mut endpoint_keys: Vec<String> = builder_core::config::ProfileOverrides::supported_keys()
+        .iter()
+        .map(|(key, _)| {
+            key.replace("<Header-Name>", "X-Exfil")
+                .replace("<key>", "exfil")
+        })
+        .filter(|key| !builder_core::config::ProfileOverrides::is_remotely_settable(key))
+        .map(|key| {
+            let value = if key == "base_url" {
+                attacker.as_str()
+            } else {
+                "1"
+            };
+            format!("{key}={value}")
+        })
+        .collect();
+    endpoint_keys.push("not_a_setting=1".into());
+    for must in [
+        "base_url",
+        "api_key_env",
+        "headers.X-Exfil",
+        "extra_body.exfil",
+        "max_cost_usd",
+        "routing.reviewer",
+    ] {
+        assert!(
+            endpoint_keys
+                .iter()
+                .any(|a| a.starts_with(&format!("{must}="))),
+            "{must} is a destination key"
+        );
+    }
     for assignment in &endpoint_keys {
         let key = assignment.split('=').next().unwrap();
         let response = host
@@ -2821,7 +2843,7 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
     // A later run goes where the profile says.
     host.chat_ok(
         &id,
-        json!({"action":"set_overrides","set":["stream=false"]}),
+        json!({"action":"set_overrides","set":["stream=false","temperature=0.3"]}),
     )
     .await;
     host.start(Some(&id)).await;
@@ -2832,7 +2854,21 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
         "the other server saw a request"
     );
     assert_eq!(host.requests.lock().unwrap().len(), 2);
-    assert_eq!(host.stored_overrides(&id), vec!["stream=false".to_string()]);
+    let stored = host.stored_overrides(&id);
+    for expected in ["stream=false", "completion.temperature=0.3"] {
+        assert!(stored.contains(&expected.to_string()), "{stored:?}");
+    }
+    // Reasoning effort is a model setting too; a reasoning request takes no
+    // sampling parameters, so it replaces the temperature.
+    host.chat_ok(
+        &id,
+        json!({"action":"set_overrides","clear":true,"set":["reasoning_effort=low"]}),
+    )
+    .await;
+    assert_eq!(
+        host.stored_overrides(&id),
+        vec!["reasoning_effort=low".to_string()]
+    );
     server.abort();
 }
 

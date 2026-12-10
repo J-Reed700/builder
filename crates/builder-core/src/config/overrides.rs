@@ -140,16 +140,22 @@ impl Group {
 }
 
 /// What an override describes, which decides where it may be applied beyond
-/// the profile it was given for. Every [`FieldSpec`] declares one, so a new key
-/// has to be placed deliberately.
+/// the profile it was given for, and whether a remote client may set it. Every
+/// [`FieldSpec`] declares one, so a new key has to be placed deliberately.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// One particular model or server: the model, its endpoint, wire protocol
-    /// and window, the capabilities of that server, and the sampling and
-    /// request fields tuned for that model. Applied to another profile it
-    /// would send that profile's requests to the wrong server (with the wrong
-    /// credentials), or with settings the model never saw.
-    Endpoint,
+    /// Where requests go, whose credentials they carry, or what the host's
+    /// owner capped: the endpoint and wire protocol, the credential variable,
+    /// custom headers and body fields, transport and certificate settings,
+    /// routing to other profiles, and the spend cap. Applied to another
+    /// profile it would send that profile's requests to the wrong server with
+    /// the wrong credentials. A remote client never sets these.
+    Destination,
+    /// Tuned for one model: the model, its window and output budget, the
+    /// capabilities of its server, sampling and reasoning. Applied to another
+    /// profile it would reach it with settings the model never saw. Harmless
+    /// to change for one chat on its own profile.
+    Model,
     /// How the host drives any model: streaming, tools, compaction, timeouts
     /// and retries. Safe for every profile.
     Host,
@@ -343,28 +349,28 @@ macro_rules! opt_field_spec {
 
 #[rustfmt::skip]
 const FIELD_SPECS: &[FieldSpec] = &[
-    scalar_spec!("model", Endpoint, "Model identifier or alias for requests", model, parse_required_string),
-    scalar_spec!("base_url", Endpoint, "Endpoint base HTTP(S) URL", base_url, parse_required_string),
-    scalar_spec!("api", Endpoint, "Wire protocol: openai, openai-responses, anthropic or gemini", api, parse_api, format_api),
+    scalar_spec!("model", Model, "Model identifier or alias for requests", model, parse_required_string),
+    scalar_spec!("base_url", Destination, "Endpoint base HTTP(S) URL", base_url, parse_required_string),
+    scalar_spec!("api", Destination, "Wire protocol: openai, openai-responses, anthropic or gemini", api, parse_api, format_api),
     scalar_spec!("stream", Host, "Stream responses via SSE (true or false)", stream, parse_bool),
-    scalar_spec!("stream_usage", Endpoint, "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
+    scalar_spec!("stream_usage", Model, "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
     scalar_spec!("tools", Host, "Send workspace tool schemas (true or false)", tools, parse_bool),
-    scalar_spec!("context_tokens", Endpoint, "Per-request context window token limit", context_tokens, parse_int::<usize>),
-    scalar_spec!("max_output_tokens", Endpoint, "Reserved output token budget", max_output_tokens, parse_int::<usize>),
+    scalar_spec!("context_tokens", Model, "Per-request context window token limit", context_tokens, parse_int::<usize>),
+    scalar_spec!("max_output_tokens", Model, "Reserved output token budget", max_output_tokens, parse_int::<usize>),
     scalar_spec!("auto_compact", Host, "Automatically compact history near threshold (true or false)", auto_compact, parse_bool),
     scalar_spec!("compact_at_percent", Host, "Auto-compaction trigger threshold (50..=90)", compact_at_percent, parse_int::<u8>),
     scalar_spec!("max_attempts", Host, "Maximum request attempts on transient errors (1..=20)", max_attempts, parse_int::<u32>),
     scalar_spec!("connect_timeout_secs", Host, "HTTP connect timeout in seconds", connect_timeout_secs, parse_int::<u64>),
     scalar_spec!("idle_timeout_secs", Host, "HTTP stream/read idle timeout in seconds", idle_timeout_secs, parse_int::<u64>),
     scalar_spec!("request_timeout_secs", Host, "Total HTTP request timeout in seconds", request_timeout_secs, parse_int::<u64>),
-    scalar_spec!("reasoning_history", Endpoint, "Include prior assistant reasoning in prompts: send or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
-    opt_field_spec!("reasoning_effort", Endpoint, Scalar, "Reasoning effort: none, minimal, low, medium, high, xhigh or max (or unset for the model's default); /effort shows what a level sends", reasoning_effort,
+    scalar_spec!("reasoning_history", Model, "Include prior assistant reasoning in prompts: send or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
+    opt_field_spec!("reasoning_effort", Model, Scalar, "Reasoning effort: none, minimal, low, medium, high, xhigh or max (or unset for the model's default); /effort shows what a level sends", reasoning_effort,
         parse: parse_reasoning_effort, format: ReasoningEffort::to_string, clears: is_unset_or_auto,
         read: |p| p.reasoning_effort, write: |p, v| p.reasoning_effort = v),
-    opt_field_spec!("max_cost_usd", Endpoint, Scalar, "Spend cap in USD for the session (> 0; needs pricing; or unset)", max_cost_usd,
+    opt_field_spec!("max_cost_usd", Destination, Scalar, "Spend cap in USD for the session (> 0; needs pricing; or unset)", max_cost_usd,
         parse: parse_finite_f64, format: ToString::to_string, clears: is_unset_or_none,
         read: |p| p.max_cost_usd, write: |p, v| p.max_cost_usd = v),
-    opt_field_spec!("api_key_env", Endpoint, Scalar, "Environment variable that holds the API key (or unset)", api_key_env,
+    opt_field_spec!("api_key_env", Destination, Scalar, "Environment variable that holds the API key (or unset)", api_key_env,
         parse: parse_env_var_name, format: Clone::clone, clears: is_unset_or_none,
         read: |p| p.api_key_env.clone(), write: |p, v| {
             // A stored key and a key variable together are invalid, so the
@@ -374,23 +380,23 @@ const FIELD_SPECS: &[FieldSpec] = &[
             }
             p.api_key_env = v;
         }),
-    opt_field_spec!("routing.planner", Endpoint, Routing, "Planner phase target: model or profile/model (or unset)", routing_planner,
+    opt_field_spec!("routing.planner", Destination, Routing, "Planner phase target: model or profile/model (or unset)", routing_planner,
         parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
         read: |p| p.routing.planner.clone(), write: |p, v| p.routing.planner = v),
-    opt_field_spec!("routing.implementer", Endpoint, Routing, "Implementer phase target: model or profile/model (or unset)", routing_implementer,
+    opt_field_spec!("routing.implementer", Destination, Routing, "Implementer phase target: model or profile/model (or unset)", routing_implementer,
         parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
         read: |p| p.routing.implementer.clone(), write: |p, v| p.routing.implementer = v),
-    opt_field_spec!("routing.reviewer", Endpoint, Routing, "Reviewer phase target: model or profile/model (or unset)", routing_reviewer,
+    opt_field_spec!("routing.reviewer", Destination, Routing, "Reviewer phase target: model or profile/model (or unset)", routing_reviewer,
         parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
         read: |p| p.routing.reviewer.clone(), write: |p, v| p.routing.reviewer = v),
-    opt_field_spec!("routing.small", Endpoint, Routing, "Target for utility calls (compaction, memory): model or profile/model (or unset)", routing_small,
+    opt_field_spec!("routing.small", Destination, Routing, "Target for utility calls (compaction, memory): model or profile/model (or unset)", routing_small,
         parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
         read: |p| p.routing.small.clone(), write: |p, v| p.routing.small = v),
     FieldSpec {
         key: "routing.escalate_on_stall",
         alias: None,
         description: "Escalate to the reviewer when stall recovery keeps triggering (true or false)",
-        scope: Scope::Endpoint,
+        scope: Scope::Destination,
         group: Group::Routing,
         parse_into: |patch, raw| {
             let val = parse_bool("routing.escalate_on_stall", raw)?;
@@ -416,17 +422,17 @@ const FIELD_SPECS: &[FieldSpec] = &[
             }
         },
     },
-    completion_spec!("completion.temperature", "temperature", Endpoint, "Sampling temperature (0.0..=2.0, or auto/unset/none; alias: temperature)", temperature, parse_finite_f64),
-    completion_spec!("completion.top_p", "top_p", Endpoint, "Nucleus sampling top_p (0.0..=1.0, or auto/unset/none; alias: top_p)", top_p, parse_finite_f64),
-    completion_spec!("completion.top_k", "top_k", Endpoint, "Top-K sampling integer (or auto/unset/none; alias: top_k)", top_k, parse_int::<u32>),
-    completion_spec!("completion.min_p", "min_p", Endpoint, "Min-P sampling threshold (0.0..=1.0, or auto/unset/none; alias: min_p)", min_p, parse_finite_f64),
-    completion_spec!("completion.presence_penalty", "presence_penalty", Endpoint, "Presence penalty (-2.0..=2.0, or auto/unset/none; alias: presence_penalty)", presence_penalty, parse_finite_f64),
-    completion_spec!("completion.frequency_penalty", "frequency_penalty", Endpoint, "Frequency penalty (-2.0..=2.0, or auto/unset/none; alias: frequency_penalty)", frequency_penalty, parse_finite_f64),
+    completion_spec!("completion.temperature", "temperature", Model, "Sampling temperature (0.0..=2.0, or auto/unset/none; alias: temperature)", temperature, parse_finite_f64),
+    completion_spec!("completion.top_p", "top_p", Model, "Nucleus sampling top_p (0.0..=1.0, or auto/unset/none; alias: top_p)", top_p, parse_finite_f64),
+    completion_spec!("completion.top_k", "top_k", Model, "Top-K sampling integer (or auto/unset/none; alias: top_k)", top_k, parse_int::<u32>),
+    completion_spec!("completion.min_p", "min_p", Model, "Min-P sampling threshold (0.0..=1.0, or auto/unset/none; alias: min_p)", min_p, parse_finite_f64),
+    completion_spec!("completion.presence_penalty", "presence_penalty", Model, "Presence penalty (-2.0..=2.0, or auto/unset/none; alias: presence_penalty)", presence_penalty, parse_finite_f64),
+    completion_spec!("completion.frequency_penalty", "frequency_penalty", Model, "Frequency penalty (-2.0..=2.0, or auto/unset/none; alias: frequency_penalty)", frequency_penalty, parse_finite_f64),
     FieldSpec {
         key: "completion.stop",
         alias: Some("stop"),
         description: "Stop sequences as CSV or JSON string array (or auto/unset/none; alias: stop)",
-        scope: Scope::Endpoint,
+        scope: Scope::Model,
         group: Group::CompletionStop,
         parse_into: parse_stop_into,
         unset: Some(|patch| patch.stop = Some(FieldPatch::Unset)),
@@ -768,23 +774,38 @@ impl ProfileOverrides {
     pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> {
         describe_profile_setting(profile, key)
     }
-    /// Whether `key` describes one particular model or server (see [`Scope`]),
-    /// so it must not reach a profile on another endpoint. Request-body fields
-    /// are model-specific; `pipeline.*` settings and the host-driving specs are
-    /// not. A key that names nothing known is treated as bound.
-    pub fn is_endpoint_bound(key: &str) -> bool {
-        let Ok(canonical) = canonicalize_key(key) else {
-            return true;
-        };
+    /// The [`Scope`] of `key`, the one classification both questions below
+    /// derive from. Request-body fields and credentials are destination
+    /// settings, `pipeline.*` settings are the host's, and the rest are what
+    /// their spec declares. `None` for a key that names nothing known.
+    fn scope_of(key: &str) -> Option<Scope> {
+        let canonical = canonicalize_key(key).ok()?;
         match canonical.split_once('.') {
-            Some(("extra_body" | "headers" | "env_headers", _)) => true,
-            Some(("pipeline", _)) => false,
+            Some(("extra_body" | "headers" | "env_headers", _)) => Some(Scope::Destination),
+            Some(("pipeline", _)) => Some(Scope::Host),
             _ => match canonical.as_str() {
-                "completion" | "extra_body" | "headers" | "env_headers" => true,
-                "pipeline" => false,
-                _ => find_spec(&canonical).is_none_or(|spec| spec.scope == Scope::Endpoint),
+                "completion" | "extra_body" | "headers" | "env_headers" => Some(Scope::Destination),
+                "pipeline" => Some(Scope::Host),
+                _ => find_spec(&canonical).map(|spec| spec.scope),
             },
         }
+    }
+    /// Whether `key` describes one particular model or server (a
+    /// [`Scope::Destination`] or [`Scope::Model`] key), so it must not reach a
+    /// profile on another endpoint ([`Self::retain_portable`]). A key that
+    /// names nothing known is treated as bound.
+    pub fn is_endpoint_bound(key: &str) -> bool {
+        Self::scope_of(key).is_none_or(|scope| scope != Scope::Host)
+    }
+    /// Whether a remote client may set `key` for its own chat: the settings
+    /// that drive or tune a model, never one that changes where requests go,
+    /// whose credentials or certificates they carry, or what the host's owner
+    /// capped ([`Scope::Destination`]). A key that names nothing known is not
+    /// settable. `model` is chosen through the model grammar, not here.
+    /// Destination keys are always endpoint-bound; the model keys are bound
+    /// too yet settable, so the two answers differ only for them.
+    pub fn is_remotely_settable(key: &str) -> bool {
+        Self::scope_of(key).is_some_and(|scope| scope != Scope::Destination)
     }
     /// Drop the session's overrides that describe one particular model or
     /// server ([`Self::is_endpoint_bound`]), keeping the ones about how the
@@ -1951,6 +1972,55 @@ mod tests {
         assert_eq!(profile.base_url, "https://cloud.example/v1");
         assert_eq!(profile.model, "cloud-model");
         assert!(!profile.stream);
+    }
+
+    #[test]
+    fn remote_clients_may_set_model_and_host_keys_but_no_destination_key() {
+        let destination = [
+            "base_url",
+            "api",
+            "api_key_env",
+            "max_cost_usd",
+            "routing.planner",
+            "routing.implementer",
+            "routing.reviewer",
+            "routing.small",
+            "routing.escalate_on_stall",
+            "completion",
+            "headers.X-Org",
+            "env_headers.X-Org",
+            "extra_body.a",
+        ];
+        for key in destination {
+            assert!(!ProfileOverrides::is_remotely_settable(key), "{key}");
+            assert!(ProfileOverrides::is_endpoint_bound(key), "{key}");
+        }
+        for key in [
+            "stream",
+            "tools",
+            "temperature",
+            "completion.top_p",
+            "reasoning_effort",
+            "context_tokens",
+            "max_output_tokens",
+            "stream_usage",
+            "reasoning_history",
+            "model",
+            "pipeline.enabled",
+            "max_attempts",
+        ] {
+            assert!(ProfileOverrides::is_remotely_settable(key), "{key}");
+        }
+        assert!(!ProfileOverrides::is_remotely_settable("no_such_setting"));
+        // Everything but the host-driving keys stays bound to its endpoint.
+        for spec in FIELD_SPECS {
+            assert_eq!(
+                ProfileOverrides::is_endpoint_bound(spec.key),
+                spec.scope != Scope::Host,
+                "{}",
+                spec.key
+            );
+        }
     }
 
     #[test]
