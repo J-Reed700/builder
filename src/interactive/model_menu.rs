@@ -212,7 +212,6 @@ mod tests {
             vec![ProfileModel {
                 profile: "cloud".into(),
                 model: "from-server".into(),
-                is_local: false,
                 active: false,
                 switching: false,
                 context_tokens: Some(200_000),
