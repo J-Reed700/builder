@@ -8,9 +8,8 @@ use crate::agent::{
     Agent, AgentEvent, MacroPhaseRouter, RouteProposal, RouteTransition, changes_trust_boundary,
 };
 use anyhow::Result;
-use builder_core::{
-    config::{Admission, Config, Profile, ProfileOverrides, Stack},
-    store::Store,
+use builder_core::config::{
+    Admission, Config, Profile, ProfileOverrides, SessionProfileRepository, Stack,
 };
 use builder_provider::Endpoint;
 
@@ -50,7 +49,7 @@ impl Session {
     pub async fn carry_out(
         &mut self,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
         proposal: RouteProposal,
         apply: &dyn ApplyTransition,
     ) -> Result<Option<RouteTransition>> {
@@ -143,7 +142,7 @@ pub enum NotEscalated {
 /// same endpoint keeps them. `pinned` is a host that fixes its profile, which
 /// refuses a move to another endpoint.
 pub fn escalate_stored(
-    store: &mut Store,
+    store: &mut dyn SessionProfileRepository,
     chat: &StoredChat<'_>,
     admission: Admission,
     pinned: bool,

@@ -704,6 +704,7 @@ mod tests {
     use super::*;
     use builder::agent::ApprovalMode;
     use builder::agent::permissions::ApprovalChoice;
+    use builder_core::config::SessionProfileRepository;
     use builder_core::config::{
         Config, Profile, ProfileOverrides, Stack, TypedFlags, dropped_flags_notice,
     };
@@ -1823,14 +1824,12 @@ mod tests {
             .await
             .unwrap();
 
-        let mut reopened = Store::open(_home.path()).unwrap();
+        let reopened = Store::open(_home.path()).unwrap();
         let saved = reopened.resolve(&agent.session).unwrap();
         let config = Config::load(_home.path()).unwrap();
         let stack = Stack::open(&config, &[], Some(&saved.profile)).unwrap();
         assert_eq!(stack.name(), "cloud");
-        let (restored, dropped) = reopened
-            .restore_session_overrides(&saved.id, stack.name(), stack.base())
-            .unwrap();
+        let (restored, dropped) = reopened.session_overrides(&saved.id, stack.base()).unwrap();
         assert!(dropped.is_empty());
         let profile = restored.apply_to(stack.base()).unwrap();
         assert_eq!(

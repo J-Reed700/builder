@@ -5,9 +5,8 @@
 use super::{Notice, Session, effective_profile};
 use crate::agent::{Agent, RouteProposal, RouteTransition, changes_trust_boundary};
 use anyhow::Result;
-use builder_core::{
-    config::{Config, Profile, ProfileOverrides, SessionInputs, Stack, TypedFlags},
-    store::Store,
+use builder_core::config::{
+    Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
 };
 use builder_provider::Endpoint;
 use std::pin::Pin;
@@ -160,7 +159,7 @@ impl Session {
     pub async fn switch_profile_and_model(
         &mut self,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
         name: &str,
         model: Option<&str>,
     ) -> Result<()> {
@@ -197,7 +196,7 @@ impl Session {
         derived: Switch,
         how: Moved<'_>,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
     ) -> Result<()> {
         // A target whose utility calls cannot be resolved is refused before
         // anything is written; for a move already made it is reported after.
@@ -296,7 +295,7 @@ impl Session {
     pub async fn sync_after_run(
         &mut self,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
         switches_before: usize,
     ) {
         // What the session runs, flags included: that is the endpoint the
@@ -389,7 +388,7 @@ pub enum NotSwitched {
 /// session may start on, and only then is the record saved; ending the chat's
 /// grants is the caller's.
 pub fn switch_stored(
-    store: &mut Store,
+    store: &mut dyn SessionProfileRepository,
     session: &str,
     stack: &Stack,
     model: Option<String>,

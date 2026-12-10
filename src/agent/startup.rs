@@ -5,7 +5,9 @@
 //! [`start_profile`].
 use crate::{agent::SYSTEM, agent::instructions::InstructionLoader};
 use anyhow::Result;
-use builder_core::config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project};
+use builder_core::config::{
+    Config, Gate, ProfileOverrides, Resolved, SessionProfileRepository, Stack, load_project,
+};
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::session::SessionRepository;
 use std::path::Path;
@@ -88,7 +90,7 @@ pub fn system_prompt(
 /// # Errors
 /// The session record cannot be read.
 pub fn saved_overrides(
-    store: &builder_core::store::Store,
+    store: &(impl SessionRepository + SessionProfileRepository),
     session: &str,
     stack: &Stack,
 ) -> Result<(ProfileOverrides, Vec<String>)> {
@@ -119,7 +121,7 @@ pub fn saved_overrides(
 /// # Errors
 /// The session record cannot be read or rewritten.
 pub fn resumed_overrides(
-    store: &mut builder_core::store::Store,
+    store: &mut (impl SessionRepository + SessionProfileRepository),
     session: &str,
     stack: &Stack,
 ) -> Result<(ProfileOverrides, Vec<String>)> {

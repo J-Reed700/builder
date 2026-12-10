@@ -644,6 +644,7 @@ mod tests {
         remote::{RemoteControl, RemoteOptions},
     };
     use builder_core::config::RoleTarget;
+    use builder_core::config::SessionProfileRepository;
     use builder_tools::Action;
 
     struct Fixture {

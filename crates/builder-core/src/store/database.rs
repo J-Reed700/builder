@@ -175,7 +175,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Profile;
+    use crate::config::{Profile, SessionProfileRepository};
     use crate::domain::session::SessionRepository;
 
     /// Every file of the journal (database, WAL, shared-memory index) as bytes.
@@ -233,8 +233,10 @@ mod tests {
             "the fixture never reached the journal"
         );
         // Every entry is dropped on resume, so the row is deleted.
-        let (_, dropped) = store
-            .restore_session_overrides(&session, "local", &Profile::default())
+        let base = Profile::default();
+        let (kept, dropped) = store.session_overrides(&session, &base).unwrap();
+        store
+            .save_session_profile(&session, "local", &base.endpoint_key(), &kept)
             .unwrap();
         assert_eq!(dropped.len(), 1);
         for (name, bytes) in journal_bytes(home.path()) {

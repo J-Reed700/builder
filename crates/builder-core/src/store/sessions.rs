@@ -5,7 +5,7 @@ use super::{
     INTERRUPTED_SIDE_EFFECT_FREE, SessionGuard, Store, insert_message, now, private_lock_options,
     touch,
 };
-use crate::config::{Profile, ProfileOverrides};
+use crate::config::{Profile, ProfileOverrides, SessionProfileRepository};
 use crate::domain::{
     execution::{AttemptOutcome, ToolOutcome, ToolRunState},
     protocol::{Message, Role},
@@ -213,78 +213,6 @@ impl Store {
         Ok(SessionGuard { file })
     }
 
-    /// Save a session's profile with the overrides that belong to it, as one
-    /// change: `builder resume` finds either the old profile with its old
-    /// overrides or the new profile with the new ones, never one profile with
-    /// the other's overrides. Every write names the profile, so an override
-    /// cannot be stored against one the session has left. Only the session's
-    /// own overrides are saved (see [`ProfileOverrides`]).
-    ///
-    /// `endpoint` is the server the profile points at ([`Profile::endpoint_key`]); a
-    /// resume compares it with the profile as the config has it then.
-    pub fn save_session_profile(
-        &mut self,
-        id: &str,
-        profile: &str,
-        endpoint: &str,
-        overrides: &ProfileOverrides,
-    ) -> Result<()> {
-        ensure!(
-            !profile.trim().is_empty(),
-            "Session profile cannot be empty"
-        );
-        let tx = self.journal_transaction()?;
-        let updated = tx.execute(
-            "UPDATE sessions SET profile=?1, endpoint=?2 WHERE id=?3",
-            params![profile, endpoint, id],
-        )?;
-        ensure!(updated == 1, "Unknown session '{id}'");
-        write_overrides(&tx, id, overrides)?;
-        touch(&tx, id)?;
-        tx.commit()?;
-        // The saved overrides may have held a literal that is now gone.
-        self.scrub_wal()
-    }
-
-    /// Load persisted runtime overrides for a session against the profile they
-    /// will apply to, or empty defaults if none. An override that no longer
-    /// validates is dropped, not fatal: the second value describes each one so
-    /// the caller can tell the user.
-    pub fn session_overrides(
-        &self,
-        id: &str,
-        base: &Profile,
-    ) -> Result<(ProfileOverrides, Vec<String>)> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT overrides FROM session_overrides WHERE session_id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(json) => ProfileOverrides::restore(&json, base),
-            None => Ok((ProfileOverrides::default(), Vec::new())),
-        }
-    }
-
-    /// [`Self::session_overrides`] for resuming a session: when entries were
-    /// dropped, the saved row is rewritten with what was kept (or deleted when
-    /// nothing was), so the same warning is not repeated on every resume.
-    pub fn restore_session_overrides(
-        &mut self,
-        id: &str,
-        profile: &str,
-        base: &Profile,
-    ) -> Result<(ProfileOverrides, Vec<String>)> {
-        let (restored, dropped) = self.session_overrides(id, base)?;
-        if !dropped.is_empty() {
-            self.save_session_profile(id, profile, &base.endpoint_key(), &restored)?;
-        }
-        Ok((restored, dropped))
-    }
-
     fn sessions_where(&self, filter: &str) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id,title,profile,workspace,updated_at FROM sessions {filter} ORDER BY updated_at DESC"
@@ -356,6 +284,51 @@ impl Store {
             "INSERT OR IGNORE INTO tool_runs(session_id,call_id,state,side_effect_free) VALUES (?1,?2,'started',?3)",
             params![session, call, side_effect_free],
         )? == 1)
+    }
+}
+
+impl SessionProfileRepository for Store {
+    fn save_session_profile(
+        &mut self,
+        id: &str,
+        profile: &str,
+        endpoint: &str,
+        overrides: &ProfileOverrides,
+    ) -> Result<()> {
+        ensure!(
+            !profile.trim().is_empty(),
+            "Session profile cannot be empty"
+        );
+        let tx = self.journal_transaction()?;
+        let updated = tx.execute(
+            "UPDATE sessions SET profile=?1, endpoint=?2 WHERE id=?3",
+            params![profile, endpoint, id],
+        )?;
+        ensure!(updated == 1, "Unknown session '{id}'");
+        write_overrides(&tx, id, overrides)?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        // The saved overrides may have held a literal that is now gone.
+        self.scrub_wal()
+    }
+
+    fn session_overrides(
+        &self,
+        id: &str,
+        base: &Profile,
+    ) -> Result<(ProfileOverrides, Vec<String>)> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT overrides FROM session_overrides WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => ProfileOverrides::restore(&json, base),
+            None => Ok((ProfileOverrides::default(), Vec::new())),
+        }
     }
 }
 
