@@ -661,6 +661,34 @@ async fn model_discovery_failures_and_unexpected_shapes_are_reported() {
 }
 
 #[tokio::test]
+async fn memory_pin_unpin_and_consolidate_run_through_the_same_layer() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cli = Cli::new(home.path(), workspace.path());
+    cli.run(&["memory", "remember", "style", "Use", "tabs"])
+        .await;
+
+    let unpinned = json_out(&cli.run(&["memory", "unpin", "style", "--user"]).await);
+    assert_eq!(unpinned["revision"], 2);
+    assert!(unpinned.get("pinned").is_none(), "{unpinned}");
+    let pinned = json_out(
+        &cli.run(&["memory", "--json", "pin", "style", "--user"])
+            .await,
+    );
+    assert_eq!(pinned["pinned"], true);
+    // Without --user a project key is looked up, and the preference is safe.
+    let text = failed(&cli.run(&["memory", "pin", "style"]).await);
+    assert!(text.contains("Memory not found"), "{text}");
+
+    let report = json_out(&cli.run(&["memory", "consolidate"]).await);
+    assert_eq!(report["scanned"], 0);
+    assert_eq!(
+        json_out(&cli.run(&["memory", "list", "--user"]).await)[0]["text"],
+        "Use tabs"
+    );
+}
+
+#[tokio::test]
 async fn memory_commands_manage_preferences_without_a_model() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();

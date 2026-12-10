@@ -289,3 +289,91 @@ pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Resu
     config.memory.document_prefix.clear();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Home {
+        _dir: tempfile::TempDir,
+        workspace: Workspace,
+        store: Store,
+    }
+
+    impl Home {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                workspace: Workspace::unenforced(dir.path()).unwrap(),
+                store: Store::open(dir.path()).unwrap(),
+                _dir: dir,
+            }
+        }
+
+        /// What typing `/memory <args>` in a session does.
+        async fn repl(&mut self, args: &str) -> Result<Option<Output>> {
+            let (command, _) = parse_repl(args).map_err(|e| anyhow::anyhow!("{e}"))?;
+            execute(
+                &command,
+                &self.workspace,
+                &Config::default(),
+                &mut self.store,
+                true,
+            )
+            .await
+        }
+
+        fn user_notes(&self) -> usize {
+            self.store.memory_list("@user").unwrap().len()
+        }
+    }
+
+    #[tokio::test]
+    async fn repl_forget_needs_user_for_a_user_preference_exactly_like_the_cli() {
+        let mut home = Home::new();
+        home.repl("remember indent four spaces please")
+            .await
+            .unwrap();
+        assert_eq!(home.user_notes(), 1);
+        let saved = home
+            .store
+            .memory_get("@user", "indent", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.text, "four spaces please",
+            "the text is the rest of the line"
+        );
+
+        // A typo that matches a user preference must not delete it.
+        let error = home.repl("forget indent").await.err().unwrap();
+        assert!(error.to_string().contains("Memory not found"), "{error}");
+        assert_eq!(home.user_notes(), 1);
+
+        home.repl("forget indent --user").await.unwrap();
+        assert_eq!(home.user_notes(), 0);
+    }
+
+    #[tokio::test]
+    async fn repl_and_cli_parse_one_grammar_and_refuse_what_only_the_cli_runs() {
+        let mut home = Home::new();
+        let (_, json) = parse_repl("list --user --json").unwrap();
+        assert!(json);
+        assert!(parse_repl("forget").is_err(), "a key is required");
+        for command in ["enable --lexical", "disable", "index"] {
+            let error = home.repl(command).await.err().unwrap();
+            assert!(
+                error.to_string().contains("command line"),
+                "{command}: {error}"
+            );
+        }
+        home.repl("remember k v").await.unwrap();
+        home.repl("pin k --user").await.unwrap();
+        home.repl("unpin k --user").await.unwrap();
+        home.repl("list").await.unwrap();
+        home.repl("get k --user").await.unwrap();
+        home.repl("search v").await.unwrap();
+        home.repl("status").await.unwrap();
+        home.repl("consolidate").await.unwrap();
+    }
+}

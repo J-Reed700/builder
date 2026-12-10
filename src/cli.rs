@@ -353,6 +353,38 @@ mod tests {
     }
 
     #[test]
+    fn memory_json_is_one_global_flag_accepted_before_or_after_any_subcommand() {
+        for argv in [
+            ["builder", "memory", "--json", "status"].as_slice(),
+            &["builder", "memory", "status", "--json"],
+            &["builder", "memory", "list", "--user", "--json"],
+            &["builder", "memory", "forget", "k", "--user", "--json"],
+            &["builder", "memory", "consolidate", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Some(Command::Memory { json, .. }) = cli.command else {
+                panic!("{argv:?}");
+            };
+            assert!(json, "{argv:?}");
+        }
+        let cli = Cli::try_parse_from(["builder", "memory", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Memory { json: false, .. })
+        ));
+        let cli =
+            Cli::try_parse_from(["builder", "memory", "remember", "k", "two", "words"]).unwrap();
+        let Some(Command::Memory {
+            command: MemoryCommand::Remember { text, .. },
+            ..
+        }) = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(text, ["two", "words"]);
+    }
+
+    #[test]
     fn only_a_conversation_is_interactive() {
         let interactive = |args: &[&str]| {
             let mut argv = vec!["builder"];
