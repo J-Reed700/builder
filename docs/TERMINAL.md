@@ -144,6 +144,24 @@ wrapped under their own column. `/status` shows context usage as a proportion ba
 next to the exact token counts. Both stay legible without color, and `NO_COLOR`
 keeps the same columns.
 
+### Assistant answers
+
+The answer streams through a line-oriented markdown renderer (`src/ui/markdown.rs`)
+after the terminal-escape sanitizer, so the model can never inject escapes. It
+renders headings, wrapped paragraphs, bullet and numbered lists with hanging
+indents, block quotes, rules, verbatim fenced code (soft-wrapped under the
+block's indent), tables with aligned columns, and inline bold, italic, code,
+links and escapes. A table wider than the terminal wraps inside its columns,
+widest first, and falls back to `header: value` lines when it still cannot fit;
+a table header row needs a leading pipe. Emphasis, code and link spans
+may run over line breaks inside one paragraph: a line that ends inside an open
+span waits for the closing delimiter, the end of the paragraph, or about four
+lines or 2 KB, and past that is printed as written. Bidirectional override
+characters are dropped from all text. Output does not depend on how the
+stream is chunked. With `NO_COLOR` on a terminal the same layout prints without
+escape codes; when stdout is not a terminal the markdown is only wrapped, never
+interpreted. One blank line separates the last tool row from the answer.
+
 ## Visual hierarchy
 
 The composer uses open rules, a 100-column maximum width, and one to four draft

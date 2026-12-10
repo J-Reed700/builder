@@ -26,6 +26,8 @@ pub struct Renderer {
     tool_started_at: Option<std::time::Instant>,
     tools: usize,
     markdown: super::markdown::Markdown,
+    /// A tool row was the last thing printed, so the answer needs a gap.
+    after_tool: bool,
     /// The calibrated size of the latest request, from `AgentEvent::PromptSize`.
     prompt_tokens: usize,
     model_activity: Option<ModelActivity>,
@@ -98,6 +100,7 @@ impl Renderer {
                 std::io::IsTerminal::is_terminal(&io::stdout()),
                 console::colors_enabled(),
             )),
+            after_tool: false,
             prompt_tokens: 0,
             model_activity: None,
             running: Vec::new(),
@@ -330,6 +333,7 @@ impl Renderer {
                     // A recorded todo list is shown as its board instead.
                     if failed || name != builder_core::todo::TOOL {
                         self.print_tool_result(&name, &detail, note.as_deref(), failed, elapsed);
+                        self.after_tool = true;
                     }
                     // The rest of a parallel group, often slow subagents, keeps
                     // a live status line.
@@ -635,6 +639,8 @@ impl Renderer {
                 if self.interactive {
                     self.clear_spinner();
                     if !self.heading_printed || number > 1 {
+                        // The heading begins with a blank line of its own.
+                        self.after_tool = false;
                         eprintln!(
                             "\n  {}",
                             theme::accent(&if number == 1 {
@@ -739,6 +745,11 @@ impl Renderer {
     fn write_stream(&mut self, text: &str) {
         if text.is_empty() {
             return;
+        }
+        // The gap belongs with the tool row it follows, which is on stderr: a
+        // piped answer on stdout does not get a leading blank line.
+        if std::mem::take(&mut self.after_tool) {
+            eprintln!();
         }
         let mut out = io::stdout().lock();
         let _ = out.write_all(text.as_bytes());
@@ -1351,6 +1362,40 @@ mod event_tests {
             "headless stdout gets only the final answer"
         );
         assert!(!renderer.summary_bar);
+        renderer.finish();
+    }
+}
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_answer_text_after_a_tool_row_is_preceded_by_a_gap() {
+        let mut renderer = Renderer::new(true);
+        renderer.after_tool = true;
+        renderer.write_stream("");
+        assert!(renderer.after_tool, "empty output keeps the pending gap");
+        renderer.write_stream("answer");
+        assert!(!renderer.after_tool);
+    }
+
+    #[test]
+    fn a_retry_heading_replaces_the_gap_after_a_tool_row() {
+        let mut renderer = Renderer::new(true);
+        renderer.after_tool = true;
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 2,
+            maximum: 3,
+        }));
+        assert!(!renderer.after_tool, "the heading is the gap");
+        // A later round of the same run prints no heading: the gap stays.
+        renderer.after_tool = true;
+        renderer.event(AgentEvent::Model(Event::Attempt {
+            number: 1,
+            maximum: 3,
+        }));
+        assert!(renderer.after_tool);
         renderer.finish();
     }
 }
