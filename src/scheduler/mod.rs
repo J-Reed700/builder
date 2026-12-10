@@ -142,6 +142,7 @@ async fn execute(
         },
         max_rounds: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.route_utility_to(small)?;
     agent.submit(

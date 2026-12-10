@@ -389,6 +389,7 @@ async fn denial_and_uncertain_claim_never_execute_research_commands() {
             max_rounds: Some(1),
             memory: None,
             utility: None,
+            notes_shown: Default::default(),
         };
         assert!(
             agent
@@ -647,6 +648,7 @@ async fn acceptance_requires_current_checks_and_independent_review_and_rejects_f
         max_rounds: Some(4),
         memory: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     assert!(
         agent
@@ -850,6 +852,7 @@ async fn memory_disabled_also_disables_procedural_learning_and_automatic_recall(
         max_rounds: Some(3),
         memory: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| false)
@@ -1051,6 +1054,7 @@ async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
         max_rounds: Some(10),
         memory: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     let error = agent
         .run(&mut f.store, &mut |_| {}, &mut |_| false)

@@ -1559,6 +1559,7 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
         approval: super::ApprovalMode::ReadOnly,
         max_rounds: None,
         utility: None,
+        notes_shown: Default::default(),
     };
 
     let mut invalid = initial.clone();

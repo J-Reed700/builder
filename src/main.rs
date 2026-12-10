@@ -449,6 +449,7 @@ async fn app(cli: Cli) -> Result<()> {
         approval: cli.approval_mode(),
         max_rounds,
         utility: None,
+        notes_shown: Default::default(),
     };
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);

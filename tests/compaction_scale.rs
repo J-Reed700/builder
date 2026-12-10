@@ -119,6 +119,7 @@ async fn many_user_turns_keep_active_context_bounded() -> Result<()> {
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(1),
             utility: None,
+            notes_shown: Default::default(),
         };
         let result = agent.compact(&mut store, &mut |_| {}).await;
         let after = store.messages(&session)?;
@@ -173,6 +174,7 @@ async fn live_many_turns_preserve_early_middle_and_recent_findings() -> Result<(
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
         utility: None,
+        notes_shown: Default::default(),
     };
     let started = std::time::Instant::now();
     let compact = agent.compact(&mut store, &mut |_| {}).await;

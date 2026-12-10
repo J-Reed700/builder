@@ -1567,6 +1567,8 @@ mod tests {
             reasoning: Some("thought".into()),
             provider_state: Some(ProviderState {
                 api: Api::Gemini,
+                model: Some("m".into()),
+                endpoint: Some("https://e".into()),
                 data: serde_json::json!({"calls": {"c1": "sig"}}),
             }),
             ..Message::text(Role::Assistant, "answer")

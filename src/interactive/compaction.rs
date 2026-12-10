@@ -99,6 +99,7 @@ pub(super) fn start_compaction(
                     approval,
                     max_rounds,
                     utility: None,
+                    notes_shown: Default::default(),
                 };
                 compact_agent.route_utility_to(utility)?;
                 let event_state = worker_state.clone();
@@ -272,6 +273,7 @@ mod tests {
             approval: ApprovalMode::Trust,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         }
     }
 

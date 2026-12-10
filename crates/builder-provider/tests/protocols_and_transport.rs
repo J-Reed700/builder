@@ -105,6 +105,159 @@ async fn responses_round_trips_encrypted_reasoning_over_a_streamed_tool_turn() {
     assert_eq!(requests[1].json()["input"][1]["encrypted_content"], "ENC");
 }
 
+/// A model switch on the same API through `Provider::switch_profile` (what
+/// `Agent::switch_profile` calls): the encrypted reasoning the first model made
+/// is replayed to it and never to the second.
+#[tokio::test]
+async fn provider_state_is_not_replayed_after_a_model_switch_on_the_same_api() {
+    let server = Server::start(|request| {
+        let first = request.json()["input"].as_array().is_some_and(|input| input.len() == 1);
+        if first {
+            Reply::sse(&[
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC", "summary": []}}),
+                json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file", "arguments": "{}"}}),
+                json!({"type": "response.completed", "response": {}}),
+            ])
+        } else {
+            Reply::sse(&[
+                json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "m", "delta": "ok"}),
+                json!({"type": "response.completed", "response": {}}),
+            ])
+        }
+    })
+    .await;
+    let mut endpoint =
+        Endpoint::new(profile(Api::OpenAiResponses, &server, "/v1", "o3", "k")).unwrap();
+    let mut history = vec![user("go")];
+    let (turn, _) = complete(&endpoint, &history).await;
+    let state = turn.provider_state.as_ref().unwrap();
+    assert_eq!(state.model.as_deref(), Some("o3"));
+    assert_eq!(
+        state.endpoint,
+        Some(profile(Api::OpenAiResponses, &server, "/v1", "o3", "k").endpoint_key())
+    );
+    history.push(turn);
+    history.push(Message::tool("call_1", "r".into()));
+    // Same model: replayed.
+    complete(&endpoint, &history).await;
+    // Another model on the same API: not.
+    endpoint
+        .switch_profile(&profile(Api::OpenAiResponses, &server, "/v1", "gpt-5", "k"))
+        .await
+        .unwrap();
+    complete(&endpoint, &history).await;
+    let requests = server.requests();
+    assert!(requests[1].json().to_string().contains("ENC"));
+    assert!(!requests[2].json().to_string().contains("ENC"));
+    assert!(requests[2].json().to_string().contains("call_1"));
+}
+
+/// The same model id on another server is another server's business: its
+/// signatures and encrypted items are checked there on other terms.
+#[tokio::test]
+async fn provider_state_is_not_replayed_to_the_same_model_on_another_endpoint() {
+    let reply = |_: &support::Recorded| {
+        Reply::sse(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC", "summary": []}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file", "arguments": "{}"}}),
+            json!({"type": "response.completed", "response": {}}),
+        ])
+    };
+    let first = Server::start(reply).await;
+    let second = Server::start(|request| {
+        let _ = request;
+        Reply::sse(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "m", "delta": "ok"}),
+            json!({"type": "response.completed", "response": {}}),
+        ])
+    })
+    .await;
+    let a = Endpoint::new(profile(Api::OpenAiResponses, &first, "/v1", "o3", "k")).unwrap();
+    let mut history = vec![user("go")];
+    let (turn, _) = complete(&a, &history).await;
+    history.push(turn);
+    history.push(Message::tool("call_1", "r".into()));
+    // The same model id, another server.
+    let b = Endpoint::new(profile(Api::OpenAiResponses, &second, "/v1", "o3", "k")).unwrap();
+    complete(&b, &history).await;
+    let sent = second.requests()[0].json().to_string();
+    assert!(!sent.contains("ENC") && sent.contains("call_1"), "{sent}");
+}
+
+/// A server that refuses the replayed state gets the history again without
+/// it, once, and the endpoint stops sending it; the session is not bricked.
+#[tokio::test]
+async fn a_rejected_signature_is_recovered_by_resending_without_provider_state() {
+    let server = Server::start(|request| {
+        let body = request.json().to_string();
+        if body.contains("ENC") {
+            return Reply {
+                status: 400,
+                content_type: "application/json",
+                body: r#"{"error":{"message":"Invalid encrypted_content: could not verify signature"}}"#.into(),
+            };
+        }
+        if request.json()["input"].as_array().is_some_and(|input| input.len() == 1) {
+            return Reply::sse(&[
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC", "summary": []}}),
+                json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file", "arguments": "{}"}}),
+                json!({"type": "response.completed", "response": {}}),
+            ]);
+        }
+        Reply::sse(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "m", "delta": "ok"}),
+            json!({"type": "response.completed", "response": {}}),
+        ])
+    })
+    .await;
+    let endpoint = Endpoint::new(profile(Api::OpenAiResponses, &server, "/v1", "o3", "k")).unwrap();
+    let mut history = vec![user("go")];
+    let (turn, _) = complete(&endpoint, &history).await;
+    history.push(turn);
+    history.push(Message::tool("call_1", "r".into()));
+    let (answer, events) = complete(&endpoint, &history).await;
+    assert_eq!(answer.content.as_deref(), Some("ok"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Retry { reason, .. } if reason.contains("without it")))
+    );
+    let sent: Vec<String> = server
+        .requests()
+        .iter()
+        .map(|r| r.json().to_string())
+        .collect();
+    assert_eq!(sent.len(), 3, "first turn, the refused request, the retry");
+    assert!(sent[1].contains("ENC") && !sent[2].contains("ENC"));
+    // The next request starts without it: no further refusal.
+    complete(&endpoint, &history).await;
+    let sent = server.requests();
+    assert_eq!(sent.len(), 4);
+    assert!(!sent[3].json().to_string().contains("ENC"));
+    // A refusal that does not name the state is not retried.
+    let other = Server::start(|_| Reply {
+        status: 400,
+        content_type: "application/json",
+        body: r#"{"error":{"message":"bad temperature"}}"#.into(),
+    })
+    .await;
+    let endpoint = Endpoint::new(profile(Api::OpenAiResponses, &other, "/v1", "o3", "k")).unwrap();
+    let mut with_state = history.clone();
+    with_state[1].provider_state = Some(builder_core::protocol::ProviderState {
+        api: Api::OpenAiResponses,
+        model: Some("o3".into()),
+        endpoint: Some(profile(Api::OpenAiResponses, &other, "/v1", "o3", "k").endpoint_key()),
+        data: json!({"reasoning": [{"type": "reasoning", "id": "rs", "encrypted_content": "ENC2", "summary": []}]}),
+    });
+    assert!(
+        endpoint
+            .complete(&with_state, &tools(), &mut |_| {})
+            .await
+            .is_err()
+    );
+    assert_eq!(other.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn responses_buffered_replies_and_tool_choice_none() {
     let server = Server::start(|_| {

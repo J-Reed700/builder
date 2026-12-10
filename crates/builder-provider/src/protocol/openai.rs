@@ -9,7 +9,7 @@ use crate::{
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, SessionRuntimeConfig, ToolChoice};
+use builder_core::config::{Api, Profile, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -134,17 +134,15 @@ pub(super) fn encode(
         // or a server that answered the llama.cpp probe.
         switch_thinking_off(&mut body);
     }
-    // A reasoning request takes no sampling parameters. A `reasoning_effort`
-    // the user wrote into `extra_body` is theirs, with the sampling they chose
-    // beside it: servers that take the field mostly take sampling too.
-    if !runtime.extra_body.contains_key("reasoning_effort")
-        && body
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .is_some_and(|level| level != "none")
-    {
-        effort::drop_sampling(&mut body, ["temperature", "top_p", "top_k"]);
-    }
+    // OpenAI's reasoning families reject sampling; every other model behind
+    // this API keeps what the user configured, `reasoning_effort` or not.
+    let template_off = body["chat_template_kwargs"]["enable_thinking"] == json!(false);
+    let reasoning_on = !template_off
+        && effort::openai_reasoning_on(
+            &runtime.model,
+            body.get("reasoning_effort").and_then(Value::as_str),
+        );
+    effort::enforce_sampling(&mut body, Api::OpenAi, &runtime.model, reasoning_on);
     Ok(Request { body, prompt_bytes })
 }
 
@@ -1136,8 +1134,18 @@ mod tests {
             "high"
         );
         assert_eq!(
-            effort_body("gpt-5.1", Some(Max), false, |_| {})["reasoning_effort"],
+            effort_body("gpt-5.2", Some(Max), false, |_| {})["reasoning_effort"],
             "xhigh"
+        );
+        // `gpt-5.1` has no `xhigh` and no `minimal`; the codex and pro models
+        // take fewer levels still.
+        assert_eq!(
+            effort_body("gpt-5.1", Some(Max), false, |_| {})["reasoning_effort"],
+            "high"
+        );
+        assert_eq!(
+            effort_body("gpt-5-codex", Some(Off), false, |_| {})["reasoning_effort"],
+            "low"
         );
         assert_eq!(
             effort_body("gpt-5.1", Some(Off), false, |_| {})["reasoning_effort"],
@@ -1161,19 +1169,60 @@ mod tests {
     }
 
     #[test]
-    fn a_reasoning_effort_replaces_sampling_unless_extra_body_owns_it() {
+    fn sampling_is_dropped_for_openai_reasoning_families_and_kept_for_every_other_model() {
         use builder_core::config::ReasoningEffort::{High, None as Off};
-        let on = effort_body("o3", Some(High), false, |_| {});
-        assert!(on.get("temperature").is_none() && on.get("top_p").is_none());
-        let off = effort_body("gpt-5.1", Some(Off), false, |_| {});
-        assert_eq!(off["temperature"], 0.6);
-        let own = effort_body("any", Some(High), false, |runtime| {
-            runtime
-                .extra_body
-                .insert("reasoning_effort".into(), json!("low"));
+        let loaded = |runtime: &mut SessionRuntimeConfig| {
+            runtime.completion.min_p = Some(0.05);
+            runtime.completion.presence_penalty = Some(0.5);
+            runtime.completion.frequency_penalty = Some(0.5);
+            runtime.completion.top_k = Some(20);
+        };
+        // A reasoning family rejects them, with or without an effort set.
+        for effort in [Some(High), None] {
+            let body = effort_body("o3", effort, false, loaded);
+            for key in [
+                "temperature",
+                "top_p",
+                "min_p",
+                "presence_penalty",
+                "frequency_penalty",
+            ] {
+                assert!(body.get(key).is_none(), "{key} sent to o3");
+            }
+            assert_eq!(body["top_k"], 20);
+        }
+        // `none` on a model that takes it is reasoning off: sampling returns.
+        assert_eq!(
+            effort_body("gpt-5.1", Some(Off), false, loaded)["temperature"],
+            0.6
+        );
+        // Qwen3, DeepSeek and the like expect sampling beside the effort.
+        for model in [
+            "qwen3-32b",
+            "deepseek-reasoner",
+            "gpt-4.1",
+            "gpt-5-chat-latest",
+        ] {
+            let body = effort_body(model, Some(High), false, loaded);
+            assert_eq!(body["reasoning_effort"], "high", "{model}");
+            for (key, value) in [("temperature", 0.6), ("top_p", 0.9), ("min_p", 0.05)] {
+                assert_eq!(body[key], value, "{model} {key}");
+            }
+        }
+        // The encoder reports what it removed, for the one-time notice.
+        let mut runtime = SessionRuntimeConfig::from(&Profile {
+            model: "o3".into(),
+            ..Profile::default()
         });
-        assert_eq!(own["reasoning_effort"], "low");
-        assert_eq!(own["temperature"], 0.6);
+        runtime.completion.temperature = Some(0.6);
+        let request = encode(
+            &runtime,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &effort_options(false),
+        )
+        .unwrap();
+        assert!(request.body.get("temperature").is_none());
     }
 
     #[test]

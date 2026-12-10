@@ -100,6 +100,7 @@ async fn run(
         approval,
         max_rounds: Some(4),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "go").unwrap();
     let mut approvals = 0;

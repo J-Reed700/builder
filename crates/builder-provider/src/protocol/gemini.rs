@@ -154,9 +154,23 @@ fn signed(mut part: Value, signature: Option<&Value>) -> Value {
     part
 }
 
+/// The ids Gemini itself gave the calls of a turn, from its stored state. Only
+/// those go back as `id`: one made here, or by another API before a profile
+/// switch, is not something Gemini knows.
+fn server_ids(state: Option<&Value>) -> std::collections::HashSet<&str> {
+    state
+        .and_then(|state| state["ids"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
 /// The parts of an assistant turn, with the signatures it was stored with.
-fn model_parts(message: &Message, model: &str) -> Vec<Value> {
-    let state = message.provider_state_for(Api::Gemini);
+fn model_parts(message: &Message, runtime: &SessionRuntimeConfig) -> Vec<Value> {
+    let model = runtime.model.as_str();
+    let state = message.provider_state_for(Api::Gemini, model, &runtime.endpoint);
+    let server_ids = server_ids(state);
     let signature_of_call = |id: &str| state.and_then(|state| state["calls"].get(id));
     let mut parts = Vec::new();
     if let Some(text) = message.content.as_deref().filter(|t| !t.is_empty()) {
@@ -173,7 +187,10 @@ fn model_parts(message: &Message, model: &str) -> Vec<Value> {
             .ok()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        let part = json!({"functionCall": {"name": call.function.name, "args": args}});
+        let mut part = json!({"functionCall": {"name": call.function.name, "args": args}});
+        if server_ids.contains(call.id.as_str()) {
+            part["functionCall"]["id"] = json!(call.id);
+        }
         let signature = signature_of_call(&call.id)
             .filter(|s| s.is_string())
             .cloned()
@@ -197,6 +214,7 @@ pub(super) fn encode(
     // Each result is answered under the name of the call it answers: the
     // nearest earlier call with its id.
     let mut call_names: HashMap<&str, &str> = HashMap::new();
+    let mut echoed: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for message in conversation {
         match message.role {
             Role::System => {
@@ -219,21 +237,37 @@ pub(super) fn encode(
                 for call in &message.tool_calls {
                     call_names.insert(&call.id, &call.function.name);
                 }
-                push_turn(&mut contents, "model", model_parts(message, &runtime.model));
+                echoed.extend(server_ids(message.provider_state_for(
+                    Api::Gemini,
+                    &runtime.model,
+                    &runtime.endpoint,
+                )));
+                push_turn(&mut contents, "model", model_parts(message, runtime));
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().unwrap_or_default();
-                let Some(name) = call_names.get(id) else {
-                    bail!("A tool result answers call '{id}', which no earlier turn made");
+                let output = message.content.as_deref().unwrap_or("");
+                let part = match call_names.get(id) {
+                    Some(name) => {
+                        let mut response = json!({
+                            "name": name,
+                            "response": {"output": output},
+                        });
+                        // The server's own id goes back with its answer, which
+                        // tells two parallel calls of one name apart.
+                        if echoed.contains(id) {
+                            response["id"] = json!(id);
+                        }
+                        json!({"functionResponse": response})
+                    }
+                    // Rewind or compaction can leave a result without its
+                    // call. The API would refuse it for the rest of the
+                    // session, so it travels as text instead.
+                    None => json!({"text": format!(
+                        "<tool-result note=\"its call is no longer in the conversation\">\n{output}\n</tool-result>"
+                    )}),
                 };
-                push_turn(
-                    &mut contents,
-                    "user",
-                    vec![json!({"functionResponse": {
-                        "name": name,
-                        "response": {"output": message.content.as_deref().unwrap_or("")},
-                    }})],
-                );
+                push_turn(&mut contents, "user", vec![part]);
             }
         }
     }
@@ -251,21 +285,20 @@ pub(super) fn encode(
         level.and_then(|level| effort::gemini(&runtime.model, level, options.max_output_tokens));
     let mut generation = Map::new();
     generation.insert("maxOutputTokens".into(), json!(options.max_output_tokens));
-    let thinks = thinking.as_ref().is_some_and(effort::Thinking::is_on);
     if let Some(thinking) = &thinking {
         generation.insert("thinkingConfig".into(), thinking.config());
     }
-    // A reasoning request takes no sampling parameters.
-    if !thinks {
-        let completion = &runtime.completion;
-        for (key, value) in [
-            ("temperature", completion.temperature.map(Value::from)),
-            ("topP", completion.top_p.map(Value::from)),
-            ("topK", completion.top_k.map(Value::from)),
-        ] {
-            if let Some(value) = value {
-                generation.insert(key.into(), value);
-            }
+    // Gemini's thinking models take sampling beside the thinking config, so
+    // nothing is dropped (`effort::rejected_sampling` is empty for this API).
+    // `min_p` and the penalties have no use here and are not sent.
+    let completion = &runtime.completion;
+    for (key, value) in [
+        ("temperature", completion.temperature.map(Value::from)),
+        ("topP", completion.top_p.map(Value::from)),
+        ("topK", completion.top_k.map(Value::from)),
+    ] {
+        if let Some(value) = value {
+            generation.insert(key.into(), value);
         }
     }
     if !runtime.completion.stop.is_empty() {
@@ -332,9 +365,12 @@ fn check_finish(reason: Option<&str>, block: Option<&str>) -> std::result::Resul
     }
 }
 
+/// The prefix of the ids made here for calls the server gave none.
+const LOCAL_CALL_ID: &str = "call_gemini_";
+
 fn new_call_id() -> String {
     // Unique across turns and sessions: the answer to a call is found by id.
-    format!("call_gemini_{:016x}", rand::random::<u64>())
+    format!("{LOCAL_CALL_ID}{:016x}", rand::random::<u64>())
 }
 
 #[derive(Default)]
@@ -344,6 +380,8 @@ struct Accumulator {
     calls: Vec<ToolCall>,
     /// Signatures of the calls, by call id.
     call_signatures: Map<String, Value>,
+    /// Ids the server gave its calls, as opposed to ones made here.
+    server_ids: Vec<String>,
     /// The signature that came on a text part.
     text_signature: Option<Value>,
     finish: Option<String>,
@@ -394,10 +432,11 @@ impl Accumulator {
                 self.preparing_tools = true;
                 emit(Event::Activity(Activity::PreparingTools));
             }
-            let id = call["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map_or_else(new_call_id, str::to_owned);
+            let given = call["id"].as_str().filter(|id| !id.is_empty());
+            let id = given.map_or_else(new_call_id, str::to_owned);
+            if given.is_some() {
+                self.server_ids.push(id.clone());
+            }
             let name = call["name"].as_str().unwrap_or_default().to_owned();
             if let Some(signature) = signature {
                 self.call_signatures.insert(id.clone(), signature.clone());
@@ -447,16 +486,24 @@ impl Accumulator {
         }
         check_finish(self.finish.as_deref(), self.block.as_deref())?;
         normalize_tool_calls(&mut self.calls);
-        let has_signatures = self.text_signature.is_some() || !self.call_signatures.is_empty();
+        let has_state = self.text_signature.is_some()
+            || !self.call_signatures.is_empty()
+            || !self.server_ids.is_empty();
         let message = Message {
             role: Role::Assistant,
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             tool_calls: self.calls,
             tool_call_id: None,
-            provider_state: has_signatures.then(|| ProviderState {
+            provider_state: has_state.then(|| ProviderState {
                 api: Api::Gemini,
-                data: json!({"text": self.text_signature, "calls": self.call_signatures}),
+                model: None,
+                endpoint: None,
+                data: json!({
+                    "text": self.text_signature,
+                    "calls": self.call_signatures,
+                    "ids": self.server_ids,
+                }),
             }),
         };
         validate(&message, self.thinking).map_err(Failure::validation)?;
@@ -504,6 +551,7 @@ pub(super) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::stamp_state;
     use builder_core::config::ReasoningEffort;
 
     fn runtime(model: &str, effort: Option<ReasoningEffort>) -> SessionRuntimeConfig {
@@ -685,15 +733,83 @@ mod tests {
     }
 
     #[test]
-    fn a_result_for_a_call_nobody_made_is_an_error_not_a_guessed_name() {
+    fn a_result_for_a_call_nobody_made_degrades_to_text_instead_of_failing_the_session() {
         let messages = [
             Message::text(Role::User, "go"),
-            Message::tool("ghost", "x".into()),
+            Message::tool("ghost", "orphan-output".into()),
         ];
-        let error = encode_for("gemini-2.5-pro", &messages)
-            .unwrap_err()
+        let body = encode_for("gemini-2.5-pro", &messages).unwrap();
+        let text = body.to_string();
+        assert!(!text.contains("functionResponse"), "{text}");
+        assert!(text.contains("orphan-output"), "{text}");
+        assert!(text.contains("no longer in the conversation"), "{text}");
+    }
+
+    #[test]
+    fn only_ids_gemini_itself_gave_go_back_as_ids() {
+        let mut turn = parse(
+            &json!({"candidates": [{"content": {"parts": [
+                {"functionCall": {"id": "srv-1", "name": "pwd", "args": {}}},
+                {"functionCall": {"id": "srv-2", "name": "pwd", "args": {}}},
+                {"functionCall": {"name": "pwd", "args": {}}}
+            ]}, "finishReason": "STOP"}]}),
+            &mut |_| {},
+        )
+        .unwrap()
+        .message;
+        stamp_state(&mut turn, &runtime("gemini-2.5-pro", None));
+        let made_here = turn.tool_calls[2].id.clone();
+        let messages = [
+            Message::text(Role::User, "go"),
+            turn,
+            Message::tool("srv-2", "second".into()),
+            Message::tool("srv-1", "first".into()),
+            Message::tool(&made_here, "third".into()),
+        ];
+        let body = encode_for("gemini-2.5-pro", &messages).unwrap();
+        let calls = body["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(calls[0]["functionCall"]["id"], "srv-1");
+        assert!(calls[2]["functionCall"].get("id").is_none());
+        let answers = body["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(answers[0]["functionResponse"]["id"], "srv-2");
+        assert_eq!(
+            answers[0]["functionResponse"]["response"]["output"],
+            "second"
+        );
+        assert_eq!(answers[1]["functionResponse"]["id"], "srv-1");
+        assert!(answers[2]["functionResponse"].get("id").is_none());
+
+        // Ids another API made (a profile switch) are not Gemini's to be given.
+        let foreign = [
+            Message::text(Role::User, "go"),
+            assistant_calling(vec![call("toolu_01", "pwd", "{}")]),
+            Message::tool("toolu_01", "r".into()),
+        ];
+        let body = encode_for("gemini-2.5-pro", &foreign).unwrap().to_string();
+        assert!(!body.contains("toolu_01"), "{body}");
+    }
+
+    #[test]
+    fn signatures_are_not_replayed_to_another_model() {
+        let message = signed_message("gemini-2.5-pro");
+        let messages = [
+            Message::text(Role::User, "go"),
+            message.clone(),
+            Message::tool(&message.tool_calls[0].id, "r".into()),
+            Message::tool(&message.tool_calls[1].id, "r".into()),
+        ];
+        let same = encode_for("gemini-2.5-pro", &messages).unwrap();
+        assert!(same.to_string().contains("sig-call"));
+        // After `/model`, the other model gets none of them; Gemini 3 gets
+        // the documented stand-in instead of a signature it would reject.
+        let other = encode_for("gemini-3-pro-preview", &messages)
+            .unwrap()
             .to_string();
-        assert!(error.contains("ghost"), "{error}");
+        assert!(
+            !other.contains("sig-call") && !other.contains("sig-text"),
+            "{other}"
+        );
+        assert!(other.contains(SKIP_SIGNATURE_VALIDATOR), "{other}");
     }
 
     #[test]
@@ -725,11 +841,24 @@ mod tests {
         ]}, "finishReason": "STOP"}]})
     }
 
+    /// The reply to `signed_response`, as the endpoint stamps it with the
+    /// model that answered.
+    fn signed_message(model: &str) -> Message {
+        let mut message = parse(&signed_response(), &mut |_| {}).unwrap().message;
+        crate::protocol::stamp_state(&mut message, &runtime(model, None));
+        message
+    }
+
     #[test]
     fn thought_signatures_are_stored_and_replayed_on_the_parts_they_came_from() {
-        let reply = parse(&signed_response(), &mut |_| {}).unwrap();
-        let message = reply.message;
-        let state = message.provider_state_for(Api::Gemini).expect("state kept");
+        let message = signed_message("gemini-2.5-pro");
+        let state = message
+            .provider_state_for(
+                Api::Gemini,
+                "gemini-2.5-pro",
+                &runtime("gemini-2.5-pro", None).endpoint,
+            )
+            .expect("state kept");
         assert_eq!(state["text"], "sig-text");
         assert_eq!(state["calls"][&message.tool_calls[0].id], "sig-call");
         assert!(state["calls"].get(&message.tool_calls[1].id).is_none());
@@ -751,7 +880,7 @@ mod tests {
 
     #[test]
     fn state_from_another_api_is_not_replayed() {
-        let mut message = parse(&signed_response(), &mut |_| {}).unwrap().message;
+        let mut message = signed_message("gemini-2.5-pro");
         message.provider_state.as_mut().unwrap().api = Api::OpenAiResponses;
         let messages = [
             Message::text(Role::User, "go"),
@@ -780,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_is_clamped_to_the_model_and_the_allowance_and_replaces_sampling() {
+    fn thinking_is_clamped_to_the_model_and_the_allowance_and_keeps_sampling() {
         let mut config = runtime("gemini-2.5-flash", Some(ReasoningEffort::Max));
         config.completion.temperature = Some(0.4);
         config.completion.top_p = Some(0.9);
@@ -794,9 +923,15 @@ mod tests {
             big["thinkingConfig"],
             json!({"thinkingBudget": 24576, "includeThoughts": true})
         );
-        for key in ["temperature", "topP", "topK"] {
-            assert!(big.get(key).is_none(), "{key} with thinking on");
-        }
+        // Gemini's thinking models take sampling beside the thinking config.
+        assert_eq!(
+            (
+                big["temperature"].clone(),
+                big["topP"].clone(),
+                big["topK"].clone()
+            ),
+            (json!(0.4), json!(0.9), json!(40))
+        );
         // The budget never swallows the reply.
         let small = generation(&config, 8192);
         assert_eq!(small["thinkingConfig"]["thinkingBudget"], 7168);

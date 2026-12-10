@@ -157,6 +157,7 @@ async fn a_real_timeout_blocks_identical_side_effects_under_a_new_call_id() {
         approval: builder::agent::ApprovalMode::Trust,
         max_rounds: Some(3),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "run the check").unwrap();
     // The guard answers the retry instead of ending the run, so the run goes

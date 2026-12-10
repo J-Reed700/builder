@@ -148,6 +148,7 @@ fn fixture(fallback: Vec<RoleTarget>, steps: Vec<Step>) -> Fixture {
         approval: ApprovalMode::Trust,
         max_rounds: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "go").unwrap();
     Fixture {

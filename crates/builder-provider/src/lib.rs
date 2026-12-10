@@ -17,7 +17,7 @@ use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     protocol::{Message, Usage},
 };
-pub use effort::describe as describe_effort;
+pub use effort::{describe as describe_effort, request_notes};
 pub use endpoint::{Endpoint, discover_profile_models};
 pub use gate::{GateStatus, GateSwitchError, GateSwitchResult};
 pub use models::{ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel};

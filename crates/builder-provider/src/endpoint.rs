@@ -73,13 +73,23 @@ struct Network {
     ca_pem: Option<Vec<u8>>,
 }
 
+/// `path` with a leading `~/` taken as the home directory `home`. Anything
+/// else, relative paths included, is left to the process's working directory.
+fn expand_home(path: &str, home: Option<&std::path::Path>) -> std::path::PathBuf {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => path.into(),
+    }
+}
+
 impl Network {
     fn load(options: &TransportOptions) -> Result<Self> {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let ca_pem = options
             .ca_cert_path
             .as_deref()
             .map(|path| {
-                std::fs::read(path)
+                std::fs::read(expand_home(path, home.as_deref()))
                     .with_context(|| format!("Failed to read CA certificate at {path}"))
             })
             .transpose()?;
@@ -268,6 +278,10 @@ pub struct Endpoint {
     /// failed, or a child's model that was never swapped back, makes the next
     /// request check which model the host serves before it runs.
     host: StdMutex<HostModel>,
+    /// The server rejected the provider state replayed with the history (a
+    /// signature or encrypted reasoning item), so requests stop sending it.
+    /// Reset with `tool_choice_declined`.
+    state_declined: AtomicBool,
 }
 
 /// What this endpoint knows of the model its host serves.
@@ -316,6 +330,47 @@ impl std::fmt::Display for ToolChoiceRejected {
 
 impl std::error::Error for ToolChoiceRejected {}
 
+/// The server refused the provider state replayed with the history; the
+/// request is sent again without it.
+#[derive(Debug)]
+struct StateRejected(String);
+
+impl std::fmt::Display for StateRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StateRejected {}
+
+/// How one request differs from another: JSON mode, and whether its history
+/// carries provider state.
+#[derive(Clone, Copy)]
+struct Shape {
+    json_mode: bool,
+    state: StateReplay,
+}
+
+/// Whether the history of a request still carries its provider state, so a
+/// refusal of it can be answered by sending it again without.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateReplay {
+    Sent,
+    Stripped,
+}
+
+/// `messages` with every turn's provider state removed.
+fn without_provider_state(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.provider_state = None;
+            message
+        })
+        .collect()
+}
+
 impl Endpoint {
     /// The same endpoint, with thinking switched off where the protocol or
     /// server exposes the switch. Used for memory extraction, whose JSON
@@ -338,6 +393,7 @@ impl Endpoint {
             suppress_thinking: false,
             tool_choice_declined: AtomicBool::new(false),
             host: StdMutex::new(HostModel::Unmoved),
+            state_declined: AtomicBool::new(false),
         })
     }
 
@@ -407,6 +463,7 @@ impl Endpoint {
         if !reused || !prev_model.eq_ignore_ascii_case(&profile.model) {
             self.invalidate_props().await;
             *self.tool_choice_declined.get_mut() = false;
+            *self.state_declined.get_mut() = false;
         }
         Ok(reused)
     }
@@ -762,6 +819,7 @@ impl Endpoint {
         path: &str,
         body: &Value,
         stream: bool,
+        runtime: &SessionRuntimeConfig,
         emit: &mut dyn FnMut(Event),
     ) -> std::result::Result<Reply, Failure> {
         let response = self
@@ -785,7 +843,10 @@ impl Endpoint {
             return Err(Failure::status(status, retry_after, detail));
         }
         emit(Event::Activity(crate::Activity::Connected));
-        self.transport.protocol.decode(response, stream, emit).await
+        self.transport
+            .protocol
+            .decode(response, stream, runtime, emit)
+            .await
     }
 
     /// Send a request, and when the server rejects the optional `tool_choice`
@@ -823,18 +884,45 @@ impl Endpoint {
         if self.tool_choice_declined.load(Ordering::Relaxed) {
             runtime.tool_choice = ToolChoice::Auto;
         }
+        // The history without the provider state it carries, for a server that
+        // has refused it. Built only then.
+        let mut stripped: Option<Vec<Message>> = None;
+        if self.state_declined.load(Ordering::Relaxed) {
+            stripped = Some(without_provider_state(messages));
+        }
         loop {
+            let history = stripped.as_deref().unwrap_or(messages);
             match self
                 .respond_once(
                     &runtime,
-                    messages,
+                    history,
                     tools,
                     max_output_tokens,
-                    json_mode,
+                    Shape {
+                        json_mode,
+                        state: if stripped.is_none() {
+                            StateReplay::Sent
+                        } else {
+                            StateReplay::Stripped
+                        },
+                    },
                     emit,
                 )
                 .await
             {
+                Err(error) if stripped.is_none() && error.is::<StateRejected>() => {
+                    // The signature or encrypted item was refused: the model or
+                    // key changed since it was made, or the history was edited.
+                    // It is only an aid to the next request, so send the
+                    // history without it, once, and keep doing so.
+                    self.state_declined.store(true, Ordering::Relaxed);
+                    stripped = Some(without_provider_state(messages));
+                    emit(Event::Retry {
+                        delay_ms: 0,
+                        reason: "The server refused the saved reasoning state; sending the history without it"
+                            .into(),
+                    });
+                }
                 Err(error)
                     if runtime.tool_choice == ToolChoice::None
                         && error.is::<ToolChoiceRejected>() =>
@@ -853,9 +941,10 @@ impl Endpoint {
         messages: &[Message],
         tools: &[Value],
         max_output_tokens: usize,
-        json_mode: bool,
+        shape: Shape,
         emit: &mut dyn FnMut(Event),
     ) -> Result<Reply> {
+        let Shape { json_mode, state } = shape;
         let options = Options {
             max_output_tokens,
             json_mode,
@@ -882,7 +971,7 @@ impl Endpoint {
                 maximum: runtime.max_attempts,
             });
             match self
-                .attempt(&path, &request.body, runtime.stream, emit)
+                .attempt(&path, &request.body, runtime.stream, runtime, emit)
                 .await
             {
                 Ok(reply) => return Ok(reply),
@@ -895,6 +984,12 @@ impl Endpoint {
                             && failure.rejects_field("tool_choice")
                         {
                             return Err(ToolChoiceRejected(failure.reason).into());
+                        }
+                        if state == StateReplay::Sent
+                            && failure.rejects_provider_state()
+                            && messages.iter().any(|m| m.provider_state.is_some())
+                        {
+                            return Err(StateRejected(failure.reason).into());
                         }
                         let message = format!(
                             "{} (attempt {number}/{}). Conversation saved; resume to retry.",
@@ -1127,4 +1222,24 @@ pub async fn discover_profile_models(profiles: &[(&str, &Profile)]) -> ProfileCa
         catalog.warnings.extend(warning);
     }
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_leading_tilde_is_the_home_directory_and_nothing_else_is_rewritten() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            expand_home("~/certs/corp.pem", Some(home)),
+            Path::new("/home/me/certs/corp.pem")
+        );
+        for path in ["/etc/ssl/corp.pem", "certs/corp.pem", "~corp.pem", "a/~/b"] {
+            assert_eq!(expand_home(path, Some(home)), Path::new(path), "{path}");
+        }
+        // No home to expand to: the path stays as written and fails to open.
+        assert_eq!(expand_home("~/a.pem", None), Path::new("~/a.pem"));
+    }
 }

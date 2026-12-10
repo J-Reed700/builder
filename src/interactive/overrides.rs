@@ -233,7 +233,7 @@ pub(crate) async fn handle_effort_command(
     let mut candidate = state.overrides().clone();
     match parse_effort(arg_str)? {
         EffortRequest::Show => {
-            print_effort(agent);
+            print_effort(agent).await;
             return Ok(());
         }
         EffortRequest::Set(level) => candidate.set_reasoning_effort(level),
@@ -244,7 +244,7 @@ pub(crate) async fn handle_effort_command(
     state
         .apply_override_candidate(candidate, agent, store)
         .await?;
-    print_effort(agent);
+    print_effort(agent).await;
     Ok(())
 }
 
@@ -255,16 +255,37 @@ fn effort_levels() -> String {
 
 /// What the session's reasoning effort sends, in the words of the table the
 /// encoders use.
-fn print_effort(agent: &Agent<Endpoint>) {
-    let effect = match agent.profile.reasoning_effort {
+async fn print_effort(agent: &Agent<Endpoint>) {
+    let profile = &agent.profile;
+    // The window requests are sized to: the server's when it reports less. A
+    // run's allowance can grow after an output-limit cut-off.
+    let allowance = agent.fitted_output(agent.effective_context().await);
+    let effect = match profile.reasoning_effort {
         Some(level) => format!(
             "{level}: {}",
-            describe_effort(agent.profile.api, &agent.profile.model, level)
+            describe_effort(
+                profile.api,
+                &profile.model,
+                level,
+                allowance,
+                &profile.extra_body
+            )
         ),
         None => "unset: the model's own default applies".into(),
     };
+    let notes: String = builder_provider::request_notes(
+        profile.api,
+        &profile.model,
+        profile.reasoning_effort,
+        allowance,
+        &profile.completion,
+        &profile.extra_body,
+    )
+    .iter()
+    .map(|note| format!("  Not sent: {}\n", ui::safe(note)))
+    .collect();
     println!(
-        "\n  Reasoning effort on {} · {}: {}\n  Usage: /effort [{}|unset]\n",
+        "\n  Reasoning effort on {} · {}: {}\n{notes}  Usage: /effort [{}|unset]\n",
         agent.profile.api.as_str(),
         ui::safe(&agent.profile.model),
         ui::safe(&effect),
@@ -643,7 +664,7 @@ pub(super) async fn handle_set_command(
 ) -> Result<()> {
     let args = split_args(arg_str)?;
     if args.is_empty() {
-        print_effective_settings(agent, &state.profile_name, state.overrides());
+        print_effective_settings(agent, &state.profile_name, state.overrides()).await;
         return Ok(());
     }
 
@@ -827,7 +848,7 @@ pub(super) fn save_session_record(
     store.save_session_profile(session, profile_name, &base.endpoint_key(), overrides)
 }
 
-fn print_effective_settings(
+async fn print_effective_settings(
     agent: &Agent<Endpoint>,
     profile_name: &str,
     overrides: &ProfileOverrides,
@@ -852,6 +873,10 @@ fn print_effective_settings(
     rows.extend(setting_rows(displayed.routing));
     rows.push(ui::panel::section("Sampling (completion.*)"));
     rows.extend(setting_rows(displayed.sampling));
+    let window = agent.effective_context().await;
+    for note in agent.request_notes(window) {
+        rows.push(ui::panel::field("not sent", ui::safe(&note)));
+    }
 
     let mut extra_keys: std::collections::BTreeSet<String> =
         agent.profile.extra_body.keys().cloned().collect();
@@ -1061,6 +1086,7 @@ mod tests {
             approval: builder::agent::ApprovalMode::ReadOnly,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
 
         for (bad_args, expected) in [
@@ -1174,6 +1200,7 @@ mod tests {
             approval: builder::agent::ApprovalMode::ReadOnly,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
         // Nothing is printed here: a switch that is then refused must not have
         // been announced.

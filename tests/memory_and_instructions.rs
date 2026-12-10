@@ -192,6 +192,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(4),
         utility: None,
+        notes_shown: Default::default(),
     };
 
     agent
@@ -441,6 +442,7 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(4),
             utility: None,
+            notes_shown: Default::default(),
         };
         let mut notices = Vec::new();
         agent

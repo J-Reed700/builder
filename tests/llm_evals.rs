@@ -546,6 +546,7 @@ async fn live_behavior_suite() -> Result<()> {
                 approval: ApprovalMode::Ask,
                 max_rounds: Some(20),
                 utility: None,
+                notes_shown: Default::default(),
             };
             let started = Instant::now();
             let mut prompts = 0;

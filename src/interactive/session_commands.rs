@@ -1178,6 +1178,10 @@ pub(super) async fn print_status_panel(
             .collect();
         rows.push(ui::panel::field("Overrides", ui::safe(&list.join(", "))));
     }
+    // What the profile asks of a request that will not reach the model.
+    for note in agent.request_notes(limit) {
+        rows.push(ui::panel::field("Not sent", ui::safe(&note)));
+    }
     if let Some(gate) = &gate_status
         && let Some(row) = builder::presentation::format_gate_status_row(gate)
     {
@@ -1351,6 +1355,7 @@ mod tests {
             approval: ApprovalMode::Ask,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
         Session {
             agent,
@@ -2149,6 +2154,7 @@ mod tests {
             approval: ApprovalMode::Trust,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
 
         // Turn 1: edit note.txt
@@ -2305,6 +2311,7 @@ mod tests {
             approval: ApprovalMode::Ask,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
         Session {
             agent,

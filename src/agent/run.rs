@@ -305,6 +305,8 @@ async fn route_round<P: Provider>(
     }
     *setup = RunSetup::build(agent).await;
     *allowance = OutputAllowance::new(agent.profile.max_output_tokens);
+    let window = agent.effective_context().await;
+    super::request_notes::announce(&agent.notes_shown, &agent.profile, window, emit);
     Ok(true)
 }
 
@@ -324,6 +326,13 @@ async fn run_loop<P: Provider>(
         memory.reset_network();
     }
     let mut setup = RunSetup::build(access.agent()).await;
+    let window = access.agent().effective_context().await;
+    super::request_notes::announce(
+        &access.agent().notes_shown,
+        &access.agent().profile,
+        window,
+        emit,
+    );
     let mut state = LoopState::default();
     let mut reported_warnings = ReportedWarnings::default();
 

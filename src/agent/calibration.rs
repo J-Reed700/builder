@@ -263,6 +263,7 @@ mod tests {
             approval: ApprovalMode::Trust,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         }
     }
 

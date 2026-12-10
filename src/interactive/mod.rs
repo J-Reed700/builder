@@ -681,6 +681,7 @@ mod tests {
             approval: ApprovalMode::ReadOnly,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
 
         let fit = agent.context_fit().await.expect("server props should fit");
