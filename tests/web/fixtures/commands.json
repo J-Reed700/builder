@@ -1,11 +1,6 @@
 {
   "commands": [
     {
-      "name": "/help",
-      "summary": "Keyboard shortcuts and commands",
-      "usage": "/help"
-    },
-    {
       "name": "/status",
       "summary": "Context usage and session details",
       "usage": "/status"
