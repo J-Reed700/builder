@@ -3,7 +3,10 @@ use crate::ui::{self, panel};
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Config,
-    schedule::{Access, Cadence, Definition, Run, Schedule, ScheduleState, duration},
+    schedule::{
+        Access, CadenceInput, Definition, Run, Schedule, ScheduleState, format_cadence,
+        format_timestamp, parse_cadence,
+    },
     store::Store,
 };
 use clap::{Args, Parser, Subcommand};
@@ -142,37 +145,16 @@ pub fn handle(
                 settings.supports_chat(),
                 "Scheduled profile must support chat"
             );
-            let cadence = if let Some(every) = &add.every {
-                Cadence::Every {
-                    seconds: duration(every)?,
-                }
-            } else if let Some(at) = &add.at {
-                Cadence::At {
-                    timestamp: chrono::DateTime::parse_from_rfc3339(at)
-                        .context(
-                            "Use a timestamp with an offset, for example 2026-10-01T09:00:00-05:00",
-                        )?
-                        .timestamp(),
-                }
-            } else if let Some(after) = &add.after {
-                Cadence::At {
-                    timestamp: now
-                        .checked_add(duration(after)?)
-                        .context("Schedule overflow")?,
-                }
-            } else {
-                Cadence::Cron {
-                    expression: add
-                        .cron
-                        .clone()
-                        .context("Choose --every, --in, --at, or --cron")?,
-                    timezone: add.timezone.clone(),
-                }
-            };
-            ensure!(
-                add.timezone == "UTC" || add.cron.is_some(),
-                "--timezone applies only to --cron; --at includes its own offset"
-            );
+            let cadence = parse_cadence(
+                &CadenceInput {
+                    every: add.every.as_deref(),
+                    at: add.at.as_deref(),
+                    after: add.after.as_deref(),
+                    cron: add.cron.as_deref(),
+                    timezone: &add.timezone,
+                },
+                now,
+            )?;
             let schedule = store.schedule_create(
                 &Definition {
                     name: add
@@ -261,30 +243,9 @@ pub fn handle(
     }
     Ok(())
 }
-fn date(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-        .unwrap_or_else(|| "—".into())
-}
 fn schedule_rows(schedule: &Schedule, detail: bool) -> Vec<panel::Row> {
     let definition = &schedule.definition;
-    let cadence = match &definition.cadence {
-        Cadence::Every { seconds } => {
-            let interval = if seconds % 3600 == 0 {
-                format!("{}h", seconds / 3600)
-            } else if seconds % 60 == 0 {
-                format!("{}m", seconds / 60)
-            } else {
-                format!("{seconds}s")
-            };
-            format!("Every {interval}")
-        }
-        Cadence::At { timestamp } => format!("Once · {}", date(*timestamp)),
-        Cadence::Cron {
-            expression,
-            timezone,
-        } => format!("{expression} · {timezone}"),
-    };
+    let cadence = format_cadence(&definition.cadence);
     let mut rows = vec![
         panel::note(format!(
             "{} · {}",
@@ -306,7 +267,7 @@ fn schedule_rows(schedule: &Schedule, detail: bool) -> Vec<panel::Row> {
         panel::field(
             "Next",
             &if matches!(schedule.state, ScheduleState::Active) {
-                date(schedule.next_due)
+                format_timestamp(schedule.next_due)
             } else {
                 "—".into()
             },
@@ -359,7 +320,7 @@ fn render(report: &Report) -> String {
         for run in runs {
             rows.push(panel::field(
                 &run.id[..8],
-                format!("{:?} · {}", run.status, date(run.occurrence)),
+                format!("{:?} · {}", run.status, format_timestamp(run.occurrence)),
             ));
             if let Some(session) = &run.session_id {
                 rows.push(panel::field("Session", session));
