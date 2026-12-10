@@ -52,13 +52,6 @@ pub struct SchedulerGuard {
     _file: File,
 }
 impl Store {
-    pub fn scheduler_lock(&self) -> Result<SchedulerGuard> {
-        let file = private_lock_options().open(self.home.join("scheduler.lock"))?;
-        file.try_lock_exclusive()
-            .context("A Builder scheduler is already running for this home")?;
-        Ok(SchedulerGuard { _file: file })
-    }
-
     pub fn scheduler_running(&self) -> Result<bool> {
         let file = private_lock_options().open(self.home.join("scheduler.lock"))?;
         match file.try_lock_exclusive() {
@@ -71,6 +64,13 @@ impl Store {
 
 impl ScheduleRepository for Store {
     type Owner = SchedulerGuard;
+
+    fn scheduler_lock(&self) -> Result<SchedulerGuard> {
+        let file = private_lock_options().open(self.home.join("scheduler.lock"))?;
+        file.try_lock_exclusive()
+            .context("A Builder scheduler is already running for this home")?;
+        Ok(SchedulerGuard { _file: file })
+    }
 
     fn schedule_create(&mut self, definition: &Definition, now: i64) -> Result<Schedule> {
         definition.validate()?;

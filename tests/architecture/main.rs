@@ -106,9 +106,9 @@ fn assert_syntax_boundaries(file: &Path, syntax: &syn::File, forbidden: &[&[&str
     }
 }
 
-/// Remove `#[cfg(test)]` items, in inline modules too, and the functions
-/// named in `exempt`, so a rule can cover production code alone.
-fn retain_production(items: &mut Vec<syn::Item>, exempt: &[&str]) {
+/// Remove `#[cfg(test)]` items, in inline modules too, so a rule can cover
+/// production code alone.
+fn retain_production(items: &mut Vec<syn::Item>) {
     let test_only = |attrs: &[syn::Attribute]| {
         attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
@@ -118,10 +118,7 @@ fn retain_production(items: &mut Vec<syn::Item>, exempt: &[&str]) {
         })
     };
     items.retain(|item| match item {
-        syn::Item::Fn(function) => {
-            !test_only(&function.attrs)
-                && !exempt.contains(&function.sig.ident.to_string().as_str())
-        }
+        syn::Item::Fn(function) => !test_only(&function.attrs),
         syn::Item::Mod(module) => !test_only(&module.attrs),
         syn::Item::Impl(block) => !test_only(&block.attrs),
         syn::Item::Use(import) => !test_only(&import.attrs),
@@ -133,7 +130,7 @@ fn retain_production(items: &mut Vec<syn::Item>, exempt: &[&str]) {
             ..
         }) = item
         {
-            retain_production(items, exempt);
+            retain_production(items);
         }
     }
 }
@@ -226,13 +223,6 @@ fn session_service_does_not_depend_on_frontends() {
 
 #[test]
 fn application_code_reaches_storage_through_repository_ports() {
-    // Composition roots: they open the store, take its scheduler or session
-    // lock, or restore session overrides, which are config-typed and so have
-    // no port in the domain.
-    let roots: &[(&str, &[&str])] = &[
-        ("src/agent/startup.rs", &["expire_images_in"]),
-        ("src/scheduler/mod.rs", &["serve", "execute"]),
-    ];
     for module in [
         "agent",
         "memory",
@@ -240,19 +230,15 @@ fn application_code_reaches_storage_through_repository_ports() {
         "research",
         "retrieval",
         "scheduler",
+        "session",
     ] {
         for file in rust_files(&root().join("src").join(module)) {
-            // Test modules may construct a real store. The schedule commands
-            // are frontend code that only lives beside the scheduler.
-            if file.ends_with("tests.rs") || file.ends_with("src/scheduler/commands.rs") {
+            // Test modules may construct a real store.
+            if file.ends_with("tests.rs") {
                 continue;
             }
-            let exempt = roots
-                .iter()
-                .find(|(path, _)| file.ends_with(path))
-                .map_or(&[][..], |(_, functions)| functions);
             let mut syntax = parse(&file);
-            retain_production(&mut syntax.items, exempt);
+            retain_production(&mut syntax.items);
             assert_syntax_boundaries(&file, &syntax, &[&["builder_core", "store"]]);
         }
     }

@@ -2,7 +2,7 @@
 //! lifetime lock owns dispatch, and the ordinary agent owns tool semantics.
 pub mod service;
 use crate::{
-    agent::{Agent, ApprovalMode, pending},
+    agent::{Agent, ApprovalMode, Repositories, pending},
     memory::MemoryRuntime,
 };
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,7 @@ use builder_core::{
     config::{Config, ProfileOverrides, SessionInputs},
     domain::markers::SCHEDULED_PROMPT_HEADER,
     domain::schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
-    domain::session::SessionRepository,
+    domain::session::SessionLocks,
 };
 use builder_provider::Endpoint;
 use builder_tools::{Workspace, WorkspacePolicy};
@@ -23,15 +23,19 @@ pub fn now() -> i64 {
 /// One worker deliberately serializes scheduled work across workspaces. Scale
 /// only when workspace ownership and model capacity can be enforced together.
 ///
+/// `store` is the journal of the home `home` names, which the caller opened;
 /// `safe` makes a schedule's name and a run's detail safe to print: the
 /// caller's terminal sanitizer, since this layer has no terminal of its own.
-pub async fn serve(
+pub async fn serve<S>(
+    store: &mut S,
     home: &Path,
     config_home: &Path,
     once: bool,
     safe: fn(&str) -> String,
-) -> Result<()> {
-    let mut store = builder_core::store::Store::open(home)?;
+) -> Result<()>
+where
+    S: Repositories + ScheduleRepository + SessionLocks,
+{
     let owner = store.scheduler_lock()?;
     let recovered = store.schedule_recover(&owner, now())?;
     eprintln!(
@@ -48,7 +52,7 @@ pub async fn serve(
                 safe(&schedule.definition.name)
             );
             let outcome = {
-                let task = execute(&mut store, config_home, &schedule, &run);
+                let task = execute(store, config_home, &schedule, &run);
                 tokio::pin!(task);
                 tokio::select! {
                     biased;
@@ -88,12 +92,15 @@ pub async fn serve(
         }
     }
 }
-async fn execute(
-    store: &mut builder_core::store::Store,
+async fn execute<S>(
+    store: &mut S,
     config_home: &Path,
     schedule: &Schedule,
     run: &Run,
-) -> Result<(RunStatus, String)> {
+) -> Result<(RunStatus, String)>
+where
+    S: Repositories + ScheduleRepository + SessionLocks,
+{
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
     // The one read of the workspace's gated files for this run: the project
