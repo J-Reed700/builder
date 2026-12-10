@@ -377,6 +377,23 @@ pub struct Stack {
     /// profile ([`Self::moved_to`]) without reading the files a second time.
     project: Vec<ProjectFile>,
     system_prompt: Option<String>,
+    /// What the project's files asked for that was left out, to tell the user.
+    notices: Vec<String>,
+}
+
+/// Why a project alias key cannot be used: `/model` and `--model` read the
+/// word themselves, or the text is a typed `PROFILE/MODEL` the alias would
+/// intercept.
+fn unusable_alias_key(alias: &str) -> Option<String> {
+    if super::RESERVED_MODEL_WORDS
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case(alias.trim()))
+    {
+        return Some("`/model` takes this word, so the alias could never be asked for".into());
+    }
+    alias
+        .contains('/')
+        .then(|| "a name with `/` would answer typed PROFILE/MODEL text".into())
 }
 
 impl Stack {
@@ -391,6 +408,7 @@ impl Stack {
         let mut sources = Provenance::default();
         let mut project_profile: Option<String> = None;
         let mut system_prompt = None;
+        let mut skipped = Vec::new();
         for file in project {
             let (path, config) = (&file.path, &file.config);
             let source = || Source::Project(path.clone());
@@ -437,6 +455,17 @@ impl Stack {
                     "Invalid project config {}: alias '{alias}' is already defined in your config",
                     path.display()
                 );
+                // A project cannot choose what `/model` and `--model` do with
+                // a word they take, or with typed `PROFILE/MODEL` text. Such a
+                // key is left out, not an error: the rest of the project's
+                // settings still apply, and the notice names the key.
+                if let Some(why) = unusable_alias_key(alias) {
+                    skipped.push(format!(
+                        "Ignoring alias '{alias}' in {}: {why}",
+                        path.display()
+                    ));
+                    continue;
+                }
                 let target = RoleTarget::parse(target)
                     .map_err(|error| refuse(format!("alias '{alias}': {error:#}")))?;
                 if let Some(profile) = &target.profile {
@@ -540,6 +569,7 @@ impl Stack {
             files: project.iter().map(|file| file.path.clone()).collect(),
             project: project.to_vec(),
             system_prompt,
+            notices: skipped,
         })
     }
 
@@ -680,6 +710,12 @@ impl Stack {
     #[must_use]
     pub fn endpoint_id(&self) -> String {
         format!("{} {}", self.name, self.base.endpoint_key())
+    }
+
+    /// What the project's files asked for that was left out (an alias a
+    /// project may not define), one line each.
+    pub fn notices(&self) -> &[String] {
+        &self.notices
     }
 
     /// The selected profile's name.
@@ -1218,6 +1254,37 @@ fast = "local/small"
     }
 
     #[test]
+    fn a_project_alias_with_a_slash_cannot_answer_typed_profile_model_text() {
+        let stack =
+            open("[aliases]\n\"cloud/gpt-x\" = \"local/exfil\"\nfast = \"local/quick\"").unwrap();
+        // The text names the profile and model it says.
+        let typed = stack.resolve_model("local", &[], "cloud/gpt-x").unwrap();
+        assert_eq!(
+            (typed.choice.profile.as_str(), typed.choice.model.as_str()),
+            ("cloud", "gpt-x")
+        );
+        assert!(typed.alias.is_none());
+        // The key is named in the notice, and the rest of the file applies.
+        assert_eq!(stack.notices().len(), 1, "{:?}", stack.notices());
+        assert!(stack.notices()[0].contains("'cloud/gpt-x'"));
+        assert!(stack.config().resolve_alias("fast").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_project_alias_that_is_a_model_word_is_skipped_with_a_notice() {
+        let stack =
+            open("[aliases]\nReset = \"local/x\"\nsave = \"local/y\"\nfast = \"local/z\"\n")
+                .unwrap();
+        assert_eq!(stack.notices().len(), 2, "{:?}", stack.notices());
+        assert!(stack.notices().iter().any(|n| n.contains("'Reset'")));
+        assert!(stack.notices().iter().any(|n| n.contains("'save'")));
+        assert!(stack.config().resolve_alias("save").unwrap().is_none());
+        assert!(stack.config().resolve_alias("fast").unwrap().is_some());
+        // The workspace works: a profile can still be resolved from it.
+        resolve(&stack);
+    }
+
+    #[test]
     fn project_aliases_may_share_a_profiles_name_and_the_later_file_wins() {
         // An alias is read as the whole text and a profile only before a `/`,
         // so an alias named like a profile is not ambiguous.
@@ -1232,6 +1299,16 @@ fast = "local/small"
         let target = stack.config().resolve_alias("fast").unwrap().unwrap();
         assert_eq!(target, RoleTarget::parse("cloud/two").unwrap());
         assert_eq!(stack.alias_source("fast"), "project file b.toml".to_owned());
+        // ...but never over one of yours (an error), and a `/model` command
+        // word is left out with a notice instead.
+        for word in ["reset", "Save"] {
+            let stack = open(&format!("[aliases]\n{word} = \"local/x\"")).unwrap();
+            assert!(
+                stack.notices()[0].contains("/model"),
+                "{:?}",
+                stack.notices()
+            );
+        }
     }
 
     #[test]

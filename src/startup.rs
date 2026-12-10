@@ -28,7 +28,13 @@ pub fn open_stack(
     requested: Option<&str>,
 ) -> Result<(Stack, Option<String>)> {
     let project = load_project(gate)?;
-    Ok((Stack::open(config, &project, requested)?, gate.notice()))
+    let stack = Stack::open(config, &project, requested)?;
+    let notice = gate
+        .notice()
+        .into_iter()
+        .chain(stack.notices().iter().cloned())
+        .collect::<Vec<_>>();
+    Ok((stack, (!notice.is_empty()).then(|| notice.join("\n"))))
 }
 
 /// [`open_stack`], [`Stack::resolve`] and [`Config::check_run`] in one: the
