@@ -5,8 +5,8 @@
 //! (`include: ["reasoning.encrypted_content"]`) that this protocol stores as
 //! the turn's [`ProviderState`] and sends again with the history.
 use super::{
-    Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events, split_system,
-    tool_parts,
+    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
+    split_system, tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit, effort,
@@ -14,7 +14,7 @@ use crate::{
     reply::{Reply, validate},
 };
 use anyhow::{Result, ensure};
-use builder_core::config::{Api, SessionRuntimeConfig, ToolChoice};
+use builder_core::config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -504,6 +504,45 @@ pub(super) async fn stream(
         ));
     }
     state.parts.finish(emit)
+}
+
+/// How Responses carries a reasoning level and which sampling fields it takes:
+/// no `top_k`, `min_p` or penalties exist on this wire.
+pub(super) const DESCRIPTOR: Descriptor = Descriptor {
+    extra_body_replaces: Some("reasoning"),
+    unsupported_sampling: &["top_k", "min_p", "presence_penalty", "frequency_penalty"],
+    rejected_sampling: effort::rejected_by_reasoning_family,
+    rejection_why: |model| format!("{model} reasons and rejects them"),
+    reasoning_on: |model, effort, _, _| {
+        let wire = match effort::responses(model, effort, false) {
+            effort::Responses::Effort(level) => Some(level),
+            _ => None,
+        };
+        effort::openai_reasoning_on(model, wire)
+    },
+    effort_note: |model, level, _| {
+        (effort::responses(model, Some(level), false) == effort::Responses::NotReasoning)
+            .then(|| effort::ignored(level, "this model does not reason"))
+    },
+    describe: describe_effort,
+};
+
+fn describe_effort(model: &str, effort: ReasoningEffort, _max_output_tokens: usize) -> String {
+    match effort::responses(model, Some(effort), false) {
+        effort::Responses::NotReasoning => format!("no effect: {model} does not reason"),
+        effort::Responses::NotRequested | effort::Responses::ModelDefault => {
+            "uses the model's own default".into()
+        }
+        effort::Responses::Effort("none") => {
+            "sends reasoning.effort=\"none\", which turns reasoning off".into()
+        }
+        effort::Responses::Effort(level) => {
+            format!(
+                "sends reasoning.effort=\"{level}\"{}",
+                effort::clamped(effort, level)
+            )
+        }
+    }
 }
 
 #[cfg(test)]

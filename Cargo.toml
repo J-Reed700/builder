@@ -65,6 +65,7 @@ builder-core = { path = "crates/builder-core", features = ["test-support"] }
 builder-gateway = { path = "crates/builder-gateway" }
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 

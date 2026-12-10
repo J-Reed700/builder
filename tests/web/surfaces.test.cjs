@@ -689,7 +689,7 @@ describe('hostile strings in host data are text', () => {
 });
 
 test('every remote command row has a client handler', () => {
-  const source = require('fs').readFileSync(require('path').join(__dirname, '../../remote/web/app.js'), 'utf8');
+  const source = require('fs').readFileSync(require('path').join(__dirname, '../../remote/web/shell.js'), 'utf8');
   const keys = new Set([...source.slice(source.indexOf('COMMAND_ACTIONS')).matchAll(/'(\/[a-z-]+)':/g)].map(m => m[1]));
   for (const row of fixture('commands').commands) {
     expect([row.name, keys.has(row.name)]).toEqual([row.name, true]);
@@ -755,19 +755,19 @@ describe('role routing in the settings dialog', () => {
   });
   test('a target the host refuses is shown inline and the control returns to what is stored', async () => {
     await open();
-    route('/api/sessions/one', { error: "routing.planner cannot be set: max_cost_usd is set but 'capped' has no pricing" }, 400, 'POST');
-    await app.change('routing-planner', 'capped/');
-    expect(text('routing-status')).toContain('max_cost_usd');
+    route('/api/sessions/one', { error: "routing.planner cannot be set: planner routes to unknown profile 'clod'" }, 400, 'POST');
+    await app.change('routing-planner', 'broken/');
+    expect(text('routing-status')).toContain('unknown profile');
     expect(app.get('routing-status').getAttribute('data-tone')).toBe('refused');
     expect(app.get('routing-planner').value).toBe('');
   });
   test('a refusal stays on screen when an unrelated setting changes', async () => {
     await open();
-    route('/api/sessions/one', { error: "routing.planner cannot be set: max_cost_usd is set but 'capped' has no pricing" }, 400, 'POST');
-    await app.change('routing-planner', 'capped/');
+    route('/api/sessions/one', { error: "routing.planner cannot be set: planner routes to unknown profile 'clod'" }, 400, 'POST');
+    await app.change('routing-planner', 'broken/');
     route('/api/sessions/one', fixture('session'), 200, 'POST');
     await app.click('overrides-clear');
-    expect(text('routing-status')).toContain('max_cost_usd');
+    expect(text('routing-status')).toContain('unknown profile');
   });
   test('when the roles cannot be loaded the stall toggle is off and disabled, not left as clicked', async () => {
     await ready(); app.details.get('one').model = 'qwen3'; app.details.get('one').profile = 'local';
@@ -784,9 +784,9 @@ describe('role routing in the settings dialog', () => {
     expect(app.get('routing-section').hidden).toBe(true);
   });
   test('a stored target admission now refuses is shown beside its role', async () => {
-    app = await boot({ routing: { ...fixture('routing'), roles: fixture('routing').roles.map(r => r.role === 'reviewer' ? { ...r, refusal: 'no pricing' } : r) } });
+    app = await boot({ routing: { ...fixture('routing'), roles: fixture('routing').roles.map(r => r.role === 'reviewer' ? { ...r, refusal: "routes to unknown profile 'clod'" } : r) } });
     await app.login(); await app.open();
     await app.click('settings-open');
-    expect(text('routing-roles')).toContain('Refused: no pricing');
+    expect(text('routing-roles')).toContain("Refused: routes to unknown profile 'clod'");
   });
 });

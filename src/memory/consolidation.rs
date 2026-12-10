@@ -73,29 +73,6 @@ impl ConsolidationReport {
     }
 }
 
-impl MemoryRuntime {
-    /// Run deterministic consolidation on the workspace memory scope using the
-    /// default policy and current UTC wall-clock time.
-    pub fn consolidate(
-        &self,
-        store: &mut Store,
-        workspace: &Workspace,
-    ) -> Result<ConsolidationReport> {
-        consolidate_memories(store, workspace)
-    }
-
-    /// Run deterministic consolidation with an explicit timestamp and policy.
-    pub fn consolidate_with_policy(
-        &self,
-        store: &mut Store,
-        workspace: &Workspace,
-        now: DateTime<Utc>,
-        policy: &ConsolidationPolicy,
-    ) -> Result<ConsolidationReport> {
-        consolidate_memories_at(store, workspace, now, policy)
-    }
-}
-
 /// Deterministic consolidation pass using the default policy at `Utc::now()`.
 pub fn consolidate_memories(
     store: &mut Store,

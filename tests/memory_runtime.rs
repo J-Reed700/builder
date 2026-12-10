@@ -1003,6 +1003,72 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
     );
 }
 
+/// An idle pass extracts and indexes; it never merges or prunes notes. That
+/// happens only when the user asks (`memory consolidate`).
+#[tokio::test]
+async fn an_idle_pass_leaves_near_duplicate_and_old_notes_until_consolidation_is_asked_for() {
+    use builder_core::memory::{Memory, MemoryKind};
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("idle pass", "local", home.path(), SYSTEM)
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "note the shield rate"))
+        .unwrap();
+    let origin = store.memory_latest_seq(&session).unwrap();
+    let scope = MemoryRuntime::scope(&workspace);
+    for (key, text, verified) in [
+        ("rate_a", "the shield drop rate is 0.025 by default", None),
+        ("rate_b", "the shield drop rate is 0.025 by default.", None),
+        (
+            "old_remark",
+            "an unrelated remark that nothing backs any longer",
+            Some("2020-01-01T00:00:00+00:00".to_owned()),
+        ),
+    ] {
+        store
+            .memory_put(
+                &scope,
+                0,
+                Memory {
+                    key: key.into(),
+                    revision: 0,
+                    kind: MemoryKind::Finding,
+                    text: text.into(),
+                    evidence: vec![],
+                    origin_session: session.clone(),
+                    origin_seq: origin,
+                    created_at: String::new(),
+                    pinned: false,
+                    confidence: Some(0.9),
+                    last_verified_at: verified,
+                },
+            )
+            .unwrap();
+    }
+    let provider = Replies {
+        replies: Mutex::new(vec![]),
+        requests: Mutex::new(vec![]),
+    };
+    let memory = MemoryRuntime::lexical();
+    memory
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
+        .await
+        .unwrap();
+    memory.maintain_index(&mut store, &workspace).await;
+    assert_eq!(store.memory_list(&scope).unwrap().len(), 3);
+
+    let report = builder::memory::consolidate_memories(&mut store, &workspace).unwrap();
+    assert_eq!(
+        (report.merged_duplicates, report.pruned_stale),
+        (1, 1),
+        "{report:?}"
+    );
+    assert_eq!(store.memory_list(&scope).unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn automatic_extraction_revises_stale_findings_instead_of_conflicting() {
     let home = tempfile::tempdir().unwrap();

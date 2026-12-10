@@ -1,5 +1,4 @@
 //! Model-round orchestration. Persist only complete, validated responses.
-use super::cost;
 use super::guard::{
     failed_tool_streak, invalid_tool_call_id, no_progress_streak, step_focus,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
@@ -9,6 +8,7 @@ use super::progress::{
     progress_nudge, todo_continuation, todo_packet,
 };
 use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
+use super::usage;
 use super::{
     Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, RunOptions,
     allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
@@ -367,10 +367,18 @@ async fn run_loop<P: Provider>(
             _ => state.counters,
         };
         state.round = Some((history.len(), round_start));
-        state.counters = round_start;
-        let mut quiet = |_: AgentEvent| {};
-        let announce: &mut dyn FnMut(AgentEvent) = if reentered { &mut quiet } else { &mut *emit };
-        let mut round_plan = analyze_round(access.agent(), &facts, plan_mode, &mut state, announce);
+        let analysis = analyze_round(
+            access.agent(),
+            &facts,
+            plan_mode,
+            round_start,
+            state.conclusion_rejections,
+        );
+        state.counters = analysis.counters;
+        if !reentered {
+            analysis.events.into_iter().for_each(&mut *emit);
+        }
+        let mut round_plan = analysis.plan;
 
         // Evaluate swap-minimizing macro-phase routing BEFORE dispatching the
         // model request, so Planner → (single swap) → Implementer and optional
@@ -387,11 +395,11 @@ async fn run_loop<P: Provider>(
                 // reviewer brought in by a stall starts from a clean slate, not
                 // from the stall that brought it, and a forced conclusion that
                 // withheld tools from the stalled model does not carry over.
-                state.counters = round_start;
+                let mut counters = round_start;
                 if stall_escalation {
-                    state.counters.exploration_rounds = 0;
-                    state.counters.stall_recoveries = 0;
-                    state.counters.failure_recoveries = 0;
+                    counters.exploration_rounds = 0;
+                    counters.stall_recoveries = 0;
+                    counters.failure_recoveries = 0;
                     if let Access::Routed { router, .. } = &mut access {
                         router.record_stall_handoff(history.len());
                     }
@@ -403,8 +411,15 @@ async fn run_loop<P: Provider>(
                     &outcomes,
                     access.stall_handoff(),
                 );
-                round_plan =
-                    analyze_round(access.agent(), &facts, plan_mode, &mut state, &mut |_| {});
+                let reanalysis = analyze_round(
+                    access.agent(),
+                    &facts,
+                    plan_mode,
+                    counters,
+                    state.conclusion_rejections,
+                );
+                state.counters = reanalysis.counters;
+                round_plan = reanalysis.plan;
             }
         }
 
@@ -446,10 +461,9 @@ async fn run_loop<P: Provider>(
                 emit,
             )
             .await?;
-        cost::ensure_within_cap(store, &access.agent().session, &access.agent().profile)?;
         let attempt = store.begin_attempt(&access.agent().session)?;
         let mut reported = None;
-        let mut tally = cost::Tally::default();
+        let mut tally = usage::Tally::default();
         let force_conclusion = round_plan.force_conclusion;
         // A forced conclusion keeps the tool definitions, so the definitions
         // part of the prompt stays as it was, and tells the server not to call
@@ -487,15 +501,15 @@ async fn run_loop<P: Provider>(
                 },
             )
             .await;
-        // A response is billed even when it is then rejected or cut off.
-        if let Err(error) = cost::charge(
+        // A response is recorded even when it is then rejected or cut off.
+        if let Err(error) = usage::record_usage(
             store,
             &access.agent().session,
             &access.agent().profile,
             tally,
         ) {
             emit(AgentEvent::MemoryNotice(format!(
-                "Model cost not recorded: {error:#}"
+                "Model usage not recorded: {error:#}"
             )));
         }
         // Even a response cut off at the output limit reports its prompt.
@@ -522,12 +536,14 @@ async fn run_loop<P: Provider>(
                 match handle_model_response(
                     access.agent(),
                     store,
-                    attempt,
-                    message,
-                    &setup.definitions,
-                    &round_plan,
-                    remaining,
-                    budget_end,
+                    Response {
+                        attempt,
+                        message,
+                        definitions: &setup.definitions,
+                        round_plan: &round_plan,
+                        remaining,
+                        budget_end,
+                    },
                     &mut state,
                     emit,
                 )? {
@@ -636,13 +652,26 @@ fn build_static_tool_definitions(profile: &Profile, has_memory: bool) -> Vec<Val
     tools
 }
 
+/// What analyzing a round decided, with nothing yet announced: the plan for
+/// the request, the counters the round leaves behind, and the events the
+/// caller emits (or drops, when the round was analyzed before).
+struct Analysis {
+    plan: RoundPlan,
+    counters: Counters,
+    events: Vec<AgentEvent>,
+}
+
+/// Work out a round's guidance and limits from the journal and the counters
+/// it starts from. Pure: it announces nothing and changes nothing, so a round
+/// can be analyzed again for another profile and the first result dropped.
 fn analyze_round<P>(
     agent: &Agent<P>,
     facts: &RoundFacts,
     plan_mode: bool,
-    state: &mut LoopState,
-    emit: &mut dyn FnMut(AgentEvent),
-) -> RoundPlan {
+    mut counters: Counters,
+    conclusion_rejections: usize,
+) -> Analysis {
+    let mut events = Vec::new();
     let RoundFacts {
         messages,
         history,
@@ -664,7 +693,7 @@ fn analyze_round<P>(
     if failed_calls < agent.profile.pipeline.failure_check_calls {
         // A streak that ends (a file change, a new message) closes
         // its recovery; the next streak is announced afresh.
-        state.counters.failure_recoveries = 0;
+        counters.failure_recoveries = 0;
     }
     let todos = facts.todos.as_ref();
     let reads = ReadLog::new(history, outcomes, messages);
@@ -690,44 +719,44 @@ fn analyze_round<P>(
             })
         });
     if let Some(focus) = &focus
-        && Some(focus.stage) > state.counters.focused
+        && Some(focus.stage) > counters.focused
     {
-        emit(AgentEvent::EditFocus {
+        events.push(AgentEvent::EditFocus {
             calls: focus.calls,
             step: focus.step,
             reads: focus.stage == FocusStage::Read,
         });
     }
-    state.counters.focused = focus.as_ref().map(|focus| focus.stage);
+    counters.focused = focus.as_ref().map(|focus| focus.stage);
 
     let mut force_conclusion = false;
     let mut guidance = if no_progress_calls >= max_no_progress_calls {
         force_conclusion = true;
-        state.counters.exploration_rounds = progress_recovery_rounds;
-        state.counters.stall_recoveries += 1;
+        counters.exploration_rounds = progress_recovery_rounds;
+        counters.stall_recoveries += 1;
         Some(progress_guidance(
             no_progress_calls,
             true,
-            state.conclusion_rejections > 0,
+            conclusion_rejections > 0,
         ))
     } else if failed_calls >= agent.profile.pipeline.failure_check_calls
-        && state.counters.exploration_rounds == 0
+        && counters.exploration_rounds == 0
     {
-        if state.counters.failure_recoveries == 0 {
-            emit(AgentEvent::ExplorationRecovery {
+        if counters.failure_recoveries == 0 {
+            events.push(AgentEvent::ExplorationRecovery {
                 calls: failed_calls,
             });
         }
-        state.counters.failure_recoveries += 1;
+        counters.failure_recoveries += 1;
         Some(Message::text(
             Role::System,
             "Runtime tool failure recovery: repeated calls have failed. Read the recorded error and the operation-specific schema before trying again. For a failed exact-text edit, use current source from a targeted read to rebuild a minimal replacement; historical snippets are not current source. Preserve unrelated current values. A successful read does not erase earlier edit failures. Do not repeat identical invalid arguments. For research finish, supply only operation, outcome and explanation; verification_ids belong to review/learn. If no research plan is active, report completed work and actual results directly. A tool error is not successful evidence. If unable to correct the request, report unfinished work and the concrete blocker. Denials and uncertain outcomes remain binding.",
         ))
     } else if no_progress_calls >= progress_check_calls {
         let bucket = no_progress_calls / progress_check_calls;
-        if bucket > state.counters.nudged && focus.is_none() {
-            state.counters.nudged = bucket;
-            emit(AgentEvent::ProgressNudge {
+        if bucket > counters.nudged && focus.is_none() {
+            counters.nudged = bucket;
+            events.push(AgentEvent::ProgressNudge {
                 calls: no_progress_calls,
                 step: todos.and_then(|list| list.current().map(|(n, _)| (n, list.items.len()))),
                 repeated_reads: reads.repeats(),
@@ -738,26 +767,25 @@ fn analyze_round<P>(
             });
         }
         force_conclusion = no_progress_calls >= max_no_progress_calls
-            || state.counters.exploration_rounds + 1 >= progress_recovery_rounds;
-        state.counters.exploration_rounds = state
-            .counters
+            || counters.exploration_rounds + 1 >= progress_recovery_rounds;
+        counters.exploration_rounds = counters
             .exploration_rounds
             .saturating_add(1)
             .min(progress_recovery_rounds);
-        state.counters.stall_recoveries += 1;
+        counters.stall_recoveries += 1;
         Some(progress_guidance(
             no_progress_calls,
             force_conclusion,
-            state.conclusion_rejections > 0,
+            conclusion_rejections > 0,
         ))
     } else {
-        state.counters.exploration_rounds = 0;
-        state.counters.stall_recoveries = 0;
+        counters.exploration_rounds = 0;
+        counters.stall_recoveries = 0;
         None
     };
 
     if let Some(repeated) = repeated {
-        emit(AgentEvent::RepetitionNotice {
+        events.push(AgentEvent::RepetitionNotice {
             name: repeated.name.clone(),
             count: repeated.count,
             limit: identical_shell_calls,
@@ -820,15 +848,19 @@ fn analyze_round<P>(
         edit_failed: focus.edit_failed,
     });
 
-    RoundPlan {
-        no_progress_calls,
-        max_no_progress_calls,
-        focus_meta,
-        force_conclusion,
-        restrict_discovery,
-        guidance,
-        continuation,
-        todo_packet,
+    Analysis {
+        plan: RoundPlan {
+            no_progress_calls,
+            max_no_progress_calls,
+            focus_meta,
+            force_conclusion,
+            restrict_discovery,
+            guidance,
+            continuation,
+            todo_packet,
+        },
+        counters,
+        events,
     }
 }
 
@@ -838,19 +870,33 @@ enum ResponseOutcome {
     Committed,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A model's finished response and what it is judged against: the attempt it
+/// belongs to, the tools offered, the round's plan, and how many rounds and
+/// what kind of ending the run has left.
+struct Response<'a> {
+    attempt: i64,
+    message: Message,
+    definitions: &'a [Value],
+    round_plan: &'a RoundPlan,
+    remaining: Option<usize>,
+    budget_end: BudgetEnd,
+}
+
 fn handle_model_response<P: Provider>(
     agent: &Agent<P>,
     store: &mut Store,
-    attempt: i64,
-    message: Message,
-    definitions: &[Value],
-    round_plan: &RoundPlan,
-    remaining: Option<usize>,
-    budget_end: BudgetEnd,
+    response: Response,
     state: &mut LoopState,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> Result<ResponseOutcome> {
+    let Response {
+        attempt,
+        message,
+        definitions,
+        round_plan,
+        remaining,
+        budget_end,
+    } = response;
     if round_plan.force_conclusion
         && (!message.tool_calls.is_empty()
             || message

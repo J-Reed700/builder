@@ -34,6 +34,7 @@ pub use sandbox::SandboxPolicy;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
     BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileMutationRecord,
-    LineEdit, MAX_FILE, MAX_PATCH_EDITS, SPILL_THRESHOLD_BYTES, ShellFailure, ShellFailureKind,
-    SpilledOutput, Workspace, WorkspacePolicy, is_sensitive_path, validate_backup_path,
+    LineEdit, MAX_FILE, MAX_PATCH_EDITS, Recorded, SPILL_THRESHOLD_BYTES, ShellFailure,
+    ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, is_sensitive_path,
+    validate_backup_path,
 };

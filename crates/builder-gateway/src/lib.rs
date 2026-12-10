@@ -13,7 +13,7 @@ use axum::{
     middleware,
     routing::{any, get, post},
 };
-use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY};
+use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY, WEB_CLIENT};
 use connection::{HOST_LIMITS, HostLimits, connect_host};
 use pairing::{create_invitation, gateway_status};
 use proxy::proxy;
@@ -156,33 +156,7 @@ impl Gateway {
             .route("/api/gateway/invitations", post(create_invitation))
             .route("/api/gateway/connect", get(connect_host))
             .route("/api/{*path}", any(proxy))
-            .route(
-                "/",
-                get(|| async {
-                    (
-                        [("content-type", "text/html; charset=utf-8")],
-                        include_str!("../../../remote/web/index.html"),
-                    )
-                }),
-            )
-            .route(
-                "/app.js",
-                get(|| async {
-                    (
-                        [("content-type", "text/javascript; charset=utf-8")],
-                        include_str!("../../../remote/web/app.js"),
-                    )
-                }),
-            )
-            .route(
-                "/style.css",
-                get(|| async {
-                    (
-                        [("content-type", "text/css; charset=utf-8")],
-                        include_str!("../../../remote/web/style.css"),
-                    )
-                }),
-            )
+            .merge(web_client())
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY))
             .layer(middleware::from_fn(security_headers))
             .with_state(self.shared.clone())
@@ -191,3 +165,15 @@ impl Gateway {
 
 #[cfg(test)]
 mod tests;
+
+/// The routes of the web client, one per file of [`WEB_CLIENT`].
+fn web_client<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    WEB_CLIENT
+        .iter()
+        .fold(Router::new(), |router, &(path, kind, body)| {
+            router.route(
+                path,
+                get(move || async move { ([("content-type", kind)], body) }),
+            )
+        })
+}

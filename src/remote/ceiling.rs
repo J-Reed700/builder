@@ -8,8 +8,8 @@
 //! changing its overrides, or moving it to another configured profile with
 //! `switch_profile` or `escalate`. Those touch no workspace file; a profile
 //! move can send later chat content to another endpoint the user configured,
-//! but never to one the user did not (a start still passes `Config::check_run`,
-//! so a cost cap needs its pricing). Under `read-only` they stay available.
+//! but never to one the user did not (a start still passes `Config::check_run`).
+//! Under `read-only` they stay available.
 
 use super::auth::problem;
 use crate::agent::ApprovalMode;

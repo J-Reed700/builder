@@ -716,8 +716,8 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
         &["--plain", "--set", "max_attempts=7"],
     )
     .await;
-    // A literal header value is refused (it would be stored in plain text) and
-    // the same line applies nothing; a reference is kept.
+    // A literal header value is accepted and shown redacted; a reference to
+    // the environment that replaces it is shown as the variable it reads.
     repl.send_line("/set temperature=0.4 headers.X-Org=pty-header-secret")
         .await;
     repl.send_line("/set temperature=0.9 headers.X-Org=env:PATH")
@@ -728,7 +728,7 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
     assert!(status.success(), "output:\n{output}");
     assert!(!output.contains("pty-header-secret"), "output:\n{output}");
     assert!(
-        output.contains("not stored in session overrides"),
+        output.contains("headers.x-org=[redacted]"),
         "output:\n{output}"
     );
     assert!(

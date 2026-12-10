@@ -1,6 +1,6 @@
 //! Active provider conformance probes. These exercise the configured endpoint
 //! through the provider contract without touching the workspace or journal.
-use crate::{mcp_bridge::ExtensionRuntime, ui};
+use crate::mcp_bridge::{ExtensionRuntime, ExtensionStatus};
 use builder_core::protocol::{Message, Role};
 use builder_provider::Provider;
 use builder_tools::Workspace;
@@ -25,34 +25,30 @@ pub struct Check {
     /// Safe to show a remote client: no command arguments, no paths into the
     /// host, no credentials.
     pub detail: String,
-    /// What `builder doctor` prints for this check, exactly. Local only.
-    #[serde(skip)]
-    pub terminal: String,
 }
 
 impl Check {
-    fn new(
-        name: &str,
-        status: CheckStatus,
-        detail: impl Into<String>,
-        terminal: impl Into<String>,
-    ) -> Self {
+    fn new(name: &str, status: CheckStatus, detail: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             status,
             detail: detail.into(),
-            terminal: terminal.into(),
         }
     }
+}
+
+/// The checks of the doctor report, and the extension status they were
+/// summarized from, for the local printer, which lists it in full.
+pub struct StaticReport {
+    pub checks: Vec<Check>,
+    pub extensions: Option<ExtensionStatus>,
 }
 
 /// What the static (no network) part of the doctor report is built from.
 pub struct StaticChecks<'a> {
     /// The outcome of `Config::check_references` for the running profile.
     pub references: Option<&'a anyhow::Error>,
-    pub home: &'a Path,
     pub profile_name: &'a str,
-    pub endpoint: &'a str,
     pub workspace: &'a Workspace,
     pub config_home: &'a Path,
 }
@@ -71,65 +67,37 @@ fn program_name(command: &str) -> String {
 /// notices, then extensions. `builder doctor` and the remote diagnostics both
 /// render this one list. A load error in the extension configuration is a
 /// `fail` check, never an empty list of servers.
-pub async fn static_checks(input: StaticChecks<'_>) -> Vec<Check> {
+pub async fn static_checks(input: StaticChecks<'_>) -> StaticReport {
     use CheckStatus::{Fail, Ok, Warn};
     let mut checks = vec![match input.references {
-        Some(error) => {
-            let detail = format!("references: {error:#}");
-            Check::new(
-                "configuration",
-                Fail,
-                detail.clone(),
-                format!("✗ configuration {}", ui::safe(&detail)),
-            )
-        }
-        None => Check::new("configuration", Ok, "valid", "✓ configuration valid"),
+        Some(error) => Check::new("configuration", Fail, format!("references: {error:#}")),
+        None => Check::new("configuration", Ok, "valid"),
     }];
-    checks.push(Check::new(
-        "durable storage",
-        Ok,
-        "available",
-        format!("✓ durable storage: {}", input.home.display()),
-    ));
-    checks.push(Check::new(
-        "profile",
-        Ok,
-        input.profile_name,
-        format!("✓ profile: {}", ui::safe(input.profile_name)),
-    ));
+    checks.push(Check::new("durable storage", Ok, "available"));
+    checks.push(Check::new("profile", Ok, input.profile_name));
     // A base URL can carry credentials, so only `builder doctor` shows it.
-    checks.push(Check::new(
-        "endpoint",
-        Ok,
-        "configured",
-        format!("  endpoint: {}", input.endpoint),
-    ));
+    checks.push(Check::new("endpoint", Ok, "configured"));
     for notice in input.workspace.notices() {
-        checks.push(Check::new(
-            "workspace notice",
-            Warn,
-            notice.clone(),
-            format!("! {}", ui::safe(&notice)),
-        ));
+        checks.push(Check::new("workspace notice", Warn, notice));
     }
+    let mut listed = None;
     match ExtensionRuntime::load(
         Some(input.config_home),
         input.workspace.root(),
         input.workspace.honored_mcp(),
     ) {
-        Err(error) => {
-            let detail = format!("configuration error: {error:#}");
-            checks.push(Check::new(
-                "extensions",
-                Fail,
-                detail.clone(),
-                format!("! extensions {}", ui::safe(&detail)),
-            ));
-        }
+        Err(error) => checks.push(Check::new(
+            "extensions",
+            Fail,
+            format!("configuration error: {error:#}"),
+        )),
         Result::Ok(extensions) => {
             let status = extensions.list_status().await;
             if status.is_empty() {
-                return checks;
+                return StaticReport {
+                    checks,
+                    extensions: None,
+                };
             }
             checks.push(Check::new(
                 "extensions",
@@ -139,7 +107,6 @@ pub async fn static_checks(input: StaticChecks<'_>) -> Vec<Check> {
                     status.mcp_servers.len(),
                     status.skills.len()
                 ),
-                format!("✓ extensions:\n{}", ui::safe(&status.render())),
             ));
             for server in &status.mcp_servers {
                 let (state, level) = if !server.enabled {
@@ -151,28 +118,30 @@ pub async fn static_checks(input: StaticChecks<'_>) -> Vec<Check> {
                 } else {
                     ("idle", Ok)
                 };
-                checks.push(Check {
-                    name: format!("mcp server {}", server.name),
-                    status: level,
-                    detail: format!(
+                checks.push(Check::new(
+                    &format!("mcp server {}", server.name),
+                    level,
+                    format!(
                         "program {} · {state} · {} tools",
                         program_name(&server.command),
                         server.tool_count
                     ),
-                    terminal: String::new(),
-                });
+                ));
             }
             if !status.skill_warnings.is_empty() {
-                checks.push(Check {
-                    name: "skills".into(),
-                    status: Warn,
-                    detail: format!("{} skill warnings", status.skill_warnings.len()),
-                    terminal: String::new(),
-                });
+                checks.push(Check::new(
+                    "skills",
+                    Warn,
+                    format!("{} skill warnings", status.skill_warnings.len()),
+                ));
             }
+            listed = Some(status);
         }
     }
-    checks
+    StaticReport {
+        checks,
+        extensions: listed,
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]

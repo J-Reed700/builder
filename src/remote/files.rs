@@ -22,6 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use builder_core::image::ImageRef;
 use builder_core::{regular_file, store::Store};
 use builder_tools::{is_sensitive_path, redact::redact_secrets};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -401,10 +402,7 @@ impl Policy {
             // picture (by content, not name), and a text file goes on from
             // there.
             let (mut file, inside) = self.open(path)?;
-            let mut head = Vec::new();
-            (&mut file)
-                .take(builder_core::image::SNIFF_BYTES)
-                .read_to_end(&mut head)?;
+            let head = builder_core::image::sniff(&mut file)?;
             if builder_core::image::media_type(&head).is_some() {
                 // A picture goes to the model as a picture, under its own caps.
                 builder_core::image::check_size(&name, file.metadata()?.len())
@@ -527,14 +525,11 @@ pub(super) struct Attachments {
 }
 
 impl Attachments {
-    /// Store each picture once and return its reference, for the user message.
-    pub(super) fn store_images(
-        &self,
-        store: &mut Store,
-    ) -> anyhow::Result<Vec<builder_core::image::ImageRef>> {
+    /// Attach each picture and return its reference, for the user message.
+    pub(super) fn attach_images(&self) -> anyhow::Result<Vec<ImageRef>> {
         self.images
             .iter()
-            .map(|(name, bytes)| store.put_image(name, bytes))
+            .map(|(name, bytes)| ImageRef::attach(name, bytes).map_err(anyhow::Error::msg))
             .collect()
     }
 

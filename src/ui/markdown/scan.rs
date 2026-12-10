@@ -126,16 +126,17 @@ impl Scan {
                     }
                     self.pos += 1 + after.chars().next().map_or(0, char::len_utf8);
                 }
-                '`' => {
+                '`' if self.parens == 0 => {
                     self.code = run;
                     self.pos += run;
                 }
-                '*' | '_' | '~' => {
+                '*' | '_' | '~' if self.parens == 0 => {
                     let next = after.chars().next().unwrap_or(' ');
                     self.delimiter(c, run, next);
                     self.pos += run;
                 }
-                // A destination is read as it is: only its parentheses count.
+                // A destination is read as it is: only its parentheses count, and
+                // a backtick or emphasis mark in it opens nothing.
                 '(' if self.parens > 0 => {
                     self.parens += 1;
                     self.pos += 1;
@@ -180,6 +181,7 @@ impl Scan {
 mod tests {
     use super::super::Mode;
     use super::super::tests::{render, strip};
+    use super::Scan;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -214,6 +216,30 @@ mod tests {
         // Wrapped, the link text is still one styled run.
         let out = render("[a [b] c d e](http://u)\n", Mode::Styled, 80, 1);
         assert!(out.contains("\x1b[38;5;75ma [b] c d e\x1b[39m"), "{out:?}");
+    }
+
+    #[test]
+    fn a_backtick_in_a_link_destination_does_not_open_a_code_span() {
+        // The segment ends at the space after the link, not at the end of
+        // the line: the backtick is part of the destination.
+        let line = "[x](http://a/`b) and *more* text `code` here";
+        assert_eq!(Scan::at(0).next_cut(line, true), Some(16));
+        // A code span that starts before the link takes the backtick.
+        let line = "`[x](http://a/` b";
+        assert_eq!(Scan::at(0).next_cut(line, true), Some(15));
+        let doc = format!("{line}\n");
+        let out = render(&doc, Mode::Plain, 80, 1);
+        assert_eq!(out, "    `[x](http://a/` b\n");
+        let doc = "[x](http://a/`b) and *more* text `code` here\n";
+        for chunk in [usize::MAX, 1, 3] {
+            let out = render(doc, Mode::Styled, 80, chunk);
+            assert!(out.contains("\x1b[38;5;75mx\x1b[39m"), "{chunk}: {out:?}");
+            assert!(out.contains("\x1b[3mmore\x1b[23m"), "{chunk}: {out:?}");
+            assert!(
+                out.contains("\x1b[38;5;180mcode\x1b[39m"),
+                "{chunk}: {out:?}"
+            );
+        }
     }
 
     fn timed(doc: &str, chunk: usize) -> (std::time::Duration, String) {

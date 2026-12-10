@@ -7,7 +7,7 @@
 //! (`{"text": signature, "calls": {call id: signature}}`) and put back on the
 //! same parts when the history is sent again.
 use super::{
-    Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
+    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
     resolve_credential, sensitive, split_system, tool_parts,
 };
 use crate::{
@@ -17,7 +17,8 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{
-    Api, Profile, SessionRuntimeConfig, ToolChoice, default_api_key_envs_for_profile,
+    Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice,
+    default_api_key_envs_for_profile,
 };
 use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName};
@@ -548,6 +549,36 @@ pub(super) async fn stream(
         Err(Failure::transient(
             "Connection ended before the generation completed",
         ))
+    }
+}
+
+/// How Gemini carries a thinking level and which sampling fields it takes:
+/// no `min_p` or penalties exist on this wire, and nothing is rejected, so
+/// there is no reason to give for a rejection.
+pub(super) const DESCRIPTOR: Descriptor = Descriptor {
+    extra_body_replaces: None,
+    unsupported_sampling: &["min_p", "presence_penalty", "frequency_penalty"],
+    rejected_sampling: |_, _| &[],
+    rejection_why: |_| String::new(),
+    reasoning_on: |_, _, _, _| false,
+    effort_note: |model, level, _| {
+        effort::gemini(model, level, usize::MAX / 2)
+            .is_none()
+            .then(|| effort::ignored(level, "this model has no thinking control"))
+    },
+    describe: describe_effort,
+};
+
+fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String {
+    match effort::gemini(model, effort, max_output_tokens) {
+        None => format!("no effect: {model} has no thinking control"),
+        Some(effort::Thinking::Budget(0)) => "thinkingBudget=0: thinking off".into(),
+        Some(effort::Thinking::Budget(budget)) => format!(
+            "thinkingBudget={budget}, clamped to the model's range and kept 1024 below maxOutputTokens ({max_output_tokens})"
+        ),
+        Some(effort::Thinking::Level(level)) => {
+            format!("thinkingLevel=\"{level}\", the nearest level the model has")
+        }
     }
 }
 

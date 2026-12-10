@@ -1,10 +1,7 @@
-//! Idle extraction, consolidation, and vector maintenance from committed source
+//! Idle extraction and vector maintenance from committed source
 //! reads, explicit user corrections, and resolved shell failure→fix sequences.
-use super::{
-    MemoryRuntime, bounded,
-    consolidation::{ConsolidationReport, normalized_tokens},
-};
-use crate::agent::cost;
+use super::{MemoryRuntime, bounded, consolidation::normalized_tokens};
+use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Profile,
@@ -97,8 +94,6 @@ impl MemoryRuntime {
                 (profile, &mut |_| {}),
             )
             .await;
-        // Run deterministic deduplication & staleness decay cleanly without LLM calls.
-        let _ = self.consolidate(store, workspace);
         // Indexing failure must not suppress independent extraction. Missing
         // vectors remain the durable retry queue for a later idle pass.
         let _ = tokio::time::timeout(
@@ -110,21 +105,16 @@ impl MemoryRuntime {
         Ok(())
     }
 
-    /// Run zero-LLM deterministic maintenance (consolidation + bounded embedding
-    /// indexing). Used when the idle KV-cache / `llama-gate` guard defers LLM
-    /// extraction so consolidation and local indexing still proceed safely.
-    pub async fn maintain_deterministic(
-        &self,
-        store: &mut Store,
-        workspace: &Workspace,
-    ) -> Result<ConsolidationReport> {
-        let report = self.consolidate(store, workspace)?;
+    /// Run the zero-LLM part of maintenance: bounded embedding indexing. Used
+    /// when the idle KV-cache / `llama-gate` guard defers LLM extraction so
+    /// local indexing still proceeds safely. Notes are never merged or pruned
+    /// here; that happens only when the user asks.
+    pub async fn maintain_index(&self, store: &mut Store, workspace: &Workspace) {
         let _ = tokio::time::timeout(
             Duration::from_secs(12),
             self.index_pending(store, workspace),
         )
         .await;
-        Ok(report)
     }
 
     pub async fn extract<P: Provider>(
@@ -262,8 +252,7 @@ impl MemoryRuntime {
             crate::agent::estimate_tokens(&request) + 2048 <= profile.context_tokens,
             "Extraction input exceeds profile context budget; deferred"
         );
-        cost::ensure_within_cap(store, session, profile)?;
-        let mut tally = cost::Tally::default();
+        let mut tally = usage::Tally::default();
         let result = tokio::time::timeout(
             Duration::from_secs(90),
             provider.complete_json(&request, 2048, &mut |event| {
@@ -272,7 +261,7 @@ impl MemoryRuntime {
             }),
         )
         .await;
-        cost::charge(store, session, profile, tally)?;
+        usage::record_usage(store, session, profile, tally)?;
         let message = match result {
             Ok(Ok(message)) => message,
             Ok(Err(error)) => {
