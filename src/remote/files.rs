@@ -402,10 +402,7 @@ impl Policy {
             // picture (by content, not name), and a text file goes on from
             // there.
             let (mut file, inside) = self.open(path)?;
-            let mut head = Vec::new();
-            (&mut file)
-                .take(builder_core::image::SNIFF_BYTES)
-                .read_to_end(&mut head)?;
+            let head = builder_core::image::sniff(&mut file)?;
             if builder_core::image::media_type(&head).is_some() {
                 // A picture goes to the model as a picture, under its own caps.
                 builder_core::image::check_size(&name, file.metadata()?.len())
