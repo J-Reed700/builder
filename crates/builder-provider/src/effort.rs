@@ -6,6 +6,11 @@
 //! disagree. A level an API cannot express clamps to the nearest one it can;
 //! the table below says how, and where the API documents it.
 //!
+//! What differs by API (how a level reads, which sampling fields are taken or
+//! rejected, the note for an ignored level) is the protocol's own `DESCRIPTOR`
+//! in `protocol/<api>.rs`; this module holds the model-id tables they share and
+//! reads the descriptors, so a new API adds only its protocol file.
+//!
 //! | API | `none` | `minimal`..`high` | `xhigh` / `max` |
 //! |---|---|---|---|
 //! | Chat Completions | `reasoning_effort: "none"`, or the llama.cpp chat-template switch | the level | `xhigh` |
@@ -49,6 +54,7 @@
 //! Fields an API has no wire form for (Responses: `top_k`, `min_p` and the
 //! penalties; Anthropic and Gemini: `min_p` and the penalties) are never sent;
 //! [`sampling_note`] says so.
+use crate::protocol::descriptor;
 use builder_core::config::{Api, CompletionOptions, ReasoningEffort, SessionRuntimeConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -250,7 +256,7 @@ pub(crate) fn openai_reasoning_on(model: &str, wire_level: Option<&str>) -> bool
 }
 
 /// Whether the `thinking` the user set in `extra_body` turns thinking on.
-fn extra_body_thinks(extra_body: &BTreeMap<String, Value>) -> bool {
+pub(crate) fn extra_body_thinks(extra_body: &BTreeMap<String, Value>) -> bool {
     extra_body
         .get("thinking")
         .is_some_and(|thinking| thinking["type"] != "disabled")
@@ -266,28 +272,7 @@ fn reasoning_is_on(
     max_output_tokens: usize,
     extra_body: &BTreeMap<String, Value>,
 ) -> bool {
-    match api {
-        Api::Anthropic => {
-            if extra_body.contains_key("thinking") {
-                extra_body_thinks(extra_body)
-            } else {
-                let sent =
-                    effort.and_then(|e| claude_request(model, e, max_output_tokens).thinking);
-                claude_thinks(model, sent.as_ref())
-            }
-        }
-        Api::OpenAi | Api::OpenAiResponses => {
-            let wire = match api {
-                Api::OpenAiResponses => match responses(model, effort, false) {
-                    Responses::Effort(level) => Some(level),
-                    _ => None,
-                },
-                _ => effort.map(|e| openai_level(model, e)),
-            };
-            openai_reasoning_on(model, wire)
-        }
-        Api::Gemini => false,
-    }
+    (descriptor(api).reasoning_on)(model, effort, max_output_tokens, extra_body)
 }
 
 const ALL_SAMPLING: [&str; 5] = [
@@ -298,6 +283,19 @@ const ALL_SAMPLING: [&str; 5] = [
     "min_p",
 ];
 
+/// What the OpenAI-family protocols reject: every sampling parameter, once
+/// reasoning is on in a request to one of the reasoning families.
+pub(crate) fn rejected_by_reasoning_family(
+    model: &str,
+    reasoning_on: bool,
+) -> &'static [&'static str] {
+    if reasoning_on && is_reasoning_family(model) {
+        &ALL_SAMPLING
+    } else {
+        &[]
+    }
+}
+
 /// The sampling parameters `api` rejects for `model` when reasoning is
 /// (`reasoning_on`) or is not on in the final request. Named as the OpenAI
 /// and Anthropic wire does; Gemini keeps everything, so its spelling never
@@ -307,24 +305,7 @@ pub(crate) fn rejected_sampling(
     model: &str,
     reasoning_on: bool,
 ) -> &'static [&'static str] {
-    match api {
-        Api::Anthropic
-            if reasoning_on
-                || matches!(
-                    claude_mode(model),
-                    ClaudeMode::Adaptive {
-                        sampling_removed: true,
-                        ..
-                    }
-                ) =>
-        {
-            &["temperature", "top_p", "top_k"]
-        }
-        Api::OpenAi | Api::OpenAiResponses if reasoning_on && is_reasoning_family(model) => {
-            &ALL_SAMPLING
-        }
-        _ => &[],
-    }
+    (descriptor(api).rejected_sampling)(model, reasoning_on)
 }
 
 /// Remove from `body` the sampling parameters [`rejected_sampling`] names.
@@ -369,47 +350,12 @@ fn effort_note(
     effort: Option<ReasoningEffort>,
     extra_body: &BTreeMap<String, Value>,
 ) -> Option<String> {
-    let effort = effort?;
-    if api == Api::Anthropic
-        && effort == ReasoningEffort::None
-        && matches!(
-            claude_mode(model),
-            ClaudeMode::Adaptive {
-                off_unless_sent: false,
-                ..
-            }
-        )
-    {
-        return Some(format!(
-            "reasoning_effort none cannot turn thinking off on {model}: thinking stays on, and low is the lowest level"
-        ));
-    }
-    let ignored = match api {
-        Api::Anthropic => {
-            !extra_body.contains_key("thinking")
-                && matches!(claude_mode(model), ClaudeMode::Off | ClaudeMode::Unknown)
-        }
-        Api::OpenAiResponses => responses(model, Some(effort), false) == Responses::NotReasoning,
-        Api::Gemini => gemini(model, effort, usize::MAX / 2).is_none(),
-        Api::OpenAi => false,
-    };
-    ignored.then(|| {
-        format!(
-            "reasoning_effort {effort} is ignored: {}",
-            why_no_effort(api, model)
-        )
-    })
+    (descriptor(api).effort_note)(model, effort?, extra_body)
 }
 
-fn why_no_effort(api: Api, model: &str) -> String {
-    match api {
-        Api::Anthropic => match claude_mode(model) {
-            ClaudeMode::Off => "this model has no extended thinking".into(),
-            _ => "the model id is not one Builder can tell has extended thinking; set extra_body.thinking for a thinking block of your own".into(),
-        },
-        Api::Gemini => "this model has no thinking control".into(),
-        _ => "this model does not reason".into(),
-    }
+/// The note for a level the model does not take, with the reason it is ignored.
+pub(crate) fn ignored(effort: ReasoningEffort, why: &str) -> String {
+    format!("reasoning_effort {effort} is ignored: {why}")
 }
 
 /// Which of the configured sampling fields would not reach the model, and
@@ -432,11 +378,7 @@ fn sampling_note(
     ];
     let on = reasoning_is_on(api, model, effort, max_output_tokens, extra_body);
     let rejected = rejected_sampling(api, model, on);
-    let unsupported: &[&str] = match api {
-        Api::OpenAi => &[],
-        Api::OpenAiResponses => &["top_k", "min_p", "presence_penalty", "frequency_penalty"],
-        Api::Anthropic | Api::Gemini => &["min_p", "presence_penalty", "frequency_penalty"],
-    };
+    let unsupported = descriptor(api).unsupported_sampling;
     let names = |list: &[&str]| -> Vec<&'static str> {
         set.iter()
             .filter(|(name, on)| *on && list.contains(name))
@@ -451,21 +393,7 @@ fn sampling_note(
         .collect();
     let mut parts = Vec::new();
     if !dropped.is_empty() {
-        let why = match api {
-            Api::Anthropic
-                if matches!(
-                    claude_mode(model),
-                    ClaudeMode::Adaptive {
-                        sampling_removed: true,
-                        ..
-                    }
-                ) =>
-            {
-                format!("{model} rejects them at any value")
-            }
-            Api::Anthropic => "extended thinking rejects them".to_owned(),
-            _ => format!("{model} reasons and rejects them"),
-        };
+        let why = (descriptor(api).rejection_why)(model);
         parts.push(format!("{} not sent: {why}", dropped.join(", ")));
     }
     if !unsent.is_empty() {
@@ -529,7 +457,7 @@ fn rank(effort: ReasoningEffort) -> i32 {
 /// The level as OpenAI-family models take it: the nearest of the levels the
 /// model has ([`openai_levels`]). `max` has no wire form of its own and is
 /// `xhigh`.
-fn openai_level(model: &str, effort: ReasoningEffort) -> &'static str {
+pub(crate) fn openai_level(model: &str, effort: ReasoningEffort) -> &'static str {
     let effort = if effort == ReasoningEffort::Max {
         ReasoningEffort::Xhigh
     } else {
@@ -942,78 +870,16 @@ pub fn describe(
     extra_body: &BTreeMap<String, Value>,
 ) -> String {
     // A key the user wrote into `extra_body` replaces the translation.
-    let replaced = match api {
-        Api::Anthropic => "thinking",
-        Api::OpenAi => "reasoning_effort",
-        Api::OpenAiResponses => "reasoning",
-        Api::Gemini => "",
-    };
-    if extra_body.contains_key(replaced) {
+    let descriptor = descriptor(api);
+    if let Some(replaced) = descriptor.extra_body_replaces
+        && extra_body.contains_key(replaced)
+    {
         return format!("replaced by your extra_body.{replaced}, which is sent as written");
     }
-    match api {
-        Api::OpenAi => match chat(model, effort, false) {
-            Chat::Field("none") => "sends reasoning_effort=\"none\", or sets chat_template_kwargs.enable_thinking=false on llama.cpp".into(),
-            Chat::Field(level) => format!(
-                "sends reasoning_effort=\"{level}\"{}; servers that do not know the field may reject it",
-                clamped(effort, level)
-            ),
-            Chat::TemplateOff => "sets chat_template_kwargs.enable_thinking=false".into(),
-        },
-        Api::OpenAiResponses => match responses(model, Some(effort), false) {
-            Responses::NotReasoning => format!("no effect: {model} does not reason"),
-            Responses::NotRequested | Responses::ModelDefault => {
-                "uses the model's own default".into()
-            }
-            Responses::Effort("none") => {
-                "sends reasoning.effort=\"none\", which turns reasoning off".into()
-            }
-            Responses::Effort(level) => {
-                format!("sends reasoning.effort=\"{level}\"{}", clamped(effort, level))
-            }
-        },
-        Api::Anthropic if matches!(claude_mode(model), ClaudeMode::Adaptive { .. }) => {
-            let request = claude_request(model, effort, max_output_tokens);
-            match (request.effort, request.thinking.is_some()) {
-                (Some(level), sent) => format!(
-                    "sends output_config.effort=\"{level}\"{}{}",
-                    if sent { " with adaptive thinking" } else { " (adaptive thinking is already on)" },
-                    clamped(effort, level)
-                ),
-                (None, _) if effort == ReasoningEffort::None && matches!(claude_mode(model), ClaudeMode::Adaptive { off_unless_sent: true, .. }) => {
-                    "sends no thinking block and no effort: thinking off".into()
-                }
-                (None, _) => "thinking stays on at the model's default effort: it cannot be turned off, and low is the lowest level".into(),
-            }
-        }
-        Api::Anthropic => match anthropic_budget(model, effort, max_output_tokens) {
-            None if effort == ReasoningEffort::None => "sends no thinking block: extended thinking off".into(),
-            None => match claude_mode(model) {
-                ClaudeMode::Off => format!("no effect: {model} has no extended thinking"),
-                ClaudeMode::Unknown => format!("no effect: Builder cannot tell from the id {model} that it has extended thinking (extra_body.thinking sets a block of your own)"),
-                ClaudeMode::Budget { .. } => format!("sends no thinking block: max_tokens ({max_output_tokens}) leaves no room for the 1024-token minimum"),
-                ClaudeMode::Adaptive { .. } => unreachable!("handled above"),
-            },
-            Some(budget) => format!(
-                "extended thinking with budget_tokens={budget}, kept 1024 below max_tokens ({max_output_tokens}); \
-                 the signed thinking blocks are kept with the history, so it also runs inside tool loops \
-                 (a loop whose first step has no stored blocks, from another model or server or from older history, runs without thinking until the next answer)"
-            ),
-        },
-        Api::Gemini => match gemini(model, effort, max_output_tokens) {
-            None => format!("no effect: {model} has no thinking control"),
-            Some(Thinking::Budget(0)) => "thinkingBudget=0: thinking off".into(),
-            Some(Thinking::Budget(budget)) => format!(
-                "thinkingBudget={budget}, clamped to the model's range and kept 1024 below maxOutputTokens ({max_output_tokens})"
-            ),
-            Some(Thinking::Level(level)) => {
-                format!("thinkingLevel=\"{level}\", the nearest level the model has")
-            }
-        },
-    }
+    (descriptor.describe)(model, effort, max_output_tokens)
 }
 
-fn clamped(asked: ReasoningEffort, sent: &str) -> String {
+pub(crate) fn clamped(asked: ReasoningEffort, sent: &str) -> String {
     if asked.as_str() == sent {
         String::new()
     } else {

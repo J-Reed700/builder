@@ -647,7 +647,7 @@ async fn drive(
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation
-        && let Err(error) = attachments.store_images(&mut store).and_then(|images| {
+        && let Err(error) = attachments.attach_images().and_then(|images| {
             agent.submit_with_images_and_context(
                 &mut store,
                 prompt,

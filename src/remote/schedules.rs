@@ -8,7 +8,10 @@ use super::auth::problem;
 use super::catalog::{chat_folder, folder_name};
 use super::ceiling::{Mutation, admit, admit_schedule};
 use super::error::ApiError;
-use super::{RemoteOptions, Shared};
+use super::{
+    RemoteOptions, Shared,
+    session::{Admitted, Refused},
+};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -17,7 +20,6 @@ use axum::{
     routing::get,
 };
 use builder_core::{
-    config::Config,
     schedule::{Access, Definition, Schedule, ScheduleState, format_cadence, parse_cadence_text},
     store::{RequestedSchedule, Store},
 };
@@ -231,21 +233,25 @@ fn profile_for(
     if requested.is_some_and(|selected| options.fixes_another_than(selected)) {
         return Err(bad("The host fixes the endpoint profile"));
     }
-    let config = Config::load(&options.config_home)?;
-    let name = requested
-        .or(options.profile.as_deref())
-        .unwrap_or(&config.default_profile);
-    let flags = options
-        .flags_for(&config, name)
+    let admitted = Admitted::open(options, None, workspace, |config| {
+        Some(
+            requested
+                .or(options.profile.as_deref())
+                .unwrap_or(&config.default_profile)
+                .to_owned(),
+        )
+    })
+    .map_err(|refused| match refused {
+        Refused::Config(error) => ApiError::from(error),
+        Refused::Workspace(error) | Refused::Profile(error) => bad(&format!("{error:#}")),
+    })?;
+    admitted
+        .check_run()
         .map_err(|error| bad(&format!("{error:#}")))?;
-    let gate = builder_core::config::Gate::read(workspace, &config.trusted_workspaces)
-        .map_err(|error| bad(&format!("{error:#}")))?;
-    let (stack, resolved) = crate::startup::start_profile(&config, &gate, Some(name), &flags)
-        .map_err(|error| bad(&format!("{error:#}")))?;
-    if !resolved.profile.supports_chat() {
+    if !admitted.chat.effective.supports_chat() {
         return Err(bad("A scheduled profile must support chat"));
     }
-    Ok(stack.name().to_owned())
+    Ok(admitted.chat.name().to_owned())
 }
 
 async fn manage(

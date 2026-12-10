@@ -784,22 +784,27 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
         return;
     };
 
-    let result = workspace
-        .execute(&Action::WriteFile {
-            path: "a.txt".into(),
-            content: "new".into(),
-        })
+    let recorded = workspace
+        .execute_recorded(
+            &Action::WriteFile {
+                path: "a.txt".into(),
+                content: "new".into(),
+            },
+            None,
+        )
         .await;
 
     drop(unflushable);
-    let result = result.expect("the file was replaced, so the write did not fail");
+    let result = recorded
+        .result
+        .expect("the file was replaced, so the write did not fail");
     assert!(result.starts_with("Wrote 3 bytes"), "{result}");
     assert!(result.contains("could not be flushed"), "{result}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "new"
     );
-    let mutations = workspace.take_mutations();
+    let mutations = recorded.mutations;
     assert_eq!(mutations.len(), 1, "the write must be recorded");
     let record = &mutations[0];
     let backup = record.backup_path.clone().expect("the backup must be kept");

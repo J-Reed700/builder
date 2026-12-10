@@ -5,7 +5,10 @@
 //! program name, never with arguments, and a configuration that fails to load
 //! is a `fail` check rather than an empty list.
 
-use super::Shared;
+use super::{
+    Shared,
+    session::{Admitted, Refused},
+};
 use crate::doctor::{Check, CheckStatus, StaticChecks, static_checks};
 use axum::{
     Json, Router,
@@ -13,7 +16,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_core::config::{Config, ProfileOverrides};
 use builder_tools::Workspace;
 use serde_json::json;
 use std::sync::Arc;
@@ -27,36 +29,24 @@ fn failed(name: &str, error: &anyhow::Error) -> Check {
         name: name.into(),
         status: CheckStatus::Fail,
         detail: format!("{error:#}"),
-        terminal: String::new(),
     }
 }
 
 async fn checks(shared: &Shared) -> Vec<Check> {
     let options = &shared.options;
-    let config = match Config::load(&options.config_home) {
-        Ok(config) => config,
-        Err(error) => return vec![failed("configuration", &error)],
+    let admitted = match Admitted::open(options, None, &options.workspace, |_| {
+        options.profile.clone()
+    }) {
+        Ok(admitted) => admitted,
+        Err(Refused::Config(error) | Refused::Profile(error)) => {
+            return vec![failed("configuration", &error)];
+        }
+        Err(Refused::Workspace(error)) => return vec![failed("workspace", &error)],
     };
-    let gate =
-        match builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces) {
-            Ok(gate) => gate,
-            Err(error) => return vec![failed("workspace", &error)],
-        };
-    let (stack, _) = match crate::startup::open_stack(&config, &gate, options.profile.as_deref()) {
-        Ok(opened) => opened,
-        Err(error) => return vec![failed("configuration", &error)],
-    };
-    let name = stack.name().to_owned();
-    let flags = match options.flags_for(&config, &name) {
-        Ok(flags) => flags,
-        Err(error) => return vec![failed("configuration", &error)],
-    };
-    let resolved = match stack.resolve(ProfileOverrides::default(), &flags) {
-        Ok(resolved) => resolved,
-        Err(error) => return vec![failed("configuration", &error)],
-    };
-    let profile = resolved.profile;
-    let references = stack.config().check_run(&name, &profile).err();
+    let references = admitted.check_run().err();
+    let Admitted { gate, chat, .. } = admitted;
+    let name = chat.name().to_owned();
+    let (stack, profile) = (chat.stack, chat.effective);
     let workspace = match Workspace::open(
         &options.workspace,
         &gate,
@@ -75,6 +65,7 @@ async fn checks(shared: &Shared) -> Vec<Check> {
         config_home: &options.config_home,
     })
     .await
+    .checks
     .into_iter()
     // The base URL can carry credentials and the host's storage path is the
     // host's business: the browser gets the checks' safe `detail` only.
