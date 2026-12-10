@@ -49,7 +49,15 @@ pub struct RemoteOptions {
     /// The profile the host started on, which `overrides` were typed for. Set
     /// once when the host starts ([`RemoteControl::new`]); until then, and for
     /// a host built without one, it is `profile`, else the config's default.
-    pub started_on: Option<String>,
+    pub started_on: Option<StartedOn>,
+}
+
+/// The profile a host started on and the server it pointed at then
+/// ([`Profile::endpoint_key`](builder_core::config::Profile::endpoint_key)).
+/// The command line's endpoint-bound overrides were typed for that server.
+pub struct StartedOn {
+    pub profile: String,
+    pub endpoint: String,
 }
 
 impl RemoteOptions {
@@ -67,15 +75,26 @@ impl RemoteOptions {
     /// else the default. A chat that selects another profile keeps that
     /// profile's own endpoint. Overrides about how this host drives any model
     /// (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) apply
-    /// to every profile.
+    /// to every profile. They stop applying to that profile too while
+    /// `config.toml` points it at another server than the one the host started
+    /// on, as a session's flags do ([`builder_core::config::TypedFlags`]), and
+    /// apply again once it points back.
     pub(crate) fn flags_for(&self, config: &Config, name: &str) -> Result<ProfileOverrides> {
-        let started_on = self
-            .started_on
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or(&config.default_profile);
+        let (started_on, endpoint) = match &self.started_on {
+            Some(started) => (started.profile.as_str(), Some(started.endpoint.as_str())),
+            None => (
+                self.profile.as_deref().unwrap_or(&config.default_profile),
+                None,
+            ),
+        };
+        let moved = endpoint.is_some_and(|endpoint| {
+            config
+                .profiles
+                .get(name)
+                .is_some_and(|profile| profile.endpoint_key() != endpoint)
+        });
         let mut flags = self.overrides.clone();
-        if name != started_on {
+        if name != started_on || moved {
             let _ = flags.retain_portable()?;
         }
         Ok(flags)
@@ -279,7 +298,10 @@ impl RemoteControl {
             crate::agent::startup::open_stack(&config, &gate, options.profile.as_deref())?;
         // Pinned here: a later change of `default_profile` in config.toml must
         // not move the command-line overrides to another profile.
-        options.started_on = Some(stack.name().to_owned());
+        options.started_on = Some(StartedOn {
+            profile: stack.name().to_owned(),
+            endpoint: stack.base().endpoint_key(),
+        });
         let resolved = stack.resolve(
             ProfileOverrides::default(),
             &options.flags_for(&config, stack.name())?,
@@ -481,7 +503,10 @@ mod tests {
         let mut config = config();
         let mut host = options(None, &["model=local-override"]);
         // Pinned once, as `RemoteControl::new` does.
-        host.started_on = Some("local".into());
+        host.started_on = Some(StartedOn {
+            profile: "local".into(),
+            endpoint: config.profiles["local"].endpoint_key(),
+        });
         assert_eq!(effective(&host, &config, "local").model, "local-override");
         // config.toml now names another default: the flags still belong to the
         // profile the host started on, and the new default is not given them.
@@ -491,6 +516,26 @@ mod tests {
         // Unpinned, they would have followed the default.
         host.started_on = None;
         assert_eq!(effective(&host, &config, "cloud").model, "local-override");
+    }
+
+    #[test]
+    fn a_profile_config_toml_moved_to_another_server_loses_the_endpoint_flags() {
+        let mut config = config();
+        let mut host = options(None, &["model=local-override", "stream=false"]);
+        host.started_on = Some(StartedOn {
+            profile: "local".into(),
+            endpoint: config.profiles["local"].endpoint_key(),
+        });
+        let typed_for = config.profiles["local"].base_url.clone();
+        // Another editor points `local` at another server: the model typed for
+        // the old one does not follow it there, how to drive models still does.
+        config.profiles.get_mut("local").unwrap().base_url = "http://127.0.0.1:11/v1".into();
+        let moved = effective(&host, &config, "local");
+        assert_eq!(moved.model, config.profiles["local"].model);
+        assert!(!moved.stream);
+        // Pointed back, the flags apply again.
+        config.profiles.get_mut("local").unwrap().base_url = typed_for;
+        assert_eq!(effective(&host, &config, "local").model, "local-override");
     }
 
     #[test]
