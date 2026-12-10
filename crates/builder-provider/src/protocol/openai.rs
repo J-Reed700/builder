@@ -1,6 +1,6 @@
 //! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
 use super::{
-    Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
+    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
     resolve_credential, sensitive,
 };
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Api, Profile, SessionRuntimeConfig, ToolChoice};
+use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -664,6 +664,34 @@ fn reasoning_text(value: &Value) -> Option<&str> {
     ["reasoning_content", "reasoning"]
         .iter()
         .find_map(|key| value[*key].as_str().filter(|s| !s.is_empty()))
+}
+
+/// How Chat Completions carries a reasoning level and which sampling fields it
+/// takes: everything but reasoning families takes them all.
+pub(super) const DESCRIPTOR: Descriptor = Descriptor {
+    extra_body_replaces: Some("reasoning_effort"),
+    unsupported_sampling: &[],
+    rejected_sampling: effort::rejected_by_reasoning_family,
+    rejection_why: |model| format!("{model} reasons and rejects them"),
+    reasoning_on: |model, effort, _, _| {
+        effort::openai_reasoning_on(
+            model,
+            effort.map(|level| effort::openai_level(model, level)),
+        )
+    },
+    effort_note: |_, _, _| None,
+    describe: describe_effort,
+};
+
+fn describe_effort(model: &str, effort: ReasoningEffort, _max_output_tokens: usize) -> String {
+    match effort::chat(model, effort, false) {
+        effort::Chat::Field("none") => "sends reasoning_effort=\"none\", or sets chat_template_kwargs.enable_thinking=false on llama.cpp".into(),
+        effort::Chat::Field(level) => format!(
+            "sends reasoning_effort=\"{level}\"{}; servers that do not know the field may reject it",
+            effort::clamped(effort, level)
+        ),
+        effort::Chat::TemplateOff => "sets chat_template_kwargs.enable_thinking=false".into(),
+    }
 }
 
 #[cfg(test)]

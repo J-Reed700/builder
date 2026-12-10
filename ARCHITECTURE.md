@@ -64,7 +64,7 @@ builder-core                durable domain types and SQLite repositories
     └── ...                 memory, research, indexes, pages, schedules, todos, subagents
 builder-provider            chat/embedding transport (Endpoint; endpoint/probes.rs asks the server for slots, context and gate status,
                             endpoint/discovery.rs lists models), llama-gate client (gate.rs),
-                            model catalog merging (models.rs), reasoning-effort translation (effort.rs), wire protocols (Chat Completions, Responses, Anthropic, Gemini)
+                            model catalog merging (models.rs), reasoning-effort translation (effort.rs reads a per-protocol `DESCRIPTOR` defined beside each wire protocol), wire protocols (Chat Completions, Responses, Anthropic, Gemini)
 builder-embedding           optional local embedding model runtime
 builder-tools               typed actions, schemas, display metadata, safe execution,
                             secret redaction (redact.rs), optional Linux bwrap sandbox (sandbox.rs),
