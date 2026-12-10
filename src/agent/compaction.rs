@@ -1,6 +1,6 @@
 //! Explicit, durable context checkpoints and zero-LLM deterministic micro-compaction.
 //! No tools execute while summarizing.
-use super::{allowance::OutputAllowance, cost};
+use super::{allowance::OutputAllowance, usage};
 use crate::agent::{
     Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_tokens, estimate_tokens,
     pending,
@@ -1214,7 +1214,7 @@ impl<P: Provider> Agent<P> {
         let mut shortened = false;
         loop {
             let attempt = store.begin_attempt(&self.session)?;
-            let mut tally = cost::Tally::default();
+            let mut tally = usage::Tally::default();
             let mut stage = SummaryStage::Waiting;
             let mut prefill_reported = false;
             emit(params.progress.event(stage, prefill_reported));
@@ -1240,7 +1240,7 @@ impl<P: Provider> Agent<P> {
                     }
                 })
                 .await;
-            cost::charge(store, &self.session, &self.profile, tally)?;
+            usage::record_usage(store, &self.session, &self.profile, tally)?;
 
             match result {
                 Ok(message) => {

@@ -99,9 +99,6 @@ impl Profile {
                 .validate_budget()
                 .with_context(|| format!("models.\"{model}\""))?;
         }
-        if let Some(pricing) = &self.pricing {
-            pricing.validate()?;
-        }
         Ok(())
     }
 
@@ -174,7 +171,7 @@ impl Profile {
     /// This profile as it runs `model`: the per-model entry in
     /// [`Profile::models`], when there is one, applied over the profile's own
     /// settings. A profile that is already running `model` keeps what it has
-    /// that the entry does not set. Where a profile's pricing, window or
+    /// that the entry does not set. Where a profile's window or
     /// sampling for a model is wanted, ask the profile returned here.
     pub fn effective_for_model(&self, model: &str) -> Self {
         let mut effective = self.clone();
