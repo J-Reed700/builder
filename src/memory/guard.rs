@@ -13,8 +13,8 @@
 //! An extraction profile on its own endpoint is never the foreground's KV cache;
 //! one that points at the foreground's endpoint is guarded exactly like it.
 //!
-//! Deterministic consolidation (`consolidate_memories`) always remains safe to run
-//! even when LLM extraction is deferred.
+//! Vector indexing makes no model request and still runs when LLM extraction is
+//! deferred.
 
 use anyhow::Result;
 use builder_core::config::Profile;
