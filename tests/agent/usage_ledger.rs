@@ -2,6 +2,7 @@
 //! answered.
 use builder::agent::{Agent, ApprovalMode};
 use builder_core::domain::session::SessionRepository;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     domain::protocol::{Message, Role, Usage},

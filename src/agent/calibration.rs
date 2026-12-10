@@ -19,6 +19,7 @@
 //! would not be a measurement of that request's conversation and overhead.
 use super::{Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens};
 use anyhow::Result;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::Profile,
     domain::memory::digest,

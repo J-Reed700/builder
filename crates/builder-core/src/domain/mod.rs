@@ -11,3 +11,4 @@ pub mod research;
 pub mod schedule;
 pub mod session;
 pub mod todo;
+pub mod usage;
