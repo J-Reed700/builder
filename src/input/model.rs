@@ -38,14 +38,20 @@ pub struct ModelPickerCatalog {
 /// Result of running the interactive model chooser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelPick {
-    Selected {
-        profile: String,
-        model: String,
-    },
-    /// The user asked to list this profile's models from its server.
-    Probe(String),
+    Selected { profile: String, model: String },
     ResetToConfig,
     Cancelled,
+}
+
+/// What one run of the chooser ends with: a [`ModelPick`], or the user's
+/// request to list another profile's models from its server, after which the
+/// caller shows the menu again. [`ModelPick`] has no probe case, so the callers
+/// that act on a pick never see one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chosen {
+    Pick(ModelPick),
+    /// The user asked to list this profile's models from its server.
+    Probe(String),
 }
 
 #[derive(Debug, Clone)]
@@ -225,7 +231,7 @@ pub fn choose(
     catalog: &ModelPickerCatalog,
     current: Current,
     config_model: Option<&str>,
-) -> Result<ModelPick> {
+) -> Result<Chosen> {
     let state = build_state(catalog, current, config_model);
     let _screen = Screen::enter()?;
     let mut selected = state.initial_selected;
@@ -260,16 +266,16 @@ pub fn choose(
             Action::Jump(index) => selected = index,
             Action::Accept => {
                 return Ok(match &state.selectable[selected].1 {
-                    ChoiceTarget::Model(idx) => ModelPick::Selected {
+                    ChoiceTarget::Model(idx) => Chosen::Pick(ModelPick::Selected {
                         profile: catalog.models[*idx].profile.clone(),
                         model: catalog.models[*idx].id.clone(),
-                    },
-                    ChoiceTarget::Probe(idx) => ModelPick::Probe(catalog.unprobed[*idx].clone()),
-                    ChoiceTarget::Reset => ModelPick::ResetToConfig,
-                    ChoiceTarget::EmptyNotice => ModelPick::Cancelled,
+                    }),
+                    ChoiceTarget::Probe(idx) => Chosen::Probe(catalog.unprobed[*idx].clone()),
+                    ChoiceTarget::Reset => Chosen::Pick(ModelPick::ResetToConfig),
+                    ChoiceTarget::EmptyNotice => Chosen::Pick(ModelPick::Cancelled),
                 });
             }
-            Action::Cancel => return Ok(ModelPick::Cancelled),
+            Action::Cancel => return Ok(Chosen::Pick(ModelPick::Cancelled)),
             Action::None => {}
         }
     }
