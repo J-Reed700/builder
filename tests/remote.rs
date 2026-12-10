@@ -2134,6 +2134,29 @@ async fn a_failure_of_the_store_is_not_blamed_on_the_schedule_request() {
 }
 
 #[tokio::test]
+async fn managing_a_schedule_tells_a_missing_one_from_a_failing_store() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (status, created) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let manage = json!({"action": "pause"});
+    let missing = format!("schedules/{}", uuid::Uuid::new_v4());
+    let (status, body) = host.post_schedule(&missing, manage.clone()).await;
+    assert_eq!(status, 404, "{body}");
+    rusqlite::Connection::open(host.home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute_batch("DROP TABLE schedule_requests; DROP TABLE schedules")
+        .unwrap();
+    let existing = format!("schedules/{}", created["id"].as_str().unwrap());
+    let (status, body) = host.post_schedule(&existing, manage).await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
 async fn schedule_requests_are_validated_before_anything_is_saved() {
     let host = Host::new(vec![], ApprovalMode::Ask).await;
     let id = || uuid::Uuid::new_v4().to_string();
