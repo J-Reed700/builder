@@ -722,9 +722,11 @@ impl Config {
             let mut file = options.open(&tmp)?;
             file.write_all(source.as_bytes())?;
             file.sync_all()?;
-            std::fs::rename(&tmp, home.join("config.toml"))?;
-            #[cfg(unix)]
-            std::fs::File::open(home)?.sync_all()?;
+            // The file has changed once the rename has happened, so a
+            // directory that cannot be flushed afterwards is not a failed
+            // write: the new config is in place, only its survival of a crash
+            // is in doubt.
+            let _unflushed = crate::atomic_file::replace_file(&tmp, &home.join("config.toml"))?;
             Ok(())
         })();
         if result.is_err() {
@@ -1022,6 +1024,28 @@ roles = ["chat"]
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_whose_directory_cannot_be_flushed_is_still_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut config, mut baseline) = saved_default(home.path());
+        let Some(unflushable) = crate::atomic_file::unflushable_directory(home.path()) else {
+            return;
+        };
+
+        let result = config.update(home.path(), Some(&mut baseline), |latest| {
+            latest.profiles.get_mut("local").unwrap().model = "qwen4".into();
+            Ok(())
+        });
+
+        drop(unflushable);
+        result.expect("the file was replaced, so the update did not fail");
+        assert_eq!(config.profiles["local"].model, "qwen4");
+        let (reloaded, loaded_baseline) = Config::load_with_baseline(home.path()).unwrap();
+        assert_eq!(reloaded.profiles["local"].model, "qwen4");
+        assert_eq!(baseline, loaded_baseline);
     }
 
     #[test]

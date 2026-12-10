@@ -765,3 +765,46 @@ async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
         builder_tools::Risk::Write
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old").unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    workspace
+        .execute(&Action::ReadFile {
+            path: "a.txt".into(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .unwrap();
+    let Some(unflushable) = builder_core::atomic_file::unflushable_directory(dir.path()) else {
+        return;
+    };
+
+    let result = workspace
+        .execute(&Action::WriteFile {
+            path: "a.txt".into(),
+            content: "new".into(),
+        })
+        .await;
+
+    drop(unflushable);
+    let result = result.expect("the file was replaced, so the write did not fail");
+    assert!(result.starts_with("Wrote 3 bytes"), "{result}");
+    assert!(result.contains("could not be flushed"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "new"
+    );
+    let mutations = workspace.take_mutations();
+    assert_eq!(mutations.len(), 1, "the write must be recorded");
+    let record = &mutations[0];
+    let backup = record.backup_path.clone().expect("the backup must be kept");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(backup)).unwrap(),
+        "old"
+    );
+}

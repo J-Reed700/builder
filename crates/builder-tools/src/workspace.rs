@@ -255,7 +255,11 @@ impl Workspace {
 
     /// Atomically restore `relative_path` to exact `bytes` under the workspace
     /// write lock without creating a new backup or recording a forward mutation.
-    pub fn restore_file_bytes(&self, relative_path: &str, bytes: &[u8]) -> Result<()> {
+    ///
+    /// Returns a warning when the file was replaced but the directory entry
+    /// could not be flushed to disk: the content is applied, so it is not an
+    /// error, which would leave a changed file the caller never recorded.
+    pub fn restore_file_bytes(&self, relative_path: &str, bytes: &[u8]) -> Result<Option<String>> {
         ensure!(bytes.len() as u64 <= MAX_FILE, "Restore exceeds 2 MiB");
         let resolved = self.validate_restore_target(relative_path)?;
         let _lock = self.write_lock()?;
@@ -275,34 +279,35 @@ impl Workspace {
             );
         }
         let tmp = resolved.with_file_name(format!(".builder-undo-{}.tmp", uuid::Uuid::new_v4()));
-        let write_res = (|| -> Result<()> {
-            let mut file = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            if resolved.exists() {
-                let meta = std::fs::symlink_metadata(&resolved)?;
-                ensure!(
-                    !meta.file_type().is_symlink(),
-                    "Refusing to restore over a symlink"
-                );
-                file.set_permissions(meta.permissions())?;
-            }
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &resolved)?;
-            #[cfg(unix)]
-            if let Some(parent) = resolved.parent() {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
+        let write_res =
+            (|| -> Result<Option<String>> {
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                if resolved.exists() {
+                    let meta = std::fs::symlink_metadata(&resolved)?;
+                    ensure!(
+                        !meta.file_type().is_symlink(),
+                        "Refusing to restore over a symlink"
+                    );
+                    file.set_permissions(meta.permissions())?;
+                }
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                Ok(builder_core::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
+                format!(
+                    "`{}` was restored but its directory could not be flushed to disk: {error}",
+                    resolved.display()
+                )
+            }))
+            })();
         if write_res.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        write_res?;
+        let warning = write_res?;
         self.remember(&resolved, builder_core::memory::digest(bytes));
-        Ok(())
+        Ok(warning)
     }
 
     /// Delete a file that was newly created during an undone turn. Returns
@@ -539,7 +544,7 @@ impl Workspace {
             }
         }
         let tmp = path.with_file_name(format!(".builder-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Option<std::io::Error>> {
             let mut file = std::fs::File::options()
                 .write(true)
                 .create_new(true)
@@ -561,10 +566,7 @@ impl Workspace {
                     "File was removed during write; refusing to recreate it"
                 );
             }
-            std::fs::rename(&tmp, path)?;
-            #[cfg(unix)]
-            std::fs::File::open(path.parent().unwrap())?.sync_all()?;
-            Ok(())
+            Ok(builder_core::atomic_file::replace_file(&tmp, path)?)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -572,7 +574,7 @@ impl Workspace {
                 let _ = std::fs::remove_file(backup_abs);
             }
         }
-        result?;
+        let flush_warning = result?;
         let after_sha256 = builder_core::memory::digest(content.as_bytes());
         self.remember(path, after_sha256.clone());
         let backup_rel = backup.as_ref().map(|(_, rel)| rel.clone());
@@ -601,11 +603,16 @@ impl Workspace {
             let _ = backups::prune_backups_with_policy(&self.root, self.backup_policy, &protected);
         }
         Ok(format!(
-            "Wrote {} bytes to {}.{}",
+            "Wrote {} bytes to {}.{}{}",
             content.len(),
             path.display(),
             backup
                 .map(|(p, _)| format!(" Backup: {}", p.display()))
+                .unwrap_or_default(),
+            flush_warning
+                .map(|error| format!(
+                    " Warning: the directory entry could not be flushed to disk, so the write may not survive a crash: {error}"
+                ))
                 .unwrap_or_default()
         ))
     }

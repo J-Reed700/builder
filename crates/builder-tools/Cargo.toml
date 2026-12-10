@@ -38,6 +38,7 @@ tree-sitter-java = "0.23"
 nix = { version = "0.30", features = ["signal", "process"] }
 
 [dev-dependencies]
+builder-core = { path = "../builder-core", features = ["test-support"] }
 tempfile = "3"
 # The crate's own tests must build without relying on feature unification
 # with the application crate.

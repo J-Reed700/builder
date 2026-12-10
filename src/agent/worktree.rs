@@ -649,7 +649,7 @@ impl IsolatedWorktree {
         let after_sha256 = match file.kind {
             FileChangeKind::Added | FileChangeKind::Modified => {
                 let bytes = fs::read(&worktree_file).map_err(WorktreeError::Io)?;
-                workspace.restore_file_bytes(workspace_path, &bytes)?;
+                warnings.extend(workspace.restore_file_bytes(workspace_path, &bytes)?);
                 let permissions = fs::metadata(&worktree_file).map(|meta| meta.permissions());
                 if let Err(error) =
                     permissions.and_then(|mode| fs::set_permissions(&parent_file, mode))
@@ -1484,6 +1484,42 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(stray.is_empty(), "no temp file may be left: {stray:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_flushed_is_a_warning_and_the_file_is_still_applied() {
+        let repo = init_git_repo();
+        let workspace = parent_workspace(repo.path());
+        let wt = IsolatedWorktree::create(repo.path()).unwrap();
+        fs::write(wt.path().join("a.txt"), "a\n").unwrap();
+        let Some(_unflushable) = builder_core::atomic_file::unflushable_directory(repo.path())
+        else {
+            return;
+        };
+
+        let (outcome, records) = apply(&wt, &workspace).await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.applied.len(), 1);
+        assert_eq!(
+            records.len(),
+            1,
+            "the applied file must have its undo record"
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("could not be flushed")),
+            "{:?}",
+            outcome.warnings
+        );
+        drop(_unflushable);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+            "a\n"
+        );
     }
 
     #[cfg(unix)]
