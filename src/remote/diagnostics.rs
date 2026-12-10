@@ -46,7 +46,7 @@ async fn checks(shared: &Shared) -> Vec<Check> {
     let references = admitted.check_run().err();
     let Admitted { gate, chat, .. } = admitted;
     let name = chat.name().to_owned();
-    let (stack, profile) = (chat.stack, chat.effective);
+    let stack = chat.stack;
     let workspace = match Workspace::open(
         &options.workspace,
         &gate,
@@ -58,9 +58,7 @@ async fn checks(shared: &Shared) -> Vec<Check> {
     };
     static_checks(StaticChecks {
         references: references.as_ref(),
-        home: &options.home,
         profile_name: &name,
-        endpoint: &profile.base_url,
         workspace: &workspace,
         config_home: &options.config_home,
     })
