@@ -976,7 +976,10 @@ impl Endpoint {
             {
                 Ok(reply) => return Ok(reply),
                 Err(failure) => {
-                    if !failure.retry || number == runtime.max_attempts {
+                    // A refusal of images does not wait out a backoff: the
+                    // agent drops the images and asks again.
+                    let images = messages.iter().any(|m| !m.images.is_empty());
+                    if !failure.retries(images) || number == runtime.max_attempts {
                         if failure.output_limit {
                             return Err(OutputLimit.into());
                         }
@@ -984,6 +987,9 @@ impl Endpoint {
                             && failure.rejects_field("tool_choice")
                         {
                             return Err(ToolChoiceRejected(failure.reason).into());
+                        }
+                        if images && failure.rejects_images() {
+                            return Err(crate::ImagesRejected(failure.reason).into());
                         }
                         if state == StateReplay::Sent
                             && failure.rejects_provider_state()
