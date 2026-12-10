@@ -7,7 +7,7 @@
 
 use super::{
     maintenance::{MemoryTask, configured_index_update_mode},
-    overrides::{await_gate_swap, effective_profile, split_args, switch_agent},
+    overrides::{await_gate_swap, effective_profile, split_args},
     permissions::PermissionPolicy,
 };
 use crate::{cli::Approval, commands};
@@ -338,11 +338,18 @@ impl SessionState {
         let mut overrides = self.overrides.clone();
         overrides.reset_key("pipeline")?;
         let effective = effective_profile(&base, &overrides, self.router.active_model())?;
-        switch_agent(agent, &mut self.router, effective).await?;
+        self.switch_agent(agent, effective).await?;
         self.stack = self.stack.clone().with_base(base);
         *self.overrides_mut() = overrides;
         self.save_record(store, &agent.session)
             .context("Session overrides could not be saved")
+    }
+
+    /// The profile utility calls run on when the session runs `profile`
+    /// ([`Stack::utility_target`]).
+    pub(super) fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
+        self.stack
+            .utility_target(&self.config, profile, &SessionInputs::read(&self.inputs))
     }
 
     /// The profile `memory.extraction_profile` names, derived like a role
@@ -420,9 +427,9 @@ impl SessionState {
     ) -> Result<()> {
         // A target whose utility calls cannot be resolved is refused before
         // anything is written; for a move already made it is reported after.
-        let (switch_small, utility) = match how {
-            Moved::Switch => (Some(derived.utility(&self.config)?), Ok(None)),
-            _ => (None, derived.utility(&self.config)),
+        let switch_small = match how {
+            Moved::Switch => Some(derived.utility(&self.config)?),
+            _ => None,
         };
         let record = store.save_session_profile(
             &agent.session,
@@ -482,7 +489,6 @@ impl SessionState {
                 derived.say_dropped();
                 self.adopt(derived);
                 self.rebuild_agent(agent).await;
-                self.route_utility(agent, utility);
             }
             Moved::Followed => {
                 // Approvals granted since the move, for the new profile, must
@@ -490,7 +496,6 @@ impl SessionState {
                 derived.say_dropped();
                 self.install(derived);
                 self.rebuild_agent(agent).await;
-                self.route_utility(agent, utility);
             }
         }
         Ok(())
@@ -561,15 +566,6 @@ impl SessionState {
         }
     }
 
-    /// Point the agent's utility calls at `utility` (what the session's
-    /// profile routes `routing.small` to), reporting a target that cannot be
-    /// built.
-    fn route_utility(&self, agent: &mut Agent<Endpoint>, utility: Result<Option<Profile>>) {
-        if let Err(error) = utility.and_then(|small| agent.route_utility_to(small)) {
-            super::report(&error.context("Utility calls could not be routed"));
-        }
-    }
-
     /// Rebuild the agent's profile from the session's own (base, overrides and
     /// the model routing has put it on), so the agent runs what the session
     /// shows.
@@ -579,7 +575,7 @@ impl SessionState {
             &self.overrides,
             self.router.active_model(),
         ) {
-            Ok(profile) => switch_agent(agent, &mut self.router, profile).await,
+            Ok(profile) => self.switch_agent(agent, profile).await,
             Err(error) => Err(error),
         };
         if let Err(error) = restored {
@@ -1328,8 +1324,12 @@ mod tests {
         session
             .state
             .router
-            .sync_external_profile_switch("local".into(), local);
+            .sync_external_profile_switch("local".into(), local.clone());
         session.state.router.reset_for_new_conversation();
+        // The agent and the stack run the same roles, as a configured planner
+        // would give them: a rebuild of the agent hands them to the router.
+        session.agent.profile.routing = local.routing.clone();
+        session.state.stack = session.state.stack.clone().with_base(local);
         session
     }
 
