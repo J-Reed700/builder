@@ -182,14 +182,15 @@ pub fn micro_compact_messages_with_seqs(
 }
 
 /// The history as the summarizer reads it: answers and tool traffic, not
-/// reasoning streams or the opaque provider state that goes with them.
+/// reasoning streams or the opaque provider state that goes with them. A
+/// picture is its text marker: a summary never carries image bytes.
 fn summarizer_view(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
         .map(|message| Message {
             reasoning: None,
             provider_state: None,
-            ..message.clone()
+            ..message.without_images()
         })
         .collect()
 }
@@ -1577,6 +1578,24 @@ mod tests {
 
     #[test]
     fn the_summarizer_sees_neither_reasoning_nor_provider_state() {
+        let picture = builder_core::image::ImageRef::describe(
+            "shot.png",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x03\x08\x06\0\0\0",
+        )
+        .unwrap();
+        let seen = super::summarizer_view(&[builder_core::protocol::Message::text(
+            builder_core::protocol::Role::User,
+            "look",
+        )
+        .with_images(vec![picture])]);
+        assert!(seen[0].images.is_empty());
+        assert!(
+            seen[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("[image omitted: shot.png")
+        );
         let view = super::summarizer_view(&[assistant_with_state()]);
         assert_eq!(view[0].content.as_deref(), Some("answer"));
         assert!(view[0].reasoning.is_none() && view[0].provider_state.is_none());

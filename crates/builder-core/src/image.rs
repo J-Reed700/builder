@@ -216,7 +216,8 @@ pub fn read_image(name: &str, prefix: &[u8], reader: impl Read) -> Result<Vec<u8
 }
 
 /// How many images, and how many bytes of them, a request may still carry.
-/// Spend it newest first: `admit` says whether the next (older) one fits.
+/// Spend it newest first: `fits` says whether the next (older) one would, and
+/// `spend` takes its share once it is really sent.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestBudget {
     images: usize,
@@ -233,13 +234,13 @@ impl Default for RequestBudget {
 }
 
 impl RequestBudget {
-    pub fn admit(&mut self, image: &ImageRef) -> bool {
-        if self.images == 0 || image.bytes > self.bytes {
-            return false;
-        }
+    pub fn fits(&self, image: &ImageRef) -> bool {
+        self.images > 0 && image.bytes <= self.bytes
+    }
+
+    pub fn spend(&mut self, image: &ImageRef) {
         self.images -= 1;
         self.bytes -= image.bytes;
-        true
     }
 }
 
@@ -516,12 +517,24 @@ mod tests {
             ..ImageRef::describe("a.png", &png(1, 1)).unwrap()
         };
         let mut budget = RequestBudget::default();
-        assert!((0..MAX_REQUEST_IMAGES).all(|_| budget.admit(&image(1))));
-        assert!(!budget.admit(&image(1)), "the twenty-first");
+        let admit = |budget: &mut RequestBudget, image: &ImageRef| {
+            let fits = budget.fits(image);
+            if fits {
+                budget.spend(image);
+            }
+            fits
+        };
+        assert!((0..MAX_REQUEST_IMAGES).all(|_| admit(&mut budget, &image(1))));
+        assert!(!admit(&mut budget, &image(1)), "the twenty-first");
         let mut budget = RequestBudget::default();
-        assert!(budget.admit(&image(MAX_REQUEST_IMAGE_BYTES - 1)));
-        assert!(!budget.admit(&image(2)), "over the bytes");
-        assert!(budget.admit(&image(1)));
+        assert!(admit(&mut budget, &image(MAX_REQUEST_IMAGE_BYTES - 1)));
+        assert!(!admit(&mut budget, &image(2)), "over the bytes");
+        assert!(admit(&mut budget, &image(1)));
+        let budget = RequestBudget::default();
+        assert!(
+            budget.fits(&image(1)) && budget.fits(&image(1)),
+            "fits spends nothing"
+        );
         assert!(has_image_extension(Path::new("x/A.JPeG")));
         assert!(!has_image_extension(Path::new("x/a.txt")));
         assert!(read_image("a.png", &[], &b"text"[..]).is_err());
