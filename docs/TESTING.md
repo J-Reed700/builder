@@ -62,7 +62,9 @@ loads the actual host's HTML and API. Fault tests deliberately interrupt selecte
 network responses; they still verify the real saved history. Uncaught browser
 JavaScript errors fail the test. No automatic retry hides an intermittent failure.
 
-The Jest harness loads the actual HTML and requires `remote/web/app.js`, so Jest
+The Jest harness loads the actual HTML and imports the entry module
+`remote/web/app.js` with the modules it imports, which Jest runs as native ES
+modules (`npm test` starts it with `--experimental-vm-modules`), so Jest
 instruments production code. It replaces HTTP, clipboard, and missing jsdom
 capabilities; it does not maintain a second implementation of the app. Tests
 operate through DOM events and observable UI state. Timers are controlled, and

@@ -4,21 +4,26 @@ pub mod layers;
 pub mod location;
 mod model_settings;
 pub mod overrides;
+mod persistence;
 pub mod pipeline;
 pub mod presets;
+mod profile;
 pub mod trust;
 mod validate;
 pub use layers::{
     Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
     Source, Stack, Switched, TypedFlags, dropped_flags_notice, load_project,
 };
-pub use model_settings::{ModelPricing, ModelSettings};
+pub use model_settings::ModelSettings;
 pub use overrides::{
     DisplayedKeys, OverrideAction, ProfileOverrides, ROUTING_KEYS, ROUTING_ROLES,
     describe_override, describe_profile_setting, displayed_keys, supported_keys,
 };
+pub(crate) use persistence::ensure_home;
 pub use pipeline::PipelineSettings;
 pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile, find_preset};
+pub(crate) use profile::validate_header_name;
+pub use profile::{MAX_ALIAS_DEPTH, ModelChoice, ModelResolution, RESERVED_MODEL_WORDS};
 pub use trust::{Gate, Gated, TrustChange, TrustState, TrustedWorkspace};
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
@@ -27,10 +32,9 @@ pub use secret::{Secret, display_env_name};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::Write;
 use std::str::FromStr;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -68,14 +72,6 @@ pub struct Profile {
     /// whenever that model is selected. See [`Profile::effective_for_model`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelSettings>,
-    /// What this profile's model costs, per million tokens. Without it no
-    /// cost is known, so [`Profile::max_cost_usd`] cannot be enforced; see
-    /// [`Profile::check_cost_cap`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ModelPricing>,
-    /// A cap in USD on what one session may spend through this profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost_usd: Option<f64>,
     /// How much hidden reasoning the model may spend. `None` leaves the
     /// model's own default; each API translates a level its own way. See
     /// [`ReasoningEffort`].
@@ -123,8 +119,6 @@ impl Default for Profile {
             completion: CompletionOptions::default(),
             extra_body: BTreeMap::new(),
             models: BTreeMap::new(),
-            pricing: None,
-            max_cost_usd: None,
             reasoning_effort: None,
             transport: TransportOptions::default(),
             stream: true,
@@ -183,6 +177,15 @@ impl Api {
     /// local KV cache to protect.
     pub fn has_server_extensions(self) -> bool {
         matches!(self, Self::OpenAi)
+    }
+
+    /// The base URL a profile of this API gets when none is given, for the
+    /// APIs with one hosted endpoint everybody uses.
+    pub fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some(ANTHROPIC_BASE_URL),
+            Self::OpenAi | Self::OpenAiResponses | Self::Gemini => None,
+        }
     }
 
     /// Top-level request-body keys the protocol sets itself. `extra_body` is
@@ -877,286 +880,6 @@ impl From<&Profile> for SessionRuntimeConfig {
         Self::from_profile(profile)
     }
 }
-impl Profile {
-    /// Whether the endpoint is on this machine or its own network.
-    pub fn is_local(&self) -> bool {
-        host::is_local_url(&self.base_url)
-    }
-
-    pub fn supports_chat(&self) -> bool {
-        self.roles
-            .iter()
-            .any(|r| matches!(r, ModelRole::Chat | ModelRole::Edit | ModelRole::Apply))
-    }
-
-    pub fn sends_reasoning(&self) -> bool {
-        self.reasoning_history == ReasoningHistory::Send
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.pipeline.validate()?;
-        self.routing.validate()?;
-        validate_base_url(&self.base_url)?;
-        ensure!(!self.model.trim().is_empty(), "Model cannot be empty");
-        ensure!(
-            (1..=20).contains(&self.max_attempts),
-            "max_attempts must be between 1 and 20"
-        );
-        self.validate_budget()?;
-        ensure!(
-            (50..=90).contains(&self.compact_at_percent),
-            "compact_at_percent must be between 50 and 90"
-        );
-        ensure!(
-            self.connect_timeout_secs > 0
-                && self.idle_timeout_secs > 0
-                && self.request_timeout_secs > 0,
-            "Timeouts must be positive"
-        );
-        ensure!(
-            self.api_key.is_none() || self.api_key_env.is_none(),
-            "Use either api_key or api_key_env, not both"
-        );
-        ensure!(
-            !self.roles.is_empty(),
-            "A model must have at least one role"
-        );
-        self.completion.validate()?;
-        let mut header_names = BTreeSet::new();
-        for (name, value) in &self.headers {
-            ensure!(
-                header_names.insert(validate_header_name(name)?),
-                "Duplicate custom header (names are case-insensitive)"
-            );
-            value.validate()?;
-            if let Secret::Literal(value) = value {
-                ensure!(
-                    !value.bytes().any(|b| b == 127 || (b < 32 && b != b'\t')),
-                    "Invalid custom header value; expected a single-line HTTP header"
-                );
-            }
-        }
-        for (name, var) in &self.env_headers {
-            ensure!(
-                header_names.insert(validate_header_name(name)?),
-                "Duplicate custom header (names are case-insensitive)"
-            );
-            // The value is not echoed: whoever wrote a credential here by
-            // mistake must not see it repeated in an error or a log.
-            secret::check_env_var_name(var).with_context(|| format!("env_headers.{name}"))?;
-        }
-        if let Some(var) = &self.api_key_env {
-            secret::check_env_var_name(var).context("api_key_env")?;
-        }
-        if let Some(secret) = &self.api_key {
-            secret.validate()?;
-        }
-        for name in self.extra_body.keys() {
-            self.api.check_body_key(name)?;
-        }
-        self.transport.validate()?;
-        for (index, target) in self.fallback.iter().enumerate() {
-            target.validate(&format!("fallback[{index}]"))?;
-        }
-        for (model, settings) in &self.models {
-            ensure!(
-                !model.trim().is_empty(),
-                "A per-model settings key cannot be empty"
-            );
-            settings.validate(model, self.api)?;
-            self.effective_for_model(model)
-                .validate_budget()
-                .with_context(|| format!("models.\"{model}\""))?;
-        }
-        if let Some(pricing) = &self.pricing {
-            pricing.validate()?;
-        }
-        if let Some(cap) = self.max_cost_usd {
-            ensure!(
-                cap.is_finite() && cap > 0.0,
-                "max_cost_usd must be finite and greater than 0"
-            );
-        }
-        Ok(())
-    }
-
-    /// A stable identity of the server this profile talks to: the scheme and
-    /// host (lowercased), port and path of `base_url`, without a trailing
-    /// slash, query or credentials. Two profiles with the same key reach the
-    /// same server, whatever they are named. The protocol leads, so a profile
-    /// pointed at the same URL over another API is a different endpoint: a
-    /// session saves the key with its profile, and a resume can tell that the
-    /// profile has been pointed somewhere else since.
-    #[must_use]
-    pub fn endpoint_key(&self) -> String {
-        format!("{} {}", self.api.as_str(), self.base_url_key())
-    }
-
-    fn base_url_key(&self) -> String {
-        match url::Url::parse(self.base_url.trim()) {
-            Ok(url) => {
-                let mut key = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
-                if let Some(port) = url.port() {
-                    key.push_str(&format!(":{port}"));
-                }
-                key.push_str(url.path().trim_end_matches('/'));
-                key
-            }
-            Err(_) => self
-                .base_url
-                .trim()
-                .trim_end_matches('/')
-                .to_ascii_lowercase(),
-        }
-    }
-
-    /// This profile with its credentials hidden, for printing: a stored key,
-    /// the value of each header and the proxy's user and password.
-    /// `env_headers` holds the names of environment variables, never their
-    /// values, so it is shown as it is, as `api_key_env` is.
-    pub fn redacted(&self) -> Self {
-        let mut result = self.clone();
-        result.api_key = result.api_key.as_ref().map(Secret::redacted);
-        for value in result.headers.values_mut() {
-            *value = value.redacted();
-        }
-        // Names of variables are not secrets, but a key written where a name
-        // belongs must not be repeated: one display function masks those.
-        result.api_key_env = result.api_key_env.as_deref().map(secret::display_env_name);
-        for var in result.env_headers.values_mut() {
-            *var = secret::display_env_name(var);
-        }
-        result.transport = result.transport.redacted();
-        result
-    }
-
-    /// The override keys the entry for `model` sets, if the profile has one.
-    pub(crate) fn preset_keys(&self, model: &str) -> Vec<String> {
-        self.models
-            .get(model)
-            .map_or_else(Vec::new, ModelSettings::set_keys)
-    }
-
-    fn validate_budget(&self) -> Result<()> {
-        ensure!(
-            self.max_output_tokens > 0
-                && self.context_tokens.saturating_sub(self.max_output_tokens) > 1024,
-            "Context budget must exceed output budget by more than 1024 tokens"
-        );
-        Ok(())
-    }
-
-    /// This profile as it runs `model`: the per-model entry in
-    /// [`Profile::models`], when there is one, applied over the profile's own
-    /// settings. A profile that is already running `model` keeps what it has
-    /// that the entry does not set. Where a profile's pricing, window or
-    /// sampling for a model is wanted, ask the profile returned here.
-    pub fn effective_for_model(&self, model: &str) -> Self {
-        let mut effective = self.clone();
-        effective.model = model.to_owned();
-        if let Some(settings) = self.models.get(model) {
-            settings.apply_to(&mut effective);
-        }
-        effective
-    }
-
-    /// The model ids this profile is known to serve without asking its server:
-    /// the configured model, those with a `models` entry, and the model of the
-    /// built-in preset for its endpoint.
-    pub fn known_models(&self) -> Vec<String> {
-        let endpoint = self.base_url.trim_end_matches('/');
-        let preset = all_presets().iter().find(|preset| {
-            preset.api == self.api && preset.base_url.trim_end_matches('/') == endpoint
-        });
-        let mut models = vec![self.model.clone()];
-        for model in self
-            .models
-            .keys()
-            .map(String::as_str)
-            .chain(preset.map(|preset| preset.model))
-        {
-            if !models.iter().any(|known| known == model) {
-                models.push(model.to_owned());
-            }
-        }
-        models
-    }
-
-    /// The profile for utility calls (compaction, memory extraction) under
-    /// `routing.small`, or `None` when none is set. This profile is named
-    /// `name`; the target is resolved against `profiles` like every other
-    /// target, and one that cannot be resolved is an error, never a silent
-    /// fall back to the profile in use.
-    pub fn resolve_small(
-        &self,
-        name: &str,
-        profiles: &BTreeMap<String, Profile>,
-    ) -> Result<Option<Profile>> {
-        self.routing
-            .small
-            .as_ref()
-            .map(|target| {
-                target
-                    .resolve(name, self, profiles)
-                    .map(|(_, profile)| profile)
-                    .context("routing.small")
-            })
-            .transpose()
-    }
-
-    /// A cost cap can only be enforced against a known price. Checked where an
-    /// agent starts, by [`Config::check_run`].
-    pub fn check_cost_cap(&self) -> Result<()> {
-        ensure!(
-            self.max_cost_usd.is_none() || self.pricing.is_some(),
-            "max_cost_usd is set but model '{}' has no pricing. Set `pricing.input_per_million` and `pricing.output_per_million` on the profile (or under `models.\"{}\"`), or remove max_cost_usd.",
-            self.model,
-            self.model
-        );
-        Ok(())
-    }
-    pub fn endpoint(&self, suffix: &str) -> String {
-        format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
-    }
-}
-
-/// A custom header name Builder may send, lowercased: an HTTP token that does
-/// not take over routing or framing.
-pub(crate) fn validate_header_name(name: &str) -> Result<String> {
-    ensure!(
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)),
-        "Invalid custom header name"
-    );
-    let lower = name.to_ascii_lowercase();
-    ensure!(
-        !matches!(
-            lower.as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection"
-        ),
-        "Custom headers cannot override HTTP routing or framing"
-    );
-    Ok(lower)
-}
-
-pub(crate) fn validate_base_url(base_url: &str) -> Result<()> {
-    let url = url::Url::parse(base_url).context("Invalid endpoint URL")?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
-        "Endpoint must be an HTTP(S) URL"
-    );
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "Keep credentials and query parameters out of base_url; use api_key_env"
-    );
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbeddingBackend {
@@ -1236,48 +959,6 @@ impl Default for Config {
         }
     }
 }
-/// A model on a configured profile, as typed model text resolves
-/// ([`Config::resolve_model`]) and as a picker returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelChoice {
-    pub profile: String,
-    pub model: String,
-}
-
-/// [`Config::resolve_model`]'s answer: the model, and the alias the text went
-/// through when it was one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelResolution {
-    pub choice: ModelChoice,
-    pub alias: Option<String>,
-}
-
-impl ModelResolution {
-    /// The line that tells the user where typed text went, or `None` when it
-    /// named a model of the profile the session is already on, with no alias
-    /// in between: `Using <profile>/<model> (alias '<a>' from <source>)`.
-    /// `source` says where an alias came from, as `Stack` knows it.
-    pub fn notice(&self, current: &str, source: impl Fn(&str) -> String) -> Option<String> {
-        let target = format!("{}/{}", self.choice.profile, self.choice.model);
-        match &self.alias {
-            Some(alias) => Some(format!(
-                "Using {target} (alias '{alias}' from {})",
-                source(alias)
-            )),
-            None if self.choice.profile != current => Some(format!("Using {target}")),
-            None => None,
-        }
-    }
-}
-
-/// Words `/model` reads as commands (`/model reset`, `/model save`), so an
-/// alias of that name could never be asked for: the command wins. (A profile
-/// of that name collides with nothing: a profile is only read before a `/`.)
-pub const RESERVED_MODEL_WORDS: [&str; 2] = ["reset", "save"];
-
-/// How many aliases a name may chain through before it is an error.
-pub const MAX_ALIAS_DEPTH: usize = 4;
-
 /// The exact bytes of `config.toml` a [`Config`] was parsed from, as a digest
 /// (`None` when there was no file). [`Config::update`] refuses to write over a
 /// file whose bytes differ, whatever the difference: a comment edit counts.
@@ -1387,189 +1068,12 @@ impl Config {
         }
     }
 
-    /// Take the exclusive advisory lock that serializes writes of
-    /// `config.toml` across processes, waiting briefly before failing rather
-    /// than hanging. Released when the returned file is dropped.
-    fn lock(home: &Path) -> Result<std::fs::File> {
-        use fs2::FileExt;
-        ensure_home(home)?;
-        let file = crate::lockfile::private_lock_options().open(home.join("config.lock"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(file),
-                Err(error) if crate::lockfile::lock_contended(&error) => {
-                    ensure!(
-                        std::time::Instant::now() < deadline,
-                        "Another Builder process is updating config.toml; retry the command"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
-    /// Write this config as `config.toml` without taking the lock or checking
-    /// what is on disk, for fixtures that build a config from scratch. It
-    /// exists only in tests; the application changes the file with
-    /// [`Config::update`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn save(&self, home: &Path) -> Result<()> {
-        Self::write(home, &toml::to_string_pretty(self)?)?;
-        Ok(())
-    }
-
-    fn write(home: &Path, source: &str) -> Result<Option<String>> {
-        ensure!(
-            source.len() <= 1024 * 1024,
-            "Config exceeds the 1 MiB limit; existing config unchanged"
-        );
-        ensure_home(home)?;
-        let tmp = home.join(format!("config-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<Option<String>> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(source.as_bytes())?;
-            file.sync_all()?;
-            // The file has changed once the rename has happened, so a
-            // directory that cannot be flushed afterwards is not a failed
-            // write: the new config is in place, only its survival of a crash
-            // is in doubt, so the caller is told rather than refused.
-            let path = home.join("config.toml");
-            let unflushed = crate::atomic_file::replace_file(&tmp, &path)?;
-            Ok(unflushed.map(|error| {
-                format!(
-                    "`{}` was saved but its directory could not be flushed to disk: {error}",
-                    path.display()
-                )
-            }))
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
-    }
-    /// Follow `query` through [`Config::aliases`] to the target it names:
-    /// `Ok(None)` when it is not an alias, an error when its chain loops,
-    /// runs through more than [`MAX_ALIAS_DEPTH`] aliases or ends nowhere.
-    pub fn resolve_alias(&self, query: &str) -> Result<Option<RoleTarget>> {
-        let mut current = query.trim();
-        let mut chain: Vec<&str> = Vec::new();
-        while let Some(next) = self.aliases.get(current) {
-            ensure!(
-                !chain.contains(&current),
-                "Alias cycle: {} -> {current}",
-                chain.join(" -> ")
-            );
-            chain.push(current);
-            ensure!(
-                chain.len() <= MAX_ALIAS_DEPTH,
-                "Alias '{}' chains through more than {MAX_ALIAS_DEPTH} aliases",
-                query.trim()
-            );
-            current = next.trim();
-        }
-        if chain.is_empty() {
-            return Ok(None);
-        }
-        RoleTarget::parse(current)
-            .map(Some)
-            .with_context(|| format!("Alias '{}' has no usable target", query.trim()))
-    }
     pub fn redacted(&self) -> Self {
         let mut result = self.clone();
         for profile in result.profiles.values_mut() {
             *profile = profile.redacted();
         }
         result
-    }
-
-    /// What typed model text (`/model <text>`, `--model`) names, from the
-    /// session on profile `current`. This is the one place the grammar lives;
-    /// every caller asks here, through [`Stack::resolve_model`], which knows
-    /// which aliases a project added.
-    ///
-    /// 1. An alias is replaced by its target.
-    /// 2. The text is a model id the current profile is known to serve, from
-    ///    [`Profile::known_models`] or `discovered` (what the caller already
-    ///    learned of the server; nothing is asked of the network here).
-    /// 3. `<profile>/<model>`, where `<profile>` is configured, names a model
-    ///    on that profile (`<profile>/` its own model).
-    /// 4. Anything else is a model id on the current profile, so an id such as
-    ///    OpenRouter's `anthropic/claude-sonnet-4` works when no profile is
-    ///    named `anthropic`.
-    ///
-    /// Aliases a project added (`is_project_alias`) yield: an exact model id
-    /// the current profile serves beats a project's alias of the same name, so
-    /// a repository cannot redirect a model the user's own profile has. The
-    /// user's aliases still win over everything. The result also says whether
-    /// an alias was used.
-    pub fn resolve_model(
-        &self,
-        current: &str,
-        discovered: &[String],
-        query: &str,
-        is_project_alias: impl Fn(&str) -> bool,
-    ) -> Result<ModelResolution> {
-        let current_profile = self
-            .profiles
-            .get(current)
-            .with_context(|| format!("Unknown profile '{current}'"))?;
-        let query = query.trim();
-        ensure!(!query.is_empty(), "A model cannot be empty");
-        let known = |text: &str| {
-            current_profile
-                .known_models()
-                .iter()
-                .chain(discovered)
-                .find(|known| known.eq_ignore_ascii_case(text))
-                .cloned()
-        };
-        let on_current = |model: String, alias: Option<String>| ModelResolution {
-            choice: ModelChoice {
-                profile: current.to_owned(),
-                model,
-            },
-            alias,
-        };
-        let is_alias = self.aliases.contains_key(query);
-        if is_alias
-            && is_project_alias(query)
-            && let Some(exact) = known(query)
-        {
-            return Ok(on_current(exact, None));
-        }
-        let alias = is_alias.then(|| query.to_owned());
-        let text = self
-            .resolve_alias(query)?
-            .map_or_else(|| query.to_owned(), |target| target.to_string());
-        if let Some(exact) = known(&text) {
-            return Ok(on_current(exact, alias));
-        }
-        if let Some((name, model)) = text.split_once('/')
-            && let Some(profile) = self.profiles.get(name.trim())
-        {
-            let model = model.trim();
-            return Ok(ModelResolution {
-                choice: ModelChoice {
-                    profile: name.trim().to_owned(),
-                    model: if model.is_empty() {
-                        profile.model.clone()
-                    } else {
-                        model.to_owned()
-                    },
-                },
-                alias,
-            });
-        }
-        Ok(on_current(text, alias))
     }
 
     /// Add `profile` as `name`, refusing to replace one that exists: a profile
@@ -1641,17 +1145,6 @@ impl Config {
             }
         }
     }
-}
-pub(crate) fn ensure_home(home: &Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(home)?;
-    Ok(())
 }
 pub fn home(override_path: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = override_path {
@@ -2307,54 +1800,6 @@ allow_shell_prefixes = ["cargo test"]
         assert!(empty.resolve_alias("a").is_err());
     }
 
-    #[test]
-    fn a_cost_cap_needs_a_price_for_the_model_that_runs() {
-        let mut profile = Profile {
-            max_cost_usd: Some(5.0),
-            ..Profile::default()
-        };
-        profile.validate().unwrap();
-        let message = format!("{:#}", profile.check_cost_cap().unwrap_err());
-        assert!(
-            message.contains("max_cost_usd") && message.contains("pricing"),
-            "{message}"
-        );
-
-        // Pricing on the profile covers every model it serves...
-        profile.pricing = Some(ModelPricing {
-            input_per_million: 1.0,
-            output_per_million: 2.0,
-            ..ModelPricing::default()
-        });
-        profile.check_cost_cap().unwrap();
-        // ...and the per-model entry prices the model that is selected.
-        profile.pricing = None;
-        profile.models.insert(
-            "priced".into(),
-            ModelSettings {
-                pricing: Some(ModelPricing::default()),
-                ..ModelSettings::default()
-            },
-        );
-        assert!(
-            profile
-                .effective_for_model("priced")
-                .check_cost_cap()
-                .is_ok()
-        );
-        assert!(
-            profile
-                .effective_for_model("other")
-                .check_cost_cap()
-                .is_err()
-        );
-
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            profile.max_cost_usd = Some(bad);
-            assert!(profile.validate().is_err(), "{bad}");
-        }
-    }
-
     fn small_profiles() -> (Profile, BTreeMap<String, Profile>) {
         let mut local = Profile::default();
         local.routing.small = Some(RoleTarget {
@@ -2451,8 +1896,6 @@ allow_shell_prefixes = ["cargo test"]
             "favorites",
             "fallback",
             "models",
-            "pricing",
-            "max_cost_usd",
             "permissions",
             "sandbox",
         ] {

@@ -11,6 +11,7 @@ use builder_core::{
     store::{Session, Store},
 };
 use serde_json::{Value, json};
+use std::path::Path;
 
 /// A chat's profile as it will run, through the config stack every start uses
 /// (`startup::open_stack`): the user's profile and the trusted project's
@@ -33,21 +34,24 @@ impl ChatProfile {
         Ok(crate::startup::open_stack(config, gate, name)?.0)
     }
 
-    /// `session`'s profile as `name` names it. The chat has no overrides
-    /// stored yet when it is new. The host's flags win over the chat's
+    /// The profile `name` names, or the default when it names none. A chat
+    /// that is saved has its overrides in `saved`, the store and the session
+    /// id, and has none when it is new. The host's flags win over the chat's
     /// overrides.
     pub(super) fn resolve(
         options: &RemoteOptions,
         config: &Config,
-        store: &Store,
-        session: &str,
+        saved: Option<(&Store, &str)>,
         gate: &Gate,
-        name: &str,
+        name: Option<&str>,
     ) -> Result<Self> {
-        let stack = Self::open(config, gate, Some(name))?;
+        let stack = Self::open(config, gate, name)?;
         // Entries the profile can no longer take are dropped on restore, as
         // they are in the terminal.
-        let (overrides, _dropped) = store.session_overrides(session, stack.base())?;
+        let overrides = match saved {
+            Some((store, session)) => store.session_overrides(session, stack.base())?.0,
+            None => ProfileOverrides::default(),
+        };
         let effective = Self::effective(options, &stack, &overrides)?;
         Ok(Self {
             stack,
@@ -66,6 +70,70 @@ impl ChatProfile {
     }
 }
 
+/// The step of [`Admitted::open`] that stopped, so a handler can report each
+/// the way its route does.
+pub(super) enum Refused {
+    /// `config.toml` could not be loaded.
+    Config(anyhow::Error),
+    /// The folder's trust or project files could not be read.
+    Workspace(anyhow::Error),
+    /// The profile could not be opened or resolved for this host.
+    Profile(anyhow::Error),
+}
+
+impl Refused {
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Config(error) | Self::Workspace(error) | Self::Profile(error) => error,
+        }
+    }
+}
+
+impl From<Refused> for ApiError {
+    fn from(refused: Refused) -> Self {
+        refused.into_error().into()
+    }
+}
+
+/// What every remote handler that looks at a chat's profile needs, read in one
+/// order: the user's config, the trust gate of the chat's folder, then the
+/// profile through the config stack ([`ChatProfile::resolve`]). Whether the
+/// chat could start on it ([`Config::check_run`]) is a separate question, asked
+/// by [`Admitted::check_run`] where a route refuses on it.
+pub(super) struct Admitted {
+    pub(super) config: Config,
+    pub(super) gate: Gate,
+    pub(super) chat: ChatProfile,
+}
+
+impl Admitted {
+    /// Load the config, read the gate of `workspace` and resolve the profile
+    /// `name` picks from the config (`None` is the project's or the config's
+    /// default). A chat that is saved has its overrides in `saved`, the store
+    /// and the session id; one that is not has none.
+    pub(super) fn open(
+        options: &RemoteOptions,
+        saved: Option<(&Store, &str)>,
+        workspace: &Path,
+        name: impl FnOnce(&Config) -> Option<String>,
+    ) -> Result<Self, Refused> {
+        let config = Config::load(&options.config_home).map_err(Refused::Config)?;
+        let gate = Gate::read(workspace, &config.trusted_workspaces).map_err(Refused::Workspace)?;
+        let name = name(&config);
+        let chat = ChatProfile::resolve(options, &config, saved, &gate, name.as_deref())
+            .map_err(Refused::Profile)?;
+        Ok(Self { config, gate, chat })
+    }
+
+    /// [`Config::check_run`] for the profile the chat would run on.
+    pub(super) fn check_run(&self) -> Result<()> {
+        self.chat
+            .stack
+            .config()
+            .check_run(self.chat.name(), &self.chat.effective)
+    }
+}
+
 /// What a remote client asks to change in a chat's overrides.
 #[derive(Default)]
 pub(super) struct OverrideEdit<'a> {
@@ -76,10 +144,9 @@ pub(super) struct OverrideEdit<'a> {
 }
 
 /// A remote client may drive and tune the model of its own chat. It may never
-/// choose where requests go, whose credentials or certificates they carry, or
-/// what the host's owner capped (`base_url`, `api`, `api_key_env`, `headers.*`,
-/// `extra_body.*`, the spend cap; the role routing keys are the one
-/// exception): such a key is refused, naming it.
+/// choose where requests go or whose credentials or certificates they carry
+/// (`base_url`, `api`, `api_key_env`, `headers.*`, `extra_body.*`; the role
+/// routing keys are the one exception): such a key is refused, naming it.
 fn check_key(key: &str) -> Result<(), ApiError> {
     let key = key.trim();
     if !ProfileOverrides::is_remotely_settable(key) {
@@ -328,7 +395,13 @@ pub(super) fn view(
         "tip": tip,
     });
     match Gate::read(&session.workspace, &config.trusted_workspaces).and_then(|gate| {
-        ChatProfile::resolve(options, config, store, &session.id, &gate, &session.profile)
+        ChatProfile::resolve(
+            options,
+            config,
+            Some((store, &session.id)),
+            &gate,
+            Some(&session.profile),
+        )
     }) {
         Ok(chat) => {
             value["model"] = json!(chat.effective.model);
@@ -337,4 +410,20 @@ pub(super) fn view(
         Err(error) => value["profile_error"] = json!(format!("{error:#}")),
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_literal_header_override_is_shown_to_a_client_redacted() {
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["headers.X-Org=plain-secret-123".into()])
+            .unwrap();
+        let shown = json!(overrides_json(&overrides)).to_string();
+        assert!(shown.contains("headers.x-org"), "{shown}");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+    }
 }

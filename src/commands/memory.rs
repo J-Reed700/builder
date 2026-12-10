@@ -8,7 +8,7 @@ use builder::{
     ui::{self, memory as memory_ui, panel},
 };
 use builder_core::{
-    config::{self, Config, ConfigBaseline},
+    config::{self, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs},
     store::Store,
 };
 use builder_tools::Workspace;
@@ -230,11 +230,12 @@ pub(crate) async fn run(
             let saved = store.resolve(session)?;
             let _guard = store.lock(&saved.id)?;
             let workspace = Workspace::read_only(Path::new(&saved.workspace))?;
-            let (name, profile) =
-                config.profile(cli.profile.as_deref().or(Some(&saved.profile)))?;
-            let profile = profile
-                .resolve_small(&name, &config.profiles)?
-                .unwrap_or(profile);
+            let gate = config::Gate::read(workspace.root(), &config.trusted_workspaces)?;
+            let profile = extraction_profile(
+                config,
+                &gate,
+                cli.profile.as_deref().or(Some(&saved.profile)),
+            )?;
             let provider = MemoryRuntime::extraction_provider(&profile)?;
             let runtime = MemoryRuntime::from_config(config)?.context("Enable memory first")?;
             let extracted = runtime
@@ -268,6 +269,25 @@ pub(crate) async fn run(
         },
     };
     output.print(json)
+}
+
+/// The profile `memory refresh` extracts with, derived as a running session
+/// derives it, so [`Config::check_run`] applies:
+/// `memory.extraction_profile`, else `routing.small`, else the profile `requested`
+/// names.
+fn extraction_profile(
+    config: &Config,
+    gate: &config::Gate,
+    requested: Option<&str>,
+) -> Result<Profile> {
+    let (stack, running) =
+        builder::startup::start_profile(config, gate, requested, &ProfileOverrides::default())?;
+    let inputs = SessionInputs::default();
+    let target = match stack.extraction_target(config, &inputs)? {
+        Some(profile) => Some(profile),
+        None => stack.utility_target(config, &running.profile, &inputs)?,
+    };
+    Ok(target.unwrap_or(running.profile))
 }
 
 pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Result<()> {
@@ -380,5 +400,38 @@ mod tests {
         home.repl("search v").await.unwrap();
         home.repl("status").await.unwrap();
         home.repl("consolidate").await.unwrap();
+    }
+
+    #[test]
+    fn refresh_extracts_with_the_extraction_profile_else_the_small_one_else_the_chat_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let profile = |model: &str| Profile {
+            base_url: format!("https://{model}.example.test/v1"),
+            model: model.into(),
+            ..Profile::default()
+        };
+        config
+            .profiles
+            .insert("cheap".into(), profile("cheap-model"));
+        config.profiles.insert("tiny".into(), profile("tiny-model"));
+        let default = config.default_profile.clone();
+        let gate = config::Gate::read(dir.path(), &config.trusted_workspaces).unwrap();
+        let model = |config: &Config| extraction_profile(config, &gate, None).unwrap().model;
+
+        // Neither is set: the chat's own profile.
+        assert_eq!(model(&config), Profile::default().model);
+
+        // `routing.small` is the next choice...
+        config.profiles.get_mut(&default).unwrap().routing.small =
+            Some(builder_core::config::RoleTarget {
+                profile: Some("tiny".into()),
+                model: None,
+            });
+        assert_eq!(model(&config), "tiny-model");
+
+        // ...and `memory.extraction_profile` beats it.
+        config.memory.extraction_profile = Some("cheap".into());
+        assert_eq!(model(&config), "cheap-model");
     }
 }

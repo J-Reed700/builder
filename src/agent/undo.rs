@@ -498,7 +498,7 @@ mod tests {
                 .map(|(n, name)| {
                     let mut data = png.clone();
                     data.push(n as u8);
-                    store.put_image(name, &data).unwrap()
+                    builder_core::image::ImageRef::attach(name, &data).unwrap()
                 })
                 .collect();
             store
@@ -538,7 +538,7 @@ mod tests {
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
-        let picture = store.put_image("gone.png", &png).unwrap();
+        let picture = builder_core::image::ImageRef::attach("gone.png", &png).unwrap();
         store
             .append(
                 &session,
@@ -580,15 +580,18 @@ mod tests {
                 end_line: None,
             })
             .unwrap();
-        workspace
-            .execute(&Action::EditFile {
-                path: "existing.txt".into(),
-                old: "v0".into(),
-                new: "v1".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::EditFile {
+                    path: "existing.txt".into(),
+                    old: "v0".into(),
+                    new: "v1".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             assert!(
                 store
                     .record_turn_file_checkpoint(&TurnFileCheckpointInput {
@@ -604,15 +607,18 @@ mod tests {
             );
         }
         // Second edit to same file in Turn 1 must keep earliest pre-turn state (v0).
-        workspace
-            .execute(&Action::EditFile {
-                path: "existing.txt".into(),
-                old: "v1".into(),
-                new: "v2".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::EditFile {
+                    path: "existing.txt".into(),
+                    old: "v1".into(),
+                    new: "v2".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             assert!(
                 !store
                     .record_turn_file_checkpoint(&TurnFileCheckpointInput {
@@ -628,14 +634,17 @@ mod tests {
                 "second edit in same turn must not overwrite earliest checkpoint"
             );
         }
-        workspace
-            .execute(&Action::WriteFile {
-                path: "nested/new_a.txt".into(),
-                content: "created in turn 1\n".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::WriteFile {
+                    path: "nested/new_a.txt".into(),
+                    content: "created in turn 1\n".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             assert!(!rec.existed);
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
@@ -658,23 +667,24 @@ mod tests {
             .append(&session, &Message::text(Role::User, "turn 2"))
             .unwrap();
         let turn2 = store.latest_user_seq(&session).unwrap();
-        workspace
-            .execute(&Action::EditFile {
+        let mut mutations = Vec::new();
+        for edit in [
+            Action::EditFile {
                 path: "existing.txt".into(),
                 old: "v2".into(),
                 new: "v3".into(),
-            })
-            .await
-            .unwrap();
-        workspace
-            .execute(&Action::EditFile {
+            },
+            Action::EditFile {
                 path: "nested/new_a.txt".into(),
                 old: "created in turn 1".into(),
                 new: "edited in turn 2".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+            },
+        ] {
+            let recorded = workspace.execute_recorded(&edit, None).await;
+            recorded.result.unwrap();
+            mutations.extend(recorded.mutations);
+        }
+        for rec in mutations {
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
                     session_id: &session,
@@ -749,15 +759,18 @@ mod tests {
                 end_line: None,
             })
             .unwrap();
-        workspace
-            .execute(&Action::EditFile {
-                path: "app.txt".into(),
-                old: "before".into(),
-                new: "after".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::EditFile {
+                    path: "app.txt".into(),
+                    old: "before".into(),
+                    new: "after".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
                     session_id: &session,
@@ -842,15 +855,18 @@ mod tests {
                 end_line: None,
             })
             .unwrap();
-        workspace
-            .execute(&Action::EditFile {
-                path: path.into(),
-                old: old.into(),
-                new: new.into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::EditFile {
+                    path: path.into(),
+                    old: old.into(),
+                    new: new.into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
                     session_id: session,
@@ -876,14 +892,17 @@ mod tests {
             .append(&session, &Message::text(Role::User, "make"))
             .unwrap();
         let turn = store.latest_user_seq(&session).unwrap();
-        workspace
-            .execute(&Action::WriteFile {
-                path: "made.txt".into(),
-                content: "from builder\n".into(),
-            })
-            .await
-            .unwrap();
-        for rec in workspace.take_mutations() {
+        let recorded = workspace
+            .execute_recorded(
+                &Action::WriteFile {
+                    path: "made.txt".into(),
+                    content: "from builder\n".into(),
+                },
+                None,
+            )
+            .await;
+        recorded.result.unwrap();
+        for rec in recorded.mutations {
             store
                 .record_turn_file_checkpoint(&TurnFileCheckpointInput {
                     session_id: &session,

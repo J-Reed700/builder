@@ -4,14 +4,20 @@
 //! by a single declarative [`FIELD_SPECS`] descriptor table, supports explicit
 //! `unset` semantics so server defaults override pinned config values, and
 //! delegates field validation directly to [`Profile::validate`].
-use super::{
-    Api, PipelineSettings, Profile, ReasoningEffort, ReasoningHistory, RoleTarget, Secret,
-    validate_header_name,
+use super::{Api, Profile, ReasoningEffort, ReasoningHistory, RoleTarget, Secret};
+mod apply;
+mod describe;
+mod fields;
+
+pub use describe::{
+    DisplayedKeys, describe_override, describe_profile_setting, displayed_keys, supported_keys,
 };
-use anyhow::{Context, Result, bail, ensure};
+use fields::{FIELD_SPECS, Group, Header, Scope, canonicalize_key, find_spec};
+
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use std::{collections::BTreeMap, str::FromStr, sync::OnceLock};
+use std::collections::BTreeMap;
 
 /// Tri-state patch for an optional or clearable [`Profile`] field.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,7 +32,7 @@ pub enum FieldPatch<T> {
 ///
 /// Values are parsed and validated once on entry; [`Self::apply_to`] assigns
 /// typed fields directly onto a cloned [`Profile`] without string re-parsing.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ProfilePatch {
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -44,7 +50,6 @@ pub struct ProfilePatch {
     pub request_timeout_secs: Option<u64>,
     pub reasoning_history: Option<ReasoningHistory>,
     pub reasoning_effort: Option<FieldPatch<ReasoningEffort>>,
-    pub max_cost_usd: Option<FieldPatch<f64>>,
     pub api_key_env: Option<FieldPatch<String>>,
     pub routing_planner: Option<FieldPatch<RoleTarget>>,
     pub routing_implementer: Option<FieldPatch<RoleTarget>>,
@@ -104,9 +109,6 @@ struct WireOverrides {
 
 impl Serialize for ProfileOverrides {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        // The one place session overrides leave the process: never in plain text.
-        self.ensure_storable()
-            .map_err(<S::Error as serde::ser::Error>::custom)?;
         WireOverrides {
             entries: self.patch.to_entries(),
         }
@@ -122,499 +124,17 @@ pub(super) enum OverrideLayer {
     Cli,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Group {
-    Scalar,
-    /// `routing.*`: where the macro phases and utility calls go.
-    Routing,
-    CompletionNumeric,
-    CompletionStop,
-}
-
-impl Group {
-    /// The sampling parameters, which `completion=auto` and the displayed
-    /// "Sampling" section address together.
-    fn is_sampling(self) -> bool {
-        matches!(self, Self::CompletionNumeric | Self::CompletionStop)
-    }
-}
-
-/// What an override describes, which decides where it may be applied beyond
-/// the profile it was given for, and whether a remote client may set it. Every
-/// [`FieldSpec`] declares one, so a new key has to be placed deliberately.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    /// Where requests go, whose credentials they carry, or what the host's
-    /// owner capped: the endpoint and wire protocol, the credential variable,
-    /// custom headers and body fields, transport and certificate settings,
-    /// routing to other profiles, and the spend cap. Applied to another
-    /// profile it would send that profile's requests to the wrong server with
-    /// the wrong credentials. A remote client never sets these.
-    Destination,
-    /// Tuned for one model: the model, its window and output budget, the
-    /// capabilities of its server, sampling and reasoning. Applied to another
-    /// profile it would reach it with settings the model never saw. Harmless
-    /// to change for one chat on its own profile.
-    Model,
-    /// How the host drives any model: streaming, tools, compaction, timeouts
-    /// and retries. Safe for every profile.
-    Host,
-}
-
-/// The two kinds of custom request header an override sets: a value (a
-/// [`Secret`], possibly an environment reference) or the name of the
-/// environment variable that holds it. Their keys share one name space, as
-/// the headers of a profile do.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Header {
-    Value,
-    Env,
-}
-
-impl Header {
-    const ALL: [Self; 2] = [Self::Value, Self::Env];
-
-    /// `headers` or `env_headers`, the table name in `config.toml`.
-    fn table(self) -> &'static str {
-        match self {
-            Self::Value => "headers",
-            Self::Env => "env_headers",
-        }
-    }
-
-    /// The kind and lowercased name a canonical key such as `headers.x-org`
-    /// addresses.
-    fn of_key(key: &str) -> Option<(Self, &str)> {
-        let (table, name) = key.split_once('.')?;
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.table() == table)
-            .map(|kind| (kind, name))
-    }
-
-    fn other(self) -> Self {
-        match self {
-            Self::Value => Self::Env,
-            Self::Env => Self::Value,
-        }
-    }
-}
-
-struct FieldSpec {
-    key: &'static str,
-    alias: Option<&'static str>,
-    description: &'static str,
-    scope: Scope,
-    group: Group,
-    parse_into: fn(&mut ProfilePatch, &str) -> Result<OverrideAction>,
-    unset: Option<fn(&mut ProfilePatch)>,
-    reset: fn(&mut ProfilePatch) -> bool,
-    apply: fn(&ProfilePatch, &mut Profile),
-    describe: fn(&Profile) -> String,
-    format_patch: fn(&ProfilePatch) -> Option<OverrideAction>,
-    merge: fn(&mut ProfilePatch, &ProfilePatch),
-}
-
-macro_rules! scalar_spec {
-    ($key:literal, $scope:ident, $desc:literal, $f:ident, $parse:expr) => {
-        scalar_spec!($key, $scope, $desc, $f, $parse, ToString::to_string)
-    };
-    ($key:literal, $scope:ident, $desc:literal, $f:ident, $parse:expr, $fmt:expr) => {
-        FieldSpec {
-            key: $key,
-            alias: None,
-            description: $desc,
-            scope: Scope::$scope,
-            group: Group::Scalar,
-            parse_into: |patch, raw| {
-                let val = ($parse)($key, raw)?;
-                validate_field($key, |p| p.$f = val.clone())?;
-                let text = ($fmt)(&val);
-                patch.$f = Some(val);
-                Ok(OverrideAction::Set(text))
-            },
-            unset: None,
-            reset: |patch| patch.$f.take().is_some(),
-            apply: |patch, p| {
-                if let Some(v) = &patch.$f {
-                    p.$f = v.clone();
-                }
-            },
-            describe: |p| ($fmt)(&p.$f),
-            format_patch: |patch| patch.$f.as_ref().map(|v| OverrideAction::Set(($fmt)(v))),
-            merge: |dst, src| {
-                if let Some(v) = &src.$f {
-                    dst.$f = Some(v.clone());
-                }
-            },
-        }
-    };
-}
-
-macro_rules! completion_spec {
-    ($key:literal, $alias:literal, $scope:ident, $desc:literal, $f:ident, $parse:expr) => {
-        FieldSpec {
-            key: $key,
-            alias: Some($alias),
-            description: $desc,
-            scope: Scope::$scope,
-            group: Group::CompletionNumeric,
-            parse_into: |patch, raw| {
-                if is_clear_sampling_token(raw) {
-                    patch.$f = Some(FieldPatch::Unset);
-                    return Ok(OverrideAction::Unset);
-                }
-                let val = ($parse)($key, raw)?;
-                validate_field($key, |p| p.completion.$f = Some(val))?;
-                patch.$f = Some(FieldPatch::Set(val));
-                Ok(OverrideAction::Set(val.to_string()))
-            },
-            unset: Some(|patch| patch.$f = Some(FieldPatch::Unset)),
-            reset: |patch| patch.$f.take().is_some(),
-            apply: |patch, p| match &patch.$f {
-                Some(FieldPatch::Set(v)) => p.completion.$f = Some(*v),
-                Some(FieldPatch::Unset) => p.completion.$f = None,
-                None => {}
-            },
-            describe: |p| {
-                p.completion
-                    .$f
-                    .map_or_else(|| "unset (server default)".into(), |v| v.to_string())
-            },
-            format_patch: |patch| match &patch.$f {
-                Some(FieldPatch::Set(v)) => Some(OverrideAction::Set(v.to_string())),
-                Some(FieldPatch::Unset) => Some(OverrideAction::Unset),
-                None => None,
-            },
-            merge: |dst, src| {
-                if let Some(v) = &src.$f {
-                    dst.$f = Some(v.clone());
-                }
-            },
-        }
-    };
-}
-
-macro_rules! opt_field_spec {
-    (
-        $key:literal, $scope:ident, $group:ident, $desc:literal, $f:ident,
-        parse: $parse:expr, format: $fmt:expr, clears: $is_unset:expr,
-        read: $read:expr, write: $write:expr
-    ) => {
-        FieldSpec {
-            key: $key,
-            alias: None,
-            description: $desc,
-            scope: Scope::$scope,
-            group: Group::$group,
-            parse_into: |patch, raw| {
-                if ($is_unset)(raw) {
-                    patch.$f = Some(FieldPatch::Unset);
-                    return Ok(OverrideAction::Unset);
-                }
-                let val = ($parse)($key, raw)?;
-                let write: fn(&mut Profile, Option<_>) = $write;
-                validate_field($key, |p| write(p, Some(val.clone())))?;
-                let text: String = ($fmt)(&val);
-                patch.$f = Some(FieldPatch::Set(val));
-                Ok(OverrideAction::Set(text))
-            },
-            unset: Some(|patch| patch.$f = Some(FieldPatch::Unset)),
-            reset: |patch| patch.$f.take().is_some(),
-            apply: |patch, p| {
-                let write: fn(&mut Profile, Option<_>) = $write;
-                match &patch.$f {
-                    Some(FieldPatch::Set(v)) => write(p, Some(v.clone())),
-                    Some(FieldPatch::Unset) => write(p, None),
-                    None => {}
-                }
-            },
-            describe: |p| {
-                let read: fn(&Profile) -> Option<_> = $read;
-                read(p).map_or_else(|| "unset".into(), |v| ($fmt)(&v))
-            },
-            format_patch: |patch| match &patch.$f {
-                Some(FieldPatch::Set(v)) => Some(OverrideAction::Set(($fmt)(v))),
-                Some(FieldPatch::Unset) => Some(OverrideAction::Unset),
-                None => None,
-            },
-            merge: |dst, src| {
-                if let Some(v) = &src.$f {
-                    dst.$f = Some(v.clone());
-                }
-            },
-        }
-    };
-}
-
-#[rustfmt::skip]
-const FIELD_SPECS: &[FieldSpec] = &[
-    scalar_spec!("model", Model, "Model identifier or alias for requests", model, parse_required_string),
-    scalar_spec!("base_url", Destination, "Endpoint base HTTP(S) URL", base_url, parse_required_string),
-    scalar_spec!("api", Destination, "Wire protocol: openai, openai-responses, anthropic or gemini", api, parse_api, format_api),
-    scalar_spec!("stream", Host, "Stream responses via SSE (true or false)", stream, parse_bool),
-    scalar_spec!("stream_usage", Model, "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
-    scalar_spec!("tools", Host, "Send workspace tool schemas (true or false)", tools, parse_bool),
-    scalar_spec!("context_tokens", Model, "Per-request context window token limit", context_tokens, parse_int::<usize>),
-    scalar_spec!("max_output_tokens", Model, "Reserved output token budget", max_output_tokens, parse_int::<usize>),
-    scalar_spec!("auto_compact", Host, "Automatically compact history near threshold (true or false)", auto_compact, parse_bool),
-    scalar_spec!("compact_at_percent", Host, "Auto-compaction trigger threshold (50..=90)", compact_at_percent, parse_int::<u8>),
-    scalar_spec!("max_attempts", Host, "Maximum request attempts on transient errors (1..=20)", max_attempts, parse_int::<u32>),
-    scalar_spec!("connect_timeout_secs", Host, "HTTP connect timeout in seconds", connect_timeout_secs, parse_int::<u64>),
-    scalar_spec!("idle_timeout_secs", Host, "HTTP stream/read idle timeout in seconds", idle_timeout_secs, parse_int::<u64>),
-    scalar_spec!("request_timeout_secs", Host, "Total HTTP request timeout in seconds", request_timeout_secs, parse_int::<u64>),
-    scalar_spec!("reasoning_history", Model, "Include prior assistant reasoning in prompts: send or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
-    opt_field_spec!("reasoning_effort", Model, Scalar, "Reasoning effort: none, minimal, low, medium, high, xhigh or max (or unset for the model's default); /effort shows what a level sends", reasoning_effort,
-        parse: parse_reasoning_effort, format: ReasoningEffort::to_string, clears: is_unset_or_auto,
-        read: |p| p.reasoning_effort, write: |p, v| p.reasoning_effort = v),
-    opt_field_spec!("max_cost_usd", Destination, Scalar, "Spend cap in USD for the session (> 0; needs pricing; or unset)", max_cost_usd,
-        parse: parse_finite_f64, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.max_cost_usd, write: |p, v| p.max_cost_usd = v),
-    opt_field_spec!("api_key_env", Destination, Scalar, "Environment variable that holds the API key (or unset)", api_key_env,
-        parse: parse_env_var_name, format: Clone::clone, clears: is_unset_or_none,
-        read: |p| p.api_key_env.clone(), write: |p, v| {
-            // A stored key and a key variable together are invalid, so the
-            // newer choice replaces the older.
-            if v.is_some() {
-                p.api_key = None;
-            }
-            p.api_key_env = v;
-        }),
-    opt_field_spec!("routing.planner", Destination, Routing, "Planner phase target: model or profile/model (or unset)", routing_planner,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.planner.clone(), write: |p, v| p.routing.planner = v),
-    opt_field_spec!("routing.implementer", Destination, Routing, "Implementer phase target: model or profile/model (or unset)", routing_implementer,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.implementer.clone(), write: |p, v| p.routing.implementer = v),
-    opt_field_spec!("routing.reviewer", Destination, Routing, "Reviewer phase target: model or profile/model (or unset)", routing_reviewer,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.reviewer.clone(), write: |p, v| p.routing.reviewer = v),
-    opt_field_spec!("routing.small", Destination, Routing, "Target for utility calls (compaction, memory): model or profile/model (or unset)", routing_small,
-        parse: parse_role_target, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.routing.small.clone(), write: |p, v| p.routing.small = v),
-    FieldSpec {
-        key: "routing.escalate_on_stall",
-        alias: None,
-        description: "Escalate to the reviewer when stall recovery keeps triggering (true or false)",
-        scope: Scope::Destination,
-        group: Group::Routing,
-        parse_into: |patch, raw| {
-            let val = parse_bool("routing.escalate_on_stall", raw)?;
-            patch.routing_escalate_on_stall = Some(val);
-            Ok(OverrideAction::Set(val.to_string()))
-        },
-        unset: None,
-        reset: |patch| patch.routing_escalate_on_stall.take().is_some(),
-        apply: |patch, p| {
-            if let Some(v) = patch.routing_escalate_on_stall {
-                p.routing.escalate_on_stall = v;
-            }
-        },
-        describe: |p| p.routing.escalate_on_stall.to_string(),
-        format_patch: |patch| {
-            patch
-                .routing_escalate_on_stall
-                .map(|v| OverrideAction::Set(v.to_string()))
-        },
-        merge: |dst, src| {
-            if src.routing_escalate_on_stall.is_some() {
-                dst.routing_escalate_on_stall = src.routing_escalate_on_stall;
-            }
-        },
-    },
-    completion_spec!("completion.temperature", "temperature", Model, "Sampling temperature (0.0..=2.0, or auto/unset/none; alias: temperature)", temperature, parse_finite_f64),
-    completion_spec!("completion.top_p", "top_p", Model, "Nucleus sampling top_p (0.0..=1.0, or auto/unset/none; alias: top_p)", top_p, parse_finite_f64),
-    completion_spec!("completion.top_k", "top_k", Model, "Top-K sampling integer (or auto/unset/none; alias: top_k)", top_k, parse_int::<u32>),
-    completion_spec!("completion.min_p", "min_p", Model, "Min-P sampling threshold (0.0..=1.0, or auto/unset/none; alias: min_p)", min_p, parse_finite_f64),
-    completion_spec!("completion.presence_penalty", "presence_penalty", Model, "Presence penalty (-2.0..=2.0, or auto/unset/none; alias: presence_penalty)", presence_penalty, parse_finite_f64),
-    completion_spec!("completion.frequency_penalty", "frequency_penalty", Model, "Frequency penalty (-2.0..=2.0, or auto/unset/none; alias: frequency_penalty)", frequency_penalty, parse_finite_f64),
-    FieldSpec {
-        key: "completion.stop",
-        alias: Some("stop"),
-        description: "Stop sequences as CSV or JSON string array (or auto/unset/none; alias: stop)",
-        scope: Scope::Model,
-        group: Group::CompletionStop,
-        parse_into: parse_stop_into,
-        unset: Some(|patch| patch.stop = Some(FieldPatch::Unset)),
-        reset: |patch| patch.stop.take().is_some(),
-        apply: |patch, p| match &patch.stop {
-            Some(FieldPatch::Set(v)) => p.completion.stop = v.clone(),
-            Some(FieldPatch::Unset) => p.completion.stop.clear(),
-            None => {}
-        },
-        describe: |p| match p.completion.stop.is_empty() {
-            true => "unset (server default)".into(),
-            false => serde_json::to_string(&p.completion.stop).unwrap_or_else(|_| "set".into()),
-        },
-        format_patch: |patch| match &patch.stop {
-            Some(FieldPatch::Set(v)) => Some(OverrideAction::Set(
-                serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
-            )),
-            Some(FieldPatch::Unset) => Some(OverrideAction::Unset),
-            None => None,
-        },
-        merge: |dst, src| {
-            if let Some(v) = &src.stop {
-                dst.stop = Some(v.clone());
-            }
-        },
-    },
-];
-
-fn find_spec(canonical_key: &str) -> Option<&'static FieldSpec> {
-    FIELD_SPECS.iter().find(|s| s.key == canonical_key)
-}
-
-/// Static catalog of supported override keys and brief descriptions, derived
-/// from [`FIELD_SPECS`].
-pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
-    static CATALOG: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let mut keys = Vec::with_capacity(FIELD_SPECS.len() + 4);
-        let mut inserted_shortcut = false;
-        for spec in FIELD_SPECS {
-            if spec.group.is_sampling() && !inserted_shortcut {
-                keys.push((
-                    "completion",
-                    "Shortcut: completion=auto|unset|none clears all 6 numeric sampling fields",
-                ));
-                inserted_shortcut = true;
-            }
-            keys.push((spec.key, spec.description));
-        }
-        keys.extend_from_slice(&[
-            (
-                "headers.<Header-Name>",
-                "Custom HTTP request header: a literal, or an environment reference: env:NAME or ${NAME} inside the value (/set keeps only references; use unset to remove)",
-            ),
-            (
-                "env_headers.<Header-Name>",
-                "Custom HTTP request header read from the environment variable named (use unset to remove)",
-            ),
-            (
-                "extra_body.<key>",
-                "Custom JSON request body field (use unset to remove; \"none\" stays a string)",
-            ),
-            (
-                "pipeline.<key>",
-                "Research pipeline boolean or integer setting (e.g. pipeline.enabled=false)",
-            ),
-        ]);
-        keys
-    })
-}
-
-/// The keys the effective-settings panel lists, each list in catalog order.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DisplayedKeys {
-    /// Single-word settings of the profile.
-    pub plain: Vec<&'static str>,
-    /// `routing.*`.
-    pub routing: Vec<&'static str>,
-    /// `completion.*`.
-    pub sampling: Vec<&'static str>,
-}
-
-/// The keys the effective-settings panel lists. Taken from each field's group,
-/// so a new setting appears without a second list and the open-ended
-/// `headers.*`, `extra_body.*` and `pipeline.*` patterns never do.
-pub fn displayed_keys() -> DisplayedKeys {
-    let keys = |wanted: fn(Group) -> bool| {
-        FIELD_SPECS
-            .iter()
-            .filter(|spec| wanted(spec.group))
-            .map(|spec| spec.key)
-            .collect()
-    };
-    DisplayedKeys {
-        plain: keys(|group| group == Group::Scalar),
-        routing: keys(|group| group == Group::Routing),
-        sampling: keys(Group::is_sampling),
-    }
-}
-
-/// Format the effective value of `key` on `profile` for status and `/set` displays.
-pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> {
-    let canonical = canonicalize_key(key).ok()?;
-    if canonical == "completion" {
-        return Some(describe_completion_summary(profile));
-    }
-    if let Some((kind, sub)) = Header::of_key(&canonical) {
-        let named = |name: &String| name.eq_ignore_ascii_case(sub);
-        return Some(match kind {
-            Header::Value => profile
-                .headers
-                .iter()
-                .find(|(name, _)| named(name))
-                .map_or_else(|| "unset".into(), |(_, secret)| secret_label(secret)),
-            Header::Env => profile
-                .env_headers
-                .iter()
-                .find(|(name, _)| named(name))
-                .map_or_else(|| "unset".into(), |(_, var)| env_label(var)),
-        });
-    }
-    if let Some(sub) = canonical.strip_prefix("extra_body.") {
-        return Some(match profile.extra_body.get(sub) {
-            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "set".into()),
-            None => "unset".into(),
-        });
-    }
-    if let Some(sub) = canonical.strip_prefix("pipeline.") {
-        let value = serde_json::to_value(&profile.pipeline).ok()?;
-        return value.get(sub).map(|v| match v {
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) => n.to_string(),
-            other => other.to_string(),
-        });
-    }
-    if canonical == "api_key_env" {
-        return Some(
-            profile
-                .api_key_env
-                .as_deref()
-                .map_or_else(|| "unset".into(), super::secret::display_env_name),
-        );
-    }
-    find_spec(&canonical).map(|spec| (spec.describe)(profile))
-}
-
-/// What may be shown of a credential: the variables it reads, or that it is
-/// hidden. Never the secret itself, and the one convention
-/// [`Secret::redacted`] uses everywhere.
-fn secret_label(secret: &Secret) -> String {
-    match secret {
-        Secret::Environment { env } => env_label(env),
-        literal => match literal.redacted() {
-            Secret::Literal(label) => label,
-            Secret::Environment { env } => env_label(&env),
-        },
-    }
-}
-
-/// How a credential held in an environment variable is shown: the variable's
-/// name through the one display function, which masks a name that looks like
-/// a pasted key.
-fn env_label(var: &str) -> String {
-    format!("<env:{}>", super::secret::display_env_name(var))
-}
-
-/// An override as `key=value` (or `key=unset`) for a status or `/set` listing.
-/// A header's value is a credential, so it is shown the way
-/// [`describe_profile_setting`] shows it, never as typed.
-pub fn describe_override(key: &str, action: &OverrideAction) -> String {
-    match action {
-        OverrideAction::Unset => format!("{key}=unset"),
-        OverrideAction::Set(value) => match Header::of_key(key) {
-            Some((Header::Value, _)) => {
-                format!("{key}={}", secret_label(&Secret::Literal(value.clone())))
-            }
-            Some((Header::Env, _)) => format!("{key}={}", env_label(value)),
-            None if key == "api_key_env" => {
-                format!("{key}={}", super::secret::display_env_name(value))
-            }
-            None => format!("{key}={value}"),
-        },
+/// Each override as the terminal lists it ([`describe_override`]), so a
+/// header's value never appears as typed.
+impl std::fmt::Debug for ProfilePatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(
+                self.to_entries()
+                    .iter()
+                    .map(|(key, action)| (key, describe_override(key, action))),
+            )
+            .finish()
     }
 }
 
@@ -767,21 +287,6 @@ pub const ROUTING_KEYS: [&str; 5] = [
 ];
 
 impl ProfileOverrides {
-    /// Whether the session's overrides may be written to the session store.
-    /// The store keeps them in plain text, so a header value that is a
-    /// literal (not `env:NAME` or `${NAME}`) is refused: whoever sets one
-    /// belongs in `config.toml`. Names the header, never its value. `/set`
-    /// checks this as it applies, and [`Serialize`] refuses to write what
-    /// fails it.
-    pub fn ensure_storable(&self) -> Result<()> {
-        for (name, patch) in &self.patch.headers {
-            if let FieldPatch::Set(value) = patch {
-                Secret::reference(value).with_context(|| format!("headers.{name}"))?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         supported_keys()
     }
@@ -819,10 +324,10 @@ impl ProfileOverrides {
         ROUTING_KEYS.iter().copied().find(|key| *key == canonical)
     }
     /// Whether a remote client may set `key` for its own chat: the settings
-    /// that drive or tune a model, never one that changes where requests go,
-    /// whose credentials or certificates they carry, or what the host's owner
-    /// capped ([`Scope::Destination`]). A key that names nothing known is not
-    /// settable. `model` is chosen through the model grammar, not here.
+    /// that drive or tune a model, never one that changes where requests go or
+    /// whose credentials or certificates they carry ([`Scope::Destination`]).
+    /// A key that names nothing known is not settable. `model` is chosen
+    /// through the model grammar, not here.
     /// Destination keys are always endpoint-bound; the model keys are bound
     /// too yet settable, so the two answers differ only for them.
     ///
@@ -998,221 +503,6 @@ impl ProfileOverrides {
         stored.validate()?;
         Ok(stored)
     }
-    pub fn set_model(&mut self, model: impl Into<String>) -> Result<()> {
-        self.parse_and_apply(&format!("model={}", model.into()))?;
-        Ok(())
-    }
-    /// Set the reasoning effort without going through `KEY=VALUE` text.
-    pub fn set_reasoning_effort(&mut self, level: ReasoningEffort) {
-        self.patch.reasoning_effort = Some(FieldPatch::Set(level));
-    }
-    pub fn set_base_url(&mut self, url: impl Into<String>) -> Result<()> {
-        self.parse_and_apply(&format!("base_url={}", url.into()))?;
-        Ok(())
-    }
-
-    /// Parse one `KEY=VALUE` assignment, validate it strictly, and store it.
-    pub fn parse_and_apply(&mut self, assignment: &str) -> Result<(String, OverrideAction)> {
-        let (raw_key, raw_val) = assignment
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("Expected KEY=VALUE assignment"))?;
-        let key = canonicalize_key(raw_key)?;
-        let trimmed = raw_val.trim();
-
-        let action = if key == "completion" {
-            ensure!(
-                is_clear_sampling_token(trimmed),
-                "completion shortcut only accepts auto, unset, or none (use completion.<field>=<value> to set a parameter)"
-            );
-            self.patch.unset_numeric_completion();
-            OverrideAction::Unset
-        } else if matches!(
-            key.as_str(),
-            "extra_body" | "pipeline" | "headers" | "env_headers"
-        ) {
-            bail!("Specify a subkey: '{key}.<name>=<value>'");
-        } else if let Some((kind, sub)) = Header::of_key(&key) {
-            if trimmed.eq_ignore_ascii_case("unset") {
-                self.patch
-                    .headers_mut(kind)
-                    .insert(sub.to_owned(), FieldPatch::Unset);
-                OverrideAction::Unset
-            } else {
-                ensure!(
-                    !trimmed.is_empty(),
-                    "{key} value cannot be empty (use unset to remove)"
-                );
-                match kind {
-                    Header::Value => {
-                        ensure!(
-                            !trimmed.bytes().any(|b| b == 127 || (b < 32 && b != b'\t')),
-                            "Invalid custom header value; expected a single-line HTTP header"
-                        );
-                        Secret::typed(trimmed)?;
-                    }
-                    Header::Env => {
-                        parse_env_var_name(&key, trimmed)?;
-                    }
-                }
-                // The newer choice replaces the other kind's of this name.
-                self.patch.headers_mut(kind.other()).remove(sub);
-                self.patch
-                    .headers_mut(kind)
-                    .insert(sub.to_owned(), FieldPatch::Set(trimmed.to_owned()));
-                OverrideAction::Set(trimmed.to_owned())
-            }
-        } else if let Some(sub) = key.strip_prefix("pipeline.") {
-            PipelineSettings::default().updated(&[format!("{sub}={trimmed}")])?;
-            self.patch
-                .pipeline
-                .insert(sub.to_owned(), trimmed.to_owned());
-            OverrideAction::Set(trimmed.to_owned())
-        } else if let Some(sub) = key.strip_prefix("extra_body.") {
-            if trimmed.eq_ignore_ascii_case("unset") {
-                self.patch
-                    .extra_body
-                    .insert(sub.to_owned(), FieldPatch::Unset);
-                OverrideAction::Unset
-            } else {
-                ensure!(
-                    !trimmed.is_empty(),
-                    "{key} value cannot be empty (use unset to remove)"
-                );
-                let json_val = serde_json::from_str::<Value>(trimmed)
-                    .unwrap_or_else(|_| Value::String(trimmed.to_owned()));
-                let encoded = serde_json::to_string(&json_val)?;
-                self.patch
-                    .extra_body
-                    .insert(sub.to_owned(), FieldPatch::Set(json_val));
-                OverrideAction::Set(encoded)
-            }
-        } else {
-            let spec =
-                find_spec(&key).ok_or_else(|| anyhow::anyhow!("Unknown setting key '{key}'"))?;
-            (spec.parse_into)(&mut self.patch, trimmed)?
-        };
-        Ok((key, action))
-    }
-
-    /// Parse and apply a batch of `KEY=VALUE` assignments atomically.
-    pub fn apply_assignments(&mut self, assignments: &[String]) -> Result<()> {
-        let mut next = self.clone();
-        for assignment in assignments {
-            next.parse_and_apply(assignment)?;
-        }
-        *self = next;
-        Ok(())
-    }
-
-    /// Parse and apply a batch of pipeline assignments (`KEY=VALUE` or `pipeline.KEY=VALUE`) atomically.
-    pub fn apply_pipeline_assignments(&mut self, assignments: &[String]) -> Result<()> {
-        let mut next = self.clone();
-        for assignment in assignments {
-            let (raw_key, raw_val) = assignment
-                .split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("Expected pipeline KEY=VALUE"))?;
-            let trimmed = raw_key.trim();
-            let normalized = if trimmed
-                .split_once('.')
-                .is_some_and(|(p, _)| p.eq_ignore_ascii_case("pipeline"))
-            {
-                format!("{trimmed}={raw_val}")
-            } else {
-                format!("pipeline.{trimmed}={raw_val}")
-            };
-            next.parse_and_apply(&normalized)?;
-        }
-        *self = next;
-        Ok(())
-    }
-
-    /// Explicitly mark an optional sampling or `extra_body` key as [`OverrideAction::Unset`].
-    pub fn unset_field(&mut self, key: &str) -> Result<Vec<String>> {
-        let canonical = canonicalize_key(key)?;
-        let affected = if canonical == "completion" {
-            self.patch.unset_numeric_completion()
-        } else if let Some((kind, sub)) = Header::of_key(&canonical) {
-            self.patch
-                .headers_mut(kind)
-                .insert(sub.to_owned(), FieldPatch::Unset);
-            vec![canonical]
-        } else if let Some(sub) = canonical.strip_prefix("extra_body.") {
-            self.patch
-                .extra_body
-                .insert(sub.to_owned(), FieldPatch::Unset);
-            vec![canonical]
-        } else if let Some(spec) = find_spec(&canonical)
-            && let Some(unset) = spec.unset
-        {
-            unset(&mut self.patch);
-            vec![canonical]
-        } else {
-            bail!(
-                "Cannot unset '{canonical}'; only optional settings (sampling, spend cap, key variable, routing targets) and headers.*, env_headers.* and extra_body.* keys can be unset (use reset to revert an override to config.toml)"
-            );
-        };
-        Ok(affected)
-    }
-
-    /// Revert override(s) for `key` back to the underlying `config.toml` value.
-    pub fn reset_key(&mut self, key: &str) -> Result<bool> {
-        let canonical = canonicalize_key(key)?;
-        let changed = match canonical.as_str() {
-            "completion" => FIELD_SPECS
-                .iter()
-                .filter(|s| s.group.is_sampling())
-                .fold(false, |any, spec| any | (spec.reset)(&mut self.patch)),
-            "routing" => FIELD_SPECS
-                .iter()
-                .filter(|s| s.group == Group::Routing)
-                .fold(false, |any, spec| any | (spec.reset)(&mut self.patch)),
-            "headers" => !std::mem::take(&mut self.patch.headers).is_empty(),
-            "env_headers" => !std::mem::take(&mut self.patch.env_headers).is_empty(),
-            "extra_body" => !std::mem::take(&mut self.patch.extra_body).is_empty(),
-            "pipeline" => !std::mem::take(&mut self.patch.pipeline).is_empty(),
-            _ => {
-                if let Some((kind, sub)) = Header::of_key(&canonical) {
-                    self.patch.headers_mut(kind).remove(sub).is_some()
-                } else if let Some(sub) = canonical.strip_prefix("extra_body.") {
-                    self.patch.extra_body.remove(sub).is_some()
-                } else if let Some(sub) = canonical.strip_prefix("pipeline.") {
-                    ensure_known_pipeline_key(sub)?;
-                    self.patch.pipeline.remove(sub).is_some()
-                } else {
-                    find_spec(&canonical).is_some_and(|spec| (spec.reset)(&mut self.patch))
-                }
-            }
-        };
-        Ok(changed)
-    }
-
-    fn apply_wire_entry(&mut self, key: &str, action: OverrideAction) -> Result<()> {
-        let canonical = canonicalize_key(key)?;
-        match action {
-            OverrideAction::Unset => {
-                self.unset_field(&canonical)?;
-            }
-            OverrideAction::Set(val) => {
-                if let Some(sub) = canonical.strip_prefix("extra_body.") {
-                    let parsed: Value = serde_json::from_str(&val)
-                        .with_context(|| format!("Invalid JSON override for extra_body.{sub}"))?;
-                    self.patch
-                        .extra_body
-                        .insert(sub.to_owned(), FieldPatch::Set(parsed));
-                } else {
-                    self.parse_and_apply(&format!("{canonical}={val}"))?;
-                    // Older stores may hold a literal header value; it is
-                    // dropped with a warning and never applied again.
-                    self.ensure_storable().map_err(|_| {
-                        anyhow::anyhow!(
-                            "held a literal value, kept in plain text in the session store and now removed; put it in config.toml or use env:NAME, and consider rotating it if it was a credential"
-                        )
-                    })?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn header_action(patch: &FieldPatch<String>) -> OverrideAction {
@@ -1259,237 +549,6 @@ fn extra_body_action(patch: &FieldPatch<Value>) -> OverrideAction {
             OverrideAction::Set(serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
         }
         FieldPatch::Unset => OverrideAction::Unset,
-    }
-}
-
-fn canonicalize_key(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "Setting key cannot be empty");
-    let Some((prefix_raw, sub_raw)) = trimmed.split_once('.') else {
-        let norm = trimmed.to_ascii_lowercase().replace('-', "_");
-        return match norm.as_str() {
-            "completion" | "extra_body" | "pipeline" | "headers" | "env_headers" | "routing" => {
-                Ok(norm)
-            }
-            _ => FIELD_SPECS
-                .iter()
-                .find(|s| s.key == norm || s.alias == Some(norm.as_str()))
-                .map(|s| s.key.to_owned())
-                .ok_or_else(|| anyhow::anyhow!("Unknown setting key '{trimmed}'")),
-        };
-    };
-    match prefix_raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .as_str()
-    {
-        "completion" => {
-            let key = format!(
-                "completion.{}",
-                sub_raw.trim().to_ascii_lowercase().replace('-', "_")
-            );
-            ensure!(
-                find_spec(&key).is_some(),
-                "Unknown completion setting '{key}'"
-            );
-            Ok(key)
-        }
-        "routing" => {
-            let key = format!(
-                "routing.{}",
-                sub_raw.trim().to_ascii_lowercase().replace('-', "_")
-            );
-            ensure!(find_spec(&key).is_some(), "Unknown routing setting '{key}'");
-            Ok(key)
-        }
-        prefix @ ("headers" | "env_headers") => Ok(format!(
-            "{prefix}.{}",
-            validate_header_name(sub_raw.trim())?
-        )),
-        "extra_body" => {
-            let sub = sub_raw.trim();
-            ensure!(!sub.is_empty(), "extra_body key cannot be empty");
-            ensure!(
-                !sub.chars().any(char::is_whitespace) && !sub.bytes().any(|b| b < 32 || b == 127),
-                "Invalid extra_body key '{sub}'"
-            );
-            ensure!(
-                !Api::is_reserved_body_key_anywhere(sub),
-                "extra_body cannot override '{sub}': a request sets it itself"
-            );
-            Ok(format!("extra_body.{sub}"))
-        }
-        "pipeline" => {
-            let sub = sub_raw.trim().to_ascii_lowercase().replace('-', "_");
-            ensure!(!sub.is_empty(), "pipeline setting key cannot be empty");
-            Ok(format!("pipeline.{sub}"))
-        }
-        _ => bail!("Unknown setting key '{trimmed}'"),
-    }
-}
-
-fn validate_field(key: &str, apply: impl FnOnce(&mut Profile)) -> Result<()> {
-    let mut scratch = Profile::default();
-    if key == "context_tokens" {
-        scratch.max_output_tokens = 1;
-    } else if key == "max_output_tokens" {
-        scratch.context_tokens = usize::MAX / 2;
-    }
-    apply(&mut scratch);
-    scratch.validate()
-}
-
-fn is_clear_sampling_token(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "unset" | "auto" | "none"
-    )
-}
-
-fn parse_required_string(key: &str, s: &str) -> Result<String> {
-    ensure!(
-        !s.is_empty() && !s.eq_ignore_ascii_case("unset"),
-        "{key} is required and cannot be empty or unset"
-    );
-    Ok(s.to_owned())
-}
-
-/// `none` is a reasoning level, so only these clear it.
-fn is_unset_or_auto(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "unset" | "auto")
-}
-
-fn parse_reasoning_effort(_: &str, s: &str) -> Result<ReasoningEffort> {
-    s.parse()
-}
-
-fn is_unset_or_none(s: &str) -> bool {
-    matches!(s.trim().to_ascii_lowercase().as_str(), "unset" | "none")
-}
-
-fn parse_env_var_name(key: &str, s: &str) -> Result<String> {
-    let name = s.trim();
-    super::secret::check_env_var_name(name).with_context(|| key.to_owned())?;
-    Ok(name.to_owned())
-}
-
-fn parse_role_target(key: &str, s: &str) -> Result<RoleTarget> {
-    let target = RoleTarget::parse(s).with_context(|| format!("{key} is not a valid target"))?;
-    target.validate(key)?;
-    Ok(target)
-}
-
-fn parse_api(_: &str, s: &str) -> Result<Api> {
-    s.parse()
-}
-
-fn format_api(api: &Api) -> String {
-    api.as_str().into()
-}
-
-fn parse_reasoning_history(_: &str, s: &str) -> Result<ReasoningHistory> {
-    match s.to_ascii_lowercase().as_str() {
-        "send" => Ok(ReasoningHistory::Send),
-        "strip" => Ok(ReasoningHistory::Strip),
-        _ => bail!("reasoning_history must be 'send' or 'strip'"),
-    }
-}
-
-fn format_reasoning_history(h: &ReasoningHistory) -> String {
-    match h {
-        ReasoningHistory::Send => "send",
-        ReasoningHistory::Strip => "strip",
-    }
-    .into()
-}
-
-fn parse_bool(key: &str, s: &str) -> Result<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => bail!("{key} expects true or false"),
-    }
-}
-
-fn parse_int<T: FromStr>(key: &str, s: &str) -> Result<T>
-where
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    s.parse()
-        .with_context(|| format!("{key} expects a nonnegative integer"))
-}
-
-fn parse_finite_f64(key: &str, s: &str) -> Result<f64> {
-    let val: f64 = s
-        .parse()
-        .with_context(|| format!("{key} expects a finite number"))?;
-    ensure!(val.is_finite(), "{key} must be a finite number");
-    Ok(if val == 0.0 { 0.0 } else { val })
-}
-
-fn parse_stop_into(patch: &mut ProfilePatch, trimmed: &str) -> Result<OverrideAction> {
-    if is_clear_sampling_token(trimmed) {
-        patch.stop = Some(FieldPatch::Unset);
-        return Ok(OverrideAction::Unset);
-    }
-    ensure!(
-        !trimmed.is_empty(),
-        "completion.stop cannot be empty (use unset, auto, or none to clear)"
-    );
-    let items: Vec<String> = if trimmed.starts_with('[') {
-        let parsed: Vec<String> = serde_json::from_str(trimmed)
-            .context("completion.stop JSON must be an array of strings")?;
-        if parsed.is_empty() {
-            patch.stop = Some(FieldPatch::Unset);
-            return Ok(OverrideAction::Unset);
-        }
-        ensure!(
-            parsed.iter().all(|s| !s.is_empty()),
-            "completion.stop array cannot contain empty strings"
-        );
-        parsed
-    } else {
-        trimmed
-            .split(',')
-            .map(|part| {
-                let part = part.trim();
-                ensure!(
-                    !part.is_empty(),
-                    "completion.stop CSV cannot contain empty entries"
-                );
-                Ok(part.to_owned())
-            })
-            .collect::<Result<_>>()?
-    };
-    let encoded = serde_json::to_string(&items)?;
-    patch.stop = Some(FieldPatch::Set(items));
-    Ok(OverrideAction::Set(encoded))
-}
-
-fn ensure_known_pipeline_key(sub: &str) -> Result<()> {
-    let value = serde_json::to_value(PipelineSettings::default())?;
-    ensure!(value.get(sub).is_some(), "Unknown pipeline setting '{sub}'");
-    Ok(())
-}
-
-fn describe_completion_summary(profile: &Profile) -> String {
-    let mut parts: Vec<String> = FIELD_SPECS
-        .iter()
-        .filter(|s| s.group == Group::CompletionNumeric)
-        .filter_map(|spec| {
-            let desc = (spec.describe)(profile);
-            (desc != "unset (server default)")
-                .then(|| format!("{}={desc}", spec.alias.unwrap_or(spec.key)))
-        })
-        .collect();
-    if !profile.completion.stop.is_empty() {
-        parts.push(format!("stop={}", profile.completion.stop.join(",")));
-    }
-    if parts.is_empty() {
-        "auto (server defaults)".into()
-    } else {
-        parts.join(", ")
     }
 }
 
@@ -2010,7 +1069,6 @@ mod tests {
             "base_url",
             "api",
             "api_key_env",
-            "max_cost_usd",
             "completion",
             "headers.X-Org",
             "env_headers.X-Org",
@@ -2100,7 +1158,6 @@ mod tests {
             ("request_timeout_secs", false),
             ("reasoning_history", true),
             ("reasoning_effort", true),
-            ("max_cost_usd", true),
             ("api_key_env", true),
             ("routing.planner", true),
             ("routing.implementer", true),
@@ -2188,7 +1245,6 @@ mod tests {
     /// Everything the stack and `config set` can say about the settings added
     /// with it, in one list of `key=value` assignments.
     const STACK_KEYS: &[&str] = &[
-        "max_cost_usd=2.5",
         "api_key_env=BUILDER_TEST_KEY",
         "routing.planner=cloud/big",
         "routing.implementer=small-model",
@@ -2200,7 +1256,7 @@ mod tests {
     ];
 
     #[test]
-    fn spend_cap_key_variable_routing_and_headers_apply_validate_and_clear() {
+    fn key_variable_routing_and_headers_apply_validate_and_clear() {
         let mut base = sample_profile();
         base.api_key = Some(Secret::Literal("stored".into()));
         base.headers
@@ -2215,7 +1271,6 @@ mod tests {
             )
             .unwrap();
         let profile = overrides.apply_to(&base).unwrap();
-        assert_eq!(profile.max_cost_usd, Some(2.5));
         assert_eq!(profile.api_key_env.as_deref(), Some("BUILDER_TEST_KEY"));
         assert!(
             profile.api_key.is_none(),
@@ -2247,7 +1302,6 @@ mod tests {
 
         // Each clears again, and clearing a header removes the stored one.
         for key in [
-            "max_cost_usd",
             "api_key_env",
             "routing.planner",
             "routing.small",
@@ -2256,7 +1310,6 @@ mod tests {
             overrides.unset_field(key).unwrap();
         }
         let cleared = overrides.apply_to(&base).unwrap();
-        assert_eq!(cleared.max_cost_usd, None);
         assert_eq!(cleared.api_key_env, None);
         assert!(cleared.routing.planner.is_none() && cleared.routing.small.is_none());
         assert!(!cleared.headers.contains_key("x-org"));
@@ -2269,7 +1322,7 @@ mod tests {
         assert!(overrides.reset_key("routing").unwrap());
         assert!(overrides.reset_key("headers").unwrap());
         assert!(!overrides.reset_key("headers").unwrap());
-        assert!(overrides.reset_key("max_cost_usd").unwrap());
+        assert!(overrides.reset_key("api_key_env").unwrap());
         assert!(
             overrides
                 .apply_to(&base)
@@ -2284,9 +1337,6 @@ mod tests {
     #[test]
     fn the_new_keys_reject_bad_values_and_leave_the_overrides_unchanged() {
         for bad in [
-            "max_cost_usd=0",
-            "max_cost_usd=-1",
-            "max_cost_usd=lots",
             "api_key_env=not a name",
             "api_key_env=1BAD",
             "routing.planner=",
@@ -2394,10 +1444,6 @@ mod tests {
                 assert!(dropped.is_empty(), "{order:?} dropped {dropped:?}");
                 assert_eq!(restored.apply_to(&base).unwrap().routing, expected.routing);
                 assert_eq!(
-                    restored.apply_to(&base).unwrap().max_cost_usd,
-                    expected.max_cost_usd
-                );
-                assert_eq!(
                     restored.apply_to(&base).unwrap().headers.len(),
                     expected.headers.len()
                 );
@@ -2412,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_drops_a_new_key_whose_value_no_longer_validates() {
+    fn restore_drops_a_removed_key_and_a_new_key_whose_value_no_longer_validates() {
         let stored = r#"{"entries":{
             "max_cost_usd":{"action":"set","value":"-3"},
             "routing.small":{"action":"set","value":"tiny"},
@@ -2425,6 +1471,13 @@ mod tests {
             .map(|d| d.split(':').next().unwrap())
             .collect();
         assert_eq!(names, ["headers.host", "max_cost_usd"]);
+        // `max_cost_usd` is a key an earlier build stored and this one no longer has.
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.starts_with("max_cost_usd: ") && d.contains("max_cost_usd")),
+            "{dropped:?}"
+        );
         let kept: Vec<String> = restored.iter().map(|(key, _)| key).collect();
         assert_eq!(kept, ["routing.reviewer", "routing.small"]);
     }
@@ -2697,44 +1750,57 @@ mod tests {
     }
 
     #[test]
-    fn a_literal_header_value_is_never_stored_in_the_session_database() {
-        // Typed, a literal applies (`config set` writes it to the user's own
-        // file, `--set` never stores it)...
+    fn a_literal_header_value_is_stored_applied_resumed_and_never_shown() {
+        const LITERAL: &str = "Bearer plain-secret-123";
         let mut overrides = ProfileOverrides::default();
         overrides
-            .parse_and_apply("headers.Authorization=Bearer plain-secret")
+            .parse_and_apply(&format!("headers.Authorization={LITERAL}"))
             .unwrap();
+
+        // Stored like any other override.
+        let stored = serde_json::to_string(&overrides).unwrap();
+        assert!(stored.contains("headers.authorization"), "{stored}");
+
+        // Applied to the profile that makes the requests.
         let profile = overrides.apply_to(&sample_profile()).unwrap();
-        assert!(profile.headers.contains_key("authorization"));
-        // ...but the session's own overrides refuse to be stored with it.
-        let error = overrides.ensure_storable().unwrap_err();
-        assert!(!format!("{error:#}").contains("plain-secret"), "{error:#}");
-        assert!(format!("{error:#}").contains("headers.authorization"));
-        let error = serde_json::to_string(&overrides).unwrap_err();
-        assert!(!error.to_string().contains("plain-secret"), "{error}");
-        // A reference stores fine, and so does everything else.
-        let mut stored = ProfileOverrides::default();
-        stored
-            .apply_assignments(&[
-                "headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}".into(),
-                "temperature=0.2".into(),
-            ])
+        assert_eq!(profile.headers["authorization"].resolve().unwrap(), LITERAL);
+
+        // Survives a resume.
+        let (restored, dropped) = ProfileOverrides::restore(&stored, &sample_profile()).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(restored, overrides);
+        let resumed = restored.apply_to(&sample_profile()).unwrap();
+        assert_eq!(resumed.headers["authorization"].resolve().unwrap(), LITERAL);
+
+        // Hidden wherever it is shown: the override listing, the profile's
+        // own display, `Debug` of the overrides and of the profile.
+        let listed: Vec<String> = overrides
+            .iter()
+            .map(|(key, action)| describe_override(&key, &action))
+            .collect();
+        let shown = [
+            listed.join("\n"),
+            ProfileOverrides::describe_profile_setting(&profile, "headers.authorization").unwrap(),
+            format!("{overrides:?}"),
+            format!("{:?}", profile.redacted()),
+            format!("{profile:?}"),
+            toml::to_string_pretty(&profile.redacted()).unwrap(),
+        ]
+        .join("\n");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+        assert!(shown.contains("headers.authorization"), "{shown}");
+    }
+
+    #[test]
+    fn a_header_reference_is_listed_as_the_variable_it_reads() {
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}")
             .unwrap();
-        stored.ensure_storable().unwrap();
-        assert!(
-            serde_json::to_string(&stored)
-                .unwrap()
-                .contains("${BUILDER_TEST_TOKEN}")
-        );
-        // An older store that holds a literal drops it on restore, with a
-        // warning that names the header and never the value.
-        let json = r#"{"entries":{"headers.x-old":{"action":"set","value":"plain-secret"},"temperature":{"action":"set","value":"0.4"}}}"#;
-        let (restored, dropped) = ProfileOverrides::restore(json, &sample_profile()).unwrap();
-        assert_eq!(dropped.len(), 1, "{dropped:?}");
-        assert!(dropped[0].contains("headers.x-old") && !dropped[0].contains("plain-secret"));
-        assert!(dropped[0].contains("consider rotating"), "{dropped:?}");
-        let profile = restored.apply_to(&sample_profile()).unwrap();
-        assert!(profile.headers.is_empty());
-        assert_eq!(profile.completion.temperature, Some(0.4));
+        let listed: Vec<String> = overrides
+            .iter()
+            .map(|(key, action)| describe_override(&key, &action))
+            .collect();
+        assert_eq!(listed, ["headers.authorization=<env:BUILDER_TEST_TOKEN>"]);
     }
 }

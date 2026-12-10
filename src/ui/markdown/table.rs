@@ -50,9 +50,11 @@ impl Markdown {
             cols.resize(n, String::new());
             table.push(cols);
         }
+        // The header is painted bold as a whole, so its cells carry no styles of their own.
         let styled: Vec<Vec<String>> = table
             .iter()
-            .map(|row| row.iter().map(|c| self.inline(c, false)).collect())
+            .enumerate()
+            .map(|(r, row)| row.iter().map(|c| self.inline(c, r == 0)).collect())
             .collect();
         let widest =
             |f: fn(&str) -> usize, c: usize| styled.iter().map(|r| f(&r[c])).max().unwrap_or(0);
@@ -204,6 +206,19 @@ mod tests {
             assert!(wrapped, "{width}: nothing wrapped\n{out:?}");
             assert!(strip(&out).lines().all(|l| cells(l) <= width), "{width}");
         }
+    }
+
+    #[test]
+    fn a_header_cell_stays_bold_through_inline_styles() {
+        let out = render(
+            "| **Key** name | `x` |\n|--|--|\n| 1 | 2 |\n",
+            Mode::Styled,
+            40,
+            usize::MAX,
+        );
+        let header = out.lines().next().unwrap();
+        assert!(header.contains("\x1b[1mKey name\x1b[22m"), "{header:?}");
+        assert_eq!(header.matches("\x1b[22m").count(), 2, "{header:?}");
     }
 
     #[test]

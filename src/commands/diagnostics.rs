@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, ensure};
-use builder::{presentation, ui};
+use builder::{
+    doctor::{Check, CheckStatus},
+    mcp_bridge::ExtensionStatus,
+    presentation, ui,
+};
 use builder_core::{
     config::{Gate, Profile, Resolved, Stack, TrustedWorkspace},
     store::Store,
@@ -98,6 +102,34 @@ fn image_storage_line(count: usize, bytes: u64, retention_days: u32) -> String {
     )
 }
 
+/// What `builder doctor` prints for `check`. The report keeps only data (and
+/// leaves the host's paths and the endpoint URL out of its details, as it is
+/// shown to remote clients too), so the host's own values come in here. A
+/// check the extension listing or another line already covers (an MCP server,
+/// the skill warnings) has none.
+fn terminal_line(
+    check: &Check,
+    home: &Path,
+    endpoint: &str,
+    extensions: Option<&ExtensionStatus>,
+) -> Option<String> {
+    let detail = ui::safe(&check.detail);
+    Some(match (check.name.as_str(), check.status) {
+        ("configuration", CheckStatus::Ok) => format!("✓ configuration {detail}"),
+        ("configuration", _) => format!("✗ configuration {detail}"),
+        ("durable storage", _) => format!("✓ durable storage: {}", home.display()),
+        ("profile", _) => format!("✓ profile: {detail}"),
+        ("endpoint", _) => format!("  endpoint: {endpoint}"),
+        ("workspace notice", _) => format!("! {detail}"),
+        ("extensions", CheckStatus::Fail) => format!("! extensions {detail}"),
+        ("extensions", _) => format!(
+            "✓ extensions:\n{}",
+            ui::safe(&extensions.map(ExtensionStatus::render).unwrap_or_default())
+        ),
+        _ => return None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     doctor: bool,
@@ -117,17 +149,19 @@ pub(crate) async fn run(
             config_home,
             WorkspacePolicy::of(stack.config()),
         )?;
-        let checks = builder::doctor::static_checks(builder::doctor::StaticChecks {
+        let report = builder::doctor::static_checks(builder::doctor::StaticChecks {
             references,
-            home,
             profile_name,
-            endpoint: &profile.base_url,
             workspace: &workspace,
             config_home,
         })
         .await;
-        for check in &checks {
-            println!("{}", check.terminal);
+        for check in &report.checks {
+            if let Some(line) =
+                terminal_line(check, home, &profile.base_url, report.extensions.as_ref())
+            {
+                println!("{line}");
+            }
             if check.name == "durable storage" {
                 let (count, bytes) = store.image_usage()?;
                 println!(
@@ -243,6 +277,57 @@ mod tests {
         );
         assert!(image_storage_line(0, 0, 0).ends_with("0.0 MiB, kept forever"));
         assert!(image_storage_line(1, mib, 1).ends_with("kept 1 day after last use"));
+    }
+
+    #[test]
+    fn the_doctor_prints_the_hosts_own_values_the_report_leaves_out() {
+        let check = |name: &str, status, detail: &str| Check {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+        };
+        let line = |check: &Check| {
+            terminal_line(check, Path::new("/home/me/.builder"), "http://h/v1", None)
+        };
+        assert_eq!(
+            line(&check("configuration", CheckStatus::Ok, "valid")).as_deref(),
+            Some("✓ configuration valid")
+        );
+        assert_eq!(
+            line(&check("configuration", CheckStatus::Fail, "references: x")).as_deref(),
+            Some("✗ configuration references: x")
+        );
+        assert_eq!(
+            line(&check("durable storage", CheckStatus::Ok, "available")).as_deref(),
+            Some("✓ durable storage: /home/me/.builder")
+        );
+        assert_eq!(
+            line(&check("endpoint", CheckStatus::Ok, "configured")).as_deref(),
+            Some("  endpoint: http://h/v1")
+        );
+        assert_eq!(
+            line(&check("workspace notice", CheckStatus::Warn, "careful")).as_deref(),
+            Some("! careful")
+        );
+        assert_eq!(
+            line(&check(
+                "extensions",
+                CheckStatus::Fail,
+                "configuration error: x"
+            ))
+            .as_deref(),
+            Some("! extensions configuration error: x")
+        );
+        // The extension listing already shows each server and the skill
+        // warnings, so their checks print no line, not an empty one.
+        assert_eq!(
+            line(&check("mcp server files", CheckStatus::Ok, "idle")),
+            None
+        );
+        assert_eq!(
+            line(&check("skills", CheckStatus::Warn, "1 skill warnings")),
+            None
+        );
     }
 
     #[test]

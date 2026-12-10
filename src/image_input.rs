@@ -6,15 +6,15 @@
 //! are an image is attached. The text keeps the path and gains a note,
 //! `/tmp/logo.png [image attached]`, so the model still knows where the file
 //! lives. Anything else stays plain text and never blocks the message: a
-//! path in prose that is missing, not an image, or unreadable is just words.
-//! Only `/image PATH` and `--image PATH` check strictly and report why.
+//! path in prose that is missing, not an image, unreadable, or a picture that
+//! cannot be shrunk to what the models accept is just words. Only
+//! `/image PATH` and `--image PATH` check strictly and report why.
 //!
 //! The user chose the path, so it may lie outside the workspace; the model's
 //! own file tools stay workspace-bound. Relative paths resolve against the
 //! session's workspace, not the process's directory.
 use anyhow::{Result, ensure};
 use builder_core::image::{ImageRef, check_size, check_total, has_image_extension, read_image};
-use builder_core::store::Store;
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -47,78 +47,52 @@ pub struct Origin<'a> {
     pub home: Option<&'a Path>,
 }
 
-/// An image read from a file, not yet stored.
-struct Found {
-    name: String,
-    data: Vec<u8>,
-}
-
 /// Attach the images the user typed or dropped into the composer. Never an
-/// error for the paths: only a store failure stops the message.
-pub fn extract(text: &str, origin: &Origin<'_>, store: &mut Store) -> Result<Prepared> {
-    let mut found = Vec::new();
-    let text = scan(text, origin, &mut found);
-    Ok(Prepared {
-        text,
-        images: store_all(store, found)?,
-    })
+/// error: a path that cannot be attached stays text.
+pub fn extract(text: &str, origin: &Origin<'_>) -> Prepared {
+    let mut images = Vec::new();
+    let text = scan(text, origin, &mut images);
+    Prepared { text, images }
 }
 
 /// `/image PATH [text]`: the first token must be an image, and why not is
 /// said. The rest of the text is read as in the composer.
-pub fn extract_explicit(args: &str, origin: &Origin<'_>, store: &mut Store) -> Result<Prepared> {
+pub fn extract_explicit(args: &str, origin: &Origin<'_>) -> Result<Prepared> {
     let args = args.trim_start();
     ensure!(!args.is_empty(), "Usage: /image PATH [message]");
     let (end, token) = token_at(args, 0);
     let first = load(&candidate_path(&token, origin)?)?;
     let mut text = format!("{}{ATTACHED}", &args[..end]);
-    let mut found = vec![first];
-    text.push_str(&scan(&args[end..], origin, &mut found));
-    check_found(&found)?;
-    Ok(Prepared {
-        text,
-        images: store_all(store, found)?,
-    })
+    let mut images = vec![first];
+    text.push_str(&scan(&args[end..], origin, &mut images));
+    check_images(&images)?;
+    Ok(Prepared { text, images })
 }
 
 /// `--image PATH`, repeatable: each must be an image, and why not is said.
 /// Each is named on its own line after `text`.
-pub fn attach_paths(
-    text: &str,
-    paths: &[String],
-    origin: &Origin<'_>,
-    store: &mut Store,
-) -> Result<Prepared> {
+pub fn attach_paths(text: &str, paths: &[String], origin: &Origin<'_>) -> Result<Prepared> {
     let mut out = text.to_owned();
-    let mut found = Vec::new();
+    let mut images = Vec::new();
     for path in paths {
-        found.push(load(&candidate_path(path, origin)?)?);
+        images.push(load(&candidate_path(path, origin)?)?);
         out.push_str(&format!("\n{path}{ATTACHED}"));
     }
-    check_found(&found)?;
-    Ok(Prepared {
-        text: out,
-        images: store_all(store, found)?,
-    })
+    check_images(&images)?;
+    Ok(Prepared { text: out, images })
 }
 
-fn check_found(found: &[Found]) -> Result<()> {
-    check_total(found.iter().map(|f| f.data.len() as u64)).map_err(anyhow::Error::msg)
-}
-
-/// Keep the bytes; nothing is stored unless every image passed.
-fn store_all(store: &mut Store, found: Vec<Found>) -> Result<Vec<ImageRef>> {
-    check_found(&found)?;
-    found
-        .iter()
-        .map(|f| store.put_image(&f.name, &f.data))
-        .collect()
+/// The message caps, counting the bytes that will be stored: the shrunk
+/// pictures, not the files they came from.
+fn check_images(images: &[ImageRef]) -> Result<()> {
+    check_total(images.iter().map(|i| i.bytes)).map_err(anyhow::Error::msg)
 }
 
 /// Walk `text` for tokens that name an image; each one found is added to
-/// `found` and followed by a note. Everything else is copied as it is. A
-/// picture that would take the message over its caps stays plain text.
-fn scan(text: &str, origin: &Origin<'_>, found: &mut Vec<Found>) -> String {
+/// `images` and followed by a note. Everything else is copied as it is. A
+/// picture that cannot be attached, or would take the message over its caps,
+/// stays plain text.
+fn scan(text: &str, origin: &Origin<'_>, images: &mut Vec<ImageRef>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < text.len() {
@@ -130,18 +104,12 @@ fn scan(text: &str, origin: &Origin<'_>, found: &mut Vec<Found>) -> String {
         }
         match image_at(text, at, origin) {
             Some((path_end, end, picture))
-                if check_total(
-                    found
-                        .iter()
-                        .map(|f| f.data.len() as u64)
-                        .chain([picture.data.len() as u64]),
-                )
-                .is_ok() =>
+                if check_total(images.iter().map(|i| i.bytes).chain([picture.bytes])).is_ok() =>
             {
                 out.push_str(&text[at..path_end]);
                 out.push_str(ATTACHED);
                 out.push_str(&text[path_end..end]);
-                found.push(picture);
+                images.push(picture);
                 at = end;
             }
             _ => {
@@ -161,7 +129,7 @@ const TRAILING: [char; 9] = ['.', ',', ';', ':', '!', '?', ')', '"', '\''];
 /// token ends (the punctuation that trailed the path lies between), and the
 /// image. Both ends are offsets into `text`, so what was typed is kept as it
 /// was.
-fn image_at(text: &str, at: usize, origin: &Origin<'_>) -> Option<(usize, usize, Found)> {
+fn image_at(text: &str, at: usize, origin: &Origin<'_>) -> Option<(usize, usize, ImageRef)> {
     let (end, path, quoted) = token_span(text, at);
     let raw = &text[path.clone()];
     let lenient = |raw: &str| {
@@ -295,8 +263,9 @@ fn candidate_path(candidate: &str, origin: &Origin<'_>) -> Result<PathBuf> {
     })
 }
 
-/// Read the image at `path`, once, within the caps; the error says why not.
-fn load(path: &Path) -> Result<Found> {
+/// Read the image at `path` once and attach it, shrunk if the models would
+/// shrink it, within the caps; the error says why not.
+fn load(path: &Path) -> Result<ImageRef> {
     let shown = path.display();
     let meta = std::fs::metadata(path).map_err(|e| anyhow::anyhow!("Cannot read {shown}: {e}"))?;
     ensure!(meta.is_file(), "{shown} is not a regular file");
@@ -306,12 +275,13 @@ fn load(path: &Path) -> Result<Found> {
     check_size(&name, meta.len()).map_err(anyhow::Error::msg)?;
     let file = File::open(path).map_err(|e| anyhow::anyhow!("Cannot read {shown}: {e}"))?;
     let data = read_image(&name, &[], file).map_err(anyhow::Error::msg)?;
-    Ok(Found { name, data })
+    ImageRef::attach(&name, &data).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::store::Store;
 
     fn png() -> Vec<u8> {
         let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
@@ -346,12 +316,12 @@ mod tests {
         }
     }
 
-    fn run(f: &mut Fixture, text: &str) -> Result<Prepared> {
+    fn run(f: &mut Fixture, text: &str) -> Prepared {
         let origin = Origin {
             cwd: f.workspace.path(),
             home: Some(f.user.path()),
         };
-        extract(text, &origin, &mut f.store)
+        extract(text, &origin)
     }
 
     fn dropped(f: &Fixture) -> String {
@@ -362,7 +332,7 @@ mod tests {
     fn a_dragged_path_with_escaped_spaces_outside_the_workspace_is_attached_and_keeps_its_path() {
         let mut f = fixture();
         let path = dropped(&f);
-        let sent = run(&mut f, &format!("what is {path} doing?")).unwrap();
+        let sent = run(&mut f, &format!("what is {path} doing?"));
         // The model still sees where the file lives.
         assert_eq!(sent.text, format!("what is {path} [image attached] doing?"));
         assert_eq!(sent.images.len(), 1);
@@ -373,18 +343,28 @@ mod tests {
     fn quotes_file_urls_and_tilde_work() {
         let mut f = fixture();
         let quoted = format!("look '{}/My Shot.png'", f.outside.path().display());
-        assert_eq!(
-            run(&mut f, &quoted).unwrap().text,
-            format!("{quoted} [image attached]")
-        );
+        let quoted_run = run(&mut f, &quoted);
+        assert_eq!(quoted_run.text, format!("{quoted} [image attached]"));
         let url = format!("file://{}/My%20Shot.png", f.outside.path().display());
-        assert_eq!(
-            run(&mut f, &url).unwrap().text,
-            format!("{url} [image attached]")
-        );
-        let tilde = run(&mut f, "see ~/pic.PNG, please").unwrap();
+        let url_run = run(&mut f, &url);
+        assert_eq!(url_run.text, format!("{url} [image attached]"));
+        let tilde = run(&mut f, "see ~/pic.PNG, please");
         assert_eq!(tilde.text, "see ~/pic.PNG [image attached], please");
-        // The same picture under two names is one blob.
+        // The same picture under two names is one blob, stored with the
+        // message that carries the pictures.
+        assert_eq!(f.store.image_count().unwrap(), 0);
+        let images = [quoted_run.images, url_run.images, tilde.images].concat();
+        let id = f
+            .store
+            .create("img", "local", f.workspace.path(), "system")
+            .unwrap();
+        f.store
+            .append(
+                &id,
+                &builder_core::protocol::Message::text(builder_core::protocol::Role::User, "look")
+                    .with_images(images),
+            )
+            .unwrap();
         assert_eq!(f.store.image_count().unwrap(), 1);
     }
 
@@ -422,7 +402,7 @@ mod tests {
                 format!("\"{quoted} [image attached].\""),
             ),
         ] {
-            let sent = run(&mut f, &text).unwrap();
+            let sent = run(&mut f, &text);
             assert_eq!(sent.images.len(), 1, "{text}");
             assert_eq!(sent.text, expected, "{text}");
         }
@@ -430,7 +410,7 @@ mod tests {
         let odd = f.outside.path().join("odd!.png");
         std::fs::write(&odd, png()).unwrap();
         let text = format!("{}/odd\\!.png.", f.outside.path().display());
-        let sent = run(&mut f, &text).unwrap();
+        let sent = run(&mut f, &text);
         assert_eq!(sent.images.len(), 1);
         assert_eq!(
             sent.text,
@@ -452,7 +432,7 @@ mod tests {
             ("Resize assets/logo.png now", "assets/logo.png"),
             ("see assets/../top.png", "assets/../top.png"),
         ] {
-            let sent = run(&mut f, text).unwrap();
+            let sent = run(&mut f, text);
             assert_eq!(sent.images.len(), 1, "{text}");
             assert!(
                 sent.text.contains(&format!("{shows} [image attached]")),
@@ -466,7 +446,7 @@ mod tests {
             cwd: &f.workspace.path().join("sub"),
             home: None,
         };
-        let sent = extract("fix ../top.png", &origin, &mut f.store).unwrap();
+        let sent = extract("fix ../top.png", &origin);
         assert_eq!(sent.text, "fix ../top.png [image attached]");
     }
 
@@ -474,7 +454,7 @@ mod tests {
     fn only_an_existing_image_file_with_an_image_name_is_attached() {
         let mut f = fixture();
         let text = "don't read /etc/hosts or foo.png (not here) -- it's fine";
-        let sent = run(&mut f, text).unwrap();
+        let sent = run(&mut f, text);
         assert_eq!(sent.text, text);
         assert!(sent.images.is_empty());
     }
@@ -497,15 +477,59 @@ mod tests {
         let shot = f.outside.path().join("Screenshot");
         for path in [&fake, &missing, &big, &dir, &shot] {
             let text = format!("save it to {} please ~/nope.png", path.display());
-            let sent = run(&mut f, &text).unwrap();
+            let sent = run(&mut f, &text);
             assert_eq!(sent.text, text);
             assert!(sent.images.is_empty());
         }
-        assert_eq!(f.store.image_count().unwrap(), 0);
+    }
+
+    /// A PNG whose header says 4000x4000 but whose pixels are cut off.
+    fn truncated_png() -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        data.extend(4000u32.to_be_bytes());
+        data.extend(4000u32.to_be_bytes());
+        data.extend([8, 6, 0, 0, 0]);
+        data
     }
 
     #[test]
-    fn pictures_beyond_the_message_cap_stay_plain_text_and_nothing_is_orphaned() {
+    fn a_picture_that_cannot_be_shrunk_is_text_in_prose_and_an_error_when_explicit() {
+        let mut f = fixture();
+        let broken = f.outside.path().join("broken.png");
+        std::fs::write(&broken, truncated_png()).unwrap();
+        let text = format!("what is wrong with {}?", broken.display());
+        let sent = run(&mut f, &text);
+        assert_eq!(sent.text, text);
+        assert!(sent.images.is_empty());
+        let origin = Origin {
+            cwd: f.workspace.path(),
+            home: None,
+        };
+        let path = broken.display().to_string();
+        let error = extract_explicit(&path, &origin).unwrap_err().to_string();
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(attach_paths("x", &[path], &origin).is_err());
+    }
+
+    #[test]
+    fn the_message_cap_counts_the_bytes_that_are_stored() {
+        let mut f = fixture();
+        let big = f.outside.path().join("big.png");
+        let picture = image::RgbImage::from_fn(3000, 2000, |x, y| {
+            image::Rgb([(x / 40 % 256) as u8, (y / 30 % 256) as u8, 90])
+        });
+        picture.save(&big).unwrap();
+        let sent = run(&mut f, &big.display().to_string());
+        assert_eq!(sent.images.len(), 1);
+        assert_eq!(
+            sent.images[0].bytes,
+            sent.images[0].data.as_ref().unwrap().len() as u64
+        );
+        assert!(sent.images[0].bytes < std::fs::metadata(&big).unwrap().len());
+    }
+
+    #[test]
+    fn pictures_beyond_the_message_cap_stay_plain_text() {
         let mut f = fixture();
         let mut big = png();
         big.resize(builder_core::image::MAX_IMAGE_BYTES as usize - 1, 7);
@@ -518,9 +542,8 @@ mod tests {
             text.push_str(&format!("{} ", path.display()));
         }
         // Four of exactly 5 MiB fit in 20 MiB; the fifth is just a path.
-        let sent = run(&mut f, &text).unwrap();
+        let sent = run(&mut f, &text);
         assert_eq!(sent.images.len(), 4);
-        assert_eq!(f.store.image_count().unwrap(), sent.images.len());
         assert_eq!(
             sent.text.matches("[image attached]").count(),
             sent.images.len()
@@ -529,49 +552,30 @@ mod tests {
 
     #[test]
     fn the_explicit_forms_say_why_a_path_is_not_an_image() {
-        let mut f = fixture();
+        let f = fixture();
         let origin = Origin {
             cwd: f.workspace.path(),
             home: Some(f.user.path()),
         };
-        let sent = extract_explicit("~/pic.PNG what is this", &origin, &mut f.store).unwrap();
+        let sent = extract_explicit("~/pic.PNG what is this", &origin).unwrap();
         assert_eq!(sent.text, "~/pic.PNG [image attached] what is this");
         // Judged by content, so a dropped file without an extension is fine.
         std::fs::write(f.outside.path().join("Screenshot"), png()).unwrap();
         let path = format!("{}/Screenshot", f.outside.path().display());
-        assert_eq!(
-            extract_explicit(&path, &origin, &mut f.store)
-                .unwrap()
-                .images
-                .len(),
-            1
-        );
+        assert_eq!(extract_explicit(&path, &origin).unwrap().images.len(), 1);
         let fake = f.outside.path().join("fake.png");
         std::fs::write(&fake, "just text").unwrap();
-        let error = |args: &str, store: &mut Store| {
-            extract_explicit(args, &origin, store)
-                .unwrap_err()
-                .to_string()
-        };
-        assert!(
-            error(&fake.display().to_string(), &mut f.store)
-                .contains("not a PNG, JPEG, GIF or WebP")
-        );
-        assert!(error("nowhere.png", &mut f.store).contains("Cannot read"));
-        assert!(error("", &mut f.store).contains("Usage"));
+        let error = |args: &str| extract_explicit(args, &origin).unwrap_err().to_string();
+        assert!(error(&fake.display().to_string()).contains("not a PNG, JPEG, GIF or WebP"));
+        assert!(error("nowhere.png").contains("Cannot read"));
+        assert!(error("").contains("Usage"));
         // `--image PATH` is the same check, repeatable.
-        let both = attach_paths(
-            "review",
-            &["~/pic.PNG".into(), path.clone()],
-            &origin,
-            &mut f.store,
-        )
-        .unwrap();
+        let both = attach_paths("review", &["~/pic.PNG".into(), path.clone()], &origin).unwrap();
         assert_eq!(both.images.len(), 2);
         assert_eq!(
             both.text,
             format!("review\n~/pic.PNG [image attached]\n{path} [image attached]")
         );
-        assert!(attach_paths("x", &["nowhere.png".into()], &origin, &mut f.store).is_err());
+        assert!(attach_paths("x", &["nowhere.png".into()], &origin).is_err());
     }
 }

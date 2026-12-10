@@ -100,7 +100,7 @@ pub const COMMANDS: &[Command] = &[
     row(
         "/cost",
         Context,
-        "What this session has spent on model calls",
+        "What this session has used of each model: calls and tokens",
         "/cost",
         false,
     ),

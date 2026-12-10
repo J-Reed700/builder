@@ -3,9 +3,9 @@ mod allowance;
 mod calibration;
 mod compaction;
 mod context_memory;
-pub(crate) mod cost;
 mod events;
 mod execution;
+pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
 mod images;
@@ -111,8 +111,8 @@ pub struct Agent<P> {
     /// Where utility calls go (compaction and the user-memory handoff that
     /// comes with it): the `routing.small` target, which routing never moves
     /// the session to. It is an agent of its own on the same session and
-    /// workspace, so it is never routed and its calls are billed at its own
-    /// model's price. `None` leaves those calls to this agent's own model.
+    /// workspace, so it is never routed and its calls are recorded under its own
+    /// model. `None` leaves those calls to this agent's own model.
     pub utility: Option<Box<Agent<P>>>,
     /// The request notes this agent has already shown (see [`request_notes`]).
     /// Per agent, so a note shown in one session, subagent or scheduled run is
@@ -263,8 +263,8 @@ impl<P: Provider> Agent<P> {
         self.submit_with_images_and_context(store, prompt, Vec::new(), context)
     }
 
-    /// [`Self::submit`] with pictures, already in the store's blob table
-    /// ([`Store::put_image`]).
+    /// [`Self::submit`] with pictures, with their bytes attached
+    /// ([`ImageRef::attach`](builder_core::image::ImageRef::attach)); they are stored with the message.
     pub fn submit_with_images(
         &self,
         store: &mut Store,

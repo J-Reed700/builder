@@ -1,11 +1,11 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode, cost,
+    Agent, AgentEvent, ApprovalMode,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
     },
     subagent::WorktreeSubagentRequest,
-    subagent_slots,
+    subagent_slots, usage,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
@@ -14,7 +14,7 @@ use builder_core::{
 };
 use builder_provider::Provider;
 use builder_tools::{
-    Action, Risk, Workspace,
+    Action, FileMutationRecord, Risk, Workspace,
     permission_rules::{UserApproval, Verdict},
 };
 
@@ -454,11 +454,17 @@ impl<P: Provider> Agent<P> {
 
     /// Run an action that was allowed, giving the workspace the user's yes when
     /// an ask was put to them, so the check where it runs agrees.
-    async fn run_allowed(&self, action: &Action, approval: Option<UserApproval>) -> Result<String> {
-        match approval {
-            Some(approval) => self.workspace.execute_approved(action, approval).await,
-            None => self.workspace.execute_gated(action).await,
-        }
+    /// The file mutations the action made go into `mutations`, whether or not
+    /// it succeeded.
+    async fn run_allowed(
+        &self,
+        action: &Action,
+        approval: Option<UserApproval>,
+        mutations: &mut Vec<FileMutationRecord>,
+    ) -> Result<String> {
+        let recorded = self.workspace.execute_recorded(action, approval).await;
+        mutations.extend(recorded.mutations);
+        recorded.result
     }
 
     fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
@@ -582,13 +588,12 @@ impl<P: Provider> Agent<P> {
             .and_then(|_| UserApproval::from_answer(allowed));
         let mutation_path = action.target_path().filter(|_| action.is_file_mutation());
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
-        if mutation_path.is_some() {
-            let _ = self.workspace.take_mutations();
-            if let Ok(referenced) =
+        let mut mutations = Vec::new();
+        if mutation_path.is_some()
+            && let Ok(referenced) =
                 store.referenced_backup_paths_for_workspace(self.workspace.root())
-            {
-                self.workspace.set_protected_backups(referenced);
-            }
+        {
+            self.workspace.set_protected_backups(referenced);
         }
         let mut worktree_outcome = ToolOutcome::Succeeded;
         let execution = match action {
@@ -603,12 +608,8 @@ impl<P: Provider> Agent<P> {
                     Err(anyhow::anyhow!(
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
-                } else if request.calls_model()
-                    && let Err(error) = cost::ensure_within_cap(store, &self.session, &self.profile)
-                {
-                    Err(error)
                 } else {
-                    let metered = cost::Metered::new(&self.provider);
+                    let metered = usage::Metered::new(&self.provider);
                     let result = crate::research::execute_with_settings(
                         &metered,
                         store,
@@ -619,8 +620,13 @@ impl<P: Provider> Agent<P> {
                         &self.profile.pipeline,
                     )
                     .await;
-                    // Billed even when the analysis was then rejected.
-                    match cost::charge(store, &self.session, &self.profile, metered.into_tally()) {
+                    // Recorded even when the analysis was then rejected.
+                    match usage::record_usage(
+                        store,
+                        &self.session,
+                        &self.profile,
+                        metered.into_tally(),
+                    ) {
                         Ok(()) => result,
                         Err(error) => result.and(Err(error)),
                     }
@@ -708,20 +714,23 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                self.run_allowed(&shell, user_approval).await
+                self.run_allowed(&shell, user_approval, &mut mutations)
+                    .await
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
             Action::McpTool { name, arguments } => match &self.extensions {
                 Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
                 None => Err(anyhow::anyhow!("No MCP servers are configured")),
             },
-            action => self.run_allowed(action, user_approval).await,
+            action => {
+                self.run_allowed(action, user_approval, &mut mutations)
+                    .await
+            }
         };
         // Record undo checkpoints before reporting, on success and failure
         // alike: a tool that errors after writing still changed the file.
         let mut warnings = Vec::new();
         if mutation_path.is_some() {
-            let mutations = self.workspace.take_mutations();
             warnings.extend(self.record_checkpoints(store, mutations.iter().map(FileEdit::from)));
         }
         match execution {

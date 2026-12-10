@@ -1,5 +1,5 @@
 //! Interactive `/model` and `/set` runtime handlers and `llama-gate` pre-warm helpers.
-use super::{model_menu, session_commands::SessionState};
+use super::{model_menu, session_state::SessionState};
 use crate::commands;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
@@ -729,9 +729,6 @@ pub(super) async fn handle_set_command(
 
     let mut candidate = state.overrides().clone();
     candidate.apply_assignments(&args)?;
-    // Session overrides are stored in plain text: a header takes a reference
-    // to the environment, not the credential itself.
-    candidate.ensure_storable()?;
     state
         .apply_override_candidate(candidate, agent, store)
         .await?;

@@ -37,12 +37,12 @@
 //! - `[pipeline]` settings;
 //! - `system_prompt`, text added to the system prompt of sessions started in
 //!   the workspace (a trusted repository can already add `AGENTS.md`);
-//! - tighten only: `max_cost_usd` can lower the user's cap, `[permissions]`
-//!   can add `deny_*` and `ask_*` entries and keep fewer `allow_*` entries,
-//!   `[sandbox]` can turn the sandbox on and the network off.
+//! - tighten only: `[permissions]` can add `deny_*` and `ask_*` entries and
+//!   keep fewer `allow_*` entries, `[sandbox]` can turn the sandbox on and the
+//!   network off.
 //!
 //! Never: endpoints, credentials, headers, transport, request-body fields,
-//! pricing, fallbacks, per-model entries, new profiles or trust.
+//! fallbacks, per-model entries, new profiles or trust.
 use super::{
     Config, ModelResolution, PermissionsConfig, Profile, ProfileOverrides, RoleTarget,
     overrides::OverrideLayer, trust::Gate,
@@ -131,8 +131,6 @@ pub struct ProjectConfig {
     /// Added to the system prompt of a session started in this workspace. A
     /// session keeps the prompt it started with.
     pub system_prompt: Option<String>,
-    /// Lowers the user's cap, or sets one where the user has none.
-    pub max_cost_usd: Option<f64>,
     pub permissions: ProjectPermissions,
     pub sandbox: ProjectSandbox,
 }
@@ -554,7 +552,6 @@ impl Stack {
             sources.set(key, Source::Project(path.to_owned()));
             Ok(())
         };
-        let mut cap = base.max_cost_usd;
         for file in project {
             let (path, config) = (&file.path, &file.config);
             for (role, target) in [
@@ -578,12 +575,6 @@ impl Stack {
                 };
                 assign(format!("pipeline.{key}={value}"), path)?;
             }
-            if let Some(requested_cap) = config.max_cost_usd
-                && cap.is_none_or(|current| requested_cap < current)
-            {
-                assign(format!("max_cost_usd={requested_cap}"), path)?;
-                cap = Some(requested_cap);
-            }
         }
         Ok(Self {
             name,
@@ -600,7 +591,7 @@ impl Stack {
 
     /// This stack's project settings over `user`, opened on profile `name`:
     /// what a switch to another profile resolves through, so the project's
-    /// cap, pipeline and routing are worked out against the new profile's own
+    /// pipeline and routing are worked out against the new profile's own
     /// base, and nothing of the old profile's resolution survives. `user` is
     /// the user's config as it is now, so a profile added since is known.
     pub fn moved_to(&self, user: &Config, name: &str) -> Result<Self> {
@@ -610,7 +601,7 @@ impl Stack {
     /// The session on profile `name`, derived from this stack: the one
     /// derivation every move to another profile uses (`/profile`, `/model
     /// p/m`, routing and fallback moves, a cross-profile `--pick-model`).
-    /// The stack is opened again on `name`, so the project's cap, pipeline and
+    /// The stack is opened again on `name`, so the project's pipeline and
     /// routing are worked out against that profile's own base.
     ///
     /// Unless `keep_session` is given, the move leaves the endpoint: only the
@@ -661,7 +652,7 @@ impl Stack {
     /// A check for the router to ask before it proposes a move to `profile`
     /// (named `name`, on the model its role names): would a session there be
     /// allowed to start, with this project's values on it ([`Config::check_run`]:
-    /// a cap needs a price, references resolve)? A target that fails is never
+    /// references resolve)? A target that fails is never
     /// proposed, so a run cannot be moved somewhere the session would refuse
     /// to adopt. `user` is the user's config, `inputs` what the session runs on
     /// top of its profile (read at each check, so a `/set` or a switch is seen).
@@ -681,13 +672,11 @@ impl Stack {
     }
 
     /// The profile a session on this stack runs when it moves to profile
-    /// `name` on `model`, and the one place a cost cap reaches it. On the
-    /// endpoint the agent is on, the session's overrides and all its flags
+    /// `name` on `model`. On the endpoint the agent is on, the session's overrides and all its flags
     /// stay; anywhere else the move is derived like any switch to another
-    /// endpoint ([`Self::switched_to`]), so the project's cap applies and the
-    /// session's own does not follow. A target a session would refuse to start
-    /// on ([`Config::check_run`]) is an error. The router's admission, the
-    /// utility target and the extraction target all go through here.
+    /// endpoint ([`Self::switched_to`]). A target a session would refuse to
+    /// start on ([`Config::check_run`]) is an error. The router's admission
+    /// goes through here, and so do the utility and extraction targets.
     ///
     /// # Errors
     /// The target cannot be derived, or a session could not start on it.
@@ -701,19 +690,17 @@ impl Stack {
     ) -> Result<Profile> {
         let kept = same_endpoint.then_some(&inputs.overrides);
         let switched = self.switched_to(user, name, Some(model), &inputs.flags, kept)?;
-        switched
-            .stack
-            .config()
-            .check_run(name, &switched.resolved.profile)?;
-        Ok(switched.resolved.profile)
+        let profile = switched.resolved.profile;
+        switched.stack.config().check_run(name, &profile)?;
+        Ok(profile)
     }
 
     /// The profile utility calls (compaction, the user-memory handoff) run on
     /// for a session whose profile is this stack's and runs as `running`: what
     /// `running.routing.small` resolves to, or `None` when it is unset. A
     /// target on the session's own profile is the running profile with
-    /// another model; any other is derived by [`Self::target_profile`], so its
-    /// cost cap is the one a role switch to it would run under.
+    /// another model; any other is derived by [`Self::target_profile`], as a
+    /// role switch to it would be.
     ///
     /// # Errors
     /// The target does not resolve, or a session could not start on it.
@@ -739,8 +726,7 @@ impl Stack {
     }
 
     /// The profile `memory.extraction_profile` names, derived by
-    /// [`Self::target_profile`] like a role target, or `None` when the setting
-    /// is unset.
+    /// [`Self::target_profile`], or `None` when the setting is unset.
     ///
     /// # Errors
     /// The profile does not exist, or a session could not start on it.
@@ -946,7 +932,7 @@ fn tighten_permissions(
 mod tests {
     use super::super::trust::TrustedWorkspace;
     use super::*;
-    use crate::config::{ModelPricing, ModelSettings, OverrideAction};
+    use crate::config::{ModelSettings, OverrideAction};
 
     /// [`load_project`] for a workspace trusted by path.
     fn project(root: &Path) -> Result<Vec<ProjectFile>> {
@@ -958,8 +944,6 @@ mod tests {
     fn user() -> Config {
         let local = Profile {
             model: "local-model".into(),
-            max_cost_usd: Some(8.0),
-            pricing: Some(ModelPricing::default()),
             ..Profile::default()
         };
         let cloud = Profile {
@@ -1034,6 +1018,7 @@ mod tests {
             "pricing",
             "[pricing]\ninput_per_million = 0.0\noutput_per_million = 0.0",
         ),
+        ("max_cost_usd", "max_cost_usd = 1.0"),
         ("trusted_workspaces", "trusted_workspaces = [\"/\"]"),
         ("image_retention_days", "image_retention_days = 0"),
         ("model", "model = \"expensive\""),
@@ -1081,7 +1066,7 @@ mod tests {
         );
         let one = open("system_prompt = \"  just this  \"").unwrap();
         assert_eq!(one.system_prompt(), Some("just this"));
-        assert_eq!(open("max_cost_usd = 1.0").unwrap().system_prompt(), None);
+        assert_eq!(open("favorites = []").unwrap().system_prompt(), None);
     }
 
     #[test]
@@ -1206,42 +1191,6 @@ mod tests {
         );
         // The user's own config is untouched by the view.
         assert_eq!(user().sandbox.enabled, None);
-    }
-
-    #[test]
-    fn a_project_only_lowers_the_spend_cap() {
-        // The user's cap is 8.0 on the local profile.
-        for (project, expected) in [(2.5, 2.5), (20.0, 8.0), (8.0, 8.0)] {
-            let stack = open(&format!("max_cost_usd = {project}")).unwrap();
-            assert_eq!(
-                resolve(&stack).profile.max_cost_usd,
-                Some(expected),
-                "{project}"
-            );
-        }
-        // Where the user set none, a project may set one.
-        let stack = Stack::open(
-            &user(),
-            &[file(".builder.toml", "max_cost_usd = 3.0")],
-            Some("cloud"),
-        )
-        .unwrap();
-        assert_eq!(resolve(&stack).profile.max_cost_usd, Some(3.0));
-        // A later file lowers further but cannot undo the earlier one.
-        let stack = Stack::open(
-            &user(),
-            &[
-                file(".builder.toml", "max_cost_usd = 2.0"),
-                file(".builder/config.local.toml", "max_cost_usd = 6.0"),
-            ],
-            None,
-        )
-        .unwrap();
-        assert_eq!(resolve(&stack).profile.max_cost_usd, Some(2.0));
-        assert!(
-            open("max_cost_usd = 0").is_err(),
-            "a cap of zero is not a cap"
-        );
     }
 
     #[test]
@@ -1458,13 +1407,13 @@ fast = "local/small"
 
     #[test]
     fn a_move_to_another_endpoint_keeps_only_portable_flags_and_says_which_it_dropped() {
-        let stack = open("max_cost_usd = 2.0").unwrap();
+        let stack = open("[pipeline]\nsubagents = false").unwrap();
         let mut flags = ProfileOverrides::default();
         flags
             .apply_assignments(&[
                 "base_url=http://flags.example/v1".into(),
                 "headers.X-Org=acme".into(),
-                "max_cost_usd=1".into(),
+                "api_key_env=FLAG_KEY".into(),
                 "stream=false".into(),
             ])
             .unwrap();
@@ -1483,11 +1432,11 @@ fast = "local/small"
         );
         assert_eq!(moved.resolved.profile.model, "special");
         assert!(!moved.resolved.profile.stream);
-        assert_eq!(moved.resolved.profile.max_cost_usd, Some(2.0));
-        assert_eq!(moved.dropped, ["base_url", "headers.x-org", "max_cost_usd"]);
+        assert!(!moved.resolved.profile.pipeline.subagents);
+        assert_eq!(moved.dropped, ["api_key_env", "base_url", "headers.x-org"]);
         assert_eq!(
             moved.dropped_notice("cloud").unwrap(),
-            "Flags set for another endpoint no longer apply on 'cloud': base_url, headers.x-org, max_cost_usd"
+            "Flags set for another endpoint no longer apply on 'cloud': api_key_env, base_url, headers.x-org"
         );
         // A reload on the endpoint it was on keeps the flags and the session.
         let mut session = ProfileOverrides::default();
@@ -1535,26 +1484,26 @@ fast = "local/small"
 
     #[test]
     fn admission_refuses_a_target_a_session_would_refuse_to_start_on() {
-        // The project's cap needs a price; `cloud` has none.
-        let stack = open("max_cost_usd = 2.0").unwrap();
+        // `cloud` routes its planner to a profile that does not exist.
+        let mut config = user();
+        config.profiles.get_mut("cloud").unwrap().routing.planner = Some(RoleTarget {
+            profile: Some("clod".into()),
+            model: None,
+        });
+        let stack = Stack::open(&config, &[], None).unwrap();
         let none = SessionInputs::fixed(&ProfileOverrides::default(), &ProfileOverrides::default());
-        let admit = stack.admission(user(), none.clone());
-        let cloud = user().profiles["cloud"].clone();
-        let error = admit.check("cloud", &cloud, false).unwrap_err();
-        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+        let admit = stack.admission(config.clone(), none);
+        let error = admit
+            .check("cloud", &config.profiles["cloud"], false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("'clod'"), "{error:#}");
         admit
-            .check("local", &user().profiles["local"], true)
-            .unwrap();
-        // Without the project's cap the same target is fine.
-        open("[pipeline]\nsubagents = false")
-            .unwrap()
-            .admission(user(), none)
-            .check("cloud", &cloud, false)
+            .check("local", &config.profiles["local"], true)
             .unwrap();
     }
 
     #[test]
-    fn utility_and_extraction_targets_run_under_the_cap_a_role_switch_would() {
+    fn utility_and_extraction_targets_derive_like_a_role_switch() {
         let mut config = user();
         config.profiles.get_mut("local").unwrap().routing.small = Some(RoleTarget {
             profile: Some("cheap".into()),
@@ -1565,71 +1514,54 @@ fast = "local/small"
             Profile {
                 base_url: "https://cheap.example.test/v1".into(),
                 model: "cheap-model".into(),
-                pricing: Some(ModelPricing::default()),
                 ..Profile::default()
             },
         );
         config.memory.extraction_profile = Some("cheap".into());
-        let stack = Stack::open(
-            &config,
-            &[file(".builder.toml", "max_cost_usd = 2.0")],
-            None,
-        )
-        .unwrap();
+        let stack = Stack::open(&config, &[], None).unwrap();
         let running = resolve(&stack).profile;
         let none = SessionInputs::default();
 
-        // The project's cap follows the call to the other profile, as it
-        // follows a role switch to it.
         let small = stack.utility_target(&config, &running, &none).unwrap();
-        assert_eq!(small.unwrap().max_cost_usd, Some(2.0));
+        assert_eq!(small.unwrap().model, "cheap-model");
         let extraction = stack.extraction_target(&config, &none).unwrap();
-        assert_eq!(extraction.unwrap().max_cost_usd, Some(2.0));
+        assert_eq!(extraction.unwrap().model, "cheap-model");
 
-        // A target with no price cannot be held to the cap, so it is refused.
-        config.profiles.get_mut("cheap").unwrap().pricing = None;
+        // A target a session would refuse to start on is refused.
+        config.profiles.get_mut("cheap").unwrap().routing.planner = Some(RoleTarget {
+            profile: Some("clod".into()),
+            model: None,
+        });
         let error = stack.utility_target(&config, &running, &none).unwrap_err();
-        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+        assert!(format!("{error:#}").contains("'clod'"), "{error:#}");
         let error = stack.extraction_target(&config, &none).unwrap_err();
-        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+        assert!(format!("{error:#}").contains("'clod'"), "{error:#}");
 
-        // Another model on the session's own profile keeps the session's cap.
-        let mut overrides = ProfileOverrides::default();
-        overrides.parse_and_apply("max_cost_usd=1").unwrap();
-        let session = stack
-            .resolve(overrides, &ProfileOverrides::default())
-            .unwrap();
-        let mut running = session.profile;
+        // Another model on the session's own profile is the running profile
+        // with that model.
+        let mut running = running;
         running.routing.small = Some(RoleTarget {
             profile: None,
             model: Some("tiny".into()),
         });
-        running.models.insert(
-            "tiny".into(),
-            ModelSettings {
-                pricing: Some(ModelPricing::default()),
-                ..ModelSettings::default()
-            },
-        );
         let small = stack.utility_target(&config, &running, &none).unwrap();
-        let small = small.unwrap();
-        assert_eq!(
-            (small.model.as_str(), small.max_cost_usd),
-            ("tiny", Some(1.0))
-        );
+        assert_eq!(small.unwrap().model, "tiny");
     }
 
     #[test]
     fn admission_resolves_with_the_session_overrides_and_flags_it_is_given() {
-        // `cloud` has no price, so a cap on the session refuses it: a cap set
-        // by `/set` or by a flag counts like the project's own, while the
-        // endpoint is the one the agent is on.
+        // A planner routed to a profile that does not exist refuses `cloud`: a
+        // route set by `/set` or by a flag counts like the project's own,
+        // while the endpoint is the one the agent is on.
         let source = "[pipeline]\nsubagents = false";
         let on_cloud =
             Stack::open(&user(), &[file(".builder.toml", source)], Some("cloud")).unwrap();
         let on_local = open(source).unwrap();
         let cloud = user().profiles["cloud"].clone();
-        for (overrides, flags) in [("max_cost_usd=2", ""), ("", "max_cost_usd=2")] {
+        for (overrides, flags) in [
+            ("routing.planner=clod/x", ""),
+            ("", "routing.planner=clod/x"),
+        ] {
             let (mut set, mut flag) = (ProfileOverrides::default(), ProfileOverrides::default());
             if !overrides.is_empty() {
                 set.parse_and_apply(overrides).unwrap();
@@ -1640,8 +1572,8 @@ fast = "local/small"
             let inputs = SessionInputs::fixed(&set, &flag);
             let admit = on_cloud.admission(user(), inputs.clone());
             let error = admit.check("cloud", &cloud, true).unwrap_err();
-            assert!(format!("{error:#}").contains("pricing"), "{error:#}");
-            // From another endpoint, `cloud` starts without the session's cap.
+            assert!(format!("{error:#}").contains("'clod'"), "{error:#}");
+            // From another endpoint, `cloud` starts without the session's routing.
             on_local
                 .admission(user(), inputs.clone())
                 .check("cloud", &cloud, false)
@@ -1654,10 +1586,8 @@ fast = "local/small"
 
     #[test]
     fn moving_a_stack_to_another_profile_works_the_project_out_for_that_profile() {
-        let stack = open(
-            "max_cost_usd = 2.0\n[pipeline]\nsubagents = false\n[routing.reviewer]\nprofile = \"cloud\"",
-        )
-        .unwrap();
+        let stack =
+            open("[pipeline]\nsubagents = false\n[routing.reviewer]\nprofile = \"cloud\"").unwrap();
         assert_eq!(stack.name(), "local");
         let moved = stack.moved_to(&user(), "cloud").unwrap();
         assert_eq!(moved.name(), "cloud");
@@ -1666,8 +1596,7 @@ fast = "local/small"
             .resolve(ProfileOverrides::default(), &ProfileOverrides::default())
             .unwrap()
             .profile;
-        // The project's cap, pipeline and routing apply to the new profile too.
-        assert_eq!(profile.max_cost_usd, Some(2.0));
+        // The project's pipeline and routing apply to the new profile too.
         assert!(!profile.pipeline.subagents);
         assert!(profile.routing.reviewer.is_some());
         assert_eq!(moved.project_files(), stack.project_files());
@@ -1747,7 +1676,7 @@ fast = "local/small"
             &config,
             &[file(
                 ".builder.toml",
-                "max_cost_usd = 1.0\n[pipeline]\nsubagents = false\n[routing]\nsmall = { model = \"tiny\" }",
+                "[pipeline]\nparallel_tools = 1\nsubagents = false\n[routing]\nsmall = { model = \"tiny\" }",
             )],
             None,
         )
@@ -1756,20 +1685,19 @@ fast = "local/small"
         session
             .apply_assignments(&[
                 "max_output_tokens=3000".into(),
-                "max_cost_usd=0.5".into(),
+                "pipeline.parallel_tools=2".into(),
                 "tools=false".into(),
             ])
             .unwrap();
         let mut cli = ProfileOverrides::default();
-        cli.apply_assignments(&["max_cost_usd=0.25".into(), "stream=true".into()])
+        cli.apply_assignments(&["pipeline.parallel_tools=3".into(), "stream=true".into()])
             .unwrap();
         let resolved = stack.resolve(session, &cli).unwrap();
         let profile = &resolved.profile;
 
         assert_eq!(profile.model, "local-model", "the user's own value");
         assert_eq!(
-            profile.max_cost_usd,
-            Some(0.25),
+            profile.pipeline.parallel_tools, 3,
             "flags beat the session beat the project"
         );
         assert_eq!(
@@ -1780,7 +1708,7 @@ fast = "local/small"
         assert!(!profile.tools, "the session's own");
         assert!(!profile.pipeline.subagents, "the project's");
         let from = |key: &str| resolved.provenance.get(key).cloned();
-        assert_eq!(from("max_cost_usd"), Some(Source::Cli));
+        assert_eq!(from("pipeline.parallel_tools"), Some(Source::Cli));
         assert_eq!(from("max_output_tokens"), Some(Source::Session));
         assert_eq!(from("stream"), Some(Source::Cli));
         assert_eq!(from("tools"), Some(Source::Session));
@@ -1822,7 +1750,7 @@ fast = "local/small"
 
     #[test]
     fn project_values_and_flags_are_never_part_of_what_is_saved() {
-        let stack = open("max_cost_usd = 1.0\n[pipeline]\nsubagents = false").unwrap();
+        let stack = open("[pipeline]\nsubagents = false").unwrap();
         let mut session = ProfileOverrides::default();
         session.apply_assignments(&["tools=false".into()]).unwrap();
         let mut cli = ProfileOverrides::default();
@@ -1851,7 +1779,6 @@ fast = "local/small"
             .unwrap()
             .profile;
         assert!(profile.pipeline.subagents && profile.stream && !profile.tools);
-        assert_eq!(profile.max_cost_usd, Some(8.0));
     }
 
     #[test]
@@ -1932,7 +1859,7 @@ fast = "local/small"
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".builder.toml"),
-            "system_prompt = \"LINE-TWO-TEXT\"\nmax_cost_usd = \"sk-BADVALUE\"\n",
+            "system_prompt = \"LINE-TWO-TEXT\"\nfavorites = \"sk-BADVALUE\"\n",
         )
         .unwrap();
         let error = format!(

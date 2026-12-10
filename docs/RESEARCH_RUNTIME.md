@@ -79,7 +79,7 @@ A candidate copy is **not an OS sandbox**. Its command still runs with the user'
 
 `tests/research_runtime.rs` covers stale/removed contracts, caller changes, changed candidates, contradictory later failures, false completion, independent review, denial, uncertain execution, persistent candidate budgets, source navigation and exact archived-history pagination. `tests/research_evals.rs` verifies that held-out graders reject the original bugs and accept known fixes.
 
-The opt-in model evaluation compares baseline, memory, and memory-plus-research with the same profile. Every case/ablation receives a fresh workspace and store. Hidden graders run separately and are never exposed to the actor. Reports include held-out success, false verified outcomes, runtime completion, calls, tool usage, time, and serialized prompt bytes. Byte counts are not token usage; dollars are unavailable without endpoint usage/pricing. Two small Rust contract cases do not establish performance on real-world SWE benchmarks.
+The opt-in model evaluation compares baseline, memory, and memory-plus-research with the same profile. Every case/ablation receives a fresh workspace and store. Hidden graders run separately and are never exposed to the actor. Reports include held-out success, false verified outcomes, runtime completion, calls, tool usage, time, and serialized prompt bytes. Byte counts are not token usage; dollars are not reported. Two small Rust contract cases do not establish performance on real-world SWE benchmarks.
 
 ```sh
 BUILDER_RESEARCH_EVAL_HOME="$HOME/.config/builder" \

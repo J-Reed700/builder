@@ -49,7 +49,8 @@ pub struct ImageRef {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    /// The bytes, present only on a message built for a request. Never saved.
+    /// The bytes, on a reference just attached and on a message built for a
+    /// request. Never serialized: the store keeps them as a blob.
     #[serde(skip)]
     pub data: Option<Arc<Vec<u8>>>,
 }
@@ -87,6 +88,24 @@ impl ImageRef {
         })?;
         check_size(name, data.len() as u64)?;
         Ok(media_type)
+    }
+
+    /// Validate `data` as an image and return the reference for a message,
+    /// carrying its bytes. A picture the models would shrink anyway is
+    /// shrunk ([`fit_for_models`]), so the hash, size and dimensions are the
+    /// kept bytes'. Every attachment comes through here, so a bad picture is
+    /// refused when it is attached.
+    ///
+    /// Nothing is stored: the store keeps the bytes, once however many times
+    /// the same picture is sent, in the transaction that appends the message
+    /// carrying the reference, so a picture attached and never sent leaves
+    /// nothing behind.
+    pub fn attach(name: &str, data: &[u8]) -> Result<Self, String> {
+        Self::validate(name, data)?;
+        let data = fit_for_models(data)?;
+        let mut image = Self::describe(name, &data)?;
+        image.data = Some(Arc::new(data.into_owned()));
+        Ok(image)
     }
 
     /// Check `data` is a supported image within the cap and describe it.
@@ -331,9 +350,30 @@ impl RequestBudget {
     }
 }
 
-/// How much of the start of a file is enough to tell whether it is an image:
-/// the size a JPEG gives follows its metadata blocks.
-pub const SNIFF_BYTES: u64 = 64 * 1024;
+/// How much of the start of a file `sniff` reads before it decides: enough
+/// for the signature and the size header of every format but JPEG.
+const SNIFF_BYTES: u64 = 64 * 1024;
+
+/// The start of a file, enough to tell whether it is an image. PNG, GIF and
+/// WebP give their size within their first bytes. A JPEG gives its size in
+/// the frame header, which follows its EXIF, ICC and XMP segments and can be
+/// any distance in, so a JPEG whose header has not appeared yet is read on,
+/// up to the most an image may hold. Anything else stops at `SNIFF_BYTES`.
+pub fn sniff(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    reader.by_ref().take(SNIFF_BYTES).read_to_end(&mut head)?;
+    while head.starts_with(&[0xFF, 0xD8, 0xFF])
+        && (head.len() as u64) < MAX_IMAGE_BYTES
+        && dimensions(&head).is_none()
+    {
+        let before = head.len();
+        reader.by_ref().take(SNIFF_BYTES).read_to_end(&mut head)?;
+        if head.len() == before {
+            break;
+        }
+    }
+    Ok(head)
+}
 
 /// The media type of an image, from its magic bytes and a header that gives
 /// its size. Text that only begins `GIF89a` is not an image.
@@ -543,6 +583,62 @@ pub(crate) mod tests {
             assert_eq!(media_type(&data), None, "{what}");
             assert!(!looks_like_image(&data), "{what}");
             assert!(ImageRef::describe("x", &data).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_jpeg_whose_size_follows_a_large_metadata_block_is_still_an_image() {
+        // An APP1 segment (EXIF, XMP) of 60000 bytes, then the frame header.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend(60_000u16.to_be_bytes());
+        jpeg.resize(4 + 60_000, 0);
+        jpeg.extend([0xFF, 0xC0, 0, 11, 8, 0, 20, 0, 30, 3, 1, 0x11, 0]);
+        let sniffed = sniff(&mut &jpeg[..]).unwrap();
+        assert_eq!(media_type(&sniffed), Some("image/jpeg"));
+        // Several of them put it beyond the first 64 KiB.
+        let mut padded = vec![0xFF, 0xD8];
+        for _ in 0..3 {
+            padded.extend([0xFF, 0xE1]);
+            padded.extend(60_000u16.to_be_bytes());
+            padded.resize(padded.len() + 60_000 - 2, 0);
+        }
+        padded.extend(&jpeg[jpeg.len() - 13..]);
+        assert!(padded.len() > 64 * 1024);
+        let sniffed = sniff(&mut &padded[..]).unwrap();
+        assert_eq!(dimensions(&sniffed), Some((30, 20)));
+        assert_eq!(media_type(&sniffed), Some("image/jpeg"));
+    }
+
+    /// A reader that counts the bytes it hands out.
+    struct Counting<R>(R, usize);
+
+    impl<R: Read> Read for Counting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn only_a_jpeg_still_looking_for_its_size_is_read_past_the_first_64_kib() {
+        for (what, data, read) in [
+            ("text", vec![b'a'; 1 << 20], 64 * 1024),
+            (
+                "png",
+                png(4, 3).into_iter().chain(vec![0; 1 << 20]).collect(),
+                64 * 1024,
+            ),
+            // A JPEG whose header never comes stops at what an image may hold.
+            (
+                "jpeg without a frame header",
+                [vec![0xFF, 0xD8, 0xFF, 0xE1], vec![0; 8 << 20]].concat(),
+                MAX_IMAGE_BYTES as usize,
+            ),
+        ] {
+            let mut reader = Counting(&data[..], 0);
+            let head = sniff(&mut reader).unwrap();
+            assert_eq!((reader.1, head.len()), (read, read), "{what}");
         }
     }
 
