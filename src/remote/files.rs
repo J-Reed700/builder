@@ -8,6 +8,10 @@
 //! file handle is verified after it is opened, so a link swapped in between
 //! the check and the open cannot lead outside.
 
+// A finished HTTP response is the error of a handler's helpers: the caller
+// returns it as is, so boxing it would only add a layer.
+#![allow(clippy::result_large_err)]
+
 use super::auth::problem;
 use super::catalog::{chat_folder, scoped_session};
 use super::{RemoteOptions, Shared};
