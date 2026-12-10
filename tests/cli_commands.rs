@@ -11,7 +11,7 @@ use builder_core::{
     store::Store,
 };
 use serde_json::{Value, json};
-use std::{path::Path, process::Output};
+use std::{path::Path, process::Output, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tools {
@@ -1527,4 +1527,257 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
     assert_eq!(reloaded.profiles["local"].model, "stale-model");
     assert_eq!(reloaded.profiles["local"].base_url, "http://127.0.0.1:9/v1");
     assert_eq!(reloaded.profiles["local"].completion.temperature, Some(0.6));
+}
+
+#[tokio::test]
+async fn model_text_through_a_project_alias_says_where_it_went() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, false);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.insert(
+        "other".into(),
+        Profile {
+            base_url: server.url.clone(),
+            model: "other-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nfast = \"other/quick\"\n",
+    )
+    .unwrap();
+
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "fast", "config", "show", "--effective"],
+    )
+    .await;
+    ok(&output);
+    let notice = stderr(&output);
+    assert!(
+        notice.contains("Using other/quick (alias 'fast' from project file"),
+        "{notice}"
+    );
+    // A model on the same profile, with no alias, is not announced.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "plain-id", "config", "show", "--effective"],
+    )
+    .await;
+    ok(&output);
+    assert!(!stderr(&output).contains("Using "), "{}", stderr(&output));
+}
+
+fn two_profiles(home: &Path, local_url: &str, other_url: &str) {
+    save_config(home, local_url, false);
+    let mut config = Config::load(home).unwrap();
+    config.profiles.insert(
+        "other".into(),
+        Profile {
+            base_url: other_url.into(),
+            model: "other-home".into(),
+            stream: false,
+            ..Profile::default()
+        },
+    );
+    config.save(home).unwrap();
+}
+
+#[tokio::test]
+async fn an_alias_that_moves_the_profile_leaves_the_endpoint_flags_behind() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nqwen = \"other/quick\"\n",
+    )
+    .unwrap();
+
+    // Moved by the project's alias: the address typed for `local` stays behind.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--model",
+            "qwen",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "config",
+            "show",
+            "--effective",
+        ],
+    )
+    .await;
+    let text = ok(&output);
+    assert!(text.contains("https://other.example/v1"), "{text}");
+    assert!(!text.contains("127.0.0.1:8080"), "{text}");
+    assert!(
+        stderr(&output).contains("no longer apply on 'other': base_url"),
+        "{}",
+        stderr(&output)
+    );
+    // Named by the user, `other/quick` and the address go together.
+    let text = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--model",
+            "other/quick",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "config",
+            "show",
+            "--effective",
+        ],
+    )
+    .await);
+    assert!(text.contains("127.0.0.1:8080"), "{text}");
+}
+
+#[tokio::test]
+async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable_server_does_not() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"},{"id":"qwen3:8b"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    // `qwen3:8b` is served by `local` but named nowhere in the config.
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\n\"qwen3:8b\" = \"other/quick\"\n",
+    )
+    .unwrap();
+    // A session start asks the server; `doctor` is one, and prints the profile.
+    let args = ["--model", "qwen3:8b", "doctor"];
+    let output = builder(home.path(), workspace.path(), &args).await;
+    let text = stdout(&output);
+    assert!(text.contains("Effective profile 'local'"), "{text}");
+    assert!(!stderr(&output).contains("Using "), "{}", stderr(&output));
+
+    // The server cannot be reached: the alias applies, with its notice.
+    two_profiles(
+        home.path(),
+        "http://127.0.0.1:9/v1",
+        "https://other.example/v1",
+    );
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    let output = builder(home.path(), workspace.path(), &args).await;
+    let text = stdout(&output);
+    assert!(text.contains("Effective profile 'other'"), "{text}");
+    assert!(
+        stderr(&output).contains("Using other/quick (alias 'qwen3:8b' from project file"),
+        "{}",
+        stderr(&output)
+    );
+    // Said once: the server did not answer, so the alias applies.
+    assert!(
+        stderr(&output).contains("did not answer"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A server that accepts connections and never answers, and how many it saw.
+async fn a_server_that_never_answers() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = seen.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_commands_not_at_all()
+{
+    let (url, seen) = a_server_that_never_answers().await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nfast = \"other/quick\"\n",
+    )
+    .unwrap();
+
+    // `config show --effective` and `config validate` never open a connection.
+    for args in [
+        ["--model", "fast", "config", "show", "--effective"].as_slice(),
+        ["--model", "fast", "config", "validate"].as_slice(),
+    ] {
+        builder(home.path(), workspace.path(), args).await;
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{args:?}"
+        );
+    }
+
+    // A session start asks once, gives up after a few seconds, and says so.
+    let started = std::time::Instant::now();
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "fast", "doctor"],
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    let said = stderr(&output);
+    assert!(said.contains("did not answer"), "{said}");
+    assert!(stdout(&output).contains("Effective profile 'other'"));
 }

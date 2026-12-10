@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    config::{Config, ProfileOverrides},
+    config::{Config, ProfileOverrides, SessionInputs},
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
@@ -152,7 +152,11 @@ async fn execute(
         definition.profile.clone(),
         agent.profile.clone(),
         stack.config().profiles.clone(),
-    );
+    )
+    .with_admission(stack.admission(
+        config.clone(),
+        SessionInputs::fixed(&ProfileOverrides::default(), &ProfileOverrides::default()),
+    ));
     let router = router.is_active().then_some(&mut router);
     agent
         .run_with_options(

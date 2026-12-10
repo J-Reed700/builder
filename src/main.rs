@@ -9,7 +9,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{self, Config, ProfileOverrides},
+    config::{self, Config, ProfileOverrides, SessionInputs, TypedFlags},
     store::Store,
 };
 use builder_provider::Endpoint;
@@ -188,18 +188,22 @@ async fn app(cli: Cli) -> Result<()> {
     // workspace's project settings join the stack, an untrusted one's are
     // ignored (and `Workspace::notices` says so below).
     let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
-    let (mut stack, _, flags) = commands::config::open_selected_stack(
-        &config,
-        &gate,
-        &cli,
-        resume.as_ref().map(|s| s.profile.as_str()),
-    )?;
-    let (mut profile_name, mut base_profile) = (stack.name().to_owned(), stack.base().clone());
+    let resumed_profile = resume.as_ref().map(|s| s.profile.as_str());
+    // The one place the active server is asked what it serves, and only for a
+    // project's alias that would move `--model` to another profile.
+    let (served, served_notice) =
+        commands::config::served_for_start(&config, &gate, &cli, resumed_profile).await;
+    if let Some(said) = served_notice {
+        eprintln!("{said}");
+    }
+    let (mut stack, _, flags) =
+        commands::config::open_selected_stack(&config, &gate, &cli, resumed_profile, &served)?;
+    let mut profile_name = stack.name().to_owned();
     // Only the session's own overrides are saved; the project's values and
     // this run's flags are layered over them by `stack.resolve`.
     let mut session_overrides = match &resume {
         Some(saved) if stack.name() == saved.profile => {
-            let (restored, dropped) = store.restore_session_overrides(&saved.id, &base_profile)?;
+            let (restored, dropped) = store.restore_session_overrides(&saved.id, stack.base())?;
             for message in dropped {
                 eprintln!(
                     "Warning: dropped saved override {}; resuming without it.",
@@ -233,6 +237,10 @@ async fn app(cli: Cli) -> Result<()> {
     if let Some(Command::Models { all: true }) = &cli.command {
         return commands::diagnostics::list_all(&stack, &resolved).await;
     }
+    // What was typed, and the endpoint it was typed for: a session that moves
+    // to another profile keeps only the portable part, and gets all of it
+    // back on returning here.
+    let typed = TypedFlags::for_stack(flags.clone(), &stack);
     if diagnosing {
         return commands::diagnostics::run(
             matches!(cli.command, Some(Command::Doctor)),
@@ -271,7 +279,7 @@ async fn app(cli: Cli) -> Result<()> {
         let config_model = resolved
             .overrides
             .get("model")
-            .map(|_| base_profile.model.as_str());
+            .map(|_| stack.base().model.as_str());
         let current = Current {
             profile: &profile_name,
             model: &profile.model,
@@ -292,11 +300,17 @@ async fn app(cli: Cli) -> Result<()> {
                 let same_profile = chosen_profile == profile_name;
                 if !same_profile {
                     // Another profile is a different endpoint: the session
-                    // starts on it whole, with only the chosen model.
-                    (stack, _) =
-                        builder::startup::open_stack(&config, &gate, Some(&chosen_profile))?;
+                    // starts on it whole, with only the chosen model, the
+                    // project's values worked out for it and the flags that
+                    // are not about the endpoint the user was looking at.
+                    let switched =
+                        stack.switched_to(&config, &chosen_profile, Some(&chosen), &typed, None)?;
+                    if let Some(said) = switched.dropped_notice(&chosen_profile) {
+                        eprintln!("{}", ui::safe(&said));
+                    }
+                    flags = switched.flags;
+                    stack = switched.stack;
                     profile_name = stack.name().to_owned();
-                    base_profile = stack.base().clone();
                     session_overrides = ProfileOverrides::default();
                 }
                 session_overrides.set_model(&chosen)?;
@@ -307,10 +321,7 @@ async fn app(cli: Cli) -> Result<()> {
                     interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
                         .await?;
                 } else {
-                    stack
-                        .config()
-                        .check_profile_references(&profile_name, &profile)
-                        .and_then(|()| profile.check_cost_cap())?;
+                    stack.config().check_run(&profile_name, &profile)?;
                     ensure!(
                         profile.supports_chat(),
                         "Profile '{profile_name}' is for embedding/autocomplete/reranking"
@@ -419,7 +430,11 @@ async fn app(cli: Cli) -> Result<()> {
             agent.profile.clone(),
             config.profiles.clone(),
         )
-        .starting_on_chosen_model(&resolved.overrides, &agent.profile.model);
+        .starting_on_chosen_model(&resolved.overrides, &agent.profile.model)
+        .with_admission(stack.admission(
+            config.clone(),
+            SessionInputs::fixed(&session_overrides, &flags),
+        ));
         let router_opt = router.is_active().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,
@@ -444,12 +459,11 @@ async fn app(cli: Cli) -> Result<()> {
         &mut store,
         initial_prompt,
         interactive::SessionOptions {
-            profile_name,
             home,
             config_home,
             config,
-            permissions: stack.config().permissions.clone(),
-            base_profile,
+            stack,
+            typed,
             overrides: resolved.overrides,
             plain_requested: cli.plain,
         },

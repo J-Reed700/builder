@@ -21,14 +21,8 @@ pub(super) async fn drive_foreground(
 ) -> Result<()> {
     stop_memory_task(memory_task).await;
     let switches_before = state.router.profile_switches();
-    let result = drive_with_options(
-        agent,
-        store,
-        interactive,
-        &mut state.permissions,
-        Some(&mut state.router),
-    )
-    .await;
+    let (router, permissions) = (&mut state.router, &mut state.permissions);
+    let result = drive_with_options(agent, store, interactive, permissions, Some(router)).await;
     state.sync_after_run(agent, store, switches_before).await;
     reap_memory_task(memory_task);
     if memory_task.is_none()
