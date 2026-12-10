@@ -1,0 +1,60 @@
+{
+  "workspace": "<workspace>",
+  "root": "<workspace>",
+  "approval_mode": "ask",
+  "approval_ceiling": "ask",
+  "approval_locked": false,
+  "state": {
+    "phase": "complete",
+    "task_outcome": "unverified",
+    "approval_mode": "ask",
+    "operation": "message",
+    "compacting": false,
+    "run_id": "<id-1>",
+    "session": "<id-2>",
+    "preview": "",
+    "preview_limited": false,
+    "thinking": "",
+    "transcript_version": 4,
+    "notices": [
+      "Model connected"
+    ],
+    "todos": null,
+    "approval": null,
+    "usage": {
+      "prompt_tokens": 120,
+      "completion_tokens": 30,
+      "cached_tokens": 100,
+      "tok_per_sec": 42.5
+    },
+    "error": null
+  },
+  "states": [
+    {
+      "phase": "complete",
+      "task_outcome": "unverified",
+      "approval_mode": "ask",
+      "operation": "message",
+      "compacting": false,
+      "run_id": "<id-1>",
+      "session": "<id-2>",
+      "preview": "",
+      "preview_limited": false,
+      "thinking": "",
+      "transcript_version": 4,
+      "notices": [
+        "Model connected"
+      ],
+      "todos": null,
+      "approval": null,
+      "usage": {
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "cached_tokens": 100,
+        "tok_per_sec": 42.5
+      },
+      "error": null
+    }
+  ],
+  "max_concurrent_runs": 4
+}

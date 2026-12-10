@@ -1,0 +1,9 @@
+{
+  "id": "<id-1>",
+  "title": "Do the fixture task",
+  "profile": "local",
+  "model": "qwen3:8b",
+  "overrides": [],
+  "archived": false,
+  "tip": 9
+}
