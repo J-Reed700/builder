@@ -300,7 +300,7 @@ pub(super) fn start_memory_task(
 mod tests {
     use super::*;
     use builder::agent::{ApprovalMode, SYSTEM};
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
 
     #[test]
     fn unavailable_filesystem_watch_is_reported_as_periodic_fallback() {
@@ -328,7 +328,7 @@ mod tests {
         use axum::{Json, Router, routing::post};
         use builder_core::{
             config::{EmbeddingBackend, ModelRole},
-            protocol::{Function, ToolCall},
+            domain::protocol::{Function, ToolCall},
         };
         use serde_json::json;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -476,8 +476,8 @@ mod tests {
         };
         use builder_core::{
             config::EmbeddingBackend,
-            memory::{Evidence, EvidenceKind, Memory, MemoryKind},
-            protocol::{Function, ToolCall},
+            domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind},
+            domain::protocol::{Function, ToolCall},
         };
         use serde_json::json;
         use std::sync::{
@@ -694,7 +694,7 @@ mod tests {
         };
         use builder_core::{
             config::EmbeddingBackend,
-            protocol::{Function, ToolCall},
+            domain::protocol::{Function, ToolCall},
         };
         use serde_json::json;
         use std::sync::{

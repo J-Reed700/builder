@@ -23,7 +23,7 @@ use std::io::{self, IsTerminal, Read};
 async fn main() {
     let result = app(Cli::parse()).await;
     // The warm language-server pool is a static and is never dropped.
-    builder_tools::semantic::shutdown_global_pool().await;
+    builder_tools::code::semantic::shutdown_global_pool().await;
     if let Err(error) = result {
         eprintln!(
             "\n{} {}",
@@ -31,10 +31,10 @@ async fn main() {
             ui::safe(&format!("{error:#}"))
         );
         let rejected = error
-            .downcast_ref::<builder::remote_connect::Rejected>()
+            .downcast_ref::<builder::remote::connection::Rejected>()
             .is_some();
         std::process::exit(if rejected {
-            builder::remote_connect::EXIT_REJECTED
+            builder::remote::connection::EXIT_REJECTED
         } else {
             1
         });
@@ -118,11 +118,11 @@ async fn app(cli: Cli) -> Result<()> {
             );
             return Ok(());
         }
-        builder::startup::expire_images_in(&home, &config);
+        builder::agent::startup::expire_images_in(&home, &config);
         return builder::scheduler::serve(&home, &config_home, *once).await;
     }
     let mut store = Store::open(&home)?;
-    builder::startup::expire_images(&store, &config);
+    builder::agent::startup::expire_images(&store, &config);
     if let Some(Command::Schedule(args)) = &cli.command {
         return builder::scheduler::commands::handle(
             args,
@@ -233,7 +233,7 @@ async fn app(cli: Cli) -> Result<()> {
     let mut session_overrides = match &resume {
         Some(saved) if stack.name() == saved.profile => {
             let (restored, warnings) =
-                builder::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
+                builder::agent::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
             for warning in warnings {
                 eprintln!("{}", ui::safe(&warning));
             }
@@ -414,7 +414,8 @@ async fn app(cli: Cli) -> Result<()> {
     let session = if let Some(session) = resume {
         session.id
     } else {
-        let system = builder::startup::system_prompt(&stack, workspace.root(), &config_home, None);
+        let system =
+            builder::agent::startup::system_prompt(&stack, workspace.root(), &config_home, None);
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,
@@ -434,7 +435,7 @@ async fn app(cli: Cli) -> Result<()> {
         &session_overrides,
     )?;
     let max_rounds = cli.max_rounds.map(usize::from);
-    let extensions = match builder::mcp_bridge::ExtensionRuntime::load(
+    let extensions = match builder::agent::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
         workspace.root(),
         workspace.honored_mcp(),

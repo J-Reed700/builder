@@ -81,8 +81,8 @@ Run the deterministic development corpus:
 
 ```sh
 cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json
-cargo test --locked --test retrieval_regressions --example retrieval_eval
-python3 tests/retrieval_eval_cli.py target/debug/examples/retrieval_eval
+cargo test --locked --test memory --example retrieval_eval
+python3 tests/memory/retrieval_eval_cli.py target/debug/examples/retrieval_eval
 ```
 
 CI runs both the corpus and manifest validation alongside workspace tests. The

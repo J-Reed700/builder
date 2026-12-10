@@ -1,5 +1,5 @@
 //! Typed decoding of model tool calls, their risk class, and what the user sees.
-use builder_core::protocol::{Function, ToolCall};
+use builder_core::domain::protocol::{Function, ToolCall};
 use builder_tools::{Action, MAX_EDITS, Replacement, Risk, SUBAGENT_TOOL};
 use serde_json::{Value, json};
 

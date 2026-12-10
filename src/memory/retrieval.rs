@@ -2,8 +2,8 @@
 use super::{MemoryRuntime, bounded};
 use anyhow::{Result, ensure};
 use builder_core::{
-    memory::{Memory, cosine},
-    protocol::{Message, Role},
+    domain::memory::{Memory, cosine},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_tools::Workspace;

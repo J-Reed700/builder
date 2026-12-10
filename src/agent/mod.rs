@@ -2,19 +2,24 @@
 mod allowance;
 mod calibration;
 mod compaction;
+pub mod completion;
 mod context_memory;
+pub mod doctor;
 mod events;
 mod execution;
 pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
 mod images;
+pub mod instructions;
+pub mod mcp_bridge;
 pub mod permissions;
 mod progress;
 mod request;
 pub mod request_notes;
 pub mod routing;
 mod run;
+pub mod startup;
 pub mod subagent;
 pub mod undo;
 pub mod worktree;
@@ -23,7 +28,7 @@ use allowance::fit_output;
 use anyhow::{Result, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::{Endpoint, Provider};
@@ -99,7 +104,7 @@ pub enum ApprovalMode {
 pub struct Agent<P> {
     pub provider: P,
     pub memory: Option<crate::memory::MemoryRuntime>,
-    pub extensions: Option<crate::mcp_bridge::ExtensionRuntime>,
+    pub extensions: Option<crate::agent::mcp_bridge::ExtensionRuntime>,
     pub profile: Profile,
     pub workspace: Workspace,
     pub session: String,
@@ -159,7 +164,10 @@ impl<P> Agent<P> {
 
     /// Attach an [`ExtensionRuntime`] (MCP servers + `SKILL.md` skills) to this
     /// agent. Passing an empty runtime is a zero-overhead no-op.
-    pub fn with_extensions(mut self, extensions: crate::mcp_bridge::ExtensionRuntime) -> Self {
+    pub fn with_extensions(
+        mut self,
+        extensions: crate::agent::mcp_bridge::ExtensionRuntime,
+    ) -> Self {
         self.extensions = if extensions.is_empty() {
             None
         } else {
@@ -264,12 +272,12 @@ impl<P: Provider> Agent<P> {
     }
 
     /// [`Self::submit`] with pictures, with their bytes attached
-    /// ([`ImageRef::attach`](builder_core::image::ImageRef::attach)); they are stored with the message.
+    /// ([`ImageRef::attach`](builder_core::domain::image::ImageRef::attach)); they are stored with the message.
     pub fn submit_with_images(
         &self,
         store: &mut Store,
         prompt: &str,
-        images: Vec<builder_core::image::ImageRef>,
+        images: Vec<builder_core::domain::image::ImageRef>,
     ) -> Result<()> {
         self.submit_with_images_and_context(store, prompt, images, None)
     }
@@ -279,11 +287,11 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         prompt: &str,
-        images: Vec<builder_core::image::ImageRef>,
+        images: Vec<builder_core::domain::image::ImageRef>,
         context: Option<&str>,
     ) -> Result<()> {
         ensure!(!prompt.trim().is_empty(), "Prompt is empty");
-        builder_core::image::check_total(images.iter().map(|image| image.bytes))
+        builder_core::domain::image::check_total(images.iter().map(|image| image.bytes))
             .map_err(anyhow::Error::msg)?;
         let message = Message::text(Role::User, prompt).with_images(images);
         let uncertain = store.interrupt_with(&self.session, Some(message), context)?;

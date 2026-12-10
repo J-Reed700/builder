@@ -9,13 +9,14 @@ use super::{
     split_system, tool_parts,
 };
 use crate::{
-    Activity, Event, OutputLimit, effort,
-    failure::Failure,
-    reply::{Reply, validate},
+    Activity, Event, OutputLimit,
+    endpoint::failure::Failure,
+    protocol::effort,
+    protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, ensure};
 use builder_core::config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
-use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
+use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

@@ -1,6 +1,6 @@
 use crate::cli::{Cli, ConfigCommand, PipelineCommand};
 use anyhow::{Context, Result, ensure};
-use builder::{startup::open_stack, ui};
+use builder::{agent::startup::open_stack, ui};
 use builder_core::config::{
     self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Gate, ModelResolution, Profile,
     ProfileOverrides, Resolved, Stack, dropped_flags_notice,
@@ -374,7 +374,7 @@ pub(crate) fn run(
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
             let mut issues = stack.config().validate_all();
             issues.extend(
-                builder_tools::permission_warnings::permission_warnings(
+                builder_tools::security::permission_warnings::permission_warnings(
                     &stack.config().permissions,
                 )
                 .into_iter()

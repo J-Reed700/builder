@@ -25,9 +25,9 @@ jobs:
       - name: Browser unit tests and coverage gates
         run: npm test
       - name: Coverage gate failure regressions
-        run: python tests/test_coverage_gate.py
+        run: python tests/coverage/test_coverage_gate.py
       - name: Browser draft recovery regression
-        run: node tests/remote_web.cjs
+        run: node tests/web/remote_web.cjs
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Without dev-dependencies, so a production use of a test-only API
@@ -37,27 +37,27 @@ jobs:
       - name: Retrieval quality gates (offline)
         run: cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json
       - name: Retrieval failure exit regression
-        run: python tests/retrieval_eval_cli.py target/debug/examples/retrieval_eval
+        run: python tests/memory/retrieval_eval_cli.py target/debug/examples/retrieval_eval
       - name: Retrieval manifest validation
         run: cargo test --locked --example retrieval_eval
       - name: Real terminal paste and resize regression
         if: runner.os != 'Windows'
-        run: python3 tests/terminal_smoke.py
+        run: python3 tests/terminal/smoke.py
       - name: Real terminal interruption and rewind regression
         if: runner.os != 'Windows'
-        run: python3 tests/terminal_interrupt.py
+        run: python3 tests/terminal/interrupt.py
       - name: Real terminal compaction regression
         if: runner.os != 'Windows'
-        run: python3 tests/terminal_compact.py
+        run: python3 tests/terminal/compact.py
       - name: Real terminal pipeline settings regression
         if: runner.os != 'Windows'
-        run: python3 tests/terminal_pipeline.py
+        run: python3 tests/terminal/pipeline.py
       - name: Real terminal memory settings regression
         if: runner.os != 'Windows'
-        run: python3 tests/terminal_memory.py
+        run: python3 tests/terminal/memory.py
       - name: Docker remote-to-host regression
         if: runner.os == 'Linux'
-        run: python3 tests/remote_container.py target/debug/builder
+        run: python3 tests/remote/container.py target/debug/builder
       - uses: actions/upload-artifact@v4
         if: always()
         with:

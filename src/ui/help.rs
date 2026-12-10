@@ -1,5 +1,5 @@
 use super::panel;
-use crate::command_table::{COMMANDS, Group};
+use crate::presentation::command_table::{COMMANDS, Group};
 
 /// The `/help` panel: commands grouped by what they do, then the editing keys.
 /// The commands come from the one command table, which also feeds the
@@ -62,7 +62,7 @@ pub fn help(width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::help;
-    use crate::command_table::COMMANDS;
+    use crate::presentation::command_table::COMMANDS;
 
     #[test]
     fn help_is_generated_from_the_command_table() {

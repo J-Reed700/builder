@@ -1,7 +1,7 @@
 //! Session creation, lookup, and lifetime ownership.
 use super::{Session, SessionGuard, Store, now, private_lock_options, touch};
 use crate::config::{Profile, ProfileOverrides};
-use crate::protocol::{Message, Role};
+use crate::domain::protocol::{Message, Role};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use rusqlite::{OptionalExtension, Transaction, params};

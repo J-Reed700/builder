@@ -35,7 +35,7 @@ Useful focused commands:
 ```sh
 cargo test --workspace --locked
 cargo test --locked --test remote
-cargo test --locked --test input_properties
+cargo test --locked --test cli input_properties::
 cargo test --locked -p builder-provider --test sse_boundaries
 npm test
 npm run test:unit:watch
@@ -47,12 +47,12 @@ npm run test:browser:ui
 
 | Layer | Scope | Main cases |
 | --- | --- | --- |
-| Rust unit and integration | `src/`, `crates/`, `tests/*.rs` | Persistence, tool claims, crash recovery, stale observations, permissions, provider retries, streaming, budgets, research, memory, code retrieval, scheduling, concurrency, compaction, protocol boundaries, CLI commands driven through the real binary (`tests/cli_commands.rs`), endpoint conformance probes, and gateway pairing with the real gateway in-process (`tests/gateway_pairing.rs`) |
+| Rust unit and integration | `src/`, `crates/`, `tests/*/` | Persistence, tool claims, crash recovery, stale observations, permissions, provider retries, streaming, budgets, research, memory, code retrieval, scheduling, concurrency, compaction, protocol boundaries, CLI commands driven through the real binary (`tests/cli/commands.rs`), endpoint conformance probes, and gateway pairing with the real gateway in-process (`tests/remote/gateway_pairing.rs`) |
 | Jest + jsdom | `tests/web/` | Production HTML and JavaScript; authentication, gateway setup, drafts, busy/archive states, approval decisions and grants, the command palette built from `GET /api/commands`, undo confirmation, plan mode and attachments, the memory/schedule/doctor/settings dialogs, markdown link safety, polling back-off, pagination, bounded exports, queued sends, stale responses, clipboard failures, focus, and error recovery |
 | Playwright + actual Builder process | `tests/browser/` | Login/reload/disconnect, durable Unicode history, actual approved/denied writes, read-only policy, lost acknowledgements, duplicate input, pause/retry/cancel, provider failure, compaction queues, chat management, exports, scoped folders, hostile HTML, and viewport/focus behavior |
-| Unix PTY | `tests/terminal_*.py` | Large paste, resize, interruption, rewind, compaction, pipeline settings, and memory menus in raw and plain terminals |
-| Retrieval gates | `eval/retrieval/`, `tests/retrieval_eval_cli.py` | Held-out query quality, manifest validity, and nonzero exit status when quality falls below the gate |
-| Docker gateway | `tests/remote_container.py` | Pairing, outbound WebSocket relay, identity/authentication, browser approval, host mutation, durable history, and duplicate-request rejection |
+| Unix PTY | `tests/terminal/*.py` | Large paste, resize, interruption, rewind, compaction, pipeline settings, and memory menus in raw and plain terminals |
+| Retrieval gates | `eval/retrieval/`, `tests/memory/retrieval_eval_cli.py` | Held-out query quality, manifest validity, and nonzero exit status when quality falls below the gate |
+| Docker gateway | `tests/remote/container.py` | Pairing, outbound WebSocket relay, identity/authentication, browser approval, host mutation, durable history, and duplicate-request rejection |
 
 Playwright runs every journey in desktop Chromium, Firefox, and WebKit, plus
 Pixel and iPhone browser configurations. These are browser/device emulations,
@@ -63,7 +63,7 @@ network responses; they still verify the real saved history. Uncaught browser
 JavaScript errors fail the test. No automatic retry hides an intermittent failure.
 
 The Jest harness loads the actual HTML and imports the entry module
-`remote/web/app.js` with the modules it imports, which Jest runs as native ES
+`remote/web/js/app.js` with the modules it imports, which Jest runs as native ES
 modules (`npm test` starts it with `--experimental-vm-modules`), so Jest
 instruments production code. It replaces HTTP, clipboard, and missing jsdom
 capabilities; it does not maintain a second implementation of the app. Tests
@@ -80,7 +80,7 @@ multiline SSE size accounting.
 
 The web client is tested against the JSON the host really sends. Each remote
 route has a fixture in `tests/web/fixtures/<name>.json`. A Rust test in
-`tests/remote.rs` calls the real route and compares the response with that file
+`tests/remote/host.rs` calls the real route and compares the response with that file
 through `assert_fixture(name, &value)`; the Jest suite loads the same file with
 `fixture(name)` from `tests/web/harness.cjs`. A change to a response therefore
 fails the Rust test until the fixture is regenerated, and the regenerated file
@@ -95,7 +95,7 @@ npm test
 
 To give a new route a fixture:
 
-1. In `tests/remote.rs`, drive the route through the `Host` harness and finish
+1. In `tests/remote/host.rs`, drive the route through the `Host` harness and finish
    with `assert_fixture("<name>", &value)`. Use a deterministic setup (fixed
    keys and text); if a response carries ids, times or paths, replace them with
    constants in the test before comparing, so the file is stable.
@@ -143,7 +143,7 @@ npm run test:coverage:rust
 The coverage runner instruments and measures **all workspace crates**, writes
 `coverage/rust/coverage.json`, `coverage/rust/lcov.info`, and
 `coverage/rust/html/index.html`, then checks the per-crate floors in
-`tests/coverage-baseline.json`. Missing data and newly added crates without an
+`tests/coverage/baseline.json`. Missing data and newly added crates without an
 explicit floor fail the gate. The workspace floor is 84% lines; `src` is 80%,
 core is 94%, tools and provider are 90%, and the gateway is 78%. These are
 measured starting floors, not a claim of full Rust

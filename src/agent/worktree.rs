@@ -4,13 +4,13 @@
 //! Each [`IsolatedWorktree`] checks out a detached worktree under
 //! `<repo_root>/.builder/worktrees/<uuid>` at the repository's current `HEAD`,
 //! never creating branches or touching the parent working tree. All child `git`
-//! processes run with a scrubbed environment (`builder_tools::env::scrubbed_env`)
+//! processes run with a scrubbed environment (`builder_tools::security::env::scrubbed_env`)
 //! and `GIT_TERMINAL_PROMPT=0`. Dropping an [`IsolatedWorktree`] guarantees
 //! synchronous removal and metadata pruning so zero orphan worktrees leak on
 //! error, timeout, cancellation, or panic.
 
 use anyhow::{Context, Result};
-use builder_tools::env::scrubbed_env;
+use builder_tools::security::env::scrubbed_env;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
@@ -659,7 +659,7 @@ impl IsolatedWorktree {
                         file.path
                     ));
                 }
-                Some(builder_core::memory::digest(&bytes))
+                Some(builder_core::domain::memory::digest(&bytes))
             }
             FileChangeKind::Deleted => {
                 workspace.remove_created_file(workspace_path)?;
@@ -1508,7 +1508,8 @@ mod tests {
         let workspace = parent_workspace(repo.path());
         let wt = IsolatedWorktree::create(repo.path()).unwrap();
         fs::write(wt.path().join("a.txt"), "a\n").unwrap();
-        let Some(_unflushable) = builder_core::atomic_file::unflushable_directory(repo.path())
+        let Some(_unflushable) =
+            builder_core::files::atomic_file::unflushable_directory(repo.path())
         else {
             return;
         };

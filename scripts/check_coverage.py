@@ -43,7 +43,7 @@ def main():
     parser.add_argument("report", nargs="?", default="coverage/rust/coverage.json")
     args = parser.parse_args()
     try:
-        failures = check(json.loads(Path(args.report).read_text()), json.loads((ROOT / "tests/coverage-baseline.json").read_text()))
+        failures = check(json.loads(Path(args.report).read_text()), json.loads((ROOT / "tests/coverage/baseline.json").read_text()))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Invalid or missing coverage report: {error}", file=sys.stderr)
         return 1

@@ -1,6 +1,6 @@
 //! Todo projection over the original active journal and typed outcomes.
 use super::Store;
-use crate::todo::List;
+use crate::domain::todo::List;
 use anyhow::Result;
 
 impl Store {

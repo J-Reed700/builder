@@ -1,7 +1,7 @@
 //! Durable tool-state interpretation and replay/liveness guards.
 
 use builder_core::{
-    protocol::{Message, Role, ToolCall},
+    domain::protocol::{Message, Role, ToolCall},
     store::ToolOutcome,
 };
 use builder_tools::{Action, Risk};
@@ -108,7 +108,7 @@ pub(super) fn step_focus(
     history: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
 ) -> StepFocus {
-    use builder_core::todo::List;
+    use builder_core::domain::todo::List;
     let current = |list: &List| {
         list.current()
             .map(|(_, item)| item.content.trim().to_owned())
@@ -187,7 +187,7 @@ fn fresh_inspection_evidence(
     }
     Some((
         tool_signature(call),
-        builder_core::memory::digest(result.as_bytes()),
+        builder_core::domain::memory::digest(result.as_bytes()),
     ))
 }
 
@@ -197,8 +197,8 @@ fn fresh_inspection_evidence(
 pub(super) fn tool_phase(
     history: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
-) -> builder_core::research::Phase {
-    use builder_core::research::{Phase, Request};
+) -> builder_core::domain::research::Phase {
+    use builder_core::domain::research::{Phase, Request};
     let mut phase = Phase::Locate;
     let start = history
         .iter()
@@ -248,12 +248,12 @@ pub(super) fn tool_phase(
     phase
 }
 
-fn phase_rank(phase: &builder_core::research::Phase) -> u8 {
+fn phase_rank(phase: &builder_core::domain::research::Phase) -> u8 {
     match phase {
-        builder_core::research::Phase::Locate => 0,
-        builder_core::research::Phase::Diagnose => 1,
-        builder_core::research::Phase::Implement => 2,
-        builder_core::research::Phase::Verify => 3,
+        builder_core::domain::research::Phase::Locate => 0,
+        builder_core::domain::research::Phase::Diagnose => 1,
+        builder_core::domain::research::Phase::Implement => 2,
+        builder_core::domain::research::Phase::Verify => 3,
     }
 }
 
@@ -421,7 +421,7 @@ pub(super) fn blocked_outcome_name(outcome: ToolOutcome) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::protocol::Function;
+    use builder_core::domain::protocol::Function;
 
     #[test]
     fn a_new_instruction_gives_a_stalled_step_its_tools_back() {

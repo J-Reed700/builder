@@ -7,14 +7,14 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::PipelineSettings,
-    protocol::{Message, Role},
-    research::Request,
+    domain::protocol::{Message, Role},
+    domain::research::Request,
     store::Store,
 };
 use builder_provider::Provider;
 use builder_tools::{
     Workspace,
-    research::{self as execution, Snapshot},
+    code::research::{self as execution, Snapshot},
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -129,7 +129,7 @@ pub async fn execute_with_settings<P: Provider>(
         } => {
             text_bound(explanation, 1600)?;
             let snapshot = Snapshot::capture_with_settings(workspace, settings).ok();
-            if *outcome == builder_core::research::Completion::Verified {
+            if *outcome == builder_core::domain::research::Completion::Verified {
                 ensure!(
                     status_with_settings(store, session, workspace, settings)?["ready_to_finish_verified"]
                         == true,
@@ -140,7 +140,7 @@ pub async fn execute_with_settings<P: Provider>(
         }
 
         Request::Semantic { .. } => {
-            builder_tools::semantic::query_with_settings(workspace, request, settings).await?
+            builder_tools::code::semantic::query_with_settings(workspace, request, settings).await?
         }
         Request::Observe { artifacts } => {
             json!({"observations":execution::observe(workspace,artifacts)?,"meaning":"Observed source versions. Excerpts may be previews; interpretation and dependency completeness remain unproven."})

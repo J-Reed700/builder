@@ -3,7 +3,7 @@ use super::{
     AttemptOutcome, INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome, ToolRunState, insert_message,
     now, touch,
 };
-use crate::protocol::Message;
+use crate::domain::protocol::Message;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 

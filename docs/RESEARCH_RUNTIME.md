@@ -77,7 +77,7 @@ A candidate copy is **not an OS sandbox**. Its command still runs with the user'
 
 ## Evaluation
 
-`tests/research_runtime.rs` covers stale/removed contracts, caller changes, changed candidates, contradictory later failures, false completion, independent review, denial, uncertain execution, persistent candidate budgets, source navigation and exact archived-history pagination. `tests/research_evals.rs` verifies that held-out graders reject the original bugs and accept known fixes.
+`tests/research/runtime.rs` covers stale/removed contracts, caller changes, changed candidates, contradictory later failures, false completion, independent review, denial, uncertain execution, persistent candidate budgets, source navigation and exact archived-history pagination. `tests/research/evals.rs` verifies that held-out graders reject the original bugs and accept known fixes.
 
 The opt-in model evaluation compares baseline, memory, and memory-plus-research with the same profile. Every case/ablation receives a fresh workspace and store. Hidden graders run separately and are never exposed to the actor. Reports include held-out success, false verified outcomes, runtime completion, calls, tool usage, time, and serialized prompt bytes. Byte counts are not token usage; dollars are not reported. Two small Rust contract cases do not establish performance on real-world SWE benchmarks.
 
@@ -86,7 +86,7 @@ BUILDER_RESEARCH_EVAL_HOME="$HOME/.config/builder" \
 BUILDER_RESEARCH_EVAL_PROFILE=local \
 BUILDER_RESEARCH_EVAL_REPETITIONS=3 \
 BUILDER_RESEARCH_EVAL_OUTPUT=/tmp/builder-research-eval.json \
-cargo test --test research_evals same_model_baseline_memory_and_research_ablation -- --ignored --nocapture
+cargo test --test research evals::same_model_baseline_memory_and_research_ablation -- --ignored --nocapture
 ```
 
 Set the home to the directory containing your actual `config.toml`. This opt-in command uses the configured endpoint and may incur charges. It permits only fixture edits and the exact check `cargo test --offline --quiet`; language servers and arbitrary commands are denied. The benchmark harness is implemented; live model results must be collected before making claims of intelligence or cost improvements.

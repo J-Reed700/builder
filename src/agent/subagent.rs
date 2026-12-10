@@ -12,7 +12,7 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Role, ToolCall},
+    domain::protocol::{Message, Role, ToolCall},
     store::{Store, ToolOutcome, TurnFileCheckpointInput},
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
@@ -533,7 +533,7 @@ impl<P: Provider> Agent<P> {
             .await?;
         let changed_files = worktree.changed_files()?;
         let raw_diff = worktree.diff()?;
-        let redacted_diff = builder_tools::redact::redact_secrets(&raw_diff);
+        let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
 
         let finished = written.is_ok();
         let (prefix, summary_body) = match written {
@@ -1072,7 +1072,7 @@ mod progress_tests {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
-    use builder_core::protocol::{Function, ToolCall};
+    use builder_core::domain::protocol::{Function, ToolCall};
     use serde_json::json;
 
     fn call(id: &str, name: &str, arguments: serde_json::Value) -> Message {
@@ -1253,7 +1253,7 @@ mod worktree_child_tests {
             .unwrap();
         assert_eq!(
             open.sandbox().mode,
-            builder_tools::sandbox::SandboxMode::Disabled
+            builder_tools::security::sandbox::SandboxMode::Disabled
         );
     }
 
@@ -1274,7 +1274,7 @@ mod worktree_child_tests {
 #[cfg(test)]
 mod child_model_tests {
     use super::*;
-    use builder_core::{config::ModelSettings, protocol::Function};
+    use builder_core::{config::ModelSettings, domain::protocol::Function};
     use std::sync::Mutex;
 
     /// Serves any model, reports each model's own window, and notes what each

@@ -1,7 +1,7 @@
 //! Offline CPU embeddings. Only explicit installation performs network I/O.
 
 use anyhow::{Context, Result, ensure};
-use builder_core::memory::{digest, validate_vector};
+use builder_core::domain::memory::{digest, validate_vector};
 use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
 };

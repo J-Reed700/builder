@@ -88,7 +88,7 @@ pub enum AgentEvent {
         reads: bool,
     },
     /// A todo list was recorded. Emitted after its `ToolFinished`.
-    TodosUpdated(builder_core::todo::List),
+    TodosUpdated(builder_core::domain::todo::List),
     /// Swap-minimizing macro-phase router switched active model or profile.
     PhaseRouted {
         phase: super::MacroPhase,

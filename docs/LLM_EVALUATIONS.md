@@ -27,7 +27,7 @@ Run the live suite explicitly; it sends synthetic fixture content to the selecte
 ```sh
 BUILDER_LIVE_CONFIG_HOME='/path/to/builder/config-directory' \
 BUILDER_EVAL_REPORT='/path/to/new-report.json' \
-cargo test --test llm_evals live_behavior_suite -- --ignored --nocapture
+cargo test --test agent llm_evals::live_behavior_suite -- --ignored --nocapture
 ```
 
 The profile defaults to Builder's configured default. `BUILDER_EVAL_PROFILE` selects another saved profile. No credentials or real repository files are copied into fixtures. Every run gets a disposable workspace and database. The approval callback permits edits only to the two named fixture files; it denies all shell commands and every mutation in the read-only case. Generated code is never executed. The fixtures are deleted when the run ends.
@@ -59,7 +59,7 @@ BUILDER_EVAL_REQUEST_TIMEOUT_SECS=180 \
 BUILDER_EVAL_IDLE_TIMEOUT_SECS=90 \
 BUILDER_EVAL_TIMEOUT_SECS=600 \
 BUILDER_EVAL_REPORT='/path/to/new-generated-report.json' \
-cargo test --test llm_evals live_behavior_suite -- --ignored --nocapture
+cargo test --test agent llm_evals::live_behavior_suite -- --ignored --nocapture
 ```
 
 Each case runs three actual `Agent::compact` calls against the selected model, reopens the database after every checkpoint, and runs the agent between compactions. The first two continuations inspect without editing; the third implements the original request. No handwritten handoff is injected. Repeated real fixture reads supply compressible context; twenty informational user rounds force the bounded source-backed memory path. The harness checks that bounded memory was actually produced and archived history is unchanged. Final behavior, rather than equality of all active user messages, determines whether requirements survived. The correction case starts with the old value before receiving the correction; the stale case changes source externally after the final summary.
@@ -74,14 +74,14 @@ This exercises repeated summary loss on small synthetic tasks. It does not cover
 
 ## Many-turn compaction scale and recall
 
-`cargo test --test compaction_scale -- --nocapture` builds synthetic conversations with 16, 64, 256, 512, and 1024 detailed user/assistant rounds. A deterministic source selector and tiny mock handoff test context growth: every size must compact below 6000 estimated tokens, while all originals remain unchanged. This is a size/mechanics test, not evidence of model selection accuracy.
+`cargo test --test agent compaction_scale:: -- --nocapture` builds synthetic conversations with 16, 64, 256, 512, and 1024 detailed user/assistant rounds. A deterministic source selector and tiny mock handoff test context growth: every size must compact below 6000 estimated tokens, while all originals remain unchanged. This is a size/mechanics test, not evidence of model selection accuracy.
 
 For actual summarization and recall over 128 synthetic information requests:
 
 ```sh
 BUILDER_LIVE_CONFIG_HOME='/path/to/builder/config-directory' \
 BUILDER_EVAL_REPORT='/path/to/new-many-turn-report.json' \
-cargo test --test compaction_scale live_many_turns_preserve_early_middle_and_recent_findings -- --ignored --nocapture
+cargo test --test agent compaction_scale::live_many_turns_preserve_early_middle_and_recent_findings -- --ignored --nocapture
 ```
 
 The live test generates a real summary, reopens the checkpoint, and asks the model for exact findings from early, middle, and recent rounds, plus an original user constraint and JSON-only output. Queried findings originate in assistant messages outside the retained tail, so keeping user requests alone cannot satisfy the grader. It compares complete parsed JSON with known fixture facts and records size measurements and the synthetic handoff. Tools and optional cross-session memory are disabled; production source-backed compaction memory remains enabled. This is one compaction of a long conversation, not a repeated-compaction endurance test; token counts use Builder's estimator rather than provider usage.
@@ -89,10 +89,10 @@ The live test generates a real summary, reopens the checkpoint, and asks the mod
 ## Repeated source-backed memory and retrieval
 
 ```sh
-cargo test --test layered_memory
+cargo test --test memory layered::
 BUILDER_LIVE_CONFIG_HOME='/path/to/builder/config-directory' \
 BUILDER_EVAL_REPORT='/path/to/new-layered-report.json' \
-cargo test --test layered_memory live_repeated_memory_correction_retrieval_and_abstention -- --ignored --nocapture
+cargo test --test memory layered::live_repeated_memory_correction_retrieval_and_abstention -- --ignored --nocapture
 ```
 
 The offline tests validate durable pins, later corrections, incremental source processing, exact archive retrieval, absent search results, rewind filtering, and atomic rejection of fabricated quotations. They use a deterministic selector and do not establish model judgment.
@@ -104,7 +104,7 @@ A separate fast live diagnostic isolates history-tool transport from summarizati
 ```sh
 BUILDER_LIVE_CONFIG_HOME='/path/to/builder/config-directory' \
 BUILDER_EVAL_REPORT='/path/to/new-history-tool-report.json' \
-cargo test --test layered_memory live_history_tools_accept_parameterized_operations -- --ignored --nocapture
+cargo test --test memory layered::live_history_tools_accept_parameterized_operations -- --ignored --nocapture
 ```
 
 It deliberately uses a handwritten checkpoint with an omitted fact and requires real parameterized `history_search` and `history_read` calls plus the exact answer. This is a tool/schema diagnostic, not a compaction accuracy test. The offline schema tests require operation-first property order after serialization, correct enabled-operation filtering, and rejection of missing or cross-operation fields. Both transport and semantic failures remain failures in live reports; failed runs are not replaced or overwritten by reruns.

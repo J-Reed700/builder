@@ -1,9 +1,9 @@
 use super::{clip, scope, watcher::CodeIndexWatch};
-use crate::embedding::EmbeddingRuntime;
+use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
 use builder_core::{
-    code_index::{CodeChunk, CodeIndexStatus},
     config::PipelineSettings,
+    domain::code_index::{CodeChunk, CodeIndexStatus},
     store::{CodeIndexGuard, Store},
 };
 use builder_tools::Workspace;
@@ -28,7 +28,7 @@ pub(super) fn refresh_locked(
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
-    match builder_tools::code_index::capture(workspace, settings) {
+    match builder_tools::code::index::capture(workspace, settings) {
         Ok(snapshot) => store.code_index_replace(writer, &snapshot),
         Err(error) => {
             store.code_index_record_failure(writer, &error.to_string())?;
@@ -111,7 +111,7 @@ pub(super) async fn refresh_history_locked(
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
-    let Some(snapshot) = builder_tools::git_history::capture(
+    let Some(snapshot) = builder_tools::code::git_history::capture(
         workspace,
         settings.code_history_commits,
         settings.code_history_timeout_secs,
@@ -138,7 +138,7 @@ pub fn coverage(
 pub fn query_summary(
     store: &Store,
     workspace: &Workspace,
-) -> Result<builder_core::code_index::CodeQuerySummary> {
+) -> Result<builder_core::domain::code_index::CodeQuerySummary> {
     store.code_index_query_summary(&scope(workspace))
 }
 

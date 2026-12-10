@@ -3,13 +3,13 @@ use super::{
     indexing::{refresh_history_locked, refresh_locked},
     scope,
 };
-use crate::embedding::EmbeddingRuntime;
+use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
 use builder_core::{
-    code_index::{CodeChunk, CodeQuerySource, CodeQueryTelemetry},
     config::PipelineSettings,
-    memory::cosine,
-    protocol::{Message, Role},
+    domain::code_index::{CodeChunk, CodeQuerySource, CodeQueryTelemetry},
+    domain::memory::cosine,
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_tools::Workspace;

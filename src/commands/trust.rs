@@ -29,7 +29,7 @@ use builder_core::config::{
     Config, ConfigBaseline, Gate, TrustChange, TrustState,
     trust::{HOOKS_FILE, MCP_FILE, escape_untrusted as escape},
 };
-use builder_tools::{HookRunner, mcp::McpConfig};
+use builder_tools::{HookRunner, extensions::mcp::McpConfig};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};

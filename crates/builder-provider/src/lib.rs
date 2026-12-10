@@ -3,27 +3,23 @@
 //! [`Endpoint`] is the one transport for every configured model. The wire
 //! format it speaks (Chat Completions, the Responses API, Anthropic Messages
 //! or Gemini) is chosen by the profile's `api` and implemented in `protocol`.
-mod effort;
 mod endpoint;
-mod failure;
-pub mod gate;
-pub mod models;
 mod protocol;
-mod reply;
-mod sse;
 
 use anyhow::Result;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Usage},
+    domain::protocol::{Message, Usage},
 };
-pub use effort::{describe as describe_effort, request_notes};
+pub use endpoint::gate::{GateStatus, GateSwitchError, GateSwitchResult, is_model_mismatch};
+pub use endpoint::models::{
+    ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel, merge_model_catalog,
+};
 pub use endpoint::{Endpoint, discover_profile_models};
-pub use gate::{GateStatus, GateSwitchError, GateSwitchResult};
-pub use models::{ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel};
-pub use reply::Reply;
+pub use protocol::effort::{describe as describe_effort, request_notes};
+pub use protocol::reply::Reply;
+pub use protocol::sse::SseDecoder;
 use serde_json::Value;
-pub use sse::SseDecoder;
 use std::{future::Future, pin::Pin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

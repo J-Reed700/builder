@@ -15,7 +15,7 @@
 
 use super::{MemoryRuntime, evidence::EvidenceStatus};
 use anyhow::Result;
-use builder_core::{memory::Memory, store::Store};
+use builder_core::{domain::memory::Memory, store::Store};
 use builder_tools::Workspace;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -514,8 +514,8 @@ fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 mod tests {
     use super::*;
     use builder_core::{
-        memory::{Evidence, EvidenceKind, MemoryKind, digest},
-        protocol::{Message, Role},
+        domain::memory::{Evidence, EvidenceKind, MemoryKind, digest},
+        domain::protocol::{Message, Role},
     };
     use chrono::Duration;
 

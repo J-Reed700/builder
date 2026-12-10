@@ -701,7 +701,7 @@ The guard settings are saved per profile and editable in `/settings`: `progress_
 An opt-in live test exercises a resumed compacted investigation against the configured endpoint in a disposable fixture, allowing only edits to its fixture file (no shell):
 
 ```sh
-BUILDER_LIVE_CONFIG_HOME="/path/to/builder/config-directory" cargo test --test live_progress compacted_investigation_reaches_a_real_edit -- --ignored --nocapture
+BUILDER_LIVE_CONFIG_HOME="/path/to/builder/config-directory" cargo test --test agent live_progress::compacted_investigation_reaches_a_real_edit -- --ignored --nocapture
 ```
 
 The context estimate uses serialized bytes divided by two plus message overhead; tool definitions and reserved output also count. It is a planning estimate, not the model's tokenizer, and deliberately high: typical tokenizers average three to four bytes per token, so on its own it runs close to twice the real prompt. When the server reports usage (`usage.prompt_tokens` from OpenAI-compatible servers, which Builder requests on streams with `stream_options.include_usage` unless the profile sets `stream_usage = false`; input plus cache tokens from Claude), the latest report for each endpoint and model is saved with the session and calibrates later requests: the conversation and the tool and runtime overhead share one measured density: each is scaled by it up to its own measured share, and growth beyond that share counts at the conservative rate. Remote turns and resumed sessions keep the calibration, and so do subagents that run the same endpoint and model as their parent; after a model switch the new model is uncalibrated until its first report, and switching back finds the earlier model's report. The compaction trigger, the context-budget check, and the compaction notices use this calibrated figure. A report implying more than eight bytes per token is ignored as partial, one implying more than one token per byte is ignored as bogus, and the measured density can fall by at most one eighth per report, so one short report cannot shrink the budget in a single step. A server that keeps undercounting above that floor cannot be told apart from a denser tokenizer, and is trusted after a few reports. Match `context_tokens` to the actual server context setting; against llama.cpp the probe corrects a value that is too large, but not one that is too small. The compaction status line displays both the estimate and configured window so the active value is visible. A server can still reject a request if its tokenizer or configured limit differs.
@@ -734,7 +734,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo build --release --locked
-python3 tests/terminal_smoke.py target/release/builder
+python3 tests/terminal/smoke.py target/release/builder
 ```
 
 Real-model behavior is tested separately with objective file and answer graders. See [LLM_EVALUATIONS.md](LLM_EVALUATIONS.md) for live runs, repeated trials, reports, and limitations. These opt-in tests use disposable synthetic workspaces and deny shell execution.

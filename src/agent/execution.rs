@@ -9,13 +9,13 @@ use super::{
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
-    protocol::{Role, ToolCall},
+    domain::protocol::{Role, ToolCall},
     store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
 use builder_tools::{
     Action, FileMutationRecord, Risk, Workspace,
-    permission_rules::{UserApproval, Verdict},
+    security::permission_rules::{UserApproval, Verdict},
 };
 
 impl<P: Provider> Agent<P> {
@@ -601,8 +601,8 @@ impl<P: Provider> Agent<P> {
                 if self.memory.is_none()
                     && matches!(
                         request,
-                        builder_core::research::Request::Learn { .. }
-                            | builder_core::research::Request::Recall { .. }
+                        builder_core::domain::research::Request::Learn { .. }
+                            | builder_core::domain::research::Request::Recall { .. }
                     )
                 {
                     Err(anyhow::anyhow!(
@@ -739,7 +739,7 @@ impl<P: Provider> Agent<P> {
                 if matches!(
                     action,
                     Action::Research {
-                        request: builder_core::research::Request::CandidateApply { .. }
+                        request: builder_core::domain::research::Request::CandidateApply { .. }
                     }
                 ) {
                     // Candidate application validates nonempty, changing patches.
@@ -979,7 +979,7 @@ mod tests {
     use crate::agent::{ApprovalMode, SYSTEM};
     use builder_core::{
         config::Profile,
-        protocol::{Function, Message},
+        domain::protocol::{Function, Message},
     };
     use builder_provider::Event;
     use serde_json::{Value, json};

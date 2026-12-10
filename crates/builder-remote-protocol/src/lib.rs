@@ -12,8 +12,9 @@ pub const MAX_WIRE_MESSAGE: usize = MAX_RESPONSE_BODY * 2 + 16 * 1024;
 
 /// The web client the host and the gateway both serve, from this one table:
 /// path, content type and bytes.
-/// `app.js` is the entry module `index.html` loads; the rest are the modules it
-/// imports, each at the path its `import` names.
+/// `js/app.js` is the entry module `index.html` loads; the rest are the modules
+/// it imports, `js/core/` the shared leaves and `js/areas/` one module per area,
+/// each at the path its `import` names.
 pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
     (
         "/",
@@ -26,104 +27,104 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/style.css"),
     ),
     (
-        "/api.js",
+        "/js/app.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/api.js"),
+        include_str!("../../../remote/web/js/app.js"),
     ),
     (
-        "/app.js",
+        "/js/areas/chat.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/app.js"),
+        include_str!("../../../remote/web/js/areas/chat.js"),
     ),
     (
-        "/chat.js",
+        "/js/areas/connection.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/chat.js"),
+        include_str!("../../../remote/web/js/areas/connection.js"),
     ),
     (
-        "/composer.js",
+        "/js/areas/doctor.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/composer.js"),
+        include_str!("../../../remote/web/js/areas/doctor.js"),
     ),
     (
-        "/connection.js",
+        "/js/areas/files.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/connection.js"),
+        include_str!("../../../remote/web/js/areas/files.js"),
     ),
     (
-        "/doctor.js",
+        "/js/areas/manage.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/doctor.js"),
+        include_str!("../../../remote/web/js/areas/manage.js"),
     ),
     (
-        "/dom.js",
+        "/js/areas/memories.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/dom.js"),
+        include_str!("../../../remote/web/js/areas/memories.js"),
     ),
     (
-        "/drawer.js",
+        "/js/areas/models.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/drawer.js"),
+        include_str!("../../../remote/web/js/areas/models.js"),
     ),
     (
-        "/files.js",
+        "/js/areas/schedules.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/files.js"),
+        include_str!("../../../remote/web/js/areas/schedules.js"),
     ),
     (
-        "/inspector.js",
+        "/js/areas/sessions.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/inspector.js"),
+        include_str!("../../../remote/web/js/areas/sessions.js"),
     ),
     (
-        "/manage.js",
+        "/js/areas/settings.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/manage.js"),
+        include_str!("../../../remote/web/js/areas/settings.js"),
     ),
     (
-        "/markdown.js",
+        "/js/areas/shell.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/markdown.js"),
+        include_str!("../../../remote/web/js/areas/shell.js"),
     ),
     (
-        "/memories.js",
+        "/js/areas/transcript.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/memories.js"),
+        include_str!("../../../remote/web/js/areas/transcript.js"),
     ),
     (
-        "/models.js",
+        "/js/core/api.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/models.js"),
+        include_str!("../../../remote/web/js/core/api.js"),
     ),
     (
-        "/schedules.js",
+        "/js/core/composer.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/schedules.js"),
+        include_str!("../../../remote/web/js/core/composer.js"),
     ),
     (
-        "/sessions.js",
+        "/js/core/dom.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/sessions.js"),
+        include_str!("../../../remote/web/js/core/dom.js"),
     ),
     (
-        "/settings.js",
+        "/js/core/drawer.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/settings.js"),
+        include_str!("../../../remote/web/js/core/drawer.js"),
     ),
     (
-        "/shell.js",
+        "/js/core/inspector.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/shell.js"),
+        include_str!("../../../remote/web/js/core/inspector.js"),
     ),
     (
-        "/state.js",
+        "/js/core/markdown.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/state.js"),
+        include_str!("../../../remote/web/js/core/markdown.js"),
     ),
     (
-        "/transcript.js",
+        "/js/core/state.js",
         "text/javascript; charset=utf-8",
-        include_str!("../../../remote/web/transcript.js"),
+        include_str!("../../../remote/web/js/core/state.js"),
     ),
 ];
 
@@ -190,18 +191,25 @@ mod tests {
 
     #[test]
     fn the_served_table_lists_every_file_of_the_web_client_and_each_is_an_import_or_entry() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../remote/web");
-        let mut files: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .map(|name| {
-                if name == "index.html" {
-                    "/".into()
+        fn walk(dir: &std::path::Path, prefix: &str, files: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), &format!("{prefix}{name}/"), files);
+                } else if prefix == "/" && name == "index.html" {
+                    files.push("/".into());
                 } else {
-                    format!("/{name}")
+                    files.push(format!("{prefix}{name}"));
                 }
-            })
-            .collect();
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../remote/web"),
+            "/",
+            &mut files,
+        );
         let mut served: Vec<String> = WEB_CLIENT
             .iter()
             .map(|(path, ..)| (*path).to_owned())
@@ -216,27 +224,39 @@ mod tests {
             } else {
                 "text/"
             }));
-            imported.extend(imports(body));
+            imported.extend(imports(path, body));
         }
         for (path, ..) in WEB_CLIENT.iter().filter(|(path, ..)| path.ends_with(".js")) {
             assert!(
-                *path == "/app.js" || imported.contains(*path),
+                *path == "/js/app.js" || imported.contains(*path),
                 "{path} is served but nothing imports it"
             );
         }
     }
 
-    /// The modules a script imports, as served paths: the quoted specifier that
-    /// ends each static `import ... from '<path>';` or `import '<path>';`
-    /// statement, whatever its quotes or line breaks.
-    fn imports(body: &str) -> Vec<String> {
+    /// The modules the script served at `from` imports, as served paths: the
+    /// quoted specifier that ends each static `import ... from '<path>';` or
+    /// `import '<path>';` statement, whatever its quotes or line breaks,
+    /// resolved against the folder of `from`.
+    fn imports(from: &str, body: &str) -> Vec<String> {
         body.match_indices("import ")
             .filter(|(at, _)| *at == 0 || body[..*at].ends_with('\n'))
             .filter_map(|(at, _)| {
                 let statement = body[at..].split(';').next()?;
                 let end = statement.rfind(['\'', '"'])?;
                 let start = statement[..end].rfind(['\'', '"'])?;
-                Some(statement[start + 1..end].trim_start_matches('.').to_owned())
+                let mut path: Vec<&str> = from.split('/').collect();
+                path.pop();
+                for part in statement[start + 1..end].split('/') {
+                    match part {
+                        "." => {}
+                        ".." => {
+                            path.pop();
+                        }
+                        part => path.push(part),
+                    }
+                }
+                Some(path.join("/"))
             })
             .collect()
     }
@@ -274,8 +294,16 @@ mod tests {
 
     #[test]
     fn imports_read_every_static_form_the_client_uses() {
-        let body = "import { a } from './one.js';\nimport {\n  b,\n  c,\n} from \"./two.js\";\nimport './three.js';\nconst text = 'import x from \"./no.js\"';\n";
-        assert_eq!(imports(body), ["/one.js", "/two.js", "/three.js"]);
+        let body = "import { a } from './one.js';\nimport {\n  b,\n  c,\n} from \"./two.js\";\nimport './three.js';\nimport '../core/four.js';\nconst text = 'import x from \"./no.js\"';\n";
+        assert_eq!(
+            imports("/js/areas/page.js", body),
+            [
+                "/js/areas/one.js",
+                "/js/areas/two.js",
+                "/js/areas/three.js",
+                "/js/core/four.js"
+            ]
+        );
     }
 
     #[test]
@@ -319,7 +347,7 @@ mod tests {
         let graph = WEB_CLIENT
             .iter()
             .filter(|(path, ..)| path.ends_with(".js"))
-            .map(|(path, _, body)| ((*path).to_owned(), imports(body)))
+            .map(|(path, _, body)| ((*path).to_owned(), imports(path, body)))
             .collect();
         if let Some(found) = cycle(&graph) {
             panic!(
