@@ -117,6 +117,9 @@ pub enum Command {
     },
     /// Inspect, enable, update, or forget persistent memory.
     Memory {
+        /// Print JSON even on a terminal (output that is not a terminal is always JSON).
+        #[arg(long, global = true)]
+        json: bool,
         #[command(subcommand)]
         command: MemoryCommand,
     },
@@ -473,19 +476,38 @@ pub enum MemoryCommand {
         user: bool,
     },
     Search {
-        query: String,
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
     },
     /// Save an explicit user preference. Use the same key to revise it.
     Remember {
         key: String,
-        text: String,
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
     },
     /// Remove a memory from retrieval, retaining audit history.
     Forget {
         key: String,
+        /// The key names an `@user` preference, not a project note.
         #[arg(long)]
         user: bool,
     },
+    /// Keep a memory through consolidation and decay.
+    Pin {
+        key: String,
+        #[arg(long)]
+        user: bool,
+    },
+    /// Let a pinned memory be consolidated and decay again.
+    Unpin {
+        key: String,
+        #[arg(long)]
+        user: bool,
+    },
+    /// Merge near-duplicate project notes and prune stale ones; pins are kept.
+    Consolidate,
+    /// Open the interactive memory manager.
+    Browse,
     Task {
         session: String,
     },

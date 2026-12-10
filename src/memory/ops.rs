@@ -47,7 +47,10 @@ impl Scope {
 #[derive(Debug)]
 pub enum MemoryError {
     /// No active note has this key in this scope.
-    NotFound { scope: Scope, key: String },
+    NotFound {
+        scope: Scope,
+        key: String,
+    },
     Empty(&'static str),
     TooLong {
         field: &'static str,
@@ -62,7 +65,7 @@ impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound { scope, key } => {
-                write!(f, "No active memory '{key}' in {} scope", scope.label())
+                write!(f, "Memory not found: '{key}' in {} scope", scope.label())
             }
             Self::Empty(field) => write!(f, "Memory {field} cannot be empty"),
             Self::TooLong { field, limit } => {
@@ -235,7 +238,9 @@ impl<'a> StoreMemories<'a> {
 
     pub fn counts(&self) -> Result<(usize, usize), MemoryError> {
         Ok((
-            self.store.memory_list(&self.scope_name(Scope::Project))?.len(),
+            self.store
+                .memory_list(&self.scope_name(Scope::Project))?
+                .len(),
             self.store.memory_list("@user")?.len(),
         ))
     }
@@ -455,7 +460,12 @@ mod tests {
         assert_eq!(unpinned.revision, 2);
         let again = fx.ops().set_pinned(Scope::User, "indent", false).unwrap();
         assert_eq!(again.revision, 2, "no change, no new revision");
-        assert!(fx.ops().set_pinned(Scope::Project, "rates", true).unwrap().pinned);
+        assert!(
+            fx.ops()
+                .set_pinned(Scope::Project, "rates", true)
+                .unwrap()
+                .pinned
+        );
 
         fx.ops().forget(Scope::User, "indent").unwrap();
         assert!(fx.ops().list(Scope::User).unwrap().is_empty());
@@ -467,7 +477,13 @@ mod tests {
         fx.ops().remember("indent", "four spaces").unwrap();
         let error = fx.ops().forget(Scope::Project, "indent").unwrap_err();
         assert!(
-            matches!(error, MemoryError::NotFound { scope: Scope::Project, .. }),
+            matches!(
+                error,
+                MemoryError::NotFound {
+                    scope: Scope::Project,
+                    ..
+                }
+            ),
             "{error}"
         );
         assert_eq!(fx.ops().list(Scope::User).unwrap().len(), 1);
@@ -477,8 +493,14 @@ mod tests {
     fn invalid_notes_are_typed_errors_counted_in_bytes() {
         let mut fx = Fixture::new();
         let mut ops = fx.ops();
-        assert!(matches!(ops.remember(" ", "t"), Err(MemoryError::Empty("key"))));
-        assert!(matches!(ops.remember("k", "  "), Err(MemoryError::Empty("text"))));
+        assert!(matches!(
+            ops.remember(" ", "t"),
+            Err(MemoryError::Empty("key"))
+        ));
+        assert!(matches!(
+            ops.remember("k", "  "),
+            Err(MemoryError::Empty("text"))
+        ));
         assert!(matches!(
             ops.remember(&"é".repeat(51), "t"),
             Err(MemoryError::TooLong { field: "key", .. })
@@ -500,7 +522,10 @@ mod tests {
             "note",
             &[EvidenceKind::FileRead, EvidenceKind::ShellResolution],
         );
-        assert_eq!(strongest_evidence(&memory), Some(EvidenceKind::ShellResolution));
+        assert_eq!(
+            strongest_evidence(&memory),
+            Some(EvidenceKind::ShellResolution)
+        );
         let memory = fx.finding("none", "bare", &[]);
         assert_eq!(strongest_evidence(&memory), None);
         assert_eq!(evidence_name(EvidenceKind::UserCorrection), "user");
@@ -513,7 +538,11 @@ mod tests {
         // No evidence: unverifiable, base 0.4, so it decays and is pruned.
         fx.finding("bare", "an evidence-free guess", &[]);
         let shown = fx.ops().list(Scope::Project).unwrap().remove(0);
-        assert!((shown.confidence - 0.4).abs() < 0.01, "{}", shown.confidence);
+        assert!(
+            (shown.confidence - 0.4).abs() < 0.01,
+            "{}",
+            shown.confidence
+        );
 
         let policy = ConsolidationPolicy::default();
         let scope = MemoryRuntime::scope(&fx.workspace);
