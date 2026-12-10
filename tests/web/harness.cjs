@@ -87,7 +87,7 @@ async function boot(options = {}) {
   global.structuredClone ??= value => JSON.parse(JSON.stringify(value));
   const get = id => document.getElementById(id);
   const flush = () => jest.advanceTimersByTimeAsync(0);
-  await import('../../remote/web/app.js');
+  await import('../../remote/web/js/app.js');
   await flush();
   const app = {
     get, state, chats, details, messages, calls, gateway, mediaListeners, flush,

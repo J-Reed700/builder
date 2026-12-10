@@ -689,7 +689,7 @@ describe('hostile strings in host data are text', () => {
 });
 
 test('every remote command row has a client handler', () => {
-  const source = require('fs').readFileSync(require('path').join(__dirname, '../../remote/web/shell.js'), 'utf8');
+  const source = require('fs').readFileSync(require('path').join(__dirname, '../../remote/web/js/areas/shell.js'), 'utf8');
   const keys = new Set([...source.slice(source.indexOf('COMMAND_ACTIONS')).matchAll(/'(\/[a-z-]+)':/g)].map(m => m[1]));
   for (const row of fixture('commands').commands) {
     expect([row.name, keys.has(row.name)]).toEqual([row.name, true]);

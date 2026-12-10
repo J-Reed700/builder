@@ -1,10 +1,10 @@
 // The chat list, and opening a chat.
-import { api } from './api.js';
-import { controls, drafts, saveDraft } from './composer.js';
-import { $, el, error, guard } from './dom.js';
-import { setDrawer } from './drawer.js';
+import { api } from '../core/api.js';
+import { controls, drafts, saveDraft } from '../core/composer.js';
+import { $, el, error, guard } from '../core/dom.js';
+import { setDrawer } from '../core/drawer.js';
 import { renderAttachments } from './files.js';
-import { active, app, draftKey, phaseLabel } from './state.js';
+import { active, app, draftKey, phaseLabel } from '../core/state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
 
 let listVersion = 0, nextSessions = null, searchTimer;

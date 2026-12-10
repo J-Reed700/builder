@@ -1,10 +1,10 @@
 // Model and session settings: overrides, profile switch, escalation and role routing.
-import { api } from './api.js';
-import { $, button, card, el, empty, error, guard, notice, status, tag } from './dom.js';
+import { api } from '../core/api.js';
+import { $, button, card, el, empty, error, guard, notice, status, tag } from '../core/dom.js';
 import { loadModels } from './models.js';
 import { metadata, sessions } from './sessions.js';
-import { setDrawer } from './drawer.js';
-import { app } from './state.js';
+import { setDrawer } from '../core/drawer.js';
+import { app } from '../core/state.js';
 
 let routing = null, routingVersion = 0;
 const useModel = id => setOverrides({ model: id }, `This chat now uses ${id}.`);

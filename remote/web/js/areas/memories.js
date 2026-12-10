@@ -1,8 +1,8 @@
 // Memories: project scope, real kinds only.
-import { api } from './api.js';
-import { $, button, card, empty, error, guard, status, tag } from './dom.js';
-import { setDrawer } from './drawer.js';
-import { folderOf, workspaceQuery } from './state.js';
+import { api } from '../core/api.js';
+import { $, button, card, empty, error, guard, status, tag } from '../core/dom.js';
+import { setDrawer } from '../core/drawer.js';
+import { folderOf, workspaceQuery } from '../core/state.js';
 
 let memoriesVersion = 0, memoryTimer;
 // `finding` and `preference` are the only kinds the host stores; pinned and the

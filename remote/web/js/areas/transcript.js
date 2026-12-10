@@ -1,10 +1,10 @@
 // The transcript: its messages, the history paging behind them, the scroll position, and the activity inspector that reads the tool calls in it.
-import { api } from './api.js';
-import { controls } from './composer.js';
-import { $, el, error, fmtBytes, guard } from './dom.js';
-import { describeToolCall, toolVerb } from './inspector.js';
-import { prose } from './markdown.js';
-import { app } from './state.js';
+import { api } from '../core/api.js';
+import { controls } from '../core/composer.js';
+import { $, el, error, fmtBytes, guard } from '../core/dom.js';
+import { describeToolCall, toolVerb } from '../core/inspector.js';
+import { prose } from '../core/markdown.js';
+import { app } from '../core/state.js';
 
 // Desktop scrolls the conversation pane; phones scroll the page itself, so keep both at the latest message.
 function atEnd() {

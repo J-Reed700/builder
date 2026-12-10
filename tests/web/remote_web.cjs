@@ -19,10 +19,10 @@ async function load() {
   globalThis.document = { getElementById: element, createElement: element, createDocumentFragment: element, querySelector: element, querySelectorAll: () => [], addEventListener() {} };
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {}, removeItem() {} } });
   globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
-  await web('app.js');
-  const { app } = await web('state.js');
-  const { run, maybeSendQueued } = await web('chat.js');
-  const { drafts, queued, posting } = await web('composer.js');
+  await web('js/app.js');
+  const { app } = await web('js/core/state.js');
+  const { run, maybeSendQueued } = await web('js/areas/chat.js');
+  const { drafts, queued, posting } = await web('js/core/composer.js');
   const reset = () => {
     Object.assign(app, { token: '', selected: null, states: [], info: null });
     drafts.clear(); queued.clear(); posting.clear();

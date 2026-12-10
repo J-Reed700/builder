@@ -1,7 +1,7 @@
 // The model catalog of the chat's profile.
-import { api } from './api.js';
-import { $, button, card, empty, fmtTokens, guard, tag } from './dom.js';
-import { app } from './state.js';
+import { api } from '../core/api.js';
+import { $, button, card, empty, fmtTokens, guard, tag } from '../core/dom.js';
+import { app } from '../core/state.js';
 
 let modelsVersion = 0;
 // `choose` sets the chosen model on the chat; the settings dialog, which owns the overrides, passes it.
