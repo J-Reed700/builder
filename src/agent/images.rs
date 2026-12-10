@@ -49,7 +49,7 @@ impl<P> Agent<P> {
     }
 
     /// Once images are refused, a message sends each as its marker instead.
-    pub(super) fn mark_refused_images(&self, messages: &mut [Message]) {
+    fn mark_refused_images(&self, messages: &mut [Message]) {
         if self.images_refused() {
             for message in messages.iter_mut().filter(|m| !m.images.is_empty()) {
                 *message = message.without_images();
@@ -60,7 +60,8 @@ impl<P> Agent<P> {
 
 impl<P> Agent<P> {
     /// Read the bytes behind the image references of a request about to be
-    /// sent. At most [`MAX_REQUEST_IMAGES`] images and
+    /// sent, once the server has not refused images: after a refusal each is
+    /// its marker. At most [`MAX_REQUEST_IMAGES`] images and
     /// [`MAX_REQUEST_IMAGE_BYTES`] go, newest first; an older one is sent as
     /// `[earlier image omitted: NAME]`. A blob that is missing, or whose
     /// SHA-256 no longer matches, is sent as `[image unavailable: NAME]`: one
@@ -72,6 +73,7 @@ impl<P> Agent<P> {
         messages: &mut [Message],
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<()> {
+        self.mark_refused_images(messages);
         let mut budget = RequestBudget::default();
         let (mut lost, mut omitted) = (0usize, 0usize);
         for message in messages.iter_mut().rev().filter(|m| !m.images.is_empty()) {

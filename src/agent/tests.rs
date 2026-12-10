@@ -1585,3 +1585,32 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
     assert_eq!(agent.profile.context_tokens, 262_144);
     assert_eq!(agent.effective_context().await, 131_072);
 }
+
+#[test]
+fn an_image_counts_by_its_pixels_and_its_protocol_in_the_size_estimate() {
+    use builder_core::config::Api;
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(1000u32.to_be_bytes());
+    png.extend(1000u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    let image = builder_core::image::ImageRef::describe("a.png", &png).unwrap();
+    let with = Message::text(Role::User, "look").with_images(vec![image]);
+    // The bytes themselves are not counted, and text is text alone.
+    assert_eq!(
+        estimate_tokens(std::slice::from_ref(&with)),
+        estimate_tokens(&[Message::text(Role::User, "look")])
+    );
+    // 1000 x 1000 / 750 rounded up for Anthropic; tiles for OpenAI; 258 x tiles for Gemini.
+    let tokens = |api| estimate_image_tokens(std::slice::from_ref(&with), api);
+    assert_eq!(tokens(Api::Anthropic), 1334);
+    assert_eq!(tokens(Api::OpenAi), 85 + 170 * 4);
+    assert_eq!(tokens(Api::Gemini), 258 * 4);
+    let profile = Profile {
+        api: Api::Anthropic,
+        ..Profile::default()
+    };
+    assert_eq!(
+        estimate_history_tokens(std::slice::from_ref(&with), &profile),
+        estimate_tokens(&[with]) + 1334
+    );
+}
