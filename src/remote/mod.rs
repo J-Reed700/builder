@@ -54,14 +54,7 @@ impl RemoteOptions {
         let started_on = self.profile.as_deref().unwrap_or(&config.default_profile);
         let mut flags = self.overrides.clone();
         if name != started_on {
-            let bound: Vec<String> = flags
-                .iter()
-                .map(|(key, _)| key.to_owned())
-                .filter(|key| ProfileOverrides::is_endpoint_bound(key))
-                .collect();
-            for key in bound {
-                flags.reset_key(&key)?;
-            }
+            let _ = flags.retain_portable()?;
         }
         Ok(flags)
     }

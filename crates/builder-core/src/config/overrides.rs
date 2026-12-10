@@ -754,6 +754,23 @@ impl ProfileOverrides {
             },
         }
     }
+    /// Drop the session's overrides that describe one particular model or
+    /// server ([`Self::is_endpoint_bound`]), keeping the ones about how the
+    /// host drives any model: what a set of command-line flags keeps for a
+    /// profile on another endpoint. The one filter every switch of profile
+    /// uses, in the session and in a remote chat. Returns the keys it dropped,
+    /// so the user can be told they stopped applying.
+    pub fn retain_portable(&mut self) -> Result<Vec<String>> {
+        let bound: Vec<String> = self
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|key| Self::is_endpoint_bound(key))
+            .collect();
+        for key in &bound {
+            self.reset_key(key)?;
+        }
+        Ok(bound)
+    }
     /// Rebuild overrides persisted as wire JSON on top of `base`. This is the
     /// only way saved overrides are read back, and it never depends on the
     /// order the entries are stored in.
@@ -901,6 +918,10 @@ impl ProfileOverrides {
     pub fn set_model(&mut self, model: impl Into<String>) -> Result<()> {
         self.parse_and_apply(&format!("model={}", model.into()))?;
         Ok(())
+    }
+    /// Set the reasoning effort without going through `KEY=VALUE` text.
+    pub fn set_reasoning_effort(&mut self, level: ReasoningEffort) {
+        self.patch.reasoning_effort = Some(FieldPatch::Set(level));
     }
     pub fn set_base_url(&mut self, url: impl Into<String>) -> Result<()> {
         self.parse_and_apply(&format!("base_url={}", url.into()))?;
@@ -1861,6 +1882,39 @@ mod tests {
         let (restored, dropped) = ProfileOverrides::restore(stored, &profile).unwrap();
         assert!(restored.is_empty());
         assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    #[test]
+    fn portable_flags_survive_a_move_to_another_endpoint_and_bound_ones_do_not() {
+        let mut flags = ProfileOverrides::default();
+        flags
+            .apply_assignments(&[
+                "base_url=http://flags.example/v1".into(),
+                "model=flag-model".into(),
+                "reasoning_effort=high".into(),
+                "headers.X-Org=acme".into(),
+                "extra_body.k=1".into(),
+                "temperature=0.2".into(),
+                "stream=false".into(),
+                "pipeline.subagents=false".into(),
+            ])
+            .unwrap();
+        let dropped = flags.retain_portable().unwrap();
+        assert!(dropped.contains(&"base_url".to_owned()) && dropped.contains(&"model".to_owned()));
+        let keys: Vec<String> = flags.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, ["pipeline.subagents", "stream"]);
+        // Applied to a profile on another endpoint, nothing of the old one's
+        // endpoint arrives.
+        let cloud = Profile {
+            base_url: "https://cloud.example/v1".into(),
+            model: "cloud-model".into(),
+            ..Profile::default()
+        };
+        let session = ProfileOverrides::default().with_cli(&flags);
+        let profile = session.apply_to(&cloud).unwrap();
+        assert_eq!(profile.base_url, "https://cloud.example/v1");
+        assert_eq!(profile.model, "cloud-model");
+        assert!(!profile.stream);
     }
 
     #[test]
