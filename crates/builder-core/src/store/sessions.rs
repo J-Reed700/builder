@@ -16,7 +16,7 @@ pub(super) fn insert_session(
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO sessions VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO sessions(id, title, profile, workspace, updated_at) VALUES (?1,?2,?3,?4,?5)",
         params![
             id,
             title.chars().take(80).collect::<String>(),
@@ -109,25 +109,20 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Persist dynamic `/model` and `/set` runtime overrides for a session so
-    /// `builder resume` restores the exact model and overrides. Only the
-    /// session's own overrides are saved (see [`ProfileOverrides`]).
-    pub fn save_session_overrides(&mut self, id: &str, overrides: &ProfileOverrides) -> Result<()> {
-        let tx = self.journal_transaction()?;
-        write_overrides(&tx, id, overrides)?;
-        touch(&tx, id)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Move a session to `profile` and save the overrides that belong to it, as
-    /// one change: `builder resume` finds either the old profile with its old
+    /// Save a session's profile with the overrides that belong to it, as one
+    /// change: `builder resume` finds either the old profile with its old
     /// overrides or the new profile with the new ones, never one profile with
-    /// the other's overrides.
+    /// the other's overrides. Every write names the profile, so an override
+    /// cannot be stored against one the session has left. Only the session's
+    /// own overrides are saved (see [`ProfileOverrides`]).
+    ///
+    /// `endpoint` is the server the profile points at ([`Profile::endpoint_key`]); a
+    /// resume compares it with the profile as the config has it then.
     pub fn save_session_profile(
         &mut self,
         id: &str,
         profile: &str,
+        endpoint: &str,
         overrides: &ProfileOverrides,
     ) -> Result<()> {
         ensure!(
@@ -136,14 +131,26 @@ impl Store {
         );
         let tx = self.journal_transaction()?;
         let updated = tx.execute(
-            "UPDATE sessions SET profile=?1 WHERE id=?2",
-            params![profile, id],
+            "UPDATE sessions SET profile=?1, endpoint=?2 WHERE id=?3",
+            params![profile, endpoint, id],
         )?;
         ensure!(updated == 1, "Unknown session '{id}'");
         write_overrides(&tx, id, overrides)?;
         touch(&tx, id)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The endpoint a session's profile pointed at when it was last saved
+    /// ([`Profile::endpoint_key`]), or empty when it was saved before that was kept.
+    pub fn session_endpoint(&self, id: &str) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT endpoint FROM sessions WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .unwrap_or_default())
     }
 
     /// Load persisted runtime overrides for a session against the profile they
@@ -175,11 +182,12 @@ impl Store {
     pub fn restore_session_overrides(
         &mut self,
         id: &str,
+        profile: &str,
         base: &Profile,
     ) -> Result<(ProfileOverrides, Vec<String>)> {
         let (restored, dropped) = self.session_overrides(id, base)?;
         if !dropped.is_empty() {
-            self.save_session_overrides(id, &restored)?;
+            self.save_session_profile(id, profile, &base.endpoint_key(), &restored)?;
         }
         Ok((restored, dropped))
     }

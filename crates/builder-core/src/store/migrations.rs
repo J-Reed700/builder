@@ -6,10 +6,10 @@ use rusqlite::{Connection, TransactionBehavior};
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version <= 19,
+        version <= 20,
         "Session database was created by a newer Builder version; upgrade Builder"
     );
-    if version < 19 {
+    if version < 20 {
         // WAL mode is persistent. Only migrations may change it or acquire
         // a write lock; opening a current journal is a read-only fast path.
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -20,7 +20,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // connection waited for the writer lock.
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 19,
+            version <= 20,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
@@ -138,6 +138,21 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         }
         if version < 19 {
             tx.execute_batch(cost::SCHEMA)?;
+        }
+        if version < 20 {
+            // The server a session's profile pointed at when it was saved, so a
+            // resume can tell that the profile has since moved. Empty: unknown.
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='endpoint')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !present {
+                tx.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version=20;")?;
         }
         tx.commit()?;
     }

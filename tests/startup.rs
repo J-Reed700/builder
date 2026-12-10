@@ -156,3 +156,49 @@ fn a_project_is_parsed_from_the_bytes_the_gate_read() {
         .unwrap();
     assert_eq!(resolved.profile.max_cost_usd, Some(2.0));
 }
+
+#[test]
+fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_servers() {
+    use builder_core::{config::Stack, store::Store};
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("s", "local", home.path(), "system").unwrap();
+    let mut overrides = ProfileOverrides::default();
+    overrides
+        .apply_assignments(&["headers.X-Org=acme".into(), "max_attempts=2".into()])
+        .unwrap();
+    let was_on = |stack: &Stack| stack.base().endpoint_key();
+    let config = config(None, false);
+    let stack = Stack::open(&config, &[], Some("local")).unwrap();
+    store
+        .save_session_profile(&id, "local", &was_on(&stack), &overrides)
+        .unwrap();
+
+    // The profile is where it was: everything comes back, silently.
+    let (restored, said) = builder::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+    assert!(restored.get("headers.X-Org").is_some() && restored.get("max_attempts").is_some());
+    assert!(said.is_empty(), "{said:?}");
+
+    // config.toml pointed `local` at another server: the header typed for the
+    // old one does not reach the new one, the portable setting stays, and the
+    // user is told which was dropped.
+    let mut moved = config.clone();
+    moved.profiles.get_mut("local").unwrap().base_url = "https://elsewhere.example/v1".into();
+    let stack = Stack::open(&moved, &[], Some("local")).unwrap();
+    let (restored, said) = builder::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+    assert!(restored.get("headers.X-Org").is_none());
+    assert!(restored.get("max_attempts").is_some());
+    assert!(
+        said.iter()
+            .any(|line| line.to_lowercase().contains("headers.x-org")),
+        "{said:?}"
+    );
+
+    // A session saved before the endpoint was kept has nothing to compare.
+    store
+        .save_session_profile(&id, "local", "", &overrides)
+        .unwrap();
+    let (restored, said) = builder::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+    assert!(restored.get("headers.X-Org").is_some());
+    assert!(said.is_empty(), "{said:?}");
+}

@@ -891,6 +891,7 @@ mod tests {
             approval,
             max_rounds: None,
             origin: "http://127.0.0.1:7432".into(),
+            started_on: None,
         }
     }
 

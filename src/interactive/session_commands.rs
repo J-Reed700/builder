@@ -380,7 +380,13 @@ impl SessionState {
     /// Write the session's profile, with the server it points at and the
     /// session's own overrides, as one record.
     pub(super) fn save_record(&self, store: &mut Store, session: &str) -> Result<()> {
-        super::overrides::save_session_record(store, session, &self.profile_name, &self.overrides)
+        super::overrides::save_session_record(
+            store,
+            session,
+            &self.profile_name,
+            self.stack.base(),
+            &self.overrides,
+        )
     }
 
     /// Make `derived` the session's, in the one order every move to another
@@ -402,7 +408,12 @@ impl SessionState {
             Moved::Switch => (Some(derived.utility()?), Ok(None)),
             _ => (None, derived.utility()),
         };
-        let record = store.save_session_profile(&agent.session, &derived.name, &derived.overrides);
+        let record = store.save_session_profile(
+            &agent.session,
+            &derived.name,
+            &derived.stack.base().endpoint_key(),
+            &derived.overrides,
+        );
         if matches!(how, Moved::Followed) {
             // The agent is already there; a record that could not be written
             // is reported and the session follows anyway.
@@ -2078,7 +2089,7 @@ mod tests {
 
         let derived = state.derive_switch("cloud", None, false).unwrap();
         store
-            .save_session_profile(&agent.session, "cloud", &derived.overrides)
+            .save_session_profile(&agent.session, "cloud", "", &derived.overrides)
             .unwrap();
         state.adopt(derived);
 
@@ -2418,7 +2429,7 @@ mod tests {
         let stack = Stack::open(&config, &[], Some(&saved.profile)).unwrap();
         assert_eq!(stack.name(), "cloud");
         let (restored, dropped) = reopened
-            .restore_session_overrides(&saved.id, stack.base())
+            .restore_session_overrides(&saved.id, stack.name(), stack.base())
             .unwrap();
         assert!(dropped.is_empty());
         let profile = restored.apply_to(stack.base()).unwrap();
@@ -2974,6 +2985,10 @@ mod tests {
         set(&mut session, "temperature=0.3").await;
         let saved = session.store.resolve(&real).unwrap();
         assert_eq!(saved.profile, "cloud");
+        assert_eq!(
+            session.store.session_endpoint(&real).unwrap(),
+            session.state.stack.base().endpoint_key()
+        );
     }
 
     #[tokio::test]

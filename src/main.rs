@@ -203,12 +203,10 @@ async fn app(cli: Cli) -> Result<()> {
     // this run's flags are layered over them by `stack.resolve`.
     let mut session_overrides = match &resume {
         Some(saved) if stack.name() == saved.profile => {
-            let (restored, dropped) = store.restore_session_overrides(&saved.id, stack.base())?;
-            for message in dropped {
-                eprintln!(
-                    "Warning: dropped saved override {}; resuming without it.",
-                    ui::safe(&message)
-                );
+            let (restored, warnings) =
+                builder::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
+            for warning in warnings {
+                eprintln!("{}", ui::safe(&warning));
             }
             restored
         }
@@ -379,9 +377,16 @@ async fn app(cli: Cli) -> Result<()> {
         )?
     };
     let _guard = store.lock(&session)?;
-    if !session_overrides.is_empty() {
-        store.save_session_overrides(&session, &session_overrides)?;
-    }
+    // The record is what `builder resume` reads: the profile that runs, the
+    // server it points at and its own overrides, together. That also moves a
+    // resumed session that `--profile`, `--model p/m` or `--pick-model` took
+    // to another profile.
+    store.save_session_profile(
+        &session,
+        &profile_name,
+        &stack.base().endpoint_key(),
+        &session_overrides,
+    )?;
     let max_rounds = cli.max_rounds.map(usize::from);
     let extensions = match builder::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),

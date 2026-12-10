@@ -359,6 +359,7 @@ impl Host {
             approval,
             max_rounds: Some(5),
             origin: url.clone(),
+            started_on: None,
         })
         .unwrap();
         let token = std::fs::read_to_string(control.token_path()).unwrap();
@@ -730,6 +731,7 @@ async fn pause_during_approval_rejects_late_allow_and_restart_does_not_run() {
         approval: ApprovalMode::Ask,
         max_rounds: Some(5),
         origin: host.url.clone(),
+        started_on: None,
     })
     .unwrap();
     assert_eq!(
@@ -1151,6 +1153,7 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
+        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1518,6 +1521,7 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
+        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

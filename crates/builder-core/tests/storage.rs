@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        19
+        20
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -820,7 +820,7 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
         .apply_assignments(&["temperature=0.3".into(), "reasoning_effort=high".into()])
         .unwrap();
     migrated
-        .save_session_overrides(&session, &overrides)
+        .save_session_profile(&session, "local", "", &overrides)
         .unwrap();
     drop(migrated);
 
@@ -829,7 +829,12 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
     assert_eq!(restored, overrides);
     assert!(dropped.is_empty(), "{dropped:?}");
     reopened
-        .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
+        .save_session_profile(
+            &session,
+            "local",
+            "",
+            &builder_core::config::ProfileOverrides::default(),
+        )
         .unwrap();
     assert!(
         reopened
@@ -850,11 +855,16 @@ fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
     let mut overrides = builder_core::config::ProfileOverrides::default();
     overrides.set_model("cloud-model").unwrap();
     store
-        .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
+        .save_session_profile(
+            &session,
+            "local",
+            "",
+            &builder_core::config::ProfileOverrides::default(),
+        )
         .unwrap();
 
     store
-        .save_session_profile(&session, "cloud", &overrides)
+        .save_session_profile(&session, "cloud", "", &overrides)
         .unwrap();
     let saved = store.session(&session).unwrap();
     assert_eq!(saved.profile, "cloud");
@@ -868,10 +878,17 @@ fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
         .save_session_profile(
             &session,
             "local",
+            "openai http://old.example/v1",
             &builder_core::config::ProfileOverrides::default(),
         )
         .unwrap();
     assert_eq!(store.session(&session).unwrap().profile, "local");
+    // The endpoint the profile pointed at is saved with it.
+    assert_eq!(
+        store.session_endpoint(&session).unwrap(),
+        "openai http://old.example/v1"
+    );
+    assert_eq!(store.session_endpoint("no-such-session").unwrap(), "");
     assert!(
         store
             .session_overrides(&session, &base)
@@ -886,13 +903,13 @@ fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
     drop(conn);
     assert!(
         store
-            .save_session_profile(&session, "cloud", &overrides)
+            .save_session_profile(&session, "cloud", "", &overrides)
             .is_err()
     );
     assert_eq!(store.session(&session).unwrap().profile, "local");
 
     let error = store
-        .save_session_profile("no-such-session", "cloud", &overrides)
+        .save_session_profile("no-such-session", "cloud", "", &overrides)
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("Unknown session"),
@@ -900,7 +917,7 @@ fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
     );
     assert!(
         store
-            .save_session_profile(&session, "  ", &overrides)
+            .save_session_profile(&session, "  ", "", &overrides)
             .is_err()
     );
 }
@@ -1130,7 +1147,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
 }
 
 #[test]
@@ -1166,7 +1183,9 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     write_row(
         r#"{"entries":{"retired_setting":{"action":"set","value":"1"},"model":{"action":"set","value":"qwen4"}}}"#,
     );
-    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    let (restored, dropped) = store
+        .restore_session_overrides(&session, "local", &base)
+        .unwrap();
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(
         restored.get("model"),
@@ -1176,7 +1195,7 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     assert!(!saved.contains("retired_setting"), "{saved}");
     assert!(
         store
-            .restore_session_overrides(&session, &base)
+            .restore_session_overrides(&session, "local", &base)
             .unwrap()
             .1
             .is_empty()
@@ -1184,13 +1203,15 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
 
     // Every entry dropped: the row is deleted, so the next resume is silent.
     write_row(r#"{"entries":{"retired_setting":{"action":"set","value":"1"}}}"#);
-    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    let (restored, dropped) = store
+        .restore_session_overrides(&session, "local", &base)
+        .unwrap();
     assert!(restored.is_empty());
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(row(), None, "a stale row would warn on every resume");
     assert!(
         store
-            .restore_session_overrides(&session, &base)
+            .restore_session_overrides(&session, "local", &base)
             .unwrap()
             .1
             .is_empty()

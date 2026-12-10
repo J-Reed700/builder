@@ -5,7 +5,10 @@
 //! [`start_profile`].
 use crate::{agent::SYSTEM, instructions::InstructionLoader};
 use anyhow::Result;
-use builder_core::config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project};
+use builder_core::{
+    config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project},
+    store::Store,
+};
 use std::path::Path;
 
 /// The config stack for a session in the workspace `gate` was read for: the
@@ -66,4 +69,39 @@ pub fn system_prompt(
     }
     InstructionLoader::new(workspace, Some(config_home)).append_static_instructions(&mut prompt);
     prompt
+}
+
+/// The overrides a resumed session saved, for the profile `stack` selects, and
+/// what to tell the user about them: one that no longer validates is dropped,
+/// and so are the endpoint-bound ones when `config.toml` has pointed the
+/// profile at another server since they were saved. They were typed for the
+/// old server; applied to the new one they would reach it with its own
+/// credentials, as on any other move to another endpoint
+/// ([`ProfileOverrides::retain_portable`]).
+///
+/// # Errors
+/// The session record cannot be read or rewritten.
+pub fn resumed_overrides(
+    store: &mut Store,
+    session: &str,
+    stack: &Stack,
+) -> Result<(ProfileOverrides, Vec<String>)> {
+    let (mut restored, dropped) =
+        store.restore_session_overrides(session, stack.name(), stack.base())?;
+    let mut warnings: Vec<String> = dropped
+        .into_iter()
+        .map(|message| format!("Warning: dropped saved override {message}; resuming without it."))
+        .collect();
+    let saved_endpoint = store.session_endpoint(session)?;
+    if !saved_endpoint.is_empty() && saved_endpoint != stack.base().endpoint_key() {
+        let dropped = restored.retain_portable()?;
+        if !dropped.is_empty() {
+            warnings.push(format!(
+                "Overrides saved for another endpoint no longer apply on '{}': {}",
+                stack.name(),
+                dropped.join(", ")
+            ));
+        }
+    }
+    Ok((restored, warnings))
 }

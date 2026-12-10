@@ -1781,3 +1781,38 @@ async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_c
     assert!(said.contains("did not answer"), "{said}");
     assert!(stdout(&output).contains("Effective profile 'other'"));
 }
+
+#[tokio::test]
+async fn a_resumed_session_that_starts_on_another_profile_is_saved_on_it() {
+    let server = serve(
+        Tools::Prose,
+        json!({"data":[{"id":"test-model"},{"id":"other-home"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, &server.url);
+    let id = {
+        let mut store = Store::open(home.path()).unwrap();
+        store
+            .create("first", "local", workspace.path(), "system")
+            .unwrap()
+    };
+
+    for (args, expected) in [
+        (vec!["--profile", "other"], "other"),
+        (vec!["--model", "local/test-model"], "local"),
+        (vec!["--model", "other/x"], "other"),
+    ] {
+        let mut full = args.clone();
+        full.extend(["--auto", "run", "again", "--session", &id]);
+        ok(&builder(home.path(), workspace.path(), &full).await);
+        let store = Store::open(home.path()).unwrap();
+        assert_eq!(
+            store.resolve(&id).unwrap().profile,
+            expected,
+            "after {args:?}"
+        );
+    }
+}
