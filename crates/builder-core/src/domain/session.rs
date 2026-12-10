@@ -94,6 +94,16 @@ pub struct TurnFileCheckpointInput<'a> {
     pub after_sha256: Option<&'a str>,
 }
 
+/// Keeps a session to one process at a time.
+pub trait SessionLocks {
+    /// Holds the session until it is dropped.
+    type Guard;
+
+    /// Hold the session `id` for this process, or fail when another process
+    /// holds it.
+    fn lock(&self, id: &str) -> Result<Self::Guard>;
+}
+
 /// Sessions and their journals. Original rows are never deleted: compaction,
 /// rewind and clearing archive them, and every write that belongs to a turn
 /// commits with it or not at all.

@@ -10,8 +10,8 @@ use crate::domain::{
     execution::{AttemptOutcome, ToolOutcome, ToolRunState},
     protocol::{Message, Role},
     session::{
-        ChatSession, HistoryEntry, HistoryPage, RewindOutcome, Session, SessionRepository,
-        TurnFileCheckpoint, TurnFileCheckpointInput,
+        ChatSession, HistoryEntry, HistoryPage, RewindOutcome, Session, SessionLocks,
+        SessionRepository, TurnFileCheckpoint, TurnFileCheckpointInput,
     },
     todo::List,
 };
@@ -203,8 +203,10 @@ fn close_pending(tx: &Transaction<'_>, id: &str, messages: &[Message]) -> Result
     Ok(uncertain)
 }
 
-impl Store {
-    pub fn lock(&self, id: &str) -> Result<SessionGuard> {
+impl SessionLocks for Store {
+    type Guard = SessionGuard;
+
+    fn lock(&self, id: &str) -> Result<SessionGuard> {
         // Validate before using an externally supplied ID in a filename.
         uuid::Uuid::parse_str(id).context("Invalid session ID")?;
         let file = private_lock_options().open(self.home.join(format!("{id}.lock")))?;
@@ -212,7 +214,9 @@ impl Store {
             .context("This session is already open in another Builder process")?;
         Ok(SessionGuard { file })
     }
+}
 
+impl Store {
     fn sessions_where(&self, filter: &str) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id,title,profile,workspace,updated_at FROM sessions {filter} ORDER BY updated_at DESC"

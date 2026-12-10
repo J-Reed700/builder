@@ -22,6 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, ProfileOverrides},
@@ -1153,6 +1154,7 @@ fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::session::SessionLocks;
 
     fn options_with_approval(approval: ApprovalMode) -> RemoteOptions {
         RemoteOptions {

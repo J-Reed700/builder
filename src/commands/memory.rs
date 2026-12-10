@@ -8,6 +8,7 @@ use builder::{
     ui::{self, memory as memory_ui, panel},
 };
 use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{self, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs},

@@ -385,6 +385,10 @@ pub trait ScheduleRepository {
     /// Proof that the caller is the one scheduler process of this home.
     type Owner;
 
+    /// Become the one scheduler process of this home, or fail when another
+    /// process is. The owner keeps that until it is dropped.
+    fn scheduler_lock(&self) -> Result<Self::Owner>;
+
     /// Save a new active schedule, first due by its cadence after `now`.
     fn schedule_create(&mut self, definition: &Definition, now: i64) -> Result<Schedule>;
     /// Create a schedule for a client that may repeat the request, such as

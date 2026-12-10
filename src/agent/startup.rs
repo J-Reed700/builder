@@ -146,11 +146,3 @@ pub fn expire_images(store: &dyn ImageRepository, config: &Config) {
         eprintln!("Could not remove unused images: {error:#}");
     }
 }
-
-/// [`expire_images`] for a process that does not otherwise open the store at
-/// start: the scheduler daemon and the remote server.
-pub fn expire_images_in(home: &Path, config: &Config) {
-    if let Ok(store) = builder_core::store::Store::open(home) {
-        expire_images(&store, config);
-    }
-}

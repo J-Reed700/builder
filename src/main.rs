@@ -9,6 +9,7 @@ use builder::{
     ui,
 };
 use builder_core::config::SessionProfileRepository;
+use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{self, Config, ProfileOverrides, SessionInputs, TypedFlags},
@@ -120,8 +121,9 @@ async fn app(cli: Cli) -> Result<()> {
             );
             return Ok(());
         }
-        builder::agent::startup::expire_images_in(&home, &config);
-        return builder::scheduler::serve(&home, &config_home, *once, ui::safe).await;
+        let mut store = Store::open(&home)?;
+        builder::agent::startup::expire_images(&store, &config);
+        return builder::scheduler::serve(&mut store, &home, &config_home, *once, ui::safe).await;
     }
     let mut store = Store::open(&home)?;
     builder::agent::startup::expire_images(&store, &config);
