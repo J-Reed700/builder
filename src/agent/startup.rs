@@ -77,28 +77,29 @@ pub fn system_prompt(
     prompt
 }
 
-/// The overrides a resumed session saved, for the profile `stack` selects, and
-/// what to tell the user about them: one that no longer validates is dropped,
-/// and so are the endpoint-bound ones when `config.toml` has pointed the
-/// profile at another server since they were saved. They were typed for the
-/// old server; applied to the new one they would reach it with its own
-/// credentials, as on any other move to another endpoint
-/// ([`ProfileOverrides::retain_portable`]).
+/// The overrides a session saved, for the profile `stack` selects, read
+/// without writing, and what to tell the user about them: one that no longer
+/// validates is dropped, and so are the endpoint-bound ones when `config.toml`
+/// has pointed the profile at another server since they were saved. They were
+/// typed for the old server; applied to the new one they would reach it with
+/// its own credentials, as on any other move to another endpoint
+/// ([`ProfileOverrides::retain_portable`]). A remote chat reads its overrides
+/// here for every request.
 ///
 /// # Errors
-/// The session record cannot be read or rewritten.
-pub fn resumed_overrides(
-    store: &mut Store,
+/// The session record cannot be read.
+pub fn saved_overrides(
+    store: &Store,
     session: &str,
     stack: &Stack,
 ) -> Result<(ProfileOverrides, Vec<String>)> {
-    let (mut restored, dropped) =
-        store.restore_session_overrides(session, stack.name(), stack.base())?;
+    // Read before anything is rewritten, which would record the new server.
+    let saved_endpoint = store.session_endpoint(session)?;
+    let (mut restored, dropped) = store.session_overrides(session, stack.base())?;
     let mut warnings: Vec<String> = dropped
         .into_iter()
         .map(|message| format!("Warning: dropped saved override {message}; resuming without it."))
         .collect();
-    let saved_endpoint = store.session_endpoint(session)?;
     if !saved_endpoint.is_empty() && saved_endpoint != stack.base().endpoint_key() {
         let dropped = restored.retain_portable()?;
         if !dropped.is_empty() {
@@ -108,6 +109,29 @@ pub fn resumed_overrides(
                 dropped.join(", ")
             ));
         }
+    }
+    Ok((restored, warnings))
+}
+
+/// [`saved_overrides`] for a session that resumes: when anything was dropped,
+/// the record is written again without it, so the session goes on from what
+/// it runs.
+///
+/// # Errors
+/// The session record cannot be read or rewritten.
+pub fn resumed_overrides(
+    store: &mut Store,
+    session: &str,
+    stack: &Stack,
+) -> Result<(ProfileOverrides, Vec<String>)> {
+    let (restored, warnings) = saved_overrides(store, session, stack)?;
+    if !warnings.is_empty() {
+        store.save_session_profile(
+            session,
+            stack.name(),
+            &stack.base().endpoint_key(),
+            &restored,
+        )?;
     }
     Ok((restored, warnings))
 }

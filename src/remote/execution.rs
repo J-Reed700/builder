@@ -320,7 +320,8 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             // Read the overrides under the lock, so a change made through
             // `set_overrides` meanwhile is not overwritten by this run's.
             let guard = store.lock(&session.id)?;
-            let (mut overrides, _dropped) = store.session_overrides(&session.id, stack.base())?;
+            let (mut overrides, _dropped) =
+                crate::agent::startup::saved_overrides(&store, &session.id, &stack)?;
             if changes {
                 session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
                 crate::session::save_record(
