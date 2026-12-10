@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        22
+        23
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1147,7 +1147,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 22);
+    assert_eq!(version, 23);
 }
 
 #[test]
@@ -1384,7 +1384,7 @@ fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        22
+        23
     );
     db.query_row("SELECT COUNT(*) FROM schedule_requests", [], |r| {
         r.get::<_, u32>(0)
@@ -1422,4 +1422,47 @@ fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
     let plain = serde_json::to_string(&Message::text(Role::User, "hi")).unwrap();
     assert!(!plain.contains("images"));
     assert!(store.put_image("x.png", b"not an image").is_err());
+}
+
+#[test]
+fn the_transcript_names_each_picture_whose_bytes_expired() {
+    use builder_core::protocol::{Message, Role};
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("img", "local", home.path(), "system").unwrap();
+    let kept = store.put_image("kept.png", &tiny_png()).unwrap();
+    let mut other = tiny_png();
+    other.push(1);
+    let gone = store.put_image("gone.png", &other).unwrap();
+    let message = Message::text(Role::User, "two").with_images(vec![kept.clone(), gone.clone()]);
+    store.append(&id, &message).unwrap();
+    let page = |store: &Store| {
+        serde_json::to_value(store.history_page(&id, i64::MAX, false).unwrap()).unwrap()
+    };
+    assert!(
+        page(&store)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("image_markers").is_none())
+    );
+    // `gone.png` was last used long ago; the other is used now.
+    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE image_blobs SET last_used=1 WHERE hash=?1",
+            [&gone.hash],
+        )
+        .unwrap();
+    assert_eq!(store.expire_images(30).unwrap(), 1);
+    let all = page(&store);
+    let entry = all["entries"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        entry["image_markers"],
+        serde_json::json!({ gone.hash.clone(): "[image no longer stored: gone.png]" })
+    );
+    // The reference stays on the message; only the bytes are gone.
+    assert_eq!(entry["message"]["images"].as_array().unwrap().len(), 2);
+    assert_eq!(store.image_data(&gone).unwrap(), None);
+    assert!(store.image_data(&kept).unwrap().is_some());
 }

@@ -84,6 +84,20 @@ fn bare_trust_warnings(trusted: &[TrustedWorkspace]) -> Vec<String> {
         .collect()
 }
 
+/// The doctor's line about stored pictures: how many, how much space, and how
+/// long an unused one is kept.
+fn image_storage_line(count: usize, bytes: u64, retention_days: u32) -> String {
+    let kept = match retention_days {
+        0 => "kept forever".to_owned(),
+        1 => "kept 1 day after last use".to_owned(),
+        days => format!("kept {days} days after last use"),
+    };
+    format!(
+        "✓ images: {count} stored, {:.1} MiB, {kept}",
+        bytes as f64 / (1024.0 * 1024.0)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     doctor: bool,
@@ -114,6 +128,13 @@ pub(crate) async fn run(
         .await;
         for check in &checks {
             println!("{}", check.terminal);
+            if check.name == "durable storage" {
+                let (count, bytes) = store.image_usage()?;
+                println!(
+                    "{}",
+                    image_storage_line(count, bytes, stack.config().image_retention_days)
+                );
+            }
             // The effective settings belong right under the profile.
             if check.name == "endpoint" {
                 println!("  credential: {}", ui::safe(&credential_source(profile)));
@@ -212,6 +233,17 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use builder_core::config::{Api, Profile, find_preset};
+
+    #[test]
+    fn the_doctor_says_how_many_pictures_are_kept_and_for_how_long() {
+        let mib = 1024 * 1024;
+        assert_eq!(
+            image_storage_line(42, 31 * mib + mib / 5, 30),
+            "✓ images: 42 stored, 31.2 MiB, kept 30 days after last use"
+        );
+        assert!(image_storage_line(0, 0, 0).ends_with("0.0 MiB, kept forever"));
+        assert!(image_storage_line(1, mib, 1).ends_with("kept 1 day after last use"));
+    }
 
     #[test]
     fn doctor_warns_about_a_bare_trust_path_and_not_a_pin() {

@@ -1199,6 +1199,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_workspaces: Vec<TrustedWorkspace>,
     pub default_profile: String,
+    /// Days an attached picture may go unused before the session database
+    /// drops it (and gives its space back). A picture counts as used when it
+    /// is attached and when a request carries it. 0 keeps every picture
+    /// forever. A host setting: a project cannot set it, and neither can the
+    /// remote client.
+    #[serde(default = "default_image_retention_days")]
+    pub image_retention_days: u32,
     pub profiles: BTreeMap<String, Profile>,
     /// Short names for models: `fast = "openai/gpt-4.1-mini"`. The target is
     /// `profile/model` or a model id on the current profile; see
@@ -1209,6 +1216,11 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorites: Vec<String>,
 }
+/// How long an unused picture is kept by default.
+pub const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 30;
+fn default_image_retention_days() -> u32 {
+    DEFAULT_IMAGE_RETENTION_DAYS
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -1217,6 +1229,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             trusted_workspaces: Vec::new(),
             default_profile: "local".into(),
+            image_retention_days: default_image_retention_days(),
             profiles: BTreeMap::from([("local".into(), Profile::default())]),
             aliases: BTreeMap::new(),
             favorites: Vec::new(),
@@ -1670,6 +1683,20 @@ roles = ["chat"]
         let rendered = toml::to_string_pretty(&parsed).unwrap();
         assert!(!rendered.contains("[permissions]"));
         assert!(!rendered.contains(".routing]"));
+    }
+
+    #[test]
+    fn image_retention_defaults_to_thirty_days_and_zero_keeps_forever() {
+        let base = "default_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
+        let parsed: Config = toml::from_str(base).unwrap();
+        assert_eq!(parsed.image_retention_days, 30);
+        assert_eq!(Config::default().image_retention_days, 30);
+        let forever: Config = toml::from_str(&format!("image_retention_days = 0\n{base}")).unwrap();
+        assert_eq!(forever.image_retention_days, 0);
+        // It shows in `config show`, which prints the file as it will be saved.
+        let rendered = toml::to_string_pretty(&parsed).unwrap();
+        assert!(rendered.contains("image_retention_days = 30"), "{rendered}");
+        assert!(toml::from_str::<Config>(&format!("image_retention_days = -1\n{base}")).is_err());
     }
 
     #[test]
