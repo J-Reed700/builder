@@ -229,17 +229,20 @@ async fn a_missing_or_damaged_blob_is_a_marker_with_one_notice_not_an_error() {
     // Missing: the reference names a blob the store does not hold.
     let mut gone = s.picture("gone.png");
     gone.hash = "0".repeat(64);
+    // A reference as the journal holds it: the blob is not in the store.
+    gone.data = None;
     // Damaged: same length, other bytes, so only the hash can tell.
-    let damaged = s.picture("damaged.png");
+    let mut damaged = s.picture("damaged.png");
     let mut altered = png();
     *altered.last_mut().unwrap() ^= 1;
     rusqlite::Connection::open(s._dir.path().join("builder.sqlite3"))
         .unwrap()
         .execute(
-            "UPDATE image_blobs SET data=?1 WHERE hash=?2",
-            rusqlite::params![altered, damaged.hash],
+            "INSERT INTO image_blobs(hash,media_type,data,last_used) VALUES (?1,'image/png',?2,0)",
+            rusqlite::params![damaged.hash, altered],
         )
         .unwrap();
+    damaged.data = None;
     s.send("look at both", vec![gone, damaged]).await.unwrap();
     s.send("and again", vec![]).await.unwrap();
     let bodies = requests.lock().unwrap();
@@ -309,6 +312,8 @@ async fn a_lost_picture_does_not_use_up_the_budget_of_an_older_one() {
     s.send("here", images).await.unwrap();
     let mut gone = s.picture("gone.png");
     gone.hash = "0".repeat(64);
+    // A reference as the journal holds it: the blob is not in the store.
+    gone.data = None;
     s.send("and a lost one", vec![gone]).await.unwrap();
     let last = requests.lock().unwrap().pop().unwrap().to_string();
     assert!(last.contains("[image no longer stored: gone.png]"));

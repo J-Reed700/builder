@@ -373,18 +373,28 @@ mod tests {
     fn quotes_file_urls_and_tilde_work() {
         let mut f = fixture();
         let quoted = format!("look '{}/My Shot.png'", f.outside.path().display());
-        assert_eq!(
-            run(&mut f, &quoted).unwrap().text,
-            format!("{quoted} [image attached]")
-        );
+        let quoted_run = run(&mut f, &quoted).unwrap();
+        assert_eq!(quoted_run.text, format!("{quoted} [image attached]"));
         let url = format!("file://{}/My%20Shot.png", f.outside.path().display());
-        assert_eq!(
-            run(&mut f, &url).unwrap().text,
-            format!("{url} [image attached]")
-        );
+        let url_run = run(&mut f, &url).unwrap();
+        assert_eq!(url_run.text, format!("{url} [image attached]"));
         let tilde = run(&mut f, "see ~/pic.PNG, please").unwrap();
         assert_eq!(tilde.text, "see ~/pic.PNG [image attached], please");
-        // The same picture under two names is one blob.
+        // The same picture under two names is one blob, stored with the
+        // message that carries the pictures.
+        assert_eq!(f.store.image_count().unwrap(), 0);
+        let images = [quoted_run.images, url_run.images, tilde.images].concat();
+        let id = f
+            .store
+            .create("img", "local", f.workspace.path(), "system")
+            .unwrap();
+        f.store
+            .append(
+                &id,
+                &builder_core::protocol::Message::text(builder_core::protocol::Role::User, "look")
+                    .with_images(images),
+            )
+            .unwrap();
         assert_eq!(f.store.image_count().unwrap(), 1);
     }
 
@@ -520,7 +530,8 @@ mod tests {
         // Four of exactly 5 MiB fit in 20 MiB; the fifth is just a path.
         let sent = run(&mut f, &text).unwrap();
         assert_eq!(sent.images.len(), 4);
-        assert_eq!(f.store.image_count().unwrap(), sent.images.len());
+        // Attaching stores nothing: the bytes go in with the message.
+        assert_eq!(f.store.image_count().unwrap(), 0);
         assert_eq!(
             sent.text.matches("[image attached]").count(),
             sent.images.len()
