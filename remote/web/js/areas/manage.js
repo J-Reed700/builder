@@ -1,10 +1,10 @@
 // Chat management: rename, rewind, undo (with confirmation), cancel and compact, then archive and transcript export.
-import { api } from './api.js';
+import { api } from '../core/api.js';
 import { run } from './chat.js';
-import { drafts } from './composer.js';
-import { $, el, error, guard, notice } from './dom.js';
+import { drafts } from '../core/composer.js';
+import { $, el, error, guard, notice } from '../core/dom.js';
 import { openSession, sessions } from './sessions.js';
-import { app } from './state.js';
+import { app } from '../core/state.js';
 
 let exportUrl = null, dialog = {};
 export function showDialog(action, title, description, confirm) {

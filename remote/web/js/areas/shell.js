@@ -1,15 +1,15 @@
 // The page's frame: the phone drawer, the command palette and the keys that reach both.
-import { api } from './api.js';
+import { api } from '../core/api.js';
 import { openDoctor } from './doctor.js';
-import { $, el, empty, folderLabel, notice } from './dom.js';
-import { isDrawerOpen, setDrawer } from './drawer.js';
+import { $, el, empty, folderLabel, notice } from '../core/dom.js';
+import { isDrawerOpen, setDrawer } from '../core/drawer.js';
 import { browse } from './files.js';
 import { openMemory } from './memories.js';
 import { openSchedules } from './schedules.js';
 import { openSession } from './sessions.js';
 import { escalate, openSettings } from './settings.js';
-import { app } from './state.js';
-import { setInspector } from './inspector.js';
+import { app } from '../core/state.js';
+import { setInspector } from '../core/inspector.js';
 
 let commands = [], paletteItems = [], paletteIndex = 0;
 function press(id) {

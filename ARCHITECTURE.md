@@ -660,12 +660,13 @@ proxy; it has no workspace mounts, provider keys, database, or tool executor.
 The host uses the same `Agent`, `Store`, `MemoryRuntime`, and session OS lock as
 the terminal. The dependency direction remains application → provider/tools → core.
 The browser client (`remote/web/`) is ES modules loaded by `index.html`'s
-`<script type="module" src="/app.js">`, which keeps the CSP at `script-src 'self'`:
-`app.js` is the entry, `state.js` holds the one `app` object the areas share, `dom.js`,
-`api.js`, `markdown.js`, `drawer.js` (the phone drawer), `inspector.js` (the activity panel)
-and `composer.js` (drafts, queued sends and the controls that follow the chat's state) are
-the shared leaves, and each area (chat, transcript, sessions, connection, manage, settings,
-models, files, memories, schedules, doctor, shell) owns the state of its own dialog. The
+`<script type="module" src="/js/app.js">`, which keeps the CSP at `script-src 'self'`:
+`js/app.js` is the entry; `js/core/` holds the shared leaves, `state.js` (the one `app`
+object the areas share), `dom.js`, `api.js`, `markdown.js`, `drawer.js` (the phone drawer),
+`inspector.js` (the activity panel) and `composer.js` (drafts, queued sends and the controls
+that follow the chat's state); and `js/areas/` holds one module per area (chat, transcript,
+sessions, connection, manage, settings, models, files, memories, schedules, doctor, shell),
+each owning the state of its own dialog. A leaf imports only other leaves. The
 import graph has no cycle: an area never imports one that imports it back, and where an
 area has to call upward the entry wires it (`app.js` passes `maybeSendQueued` to
 `initialize`; the settings dialog passes its model chooser to `loadModels`). The host and

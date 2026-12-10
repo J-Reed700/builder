@@ -1,14 +1,14 @@
 // Connecting to the host (or its gateway), polling its status, and disconnecting.
-import { api, gatewayStatus, rememberToken, savedToken } from './api.js';
-import { controls, drafts, posting, queued } from './composer.js';
-import { $, el, error } from './dom.js';
+import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
+import { controls, drafts, posting, queued } from '../core/composer.js';
+import { $, el, error } from '../core/dom.js';
 import { renderAttachments, resetFiles } from './files.js';
 import { resetModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
-import { setDrawer } from './drawer.js';
-import { setInspector } from './inspector.js';
+import { setDrawer } from '../core/drawer.js';
+import { setInspector } from '../core/inspector.js';
 import { clearCommands, loadCommands } from './shell.js';
-import { active, app, state } from './state.js';
+import { active, app, state } from '../core/state.js';
 import { history } from './transcript.js';
 
 let polling = false, gatewayPoll = false, runsKey = '', afterRefresh;

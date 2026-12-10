@@ -1,8 +1,8 @@
 // Schedules.
-import { api } from './api.js';
-import { $, button, card, empty, error, guard, requestId, tag } from './dom.js';
-import { setDrawer } from './drawer.js';
-import { folderOf, workspaceQuery } from './state.js';
+import { api } from '../core/api.js';
+import { $, button, card, empty, error, guard, requestId, tag } from '../core/dom.js';
+import { setDrawer } from '../core/drawer.js';
+import { folderOf, workspaceQuery } from '../core/state.js';
 
 let scheduleRequest = '';
 const forgettingSchedules = new Set();

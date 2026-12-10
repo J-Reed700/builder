@@ -1,8 +1,8 @@
 // The folder chooser for new chats, and the workspace files attached to the next message.
-import { api } from './api.js';
-import { controls } from './composer.js';
-import { $, el, error, fmtBytes, folderLabel, joinPath, parentOf, tag } from './dom.js';
-import { app, workspaceQuery } from './state.js';
+import { api } from '../core/api.js';
+import { controls } from '../core/composer.js';
+import { $, el, error, fmtBytes, folderLabel, joinPath, parentOf, tag } from '../core/dom.js';
+import { app, workspaceQuery } from '../core/state.js';
 
 let browsePath = '', browseVersion = 0, fileVersion = 0;
 export async function browse(path) {

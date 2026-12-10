@@ -1,10 +1,10 @@
 // The run the composer starts, and the prompt shortcuts, approvals, plan mode and queued sends around it.
-import { api } from './api.js';
+import { api } from '../core/api.js';
 import { refresh, resetIdle } from './connection.js';
-import { controls, drafts, posting, queued, saveDraft } from './composer.js';
-import { $, error, guard, requestId } from './dom.js';
+import { controls, drafts, posting, queued, saveDraft } from '../core/composer.js';
+import { $, error, guard, requestId } from '../core/dom.js';
 import { openSession, renderSessions, sessions } from './sessions.js';
-import { app, busy, compacting, draftKey, state } from './state.js';
+import { app, busy, compacting, draftKey, state } from '../core/state.js';
 
 $('prompt').oninput = () => { const key = draftKey(); if (queued.has(key)) { if ($('prompt').value.trim()) queued.set(key, $('prompt').value); else queued.delete(key); } saveDraft(); renderSessions(); };
 export async function run(action) {
