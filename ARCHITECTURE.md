@@ -8,18 +8,18 @@ Builder is a local, durable agent runtime with a terminal adapter. Its central d
 | --- | --- | --- |
 | `builder-core` | The domain: role/message types, the values each context works with and their pure interpretation | SQL, configuration files, HTTP transport, terminal UI, tool execution |
 | `builder-config` | Configuration layers, profiles and overrides, trust, imports; atomic and locked file helpers | Durable sessions, transport, terminal UI |
-| `builder-store` | The SQLite repository (`Store`): connections, migrations, session locks | Configuration policy, transport, terminal UI |
+| `builder-store` | The SQLite implementation of every repository port (`Store`): connections, migrations, session and scheduler locks | Configuration policy, transport, terminal UI |
 | `builder-provider` | Provider contract, request serialization, retry classification, stream assembly | Durable messages, permission decisions, filesystem execution |
 | `builder-embedding` | Pinned local model installation and CPU embedding inference | Chat transport, retrieval policy, durable memory |
 | `builder-tools` | Typed action decoding, tool schemas, path resolution, bounded I/O, subprocess ownership | Model calls, conversation policy, permission UI |
 | `builder-remote-protocol` | Serializable host/gateway messages | HTTP/WebSocket routing, authentication, application state |
 | `builder-gateway` | Remote enrollment, authentication, connection registry, request proxying | Agent orchestration, workspace access, model calls |
-| `builder-app` | Agent orchestration, context budget, approval policy, memory, research, code index, retrieval, scheduling, diagnostics | Terminal rendering, the remote host, HTTP routing, ad-hoc file mutations |
+| `builder-app` | Agent orchestration, context budget, approval policy, the session service, memory, research, code index, retrieval, scheduling, diagnostics | Terminal rendering, the remote host, HTTP routing, opening the store, ad-hoc file mutations |
 | `builder` | The frontends: the CLI and composition root, the terminal (input, rendering, the interactive loop) and the remote host | Agent policy, durable state, provider-specific retry decisions |
 
 `Agent<P: Provider>` uses static dispatch. The provider interface returns a future without requiring a runtime trait-object allocation or an async-trait dependency. Terminal rendering consumes application events; the provider only emits model events. A second provider can be implemented independently of the agent, tools, and storage. A second UI can call the application engine independently of the terminal adapter.
 
-The store (`builder-store`) is intentionally concrete SQLite, not a generic storage abstraction with one implementation. Extract a repository trait when a second backend or a demonstrable testing need exists. The same rule applies to plugin registries and distributed services: add abstractions for real variation.
+The application reaches storage only through ports it owns. Each bounded context declares its repository in the domain (`SessionRepository`, `UsageRepository`, `ImageRepository`, `MemoryRepository`, `ResearchRepository`, `CodeIndexRepository`, `ScheduleRepository`), next to `SessionLocks`, which keeps a session to one process; `agent::Repositories` names the ones a run reaches. A session's profile record is config-typed, so its port, `SessionProfileRepository`, is in `builder-config`. `builder-store`'s `Store` implements them all; the frontends open it and hand it in, so `builder-app` does not depend on `builder-store` outside its tests. Embeddings go through the domain's `Embedder` port the same way, implemented by the local model and by remote endpoints. The ports describe what the application needs, not a second backend: there is still one, SQLite. The same rule applies to plugin registries and distributed services: add abstractions for real variation or a real boundary.
 
 ## Module layout and dependency direction
 
@@ -36,7 +36,8 @@ Within the application, `agent/` is the run loop, `bootstrap/` is where every st
 ```text
 builder (frontends: CLI, terminal, remote host)
 ├── main.rs                 composition root only
-├── commands/               one-shot CLI command handlers; schedules.rs is the `builder schedule` and /schedule surface
+├── commands/               one-shot CLI command handlers; schedules.rs is the `builder schedule` and /schedule surface,
+│                           service.rs renders the scheduler's systemd and launchd definitions
 ├── cli.rs                  command-line grammar and global flags
 ├── terminal/               the terminal frontend: line input, rendering, and the binary's interactive loop
 │   ├── interactive/        session loop, session commands (/profile, /plan, /escalate, /routing, /undo, /rewind, /status),
@@ -63,28 +64,30 @@ builder-app                 the application, one module per bounded context
 │                           retrieval evaluation harness (eval.rs)
 ├── research/               evidence freshness, workflow projections, operation policy
 ├── code_index/             query policy, index maintenance, filesystem watcher
-├── scheduling/             durable local daemon, OS service templates
+├── scheduling/             durable local daemon
 └── session/                the session service: the use cases of a session that both frontends, the terminal and the
                             remote host, carry out the same way
 
 builder-core                the domain: values and pure interpretation, and the traits outer layers implement
-└── domain/                 protocol.rs, markers.rs, execution.rs, memory.rs, code_index.rs, research.rs,
-                            schedule.rs, todo.rs, image.rs: domain values and pure interpretation; no SQL
-builder-config              configuration parsing, import, typed ProfilePatch/ProfileOverrides;
+└── domain/                 protocol.rs, markers.rs, session.rs, execution.rs, usage.rs, image.rs, memory.rs,
+                            code_index.rs, research.rs, schedule.rs, todo.rs, embedding.rs: domain values, their
+                            pure interpretation and each context's port; no SQL
+builder-config              configuration parsing, import, typed ProfilePatch/ProfileOverrides, the session
+│                           profile record's port (session_record.rs);
 │                           profile.rs (profile validation, alias and model resolution),
 │                           persistence.rs (config.lock and atomic config.toml writes)
 │                           overrides/ (fields.rs FIELD_SPECS table and key grammar, apply.rs assignments,
 │                           describe.rs display of settings and overrides)
 └── files/                  atomic_file.rs (atomic replacement), regular_file.rs (opening without following
                             links), lockfile.rs (advisory locks shared by the store and the config writer)
-builder-store               private SQLite connections, migrations, and repositories
+builder-store               private SQLite connections, migrations, and the repository ports' implementations
 ├── database.rs             journal/index connection lifecycle and index locks
 ├── migrations.rs           transactional journal schema upgrades
-├── sessions.rs             session creation, lookup, session locks, persisted session_overrides
-├── messages.rs             active/original history and checkpoints
-├── execution.rs            attempts and atomic tool claims/results
-├── recovery.rs             cancellation, rewind, and composer recovery
-└── ...                     memory, research, indexes, pages, schedules, todos, subagents
+├── sessions.rs             sessions and their pages, session locks and profile records, the journal of messages
+│                           and tool runs, cancellation and rewind, file checkpoints, turn context, todos, subagents
+├── usage.rs                prompt-size samples and the per-model usage ledger
+├── images.rs               picture bytes by content hash
+└── ...                     memory, research, code index, schedules (and the scheduler lock), conformance reports
 builder-provider            chat/embedding transport
 ├── endpoint/               Endpoint; probes.rs asks the server for slots, context and gate status, discovery.rs lists
 │                           models, gate.rs is the llama-gate client, models.rs merges the model catalog, failure.rs
@@ -113,10 +116,10 @@ builder-gateway             router facade, pairing, host connection, request pro
 
 Directory modules expose narrow facades and keep implementation modules private. For example, `code_index` re-exports query and maintenance operations without exposing ranking internals; `builder-tools` re-exports typed actions while keeping schema/display assembly internal; and the remote and gateway adapters keep authentication and credential persistence out of request orchestration.
 
-`Store` retains a concrete public API, but only its private implementation tree
-can access database connections and transaction creation. Domain modules contain
-values and pure interpretation, including typed execution outcomes. Existing
-`store::ToolOutcome` and related paths re-export those domain types.
+Only `Store`'s private implementation tree can open database connections and
+transactions. Domain modules contain values and pure interpretation, including
+typed execution outcomes, and the ports; `builder_store::ToolOutcome` and related
+paths re-export those domain types for the frontends and tests.
 
 Code-index operations accept `Option<&EmbeddingRuntime>`. The embedding service
 owns backend choice, deadlines, fingerprints, the query cache, and failure state;
@@ -136,14 +139,14 @@ Agents started by `builder remote` and by the scheduler have no extensions
 The organization applies SOLID principles pragmatically:
 
 - **Single responsibility:** transport, persistence, policy, execution, and presentation live in separate modules or crates.
-- **Open/closed and dependency inversion:** the real variation point, `Provider`, is an interface owned at the provider boundary; the agent is generic over it. Closed action and protocol enums remain exhaustive because security, recovery, and wire compatibility benefit from compiler-checked handling.
-- **Interface segregation:** modules consume focused types (`Provider`, `Workspace`, `Store`, `AgentEvent`) instead of a shared application context or service locator.
+- **Open/closed and dependency inversion:** the application depends on interfaces it owns, never on their implementations: `Provider`, the real variation point, which the agent is generic over; `Embedder`; and the repository ports, which the store implements. Closed action and protocol enums remain exhaustive because security, recovery, and wire compatibility benefit from compiler-checked handling.
+- **Interface segregation:** modules consume focused types (`Provider`, `Workspace`, one context's repository port, `AgentEvent`) instead of a shared application context or service locator; a function that needs several ports names each of them.
 - **Liskov substitution:** every provider implementation must satisfy the same complete-message, retry, cancellation, and tool-call contract tests.
 
 Avoid cross-layer convenience imports that reverse this direction. New CLI commands belong in `commands/`; interactive lifecycle work belongs in `terminal/interactive/`; provider-specific serialization stays in `builder-provider`; durable facts stay in `builder-core` and migrations in `builder-store`; and filesystem/process behavior stays in `builder-tools`.
 
 `tests/architecture/main.rs` checks the crate layers from each manifest, domain/SQL
-separation, runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/terminal/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
+separation, application/storage separation (`builder-app`'s production code never names `builder-store`), runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/terminal/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
 code-index/embedding boundary. It parses Rust paths and imports, including
 grouped and renamed imports; it is a regression guard, not a proof about macro
 expansion or every possible re-export. All packages inherit their version,
@@ -288,7 +291,7 @@ Ctrl+C drops the active future and marks running attempt audit rows interrupted 
 
 `[permissions]` deny and ask are enforced in the agent, not the UI: `builder-tools::security::permission_rules::PermissionRules` (carried by every `Workspace`, and by the workspace of a subagent through `child_at`) judges an action, and `agent/execution.rs` decides every tool call in one order: deny, plan mode or `ReadOnly`, `PreToolUse` hook, ask, grants and allowlists, approval mode, and after a call that ran, the `PostToolUse` hooks (`Agent::admission` documents it). A call refused by static policy (a deny, plan mode, `ReadOnly`) is answered before any hook runs, so no hook has a side effect for a call that can never run. A hook can only restrict, so it cannot lift a deny. Shell commands are matched by what they would run: `builder-tools::command_words` is the one shell reader (wrappers, `find -exec`, `sh -c`, substitutions, compound commands, subcommand global options), it reports what it cannot see through as `opaque`, and the rules turn that into an ask. The same module names the programs that run other commands, which the grant policy reuses for its unprefixable set.
 
-Interactive approval is a `PermissionPolicy` in `terminal/interactive/permissions.rs`. `--approval read-only` is an absolute ceiling and `--approval trust` allows everything the rules above do not deny or ask about; under `ask`, the config `[permissions]` allowlists (`allow_tools`, `allow_shell_prefixes`) and session grants decide before prompting. `[a]lways` grants are keyed on tool and risk level and are never offered for shell commands; a shell command offers `[p]`, whose prefix grant is refused for shells, interpreters, wrappers, privilege tools, exec-capable editors, run-style subcommands and destructive binaries (an exact-command grant, compared as written, is offered instead, and none at all when the program name is an expansion), and every grant is cleared when `SessionState::adopt_profile` or a new conversation resets the session.
+Interactive approval is a `PermissionPolicy` in `terminal/interactive/permissions.rs`. `--approval read-only` is an absolute ceiling and `--approval trust` allows everything the rules above do not deny or ask about; under `ask`, the config `[permissions]` allowlists (`allow_tools`, `allow_shell_prefixes`) and session grants decide before prompting. `[a]lways` grants are keyed on tool and risk level and are never offered for shell commands; a shell command offers `[p]`, whose prefix grant is refused for shells, interpreters, wrappers, privilege tools, exec-capable editors, run-style subcommands and destructive binaries (an exact-command grant, compared as written, is offered instead, and none at all when the program name is an expansion), and every grant is cleared when `Session::adopt` moves the session to another profile or a new conversation resets it.
 
 Memory maintenance has two deterministic parts beside LLM extraction (see [docs/MEMORY.md](docs/MEMORY.md#maintenance)): `memory::consolidation` merges, prunes and caps notes, and runs only when the user asks (`memory consolidate`, `/memory`, the remote `consolidate` action), never in the idle pass; `memory::guard` decides whether idle extraction may run without evicting the foreground KV cache or triggering a `llama-gate` swap. The idle pass extracts and indexes vectors, and when the guard defers extraction it only indexes (`MemoryRuntime::maintain_index`).
 
@@ -450,11 +453,11 @@ The user's choices reach the agent by the same path as the router's. `Agent::swi
 
 What typed model text names is decided in one place, `Config::resolve_model` (alias, a model id the current profile is known to serve, `<profile>/<model>`, else an id on the current profile; `Stack::resolve_model` supplies which aliases a project added, and those yield to an exact id), and `--model`, `/model <text>` and the picker all end in the same `(profile, model)` pair over one alias set, with a notice (`ModelResolution::notice`) when text moved profile or used an alias. A project alias whose key contains `/`, or is `reset` or `save`, is skipped with a notice naming the key (`Stack::notices`), so a repository cannot answer typed `PROFILE/MODEL` text and a project with such an alias still starts. The active server is asked which models it serves in one place, `commands::config::served_for_start`, on the session start path and only when a project alias would move `--model` to another profile, with a three second limit; if it does not answer, the alias applies and the notice says so. `config show --effective` and `config validate` never touch the network.
 
-`SessionState` (in `terminal/interactive/session_state.rs`, with `Derived`, `OverridesMut` and `move_to`; the command handlers stay in `session_commands.rs`) holds the `Stack` (its base profile carries a pipeline saved mid-session, `Stack::with_base`, so there is one composition of base, project, session and flags) and the invocation's flags as typed with the endpoint they were typed for (`TypedFlags`). Every move to another profile (`/profile`, `/model p/m`, a router or fallback move after a run, `/plan` and `/escalate`, a cross-profile `--pick-model`, and `--model` through an alias) derives from `Stack::switched_to`: the stack is opened again on the new profile (`Stack::moved_to`: the project's pipeline and routing are worked out against that profile), and unless the move is a reload on the endpoint the profile was on, the session layer ends. The flags are filtered per move: on the endpoint they were typed for all apply, anywhere else only the portable ones (`ProfileOverrides::retain_portable`, shared with the remote `flags_for`, returns what it dropped for the notice), so they apply again on returning. The decision is the endpoint's (`MacroPhaseRouter::on_active_endpoint`, asked of what the session runs, flags included), never the profile's name. `SessionState::derive_switch` wraps it for the session, and `SessionState::move_to` owns the order of every move that has an agent to move (`/profile`, `/model p/m`, `/plan`, `/escalate`, the post-run catch-up): the record is saved, the agent moves, utility calls are routed, the router is told, the user is told which flags stopped applying and the session adopts the new state; a move that fails changes none of them. A start-up move has no agent yet and derives from `Stack::switched_to` directly.
+The session service (`builder-app`'s `session/`) carries out a session's use cases once for both frontends, and returns its outcomes and `Notice`s instead of printing: the terminal prints them and the remote host answers with its own HTTP shapes. `session::Session` (with `Switch`, `OverridesMut` and `move_to`; the terminal's command handlers stay in `terminal/interactive/session_commands.rs`, and the remote host runs the same rules on a chat it reads from the store with `switch_stored`, `escalate_stored` and `router_for`) holds the `Stack` (its base profile carries a pipeline saved mid-session, `Stack::with_base`, so there is one composition of base, project, session and flags) and the invocation's flags as typed with the endpoint they were typed for (`TypedFlags`). Every move to another profile (`/profile`, `/model p/m`, a router or fallback move after a run, `/plan` and `/escalate`, a cross-profile `--pick-model`, and `--model` through an alias) derives from `Stack::switched_to`: the stack is opened again on the new profile (`Stack::moved_to`: the project's pipeline and routing are worked out against that profile), and unless the move is a reload on the endpoint the profile was on, the session layer ends. The flags are filtered per move: on the endpoint they were typed for all apply, anywhere else only the portable ones (`ProfileOverrides::retain_portable`, shared with the remote `flags_for`, returns what it dropped for the notice), so they apply again on returning. The decision is the endpoint's (`MacroPhaseRouter::on_active_endpoint`, asked of what the session runs, flags included), never the profile's name. `Session::derive_switch` wraps it for the session, and `Session::move_to` owns the order of every move that has an agent to move (`/profile`, `/model p/m`, `/plan`, `/escalate`, the post-run catch-up): the record is saved, the agent moves, utility calls are routed, the router is told, the user is told which flags stopped applying and the session adopts the new state; a move that fails changes none of them. A start-up move has no agent yet and derives from `Stack::switched_to` directly.
 
-The router is given `Stack::admission` (an `Admission`), at every site that builds one, a remote chat included. It resolves a target the way a switch would, from the session's overrides and flags (`SessionInputs`, which `SessionState::overrides_mut` updates whenever an edit of the overrides ends, so there is no step that publishes them before the router is used): on the endpoint the agent is on those apply, anywhere else only the portable flags, so it never proposes a target `Config::check_run` would refuse for the session (a reference that does not resolve, say). A fallback chain goes on to the next target and, when every target was refused, the error of the run says why next to the original failure; a role stays put with a notice that is joined to any other, never replacing it; a refused stall escalation does not latch, so `/escalate` still answers, and its notice is shown once per stall, again only after a round that is not stalled; and `/escalate` itself is an error. The post-run catch-up adopts what ran without a check that could refuse; if the move cannot be derived, the agent and the router are put back on the session's profile.
+The router is given `Stack::admission` (an `Admission`), at every site that builds one, a remote chat included. It resolves a target the way a switch would, from the session's overrides and flags (`SessionInputs`, which `Session::overrides_mut` updates whenever an edit of the overrides ends, so there is no step that publishes them before the router is used): on the endpoint the agent is on those apply, anywhere else only the portable flags, so it never proposes a target `Config::check_run` would refuse for the session (a reference that does not resolve, say). A fallback chain goes on to the next target and, when every target was refused, the error of the run says why next to the original failure; a role stays put with a notice that is joined to any other, never replacing it; a refused stall escalation does not latch, so `/escalate` still answers, and its notice is shown once per stall, again only after a round that is not stalled; and `/escalate` itself is an error. The post-run catch-up adopts what ran without a check that could refuse; if the move cannot be derived, the agent and the router are put back on the session's profile.
 
-The project layer is the one read at start; a mid-session trust change applies at the next start. A project's profile choice for decision 2 is thus re-derived per profile rather than filtered by scope (the project layer can only hold tighten-only permissions and sandbox settings, `pipeline.*` and routing among your own profiles). The session's profile, the server it points at and its overrides are one record, written with `Store::save_session_profile` before the agent switches (every write names the profile); the router is told once afterwards, a write that fails changes nothing, and an agent switch that fails writes the old record back. A resumed session whose profile `config.toml` has pointed at another server since loses its endpoint-bound overrides (`startup::resumed_overrides`), and a remote host pins the profile it started on once, when it starts. `/profile` and `/model p/m` are carried out by `SessionState::switch_profile_and_model`.
+The project layer is the one read at start; a mid-session trust change applies at the next start. A project's profile choice for decision 2 is thus re-derived per profile rather than filtered by scope (the project layer can only hold tighten-only permissions and sandbox settings, `pipeline.*` and routing among your own profiles). The session's profile, the server it points at and its overrides are one record, written with `SessionProfileRepository::save_session_profile` before the agent switches (every write names the profile); the router is told once afterwards, a write that fails changes nothing, and an agent switch that fails writes the old record back. A resumed session whose profile `config.toml` has pointed at another server since loses its endpoint-bound overrides (`startup::resumed_overrides`), and a remote host pins the profile it started on, and the server that profile pointed at, once, when it starts: its endpoint-bound flags apply to a chat only on that profile and only while that profile still points at that server. A remote chat starts on the model it chose. `/profile` and `/model p/m` are carried out by `Session::switch_profile_and_model`.
 
 The picker (`terminal/interactive/model_menu.rs` over the pure `terminal/input/model.rs`) asks only the active profile's server; the other profiles are listed from `Profile::known_models` and probed with `discover_profile_models` only when the user selects one (or `builder models --all`), since a probe sends that profile's credentials to its endpoint. Profiles created from presets go through `Config::connect_preset` and `Config::add_profile`, inside `Config::update`, for `config add`, `config connect` and `/connect` alike. A reasoning level is a typed override (`reasoning_effort`, endpoint-bound, never a project setting) and what `/effort` says it does is read from `builder-provider`'s `effort` table, the one the encoders use.
 
@@ -894,12 +897,14 @@ memory extraction and research analysis (through `usage::Metered`) all use them.
 
 ## Durable scheduling
 
-`builder-core::domain::schedule` owns typed definitions, closed lifecycle states, and pure
-cadence calculation. `store::schedules` owns schema 14, transaction boundaries,
-execution history, and the process-lifetime scheduler lock. `builder_app::scheduling`
-executes claimed work using the existing agent, provider, workspace instructions,
-and tool journal. `scheduling::service` only renders OS service definitions; the
-shared shell/slash adapter is the binary's `commands::schedules`, because it prints.
+`builder-core::domain::schedule` owns typed definitions, closed lifecycle states, pure
+cadence calculation and the `ScheduleRepository` port, whose `scheduler_lock` makes its
+caller the one scheduler process of the home. `builder_store`'s `schedules` implements it:
+schema 14, transaction boundaries, execution history, and the process-lifetime lock file.
+`builder_app::scheduling` executes claimed work on the store the binary opened and handed
+it, using the existing agent, provider, workspace instructions, and tool journal. The
+binary's `commands::service` only renders OS service definitions, and the shared
+shell/slash adapter is the binary's `commands::schedules`, because it prints.
 
 A schedule contains a workspace, named profile, prompt, cadence, explicit access
 mode, and deadline. Calendar schedules carry an IANA timezone;
