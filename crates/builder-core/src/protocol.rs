@@ -64,6 +64,11 @@ pub struct Message {
     /// Opaque reasoning state of an assistant turn; see [`ProviderState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_state: Option<ProviderState>,
+    /// Pictures the user sent with this message, kept as references to blobs
+    /// in the session store. `content` stays plain text, so every text-only
+    /// path is unchanged. Only user messages carry them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::image::ImageRef>,
 }
 
 impl Message {
@@ -75,6 +80,26 @@ impl Message {
             tool_calls: vec![],
             tool_call_id: None,
             provider_state: None,
+            images: vec![],
+        }
+    }
+    /// A user message with pictures attached.
+    pub fn with_images(mut self, images: Vec<crate::image::ImageRef>) -> Self {
+        self.images = images;
+        self
+    }
+    /// This message as text only: each image becomes its marker, in front of
+    /// the text. What goes to a model that cannot see, and into summaries.
+    pub fn without_images(&self) -> Self {
+        if self.images.is_empty() {
+            return self.clone();
+        }
+        let mut text: Vec<String> = self.images.iter().map(|i| i.marker()).collect();
+        text.extend(self.content.clone());
+        Self {
+            content: Some(text.join("\n")),
+            images: vec![],
+            ..self.clone()
         }
     }
     pub fn tool(id: &str, content: String) -> Self {

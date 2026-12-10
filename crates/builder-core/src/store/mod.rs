@@ -5,6 +5,7 @@ mod code_index;
 mod cost;
 mod database;
 mod execution;
+mod images;
 mod memory;
 mod messages;
 mod migrations;

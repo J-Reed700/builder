@@ -490,6 +490,7 @@ impl Accumulator {
             || !self.call_signatures.is_empty()
             || !self.server_ids.is_empty();
         let message = Message {
+            images: vec![],
             role: Role::Assistant,
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
