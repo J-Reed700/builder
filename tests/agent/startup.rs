@@ -1,7 +1,8 @@
 //! Every agent start resolves its profile through the one config stack.
 use builder_app::bootstrap::startup::{start_profile, system_prompt};
-use builder_config::SessionProfileRepository;
-use builder_config::{Config, Gate, Profile, ProfileOverrides, TrustedWorkspace};
+use builder_config::{
+    Config, Gate, Profile, ProfileOverrides, SessionProfileRepository, TrustedWorkspace,
+};
 use builder_core::domain::session::SessionRepository;
 
 fn config(trusted: Option<&std::path::Path>) -> Config {

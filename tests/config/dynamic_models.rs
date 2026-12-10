@@ -6,8 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_config::SessionProfileRepository;
-use builder_config::{CompletionOptions, Config, Profile};
+use builder_config::{CompletionOptions, Config, Profile, SessionProfileRepository};
 use builder_core::domain::session::SessionRepository;
 use serde_json::{Value, json};
 #[cfg(unix)]

@@ -9,8 +9,7 @@
 //! research analysis.
 use anyhow::Result;
 use builder_config::Profile;
-use builder_core::domain::protocol::Message;
-use builder_core::domain::protocol::Usage;
+use builder_core::domain::protocol::{Message, Usage};
 use builder_core::domain::usage::UsageRepository;
 use builder_provider::{Event, Provider};
 use serde_json::Value;

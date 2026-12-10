@@ -23,8 +23,7 @@ use builder_app::{
     memory::MemoryRuntime,
 };
 use builder_config::{Config, ProfileOverrides};
-use builder_core::domain::session::SessionLocks;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_provider::{Activity, Endpoint, Event};
 use builder_store::{SessionGuard, Store};
 use builder_tools::{Action, Workspace};

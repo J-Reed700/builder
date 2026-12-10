@@ -7,8 +7,7 @@
 //! of it; everything here is a person's action.
 
 use super::{ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation};
-use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::memory::{EvidenceKind, Memory, MemoryKind};
+use builder_core::domain::memory::{EvidenceKind, Memory, MemoryKind, MemoryRepository};
 use builder_tools::Workspace;
 use chrono::Utc;
 use serde::Serialize;
