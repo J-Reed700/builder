@@ -1,15 +1,15 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{checkpoints, cost, memory, schedules, subagents, turn_context, usage};
+use super::{checkpoints, cost, images, memory, schedules, subagents, turn_context, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version <= 21,
+        version <= 23,
         "Session database was created by a newer Builder version; upgrade Builder"
     );
-    if version < 21 {
+    if version < 22 {
         // WAL mode is persistent. Only migrations may change it or acquire
         // a write lock; opening a current journal is a read-only fast path.
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -19,7 +19,9 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // WAL that holds the rebuilt pages is truncated. A busy journal fails
         // the open and the next one tries again.
         if version > 0 {
-            conn.execute_batch("PRAGMA secure_delete=ON; VACUUM;")?;
+            // The same rebuild switches the file to incremental auto-vacuum
+            // (schema 23), which only a VACUUM can do.
+            conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         }
         let tx = conn
@@ -29,7 +31,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // connection waited for the writer lock.
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 21,
+            version <= 23,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
@@ -166,6 +168,33 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         if version < 21 {
             tx.execute_batch(turn_context::SCHEMA)?;
             tx.execute_batch(schedules::REQUEST_SCHEMA)?;
+        }
+        if version < 22 {
+            tx.execute_batch(images::SCHEMA)?;
+        }
+        tx.commit()?;
+    }
+    if version < 23 {
+        // Pictures that expire give their pages back (`incremental_vacuum`),
+        // which needs the file in incremental auto-vacuum mode, and the mode
+        // changes only by a one-time VACUUM, then a WAL truncate so the rebuilt
+        // pages are not also in the log. A busy journal fails the open and the
+        // next one tries again. An upgrade from before 22 did this already.
+        let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        if mode != 2 {
+            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Authoritative journal is busy while applying a schema migration")?;
+        version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= 23,
+            "Session database was created by a newer Builder version; upgrade Builder"
+        );
+        if version < 23 {
+            images::add_last_used(&tx)?;
         }
         tx.commit()?;
     }

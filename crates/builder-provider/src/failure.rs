@@ -21,6 +21,44 @@ pub(crate) fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
+/// What servers say when the model cannot take images, lowercase, matched on
+/// word boundaries. Each is a phrase that says images are refused: a bare
+/// `vision` or `multimodal` also appears in errors of a model that can see
+/// (an encoder out of memory, a payload too large). Each has a test with the
+/// message a real server sent.
+const IMAGE_REFUSALS: &[&str] = &[
+    // OpenAI chat: "Invalid content type. image_url is only supported by
+    // certain models."
+    "image_url is only supported",
+    "image_url is not supported",
+    // DeepSeek (serde): "unknown variant `image_url`, expected `text`".
+    "unknown variant `image_url`",
+    // vLLM: "At most 0 image(s) may be provided in one request."
+    "at most 0 image(s)",
+    "at most 0 images",
+    // llama.cpp: "image input is not supported - hint: provide the mmproj ..."
+    "image input is not supported",
+    "mmproj",
+    // Ollama: "this model is missing data required for image input".
+    "missing data required for image input",
+    "does not support image input",
+    "does not support images",
+    "does not support vision",
+    "does not support multimodal",
+    "images are not supported",
+    "vision is not supported",
+];
+
+/// Whether `phrase` occurs in `text` with no letter, digit or underscore
+/// touching either end.
+fn has_phrase(text: &str, phrase: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(phrase).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(word)
+            && !text[at + phrase.len()..].chars().next().is_some_and(word)
+    })
+}
+
 impl Failure {
     /// A complete response that failed durable validation. Missing answers and
     /// malformed tool-call JSON are retryable so a single stray token does not
@@ -83,6 +121,29 @@ impl Failure {
             ]
             .iter()
             .any(|marker| reason.contains(marker))
+    }
+    /// A refusal because the model cannot take images: a 415, or a 400, 422,
+    /// 500 or 501 (or an error with no status, such as one streamed) whose
+    /// message is one of the [`IMAGE_REFUSALS`]. A message that only mentions
+    /// an image (too large, too many, corrupt) is an ordinary error: the
+    /// model can see, and images stay on.
+    pub(crate) fn rejects_images(&self) -> bool {
+        match self.status {
+            Some(415) => true,
+            None | Some(400 | 422 | 500 | 501) => {
+                let reason = self.reason.to_lowercase();
+                IMAGE_REFUSALS
+                    .iter()
+                    .any(|phrase| has_phrase(&reason, phrase))
+            }
+            Some(_) => false,
+        }
+    }
+    /// Whether another attempt may succeed, for a request that did or did not
+    /// carry images. A refusal of images is definitive whatever the status: a
+    /// 500 from llama.cpp is not retried with backoff, the images are dropped.
+    pub(crate) fn retries(&self, request_has_images: bool) -> bool {
+        self.retry && !(request_has_images && self.rejects_images())
     }
     pub(crate) fn transient(reason: impl Into<String>) -> Self {
         Self {
@@ -169,6 +230,91 @@ pub(crate) fn extract_http_error_detail(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    fn status(code: u16, detail: &str) -> Failure {
+        Failure::status(
+            reqwest::StatusCode::from_u16(code).unwrap(),
+            None,
+            Some(detail.into()),
+        )
+    }
+
+    #[test]
+    fn what_each_server_says_when_the_model_cannot_see_is_a_refusal() {
+        for (code, message) in [
+            (
+                400,
+                "Invalid content type. image_url is only supported by certain models.",
+            ),
+            (400, "unknown variant `image_url`, expected `text`"),
+            (400, "At most 0 image(s) may be provided in one request."),
+            (
+                500,
+                "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj",
+            ),
+            (501, "image input is not supported"),
+            (500, "this model is missing data required for image input"),
+            (422, "model does not support vision"),
+            (400, "this model does not support images"),
+            (415, "unsupported media"),
+        ] {
+            assert!(status(code, message).rejects_images(), "{code} {message}");
+        }
+        // A stream error has no status.
+        assert!(Failure::permanent("At most 0 image(s) may be provided").rejects_images());
+    }
+
+    #[test]
+    fn an_ordinary_image_error_is_not_a_refusal() {
+        for (code, message) in [
+            (400, "image exceeds 5 MB maximum: 7340032 bytes"),
+            (400, "Could not process image"),
+            (400, "Invalid content part: image_url"),
+            (400, "At most 20 images may be provided in one request"),
+            (400, "Too many images in request"),
+            (413, "request_too_large"),
+            (413, "image input is not supported"),
+            (400, "temperature is not supported with this model"),
+            (400, "max_tokens is too large"),
+            (401, "bad image key"),
+            (503, "image decoder busy"),
+            (500, "internal error decoding image"),
+        ] {
+            assert!(!status(code, message).rejects_images(), "{code} {message}");
+        }
+    }
+
+    #[test]
+    fn division_and_revision_are_not_vision() {
+        assert!(!status(400, "ZeroDivisionError: division by zero").rejects_images());
+        assert!(!status(400, "Invalid revision for model").rejects_images());
+        assert!(!status(400, "supervisions and televisions").rejects_images());
+    }
+
+    #[test]
+    fn a_failure_that_only_mentions_vision_or_multimodal_input_is_an_ordinary_error() {
+        for (code, message) in [
+            (500, "vision encoder OOM"),
+            (400, "multimodal payload too large"),
+            (400, "multi-modal input could not be decoded"),
+            (500, "CUDA out of memory in the vision tower"),
+        ] {
+            let failure = status(code, message);
+            assert!(!failure.rejects_images(), "{code} {message}");
+            assert_eq!(failure.retry, code == 500, "{code} {message}");
+            assert!(failure.retries(true) == failure.retry, "{code} {message}");
+        }
+        assert!(!Failure::permanent("unexpected multimodal content").rejects_images());
+    }
+
+    #[test]
+    fn a_refusal_of_images_is_never_retried_when_the_request_had_images() {
+        let busy = status(500, "image input is not supported - mmproj");
+        assert!(busy.retry, "a 500 is retryable by status");
+        assert!(!busy.retries(true));
+        assert!(busy.retries(false), "no pictures sent: nothing to drop");
+        assert!(status(503, "overloaded").retries(true));
+    }
 
     #[test]
     fn parses_retry_after_seconds_and_http_dates() {

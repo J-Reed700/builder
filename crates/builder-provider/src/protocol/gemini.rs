@@ -226,13 +226,15 @@ pub(super) fn encode(
                     );
                 }
             }
-            Role::User => push_turn(
-                &mut contents,
-                "user",
-                vec![
-                    json!({"text": message.content.as_deref().filter(|t| !t.is_empty()).unwrap_or("(empty)")}),
-                ],
-            ),
+            Role::User => {
+                let mut parts = Vec::with_capacity(message.images.len() + 1);
+                for image in &message.images {
+                    let (mime_type, data) = super::image_payload(image)?;
+                    parts.push(json!({"inline_data": {"mime_type": mime_type, "data": data}}));
+                }
+                parts.push(json!({"text": message.content.as_deref().filter(|t| !t.is_empty()).unwrap_or("(empty)")}));
+                push_turn(&mut contents, "user", parts);
+            }
             Role::Assistant => {
                 for call in &message.tool_calls {
                     call_names.insert(&call.id, &call.function.name);
@@ -490,6 +492,7 @@ impl Accumulator {
             || !self.call_signatures.is_empty()
             || !self.server_ids.is_empty();
         let message = Message {
+            images: vec![],
             role: Role::Assistant,
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),

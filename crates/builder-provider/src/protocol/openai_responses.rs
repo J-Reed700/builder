@@ -48,7 +48,16 @@ pub(super) fn encode(
                     input.push(user_text(&format!("<system>\n{text}\n</system>")));
                 }
             }
-            Role::User => input.push(user_text(message.content.as_deref().unwrap_or(""))),
+            Role::User => {
+                let mut item = user_text(message.content.as_deref().unwrap_or(""));
+                for image in &message.images {
+                    let (media_type, data) = super::image_payload(image)?;
+                    item["content"].as_array_mut().expect("content is an array").push(
+                        json!({"type": "input_image", "image_url": format!("data:{media_type};base64,{data}")}),
+                    );
+                }
+                input.push(item);
+            }
             Role::Assistant => {
                 input.extend(reasoning_items(message, runtime).cloned());
                 if let Some(text) = message.content.as_deref().filter(|t| !t.is_empty()) {
@@ -244,6 +253,7 @@ impl Parts {
         let mut tool_calls: Vec<ToolCall> = std::mem::take(&mut self.calls).into_values().collect();
         normalize_tool_calls(&mut tool_calls);
         let message = Message {
+            images: vec![],
             role: Role::Assistant,
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),

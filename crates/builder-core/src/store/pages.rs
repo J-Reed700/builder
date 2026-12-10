@@ -4,6 +4,7 @@ use crate::protocol::Message;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
@@ -11,6 +12,11 @@ pub struct HistoryEntry {
     pub seq: i64,
     pub active: bool,
     pub message: Message,
+    /// For each picture of `message` whose bytes are no longer stored (they
+    /// expired), by hash, the text that stands for it: the same marker the
+    /// model is sent. Absent when every picture is stored.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_markers: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -67,10 +73,18 @@ impl Store {
                 break;
             }
             bytes += body.len();
+            let message: Message = serde_json::from_str(&body)?;
+            let mut image_markers = BTreeMap::new();
+            for image in &message.images {
+                if !self.image_stored(&image.hash)? {
+                    image_markers.insert(image.hash.clone(), image.unavailable_marker());
+                }
+            }
             entries.push(HistoryEntry {
                 seq: row.get(0)?,
                 active: row.get(1)?,
-                message: serde_json::from_str(&body)?,
+                message,
+                image_markers,
             });
         }
         let next_before = if more {

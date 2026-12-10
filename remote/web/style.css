@@ -88,7 +88,7 @@ header { border-bottom: 1px solid var(--line); min-height: 82px; padding: 18px 3
 header > div:first-child { min-width: 0; flex: 1; }
 #workspace { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; margin-top: 7px; color: #c9c9c9; }
 .badge { display: flex; align-items: center; gap: 7px; font-size: 12px; border: 1px solid #363636; border-radius: 7px; padding: 7px 10px; color: #c9c9c9; background: #202020; }
-.badge::before { content: ""; display: block; width: 5px; height: 5px; border: 1px solid currentColor; border-radius: 50%; flex-shrink: 0; }
+.badge::before { content: ""; display: block; width: 5px; height: 5px; border: 1px solid var(--line); border-radius: 50%; flex-shrink: 0; }
 .conversation { width: 100%; max-width: 1040px; margin: 0 auto; padding: 12px 48px 24px; flex: 1; }
 .conversation-header { width: 100%; max-width: 1040px; margin: 0 auto; padding: 28px 48px 12px; flex-shrink: 0; }
 .title-row { display: flex; justify-content: space-between; align-items: start; gap: 20px; }
@@ -403,3 +403,5 @@ dialog.wide { width: min(720px, 94%); }
 
 .card .routing-refusal, #routing-status[data-tone=refused] { color: #ffd1bb; }
 .card select { max-width: 100%; }
+.message-images { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: inherit; }
+.message-images li { border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; opacity: 0.8; }

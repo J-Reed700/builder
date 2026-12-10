@@ -1035,6 +1035,7 @@ mod tests {
             "[pricing]\ninput_per_million = 0.0\noutput_per_million = 0.0",
         ),
         ("trusted_workspaces", "trusted_workspaces = [\"/\"]"),
+        ("image_retention_days", "image_retention_days = 0"),
         ("model", "model = \"expensive\""),
         ("completion", "[completion]\ntemperature = 2.0"),
         ("memory", "[memory]\nenabled = true"),

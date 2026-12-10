@@ -113,6 +113,9 @@ pub struct UndoOutcome {
     pub uncertain: usize,
     /// Filesystem restoration report (empty if `restore_files` was `false`).
     pub files: FileRestoreReport,
+    /// The pictures on every user message that was archived, oldest first.
+    /// A rewound draft is text, so these are named for the user to re-attach.
+    pub pictures: Vec<String>,
 }
 
 /// Coordinates turn-linked file checkpoints between [`Workspace`] and [`Store`].
@@ -308,6 +311,7 @@ impl<'a> UndoManager<'a> {
         save_draft: bool,
     ) -> Result<UndoOutcome> {
         let min_turn_id = store.rewind_cutoff_seq(session_id, turns)?;
+        let before = store.messages(session_id)?;
 
         let files = if restore_files {
             self.restore_to_turn(store, session_id, min_turn_id)?
@@ -332,7 +336,15 @@ impl<'a> UndoManager<'a> {
             let _ = self.workspace.prune_backups(&protected);
         }
 
+        // What the rewind took off the end of the conversation.
+        let kept = store.messages(session_id)?.len();
+        let pictures = before
+            .iter()
+            .skip(kept)
+            .flat_map(|message| message.images.iter().map(|image| image.name.clone()))
+            .collect();
         Ok(UndoOutcome {
+            pictures,
             turns_undone: rewind.turns_rewound,
             prompt: rewind.prompt,
             uncertain: rewind.uncertain,
@@ -469,6 +481,82 @@ mod tests {
         store::TurnFileCheckpointInput,
     };
     use builder_tools::Action;
+
+    #[tokio::test]
+    async fn a_rewind_names_the_pictures_of_every_message_it_goes_back_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("undo", "local", dir.path(), "system").unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
+        let turn = |store: &mut Store, text: &str, pictures: &[&str]| {
+            let images = pictures
+                .iter()
+                .enumerate()
+                .map(|(n, name)| {
+                    let mut data = png.clone();
+                    data.push(n as u8);
+                    store.put_image(name, &data).unwrap()
+                })
+                .collect();
+            store
+                .append(
+                    &session,
+                    &Message::text(Role::User, text).with_images(images),
+                )
+                .unwrap();
+            store
+                .append(&session, &Message::text(Role::Assistant, "ok"))
+                .unwrap();
+        };
+        turn(&mut store, "one", &["a.png"]);
+        turn(&mut store, "two", &["b.png", "c.png"]);
+        // The last user message is a synthetic one with no pictures.
+        turn(&mut store, "continue", &[]);
+        let outcome = UndoManager::new(&workspace)
+            .undo_turns(&mut store, &session, 3, true, false)
+            .unwrap();
+        assert_eq!(outcome.turns_undone, 3);
+        assert_eq!(outcome.pictures, ["a.png", "b.png", "c.png"]);
+        // One turn back names only that turn's.
+        turn(&mut store, "again", &["d.png"]);
+        turn(&mut store, "more", &["e.png"]);
+        let outcome = UndoManager::new(&workspace)
+            .undo_turns(&mut store, &session, 1, true, false)
+            .unwrap();
+        assert_eq!(outcome.pictures, ["e.png"]);
+    }
+
+    #[tokio::test]
+    async fn a_rewind_works_when_the_pictures_have_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("undo", "local", dir.path(), "system").unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
+        let picture = store.put_image("gone.png", &png).unwrap();
+        store
+            .append(
+                &session,
+                &Message::text(Role::User, "look").with_images(vec![picture.clone()]),
+            )
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::Assistant, "ok"))
+            .unwrap();
+        // Expired: the store drops it.
+        assert_eq!(store.expire_images_unused_since(i64::MAX).unwrap(), 1);
+        assert_eq!(store.image_data(&picture).unwrap(), None);
+        let outcome = UndoManager::new(&workspace)
+            .undo_turns(&mut store, &session, 1, true, false)
+            .unwrap();
+        assert_eq!(outcome.turns_undone, 1);
+        assert_eq!(outcome.pictures, ["gone.png"]);
+    }
 
     #[tokio::test]
     async fn undo_restores_modified_and_deletes_created_files_across_turns() {

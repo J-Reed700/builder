@@ -424,6 +424,7 @@ mod tests {
         let messages = vec![
             Message::text(Role::User, "Inspect files"),
             Message {
+                images: vec![],
                 role: Role::Assistant,
                 content: Some("Checking".into()),
                 reasoning: None,

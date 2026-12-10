@@ -538,6 +538,14 @@ async fn run_loop<P: Provider>(
             }
             Err(error) => {
                 store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
+                // The server refused the pictures: remember it, say so once,
+                // and go round again, which sends their markers instead. A
+                // request with no pictures left cannot be refused for them.
+                if error.is::<builder_provider::ImagesRejected>() && access.agent().refuse_images()
+                {
+                    emit(super::images::refusal_notice(&access.agent().profile.model));
+                    continue;
+                }
                 // One bounded retry per response with more generation room.
                 // Partial text and tool calls from the failed attempt stay
                 // discarded.

@@ -1,6 +1,8 @@
 //! Build a bounded request without changing original conversation messages.
 use super::calibration::RequestSize;
-use super::{Agent, AgentEvent, estimate_history_tokens, estimate_tokens};
+use super::{
+    Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
+};
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
 use builder_core::{
@@ -111,6 +113,9 @@ impl<P: Provider> Agent<P> {
             plan_mode,
             reported_warnings,
         } = context;
+        // Pictures are chosen before anything is measured, so the budget and
+        // the calibration only ever see the ones that are sent.
+        self.load_images(store, &mut messages, emit)?;
         let memory_packet = if let Some(memory) = &self.memory {
             match memory
                 .packet_with_todos(
@@ -206,12 +211,13 @@ impl<P: Provider> Agent<P> {
                     .map_or(0, |m| estimate_tokens(std::slice::from_ref(&m)))
         };
         // The history as it will be sent, reasoning included when it is.
-        let history = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
+        let history = |messages: &[Message]| estimate_history_text_tokens(messages, &self.profile);
         // The server's last count for this session and model, if any.
         let calibration = self.load_calibration(store);
         let raw = |messages: &[Message], block: &RuntimeBlock| RequestSize {
             conversation: history(messages),
             overhead: overhead(block),
+            images: estimate_image_tokens(messages, self.profile.api),
         };
         // The calibrated size of the whole request for the given history and
         // runtime block.
@@ -260,6 +266,7 @@ impl<P: Provider> Agent<P> {
                 self.checkpoint_context(store, emit, effective_context_tokens)
                     .await?;
                 messages = store.messages(&self.session)?;
+                self.load_images(store, &mut messages, emit)?;
             }
         }
         // Optional packets are omitted in this order until the request fits or

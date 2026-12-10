@@ -578,13 +578,28 @@ impl Workspace {
 
     pub(crate) fn read(&self, path: &Path) -> Result<String> {
         ensure!(path.is_file(), "Not a regular file");
-        ensure!(
-            std::fs::metadata(path)?.len() <= MAX_FILE,
-            "File exceeds 2 MiB"
-        );
-        let file = std::fs::File::open(path).context("Cannot open source file")?;
+        // Judged by content, before the size limit, so a large screenshot is
+        // told apart from a large text file.
+        let mut file = std::fs::File::open(path).context("Cannot open source file")?;
+        // A single read may return fewer bytes than there are, so read to the
+        // end of what tells an image from text, or to the end of the file.
+        let mut head = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut file, builder_core::image::SNIFF_BYTES),
+            &mut head,
+        )
+        .context("Cannot open source file")?;
+        if let Some(media_type) = builder_core::image::media_type(&head) {
+            let kind = media_type.trim_start_matches("image/").to_ascii_uppercase();
+            anyhow::bail!(
+                "This file is a {kind} image (a PNG, JPEG, GIF or WebP image), which cannot be read as text. The user can attach it to their message so you can see it."
+            );
+        }
+        ensure!(file.metadata()?.len() <= MAX_FILE, "File exceeds 2 MiB");
+        // The same handle, with the bytes already read put back in front.
+        let rest = std::io::Read::chain(&head[..], file);
         let mut content = String::new();
-        std::io::Read::read_to_string(&mut std::io::Read::take(file, MAX_FILE + 1), &mut content)
+        std::io::Read::read_to_string(&mut std::io::Read::take(rest, MAX_FILE + 1), &mut content)
             .context("Cannot read file as UTF-8")?;
         ensure!(content.len() as u64 <= MAX_FILE, "File exceeds 2 MiB");
         Ok(content)
@@ -1533,5 +1548,29 @@ mod tests {
             .map(|i| PathBuf::from(format!("f{i:05}.txt")))
             .collect();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn a_file_shorter_than_a_signature_is_read_whole_and_an_image_is_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+        std::fs::write(temp.path().join("tiny.txt"), "hi\n").unwrap();
+        assert_eq!(
+            workspace.read(&temp.path().join("tiny.txt")).unwrap(),
+            "hi\n"
+        );
+        // A WebP gives its size 30 bytes in, past what one short read may return.
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0".to_vec();
+        webp.extend([0; 4]);
+        webp.extend([9, 0, 0, 19, 0, 0]);
+        std::fs::write(temp.path().join("w.dat"), webp).unwrap();
+        let error = workspace.read(&temp.path().join("w.dat")).unwrap_err();
+        assert!(error.to_string().contains("WEBP image"), "{error}");
+        // Text that merely begins like a GIF is read as text.
+        std::fs::write(temp.path().join("t.txt"), "GIF89a is a format\n").unwrap();
+        assert_eq!(
+            workspace.read(&temp.path().join("t.txt")).unwrap(),
+            "GIF89a is a format\n"
+        );
     }
 }
