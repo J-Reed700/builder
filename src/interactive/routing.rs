@@ -2,7 +2,7 @@
 //! and a front end to the `routing.*` settings; every change goes through the
 //! same override set and unset `/set routing.*` uses, so there is no second
 //! write path, and the refusals shown are the router's own admission.
-use super::{model_menu, overrides::split_args, session_commands::SessionState};
+use super::{model_menu, overrides::split_args, session_state::SessionState};
 use anyhow::{Result, bail, ensure};
 use builder::{
     agent::Agent,

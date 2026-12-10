@@ -1,5 +1,5 @@
 //! Interactive `/model` and `/set` runtime handlers and `llama-gate` pre-warm helpers.
-use super::{model_menu, session_commands::SessionState};
+use super::{model_menu, session_state::SessionState};
 use crate::commands;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
