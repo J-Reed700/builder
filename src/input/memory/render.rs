@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 /// The full-screen frame as terminal lines, each at most `columns` cells wide.
 /// It only reads `state`; [`ManagerState::fit`] and the keys keep the selection
 /// and scroll where the frame needs them.
-pub fn render_manager(state: &ManagerState, columns: u16, rows: u16) -> Vec<String> {
+pub(super) fn render_manager(state: &ManagerState, columns: u16, rows: u16) -> Vec<String> {
     let width = (columns.clamp(40, 124) as usize).saturating_sub(4).max(36);
     let inner = width.saturating_sub(4).max(32);
     let (detail_lines, list_height) = layout(rows);
@@ -339,7 +339,7 @@ fn paint_hint(hint: &str) -> String {
 }
 
 /// A line-oriented view for `--plain` terminals.
-pub fn render_plain_view(state: &ManagerState) -> String {
+pub(super) fn render_plain_view(state: &ManagerState) -> String {
     let (project, user) = state.counts();
     let scope = match state.scope_filter {
         ScopeFilter::All => "All",
