@@ -727,7 +727,7 @@ MIT licensed.
 
 ## Persistent memory
 
-Builder can retain short, source-backed findings across compaction and sessions, automatically retrieve them, and refresh stale findings through revisioned updates. Open `/memory` and choose local embeddings, or run `builder memory enable --local`. A one-time model download enables on-device semantic/keyword retrieval; vectors remain in SQLite. Remote embeddings require explicit opt-in. Global user preferences use explicit `builder memory remember KEY TEXT`. Memory is reference data, never additional authority, and source-version agreement does not prove a model's interpretation is correct. See [configuration, commands, retention, and limits](MEMORY.md).
+Builder can retain short, source-backed findings across compaction and sessions, automatically retrieve them, and refresh stale findings through revisioned updates. Open `/memory` and choose local embeddings, or run `builder memory enable --local`. A one-time model download enables on-device semantic/keyword retrieval; vectors remain in SQLite. Remote embeddings require explicit opt-in. Global user preferences use explicit `builder memory remember KEY TEXT`. `/memory` takes the same subcommands as `builder memory` (`list`, `get`, `search`, `remember`, `forget`, `pin`, `unpin`, `consolidate`, `browse`, `status`); `forget`, `pin` and `unpin` need `--user` for an `@user` preference in both. `builder memory --json ...` prints JSON on a terminal, where the default is a panel; output that is not a terminal is always JSON. Memory is reference data, never additional authority, and source-version agreement does not prove a model's interpretation is correct. See [configuration, commands, retention, and limits](MEMORY.md).
 
 ## Evidence-driven engineering
 

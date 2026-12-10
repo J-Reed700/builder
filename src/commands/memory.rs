@@ -154,7 +154,6 @@ pub(crate) fn parse_repl(args: &str) -> Result<(MemoryCommand, bool), clap::Erro
 
 pub(crate) async fn run(
     command: &MemoryCommand,
-    json: bool,
     cli: &Cli,
     config: &mut Config,
     baseline: &mut ConfigBaseline,
@@ -163,7 +162,11 @@ pub(crate) async fn run(
     store: &mut Store,
 ) -> Result<()> {
     let workspace = Workspace::read_only(&cli.workspace)?;
-    let json = json || !std::io::stdout().is_terminal();
+    let asked = matches!(
+        cli.command,
+        Some(crate::cli::Command::Memory { json: true, .. })
+    );
+    let json = asked || !std::io::stdout().is_terminal();
     let width = panel::width();
     let output = match command {
         MemoryCommand::Enable {

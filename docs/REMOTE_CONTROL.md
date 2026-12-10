@@ -235,3 +235,18 @@ Stopping the gateway container does not delete its named volume. `docker compose
 | `/api/*` | Authenticated, bounded relay to the connected host's existing remote API. |
 
 The direct host API retains its existing routes and response contracts. A successful `POST /api/run` returns 202 after the host accepts it. Transport errors are never an idempotency guarantee.
+
+## Memory
+
+Remote memory is project scope only. `GET /api/memories?workspace=<folder>&query=<text>` lists the active notes for that folder (omitted means the host root; the folder must be inside it). With `query` it runs the same search as `builder memory search`.
+
+```json
+{"memories": [{"key": "...", "kind": "finding", "text": "...", "pinned": false,
+  "evidence": "file", "confidence": 0.4, "created_at": "RFC3339"}]}
+```
+
+`kind` is `finding` or `preference`; `evidence` is the strongest stored evidence kind (`file`, `command`, `user`) or `null`; `confidence` is the decayed value consolidation prunes by.
+
+`POST /api/memories` takes `{"workspace"?: "...", "action": "pin" | "unpin" | "forget", "key": "..."}` or `{"action": "consolidate"}`. Pin, unpin and forget return `{"key": "...", "done": true}`; consolidate returns `{"report": {"scanned", "merged_duplicates", "pruned_stale", "pruned_capacity", "preserved_pins"}}`. An unknown key is 404, bad input 400. Every change is a `Mutation::Memory` under the host's `--approval` ceiling: a `read-only` host answers 403.
+
+`@user` preferences are never listed, changed or forgotten remotely (a key that exists only as a preference is a 404), and there is no remember action: project notes are written by the agent with evidence, and a client cannot plant a preference that would follow the user into other workspaces.
