@@ -2,8 +2,8 @@
 //! the saved device credential, and requests relayed to the host's remote API.
 use builder::{
     agent::ApprovalMode,
+    remote::connection::{ConnectOptions, serve},
     remote::{RemoteControl, RemoteOptions},
-    remote_connect::{ConnectOptions, serve},
 };
 use builder_gateway::{Gateway, GatewayOptions};
 use serde_json::Value;

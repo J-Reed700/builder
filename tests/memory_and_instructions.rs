@@ -10,8 +10,8 @@ use axum::{
     routing::{get, post},
 };
 use builder::{
+    agent::instructions::InstructionLoader,
     agent::{Agent, AgentEvent, ApprovalMode, RUNTIME_CONTEXT_HEADER, SYSTEM},
-    instructions::InstructionLoader,
     memory::{
         ConsolidationPolicy, EXTRACTION_EXISTING_NOTES_LIMIT, MemoryRuntime,
         check_idle_extraction_guard, consolidate_memories_at, resolve_extraction_profile,

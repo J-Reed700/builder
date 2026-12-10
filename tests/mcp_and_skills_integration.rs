@@ -1,4 +1,4 @@
-use builder::mcp_bridge::ExtensionRuntime;
+use builder::agent::mcp_bridge::ExtensionRuntime;
 use serde_json::json;
 use std::fs;
 

@@ -251,7 +251,7 @@ impl Composer {
         if !input.starts_with('/') {
             return vec![];
         }
-        crate::command_table::COMMANDS
+        crate::presentation::command_table::COMMANDS
             .iter()
             .map(|command| (command.completion(), command.summary))
             .filter(|(completion, _)| completion.starts_with(input.as_str()))

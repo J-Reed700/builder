@@ -1,6 +1,6 @@
 use crate::cli::{Cli, ConfigCommand, PipelineCommand};
 use anyhow::{Context, Result, ensure};
-use builder::{startup::open_stack, ui};
+use builder::{agent::startup::open_stack, ui};
 use builder_core::config::{
     self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Gate, ModelResolution, Profile,
     ProfileOverrides, Resolved, Stack, dropped_flags_notice,

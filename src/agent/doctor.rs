@@ -1,6 +1,6 @@
 //! Active provider conformance probes. These exercise the configured endpoint
 //! through the provider contract without touching the workspace or journal.
-use crate::mcp_bridge::{ExtensionRuntime, ExtensionStatus};
+use crate::agent::mcp_bridge::{ExtensionRuntime, ExtensionStatus};
 use builder_core::domain::protocol::{Message, Role};
 use builder_provider::Provider;
 use builder_tools::Workspace;

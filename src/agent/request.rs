@@ -3,7 +3,7 @@ use super::calibration::RequestSize;
 use super::{
     Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
 };
-use crate::instructions::ReportedWarnings;
+use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
 use builder_core::{
     domain::protocol::{Message, Role},
@@ -168,9 +168,10 @@ impl<P: Provider> Agent<P> {
             )));
         let plan_notice =
             plan_mode.then(|| Message::text(Role::System, super::PLAN_MODE_NOTICE.to_owned()));
-        let touched_paths = crate::instructions::touched_paths_from_messages(journal);
-        let dynamic = crate::instructions::InstructionLoader::for_workspace(self.workspace.root())
-            .dynamic_packet(&touched_paths, reported_warnings);
+        let touched_paths = crate::agent::instructions::touched_paths_from_messages(journal);
+        let dynamic =
+            crate::agent::instructions::InstructionLoader::for_workspace(self.workspace.root())
+                .dynamic_packet(&touched_paths, reported_warnings);
         for warning in dynamic.warnings {
             emit(AgentEvent::MemoryNotice(warning));
         }

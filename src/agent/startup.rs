@@ -3,7 +3,7 @@
 //! [`Config::check_run`], so none of them can run on a profile that skips a
 //! project's settings or the checks a start owes: [`open_stack`] and
 //! [`start_profile`].
-use crate::{agent::SYSTEM, instructions::InstructionLoader};
+use crate::{agent::SYSTEM, agent::instructions::InstructionLoader};
 use anyhow::Result;
 use builder_core::{
     config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project},

@@ -181,7 +181,7 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
             log.display()
         )));
     let source_hash = workspace.source_hash("contract.json").unwrap();
-    let mcp = builder::mcp_bridge::ExtensionRuntime::load(
+    let mcp = builder::agent::mcp_bridge::ExtensionRuntime::load(
         Some(home.path()),
         work.path(),
         &Gate::read(

@@ -7,7 +7,7 @@ pub mod ops;
 mod retrieval;
 mod tools;
 
-use crate::embedding::EmbeddingRuntime;
+use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::Result;
 use builder_core::config::Config;
 use builder_tools::Workspace;

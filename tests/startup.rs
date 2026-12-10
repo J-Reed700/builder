@@ -1,5 +1,5 @@
 //! Every agent start resolves its profile through the one config stack.
-use builder::startup::{start_profile, system_prompt};
+use builder::agent::startup::{start_profile, system_prompt};
 use builder_core::config::{Config, Gate, Profile, ProfileOverrides, TrustedWorkspace};
 
 fn config(trusted: Option<&std::path::Path>) -> Config {
@@ -165,7 +165,8 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
         .unwrap();
 
     // The profile is where it was: everything comes back, silently.
-    let (restored, said) = builder::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+    let (restored, said) =
+        builder::agent::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
     assert!(restored.get("headers.X-Org").is_some() && restored.get("max_attempts").is_some());
     assert!(said.is_empty(), "{said:?}");
 
@@ -175,7 +176,8 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
     let mut moved = config.clone();
     moved.profiles.get_mut("local").unwrap().base_url = "https://elsewhere.example/v1".into();
     let stack = Stack::open(&moved, &[], Some("local")).unwrap();
-    let (restored, said) = builder::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+    let (restored, said) =
+        builder::agent::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
     assert!(restored.get("headers.X-Org").is_none());
     assert!(restored.get("max_attempts").is_some());
     assert!(
@@ -188,7 +190,8 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
     store
         .save_session_profile(&id, "local", "", &overrides)
         .unwrap();
-    let (restored, said) = builder::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+    let (restored, said) =
+        builder::agent::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
     assert!(restored.get("headers.X-Org").is_some());
     assert!(said.is_empty(), "{said:?}");
 }

@@ -565,7 +565,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         })
         .count();
     assert_eq!(refusal_count, 2);
-    let outcome = builder::completion::assess(
+    let outcome = builder::agent::completion::assess(
         &store,
         &agent.session,
         &agent.workspace,

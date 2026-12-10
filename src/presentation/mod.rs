@@ -1,6 +1,7 @@
 //! Plain activity, model/gate, and session descriptions shared across terminal,
-//! CLI, and remote adapters. No terminal ANSI codes, HTTP calls, or runtime
-//! state belong here.
+//! CLI, and remote adapters, and the one table of slash commands they list. No
+//! terminal ANSI codes, HTTP calls, or runtime state belong here.
+pub mod command_table;
 use crate::agent::SubagentActivity;
 use builder_core::{domain::protocol::Message, store::Session};
 use builder_provider::{GateStatus, ModelEntry};

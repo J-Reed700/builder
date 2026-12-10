@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use builder::{
-    doctor::{Check, CheckStatus},
-    mcp_bridge::ExtensionStatus,
+    agent::doctor::{Check, CheckStatus},
+    agent::mcp_bridge::ExtensionStatus,
     presentation, ui,
 };
 use builder_core::{
@@ -149,7 +149,7 @@ pub(crate) async fn run(
             config_home,
             WorkspacePolicy::of(stack.config()),
         )?;
-        let report = builder::doctor::static_checks(builder::doctor::StaticChecks {
+        let report = builder::agent::doctor::static_checks(builder::agent::doctor::StaticChecks {
             references,
             profile_name,
             workspace: &workspace,
@@ -227,7 +227,7 @@ pub(crate) async fn run(
         );
     }
     println!("Running active generation, JSON, and tool-call probes…");
-    let conformance = builder::doctor::conformance(provider, profile.tools).await;
+    let conformance = builder::agent::doctor::conformance(provider, profile.tools).await;
     let conformance_value = serde_json::to_value(&conformance)?;
     let conformance_identity = serde_json::to_vec(&(
         &profile.base_url,
