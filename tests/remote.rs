@@ -1889,3 +1889,153 @@ mod memory_routes {
         }
     }
 }
+
+// ---- extras: files, attachments, schedules, diagnostics ----
+
+impl Host {
+    async fn get_raw(&self, path_and_query: &str) -> reqwest::Response {
+        self.client
+            .get(format!("{}/api/{path_and_query}", self.url))
+            .header("x-builder-token", &self.token)
+            .send()
+            .await
+            .unwrap()
+    }
+    async fn get_json(&self, path_and_query: &str, status: u16) -> Value {
+        let response = self.get_raw(path_and_query).await;
+        assert_eq!(response.status(), status, "{path_and_query}");
+        response.json().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_file_policy_hides_dotfiles_and_secrets_from_the_listing_and_the_reader() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join(".docker")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("README.md"), "hello\n").unwrap();
+    std::fs::write(root.join(".hidden"), "dot\n").unwrap();
+    std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+    std::fs::write(root.join(".docker/config.json"), "{}").unwrap();
+    std::fs::write(root.join("prod.tfvars"), "token = \"x\"\n").unwrap();
+    std::fs::write(root.join("terraform.tfstate"), "{}").unwrap();
+
+    let listing = host.get_json("files", 200).await;
+    assert_eq!(listing["path"], "");
+    let names: Vec<(&str, &str)> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["kind"].as_str().unwrap(), e["name"].as_str().unwrap()))
+        .collect();
+    // Directories first, then files by name; nothing hidden or sensitive.
+    assert_eq!(names, [("dir", "src"), ("file", "README.md")]);
+    assert_eq!(listing["entries"][1]["size"], 6);
+    assert_eq!(listing["entries"][0]["size"], Value::Null);
+
+    let nested = host.get_json("files?path=src", 200).await;
+    assert_eq!(nested["path"], "src");
+    assert_eq!(nested["entries"][0]["name"], "main.rs");
+    let file = host.get_json("file?path=src/main.rs", 200).await;
+    assert_eq!(file["content"], "fn main() {}\n");
+    assert_eq!(file["truncated"], false);
+
+    for hidden in [
+        ".hidden",
+        ".git/config",
+        ".docker/config.json",
+        "prod.tfvars",
+        "terraform.tfstate",
+        "./.hidden",
+    ] {
+        let response = host.get_raw(&format!("file?path={hidden}")).await;
+        assert_eq!(response.status(), 403, "{hidden} is not readable");
+    }
+    for hidden in [".git", ".docker"] {
+        let response = host.get_raw(&format!("files?path={hidden}")).await;
+        assert_eq!(response.status(), 403, "{hidden} is not listable");
+    }
+    for bad in ["../outside", "/etc/passwd"] {
+        let response = host.get_raw(&format!("file?path={bad}")).await;
+        assert_eq!(response.status(), 400, "{bad}");
+    }
+    assert_eq!(host.get_raw("file?path=missing.txt").await.status(), 404);
+    assert_eq!(host.get_raw("files?path=missing").await.status(), 404);
+    assert_eq!(host.get_raw("files?path=README.md").await.status(), 400);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_that_leaves_the_folder_or_reaches_a_hidden_file_is_forbidden() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "outside\n").unwrap();
+    let root = host.workspace.path();
+    std::fs::write(root.join(".env"), "KEY=1\n").unwrap();
+    std::fs::write(root.join("inside.txt"), "ok\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), root.join("escape.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("escape-dir")).unwrap();
+    std::os::unix::fs::symlink(root.join(".env"), root.join("to-env")).unwrap();
+    std::os::unix::fs::symlink(root.join("inside.txt"), root.join("alias.txt")).unwrap();
+
+    for path in ["escape.txt", "escape-dir/secret.txt", "to-env"] {
+        let response = host.get_raw(&format!("file?path={path}")).await;
+        assert_eq!(response.status(), 403, "{path}");
+        assert!(
+            !response.text().await.unwrap().contains("outside\n"),
+            "{path} leaked its target"
+        );
+    }
+    assert_eq!(host.get_raw("files?path=escape-dir").await.status(), 403);
+    // A link that stays inside is as visible as its target.
+    let alias = host.get_json("file?path=alias.txt", 200).await;
+    assert_eq!(alias["content"], "ok\n");
+    // The listing omits every link the reader would refuse.
+    let listing = host.get_json("files", 200).await;
+    let names: Vec<&str> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alias.txt", "inside.txt"]);
+}
+
+#[tokio::test]
+async fn a_binary_file_is_413_and_a_large_text_file_is_cut() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::write(root.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
+    std::fs::write(root.join("big.txt"), "line\n".repeat(30_000)).unwrap();
+    assert_eq!(host.get_raw("file?path=image.bin").await.status(), 413);
+    let big = host.get_json("file?path=big.txt", 200).await;
+    assert_eq!(big["truncated"], true);
+    assert_eq!(big["content"].as_str().unwrap().len(), 64 * 1024);
+}
+
+#[tokio::test]
+async fn a_folder_scopes_the_file_policy_to_that_chat() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("app/lib.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(root.join("top.txt"), "top\n").unwrap();
+    let listing = host.get_json("files?workspace=app", 200).await;
+    assert_eq!(listing["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        host.get_json("file?workspace=app&path=lib.rs", 200).await["path"],
+        "lib.rs"
+    );
+    // The folder is the boundary: its parent's files are out of reach.
+    assert_eq!(
+        host.get_raw("file?workspace=app&path=../top.txt")
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(host.get_raw("files?workspace=missing").await.status(), 400);
+    assert_eq!(host.get_raw("files?unknown=1").await.status(), 400);
+}

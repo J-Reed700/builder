@@ -82,7 +82,8 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
 
     // Protect `.aws/credentials` and its SSO token cache, `.docker/config.json`
     // (registry auth), `.kube/config` (cluster tokens), `.config/gh/hosts.yml`
-    // (GitHub tokens), `.cargo/credentials*` (registry tokens) and `.ssh/*`
+    // (GitHub tokens), `.cargo/credentials*` (registry tokens), Builder's
+    // `.builder/{config.local.toml,hooks.toml,mcp.json}` and `.ssh/*`
     // except public keys, `known_hosts`, and `config`.
     for pair in components.windows(2) {
         if matches!(
@@ -92,6 +93,9 @@ pub fn is_sensitive_path(relative: &Path) -> bool {
                 | (".kube", "config")
                 | ("gh", "hosts.yml")
                 | (".cargo", "credentials" | "credentials.toml")
+                // Builder's own project files: a local profile may hold an
+                // `api_key`, and hooks and MCP servers carry commands and tokens.
+                | (".builder", "config.local.toml" | "hooks.toml" | "mcp.json")
         ) {
             return true;
         }
@@ -222,6 +226,9 @@ mod tests {
             ".aws/config",
             ".aws/sso/cache/token.json",
             "secret.gpg",
+            ".builder/config.local.toml",
+            "app/.builder/hooks.toml",
+            ".builder/mcp.json",
         ] {
             assert!(
                 is_sensitive_path(Path::new(blocked)),

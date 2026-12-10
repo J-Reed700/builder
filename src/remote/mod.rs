@@ -6,6 +6,7 @@ mod ceiling;
 pub mod connection;
 mod execution;
 mod memory;
+mod files;
 
 use self::auth::{authenticate, headers, load_token};
 use crate::agent::ApprovalMode;
@@ -212,6 +213,7 @@ impl RemoteControl {
             .merge(catalog::router())
             .merge(execution::router())
             .merge(memory::router())
+            .merge(files::router())
             .layer(DefaultBodyLimit::max(128 * 1024))
             .route_layer(middleware::from_fn_with_state(
                 self.shared.clone(),
