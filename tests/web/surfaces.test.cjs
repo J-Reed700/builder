@@ -350,9 +350,22 @@ describe('settings dialog', () => {
   });
 });
 
+// The recorded memory is a finding with no evidence; these variants differ only in the stored fields.
+const [recorded] = fixture('memories').memories;
+const richMemories = () => ({ memories: [
+  { ...recorded, key: 'test-runner', text: 'Tests run with cargo test.', pinned: true, evidence: 'command', confidence: 0.92 },
+  { ...recorded, key: 'style', kind: 'preference', text: 'Prefer small commits.', evidence: 'user', confidence: 0.5 },
+] });
+
 describe('memory dialog', () => {
+  test('a note without evidence shows no evidence tag, only its stored kind', async () => {
+    await ready(); route('/api/memories', fixture('memories')); await app.click('memory-open');
+    const tags = [...app.get('memory-list').querySelectorAll('.tag')].map(t => t.textContent);
+    expect(tags).toEqual(['finding', '40%']);
+    expect(text('memory-list')).not.toContain('null');
+  });
   test('lists only real kinds with their tones, pinned and evidence', async () => {
-    await ready(); route('/api/memories', fixture('memories'));
+    await ready(); route('/api/memories', richMemories());
     await app.click('memory-open');
     const cards = [...app.get('memory-list').querySelectorAll('.card')];
     const tags = card => [...card.querySelectorAll('.tag')].map(t => [t.textContent, t.getAttribute('data-tone')]);
@@ -364,7 +377,7 @@ describe('memory dialog', () => {
     expect(app.calls.findLast(c => c.path === '/api/memories').query.has('scope')).toBe(false);
   });
   test('searches, pins, unpins, and forgets only after a second explicit click', async () => {
-    await ready(); route('/api/memories', fixture('memories')); route('/api/memories', { key: 'x', done: true }, 200, 'POST');
+    await ready(); route('/api/memories', richMemories()); route('/api/memories', fixture('memories_post').pin, 200, 'POST');
     await app.click('memory-open');
     await app.type('memory-search', 'cargo');
     expect(app.calls.findLast(c => c.path === '/api/memories' && c.method === 'GET').query.get('query')).toBe('cargo');
@@ -386,20 +399,20 @@ describe('memory dialog', () => {
     await app.click('memory-open');
     expect(text('memory-list')).toContain('No memories');
     expect(app.calls.findLast(c => c.path === '/api/memories').query.get('workspace')).toBe('pkg');
-    route('/api/memories', fixture('memories_consolidate'), 200, 'POST'); await app.click('memory-consolidate');
+    route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST'); await app.click('memory-consolidate');
     expect(post('/api/memories')).toEqual({ action: 'consolidate', workspace: 'pkg' });
-    expect(text('memory-status')).toBe('Consolidated: kept 3, merged 1, pruned 2.');
+    expect(text('memory-status')).toBe('Consolidated 1 notes: merged 0 duplicates, pruned 0 stale and 0 over capacity, kept 1 pinned.');
     route('/api/memories', { error: 'Memory changes are not allowed' }, 403, 'POST'); await app.click('memory-consolidate');
     expect(text('error')).toContain('not allowed');
     route('/api/memories', { error: 'boom' }, 500); await app.click('memory-open');
     expect(text('error')).toContain('boom');
-    route('/api/memories', { memories: [fixture('memories').memories[1]] }); await app.type('memory-search', 'x');
+    route('/api/memories', { memories: [richMemories().memories[1]] }); await app.type('memory-search', 'x');
     expect(text('memory-meta')).toBe('1 project memory match');
     await app.click('memory-close');
   });
   test('a failed forget click-through reports and an unknown kind has no tone', async () => {
     await ready();
-    route('/api/memories', { memories: [{ ...fixture('memories').memories[1], kind: 'other' }] });
+    route('/api/memories', { memories: [{ ...richMemories().memories[1], kind: 'other' }] });
     await app.click('memory-open');
     expect(app.get('memory-list').querySelector('.tag').getAttribute('data-tone')).toBeNull();
     route('/api/memories', { error: 'Unknown memory' }, 404, 'POST');

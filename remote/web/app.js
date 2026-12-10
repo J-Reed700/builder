@@ -913,7 +913,8 @@ async function loadMemories() {
   const rows = data.memories.map(m => {
     const tags = [tag(m.kind, kindTone(m.kind))];
     if (m.pinned) tags.push(tag('pinned', 'amber'));
-    tags.push(tag(m.evidence), tag(`${Math.round(m.confidence * 100)}%`));
+    if (m.evidence) tags.push(tag(m.evidence));
+    tags.push(tag(`${Math.round(m.confidence * 100)}%`));
     const sure = forgetting.has(m.key);
     const forget = button(sure ? 'Confirm forget' : 'Forget', sure ? change('forget', m.key) : guard(() => { forgetting.add(m.key); return loadMemories(); }));
     return card(m.key, tags, [button(m.pinned ? 'Unpin' : 'Pin', change(m.pinned ? 'unpin' : 'pin', m.key)), forget], m.text);
@@ -930,7 +931,7 @@ $('memory-close').onclick = () => $('memory-dialog').close();
 $('memory-search').oninput = guard(() => loadMemories());
 $('memory-consolidate').onclick = guard(async () => {
   const { report } = await api('memories', { action: 'consolidate', ...(folderOf() ? { workspace: folderOf() } : {}) });
-  status('memory-status', `Consolidated: kept ${report.kept}, merged ${report.merged}, pruned ${report.pruned}.`);
+  status('memory-status', `Consolidated ${report.scanned} notes: merged ${report.merged_duplicates} duplicates, pruned ${report.pruned_stale} stale and ${report.pruned_capacity} over capacity, kept ${report.preserved_pins} pinned.`);
   await loadMemories();
 });
 
