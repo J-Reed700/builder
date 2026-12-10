@@ -49,7 +49,9 @@ builder (application + adapters)
 builder-core                durable domain types and SQLite repositories
 ├── protocol.rs, execution.rs, memory.rs, code_index.rs, research.rs, schedule.rs, todo.rs
 │                           domain values and pure interpretation; no SQL
-├── config/                 configuration parsing, validation, import, persistence, typed ProfilePatch/ProfileOverrides
+├── config/                 configuration parsing, import, typed ProfilePatch/ProfileOverrides;
+│                           profile.rs (profile validation, alias and model resolution),
+│                           persistence.rs (config.lock and atomic config.toml writes)
 └── store/                  private SQLite connections, migrations, and repositories
     ├── database.rs         journal/index connection lifecycle and index locks
     ├── migrations.rs       transactional journal schema upgrades
