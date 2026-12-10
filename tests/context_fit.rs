@@ -37,6 +37,7 @@ fn agent(server: Option<usize>, context_tokens: usize, max_output_tokens: usize)
         session: "test".into(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: None,
+        utility: None,
     }
 }
 
@@ -155,6 +156,7 @@ async fn a_swap_to_a_model_with_a_larger_window_gets_the_larger_window() {
         session: "test".into(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: None,
+        utility: None,
     };
     assert_eq!(agent.effective_context().await, 32_768);
     agent
@@ -207,6 +209,7 @@ async fn a_same_endpoint_swap_keeps_the_sessions_settings_and_another_profile_is
         session: "test".into(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: None,
+        utility: None,
     };
     // The target a router resolves is the configured profile, without the
     // session's overrides.
@@ -250,6 +253,7 @@ async fn a_transition_is_validated_before_the_host_is_asked_to_swap() {
         session: "test".into(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: None,
+        utility: None,
     };
     // A same-endpoint swap to an unusable model name is refused by validation.
     let error = agent
@@ -327,6 +331,7 @@ fn windowed(
         session,
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(4),
+        utility: None,
     };
     (agent, store)
 }

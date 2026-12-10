@@ -129,6 +129,7 @@ pub(super) fn start_memory_task(
     let home = home.to_path_buf();
     let config = config.clone();
     let profile = agent.profile.clone();
+    let utility = agent.utility_profile().clone();
     let workspace = agent.workspace.root().to_path_buf();
     let session = agent.session.clone();
     let (cancel, cancelled) = tokio::sync::oneshot::channel();
@@ -158,7 +159,7 @@ pub(super) fn start_memory_task(
             runtime.block_on(async move {
                 let setup = (|| -> Result<_> {
                     let (extraction_profile, separate_endpoint) =
-                        builder::memory::resolve_extraction_profile(&config, &profile)?;
+                        builder::memory::resolve_extraction_profile(&config, &profile, &utility)?;
                     let extraction_profile = extraction_profile.clone();
                     Ok((
                         builder::memory::MemoryRuntime::from_config(&config)?,
@@ -401,6 +402,7 @@ mod tests {
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
+            utility: None,
         };
         let mut task = start_memory_task(&agent, home.path(), &config);
         assert_eq!(
@@ -594,6 +596,7 @@ mod tests {
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
+            utility: None,
         };
 
         let mut task = start_memory_task(&agent, home.path(), &config);
@@ -746,6 +749,7 @@ mod tests {
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
+            utility: None,
         };
 
         let mut task = start_memory_task(&agent, home.path(), &config);

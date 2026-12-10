@@ -986,7 +986,7 @@ mod tests {
             &builder_core::config::PermissionsConfig::default(),
             base_profile.clone(),
             overrides,
-            &effective.model,
+            &effective,
         );
         let mut store = Store::open(home.path()).unwrap();
         let session = store
@@ -1001,6 +1001,7 @@ mod tests {
             session,
             approval: builder::agent::ApprovalMode::ReadOnly,
             max_rounds: None,
+            utility: None,
         };
 
         for (bad_args, expected) in [

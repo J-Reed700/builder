@@ -545,6 +545,7 @@ async fn live_behavior_suite() -> Result<()> {
                 session: session.clone(),
                 approval: ApprovalMode::Ask,
                 max_rounds: Some(20),
+                utility: None,
             };
             let started = Instant::now();
             let mut prompts = 0;

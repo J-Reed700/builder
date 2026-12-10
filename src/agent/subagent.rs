@@ -362,6 +362,7 @@ impl<P: Provider> Agent<P> {
                     workspace: self.workspace.child_at(self.workspace.root())?,
                     session: session.clone(),
                     approval: ApprovalMode::ReadOnly,
+                    utility: None,
                 };
 
                 let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
@@ -492,6 +493,7 @@ impl<P: Provider> Agent<P> {
                     workspace: self.worktree_child_workspace(&worktree)?,
                     session: session.clone(),
                     approval: ApprovalMode::Trust,
+                    utility: None,
                 };
 
                 let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
@@ -1258,6 +1260,7 @@ mod worktree_child_tests {
                 .with_sandbox(sandbox),
             session: String::new(),
             approval: ApprovalMode::Trust,
+            utility: None,
         };
         let strict = agent(builder_tools::SandboxPolicy::strict())
             .worktree_child_workspace(&worktree)

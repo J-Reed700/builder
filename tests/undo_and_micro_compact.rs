@@ -182,6 +182,7 @@ async fn agent_turn_linked_checkpoints_support_undo_rewind_and_backup_pruning() 
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(10),
+        utility: None,
     };
 
     // Execute Turn 1.
@@ -299,6 +300,7 @@ async fn micro_compaction_scenario(research: bool) {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
+        utility: None,
     };
 
     store

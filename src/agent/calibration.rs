@@ -262,6 +262,7 @@ mod tests {
             session: session.to_owned(),
             approval: ApprovalMode::Trust,
             max_rounds: None,
+            utility: None,
         }
     }
 

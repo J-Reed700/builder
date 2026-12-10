@@ -113,7 +113,11 @@ pub(crate) async fn run(
             let saved = store.resolve(session)?;
             let _guard = store.lock(&saved.id)?;
             let workspace = Workspace::new(Path::new(&saved.workspace))?;
-            let (_, profile) = config.profile(cli.profile.as_deref().or(Some(&saved.profile)))?;
+            let (name, profile) =
+                config.profile(cli.profile.as_deref().or(Some(&saved.profile)))?;
+            let profile = profile
+                .resolve_small(&name, &config.profiles)?
+                .unwrap_or(profile);
             let provider = MemoryRuntime::extraction_provider(&profile)?;
             let runtime = MemoryRuntime::from_config(config)?.context("Enable memory first")?;
             let extracted = runtime

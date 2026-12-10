@@ -191,6 +191,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
         session,
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(4),
+        utility: None,
     };
 
     agent
@@ -439,6 +440,7 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(4),
+            utility: None,
         };
         let mut notices = Vec::new();
         agent
@@ -718,7 +720,7 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
         .insert("claude".into(), cloud_profile.clone());
     config.memory.extraction_profile = Some("claude".into());
     let (resolved, separate_endpoint) =
-        resolve_extraction_profile(&config, &single_profile).unwrap();
+        resolve_extraction_profile(&config, &single_profile, &single_profile).unwrap();
     assert!(separate_endpoint);
     assert_eq!(resolved.model, "claude-sonnet-4-5");
     let cloud_ep = Endpoint::new(resolved.clone()).unwrap();

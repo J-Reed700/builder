@@ -1048,8 +1048,13 @@ impl<P: Provider> Agent<P> {
             before: calibration.conversation(before),
             context_tokens,
         });
-        let protected_users = self
-            .user_memory(store, &tail_users, context_tokens, emit)
+        // The summary requests go to the utility target when there is one, so
+        // they must fit its window as well as this agent's; what they produce
+        // is sized for this agent's.
+        let summarizer = self.utility.as_deref().unwrap_or(self);
+        let summary_window = context_tokens.min(summarizer.effective_context().await);
+        let protected_users = summarizer
+            .user_memory(store, &tail_users, summary_window, emit)
             .await?;
         let inventory_cost = estimate_tokens(&[Message::text(Role::Assistant, &inventory)]);
         // Reserve retry headroom before choosing fragments so a length failure
@@ -1068,7 +1073,7 @@ impl<P: Provider> Agent<P> {
         );
 
         let latest_user_text = original[latest_user].content.as_deref().unwrap_or("");
-        let notes = self
+        let notes = summarizer
             .summarize_older_messages(
                 store,
                 &older,
@@ -1077,7 +1082,7 @@ impl<P: Provider> Agent<P> {
                 reserved,
                 summary_limit,
                 summary_byte_limit,
-                context_tokens,
+                summary_window,
                 emit,
             )
             .await?;

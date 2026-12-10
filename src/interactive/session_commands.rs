@@ -53,14 +53,17 @@ impl SessionState {
         permissions: &PermissionsConfig,
         base_profile: Profile,
         overrides: ProfileOverrides,
-        effective_model: &str,
+        running: &Profile,
     ) -> Self {
+        // The router reads its roles from the profile the session runs (the
+        // stack's project and flag values applied), so a trusted project's
+        // `[routing]` reaches it.
         let router = MacroPhaseRouter::new(
             profile_name.clone(),
-            base_profile.clone(),
+            running.clone(),
             config.profiles.clone(),
         )
-        .starting_on_chosen_model(&overrides, effective_model);
+        .starting_on_chosen_model(&overrides, &running.model);
         let permissions = PermissionPolicy::from_config(permissions);
         Self {
             profile_name,
@@ -244,13 +247,12 @@ pub(super) async fn handle_profile_command(
 impl SessionState {
     /// Move the session to profile `name`, on `model` when given and else on
     /// the profile's own model: what `/profile` and a `/model` choice of
-    /// another profile both do. A move to another endpoint takes the profile
-    /// whole, so the session's overrides and approvals end with the old one
-    /// ([`changes_trust_boundary`]); a chosen model is then the session's one
-    /// override. A move to a profile on the endpoint the session is on keeps
-    /// its overrides and approvals, and a chosen model joins them. The router
-    /// treats the move as the user's choice, which stands until the phase
-    /// changes.
+    /// another profile both do. Another profile, or one that now names another
+    /// server, is taken whole, so the session's overrides and approvals end
+    /// with the old one and a chosen model is then the session's one override.
+    /// `/profile` naming the current profile on the same server reloads it and
+    /// keeps both. The router treats the move as the user's
+    /// choice, which stands until the phase changes.
     pub(super) async fn switch_profile_and_model(
         &mut self,
         agent: &mut Agent<Endpoint>,
@@ -263,24 +265,26 @@ impl SessionState {
             target.supports_chat(),
             "Profile '{name}' does not support chat (embedding/reranking only)"
         );
-        let same_endpoint = self.router.on_active_endpoint(name, &target);
+        // `/profile` naming the profile the session runs, on the same server,
+        // reloads it from config.toml and keeps the overrides and approvals;
+        // any other move takes the target whole.
+        let same_endpoint = model.is_none() && self.router.on_active_endpoint(name, &target);
         let mut overrides = if same_endpoint {
             self.overrides.clone()
         } else {
             ProfileOverrides::default()
         };
-        if let Some(model) = model {
-            if model == target.model {
-                overrides.reset_key("model")?;
-            } else {
-                overrides.set_model(model)?;
-            }
+        if let Some(model) = model.filter(|model| *model != target.model) {
+            overrides.set_model(model)?;
         }
         let effective = overrides.apply_to(&target)?;
         self.config.check_run(name, &effective)?;
 
         let previous_name = self.profile_name.clone();
+        // Utility calls follow the profile whose routing they are read from.
+        let small = target.resolve_small(name, &self.config.profiles)?;
         agent.switch_profile(effective).await?;
+        agent.route_utility_to(small)?;
         let fit = agent.context_fit().await;
         if changes_trust_boundary(same_endpoint) {
             self.adopt_profile(store, &agent.session, name.to_owned(), target);
@@ -290,10 +294,6 @@ impl SessionState {
             }
         } else {
             self.reload_profile(target);
-            if model.is_some() {
-                self.overrides = overrides;
-                store.save_session_overrides(&agent.session, &self.overrides)?;
-            }
         }
         self.router
             .sync_external_profile_switch(self.profile_name.clone(), agent.profile.clone());
@@ -988,7 +988,7 @@ mod tests {
             &PermissionsConfig::default(),
             local.clone(),
             ProfileOverrides::default(),
-            "local-model",
+            &local,
         );
         let agent = Agent {
             extensions: None,
@@ -999,6 +999,7 @@ mod tests {
             session,
             approval: ApprovalMode::Ask,
             max_rounds: None,
+            utility: None,
         };
         Session {
             agent,
@@ -1018,6 +1019,38 @@ mod tests {
             .permissions
             .authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
         assert!(state.permissions.session_summary().is_some());
+    }
+
+    #[test]
+    fn the_router_reads_its_roles_from_the_profile_the_stack_resolved() {
+        let home = tempfile::tempdir().unwrap();
+        let stored = Profile::default();
+        // What a trusted project's `[routing]` becomes in the resolved stack.
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("routing.reviewer=project-reviewer")
+            .unwrap();
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), stored.clone());
+        let state = SessionState::new(
+            "local".into(),
+            home.path().into(),
+            home.path().into(),
+            config,
+            &PermissionsConfig::default(),
+            stored.clone(),
+            overrides.clone(),
+            &overrides.apply_to(&stored).unwrap(),
+        );
+        assert_eq!(
+            state
+                .router
+                .routing()
+                .reviewer
+                .as_ref()
+                .and_then(|t| t.model.as_deref()),
+            Some("project-reviewer")
+        );
     }
 
     /// A session on `local`, whose planner is another model, served by a
@@ -1396,8 +1429,8 @@ mod tests {
             planned.config.clone(),
             &planned.config.permissions,
             planned.base_profile.clone(),
-            overrides,
-            "my-own-model",
+            overrides.clone(),
+            &overrides.apply_to(&planned.base_profile).unwrap(),
         );
 
         assert_eq!(state.router.active_model(), "my-own-model");
@@ -1781,6 +1814,7 @@ mod tests {
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: None,
+            utility: None,
         };
 
         // Turn 1: edit note.txt

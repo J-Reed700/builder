@@ -52,33 +52,35 @@ impl IdleExtractionDecision {
     }
 }
 
-/// Resolve the profile used for background memory extraction.
+/// Resolve the profile used for background memory extraction: the one
+/// `memory.extraction_profile` names, else `utility`, the profile utility
+/// calls run on (`routing.small`, or the foreground's own when none is set).
 ///
-/// Returns `(profile, true)` when `config.memory.extraction_profile` selects a
-/// profile on a different endpoint than `active_profile`, and `(profile, false)`
-/// when extraction shares the foreground's server: either no profile is
-/// configured, or the configured one has the same `base_url`.
+/// Returns `(profile, true)` when that profile is on a different endpoint
+/// than `foreground`, and `(profile, false)` when extraction shares the
+/// foreground's server.
 pub fn resolve_extraction_profile<'a>(
     config: &'a Config,
-    active_profile: &'a Profile,
+    foreground: &Profile,
+    utility: &'a Profile,
 ) -> Result<(&'a Profile, bool)> {
-    let Some(name) = config
+    let chosen = match config
         .memory
         .extraction_profile
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return Ok((active_profile, false));
+    {
+        Some(name) => config
+            .profiles
+            .get(name)
+            .with_context(|| format!("Unknown memory.extraction_profile '{name}'"))?,
+        None => utility,
     };
-    let dedicated = config
-        .profiles
-        .get(name)
-        .with_context(|| format!("Unknown memory.extraction_profile '{name}'"))?;
-    dedicated.validate()?;
+    chosen.validate()?;
     Ok((
-        dedicated,
-        !same_endpoint(&dedicated.base_url, &active_profile.base_url),
+        chosen,
+        !same_endpoint(&chosen.base_url, &foreground.base_url),
     ))
 }
 
@@ -358,7 +360,8 @@ mod tests {
         );
 
         config.memory.extraction_profile = Some("extractor".into());
-        let (shared, separate) = resolve_extraction_profile(&config, &foreground).unwrap();
+        let (shared, separate) =
+            resolve_extraction_profile(&config, &foreground, &foreground).unwrap();
         assert!(!separate);
         let decision = evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
             profile: shared,
@@ -369,7 +372,8 @@ mod tests {
         assert!(!decision.should_extract(), "{decision:?}");
 
         config.memory.extraction_profile = Some("elsewhere".into());
-        let (other, separate) = resolve_extraction_profile(&config, &foreground).unwrap();
+        let (other, separate) =
+            resolve_extraction_profile(&config, &foreground, &foreground).unwrap();
         assert!(separate);
         let decision = evaluate_idle_extraction_guard(&IdleExtractionGuardInput {
             profile: other,
@@ -378,6 +382,30 @@ mod tests {
             separate_endpoint: separate,
         });
         assert!(decision.should_extract(), "{decision:?}");
+    }
+
+    #[test]
+    fn extraction_uses_the_utility_profile_unless_an_extraction_profile_is_named() {
+        let foreground = local_profile("qwen4-35b-a3b");
+        let utility = Profile {
+            base_url: "http://10.0.0.9:8080/v1".into(),
+            ..local_profile("qwen4-8b")
+        };
+        let mut config = Config::default();
+        let (chosen, separate) =
+            resolve_extraction_profile(&config, &foreground, &utility).unwrap();
+        assert_eq!(chosen.model, "qwen4-8b");
+        assert!(
+            separate,
+            "the utility target is guarded as its own endpoint"
+        );
+
+        config
+            .profiles
+            .insert("named".into(), local_profile("named-model"));
+        config.memory.extraction_profile = Some("named".into());
+        let (chosen, _) = resolve_extraction_profile(&config, &foreground, &utility).unwrap();
+        assert_eq!(chosen.model, "named-model");
     }
 
     #[test]

@@ -8,7 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_core::{config::Config, store::Store};
+use builder_core::{
+    config::{Config, ProfileOverrides},
+    store::Store,
+};
 use builder_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -196,9 +199,14 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
                 p.supports_chat() && options.profile.as_ref().is_none_or(|fixed| fixed == *name)
             })
             .map(|(name, p)| {
-                let model = options
-                    .effective_profile(&config, name, p)
-                    .map(|effective| effective.model)
+                let model = crate::startup::open_stack(&config, &options.workspace, Some(name))
+                    .and_then(|(stack, _)| {
+                        stack.resolve(
+                            ProfileOverrides::default(),
+                            &options.flags_for(&config, name)?,
+                        )
+                    })
+                    .map(|resolved| resolved.profile.model)
                     .unwrap_or_else(|_| p.model.clone());
                 json!({"name": name, "model": model})
             })

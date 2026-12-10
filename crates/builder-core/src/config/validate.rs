@@ -125,13 +125,16 @@ impl Config {
         profile_name: &str,
         profile: &Profile,
     ) -> anyhow::Result<()> {
-        match profile_references(profile_name, profile)
+        if let Some(error) = profile_references(profile_name, profile)
             .chain(self.memory_references())
             .find_map(|reference| self.dangling(&reference))
         {
-            Some(error) => Err(error),
-            None => Ok(()),
+            return Err(error);
         }
+        // The utility target is used by calls that cannot ask the user, so a
+        // target that does not resolve is refused here, not when it is needed.
+        profile.resolve_small(profile_name, &self.profiles)?;
+        Ok(())
     }
 
     /// The settings that name `profile`, so that removing it can say what

@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    config::Config,
+    config::{Config, ProfileOverrides},
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
@@ -90,7 +90,13 @@ async fn execute(
 ) -> Result<(RunStatus, String)> {
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
-    let (_, profile) = config.profile_for_run(Some(&definition.profile))?;
+    let (stack, resolved) = crate::startup::start_profile(
+        &config,
+        &definition.workspace,
+        Some(&definition.profile),
+        &ProfileOverrides::default(),
+    )?;
+    let profile = resolved.profile;
     ensure!(
         profile.supports_chat(),
         "Scheduled profile must support chat"
@@ -99,9 +105,9 @@ async fn execute(
         &definition.workspace,
         &config.trusted_workspaces,
         config_home,
-        &config.sandbox,
+        &stack.config().sandbox,
     )?
-    .with_permissions(&config.permissions);
+    .with_permissions(&stack.config().permissions);
     let mut system = format!(
         "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
         workspace.root().display()
@@ -116,7 +122,8 @@ async fn execute(
     )?;
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
-    let agent = Agent {
+    let small = profile.resolve_small(&definition.profile, &config.profiles)?;
+    let mut agent = Agent {
         provider: Endpoint::new(profile.clone())?,
         memory: MemoryRuntime::from_config(&config)?,
         extensions: None,
@@ -128,7 +135,9 @@ async fn execute(
             Access::Trust => ApprovalMode::Trust,
         },
         max_rounds: None,
+        utility: None,
     };
+    agent.route_utility_to(small)?;
     agent.submit(
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),

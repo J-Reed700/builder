@@ -632,31 +632,14 @@ impl MacroPhaseRouter {
     }
 
     fn resolve_target(&self, target: &RoleTarget) -> Result<ResolvedTarget> {
-        let target_profile_name = target.profile.as_deref().unwrap_or(&self.home_profile_name);
-        let mut profile = if target_profile_name == self.home_profile_name {
-            self.home_profile.clone()
-        } else {
-            self.available_profiles
-                .get(target_profile_name)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Routing target profile '{target_profile_name}' does not exist in config"
-                    )
-                })?
-        };
-        if let Some(model) = &target.model {
-            profile.model = model.clone();
-        }
-        profile.validate()?;
-        ensure!(
-            profile.supports_chat(),
-            "Routing target profile '{target_profile_name}' does not support chat"
-        );
-        let is_cross_profile =
-            self.is_cross_profile(target_profile_name, &profile.base_url, profile.api);
+        let (profile_name, profile) = target.resolve(
+            &self.home_profile_name,
+            &self.home_profile,
+            &self.available_profiles,
+        )?;
+        let is_cross_profile = self.is_cross_profile(&profile_name, &profile.base_url, profile.api);
         Ok(ResolvedTarget {
-            profile_name: target_profile_name.to_owned(),
+            profile_name,
             profile,
             is_cross_profile,
         })

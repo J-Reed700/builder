@@ -80,7 +80,7 @@ pub(crate) async fn run(
         &permissions,
         base_profile,
         overrides,
-        &agent.profile.model,
+        &agent.profile,
     );
     state.approval_locked = agent.approval == ApprovalMode::ReadOnly;
     ui::banner(
@@ -677,6 +677,7 @@ mod tests {
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: None,
+            utility: None,
         };
 
         let fit = agent.context_fit().await.expect("server props should fit");
@@ -693,7 +694,7 @@ mod tests {
             &PermissionsConfig::default(),
             base_profile,
             overrides,
-            &agent.profile.model,
+            &agent.profile,
         );
         state
             .apply_pipeline(updated_pipeline, &mut agent, &mut store)

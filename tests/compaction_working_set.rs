@@ -103,6 +103,7 @@ impl Fixture {
             session,
             approval: ApprovalMode::Trust,
             max_rounds: Some(10),
+            utility: None,
         };
         Self { home, store, agent }
     }

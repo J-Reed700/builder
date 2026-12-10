@@ -891,6 +891,7 @@ mod tests {
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: None,
+            utility: None,
         };
         let calls = [
             call("a", "read_file", json!({"path": "x"})),
