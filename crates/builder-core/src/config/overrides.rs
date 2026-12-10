@@ -32,7 +32,7 @@ pub enum FieldPatch<T> {
 ///
 /// Values are parsed and validated once on entry; [`Self::apply_to`] assigns
 /// typed fields directly onto a cloned [`Profile`] without string re-parsing.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ProfilePatch {
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -109,9 +109,6 @@ struct WireOverrides {
 
 impl Serialize for ProfileOverrides {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        // The one place session overrides leave the process: never in plain text.
-        self.ensure_storable()
-            .map_err(<S::Error as serde::ser::Error>::custom)?;
         WireOverrides {
             entries: self.patch.to_entries(),
         }
@@ -125,6 +122,20 @@ pub(super) enum OverrideLayer {
     Project,
     Session,
     Cli,
+}
+
+/// Each override as the terminal lists it ([`describe_override`]), so a
+/// header's value never appears as typed.
+impl std::fmt::Debug for ProfilePatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(
+                self.to_entries()
+                    .iter()
+                    .map(|(key, action)| (key, describe_override(key, action))),
+            )
+            .finish()
+    }
 }
 
 impl ProfilePatch {
@@ -276,21 +287,6 @@ pub const ROUTING_KEYS: [&str; 5] = [
 ];
 
 impl ProfileOverrides {
-    /// Whether the session's overrides may be written to the session store.
-    /// The store keeps them in plain text, so a header value that is a
-    /// literal (not `env:NAME` or `${NAME}`) is refused: whoever sets one
-    /// belongs in `config.toml`. Names the header, never its value. `/set`
-    /// checks this as it applies, and [`Serialize`] refuses to write what
-    /// fails it.
-    pub fn ensure_storable(&self) -> Result<()> {
-        for (name, patch) in &self.patch.headers {
-            if let FieldPatch::Set(value) = patch {
-                Secret::reference(value).with_context(|| format!("headers.{name}"))?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         supported_keys()
     }
@@ -1754,44 +1750,57 @@ mod tests {
     }
 
     #[test]
-    fn a_literal_header_value_is_never_stored_in_the_session_database() {
-        // Typed, a literal applies (`config set` writes it to the user's own
-        // file, `--set` never stores it)...
+    fn a_literal_header_value_is_stored_applied_resumed_and_never_shown() {
+        const LITERAL: &str = "Bearer plain-secret-123";
         let mut overrides = ProfileOverrides::default();
         overrides
-            .parse_and_apply("headers.Authorization=Bearer plain-secret")
+            .parse_and_apply(&format!("headers.Authorization={LITERAL}"))
             .unwrap();
+
+        // Stored like any other override.
+        let stored = serde_json::to_string(&overrides).unwrap();
+        assert!(stored.contains("headers.authorization"), "{stored}");
+
+        // Applied to the profile that makes the requests.
         let profile = overrides.apply_to(&sample_profile()).unwrap();
-        assert!(profile.headers.contains_key("authorization"));
-        // ...but the session's own overrides refuse to be stored with it.
-        let error = overrides.ensure_storable().unwrap_err();
-        assert!(!format!("{error:#}").contains("plain-secret"), "{error:#}");
-        assert!(format!("{error:#}").contains("headers.authorization"));
-        let error = serde_json::to_string(&overrides).unwrap_err();
-        assert!(!error.to_string().contains("plain-secret"), "{error}");
-        // A reference stores fine, and so does everything else.
-        let mut stored = ProfileOverrides::default();
-        stored
-            .apply_assignments(&[
-                "headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}".into(),
-                "temperature=0.2".into(),
-            ])
+        assert_eq!(profile.headers["authorization"].resolve().unwrap(), LITERAL);
+
+        // Survives a resume.
+        let (restored, dropped) = ProfileOverrides::restore(&stored, &sample_profile()).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(restored, overrides);
+        let resumed = restored.apply_to(&sample_profile()).unwrap();
+        assert_eq!(resumed.headers["authorization"].resolve().unwrap(), LITERAL);
+
+        // Hidden wherever it is shown: the override listing, the profile's
+        // own display, `Debug` of the overrides and of the profile.
+        let listed: Vec<String> = overrides
+            .iter()
+            .map(|(key, action)| describe_override(&key, &action))
+            .collect();
+        let shown = [
+            listed.join("\n"),
+            ProfileOverrides::describe_profile_setting(&profile, "headers.authorization").unwrap(),
+            format!("{overrides:?}"),
+            format!("{:?}", profile.redacted()),
+            format!("{profile:?}"),
+            toml::to_string_pretty(&profile.redacted()).unwrap(),
+        ]
+        .join("\n");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+        assert!(shown.contains("headers.authorization"), "{shown}");
+    }
+
+    #[test]
+    fn a_header_reference_is_listed_as_the_variable_it_reads() {
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}")
             .unwrap();
-        stored.ensure_storable().unwrap();
-        assert!(
-            serde_json::to_string(&stored)
-                .unwrap()
-                .contains("${BUILDER_TEST_TOKEN}")
-        );
-        // An older store that holds a literal drops it on restore, with a
-        // warning that names the header and never the value.
-        let json = r#"{"entries":{"headers.x-old":{"action":"set","value":"plain-secret"},"temperature":{"action":"set","value":"0.4"}}}"#;
-        let (restored, dropped) = ProfileOverrides::restore(json, &sample_profile()).unwrap();
-        assert_eq!(dropped.len(), 1, "{dropped:?}");
-        assert!(dropped[0].contains("headers.x-old") && !dropped[0].contains("plain-secret"));
-        assert!(dropped[0].contains("consider rotating"), "{dropped:?}");
-        let profile = restored.apply_to(&sample_profile()).unwrap();
-        assert!(profile.headers.is_empty());
-        assert_eq!(profile.completion.temperature, Some(0.4));
+        let listed: Vec<String> = overrides
+            .iter()
+            .map(|(key, action)| describe_override(&key, &action))
+            .collect();
+        assert_eq!(listed, ["headers.authorization=<env:BUILDER_TEST_TOKEN>"]);
     }
 }
