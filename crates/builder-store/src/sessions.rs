@@ -517,7 +517,7 @@ impl SessionRepository for Store {
         self.chat_sessions(root, true, offset, archived, search)
     }
 
-    fn rename_chat(&self, id: &str, title: &str) -> Result<()> {
+    fn rename_chat(&mut self, id: &str, title: &str) -> Result<()> {
         ensure!(
             !title.trim().is_empty()
                 && title.chars().count() <= 80
@@ -534,7 +534,7 @@ impl SessionRepository for Store {
         Ok(())
     }
 
-    fn archive_chat(&self, id: &str, archived: bool) -> Result<()> {
+    fn archive_chat(&mut self, id: &str, archived: bool) -> Result<()> {
         self.session(id)?;
         self.conn.execute("INSERT INTO chat_metadata(session_id,archived) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET archived=excluded.archived",params![id,archived])?;
         Ok(())
@@ -677,7 +677,7 @@ impl SessionRepository for Store {
         ))
     }
 
-    fn interrupt_attempts(&self, id: &str) -> Result<()> {
+    fn interrupt_attempts(&mut self, id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE attempts SET status='failed',detail='Interrupted by user'
             WHERE session_id=?1 AND status='running'",
@@ -686,7 +686,7 @@ impl SessionRepository for Store {
         Ok(())
     }
 
-    fn begin_attempt(&self, id: &str) -> Result<i64> {
+    fn begin_attempt(&mut self, id: &str) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO attempts(session_id,started_at,status) VALUES (?1,?2,'running')",
             params![id, now()],
@@ -694,7 +694,7 @@ impl SessionRepository for Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    fn finish_attempt(&self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()> {
+    fn finish_attempt(&mut self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE attempts SET status=?2,detail=?3 WHERE id=?1",
             params![attempt, status.as_str(), detail],
@@ -702,11 +702,11 @@ impl SessionRepository for Store {
         Ok(())
     }
 
-    fn claim_tool(&self, session: &str, call: &str) -> Result<bool> {
+    fn claim_tool(&mut self, session: &str, call: &str) -> Result<bool> {
         self.claim(session, call, false)
     }
 
-    fn claim_side_effect_free_tool(&self, session: &str, call: &str) -> Result<bool> {
+    fn claim_side_effect_free_tool(&mut self, session: &str, call: &str) -> Result<bool> {
         self.claim(session, call, true)
     }
 

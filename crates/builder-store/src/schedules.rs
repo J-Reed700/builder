@@ -253,7 +253,7 @@ impl ScheduleRepository for Store {
         Ok(Some((schedule, run)))
     }
 
-    fn schedule_attach_session(&self, run: &str, session: &str) -> Result<()> {
+    fn schedule_attach_session(&mut self, run: &str, session: &str) -> Result<()> {
         ensure!(self.conn.execute("UPDATE schedule_runs SET session_id=?2 WHERE id=?1 AND status='running' AND session_id IS NULL", params![run,session])? == 1, "Run is not awaiting a session");
         Ok(())
     }

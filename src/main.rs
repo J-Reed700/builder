@@ -121,12 +121,12 @@ async fn app(cli: Cli) -> Result<()> {
             return Ok(());
         }
         let mut store = Store::open(&home)?;
-        builder_app::bootstrap::startup::expire_images(&store, &config);
+        builder_app::bootstrap::startup::expire_images(&mut store, &config);
         return builder_app::scheduling::serve(&mut store, &home, &config_home, *once, ui::safe)
             .await;
     }
     let mut store = Store::open(&home)?;
-    builder_app::bootstrap::startup::expire_images(&store, &config);
+    builder_app::bootstrap::startup::expire_images(&mut store, &config);
     if let Some(Command::Schedule(args)) = &cli.command {
         return commands::schedules::handle(
             args,

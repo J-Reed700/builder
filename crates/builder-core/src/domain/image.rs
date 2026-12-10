@@ -502,10 +502,10 @@ pub trait ImageRepository {
     /// message is read. When anything went, the freed space is given back so
     /// the bytes leave the store's files. Called once per process start by the
     /// code that knows the user's setting.
-    fn expire_images(&self, days: u32) -> anyhow::Result<usize>;
+    fn expire_images(&mut self, days: u32) -> anyhow::Result<usize>;
     /// Delete the images last used before the Unix time `cutoff`, then give
     /// their space back as [`Self::expire_images`] does.
-    fn expire_images_unused_since(&self, cutoff: i64) -> anyhow::Result<usize>;
+    fn expire_images_unused_since(&mut self, cutoff: i64) -> anyhow::Result<usize>;
 }
 
 /// Pictures for tests, here and in the store's: behind `test-support` so a

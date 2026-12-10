@@ -359,7 +359,7 @@ fn v1_migration_preserves_messages_claims_and_session_identity() {
         INSERT INTO tool_runs VALUES ('old','claimed','started',NULL);
         PRAGMA user_version=1;").unwrap();
     drop(conn);
-    let store = Store::open(home.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
     assert_eq!(
         store.messages("old").unwrap()[0].content.as_deref(),
         Some("keep me")
@@ -571,7 +571,7 @@ fn chat_metadata_migration_preserves_transcript_claims_and_archive_state() {
     conn.execute_batch("DROP TABLE chat_metadata; PRAGMA user_version=5;")
         .unwrap();
     drop(conn);
-    let store = Store::open(home.path()).unwrap();
+    let mut store = Store::open(home.path()).unwrap();
     assert!(!store.chat_archived(&id).unwrap());
     assert_eq!(store.history_messages(&id).unwrap().len(), 2);
     assert_eq!(

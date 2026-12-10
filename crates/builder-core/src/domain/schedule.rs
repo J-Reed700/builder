@@ -424,7 +424,7 @@ pub trait ScheduleRepository {
     /// Caller owns the daemon lock. Claim and cadence advancement are atomic.
     fn schedule_claim(&mut self, owner: &Self::Owner, now: i64) -> Result<Option<(Schedule, Run)>>;
     /// Record the session a claimed run executes in.
-    fn schedule_attach_session(&self, run: &str, session: &str) -> Result<()>;
+    fn schedule_attach_session(&mut self, run: &str, session: &str) -> Result<()>;
     /// Record how a running run ended. A run that did not succeed pauses its
     /// schedule; a successful one skips the ticks it overran.
     fn schedule_finish(
