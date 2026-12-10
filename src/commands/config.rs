@@ -370,6 +370,17 @@ pub(crate) fn run(
                 .iter()
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
             let mut issues = stack.config().validate_all();
+            issues.extend(
+                builder_tools::permission_warnings::permission_warnings(
+                    &stack.config().permissions,
+                )
+                .into_iter()
+                .map(|message| ConfigIssue {
+                    severity: ConfigIssueSeverity::Warning,
+                    scope: "permissions".to_owned(),
+                    message,
+                }),
+            );
             let mut notes: Vec<ConfigIssue> = Vec::new();
             let mut report_error = |scope: &str, error: anyhow::Error| {
                 issues.push(ConfigIssue {
