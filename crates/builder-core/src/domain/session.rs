@@ -15,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A saved conversation: its title, the profile it runs on, its workspace and
+/// when it last changed.
 #[derive(Debug, Serialize)]
 pub struct Session {
     pub id: String,
@@ -24,6 +26,7 @@ pub struct Session {
     pub updated_at: String,
 }
 
+/// A session as the remote chat list shows it.
 #[derive(Serialize)]
 pub struct ChatSession {
     #[serde(flatten)]
@@ -31,6 +34,7 @@ pub struct ChatSession {
     pub archived: bool,
 }
 
+/// One original message of a history page.
 #[derive(Serialize)]
 pub struct HistoryEntry {
     pub seq: i64,
@@ -45,6 +49,7 @@ pub struct HistoryEntry {
     pub image_markers: BTreeMap<usize, String>,
 }
 
+/// One page of original messages; `next_before` asks for the older page.
 #[derive(Serialize)]
 pub struct HistoryPage {
     pub entries: Vec<HistoryEntry>,
@@ -135,8 +140,9 @@ pub trait SessionRepository {
     fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage>;
     /// Whether the chat `id` was archived from the remote chat list.
     fn chat_archived(&self, id: &str) -> Result<bool>;
-    /// A page of 50 chats in `workspace`, newest first, archived or not,
-    /// whose title or ID contains `search`.
+    /// Up to 50 chats in `workspace` from `offset`, newest first: the archived
+    /// ones when `archived`, the others when not, whose title or ID contains
+    /// `search` ignoring case. Subagent sessions are never listed.
     fn chat_sessions_page(
         &self,
         workspace: &Path,
