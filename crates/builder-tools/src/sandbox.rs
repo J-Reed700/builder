@@ -7,7 +7,14 @@
 //! `$HOME` and Builder's own configuration directory hidden, and the
 //! workspace's `.builder`, `.git/hooks`, `.git/config` and every submodule's
 //! `hooks` and `config` read-only so a command cannot plant code that runs
-//! outside the sandbox.
+//! outside the sandbox. Builder's own protected paths are derived from the
+//! files the trust gate controls (`builder_core::config::trust::gated_files`):
+//! the top-level entry of each, so `.builder` and an existing `.builder.toml`.
+//! A path can be bound only if it exists, so a root-level gated file that is
+//! absent (`.builder.toml`) cannot be protected from a sandboxed command
+//! creating it. Under a pinned trust entry that is harmless (the new file
+//! changes the fingerprint and is untrusted); under trust by path it takes
+//! effect at the next start.
 //!
 //! The whole host filesystem stays readable (`/etc`, other users' homes) and
 //! sockets such as `/run/docker.sock` stay connectable: the sandbox protects
@@ -22,7 +29,7 @@
 
 use crate::env;
 use anyhow::{Result, bail, ensure};
-use builder_core::config::SandboxConfig;
+use builder_core::config::{SandboxConfig, trust};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -52,9 +59,18 @@ const HIDDEN_HOME_FILES: &[&str] = &[
     ".cargo/credentials",
 ];
 
-/// Workspace paths that stay read-only inside the sandbox, because Builder or
-/// git later executes whatever they contain outside it.
-const PROTECTED_WORKSPACE_PATHS: &[&str] = &[".builder", ".git/hooks", ".git/config"];
+/// Git paths that stay read-only inside the sandbox, because git later runs
+/// whatever they contain outside it.
+const PROTECTED_GIT_PATHS: &[&str] = &[".git/hooks", ".git/config"];
+
+/// Every workspace-relative path that stays read-only inside the sandbox.
+fn protected_relative_paths() -> Vec<&'static str> {
+    trust::gated_top_level()
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .chain(PROTECTED_GIT_PATHS.iter().copied())
+        .collect()
+}
 
 /// How many directory levels below `.git/modules` are searched for submodule
 /// git directories. A module name may contain `/`, and a submodule may have
@@ -93,14 +109,18 @@ fn submodule_git_dirs(git: &Path) -> Vec<PathBuf> {
 
 /// Create the protected directories a sandboxed command could otherwise create
 /// and fill itself, since only a path that exists can be bound read-only:
-/// `.builder` always, and `hooks` in `.git` and in each submodule's git
+/// the directories of the gated files (`.builder`) always, and `hooks` in `.git` and in each submodule's git
 /// directory when `.git` is a repository directory. A `.git` file (a linked
 /// worktree) points outside the workspace, which the read-only root already
 /// covers. A workspace with no `.git` at all stays unprotected: a sandboxed
 /// `git init` can create one, so do not run git there outside the sandbox on a
 /// repository you did not create.
 fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
-    std::fs::create_dir_all(workspace_root.join(".builder"))?;
+    for (entry, is_dir) in trust::gated_top_level() {
+        if is_dir {
+            std::fs::create_dir_all(workspace_root.join(entry))?;
+        }
+    }
     let git = workspace_root.join(".git");
     if git.is_dir() {
         std::fs::create_dir_all(git.join("hooks"))?;
@@ -113,8 +133,8 @@ fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
 
 /// The workspace paths to re-bind read-only on top of the writable workspace.
 fn protected_workspace_paths(workspace_root: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = PROTECTED_WORKSPACE_PATHS
-        .iter()
+    let mut paths: Vec<PathBuf> = protected_relative_paths()
+        .into_iter()
         .map(|relative| workspace_root.join(relative))
         .filter(|path| path.exists())
         .collect();
@@ -666,6 +686,7 @@ mod tests {
         std::fs::create_dir_all(workspace.path().join(".builder")).unwrap();
         std::fs::create_dir_all(workspace.path().join(".git/hooks")).unwrap();
         std::fs::write(workspace.path().join(".git/config"), "").unwrap();
+        std::fs::write(workspace.path().join(".builder.toml"), "").unwrap();
 
         let policy = policy_with_home(home.path()).with_config_dir(config_dir.path().to_owned());
         let args = args_for(workspace.path(), &policy);
@@ -714,12 +735,33 @@ mod tests {
             &text(workspace.path()),
         )
         .unwrap();
-        for relative in [".builder", ".git/hooks", ".git/config"] {
+        for relative in [".builder", ".builder.toml", ".git/hooks", ".git/config"] {
             let path = text(&workspace.path().join(relative));
             let at = mount_at(&args, "--ro-bind", &path, &path)
                 .unwrap_or_else(|| panic!("{relative} is not read-only"));
             assert!(at > bind_at, "{relative} must be bound after the workspace");
         }
+    }
+
+    #[test]
+    fn the_protected_list_follows_the_gated_files() {
+        let protected = protected_relative_paths();
+        for file in trust::gated_files() {
+            let top = file.split('/').next().unwrap();
+            assert!(protected.contains(&top), "{file} is not protected ({top})");
+        }
+        for git in PROTECTED_GIT_PATHS {
+            assert!(protected.contains(git));
+        }
+        // An absent root-level gated file is not bound: only existing paths can be.
+        let workspace = tempfile::tempdir().unwrap();
+        create_protected_dirs(workspace.path()).unwrap();
+        assert!(workspace.path().join(".builder").is_dir());
+        assert!(!workspace.path().join(".builder.toml").exists());
+        assert!(
+            !protected_workspace_paths(workspace.path())
+                .contains(&workspace.path().join(".builder.toml"))
+        );
     }
 
     /// Every hiding mount comes after every bind that could cover it.
