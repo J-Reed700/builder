@@ -1,0 +1,60 @@
+// The chat list, and opening a chat.
+import { api } from '../core/api.js';
+import { controls, drafts, saveDraft } from '../core/composer.js';
+import { $, el, error, guard } from '../core/dom.js';
+import { setDrawer } from '../core/drawer.js';
+import { renderAttachments } from './files.js';
+import { active, app, draftKey, phaseLabel } from '../core/state.js';
+import { history, renderMessages, scrollToEnd } from './transcript.js';
+
+let listVersion = 0, nextSessions = null, searchTimer;
+export function renderSessions() {
+  const fragment = document.createDocumentFragment();
+  for (const s of app.sessionItems) {
+    const button = el('button'), run = app.states.find(r => r.session === s.id), detail = el('small', '', run ? phaseLabel(run.phase) : (s.folder ? s.folder + ' · ' : '') + s.profile);
+    if (drafts.has(s.id)) detail.textContent += ' · Draft';
+    button.title = s.title;
+    button.className = [s.id === app.selected ? 'selected' : '', run && active(run) ? 'running' : '', run?.approval ? 'attention' : ''].filter(Boolean).join(' ');
+    button.setAttribute('aria-current', s.id === app.selected ? 'page' : 'false');
+    button.append(el('span', 'chat-name', s.title), detail); button.onclick = () => openSession(s.id, s.title); fragment.append(button);
+  }
+  if (!app.sessionItems.length) fragment.append(el('p', '', 'No matching chats.'));
+  $('sessions').replaceChildren(fragment); $('more-sessions').hidden = nextSessions === null;
+}
+export async function sessions(more = false) {
+  const version = ++listVersion, search = $('search').value, archive = $('chat-filter').value;
+  const page = await api(`sessions?offset=${more ? nextSessions : 0}&archived=${archive}&search=${encodeURIComponent(search)}`);
+  if (version !== listVersion) return;
+  nextSessions = page.next_offset;
+  app.sessionItems = more ? [...app.sessionItems, ...page.sessions] : page.sessions;
+  renderSessions();
+}
+export async function metadata() {
+  if (!app.selected) return;
+  const id = app.selected, version = app.epoch, result = await api(`sessions/${id}`);
+  if (id !== app.selected || version !== app.epoch) return;
+  app.info = result; $('title').textContent = app.info.title; controls();
+}
+export async function openSession(id, title) {
+  if (!saveDraft()) return;
+  setDrawer(false);
+  $('chat-tools').open = false;
+  app.selected = id; app.epoch++; app.info = null; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
+  $('prompt').value = drafts.get(draftKey()) || ''; $('title').textContent = title || 'New conversation';
+  renderMessages(); renderSessions();
+  try {
+    if (id) {
+      const version = app.epoch; await Promise.all([history(), metadata()]); if (version !== app.epoch) return;
+      if (app.info?.draft && !drafts.has(id) && !$('prompt').value && drafts.size < 64) { drafts.set(id, app.info.draft); $('prompt').value = app.info.draft; }
+      if (app.info?.draft_too_large) error('The saved composer draft exceeds the browser limit. Recover it on the host CLI.');
+      scrollToEnd();
+    }
+  } catch (e) { error(e.message); }
+  if (!id) $('prompt').focus();
+}
+$('new').onclick = () => openSession(null);
+$('more-sessions').onclick = guard(() => sessions(true));
+$('search').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(guard(() => sessions()), 250); };
+$('chat-filter').onchange = guard(() => sessions());
+
+export function resetSessions() { listVersion++; }

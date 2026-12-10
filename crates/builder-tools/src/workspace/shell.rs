@@ -2,8 +2,8 @@
 //! redaction, spill-to-disk for large outputs, and process-tree ownership.
 
 use crate::{
-    redact,
-    sandbox::{self, SandboxPolicy},
+    security::redact,
+    security::sandbox::{self, SandboxPolicy},
     text::head_tail_excerpt,
     workspace::spill::{self, MAX_SPILL_FILE_BYTES, SPILL_THRESHOLD_BYTES},
 };

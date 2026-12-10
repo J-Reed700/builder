@@ -31,7 +31,7 @@ impl ChatProfile {
 
     /// The stack for a chat in `workspace` on the configured profile `name`.
     pub(super) fn open(config: &Config, gate: &Gate, name: Option<&str>) -> Result<Stack> {
-        Ok(crate::startup::open_stack(config, gate, name)?.0)
+        Ok(crate::agent::startup::open_stack(config, gate, name)?.0)
     }
 
     /// The profile `name` names, or the default when it names none. A chat

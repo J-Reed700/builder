@@ -280,8 +280,12 @@ fn extraction_profile(
     gate: &config::Gate,
     requested: Option<&str>,
 ) -> Result<Profile> {
-    let (stack, running) =
-        builder::startup::start_profile(config, gate, requested, &ProfileOverrides::default())?;
+    let (stack, running) = builder::agent::startup::start_profile(
+        config,
+        gate,
+        requested,
+        &ProfileOverrides::default(),
+    )?;
     let inputs = SessionInputs::default();
     let target = match stack.extraction_target(config, &inputs)? {
         Some(profile) => Some(profile),

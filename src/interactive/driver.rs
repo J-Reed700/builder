@@ -101,7 +101,7 @@ async fn drive_with_options(
         store.interrupt_attempts(&agent.session)?;
     }
     result?;
-    let outcome = builder::completion::assess(
+    let outcome = builder::agent::completion::assess(
         store,
         &agent.session,
         &agent.workspace,

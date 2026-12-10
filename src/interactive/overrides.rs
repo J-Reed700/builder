@@ -16,8 +16,7 @@ use builder_core::{
     store::Store,
 };
 use builder_provider::{
-    Endpoint, ModelCatalog, Provider, describe_effort,
-    gate::{GateStatus, GateSwitchError},
+    Endpoint, GateStatus, GateSwitchError, ModelCatalog, Provider, describe_effort,
 };
 use console::style;
 use std::future::Future;

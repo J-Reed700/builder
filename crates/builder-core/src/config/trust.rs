@@ -352,7 +352,7 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
             continue;
         }
         // The shared opener: never a link, never blocks on a FIFO.
-        let file = match crate::regular_file::open_in(&dir, *part) {
+        let file = match crate::files::regular_file::open_in(&dir, *part) {
             Ok(file) => file,
             Err(Errno::ENOENT) => return Gated::Absent,
             Err(errno) => {
@@ -363,7 +363,7 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
                 });
             }
         };
-        let Ok((file, _)) = crate::regular_file::confirm(file, Path::new(part)) else {
+        let Ok((file, _)) = crate::files::regular_file::confirm(file, Path::new(part)) else {
             return Gated::Refused(Refusal::NotAFile);
         };
         let mut bytes = Vec::new();

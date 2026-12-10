@@ -7,8 +7,8 @@
 //! itself being killed: a hard kill leaves running jobs running.
 
 use crate::{
-    redact,
-    sandbox::{self, SandboxPolicy},
+    security::redact,
+    security::sandbox::{self, SandboxPolicy},
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};

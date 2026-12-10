@@ -5,10 +5,12 @@
 
 use builder_core::{
     config::{Gate, PermissionsConfig},
-    memory::digest,
-    research::Patch,
+    domain::memory::digest,
+    domain::research::Patch,
 };
-use builder_tools::{Action, Workspace, WorkspacePolicy, permission_rules::UserApproval, research};
+use builder_tools::{
+    Action, Workspace, WorkspacePolicy, code::research, security::permission_rules::UserApproval,
+};
 
 /// The one place a test builds a workspace that enforces `rules`.
 fn workspace(dir: &std::path::Path, rules: PermissionsConfig) -> Workspace {

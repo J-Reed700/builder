@@ -10,8 +10,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::{Config, ProfileOverrides, SessionInputs},
-    markers::SCHEDULED_PROMPT_HEADER,
-    schedule::{Access, Run, RunStatus, Schedule},
+    domain::markers::SCHEDULED_PROMPT_HEADER,
+    domain::schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
 };
 use builder_provider::Endpoint;
@@ -93,7 +93,7 @@ async fn execute(
     // The one read of the workspace's gated files for this run: the project
     // settings, hooks and MCP servers all come from it.
     let gate = builder_core::config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
-    let (stack, resolved) = crate::startup::start_profile(
+    let (stack, resolved) = crate::agent::startup::start_profile(
         &config,
         &gate,
         Some(&definition.profile),
@@ -112,7 +112,7 @@ async fn execute(
     )?;
     // What an unattended run ignored or could not load, kept in its history.
     let notices = workspace.notices();
-    let system = crate::startup::system_prompt(
+    let system = crate::agent::startup::system_prompt(
         &stack,
         workspace.root(),
         config_home,
@@ -168,16 +168,16 @@ async fn execute(
         !pending(&store.messages(&agent.session)?),
         "Agent stopped with unfinished work; inspect the session"
     );
-    let outcome = crate::completion::assess(
+    let outcome = crate::agent::completion::assess(
         store,
         &agent.session,
         &agent.workspace,
         &agent.profile.pipeline,
     )?;
     let status = match outcome {
-        crate::completion::Outcome::Verified => RunStatus::Succeeded,
-        crate::completion::Outcome::Unverified => RunStatus::Unverified,
-        crate::completion::Outcome::Failed => RunStatus::Failed,
+        crate::agent::completion::Outcome::Verified => RunStatus::Succeeded,
+        crate::agent::completion::Outcome::Unverified => RunStatus::Unverified,
+        crate::agent::completion::Outcome::Failed => RunStatus::Failed,
         _ => RunStatus::Blocked,
     };
     Ok((

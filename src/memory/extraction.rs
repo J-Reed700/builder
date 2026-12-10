@@ -5,12 +5,12 @@ use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Profile,
-    memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
-    protocol::{Message, Role},
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::{Endpoint, Provider};
-use builder_tools::{Workspace, redact};
+use builder_tools::{Workspace, security::redact};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

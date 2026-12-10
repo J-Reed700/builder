@@ -25,7 +25,7 @@
 
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    memory::digest,
+    domain::memory::digest,
     store::{Store, TurnFileCheckpoint},
 };
 use builder_tools::{Workspace, validate_backup_path};
@@ -477,7 +477,7 @@ fn format_path_list(paths: &[String]) -> String {
 mod tests {
     use super::*;
     use builder_core::{
-        protocol::{Function, Message, Role, ToolCall},
+        domain::protocol::{Function, Message, Role, ToolCall},
         store::TurnFileCheckpointInput,
     };
     use builder_tools::Action;
@@ -498,7 +498,7 @@ mod tests {
                 .map(|(n, name)| {
                     let mut data = png.clone();
                     data.push(n as u8);
-                    builder_core::image::ImageRef::attach(name, &data).unwrap()
+                    builder_core::domain::image::ImageRef::attach(name, &data).unwrap()
                 })
                 .collect();
             store
@@ -538,7 +538,7 @@ mod tests {
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
-        let picture = builder_core::image::ImageRef::attach("gone.png", &png).unwrap();
+        let picture = builder_core::domain::image::ImageRef::attach("gone.png", &png).unwrap();
         store
             .append(
                 &session,
@@ -1121,7 +1121,8 @@ mod tests {
         let mut fx = Fixture::new();
         std::fs::write(fx.path("a.txt"), "original\n").unwrap();
         fx.apply_change("a.txt", Some(b"changed\n"));
-        let Some(unflushable) = builder_core::atomic_file::unflushable_directory(fx.dir.path())
+        let Some(unflushable) =
+            builder_core::files::atomic_file::unflushable_directory(fx.dir.path())
         else {
             return;
         };

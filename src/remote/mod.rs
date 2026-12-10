@@ -206,7 +206,7 @@ struct SnapshotUsage {
 struct Snapshot {
     phase: Phase,
     /// Transport completion is separate from evidence-backed task completion.
-    task_outcome: Option<crate::completion::Outcome>,
+    task_outcome: Option<crate::agent::completion::Outcome>,
     /// Approval mode this run was started with.
     approval_mode: Option<&'static str>,
     /// The operation currently represented by this run. The browser combines
@@ -228,7 +228,7 @@ struct Snapshot {
     transcript_version: u64,
     notices: VecDeque<String>,
     /// The session's current todo list, refreshed whenever the agent records one.
-    todos: Option<builder_core::todo::List>,
+    todos: Option<builder_core::domain::todo::List>,
     approval: Option<ApprovalRequest>,
     usage: SnapshotUsage,
     error: Option<String>,
@@ -357,7 +357,8 @@ impl RemoteControl {
         let config = Config::load(&options.config_home)?;
         let gate =
             builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
-        let (stack, _) = crate::startup::open_stack(&config, &gate, options.profile.as_deref())?;
+        let (stack, _) =
+            crate::agent::startup::open_stack(&config, &gate, options.profile.as_deref())?;
         // Pinned here: a later change of `default_profile` in config.toml must
         // not move the command-line overrides to another profile.
         options.started_on = Some(stack.name().to_owned());

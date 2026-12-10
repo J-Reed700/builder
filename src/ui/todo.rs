@@ -1,6 +1,6 @@
 //! The todo board: the agent's ordered plan, redrawn whenever it changes.
 use super::{safe, theme};
-use builder_core::todo::{List, Status};
+use builder_core::domain::todo::{List, Status};
 use console::style;
 
 const INDENT: &str = "    ";
@@ -49,7 +49,7 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::todo::Item;
+    use builder_core::domain::todo::Item;
 
     fn plain_lines(list: &List, width: usize) -> Vec<String> {
         board(list, width)

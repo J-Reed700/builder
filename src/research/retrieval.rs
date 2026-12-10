@@ -6,13 +6,13 @@ use super::{
 use anyhow::{Result, ensure};
 use builder_core::{
     config::PipelineSettings,
-    protocol::{Message, Role},
-    research::{Record, Request},
+    domain::protocol::{Message, Role},
+    domain::research::{Record, Request},
     store::Store,
 };
 use builder_tools::{
     Workspace,
-    research::{self as execution, Snapshot},
+    code::research::{self as execution, Snapshot},
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -75,7 +75,7 @@ pub fn status_with_settings(
         .find(|r| matches!(r.request, Request::Finish { .. }));
     let finish_valid = finished.is_some_and(|r| match &r.request {
         Request::Finish {
-            outcome: builder_core::research::Completion::Verified,
+            outcome: builder_core::domain::research::Completion::Verified,
             ..
         } => ready && hash.is_some_and(|h| r.result["snapshot"]["hash"] == h),
         Request::Finish { .. } => true,
@@ -115,15 +115,15 @@ pub fn packet_with_settings(
         .find_map(|r| match &r.request {
             Request::Recall { phase, .. } => Some(phase.clone()),
             Request::Verify { .. } | Request::CandidateApply { .. } => {
-                Some(builder_core::research::Phase::Verify)
+                Some(builder_core::domain::research::Phase::Verify)
             }
             Request::Hypothesis { .. } | Request::CandidateTest { .. } => {
-                Some(builder_core::research::Phase::Implement)
+                Some(builder_core::domain::research::Phase::Implement)
             }
-            Request::Observe { .. } => Some(builder_core::research::Phase::Diagnose),
+            Request::Observe { .. } => Some(builder_core::domain::research::Phase::Diagnose),
             _ => None,
         })
-        .unwrap_or(builder_core::research::Phase::Locate);
+        .unwrap_or(builder_core::domain::research::Phase::Locate);
     packet_with_settings_for_phase(
         store,
         session,
@@ -140,7 +140,7 @@ pub fn packet_with_settings_for_phase(
     workspace: &Workspace,
     procedures_enabled: bool,
     settings: &PipelineSettings,
-    phase: &builder_core::research::Phase,
+    phase: &builder_core::domain::research::Phase,
 ) -> Result<Message> {
     let mut state = status_with_settings(store, session, workspace, settings)?;
     let records = store.research_records_limited(&scope(workspace), settings.retrieval_records)?;
@@ -195,7 +195,7 @@ pub(super) fn recall(
     records: &[Record],
     workspace: &Workspace,
     query: &str,
-    phase: &builder_core::research::Phase,
+    phase: &builder_core::domain::research::Phase,
     settings: &PipelineSettings,
 ) -> Result<Value> {
     ensure!(query.len() <= 1000, "Query exceeds 1000 bytes");

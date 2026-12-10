@@ -1,7 +1,7 @@
 //! Prompt guidance derived from durable progress and todo state.
 
 use builder_core::{
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::ToolOutcome,
 };
 use builder_tools::Action;
@@ -33,7 +33,10 @@ pub(super) fn progress_guidance(calls: usize, force_conclusion: bool, retry: boo
 
 /// Request-only reminder of the model's own plan, regenerated from durable
 /// history each round so compaction cannot summarize it away.
-pub(super) fn todo_packet(list: &builder_core::todo::List, force_conclusion: bool) -> Message {
+pub(super) fn todo_packet(
+    list: &builder_core::domain::todo::List,
+    force_conclusion: bool,
+) -> Message {
     let direction = match list.current() {
         _ if force_conclusion => "Tools are unavailable for this request: report which items are complete and which remain.".to_owned(),
         Some((number, item)) => format!(
@@ -53,7 +56,10 @@ pub(super) fn todo_packet(list: &builder_core::todo::List, force_conclusion: boo
     )
 }
 
-pub(super) fn todo_continuation(list: &builder_core::todo::List, force_conclusion: bool) -> String {
+pub(super) fn todo_continuation(
+    list: &builder_core::domain::todo::List,
+    force_conclusion: bool,
+) -> String {
     match list.current() {
         _ if force_conclusion => " Include which todo items are complete and which remain.".into(),
         Some((number, item)) => format!(
@@ -172,7 +178,7 @@ impl ReadLog {
 pub(super) struct Nudge<'a> {
     pub(super) calls: usize,
     pub(super) check: usize,
-    pub(super) todos: Option<&'a builder_core::todo::List>,
+    pub(super) todos: Option<&'a builder_core::domain::todo::List>,
     /// A todo list can be written and followed in this session.
     pub(super) planning: bool,
     pub(super) can_edit: bool,

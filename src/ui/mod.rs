@@ -49,7 +49,7 @@ pub fn banner(profile: &str, model: &str, workspace: &std::path::Path, session: 
     eprintln!("  {}", theme::muted(&fit(&format!("{profile} · {mode}"))));
     eprintln!("  {}\n", theme::muted(&fit(&format!("session {session}"))));
 }
-pub fn print_todos(list: &builder_core::todo::List) {
+pub fn print_todos(list: &builder_core::domain::todo::List) {
     let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
     eprintln!();
     for line in todo::board(list, width) {
@@ -116,23 +116,23 @@ mod tests {
             "short",
             "auto",
         );
-        let list = builder_core::todo::List {
-            items: vec![builder_core::todo::Item {
+        let list = builder_core::domain::todo::List {
+            items: vec![builder_core::domain::todo::Item {
                 content: "write the tests".into(),
-                status: builder_core::todo::Status::InProgress,
+                status: builder_core::domain::todo::Status::InProgress,
             }],
         };
         print_todos(&list);
-        print_todos(&builder_core::todo::List::default());
+        print_todos(&builder_core::domain::todo::List::default());
     }
 
     #[test]
     fn approval_is_denied_without_a_terminal() {
         if !io::stdin().is_terminal() {
-            let action = Action::from_call(&builder_core::protocol::ToolCall {
+            let action = Action::from_call(&builder_core::domain::protocol::ToolCall {
                 id: "1".into(),
                 kind: "function".into(),
-                function: builder_core::protocol::Function {
+                function: builder_core::domain::protocol::Function {
                     name: "shell".into(),
                     arguments: r#"{"command":"rm -rf build"}"#.into(),
                 },

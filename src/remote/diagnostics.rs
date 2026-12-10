@@ -1,6 +1,6 @@
 //! `GET /api/diagnostics`: the doctor report's checks that need no model
 //! server, as the browser shows them. The checks are the ones `builder doctor`
-//! prints, built by the same function ([`crate::doctor::static_checks`]); only
+//! prints, built by the same function ([`crate::agent::doctor::static_checks`]); only
 //! their remote-safe `detail` leaves the host. MCP servers appear by name and
 //! program name, never with arguments, and a configuration that fails to load
 //! is a `fail` check rather than an empty list.
@@ -9,7 +9,7 @@ use super::{
     Shared,
     session::{Admitted, Refused},
 };
-use crate::doctor::{Check, CheckStatus, StaticChecks, static_checks};
+use crate::agent::doctor::{Check, CheckStatus, StaticChecks, static_checks};
 use axum::{
     Json, Router,
     extract::State,

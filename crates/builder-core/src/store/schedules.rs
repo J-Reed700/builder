@@ -1,5 +1,5 @@
 use super::{Store, private_lock_options};
-use crate::schedule::{Definition, Run, RunStatus, Schedule};
+use crate::domain::schedule::{Definition, Run, RunStatus, Schedule};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use rusqlite::{OptionalExtension, params};

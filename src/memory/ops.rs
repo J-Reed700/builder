@@ -8,7 +8,7 @@
 
 use super::{ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation};
 use builder_core::{
-    memory::{EvidenceKind, Memory, MemoryKind},
+    domain::memory::{EvidenceKind, Memory, MemoryKind},
     store::Store,
 };
 use builder_tools::Workspace;
@@ -389,8 +389,8 @@ impl Memories for StoreMemories<'_> {
 mod tests {
     use super::*;
     use builder_core::{
-        memory::{Evidence, digest},
-        protocol::{Message, Role},
+        domain::memory::{Evidence, digest},
+        domain::protocol::{Message, Role},
     };
 
     struct Fixture {

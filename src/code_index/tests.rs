@@ -2,7 +2,7 @@ use super::*;
 use crate::memory::MemoryRuntime;
 use builder_core::{
     config::PipelineSettings,
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_tools::Workspace;

@@ -21,8 +21,8 @@ mod turn_context;
 mod usage;
 
 use crate::{
-    lockfile::{lock_contended, private_lock_options},
-    protocol::Message,
+    domain::protocol::Message,
+    files::lockfile::{lock_contended, private_lock_options},
 };
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -30,7 +30,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
-pub use crate::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
+pub use crate::domain::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
 pub use checkpoints::{TurnFileCheckpoint, TurnFileCheckpointInput};
 pub use ledger::ModelUsage;
 pub use pages::{ChatSession, HistoryEntry, HistoryPage};

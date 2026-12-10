@@ -49,7 +49,7 @@
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     config::{Admission, Api, Profile, ProfileOverrides, ROUTING_ROLES, RoleRouting, RoleTarget},
-    research::Phase,
+    domain::research::Phase,
 };
 use std::collections::{BTreeMap, BTreeSet};
 

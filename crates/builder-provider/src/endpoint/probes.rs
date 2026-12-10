@@ -3,7 +3,7 @@
 //! model-keyed cache that keeps transient answers out.
 
 use super::Endpoint;
-use crate::gate::{
+use crate::endpoint::gate::{
     GateStatus, GateSwitchResult, SwitchTransport, is_model_mismatch, parse_gate_status,
     switch_model,
 };
