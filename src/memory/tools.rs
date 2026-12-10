@@ -1,6 +1,7 @@
 //! Memory tool policy. Tool schemas belong to builder-tools.
 use super::MemoryRuntime;
 use anyhow::{Context, Result};
+use builder_core::domain::memory::MemoryRepository;
 use builder_core::{
     domain::memory::{Memory, MemoryKind},
     store::Store,

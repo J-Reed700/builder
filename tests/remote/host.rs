@@ -10,6 +10,7 @@ use builder::{
     remote::{RemoteControl, RemoteOptions},
 };
 use builder_core::domain::image::ImageRepository;
+use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, Profile},
@@ -1660,6 +1661,8 @@ fn assert_fixture(name: &str, actual: &Value) {
 // ---- memory ----
 
 mod memory_routes {
+
+    use builder_core::domain::memory::MemoryRepository;
 
     use super::*;
     use builder::memory::MemoryRuntime;

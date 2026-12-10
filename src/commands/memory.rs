@@ -7,6 +7,7 @@ use builder::{
     },
     ui::{self, memory as memory_ui, panel},
 };
+use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{self, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs},
@@ -323,6 +324,7 @@ pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::memory::MemoryRepository;
 
     struct Home {
         _dir: tempfile::TempDir,

@@ -3,6 +3,7 @@
 use super::{MemoryRuntime, bounded, consolidation::normalized_tokens};
 use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
+use builder_core::domain::memory::MemoryRepository;
 use builder_core::{
     config::Profile,
     domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},

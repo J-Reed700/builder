@@ -1,3 +1,4 @@
+use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::memory::{Memory, MemoryKind, TaskState, cosine},
