@@ -1,5 +1,5 @@
 //! Active conversation, original history, and compaction checkpoints.
-use super::{Store, now, touch};
+use super::{Store, insert_message, now, touch};
 use crate::protocol::Message;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -116,14 +116,8 @@ impl Store {
     }
     pub fn append(&mut self, id: &str, message: &Message) -> Result<()> {
         let tx = self.journal_transaction()?;
-        tx.execute(
-            "INSERT INTO messages(session_id,body) VALUES (?1,?2)",
-            params![id, serde_json::to_string(message)?],
-        )?;
-        tx.execute(
-            "UPDATE sessions SET updated_at=?2 WHERE id=?1",
-            params![id, now()],
-        )?;
+        insert_message(&tx, id, message)?;
+        touch(&tx, id)?;
         tx.commit()?;
         Ok(())
     }

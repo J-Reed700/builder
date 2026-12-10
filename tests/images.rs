@@ -3,7 +3,7 @@
 //! lost or oversized picture never fails the request.
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use builder::agent::{Agent, AgentEvent, ApprovalMode};
-use builder_core::{config::Profile, store::Store};
+use builder_core::{config::Profile, image::ImageRef, store::Store};
 use builder_provider::Endpoint;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
@@ -115,8 +115,8 @@ impl Session {
             .map(|_| ())
     }
 
-    fn picture(&mut self, name: &str) -> builder_core::image::ImageRef {
-        self.store.put_image(name, &png()).unwrap()
+    fn picture(&mut self, name: &str) -> ImageRef {
+        ImageRef::attach(name, &png()).unwrap()
     }
 }
 
@@ -229,17 +229,20 @@ async fn a_missing_or_damaged_blob_is_a_marker_with_one_notice_not_an_error() {
     // Missing: the reference names a blob the store does not hold.
     let mut gone = s.picture("gone.png");
     gone.hash = "0".repeat(64);
+    // A reference as the journal holds it: the blob is not in the store.
+    gone.data = None;
     // Damaged: same length, other bytes, so only the hash can tell.
-    let damaged = s.picture("damaged.png");
+    let mut damaged = s.picture("damaged.png");
     let mut altered = png();
     *altered.last_mut().unwrap() ^= 1;
     rusqlite::Connection::open(s._dir.path().join("builder.sqlite3"))
         .unwrap()
         .execute(
-            "UPDATE image_blobs SET data=?1 WHERE hash=?2",
-            rusqlite::params![altered, damaged.hash],
+            "INSERT INTO image_blobs(hash,media_type,data,last_used) VALUES (?1,'image/png',?2,0)",
+            rusqlite::params![damaged.hash, altered],
         )
         .unwrap();
+    damaged.data = None;
     s.send("look at both", vec![gone, damaged]).await.unwrap();
     s.send("and again", vec![]).await.unwrap();
     let bodies = requests.lock().unwrap();
@@ -269,11 +272,7 @@ async fn a_request_carries_the_newest_twenty_images_and_the_rest_as_markers() {
             // Distinct bytes, so each is its own blob.
             let mut data = png();
             data.push((turn * 9 + n) as u8);
-            images.push(
-                s.store
-                    .put_image(&format!("p{}.png", turn * 9 + n), &data)
-                    .unwrap(),
-            );
+            images.push(ImageRef::attach(&format!("p{}.png", turn * 9 + n), &data).unwrap());
         }
         s.send("here", images).await.unwrap();
     }
@@ -304,11 +303,13 @@ async fn a_lost_picture_does_not_use_up_the_budget_of_an_older_one() {
     for n in 0..20 {
         let mut data = png();
         data.push(n as u8);
-        images.push(s.store.put_image(&format!("p{n}.png"), &data).unwrap());
+        images.push(ImageRef::attach(&format!("p{n}.png"), &data).unwrap());
     }
     s.send("here", images).await.unwrap();
     let mut gone = s.picture("gone.png");
     gone.hash = "0".repeat(64);
+    // A reference as the journal holds it: the blob is not in the store.
+    gone.data = None;
     s.send("and a lost one", vec![gone]).await.unwrap();
     let last = requests.lock().unwrap().pop().unwrap().to_string();
     assert!(last.contains("[image no longer stored: gone.png]"));
@@ -327,7 +328,7 @@ async fn the_size_estimate_counts_only_the_pictures_that_are_sent() {
             for n in 0..count {
                 let mut data = png();
                 data.push(n as u8);
-                images.push(s.store.put_image(&format!("p{n:02}.png"), &data).unwrap());
+                images.push(ImageRef::attach(&format!("p{n:02}.png"), &data).unwrap());
             }
             // A turn takes at most 20 attachments; split the rest.
             let rest = images.split_off(images.len().min(20));

@@ -15,12 +15,13 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use builder_core::config::{
-    Api, Profile, Secret, SessionRuntimeConfig, default_api_key_envs_for_profile,
+    Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, default_api_key_envs_for_profile,
 };
 use builder_core::protocol::{Message, Role, ToolCall};
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Stamp the state of a test reply the way the endpoint does: the model and
 /// server of the runtime that asked.
@@ -57,6 +58,48 @@ pub(crate) struct Options {
     pub suppress_thinking: bool,
     /// The server answered the llama.cpp `/props` probe.
     pub llama_cpp: bool,
+}
+
+/// What the reasoning-effort tables (`effort.rs`) need to know about one
+/// protocol: how it carries a level, which sampling fields it takes, and how
+/// both read to the user. Each protocol file defines its own `DESCRIPTOR`, and
+/// [`descriptor`] is the only place that names them all.
+pub(crate) struct Descriptor {
+    /// The request-body key whose presence in `extra_body` replaces the
+    /// translation of a level, when the protocol has one.
+    pub extra_body_replaces: Option<&'static str>,
+    /// Sampling fields the API has no wire form for.
+    pub unsupported_sampling: &'static [&'static str],
+    /// The sampling fields the API rejects for `model`, given whether
+    /// reasoning is on in the final request.
+    pub rejected_sampling: fn(model: &str, reasoning_on: bool) -> &'static [&'static str],
+    /// Why `rejected_sampling` fields are not sent, for the note.
+    pub rejection_why: fn(model: &str) -> String,
+    /// Whether reasoning is on in a request, from the configuration alone.
+    pub reasoning_on: fn(
+        model: &str,
+        effort: Option<ReasoningEffort>,
+        max_output_tokens: usize,
+        extra_body: &BTreeMap<String, Value>,
+    ) -> bool,
+    /// The note for a level the model does not take, if it does not.
+    pub effort_note: fn(
+        model: &str,
+        effort: ReasoningEffort,
+        extra_body: &BTreeMap<String, Value>,
+    ) -> Option<String>,
+    /// What `effort` does for `model`, in words.
+    pub describe: fn(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String,
+}
+
+/// The [`Descriptor`] of `api`'s protocol.
+pub(crate) fn descriptor(api: Api) -> &'static Descriptor {
+    match api {
+        Api::OpenAi => &openai::DESCRIPTOR,
+        Api::OpenAiResponses => &openai_responses::DESCRIPTOR,
+        Api::Anthropic => &anthropic::DESCRIPTOR,
+        Api::Gemini => &gemini::DESCRIPTOR,
+    }
 }
 
 /// An encoded request and the size of its conversation payload.

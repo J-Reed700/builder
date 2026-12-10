@@ -23,7 +23,7 @@ function entry(seq, role = 'user', content = `Message ${seq}`, active = true, ex
   return { seq, active, message: { role, content, ...extra } };
 }
 
-// Run the unmodified production script against the actual HTML. Only browser
+// Run the unmodified production modules against the actual HTML. Only browser
 // capabilities absent from jsdom and the HTTP boundary are substituted.
 async function boot(options = {}) {
   jest.useFakeTimers();
@@ -87,7 +87,7 @@ async function boot(options = {}) {
   global.structuredClone ??= value => JSON.parse(JSON.stringify(value));
   const get = id => document.getElementById(id);
   const flush = () => jest.advanceTimersByTimeAsync(0);
-  require('../../remote/web/app.js');
+  await import('../../remote/web/app.js');
   await flush();
   const app = {
     get, state, chats, details, messages, calls, gateway, mediaListeners, flush,

@@ -3,11 +3,7 @@
 //! The wire format is delegated to the profile's [`Protocol`], so every API
 //! shares the same guarantees.
 use crate::failure::{Failure, extract_http_error_detail, parse_retry_after};
-use crate::gate::{
-    GateStatus, GateSwitchResult, SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS,
-    SwitchTransport, is_model_mismatch, parse_gate_status, switch_model,
-};
-use crate::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
+use crate::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
 use crate::protocol::{Options, Protocol};
 use crate::reply::Reply;
 use crate::{Event, OutputLimit, Provider, TransientFailure};
@@ -28,41 +24,13 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const PROBE_BODY_LIMIT: usize = 1024 * 1024;
+mod discovery;
+mod probes;
+
+pub use discovery::discover_profile_models;
+use probes::{CachedProps, HttpProbe};
+
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
-
-/// What one `/props` / `/gate/status` probe learned about a server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ServerProps {
-    slots: Option<usize>,
-    context: Option<usize>,
-}
-
-/// Model-keyed cached probe result.
-#[derive(Clone, Debug)]
-struct CachedProps {
-    model: String,
-    props: Option<ServerProps>,
-}
-
-/// Outcome of a single HTTP capability probe.
-enum HttpProbe<T> {
-    /// Valid, parsed response.
-    Ok(T),
-    /// Server responded definitively with an unsupported status or invalid schema.
-    Unsupported,
-    /// Timeout or transport error; must not be cached permanently.
-    Transient,
-}
-
-/// Combined outcome of `/props` + `/gate/status` discovery for one model.
-enum ProbeOutcome {
-    /// Authoritative for the probed model; safe to cache under that model key.
-    Resolved(Option<ServerProps>),
-    /// Transient error or active-model mismatch during a lazy swap; do not cache.
-    Transient,
-}
 
 /// A profile's proxy and extra root certificate, as the client was built from
 /// them: the certificate's bytes, not just its path, so a replaced file forces
@@ -468,12 +436,6 @@ impl Endpoint {
         Ok(reused)
     }
 
-    /// Drop any cached `/props` + `/gate/status` capability snapshot so the next
-    /// probe queries the server fresh.
-    pub async fn invalidate_props(&self) {
-        *self.props.write().await = None;
-    }
-
     fn append_segments(mut url: reqwest::Url, segments: &[&str]) -> Result<reqwest::Url> {
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("Profile base_url cannot contain path segments"))?
@@ -511,259 +473,6 @@ impl Endpoint {
             .client
             .request(method, self.transport.endpoint(suffix))
             .headers(self.transport.headers.clone())
-    }
-
-    /// The endpoint's model list as the server serves it (`GET /models`);
-    /// [`merge_model_catalog`] reads both the OpenAI and the Gemini shape.
-    pub async fn models(&self) -> Result<Value> {
-        // Errors drop the URL: it may carry credentials in its query string.
-        let sanitize = |e: reqwest::Error| anyhow::Error::new(e.without_url());
-        self.request(reqwest::Method::GET, self.transport.protocol.models_path())
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(sanitize)?
-            .json()
-            .await
-            .map_err(sanitize)
-    }
-
-    async fn probe_json_status(&self, url: reqwest::Url) -> HttpProbe<Value> {
-        let result = tokio::time::timeout(PROBE_TIMEOUT, async {
-            let response = match self
-                .transport
-                .client
-                .get(url)
-                .headers(self.transport.headers.clone())
-                .timeout(PROBE_TIMEOUT)
-                .send()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(_) => return HttpProbe::Transient,
-            };
-            if !response.status().is_success() {
-                return if matches!(response.status().as_u16(), 408 | 429 | 502 | 503 | 504) {
-                    HttpProbe::Transient
-                } else {
-                    HttpProbe::Unsupported
-                };
-            }
-            match Self::read_bounded_json(response, PROBE_BODY_LIMIT).await {
-                Ok(value) => HttpProbe::Ok(value),
-                Err(_) => HttpProbe::Unsupported,
-            }
-        })
-        .await;
-        match result {
-            Ok(outcome) => outcome,
-            Err(_) => HttpProbe::Transient,
-        }
-    }
-
-    async fn probe_gate_status(&self) -> HttpProbe<GateStatus> {
-        if !self.transport.protocol.has_server_extensions() {
-            return HttpProbe::Unsupported;
-        }
-        let Ok(root) = self.transport.root_url() else {
-            return HttpProbe::Unsupported;
-        };
-        let Ok(url) = Self::append_segments(root, &["gate", "status"]) else {
-            return HttpProbe::Unsupported;
-        };
-        match self.probe_json_status(url).await {
-            HttpProbe::Ok(value) => match parse_gate_status(&value) {
-                Some(status) => {
-                    self.transport.gate_seen.store(true, Ordering::Relaxed);
-                    HttpProbe::Ok(status)
-                }
-                None => HttpProbe::Unsupported,
-            },
-            HttpProbe::Unsupported => HttpProbe::Unsupported,
-            HttpProbe::Transient => HttpProbe::Transient,
-        }
-    }
-
-    /// `llama-gate` status (`GET {root}/gate/status`), bounded to 2 seconds.
-    pub async fn gate_status(&self) -> Option<GateStatus> {
-        match self.probe_gate_status().await {
-            HttpProbe::Ok(status) => Some(status),
-            HttpProbe::Unsupported | HttpProbe::Transient => None,
-        }
-    }
-
-    /// Fetches `/v1/models` and optional `/gate/status` concurrently and merges them.
-    pub async fn discover_models(&self) -> Result<ModelCatalog> {
-        let (models_result, gate) = tokio::join!(self.models(), self.gate_status());
-        let raw_models = models_result?;
-        Ok(merge_model_catalog(&raw_models, gate))
-    }
-
-    /// Resolves a model ID or alias via `GET {base_url}/models/{query}` (OpenAI-compatible only).
-    pub async fn resolve_model(&self, query: &str) -> Option<String> {
-        if !self.transport.protocol.has_server_extensions() {
-            return None;
-        }
-        let query = query.trim();
-        if query.is_empty() || query == "." || query == ".." {
-            return None;
-        }
-        let url =
-            Self::append_segments(self.transport.base_url().ok()?, &["models", query]).ok()?;
-        let HttpProbe::Ok(value) = self.probe_json_status(url).await else {
-            return None;
-        };
-        value
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-    }
-
-    /// Triggers an explicit model swap on `llama-gate` (`POST {root}/gate/switch`),
-    /// retrying transiently on `429`/`502`/`503`/`504` and invalidating cached props
-    /// upon completion.
-    ///
-    /// Returns `Ok(None)` when the endpoint does not expose `/gate/switch` (HTTP 404)
-    /// or when the profile uses a protocol without server extensions.
-    pub async fn switch_gate_model(&self, model: &str) -> Result<Option<GateSwitchResult>> {
-        if !self.transport.protocol.has_server_extensions() {
-            return Ok(None);
-        }
-        let url = Self::append_segments(self.transport.root_url()?, &["gate", "switch"])?;
-        let runtime = self.runtime();
-        let transport = SwitchTransport {
-            client: self
-                .transport
-                .swap_client
-                .as_ref()
-                .unwrap_or(&self.transport.client),
-            headers: &self.transport.headers,
-            max_attempts: runtime.max_attempts,
-        };
-        let result = switch_model(&transport, url, model).await?;
-        if result.is_some() {
-            self.invalidate_props().await;
-        }
-        Ok(result)
-    }
-
-    async fn probe_props_endpoint(&self, model: &str) -> HttpProbe<(usize, Option<usize>)> {
-        let Ok(root) = self.transport.root_url() else {
-            return HttpProbe::Unsupported;
-        };
-        let Ok(mut url) = Self::append_segments(root, &["props"]) else {
-            return HttpProbe::Unsupported;
-        };
-        url.query_pairs_mut().append_pair("model", model);
-        let value = match self.probe_json_status(url).await {
-            HttpProbe::Ok(v) => v,
-            HttpProbe::Unsupported => return HttpProbe::Unsupported,
-            HttpProbe::Transient => return HttpProbe::Transient,
-        };
-        let Some(slots) = value
-            .get("total_slots")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0)
-        else {
-            return HttpProbe::Unsupported;
-        };
-        let context = value
-            .get("default_generation_settings")
-            .and_then(|settings| settings.get("n_ctx"))
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0);
-        HttpProbe::Ok((slots, context))
-    }
-
-    // Probe server capabilities for `model`. Never cache transient timeouts or
-    // `llama-gate` active-model mismatches (a lazy swap has not loaded `model` yet).
-    async fn discover_props(&self, model: &str) -> ProbeOutcome {
-        if !self.transport.protocol.has_server_extensions() {
-            return ProbeOutcome::Resolved(None);
-        }
-        let (raw_props, gate) =
-            tokio::join!(self.probe_props_endpoint(model), self.probe_gate_status());
-        match gate {
-            HttpProbe::Ok(gate) => {
-                if is_model_mismatch(&gate, model) {
-                    return ProbeOutcome::Transient;
-                }
-                if gate.switching_to.is_some()
-                    && gate
-                        .active_model
-                        .as_deref()
-                        .is_none_or(|active| !active.eq_ignore_ascii_case(model))
-                {
-                    return ProbeOutcome::Transient;
-                }
-                let (props_slots, props_context) = match raw_props {
-                    HttpProbe::Ok((slots, context)) => (Some(slots), context),
-                    HttpProbe::Unsupported | HttpProbe::Transient => (None, None),
-                };
-                let context = match (props_context, gate.per_slot_context) {
-                    (Some(p), Some(g)) => Some(p.min(g)),
-                    (Some(p), None) => Some(p),
-                    (None, Some(g)) => Some(g),
-                    (None, None) => None,
-                };
-                let slots = gate.total_slots.or(props_slots);
-                if slots.is_none() && context.is_none() {
-                    return ProbeOutcome::Resolved(None);
-                }
-                ProbeOutcome::Resolved(Some(ServerProps { slots, context }))
-            }
-            HttpProbe::Transient => ProbeOutcome::Transient,
-            HttpProbe::Unsupported => match raw_props {
-                HttpProbe::Ok((slots, context)) => ProbeOutcome::Resolved(Some(ServerProps {
-                    slots: Some(slots),
-                    context,
-                })),
-                HttpProbe::Unsupported => ProbeOutcome::Resolved(None),
-                HttpProbe::Transient => ProbeOutcome::Transient,
-            },
-        }
-    }
-
-    async fn props_for_model(&self, model: &str) -> Option<ServerProps> {
-        {
-            let guard = self.props.read().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.model.eq_ignore_ascii_case(model)
-            {
-                return cached.props;
-            }
-        }
-        let _probe_guard = self.probe_lock.lock().await;
-        {
-            let guard = self.props.read().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.model.eq_ignore_ascii_case(model)
-            {
-                return cached.props;
-            }
-        }
-        let outcome = tokio::time::timeout(PROBE_TIMEOUT, self.discover_props(model))
-            .await
-            .unwrap_or(ProbeOutcome::Transient);
-        match outcome {
-            ProbeOutcome::Resolved(props) => {
-                *self.props.write().await = Some(CachedProps {
-                    model: model.to_owned(),
-                    props,
-                });
-                props
-            }
-            ProbeOutcome::Transient => None,
-        }
-    }
-
-    async fn props(&self) -> Option<ServerProps> {
-        let model = self.runtime().model;
-        self.props_for_model(&model).await
     }
 
     /// A bounded, read-only embedding request. Never logs response bodies or credentials.
@@ -1161,79 +870,6 @@ impl Provider for Endpoint {
             .await
             .map(|reply| reply.message)
     }
-}
-
-const PROFILE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// What one profile can serve: its models as the server lists them, or, when
-/// it cannot be asked (offline, no credential, slow), the model the profile
-/// names, with the reason in `warnings`.
-async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Option<String>) {
-    let configured = || ProfileModel {
-        profile: name.to_owned(),
-        model: profile.model.clone(),
-        active: false,
-        switching: false,
-        context_tokens: Some(profile.context_tokens),
-        max_output_tokens: Some(profile.max_output_tokens),
-    };
-    let listed = async {
-        let endpoint = Endpoint::new(profile.clone())?;
-        endpoint.discover_models().await
-    };
-    match tokio::time::timeout(PROFILE_DISCOVERY_TIMEOUT, listed).await {
-        Ok(Ok(catalog)) => {
-            let mut models: Vec<ProfileModel> = catalog
-                .models
-                .into_iter()
-                .map(|entry| ProfileModel {
-                    profile: name.to_owned(),
-                    model: entry.id,
-                    active: entry.active,
-                    switching: entry.switching,
-                    context_tokens: entry.context_tokens.or(Some(profile.context_tokens)),
-                    max_output_tokens: entry.max_output_tokens.or(Some(profile.max_output_tokens)),
-                })
-                .collect();
-            if !models
-                .iter()
-                .any(|m| m.model.eq_ignore_ascii_case(&profile.model))
-            {
-                models.push(configured());
-            }
-            (models, None)
-        }
-        Ok(Err(error)) => (
-            vec![configured()],
-            Some(format!("profile '{name}': {error:#}")),
-        ),
-        Err(_) => (
-            vec![configured()],
-            Some(format!(
-                "profile '{name}': model discovery timed out after {}s",
-                PROFILE_DISCOVERY_TIMEOUT.as_secs()
-            )),
-        ),
-    }
-}
-
-/// Ask each of `profiles` (name, profile) what it serves, concurrently and
-/// within a bounded time each. This sends the profile's credentials to its
-/// endpoint, so callers pass only the profiles the user chose to probe: the
-/// active one, one they selected, or all of them on request.
-pub async fn discover_profile_models(profiles: &[(&str, &Profile)]) -> ProfileCatalog {
-    let results = futures_util::future::join_all(
-        profiles
-            .iter()
-            .map(|(name, profile)| discover_one(name, profile)),
-    )
-    .await;
-    let mut catalog = ProfileCatalog::default();
-    for (models, warning) in results {
-        catalog.models.extend(models);
-        catalog.warnings.extend(warning);
-    }
-    catalog
 }
 
 #[cfg(test)]

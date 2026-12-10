@@ -1,7 +1,7 @@
 use super::{
     maintenance::{MemoryTask, reap_memory_task, start_memory_task, stop_memory_task},
     permissions::{PermissionPolicy, TerminalPolicy},
-    session_commands::SessionState,
+    session_state::SessionState,
 };
 use anyhow::{Result, ensure};
 use builder::{

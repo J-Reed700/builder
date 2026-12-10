@@ -23,6 +23,7 @@ use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, rou
 use builder_core::config::{
     Admission, Config, PermissionsConfig, ProfileOverrides, SessionInputs, Stack,
 };
+use builder_remote_protocol::WEB_CLIENT;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -337,35 +338,17 @@ impl RemoteControl {
                 self.shared.clone(),
                 error::normalize,
             ));
-        Router::new()
-            .merge(api)
-            .route(
-                "/",
-                get(|| async {
-                    (
-                        [("content-type", "text/html; charset=utf-8")],
-                        include_str!("../../remote/web/index.html"),
-                    )
-                }),
-            )
-            .route(
-                "/app.js",
-                get(|| async {
-                    (
-                        [("content-type", "text/javascript; charset=utf-8")],
-                        include_str!("../../remote/web/app.js"),
-                    )
-                }),
-            )
-            .route(
-                "/style.css",
-                get(|| async {
-                    (
-                        [("content-type", "text/css; charset=utf-8")],
-                        include_str!("../../remote/web/style.css"),
-                    )
-                }),
-            )
+        // The client's files are routes on the API router, not a second router
+        // merged in: merging would replace the fallback that answers an
+        // unknown API path with a JSON error.
+        WEB_CLIENT
+            .iter()
+            .fold(Router::new().merge(api), |router, &(path, kind, body)| {
+                router.route(
+                    path,
+                    get(move || async move { ([("content-type", kind)], body) }),
+                )
+            })
             .layer(middleware::from_fn(headers))
             .with_state(self.shared.clone())
     }

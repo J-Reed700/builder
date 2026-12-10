@@ -1,3 +1,4 @@
+use builder_core::image::ImageRef;
 use builder_core::store::{Store, ToolRunState, UsageSample};
 
 /// The one per-checkout index database in a test home.
@@ -1407,21 +1408,24 @@ fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("img", "local", home.path(), "system").unwrap();
     let data = tiny_png();
-    let first = store.put_image("a.png", &data).unwrap();
-    let second = store.put_image("copy.png", &data).unwrap();
+    let first = ImageRef::attach("a.png", &data).unwrap();
+    let second = ImageRef::attach("copy.png", &data).unwrap();
     assert_eq!(first.hash, second.hash);
-    assert_eq!(store.image_count().unwrap(), 1);
-    assert_eq!(store.image_data(&first).unwrap(), Some(data));
+    // Attaching keeps the bytes with the reference and stores nothing.
+    assert_eq!(store.image_count().unwrap(), 0);
+    assert_eq!(store.image_data(&first).unwrap(), None);
 
     let message = Message::text(Role::User, "look [image: a.png]").with_images(vec![first.clone()]);
     store.append(&id, &message).unwrap();
+    assert_eq!(store.image_count().unwrap(), 1);
+    assert_eq!(store.image_data(&first).unwrap(), Some(data));
     let saved = store.messages(&id).unwrap().pop().unwrap();
     assert_eq!(saved.images, vec![first]);
     assert!(saved.images[0].data.is_none());
     // A text-only message serializes without an `images` key.
     let plain = serde_json::to_string(&Message::text(Role::User, "hi")).unwrap();
     assert!(!plain.contains("images"));
-    assert!(store.put_image("x.png", b"not an image").is_err());
+    assert!(ImageRef::attach("x.png", b"not an image").is_err());
 }
 
 #[test]
@@ -1430,10 +1434,10 @@ fn the_transcript_names_each_picture_whose_bytes_expired() {
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("img", "local", home.path(), "system").unwrap();
-    let kept = store.put_image("kept.png", &tiny_png()).unwrap();
+    let kept = ImageRef::attach("kept.png", &tiny_png()).unwrap();
     let mut other = tiny_png();
     other.push(1);
-    let gone = store.put_image("gone.png", &other).unwrap();
+    let gone = ImageRef::attach("gone.png", &other).unwrap();
     let message = Message::text(Role::User, "two").with_images(vec![kept.clone(), gone.clone()]);
     store.append(&id, &message).unwrap();
     let page = |store: &Store| {

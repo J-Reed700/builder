@@ -2,8 +2,8 @@
 //! Authenticates like pi and Claude Code: API keys as `x-api-key`, Claude
 //! Pro/Max OAuth tokens as a bearer token with the OAuth beta and identity.
 use super::{
-    Options, Progress, Request, in_stream_error, read_events, resolve_credential, sensitive,
-    split_system, tool_parts,
+    Descriptor, Options, Progress, Request, in_stream_error, read_events, resolve_credential,
+    sensitive, split_system, tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit, effort,
@@ -11,7 +11,7 @@ use crate::{
     reply::{Reply, validate},
 };
 use anyhow::{Result, bail};
-use builder_core::config::{Api, Profile, SessionRuntimeConfig, ToolChoice};
+use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
@@ -737,6 +737,115 @@ pub(super) async fn stream(
         Err(Failure::transient(
             "Connection ended before the generation completed",
         ))
+    }
+}
+
+/// How Anthropic carries thinking and which sampling fields it takes: no
+/// `min_p` or penalties exist on this wire, and thinking rejects the rest.
+pub(super) const DESCRIPTOR: Descriptor = Descriptor {
+    extra_body_replaces: Some("thinking"),
+    unsupported_sampling: &["min_p", "presence_penalty", "frequency_penalty"],
+    rejected_sampling: |model, reasoning_on| {
+        if reasoning_on || sampling_removed(model) {
+            &["temperature", "top_p", "top_k"]
+        } else {
+            &[]
+        }
+    },
+    rejection_why: |model| {
+        if sampling_removed(model) {
+            format!("{model} rejects them at any value")
+        } else {
+            "extended thinking rejects them".to_owned()
+        }
+    },
+    reasoning_on: |model, effort, max_output_tokens, extra_body| {
+        if extra_body.contains_key("thinking") {
+            effort::extra_body_thinks(extra_body)
+        } else {
+            let sent =
+                effort.and_then(|e| effort::claude_request(model, e, max_output_tokens).thinking);
+            effort::claude_thinks(model, sent.as_ref())
+        }
+    },
+    effort_note: |model, level, extra_body| {
+        if level == ReasoningEffort::None
+            && matches!(
+                effort::claude_mode(model),
+                effort::ClaudeMode::Adaptive {
+                    off_unless_sent: false,
+                    ..
+                }
+            )
+        {
+            return Some(format!(
+                "reasoning_effort none cannot turn thinking off on {model}: thinking stays on, and low is the lowest level"
+            ));
+        }
+        let mode = effort::claude_mode(model);
+        (!extra_body.contains_key("thinking")
+            && matches!(mode, effort::ClaudeMode::Off | effort::ClaudeMode::Unknown))
+        .then(|| {
+            effort::ignored(
+                level,
+                match mode {
+                    effort::ClaudeMode::Off => "this model has no extended thinking",
+                    _ => "the model id is not one Builder can tell has extended thinking; set extra_body.thinking for a thinking block of your own",
+                },
+            )
+        })
+    },
+    describe: describe_effort,
+};
+
+/// `temperature`, `top_p` and `top_k` are a 400 at any value on this model.
+fn sampling_removed(model: &str) -> bool {
+    matches!(
+        effort::claude_mode(model),
+        effort::ClaudeMode::Adaptive {
+            sampling_removed: true,
+            ..
+        }
+    )
+}
+
+fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String {
+    if matches!(
+        effort::claude_mode(model),
+        effort::ClaudeMode::Adaptive { .. }
+    ) {
+        let request = effort::claude_request(model, effort, max_output_tokens);
+        return match (request.effort, request.thinking.is_some()) {
+            (Some(level), sent) => format!(
+                "sends output_config.effort=\"{level}\"{}{}",
+                if sent { " with adaptive thinking" } else { " (adaptive thinking is already on)" },
+                effort::clamped(effort, level)
+            ),
+            (None, _) if effort == ReasoningEffort::None && matches!(effort::claude_mode(model), effort::ClaudeMode::Adaptive { off_unless_sent: true, .. }) => {
+                "sends no thinking block and no effort: thinking off".into()
+            }
+            (None, _) => "thinking stays on at the model's default effort: it cannot be turned off, and low is the lowest level".into(),
+        };
+    }
+    match effort::anthropic_budget(model, effort, max_output_tokens) {
+        None if effort == ReasoningEffort::None => {
+            "sends no thinking block: extended thinking off".into()
+        }
+        None => match effort::claude_mode(model) {
+            effort::ClaudeMode::Off => format!("no effect: {model} has no extended thinking"),
+            effort::ClaudeMode::Unknown => format!(
+                "no effect: Builder cannot tell from the id {model} that it has extended thinking (extra_body.thinking sets a block of your own)"
+            ),
+            effort::ClaudeMode::Budget { .. } => format!(
+                "sends no thinking block: max_tokens ({max_output_tokens}) leaves no room for the 1024-token minimum"
+            ),
+            effort::ClaudeMode::Adaptive { .. } => unreachable!("handled above"),
+        },
+        Some(budget) => format!(
+            "extended thinking with budget_tokens={budget}, kept 1024 below max_tokens ({max_output_tokens}); \
+             the signed thinking blocks are kept with the history, so it also runs inside tool loops \
+             (a loop whose first step has no stored blocks, from another model or server or from older history, runs without thinking until the next answer)"
+        ),
     }
 }
 

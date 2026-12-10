@@ -114,7 +114,10 @@ fn now() -> String {
 }
 
 /// Append `message` to the journal and return its sequence number.
+/// The bytes of any pictures the message still carries are stored in the same
+/// transaction, so the two commit or neither does.
 fn insert_message(tx: &Transaction<'_>, id: &str, message: &Message) -> Result<i64> {
+    images::store_blobs(tx, message)?;
     tx.execute(
         "INSERT INTO messages(session_id,body) VALUES (?1,?2)",
         params![id, serde_json::to_string(message)?],

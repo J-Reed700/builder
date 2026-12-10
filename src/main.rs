@@ -475,7 +475,6 @@ async fn app(cli: Cli) -> Result<()> {
         // one that cannot be used fails the run before anything is sent.
         let prepared = interactive::prepare_images(
             &agent,
-            &mut store,
             initial_prompt.as_deref().context("Missing prompt")?,
             interactive::Attach::Flags(&initial_images),
         )?;

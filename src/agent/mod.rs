@@ -263,8 +263,8 @@ impl<P: Provider> Agent<P> {
         self.submit_with_images_and_context(store, prompt, Vec::new(), context)
     }
 
-    /// [`Self::submit`] with pictures, already in the store's blob table
-    /// ([`Store::put_image`]).
+    /// [`Self::submit`] with pictures, with their bytes attached
+    /// ([`ImageRef::attach`](builder_core::image::ImageRef::attach)); they are stored with the message.
     pub fn submit_with_images(
         &self,
         store: &mut Store,

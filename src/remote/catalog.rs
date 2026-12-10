@@ -3,7 +3,7 @@ use super::{
     auth::{failure, problem},
     ceiling::{Admission, Mutation, admit},
     error::ApiError,
-    session::{self, ChatProfile, OverrideEdit},
+    session::{self, Admitted, ChatProfile, OverrideEdit},
 };
 use crate::agent::{MacroPhaseRouter, changes_trust_boundary, undo::UndoManager};
 use anyhow::{Result, ensure};
@@ -214,11 +214,15 @@ async fn chat_info(State(shared): State<Arc<Shared>>, Path(id): Path<String>) ->
 async fn routing(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
     read(shared, move |store, options| {
         let session = scoped_session(store, options, &id)?;
-        let config = Config::load(&options.config_home)?;
-        let gate =
-            builder_core::config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
-        let chat = ChatProfile::resolve(options, &config, store, &id, &gate, &session.profile)?;
-        session::routing_view(options, &config, &chat.stack, &chat.overrides)
+        let admitted = Admitted::open(options, Some((store, &id)), &session.workspace, |_| {
+            Some(session.profile.clone())
+        })?;
+        session::routing_view(
+            options,
+            &admitted.config,
+            &admitted.chat.stack,
+            &admitted.chat.overrides,
+        )
     })
     .await
 }
@@ -269,27 +273,22 @@ async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQue
         move || -> Result<(String, builder_core::config::Profile), ApiError> {
             let options = &shared.options;
             let store = Store::open(&options.home)?;
-            let config = Config::load(&options.config_home)?;
-            let (name, workspace) = match &query.session {
-                Some(id) => {
-                    let session = scoped_session(&store, options, id)?;
-                    (
-                        options.profile.clone().unwrap_or(session.profile),
-                        session.workspace,
-                    )
-                }
-                None => (
-                    options
-                        .profile
-                        .clone()
-                        .unwrap_or_else(|| config.default_profile.clone()),
-                    options.workspace.clone(),
-                ),
+            let chosen = match &query.session {
+                Some(id) => Some(scoped_session(&store, options, id)?),
+                None => None,
             };
-            let session = query.session.as_deref().unwrap_or("");
-            let gate = builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?;
-            let chat = ChatProfile::resolve(options, &config, &store, session, &gate, &name)?;
-            Ok((chat.name().to_owned(), chat.effective))
+            let (saved, workspace) = match (&query.session, &chosen) {
+                (Some(id), Some(session)) => (Some((&store, id.as_str())), &session.workspace),
+                _ => (None, &options.workspace),
+            };
+            let admitted = Admitted::open(options, saved, workspace, |config| {
+                Some(options.profile.clone().unwrap_or_else(|| {
+                    chosen
+                        .as_ref()
+                        .map_or_else(|| config.default_profile.clone(), |s| s.profile.clone())
+                }))
+            })?;
+            Ok((admitted.chat.name().to_owned(), admitted.chat.effective))
         }
     })
     .await;
@@ -461,12 +460,12 @@ fn apply(
                 model: model.as_deref(),
             };
             session::check_edit(&edit)?;
-            let config = Config::load(&options.config_home)?;
             let stored = store.session(id)?;
-            let gate =
-                builder_core::config::Gate::read(&stored.workspace, &config.trusted_workspaces)?;
-            let mut chat =
-                ChatProfile::resolve(options, &config, store, id, &gate, &stored.profile)?;
+            let Admitted {
+                config, mut chat, ..
+            } = Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
+                Some(stored.profile.clone())
+            })?;
             session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
             store.save_session_profile(
                 id,
@@ -543,10 +542,11 @@ fn apply(
 /// and only then is the proposal committed and the move saved.
 fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiError> {
     let options = &shared.options;
-    let config = Config::load(&options.config_home)?;
     let stored = store.session(id)?;
-    let gate = builder_core::config::Gate::read(&stored.workspace, &config.trusted_workspaces)?;
-    let chat = ChatProfile::resolve(options, &config, store, id, &gate, &stored.profile)?;
+    let Admitted { config, chat, .. } =
+        Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
+            Some(stored.profile.clone())
+        })?;
     let mut router = MacroPhaseRouter::new(
         chat.name().to_owned(),
         chat.effective.clone(),

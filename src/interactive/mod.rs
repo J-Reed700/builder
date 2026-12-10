@@ -10,6 +10,7 @@ mod overrides;
 mod permissions;
 mod routing;
 mod session_commands;
+mod session_state;
 
 pub(crate) use driver::drive;
 pub(crate) use model_menu::pick as pick_model;
@@ -22,10 +23,11 @@ use self::{
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     routing::handle_routing_command,
     session_commands::{
-        SessionState, handle_approval_command, handle_connect_command, handle_escalate_command,
+        handle_approval_command, handle_connect_command, handle_escalate_command,
         handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
         print_status_panel,
     },
+    session_state::SessionState,
 };
 use crate::commands;
 use anyhow::{Context, Result, ensure};
@@ -122,7 +124,7 @@ pub(crate) async fn run(
         // The first prompt came from the command line or a pipe, so only
         // `--image` attaches; a file that cannot be used leaves it unsent, and
         // the session opens.
-        match prepare_images(agent, store, &prompt, Attach::Flags(&initial_images))
+        match prepare_images(agent, &prompt, Attach::Flags(&initial_images))
             .and_then(|prepared| submit_prepared(agent, store, prepared))
         {
             Ok(()) => {
@@ -472,7 +474,7 @@ pub(crate) async fn run(
             command if command == "/image" || command.starts_with("/image ") => {
                 stop_memory_task(&mut memory_task).await;
                 let args = command.strip_prefix("/image").unwrap_or("");
-                let sent = prepare_images(agent, store, args, Attach::Command)
+                let sent = prepare_images(agent, args, Attach::Command)
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 match sent {
                     Ok(()) => {
@@ -490,7 +492,7 @@ pub(crate) async fn run(
             }
             _ => {
                 stop_memory_task(&mut memory_task).await;
-                let sent = prepare_images(agent, store, &prompt, Attach::Composer)
+                let sent = prepare_images(agent, &prompt, Attach::Composer)
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 match sent {
                     Ok(()) => {
@@ -729,11 +731,10 @@ pub(crate) enum Attach<'a> {
     Flags(&'a [String]),
 }
 
-/// Find the pictures of a message and keep their bytes in the store. An error
-/// means nothing is sent.
+/// Find the pictures of a message and attach their bytes. An error means
+/// nothing is sent.
 pub(crate) fn prepare_images<P>(
     agent: &Agent<P>,
-    store: &mut Store,
     text: &str,
     attach: Attach<'_>,
 ) -> Result<builder::image_input::Prepared> {
@@ -744,10 +745,10 @@ pub(crate) fn prepare_images<P>(
         home: home.as_deref(),
     };
     match attach {
-        Attach::Composer => input::extract(text, &origin, store),
-        Attach::Command => input::extract_explicit(text, &origin, store),
+        Attach::Composer => input::extract(text, &origin),
+        Attach::Command => input::extract_explicit(text, &origin),
         Attach::Flags([]) => Ok(input::Prepared::plain(text)),
-        Attach::Flags(paths) => input::attach_paths(text, paths, &origin, store),
+        Attach::Flags(paths) => input::attach_paths(text, paths, &origin),
     }
 }
 
