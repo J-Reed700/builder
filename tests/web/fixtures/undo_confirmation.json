@@ -1,0 +1,7 @@
+{
+  "error": "Undo would restore or delete these files; repeat the request with confirm: true to continue",
+  "needs_confirmation": true,
+  "files": [
+    "result.txt"
+  ]
+}

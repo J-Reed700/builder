@@ -121,9 +121,18 @@ impl Derived {
     }
 
     /// Utility calls follow the profile whose routing they are read from.
-    fn utility(&self) -> Result<Option<Profile>> {
-        self.profile
-            .resolve_small(&self.name, &self.stack.config().profiles)
+    fn utility(&self, config: &Config) -> Result<Option<Profile>> {
+        self.stack.utility_target(
+            config,
+            &self.profile,
+            &SessionInputs {
+                overrides: self.overrides.clone(),
+                flags: TypedFlags {
+                    flags: self.flags.clone(),
+                    on: String::new(),
+                },
+            },
+        )
     }
 
     /// Tell the user which flags stopped applying, once the move has happened.
@@ -336,6 +345,13 @@ impl SessionState {
             .context("Session overrides could not be saved")
     }
 
+    /// The profile `memory.extraction_profile` names, derived like a role
+    /// target ([`Stack::extraction_target`]).
+    pub(super) fn extraction_target(&self) -> Result<Option<Profile>> {
+        self.stack
+            .extraction_target(&self.config, &SessionInputs::read(&self.inputs))
+    }
+
     /// Tell the router about a command that may have changed the model. Only
     /// a change of model is a choice of model, which then stands until the
     /// phase changes; any other setting leaves the phase's role to apply.
@@ -405,8 +421,8 @@ impl SessionState {
         // A target whose utility calls cannot be resolved is refused before
         // anything is written; for a move already made it is reported after.
         let (switch_small, utility) = match how {
-            Moved::Switch => (Some(derived.utility()?), Ok(None)),
-            _ => (None, derived.utility()),
+            Moved::Switch => (Some(derived.utility(&self.config)?), Ok(None)),
+            _ => (None, derived.utility(&self.config)),
         };
         let record = store.save_session_profile(
             &agent.session,
@@ -732,9 +748,10 @@ pub(super) fn handle_connect_command(arg_str: &str, state: &mut SessionState) ->
         commands::config::print_presets("/connect");
         return Ok(());
     };
-    let (preset, name) = state.config.update(&state.config_home, None, |latest| {
+    let ((preset, name), warning) = state.config.update(&state.config_home, None, |latest| {
         latest.connect_preset(preset, args.get(1).map(String::as_str), false)
     })?;
+    commands::config::report_unflushed(warning);
     state.refresh_config_from_disk();
     println!(
         "\n  {}\n  Switch to it with /profile {}\n",
@@ -1279,9 +1296,9 @@ pub(super) async fn print_status_panel(
 #[cfg(test)]
 mod tests {
     use super::super::overrides::handle_model_command;
-    use super::super::permissions::ApprovalChoice;
     use super::*;
     use builder::agent::ApprovalMode;
+    use builder::agent::permissions::ApprovalChoice;
     use builder_core::{
         config::{RoleRouting, RoleTarget},
         protocol::{Message, Role},

@@ -1,0 +1,9 @@
+{
+  "profile": "local",
+  "models": [
+    {
+      "id": "qwen3",
+      "context_window": 32768
+    }
+  ]
+}

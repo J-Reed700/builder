@@ -1,0 +1,244 @@
+//! What a remote chat runs on. The chat's profile and runtime overrides live
+//! only in the store (`save_session_profile`), so `builder resume`, a host
+//! restart and the next remote run all see the same state. Callers read and
+//! write them under the session lock.
+
+use super::{RemoteOptions, error::ApiError};
+use anyhow::Result;
+use builder_core::{
+    config::{Config, Gate, Profile, ProfileOverrides, Stack, describe_override},
+    store::{Session, Store},
+};
+use serde_json::{Value, json};
+
+/// A chat's profile as it will run, through the config stack every start uses
+/// (`startup::open_stack`): the user's profile and the trusted project's
+/// settings, the chat's stored overrides over them, then the host's own flags
+/// over those.
+pub(super) struct ChatProfile {
+    pub(super) stack: Stack,
+    /// The chat's stored overrides.
+    pub(super) overrides: ProfileOverrides,
+    pub(super) effective: Profile,
+}
+
+impl ChatProfile {
+    pub(super) fn name(&self) -> &str {
+        self.stack.name()
+    }
+
+    /// The stack for a chat in `workspace` on the configured profile `name`.
+    pub(super) fn open(config: &Config, gate: &Gate, name: Option<&str>) -> Result<Stack> {
+        Ok(crate::startup::open_stack(config, gate, name)?.0)
+    }
+
+    /// `session`'s profile as `name` names it. The chat has no overrides
+    /// stored yet when it is new. The host's flags win over the chat's
+    /// overrides.
+    pub(super) fn resolve(
+        options: &RemoteOptions,
+        config: &Config,
+        store: &Store,
+        session: &str,
+        gate: &Gate,
+        name: &str,
+    ) -> Result<Self> {
+        let stack = Self::open(config, gate, Some(name))?;
+        // Entries the profile can no longer take are dropped on restore, as
+        // they are in the terminal.
+        let (overrides, _dropped) = store.session_overrides(session, stack.base())?;
+        let effective = Self::effective(options, &stack, &overrides)?;
+        Ok(Self {
+            stack,
+            overrides,
+            effective,
+        })
+    }
+
+    pub(super) fn effective(
+        options: &RemoteOptions,
+        stack: &Stack,
+        overrides: &ProfileOverrides,
+    ) -> Result<Profile> {
+        let flags = options.flags_for(stack.config(), stack.name())?;
+        Ok(stack.resolve(overrides.clone(), &flags)?.profile)
+    }
+}
+
+/// What a remote client asks to change in a chat's overrides.
+#[derive(Default)]
+pub(super) struct OverrideEdit<'a> {
+    pub(super) clear: bool,
+    pub(super) unset: &'a [String],
+    pub(super) set: &'a [String],
+    pub(super) model: Option<&'a str>,
+}
+
+/// A remote client may drive and tune the model of its own chat. It may never
+/// choose where requests go, whose credentials or certificates they carry, or
+/// what the host's owner capped (`base_url`, `api`, `api_key_env`, `headers.*`,
+/// `extra_body.*`, routing, the spend cap): such a key is refused, naming it.
+fn check_key(key: &str) -> Result<(), ApiError> {
+    let key = key.trim();
+    if !ProfileOverrides::is_remotely_settable(key) {
+        return Err(ApiError::bad_request(format!(
+            "'{key}' cannot be set remotely; it is not a setting of this chat's model (choose a model with `model`, or another profile with switch_profile)"
+        )));
+    }
+    Ok(())
+}
+
+fn key_of(assignment: &str) -> Result<&str, ApiError> {
+    assignment
+        .split_once('=')
+        .map(|(key, _)| key)
+        .ok_or_else(|| ApiError::bad_request(format!("Expected key=value, got '{assignment}'")))
+}
+
+/// Most overrides one request may carry, `set` and `unset` together.
+pub(super) const MAX_EDITS: usize = 32;
+/// The longest value of one override, and the longest key.
+const MAX_VALUE_BYTES: usize = 4096;
+const MAX_KEY_BYTES: usize = 128;
+/// The longest model name a chat may be given.
+const MAX_MODEL_BYTES: usize = 256;
+
+/// Check `edit` against the remote rules without changing anything. Both
+/// routes that edit a chat's overrides call this one function, so the count,
+/// size and key rules are written once. Values are validated by the one
+/// validator `/set` uses when they are applied ([`edit_overrides`]).
+pub(super) fn check_edit(edit: &OverrideEdit) -> Result<(), ApiError> {
+    if edit.set.len() + edit.unset.len() > MAX_EDITS {
+        return Err(ApiError::bad_request(format!(
+            "At most {MAX_EDITS} overrides per request"
+        )));
+    }
+    for key in edit.unset {
+        if key.len() > MAX_KEY_BYTES {
+            return Err(ApiError::bad_request("An override key is too long"));
+        }
+        check_key(key)?;
+    }
+    for assignment in edit.set {
+        let key = key_of(assignment)?;
+        let value = &assignment[key.len() + 1..];
+        if key.len() > MAX_KEY_BYTES || value.len() > MAX_VALUE_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "An override key may have at most {MAX_KEY_BYTES} bytes and its value {MAX_VALUE_BYTES}"
+            )));
+        }
+        if key.trim().eq_ignore_ascii_case("model") {
+            return Err(ApiError::bad_request(
+                "Choose a model with the `model` field, not as an override",
+            ));
+        }
+        check_key(key)?;
+    }
+    if let Some(model) = edit.model
+        && (model.trim().is_empty() || model.len() > MAX_MODEL_BYTES)
+    {
+        return Err(ApiError::bad_request(format!(
+            "A model name has 1 to {MAX_MODEL_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Apply `edit` to the overrides of a chat on `profile`, in the order clear,
+/// unset, set, model, and check that the profile can still run.
+///
+/// `model` follows the grammar of `/model` on the chat's profile
+/// ([`Config::resolve_model_query`]); a model on another profile is a move to
+/// it, which only `switch_profile` makes.
+pub(super) fn edit_overrides(
+    options: &RemoteOptions,
+    stack: &Stack,
+    overrides: &mut ProfileOverrides,
+    edit: &OverrideEdit,
+) -> Result<(), ApiError> {
+    check_edit(edit)?;
+    let (config, profile) = (stack.config(), stack.name());
+    let mut next = overrides.clone();
+    if edit.clear {
+        next.clear();
+    }
+    for key in edit.unset {
+        next.reset_key(key.trim())
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    }
+    next.apply_assignments(edit.set)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    if let Some(text) = edit.model {
+        let model = model_on(stack, profile, text)?;
+        next.set_model(model)
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    }
+    let running = ChatProfile::effective(options, stack, &next)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    config
+        .check_run(profile, &running)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    *overrides = next;
+    Ok(())
+}
+
+/// The model `text` names on `profile`. Nothing is asked of the network.
+pub(super) fn model_on(stack: &Stack, profile: &str, text: &str) -> Result<String, ApiError> {
+    let choice = stack
+        .resolve_model(profile, &[], text)
+        .map(|resolution| resolution.choice)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    if choice.profile != profile {
+        return Err(ApiError::bad_request(format!(
+            "'{}' is a model on profile '{}'; this chat is on '{profile}'. Change profile with switch_profile",
+            text.trim(),
+            choice.profile
+        )));
+    }
+    Ok(choice.model)
+}
+
+/// The `key`/`value` pairs of `overrides`, a header's value shown as the
+/// terminal shows it, never as stored.
+pub(super) fn overrides_json(overrides: &ProfileOverrides) -> Vec<Value> {
+    overrides
+        .iter()
+        .map(|(key, action)| {
+            let text = describe_override(&key, &action);
+            let value = text.strip_prefix(&format!("{key}=")).unwrap_or(&text);
+            json!({"key": key, "value": value})
+        })
+        .collect()
+}
+
+/// The chat's state from the store, as `GET /api/sessions/{id}` returns it.
+/// A profile that no longer resolves is reported in `profile_error` and not
+/// shown as a valid blank.
+pub(super) fn view(
+    options: &RemoteOptions,
+    config: &Config,
+    store: &Store,
+    session: &Session,
+) -> Result<Value> {
+    let archived = store.chat_archived(&session.id)?;
+    let tip = store.chat_tip(&session.id)?;
+    let mut value = json!({
+        "id": session.id,
+        "title": session.title,
+        "profile": session.profile,
+        "model": null,
+        "overrides": [],
+        "archived": archived,
+        "tip": tip,
+    });
+    match Gate::read(&session.workspace, &config.trusted_workspaces).and_then(|gate| {
+        ChatProfile::resolve(options, config, store, &session.id, &gate, &session.profile)
+    }) {
+        Ok(chat) => {
+            value["model"] = json!(chat.effective.model);
+            value["overrides"] = json!(overrides_json(&chat.overrides));
+        }
+        Err(error) => value["profile_error"] = json!(format!("{error:#}")),
+    }
+    Ok(value)
+}

@@ -18,7 +18,7 @@ use builder::{
     },
 };
 use builder_core::{
-    config::{Api, Config, Profile},
+    config::{Api, Profile},
     memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
     protocol::{Function, Message, Role, ToolCall},
     store::Store,
@@ -708,13 +708,8 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
         )),
         ..Default::default()
     };
-    let mut config = Config::default();
-    config
-        .profiles
-        .insert("claude".into(), cloud_profile.clone());
-    config.memory.extraction_profile = Some("claude".into());
     let (resolved, separate_endpoint) =
-        resolve_extraction_profile(&config, &single_profile, &single_profile).unwrap();
+        resolve_extraction_profile(Some(&cloud_profile), &single_profile, &single_profile).unwrap();
     assert!(separate_endpoint);
     assert_eq!(resolved.model, "claude-sonnet-4-5");
     let cloud_ep = Endpoint::new(resolved.clone()).unwrap();

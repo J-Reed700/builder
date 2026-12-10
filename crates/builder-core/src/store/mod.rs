@@ -16,6 +16,7 @@ mod schedules;
 mod sessions;
 mod subagents;
 mod todos;
+mod turn_context;
 mod usage;
 
 use crate::{
@@ -33,7 +34,7 @@ pub use checkpoints::{TurnFileCheckpoint, TurnFileCheckpointInput};
 pub use cost::ModelCost;
 pub use pages::{ChatSession, HistoryEntry, HistoryPage};
 pub use recovery::RewindOutcome;
-pub use schedules::SchedulerGuard;
+pub use schedules::{RequestedSchedule, SchedulerGuard};
 use sessions::insert_session;
 pub use usage::UsageSample;
 
@@ -111,12 +112,13 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn insert_message(tx: &Transaction<'_>, id: &str, message: &Message) -> Result<()> {
+/// Append `message` to the journal and return its sequence number.
+fn insert_message(tx: &Transaction<'_>, id: &str, message: &Message) -> Result<i64> {
     tx.execute(
         "INSERT INTO messages(session_id,body) VALUES (?1,?2)",
         params![id, serde_json::to_string(message)?],
     )?;
-    Ok(())
+    Ok(tx.last_insert_rowid())
 }
 fn touch(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute(

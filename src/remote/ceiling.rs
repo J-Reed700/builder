@@ -1,6 +1,15 @@
-//! The host's `--approval` ceiling for remote actions that change state
-//! outside a run. Every mutating remote route asks [`admit`] before acting,
+//! The host's `--approval` ceiling for remote actions that change what the
+//! host does or keeps outside a chat: workspace files restored by an undo,
+//! schedules, and stored memories. Those routes ask [`admit`] before acting,
 //! so the matrix below is the whole policy.
+//!
+//! The ceiling gates workspace, schedule and memory mutation only. It does not
+//! gate a chat's own state: renaming, archiving, cancelling or rewinding it,
+//! changing its overrides, or moving it to another configured profile with
+//! `switch_profile` or `escalate`. Those touch no workspace file; a profile
+//! move can send later chat content to another endpoint the user configured,
+//! but never to one the user did not (a start still passes `Config::check_run`,
+//! so a cost cap needs its pricing). Under `read-only` they stay available.
 
 use super::auth::problem;
 use crate::agent::ApprovalMode;
@@ -8,6 +17,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use builder_core::schedule::Access;
 use std::fmt;
 
 /// A remote action that changes state beyond the session's own model use.
@@ -19,6 +29,9 @@ pub(crate) enum Mutation {
     Schedule,
     /// Pinning, unpinning, forgetting or consolidating stored memories.
     Memory,
+    /// Resuming a schedule whose own access is `trust`: it would run unattended
+    /// with every tool authorized, which only a `trust` host may allow.
+    TrustSchedule,
 }
 
 impl fmt::Display for Mutation {
@@ -27,6 +40,7 @@ impl fmt::Display for Mutation {
             Self::RestoreFiles => "restoring files",
             Self::Schedule => "changing schedules",
             Self::Memory => "changing memories",
+            Self::TrustSchedule => "resuming a schedule that runs with every tool authorized",
         })
     }
 }
@@ -35,7 +49,10 @@ impl fmt::Display for Mutation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
     Allowed,
-    /// Allowed once the user approves it through the approval channel.
+    /// The request must repeat with `confirm: true`. This is a guard against a
+    /// mis-click in the browser, not a security boundary: whoever holds the
+    /// token is the user, and can send `confirm` in the first request. A real
+    /// boundary would need the host operator's approval in the terminal.
     NeedsApproval,
 }
 
@@ -43,15 +60,24 @@ pub(crate) enum Admission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refused(Mutation);
 
-impl IntoResponse for Refused {
-    fn into_response(self) -> Response {
-        problem(
-            StatusCode::FORBIDDEN,
-            &format!(
+impl Refused {
+    pub(crate) fn message(&self) -> String {
+        match self.0 {
+            Mutation::TrustSchedule => format!(
+                "This host's --approval ceiling is below trust, so {} is not allowed remotely",
+                self.0
+            ),
+            _ => format!(
                 "This host was started read-only, so {} is not allowed remotely",
                 self.0
             ),
-        )
+        }
+    }
+}
+
+impl IntoResponse for Refused {
+    fn into_response(self) -> Response {
+        problem(StatusCode::FORBIDDEN, &self.message())
     }
 }
 
@@ -63,6 +89,18 @@ pub(crate) fn admit(ceiling: ApprovalMode, mutation: Mutation) -> Result<Admissi
         (ApprovalMode::ReadOnly, _) => Err(Refused(mutation)),
         (ApprovalMode::Ask, Mutation::RestoreFiles) => Ok(Admission::NeedsApproval),
         (ApprovalMode::Ask | ApprovalMode::Trust, _) => Ok(Admission::Allowed),
+    }
+}
+
+/// A schedule runs with its own access, whoever resumes it. A remote client
+/// may never let one run with more authority than the host's ceiling: a
+/// `trust` schedule needs a `trust` host. A `read-only` schedule is always
+/// within any ceiling that admits [`Mutation::Schedule`].
+pub(crate) fn admit_schedule(ceiling: ApprovalMode, access: Access) -> Result<(), Refused> {
+    admit(ceiling, Mutation::Schedule)?;
+    match (ceiling, access) {
+        (ApprovalMode::Trust, _) | (_, Access::ReadOnly) => Ok(()),
+        (_, Access::Trust) => Err(Refused(Mutation::TrustSchedule)),
     }
 }
 
@@ -84,6 +122,15 @@ mod tests {
         assert_eq!(admit(ApprovalMode::Ask, RestoreFiles), Ok(NeedsApproval));
         assert_eq!(admit(ApprovalMode::Ask, Schedule), Ok(Allowed));
         assert_eq!(admit(ApprovalMode::Ask, Memory), Ok(Allowed));
+    }
+
+    #[test]
+    fn a_schedule_never_runs_with_more_access_than_the_ceiling() {
+        use Access::{ReadOnly, Trust};
+        assert!(admit_schedule(ApprovalMode::Ask, ReadOnly).is_ok());
+        assert!(admit_schedule(ApprovalMode::Ask, Trust).is_err());
+        assert!(admit_schedule(ApprovalMode::Trust, Trust).is_ok());
+        assert!(admit_schedule(ApprovalMode::ReadOnly, ReadOnly).is_err());
     }
 
     #[test]

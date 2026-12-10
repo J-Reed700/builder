@@ -8,6 +8,7 @@ mod events;
 mod execution;
 pub use execution::Approval;
 mod guard;
+pub mod permissions;
 mod progress;
 mod request;
 pub mod request_notes;
@@ -242,8 +243,21 @@ impl<P: Provider> Agent<P> {
     }
 
     pub fn submit(&self, store: &mut Store, prompt: &str) -> Result<()> {
+        self.submit_with_context(store, prompt, None)
+    }
+
+    /// [`Self::submit`] for a prompt that comes with `context` (a client's
+    /// attached files). The saved message is `prompt` alone; the model is sent
+    /// `context` with every request of this turn and with no later turn's
+    /// (see `Store::turn_context`).
+    pub fn submit_with_context(
+        &self,
+        store: &mut Store,
+        prompt: &str,
+        context: Option<&str>,
+    ) -> Result<()> {
         ensure!(!prompt.trim().is_empty(), "Prompt is empty");
-        let uncertain = store.interrupt_turn(&self.session, Some(prompt))?;
+        let uncertain = store.interrupt_turn_with_context(&self.session, Some(prompt), context)?;
         ensure!(
             uncertain == 0,
             "Your new message is saved. An interrupted tool has an uncertain outcome; inspect the workspace, then /retry to continue with your new instruction."
@@ -285,14 +299,7 @@ impl<P: Provider> Agent<P> {
     /// cost a model load for nothing. The provider's own switcher decides
     /// whether a host swap is needed at all.
     pub async fn apply_transition(&mut self, transition: &RouteTransition) -> Result<()> {
-        let profile = if transition.same_endpoint {
-            Profile {
-                model: transition.to_model.clone(),
-                ..self.profile.clone()
-            }
-        } else {
-            transition.target_profile.clone()
-        };
+        let profile = transition.resulting_profile(&self.profile);
         profile.validate()?;
         if transition.same_endpoint {
             let _ = self.provider.switch_model(&transition.to_model).await?;

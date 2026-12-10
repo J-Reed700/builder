@@ -351,11 +351,9 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
             }
             continue;
         }
-        // O_NONBLOCK keeps a FIFO from hanging the open; it does nothing to a
-        // regular file.
-        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-        let file = match openat(&dir, *part, flags, Mode::empty()) {
-            Ok(fd) => std::fs::File::from(fd),
+        // The shared opener: never a link, never blocks on a FIFO.
+        let file = match crate::regular_file::open_in(&dir, *part) {
+            Ok(file) => file,
             Err(Errno::ENOENT) => return Gated::Absent,
             Err(errno) => {
                 return Gated::Refused(match kind_at(&dir, part) {
@@ -365,9 +363,9 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
                 });
             }
         };
-        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        let Ok((file, _)) = crate::regular_file::confirm(file, Path::new(part)) else {
             return Gated::Refused(Refusal::NotAFile);
-        }
+        };
         let mut bytes = Vec::new();
         return match (&file).take(MAX_GATED_BYTES + 1).read_to_end(&mut bytes) {
             Err(error) => Gated::Refused(Refusal::Unreadable(error.kind())),
@@ -728,13 +726,14 @@ pub enum TrustChange<'a> {
 impl Config {
     /// Grant or revoke trust: the one writer of `trusted_workspaces`. A grant
     /// replaces any entry that names the same workspace. Returns whether the
-    /// workspace already had an entry.
+    /// workspace already had an entry, and the flush warning
+    /// [`Config::update`] returns.
     pub fn change_trust(
         &mut self,
         home: &Path,
         baseline: Option<&mut ConfigBaseline>,
         change: TrustChange<'_>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<String>)> {
         let (root, literal) = match change {
             TrustChange::Grant(gate) => {
                 ensure!(
@@ -1222,7 +1221,8 @@ mod tests {
                 Some(&mut baseline),
                 TrustChange::Grant(&gate(&root, &[])),
             )
-            .unwrap();
+            .unwrap()
+            .0;
         assert!(!had);
         let saved = Config::load(home.path()).unwrap();
         assert_eq!(saved.trusted_workspaces, pinned(&root));
@@ -1247,6 +1247,7 @@ mod tests {
                     TrustChange::Grant(&gate(&root, &[]))
                 )
                 .unwrap()
+                .0
         );
         let saved = Config::load(home.path()).unwrap();
         assert_eq!(saved.trusted_workspaces, pinned(&root));
@@ -1256,6 +1257,7 @@ mod tests {
             config
                 .change_trust(home.path(), Some(&mut baseline), TrustChange::Revoke(&root))
                 .unwrap()
+                .0
         );
         assert!(
             Config::load(home.path())
@@ -1267,6 +1269,7 @@ mod tests {
             !config
                 .change_trust(home.path(), Some(&mut baseline), TrustChange::Revoke(&root))
                 .unwrap()
+                .0
         );
     }
 
@@ -1344,7 +1347,8 @@ mod tests {
         std::fs::remove_dir_all(&workspace).unwrap();
         let had = config
             .change_trust(home.path(), None, TrustChange::Revoke(&workspace))
-            .unwrap();
+            .unwrap()
+            .0;
         assert!(had);
         assert!(
             Config::load(home.path())

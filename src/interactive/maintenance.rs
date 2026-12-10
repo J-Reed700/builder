@@ -120,6 +120,7 @@ pub(super) fn start_memory_task(
     agent: &Agent<Endpoint>,
     home: &std::path::Path,
     config: &Config,
+    extraction: Result<Option<Profile>>,
 ) -> Option<MemoryTask> {
     if agent.memory.is_none()
         && !(agent.profile.pipeline.code_index && agent.profile.pipeline.code_index_background)
@@ -158,8 +159,13 @@ pub(super) fn start_memory_task(
             };
             runtime.block_on(async move {
                 let setup = (|| -> Result<_> {
+                    let named = extraction?;
                     let (extraction_profile, separate_endpoint) =
-                        builder::memory::resolve_extraction_profile(&config, &profile, &utility)?;
+                        builder::memory::resolve_extraction_profile(
+                            named.as_ref(),
+                            &profile,
+                            &utility,
+                        )?;
                     let extraction_profile = extraction_profile.clone();
                     Ok((
                         builder::memory::MemoryRuntime::from_config(&config)?,
@@ -402,7 +408,7 @@ mod tests {
             Some(2),
         )
         .with_memory(builder::memory::MemoryRuntime::from_config(&config).unwrap());
-        let mut task = start_memory_task(&agent, home.path(), &config);
+        let mut task = start_memory_task(&agent, home.path(), &config, Ok(None));
         assert_eq!(
             agent.profile.extra_body["chat_template_kwargs"]["enable_thinking"],
             true
@@ -595,7 +601,7 @@ mod tests {
         )
         .with_memory(builder::memory::MemoryRuntime::from_config(&config).unwrap());
 
-        let mut task = start_memory_task(&agent, home.path(), &config);
+        let mut task = start_memory_task(&agent, home.path(), &config, Ok(None));
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 let status = task.as_ref().and_then(MemoryTask::memory_status);
@@ -746,7 +752,7 @@ mod tests {
         )
         .with_memory(builder::memory::MemoryRuntime::from_config(&config).unwrap());
 
-        let mut task = start_memory_task(&agent, home.path(), &config);
+        let mut task = start_memory_task(&agent, home.path(), &config, Ok(None));
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if let Some(status) = task.as_ref().and_then(MemoryTask::memory_status)

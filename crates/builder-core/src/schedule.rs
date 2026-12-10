@@ -202,3 +202,263 @@ pub fn duration(text: &str) -> Result<i64> {
     ensure!(seconds > 0, "Duration must be positive");
     Ok(seconds)
 }
+
+/// The ways to say when a schedule runs, one field per `builder schedule add`
+/// flag. The command line, `/schedule` and the remote API all build their
+/// [`Cadence`] through [`parse_cadence`], so there is one grammar.
+#[derive(Debug, Clone, Copy)]
+pub struct CadenceInput<'a> {
+    /// `--every`: an exact fixed interval such as `5m`, `2h`, `1d`.
+    pub every: Option<&'a str>,
+    /// `--at`: a one-time RFC 3339 timestamp that includes its UTC offset.
+    pub at: Option<&'a str>,
+    /// `--in`: a one-time delay such as `20m`.
+    pub after: Option<&'a str>,
+    /// `--cron`: a five-field calendar expression, read in `timezone`.
+    pub cron: Option<&'a str>,
+    /// `--timezone`: an IANA zone, for `cron` only.
+    pub timezone: &'a str,
+}
+
+impl Default for CadenceInput<'_> {
+    fn default() -> Self {
+        Self {
+            every: None,
+            at: None,
+            after: None,
+            cron: None,
+            timezone: "UTC",
+        }
+    }
+}
+
+/// Build and validate the cadence `input` names, with `now` the clock a
+/// relative `--in` delay counts from. Exactly one of `every`, `at`, `after` and
+/// `cron` may be set: a schedule that asked for two would otherwise run on the
+/// one the parser happened to prefer.
+pub fn parse_cadence(input: &CadenceInput<'_>, now: i64) -> Result<Cadence> {
+    let named = [
+        ("--every", input.every),
+        ("--in", input.after),
+        ("--at", input.at),
+        ("--cron", input.cron),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| value.map(|_| flag))
+    .collect::<Vec<_>>();
+    ensure!(
+        named.len() <= 1,
+        "Choose one of --every, --in, --at or --cron, not {}",
+        named.join(" and ")
+    );
+    ensure!(
+        input.timezone == "UTC" || input.cron.is_some(),
+        "--timezone applies only to --cron; --at includes its own offset"
+    );
+    let cadence = if let Some(every) = input.every {
+        Cadence::Every {
+            seconds: duration(every)?,
+        }
+    } else if let Some(at) = input.at {
+        Cadence::At {
+            timestamp: DateTime::parse_from_rfc3339(at)
+                .context("Use a timestamp with an offset, for example 2026-10-01T09:00:00-05:00")?
+                .timestamp(),
+        }
+    } else if let Some(after) = input.after {
+        Cadence::At {
+            timestamp: now
+                .checked_add(duration(after)?)
+                .context("Schedule overflow")?,
+        }
+    } else {
+        Cadence::Cron {
+            expression: input
+                .cron
+                .context("Choose --every, --in, --at, or --cron")?
+                .to_owned(),
+            timezone: input.timezone.to_owned(),
+        }
+    };
+    cadence.validate()?;
+    Ok(cadence)
+}
+
+/// [`parse_cadence`] for a cadence written as one string, for clients that
+/// have no flags: `every 30m`, `in 20m`, `at 2026-10-01T09:00:00-05:00`, or
+/// `cron <five fields> [timezone]`. The keyword is required, so a bare `30m`
+/// or a bare cron expression is refused rather than guessed at.
+pub fn parse_cadence_text(text: &str, now: i64) -> Result<Cadence> {
+    let text = text.trim();
+    let (keyword, rest) = text
+        .split_once(char::is_whitespace)
+        .map(|(keyword, rest)| (keyword, rest.trim()))
+        .unwrap_or((text, ""));
+    let usage =
+        "Use `every 30m`, `in 20m`, `at <RFC 3339 timestamp>` or `cron <five fields> [timezone]`";
+    let input = match keyword {
+        "every" => CadenceInput {
+            every: Some(rest),
+            ..CadenceInput::default()
+        },
+        "in" => CadenceInput {
+            after: Some(rest),
+            ..CadenceInput::default()
+        },
+        "at" => CadenceInput {
+            at: Some(rest),
+            ..CadenceInput::default()
+        },
+        "cron" => {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            ensure!(
+                matches!(fields.len(), 5 | 6),
+                "Use a five-field cron expression, optionally followed by an IANA timezone"
+            );
+            // The expression is the first five fields, so re-slice `rest`
+            // rather than re-joining them (which would normalize its spacing).
+            let expression = if fields.len() == 5 {
+                rest
+            } else {
+                rest[..rest.len() - fields[5].len()].trim_end()
+            };
+            return parse_cadence(
+                &CadenceInput {
+                    cron: Some(expression),
+                    timezone: fields.get(5).copied().unwrap_or("UTC"),
+                    ..CadenceInput::default()
+                },
+                now,
+            );
+        }
+        _ => anyhow::bail!(usage),
+    };
+    ensure!(!rest.is_empty(), "{usage}");
+    parse_cadence(&input, now)
+}
+
+/// A UTC date as the schedule commands print it.
+pub fn format_timestamp(timestamp: i64) -> String {
+    DateTime::from_timestamp(timestamp, 0)
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+/// How a cadence reads to a person, in `builder schedule` and over the remote
+/// API alike.
+pub fn format_cadence(cadence: &Cadence) -> String {
+    match cadence {
+        Cadence::Every { seconds } => {
+            let interval = if seconds % 3600 == 0 {
+                format!("{}h", seconds / 3600)
+            } else if seconds % 60 == 0 {
+                format!("{}m", seconds / 60)
+            } else {
+                format!("{seconds}s")
+            };
+            format!("Every {interval}")
+        }
+        Cadence::At { timestamp } => format!("Once · {}", format_timestamp(*timestamp)),
+        Cadence::Cron {
+            expression,
+            timezone,
+        } => format!("{expression} · {timezone}"),
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn flags_and_text_build_the_same_cadence() {
+        let flag = parse_cadence(
+            &CadenceInput {
+                every: Some("90m"),
+                ..CadenceInput::default()
+            },
+            NOW,
+        )
+        .unwrap();
+        let text = parse_cadence_text("every 90m", NOW).unwrap();
+        assert_eq!(format_cadence(&flag), "Every 90m");
+        assert_eq!(format_cadence(&text), "Every 90m");
+        let Cadence::At { timestamp } = parse_cadence_text("in 20m", NOW).unwrap() else {
+            panic!("in is a one-time cadence");
+        };
+        assert_eq!(timestamp, NOW + 1200);
+        let cron = parse_cadence_text("cron 0 9 * * 1-5 America/Chicago", NOW).unwrap();
+        assert_eq!(format_cadence(&cron), "0 9 * * 1-5 · America/Chicago");
+        let cron = parse_cadence_text("cron  0 9 * * *", NOW).unwrap();
+        assert_eq!(format_cadence(&cron), "0 9 * * * · UTC");
+    }
+
+    #[test]
+    fn the_looser_forms_are_refused() {
+        for text in [
+            "30m",
+            "0 9 * * *",
+            "every",
+            "every 30",
+            "every 30 m",
+            "daily",
+            "cron 0 9 * *",
+            "cron 0 9 * * * UTC extra",
+            "at tomorrow",
+            "every 30s",
+            "cron 0 9 * * * Mars/Base",
+        ] {
+            assert!(parse_cadence_text(text, NOW).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn two_ways_to_say_when_are_refused_rather_than_one_picked() {
+        let error = parse_cadence(
+            &CadenceInput {
+                every: Some("5m"),
+                cron: Some("0 9 * * *"),
+                after: Some("20m"),
+                ..CadenceInput::default()
+            },
+            NOW,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Choose one of --every, --in, --at or --cron, not --every and --in and --cron"
+        );
+        let none = parse_cadence(&CadenceInput::default(), NOW).unwrap_err();
+        assert!(format!("{none:#}").contains("Choose --every"), "{none:#}");
+    }
+
+    #[test]
+    fn a_timezone_belongs_to_cron_only() {
+        let error = parse_cadence(
+            &CadenceInput {
+                every: Some("5m"),
+                timezone: "America/Chicago",
+                ..CadenceInput::default()
+            },
+            NOW,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("--timezone applies only to --cron"));
+    }
+
+    #[test]
+    fn formatting_matches_what_the_schedule_commands_print() {
+        assert_eq!(
+            format_cadence(&Cadence::Every { seconds: 7200 }),
+            "Every 2h"
+        );
+        assert_eq!(format_cadence(&Cadence::Every { seconds: 300 }), "Every 5m");
+        assert_eq!(format_cadence(&Cadence::Every { seconds: 90 }), "Every 90s");
+        assert_eq!(
+            format_cadence(&Cadence::At { timestamp: 0 }),
+            "Once · 1970-01-01 00:00:00 UTC"
+        );
+    }
+}

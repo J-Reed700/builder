@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        20
+        21
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1147,7 +1147,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
 }
 
 #[test]
@@ -1319,4 +1319,75 @@ fn a_subagent_spends_from_its_parents_ledger_and_survives_reopening() {
     assert!((store.session_spend(&parent).unwrap() - 3.0).abs() < 1e-12);
     assert!((store.session_spend(&child).unwrap() - 3.0).abs() < 1e-12);
     assert_eq!(store.session_costs(&parent).unwrap()[0].calls, 2);
+}
+
+#[test]
+fn turn_context_follows_its_turn_and_never_becomes_the_prompt() {
+    use builder_core::protocol::{Message, Role};
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("context", "local", home.path(), "system")
+        .unwrap();
+    assert_eq!(store.turn_context(&id).unwrap(), None);
+    store
+        .interrupt_turn_with_context(&id, Some("explain this"), Some("[Attached file: a.rs]"))
+        .unwrap();
+    assert_eq!(
+        store.turn_context(&id).unwrap().as_deref(),
+        Some("[Attached file: a.rs]")
+    );
+    // The saved message is the prompt alone, and so is what a rewind returns.
+    let messages = store.messages(&id).unwrap();
+    assert_eq!(messages.len(), 2, "the system message and the prompt");
+    assert_eq!(messages[1].content.as_deref(), Some("explain this"));
+    store
+        .append(&id, &Message::text(Role::Assistant, "an answer"))
+        .unwrap();
+    // The next turn has none of the previous turn's context.
+    store
+        .interrupt_turn(&id, Some("and another thing"))
+        .unwrap();
+    assert_eq!(store.turn_context(&id).unwrap(), None);
+    assert_eq!(store.rewind(&id).unwrap().0, "and another thing");
+    assert!(store.turn_context(&id).unwrap().is_some());
+    // Rewinding the turn the context belongs to takes it away; it survives a restart before that.
+    drop(store);
+    let mut store = Store::open(home.path()).unwrap();
+    assert!(store.turn_context(&id).unwrap().is_some());
+    assert_eq!(store.rewind(&id).unwrap().0, "explain this");
+    assert_eq!(store.turn_context(&id).unwrap(), None);
+    // A replacement turn is a new message and starts without it.
+    store.interrupt_turn(&id, Some("replacement")).unwrap();
+    assert_eq!(store.turn_context(&id).unwrap(), None);
+}
+
+#[test]
+fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
+    let home = tempfile::tempdir().unwrap();
+    drop(Store::open(home.path()).unwrap());
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    db.execute_batch(
+        "DROP TABLE turn_context; DROP TABLE schedule_requests; PRAGMA user_version=19;",
+    )
+    .unwrap();
+    drop(db);
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("keep me", "local", home.path(), "system")
+        .unwrap();
+    store
+        .interrupt_turn_with_context(&id, Some("prompt"), Some("context"))
+        .unwrap();
+    assert_eq!(store.turn_context(&id).unwrap().as_deref(), Some("context"));
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        21
+    );
+    db.query_row("SELECT COUNT(*) FROM schedule_requests", [], |r| {
+        r.get::<_, u32>(0)
+    })
+    .unwrap();
 }

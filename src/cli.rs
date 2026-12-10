@@ -117,6 +117,9 @@ pub enum Command {
     },
     /// Inspect, enable, update, or forget persistent memory.
     Memory {
+        /// Print JSON even on a terminal (output that is not a terminal is always JSON).
+        #[arg(long, global = true)]
+        json: bool,
         #[command(subcommand)]
         command: MemoryCommand,
     },
@@ -350,6 +353,38 @@ mod tests {
     }
 
     #[test]
+    fn memory_json_is_one_global_flag_accepted_before_or_after_any_subcommand() {
+        for argv in [
+            ["builder", "memory", "--json", "status"].as_slice(),
+            &["builder", "memory", "status", "--json"],
+            &["builder", "memory", "list", "--user", "--json"],
+            &["builder", "memory", "forget", "k", "--user", "--json"],
+            &["builder", "memory", "consolidate", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Some(Command::Memory { json, .. }) = cli.command else {
+                panic!("{argv:?}");
+            };
+            assert!(json, "{argv:?}");
+        }
+        let cli = Cli::try_parse_from(["builder", "memory", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Memory { json: false, .. })
+        ));
+        let cli =
+            Cli::try_parse_from(["builder", "memory", "remember", "k", "two", "words"]).unwrap();
+        let Some(Command::Memory {
+            command: MemoryCommand::Remember { text, .. },
+            ..
+        }) = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(text, ["two", "words"]);
+    }
+
+    #[test]
     fn only_a_conversation_is_interactive() {
         let interactive = |args: &[&str]| {
             let mut argv = vec!["builder"];
@@ -473,19 +508,38 @@ pub enum MemoryCommand {
         user: bool,
     },
     Search {
-        query: String,
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
     },
     /// Save an explicit user preference. Use the same key to revise it.
     Remember {
         key: String,
-        text: String,
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
     },
     /// Remove a memory from retrieval, retaining audit history.
     Forget {
         key: String,
+        /// The key names an `@user` preference, not a project note.
         #[arg(long)]
         user: bool,
     },
+    /// Keep a memory through consolidation and decay.
+    Pin {
+        key: String,
+        #[arg(long)]
+        user: bool,
+    },
+    /// Let a pinned memory be consolidated and decay again.
+    Unpin {
+        key: String,
+        #[arg(long)]
+        user: bool,
+    },
+    /// Merge near-duplicate project notes and prune stale ones; pins are kept.
+    Consolidate,
+    /// Open the interactive memory manager.
+    Browse,
     Task {
         session: String,
     },

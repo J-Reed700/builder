@@ -134,7 +134,8 @@ pub(crate) async fn run(
         reap_memory_task(&mut memory_task);
         let messages = store.messages(&agent.session)?;
         if memory_task.is_none() && compaction_task.is_none() && !pending(&messages) {
-            memory_task = start_memory_task(agent, &state.home, &state.config);
+            memory_task =
+                start_memory_task(agent, &state.home, &state.config, state.extraction_target());
         }
         let window = agent.effective_context().await;
         let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());
@@ -231,9 +232,10 @@ pub(crate) async fn run(
                     Err(error) => report(&error),
                 }
             }
-            "/memory" => {
+            command if command == "/memory" || command.starts_with("/memory ") => {
                 stop_memory_task(&mut memory_task).await;
-                handle_memory_command(agent, &mut state, plain).await;
+                let args = command.strip_prefix("/memory").unwrap_or("").trim();
+                handle_memory_command(args, agent, store, &mut state, plain).await;
             }
             "/settings" | "/pipeline" => {
                 stop_memory_task(&mut memory_task).await;
@@ -510,45 +512,95 @@ fn composer_status(
     )
 }
 
-async fn handle_memory_command(agent: &mut Agent<Endpoint>, state: &mut SessionState, plain: bool) {
-    let chosen = builder::input::memory::choose(&state.config.memory, plain);
-    match chosen {
-        Ok(None) => println!("Memory settings unchanged."),
-        Err(error) => report(&anyhow::anyhow!("{error}")),
-        Ok(Some(mode)) => {
-            let update = async {
-                // Set up on a copy, then save only if the settings the menu
-                // showed are still the ones on disk.
-                let shown = state.config.memory.clone();
-                let mut staged = state.config.clone();
-                match mode {
-                    builder::input::memory::Mode::Local => {
-                        commands::memory::setup_local_memory(&mut staged, &state.home).await?
-                    }
-                    builder::input::memory::Mode::Lexical => {
-                        staged.memory.enabled = true;
-                        staged.memory.embedding_backend = config::EmbeddingBackend::Lexical;
-                    }
-                    builder::input::memory::Mode::Disabled => staged.memory.enabled = false,
-                }
-                let memory = builder::memory::MemoryRuntime::from_config(&staged)?;
-                state.config.update(&state.config_home, None, |latest| {
-                    ensure!(
-                        latest.memory == shown,
-                        "Memory settings changed during setup; reopen /memory before saving"
-                    );
-                    latest.memory = staged.memory;
-                    Ok(())
-                })?;
-                agent.memory = memory;
-                println!("Memory settings saved and applied to this session.");
-                Ok::<_, anyhow::Error>(())
+async fn handle_memory_command(
+    args: &str,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+    plain: bool,
+) {
+    use builder::input::memory::{Choice, Setting};
+    use builder::memory::ops::StoreMemories;
+    if !args.is_empty() {
+        let result = match commands::memory::parse_repl(args) {
+            Ok((command, json)) => {
+                commands::memory::execute(&command, &agent.workspace, &state.config, store, plain)
+                    .await
+                    .and_then(|output| output.map_or(Ok(()), |output| output.print(json)))
             }
-            .await;
-            if let Err(error) = update {
-                report(&error);
+            Err(usage) => {
+                eprintln!("{}", usage.render());
+                return;
             }
+        };
+        if let Err(error) = result {
+            report(&error);
         }
+        return;
+    }
+    let counts = StoreMemories::new(store, &agent.workspace).counts().ok();
+    let setting =
+        match builder::input::memory::choose_with_counts(&state.config.memory, counts, plain) {
+            Ok(None) => return println!("Memory settings unchanged."),
+            Err(error) => return report(&anyhow::anyhow!("{error}")),
+            Ok(Some(Choice::Browse)) => {
+                let mut notes = StoreMemories::new(store, &agent.workspace);
+                if let Err(error) =
+                    builder::input::memory::manage(&mut notes, &state.config.memory, plain)
+                {
+                    report(&anyhow::anyhow!("{error}"));
+                }
+                return;
+            }
+            Ok(Some(Choice::Consolidate)) => {
+                let result = commands::memory::execute(
+                    &crate::cli::MemoryCommand::Consolidate,
+                    &agent.workspace,
+                    &state.config,
+                    store,
+                    plain,
+                )
+                .await
+                .and_then(|output| output.map_or(Ok(()), |output| output.print(false)));
+                if let Err(error) = result {
+                    report(&error);
+                }
+                return;
+            }
+            Ok(Some(Choice::Setting(setting))) => setting,
+        };
+    let update = async {
+        // Set up on a copy, then save only if the settings the menu
+        // showed are still the ones on disk.
+        let shown = state.config.memory.clone();
+        let mut staged = state.config.clone();
+        match setting {
+            Setting::Local => {
+                commands::memory::setup_local_memory(&mut staged, &state.home).await?
+            }
+            Setting::Lexical => {
+                staged.memory.enabled = true;
+                staged.memory.embedding_backend = config::EmbeddingBackend::Lexical;
+            }
+            Setting::Disabled => staged.memory.enabled = false,
+        }
+        let memory = builder::memory::MemoryRuntime::from_config(&staged)?;
+        let ((), warning) = state.config.update(&state.config_home, None, |latest| {
+            ensure!(
+                latest.memory == shown,
+                "Memory settings changed during setup; reopen /memory before saving"
+            );
+            latest.memory = staged.memory;
+            Ok(())
+        })?;
+        commands::config::report_unflushed(warning);
+        agent.memory = memory;
+        println!("Memory settings saved and applied to this session.");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = update {
+        report(&error);
     }
 }
 
@@ -566,6 +618,7 @@ async fn handle_settings_command(
         .clone();
     let config_home = state.config_home.clone();
     let profile_name = state.profile_name.clone();
+    let mut unflushed = None;
     let changed = builder::input::pipeline::edit(
         &agent.profile.pipeline,
         &state.profile_name,
@@ -585,9 +638,11 @@ async fn handle_settings_command(
                     profile.pipeline = settings.clone();
                     profile.validate()
                 })
+                .map(|((), warning)| unflushed = warning)
                 .map_err(|e| format!("Could not save: {e}"))
         },
     );
+    commands::config::report_unflushed(unflushed);
     match changed {
         Ok(Some(settings)) => {
             // Saved already: failing to apply them is reported as such.
@@ -628,6 +683,61 @@ fn report(error: &anyhow::Error) {
 mod tests {
     use super::*;
     use builder_core::config::Profile;
+
+    /// The names the REPL's dispatch `match` handles, read from its own source.
+    fn dispatched_commands() -> std::collections::BTreeSet<String> {
+        dispatched_in(include_str!("mod.rs"))
+    }
+
+    fn dispatched_in(source: &str) -> std::collections::BTreeSet<String> {
+        let start = source.find("match line {").expect("dispatch match");
+        let end = source[start..]
+            .find("is_unknown_command(line)")
+            .expect("end of dispatch")
+            + start;
+        let mut names = std::collections::BTreeSet::new();
+        for piece in source[start..end].split("\"/").skip(1) {
+            let name: String = piece.chars().take_while(char::is_ascii_lowercase).collect();
+            if !name.is_empty() {
+                names.insert(format!("/{name}"));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_command_the_repl_dispatches_is_in_the_command_table() {
+        use builder::command_table::{ALIASES, find};
+        let dispatched = dispatched_commands();
+        assert!(dispatched.contains("/memory"), "{dispatched:?}");
+        for name in &dispatched {
+            assert!(
+                find(name).is_some() || ALIASES.iter().any(|(alias, _)| alias == name),
+                "{name} is dispatched by the REPL but missing from the command table"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arm_missing_from_the_table_is_what_the_scan_would_report() {
+        let source = "match line {\n  \"/status\" => {}\n  \"/zzz-new\" | \"/zzz\" => {}\n}\nis_unknown_command(line)";
+        let dispatched = dispatched_in(source);
+        assert!(dispatched.contains("/zzz"), "{dispatched:?}");
+        assert!(builder::command_table::find("/zzz").is_none());
+        assert!(builder::command_table::find("/status").is_some());
+    }
+
+    #[test]
+    fn every_command_in_the_table_is_dispatched_by_the_repl() {
+        let dispatched = dispatched_commands();
+        for command in builder::command_table::COMMANDS {
+            assert!(
+                dispatched.contains(command.name),
+                "{} is in the command table but the REPL does not dispatch it",
+                command.name
+            );
+        }
+    }
 
     #[tokio::test]
     async fn settings_sync_keeps_applying_the_servers_context_window() {
