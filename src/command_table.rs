@@ -88,7 +88,7 @@ pub const COMMANDS: &[Command] = &[
         Session,
         "Keyboard shortcuts and commands",
         "/help",
-        true,
+        false,
     ),
     row(
         "/status",
