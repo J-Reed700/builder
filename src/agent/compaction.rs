@@ -72,11 +72,16 @@ struct ReadObservation {
 ///    head and tail, except a read that is the cover of a collapsed one:
 ///    folding it too would leave the prompt with no copy of the lines at all.
 ///
-/// System prompts, user messages and pins, and every result whose stored
-/// outcome is `Failed`, `Denied` or `Uncertain` are never touched. Protection
-/// follows that stored outcome and never the result's text, so a file that
-/// happens to quote an error message is compacted like any other. Each tombstone and fold says where the original is only when
-/// `tool_seqs` knows its message.
+/// System prompts, user messages and pins are never touched, and neither is a
+/// result unless its stored outcome is `Succeeded` or `Changed`: a `Failed`,
+/// `Denied` or `Uncertain` result must stay readable, and so must one with no
+/// recorded outcome (an old journal, a cancelled request), which nothing says
+/// is safe to lose. Protection follows that stored outcome and never the
+/// result's text, so a file that happens to quote an error message is
+/// compacted like any other.
+///
+/// Each tombstone and fold says where the original is only when `tool_seqs`
+/// knows its message.
 #[cfg(test)]
 pub fn micro_compact_messages(
     messages: &[Message],
@@ -146,7 +151,7 @@ pub fn micro_compact_messages_with_seqs(
             continue;
         };
         let call_id = msg.tool_call_id.as_deref();
-        if call_id.is_some_and(|id| is_protected_outcome(outcomes.get(id))) {
+        if !ResultKind::is_compactable(call_id.and_then(|id| outcomes.get(id))) {
             continue;
         }
         let seq = call_id.and_then(|id| tool_seqs.get(id).copied());
@@ -193,7 +198,7 @@ fn collect_read_and_mutation_events(
         let Some(call) = msg.tool_call_id.as_deref().and_then(|id| calls.get(id)) else {
             continue;
         };
-        if is_protected_outcome(outcomes.get(&call.id)) {
+        if !ResultKind::is_compactable(outcomes.get(&call.id)) {
             continue;
         }
         let Ok(action) = Action::from_call(call) else {
@@ -270,13 +275,40 @@ fn assign_assistant_rounds(messages: &[Message]) -> (Vec<usize>, usize) {
     (round_of, current)
 }
 
-/// Whether a result's stored outcome keeps it verbatim: a failure, a denial
-/// or an uncertain outcome is what the model must still be able to read.
-fn is_protected_outcome(outcome: Option<&ToolOutcome>) -> bool {
-    matches!(
-        outcome,
-        Some(ToolOutcome::Failed | ToolOutcome::Denied | ToolOutcome::Uncertain)
-    )
+/// What a tool result's stored outcome says about it, the one thing every
+/// rule in this file that treats a result differently goes by (never its
+/// text: a file that quotes an error message is just a file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    /// It ran and returned its result, or changed a file.
+    Normal,
+    /// It was denied or its outcome is uncertain: a constraint on what the
+    /// model may do next.
+    Constraint,
+    /// It failed.
+    Failed,
+    /// Nothing says what happened: rows from before outcomes were stored, a
+    /// request cancelled before it ran, a result stored without an outcome.
+    Unrecorded,
+}
+
+impl ResultKind {
+    fn of(outcome: Option<&ToolOutcome>) -> Self {
+        match outcome {
+            Some(ToolOutcome::Succeeded | ToolOutcome::Changed) => Self::Normal,
+            Some(ToolOutcome::Denied | ToolOutcome::Uncertain) => Self::Constraint,
+            Some(ToolOutcome::Failed) => Self::Failed,
+            Some(ToolOutcome::Unknown) | None => Self::Unrecorded,
+        }
+    }
+
+    /// Whether the result may be shortened. Only one known to be ordinary may:
+    /// what failed, was denied or is uncertain must stay readable, and so must
+    /// anything whose outcome is not recorded, since nothing says it is safe to
+    /// lose.
+    fn is_compactable(outcome: Option<&ToolOutcome>) -> bool {
+        Self::of(outcome) == Self::Normal
+    }
 }
 
 fn normalize_tool_path(path: &str) -> String {
@@ -381,7 +413,7 @@ fn handoff_limit(older_tokens: usize, context_tokens: usize) -> usize {
 /// Deterministic read evidence survives even when a model omits it from its
 /// handoff. Rebuild from unretracted originals on every checkpoint, including
 /// legacy sessions whose read results had no metadata header.
-fn read_inventory(history: &[Message]) -> String {
+fn read_inventory(history: &[Message], outcomes: &HashMap<String, ToolOutcome>) -> String {
     let calls: std::collections::HashMap<_, _> = history
         .iter()
         .flat_map(|m| &m.tool_calls)
@@ -401,7 +433,13 @@ fn read_inventory(history: &[Message]) -> String {
         let Some(result) = message.content.as_deref() else {
             continue;
         };
-        if result.starts_with("ERROR:") || result.starts_with("DENIED:") {
+        let kind = ResultKind::of(
+            message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| outcomes.get(id)),
+        );
+        if matches!(kind, ResultKind::Failed | ResultKind::Constraint) {
             continue;
         }
         let Some((first, last)) = parse_returned_line_range(result) else {
@@ -707,9 +745,14 @@ fn find_tail_boundary(
     boundary
 }
 
-/// Preserve system messages and safety-critical execution constraints (`DENIED:`
-/// or `"Execution uncertain"`) verbatim outside the lossy handoff.
-fn collect_preserved_systems(original: &[Message], older: &[Message]) -> Result<Vec<Message>> {
+/// Preserve system messages and safety-critical execution constraints (results
+/// whose stored outcome is `Denied` or `Uncertain`) verbatim outside the lossy
+/// handoff.
+fn collect_preserved_systems(
+    original: &[Message],
+    older: &[Message],
+    outcomes: &HashMap<String, ToolOutcome>,
+) -> Result<Vec<Message>> {
     let mut systems: Vec<_> = original
         .iter()
         .filter(|m| m.role == Role::System)
@@ -717,10 +760,12 @@ fn collect_preserved_systems(original: &[Message], older: &[Message]) -> Result<
         .collect();
     for message in older {
         if message.role == Role::Tool
-            && message
-                .content
-                .as_deref()
-                .is_some_and(|s| s.starts_with("DENIED:") || s.contains("Execution uncertain"))
+            && ResultKind::of(
+                message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| outcomes.get(id)),
+            ) == ResultKind::Constraint
         {
             let call = original
                 .iter()
@@ -967,7 +1012,8 @@ impl<P: Provider> Agent<P> {
         // The output a request may reserve in this window, not the configured
         // one: the server's window can be the smaller.
         let max_output_tokens = self.fitted_output(context_tokens);
-        let systems = collect_preserved_systems(&original, &older)?;
+        let outcomes = store.tool_outcomes(&self.session)?;
+        let systems = collect_preserved_systems(&original, &older, &outcomes)?;
         // Generation includes hidden reasoning on some providers. Give that
         // generation room without forcing every stored handoff into the same
         // fixed cap. The final projection must still shrink below `before`.
@@ -978,10 +1024,9 @@ impl<P: Provider> Agent<P> {
         // Conservative estimator charges roughly one token per two UTF-8 bytes.
         let summary_byte_limit = summary_limit.saturating_mul(2).saturating_sub(128);
         let history = store.history_messages(&self.session)?;
-        let outcomes = store.tool_outcomes(&self.session)?;
         let inventory = format!(
             "{}{}",
-            read_inventory(&history),
+            read_inventory(&history, &outcomes),
             edit_inventory(&history, &outcomes)
         );
         let tail_users = collect_tail_users(&original, latest_user, boundary);
@@ -1476,13 +1521,22 @@ mod tests {
             .unwrap()
     }
 
-    /// The stored outcomes the journal would hold: every edit changed its file.
-    fn changed(messages: &[builder_core::protocol::Message]) -> HashMap<String, ToolOutcome> {
+    /// The stored outcomes the journal would hold: every edit changed its
+    /// file and every other call succeeded.
+    fn stored_outcomes(
+        messages: &[builder_core::protocol::Message],
+    ) -> HashMap<String, ToolOutcome> {
         messages
             .iter()
             .flat_map(|m| &m.tool_calls)
-            .filter(|call| call.function.name == "edit_file")
-            .map(|call| (call.id.clone(), ToolOutcome::Changed))
+            .map(|call| {
+                let outcome = if call.function.name == "edit_file" {
+                    ToolOutcome::Changed
+                } else {
+                    ToolOutcome::Succeeded
+                };
+                (call.id.clone(), outcome)
+            })
             .collect()
     }
 
@@ -1542,7 +1596,8 @@ mod tests {
             json!({"path": "src/d.rs"}),
             numbered_range("src/d.rs", 1, 60),
         );
-        let (out, stats) = micro_compact_messages(&messages, &changed(&messages), 1, usize::MAX);
+        let (out, stats) =
+            micro_compact_messages(&messages, &stored_outcomes(&messages), 1, usize::MAX);
         assert!(
             !is_tombstone(result(&out, "full")),
             "the cut-off read kept lines 21-60 alive"
@@ -1604,7 +1659,8 @@ mod tests {
             "Wrote 4000 bytes to src/e.rs.".into(),
         );
         // Four rounds stay verbatim: `recent`, `recent_edit` and two more.
-        let (out, stats) = micro_compact_messages(&messages, &changed(&messages), 2, usize::MAX);
+        let (out, stats) =
+            micro_compact_messages(&messages, &stored_outcomes(&messages), 2, usize::MAX);
         assert!(is_tombstone(result(&out, "before")), "older than the edit");
         assert!(!is_tombstone(result(&out, "after")), "read after the edit");
         assert!(
@@ -1613,7 +1669,8 @@ mod tests {
         );
         assert_eq!(stats.superseded_reads, 1);
         // The same history with a wider window protects the first read too.
-        let (kept, stats) = micro_compact_messages(&messages, &changed(&messages), 6, usize::MAX);
+        let (kept, stats) =
+            micro_compact_messages(&messages, &stored_outcomes(&messages), 6, usize::MAX);
         assert!(!is_tombstone(result(&kept, "before")));
         assert!(!stats.changed());
     }
@@ -1645,12 +1702,18 @@ mod tests {
             "ok".into(),
         );
         // The stored outcome says nothing changed, whatever the text says.
-        let outcomes = HashMap::from([("noop".to_owned(), ToolOutcome::Succeeded)]);
+        let outcomes = HashMap::from([
+            ("read".to_owned(), ToolOutcome::Succeeded),
+            ("noop".to_owned(), ToolOutcome::Succeeded),
+        ]);
         let (out, stats) = micro_compact_messages(&messages, &outcomes, 1, usize::MAX);
         assert!(!is_tombstone(result(&out, "read")));
         assert!(!stats.changed());
         // The same history with the edit recorded as a change collapses it.
-        let outcomes = HashMap::from([("noop".to_owned(), ToolOutcome::Changed)]);
+        let outcomes = HashMap::from([
+            ("read".to_owned(), ToolOutcome::Succeeded),
+            ("noop".to_owned(), ToolOutcome::Changed),
+        ]);
         let (out, _) = micro_compact_messages(&messages, &outcomes, 1, usize::MAX);
         assert!(is_tombstone(result(&out, "read")));
     }
@@ -1689,7 +1752,7 @@ mod tests {
             json!({"command": "true"}),
             "ok".into(),
         );
-        let (out, stats) = micro_compact_messages(&messages, &HashMap::new(), 1, 1024);
+        let (out, stats) = micro_compact_messages(&messages, &stored_outcomes(&messages), 1, 1024);
         assert!(is_tombstone(result(&out, "old")));
         assert_eq!(result(&out, "cover"), numbered_range("src/a.rs", 1, 60));
         assert!(result(&out, "alone").contains("[... folded"));
@@ -1701,7 +1764,8 @@ mod tests {
         use super::micro_compact_messages;
         use serde_json::json;
         let mut quoting = numbered_range("src/quote.rs", 1, 60);
-        quoting.push_str("    9|// Execution uncertain\n[... folded \n");
+        quoting.push_str("    9|// Execution uncertain\n");
+        let quoted_len = quoting.len();
         let mut messages = Vec::new();
         // A file that quotes the runtime's own phrases is still just a file.
         round(
@@ -1712,8 +1776,16 @@ mod tests {
             quoting,
         );
         // A result whose outcome is a failure, a denial or an uncertain one is
-        // kept, whatever it says.
-        for id in ["failed", "denied", "uncertain", "fine"] {
+        // kept, whatever it says. So is one with no outcome that says it was
+        // ordinary: an old journal's row, or a request that was cancelled.
+        for id in [
+            "failed",
+            "denied",
+            "uncertain",
+            "unknown",
+            "unrecorded",
+            "fine",
+        ] {
             round(
                 &mut messages,
                 id,
@@ -1730,18 +1802,95 @@ mod tests {
             "ok".into(),
         );
         let outcomes = HashMap::from([
+            ("quote".to_owned(), ToolOutcome::Succeeded),
             ("failed".to_owned(), ToolOutcome::Failed),
             ("denied".to_owned(), ToolOutcome::Denied),
             ("uncertain".to_owned(), ToolOutcome::Uncertain),
+            ("unknown".to_owned(), ToolOutcome::Unknown),
             ("fine".to_owned(), ToolOutcome::Succeeded),
         ]);
         let (out, stats) = micro_compact_messages(&messages, &outcomes, 1, 1024);
-        assert!(result(&out, "quote").contains("[... folded"), "compacted");
-        for id in ["failed", "denied", "uncertain"] {
+        assert!(result(&out, "quote").len() < quoted_len, "compacted");
+        for id in ["failed", "denied", "uncertain", "unknown", "unrecorded"] {
             assert_eq!(result(&out, id).len(), 4096, "{id} is verbatim");
         }
         assert!(result(&out, "fine").contains("[... folded"));
         assert_eq!(stats.folded_outputs, 2);
+    }
+
+    #[test]
+    fn a_checkpoint_preserves_the_constraints_the_outcome_names_and_never_those_the_text_quotes() {
+        use serde_json::json;
+        let mut messages = Vec::new();
+        round(
+            &mut messages,
+            "quotes",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            "    9|// Execution uncertain\n   10|// DENIED: not this\n".into(),
+        );
+        round(
+            &mut messages,
+            "refused",
+            "shell",
+            json!({"command": "rm"}),
+            "no".into(),
+        );
+        round(
+            &mut messages,
+            "unsure",
+            "shell",
+            json!({"command": "make"}),
+            "no".into(),
+        );
+        let outcomes = HashMap::from([
+            ("quotes".to_owned(), ToolOutcome::Succeeded),
+            ("refused".to_owned(), ToolOutcome::Denied),
+            ("unsure".to_owned(), ToolOutcome::Uncertain),
+        ]);
+
+        let systems = super::collect_preserved_systems(&messages, &messages, &outcomes).unwrap();
+
+        let kept: Vec<_> = systems
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(
+            kept.iter().all(|text| !text.contains("src/a.rs")),
+            "{kept:?}"
+        );
+        assert!(kept.iter().any(|text| text.contains("rm")));
+        assert!(kept.iter().any(|text| text.contains("make")));
+    }
+
+    #[test]
+    fn the_read_inventory_skips_failed_reads_by_outcome_and_keeps_those_of_old_journals() {
+        use serde_json::json;
+        let mut messages = Vec::new();
+        round(
+            &mut messages,
+            "old",
+            "read_file",
+            json!({"path": "src/old.rs"}),
+            numbered_range("src/old.rs", 1, 3),
+        );
+        round(
+            &mut messages,
+            "bad",
+            "read_file",
+            json!({"path": "src/bad.rs"}),
+            numbered_range("src/bad.rs", 1, 3),
+        );
+        let outcomes = HashMap::from([("bad".to_owned(), ToolOutcome::Failed)]);
+
+        let inventory = super::read_inventory(&messages, &outcomes);
+
+        assert!(
+            inventory.contains("src/old.rs"),
+            "no outcome recorded: {inventory}"
+        );
+        assert!(!inventory.contains("src/bad.rs"), "{inventory}");
     }
 
     #[test]
@@ -1760,7 +1909,7 @@ mod tests {
         }
         // Every read is covered by a later one, but with a window of three
         // rounds none of them is old enough to change.
-        let (out, stats) = micro_compact_messages(&messages, &changed(&messages), 3, 100);
+        let (out, stats) = micro_compact_messages(&messages, &stored_outcomes(&messages), 3, 100);
         assert_eq!(out, messages);
         assert!(!stats.changed());
     }
@@ -1799,8 +1948,13 @@ mod tests {
             "ok".into(),
         );
         let seqs = std::collections::HashMap::from([("old".into(), 7), ("log".into(), 9)]);
-        let (offered, _) =
-            micro_compact_messages_with_seqs(&messages, &seqs, &HashMap::new(), 1, 1024);
+        let (offered, _) = micro_compact_messages_with_seqs(
+            &messages,
+            &seqs,
+            &stored_outcomes(&messages),
+            1,
+            1024,
+        );
         let call = |seq: i64| {
             format!(
                 "research tool with request {{\"operation\":\"history_read\",\"seq\":{seq},\"offset\":0}}"
@@ -1817,8 +1971,13 @@ mod tests {
             result(&offered, "log")
         );
 
-        let (silent, stats) =
-            micro_compact_messages_with_seqs(&messages, &HashMap::new(), &HashMap::new(), 1, 1024);
+        let (silent, stats) = micro_compact_messages_with_seqs(
+            &messages,
+            &HashMap::new(),
+            &stored_outcomes(&messages),
+            1,
+            1024,
+        );
         assert!(stats.changed());
         for id in ["old", "log"] {
             let text = result(&silent, id);
@@ -1869,7 +2028,9 @@ mod tests {
             )
             .unwrap();
         store.claim_tool(&session, "s1").unwrap();
-        store.complete_tool(&session, "s1", &bulky_aged).unwrap();
+        store
+            .complete_tool_with_outcome(&session, "s1", &bulky_aged, ToolOutcome::Succeeded)
+            .unwrap();
 
         // Round 2 (aged): denied tool output (> 2 KiB) -> MUST stay verbatim for safety!
         store
@@ -1893,7 +2054,9 @@ mod tests {
                 )
                 .unwrap();
             store.claim_tool(&session, &id).unwrap();
-            store.complete_tool(&session, &id, &bulky_recent).unwrap();
+            store
+                .complete_tool_with_outcome(&session, &id, &bulky_recent, ToolOutcome::Succeeded)
+                .unwrap();
         }
 
         let messages = store.messages(&session).unwrap();

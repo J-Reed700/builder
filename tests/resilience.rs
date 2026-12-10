@@ -3099,7 +3099,9 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
     store.append(&session, &tool_message()).unwrap();
     store.claim_tool(&session, "write_1").unwrap();
     let denied = "DENIED: The user did not authorize this tool. Do not repeat it.";
-    store.complete_tool(&session, "write_1", denied).unwrap();
+    store
+        .complete_tool_with_outcome(&session, "write_1", denied, ToolOutcome::Denied)
+        .unwrap();
     store
         .append(
             &session,
