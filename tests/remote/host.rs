@@ -11,6 +11,7 @@ use builder::{
 };
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, Profile},
