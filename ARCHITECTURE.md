@@ -69,7 +69,10 @@ builder-embedding           optional local embedding model runtime
 builder-tools               typed actions, schemas, display metadata, safe execution,
                             secret redaction (redact.rs), optional Linux bwrap sandbox (sandbox.rs),
                             Pre/PostToolUse hooks (hooks.rs), persistent LSP pool (semantic.rs),
-                            apply_patch, spill-to-disk, and background shell daemons
+                            apply_patch, spill-to-disk, and background shell daemons;
+                            workspace.rs keeps the Workspace type, the permission gate and the hook entry points,
+                            with workspace/read.rs (reading, search), edit.rs (the atomic backed-up write),
+                            paths.rs (path resolution), shell.rs, bg_shell.rs, patch.rs, backups.rs, spill.rs
 builder-remote-protocol     transport-neutral relay messages
 builder-gateway             router facade, pairing, host connection, request proxy,
                             trusted-proxy security policy, credential persistence
