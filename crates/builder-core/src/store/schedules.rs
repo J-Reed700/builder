@@ -1,5 +1,7 @@
 use super::{Store, private_lock_options};
-use crate::domain::schedule::{Definition, Run, RunStatus, Schedule};
+use crate::domain::schedule::{
+    Definition, RequestedSchedule, Run, RunStatus, Schedule, ScheduleRepository,
+};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use rusqlite::{OptionalExtension, params};
@@ -42,18 +44,6 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
-/// What [`Store::schedule_create_once`] did.
-#[derive(Debug)]
-pub enum RequestedSchedule {
-    Created(Schedule),
-    /// The request had been made before; this is the schedule it created.
-    Existing(Schedule),
-    /// The workspace already holds this many schedules.
-    AtLimit(usize),
-    /// All workspaces together already hold this many schedules.
-    AtTotalLimit(usize),
-}
-
 /// Exclusive process lifetime ownership, released when the guard drops and
 /// closes the file. Never unlink this file: doing so would allow a second owner
 /// to lock a new inode while the first is still running.
@@ -68,6 +58,7 @@ impl Store {
             .context("A Builder scheduler is already running for this home")?;
         Ok(SchedulerGuard { _file: file })
     }
+
     pub fn scheduler_running(&self) -> Result<bool> {
         let file = private_lock_options().open(self.home.join("scheduler.lock"))?;
         match file.try_lock_exclusive() {
@@ -76,7 +67,12 @@ impl Store {
             Err(error) => Err(error.into()),
         }
     }
-    pub fn schedule_create(&mut self, definition: &Definition, now: i64) -> Result<Schedule> {
+}
+
+impl ScheduleRepository for Store {
+    type Owner = SchedulerGuard;
+
+    fn schedule_create(&mut self, definition: &Definition, now: i64) -> Result<Schedule> {
         definition.validate()?;
         let next = definition.cadence.first(now)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -86,15 +82,8 @@ impl Store {
         )?;
         self.schedule_get(&id)
     }
-    /// Create a schedule for a client that may repeat the request, such as
-    /// one behind a gateway that never replays a write and so cannot know
-    /// whether a lost reply meant success. `request_id` is remembered durably
-    /// with the schedule it made: asking again returns that schedule and
-    /// creates nothing, even after a restart and even if the schedule has
-    /// since been paused or deleted. A workspace that already has
-    /// `max_per_workspace` schedules (deleted ones excluded) gets no more, and
-    /// neither does a store that already holds `max_total` in all.
-    pub fn schedule_create_once(
+
+    fn schedule_create_once(
         &mut self,
         definition: &Definition,
         now: i64,
@@ -145,13 +134,15 @@ impl Store {
         tx.commit()?;
         Ok(RequestedSchedule::Created(self.schedule_get(&id)?))
     }
-    pub fn schedules(&self) -> Result<Vec<Schedule>> {
+
+    fn schedules(&self) -> Result<Vec<Schedule>> {
         let mut stmt = self.conn.prepare("SELECT id,definition,state,next_due FROM schedules WHERE state!='deleted' ORDER BY next_due,id")?;
         Ok(stmt
             .query_map([], schedule_row)?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub fn schedule_get(&self, id: &str) -> Result<Schedule> {
+
+    fn schedule_get(&self, id: &str) -> Result<Schedule> {
         self.conn
             .query_row(
                 "SELECT id,definition,state,next_due FROM schedules WHERE id=?1",
@@ -160,7 +151,8 @@ impl Store {
             )
             .context("Schedule not found")
     }
-    pub fn schedule_resolve(&self, prefix: &str) -> Result<Schedule> {
+
+    fn schedule_resolve(&self, prefix: &str) -> Result<Schedule> {
         ensure!(!prefix.is_empty(), "Schedule ID is required");
         let mut stmt = self.conn.prepare(
             "SELECT id,definition,state,next_due FROM schedules WHERE substr(id,1,length(?1))=?1",
@@ -175,8 +167,8 @@ impl Store {
         );
         Ok(rows.into_iter().next().unwrap())
     }
-    /// Pause/delete cancel queued work, but never misrepresent an active run as stopped.
-    pub fn schedule_pause(&mut self, id: &str, delete: bool, now: i64) -> Result<()> {
+
+    fn schedule_pause(&mut self, id: &str, delete: bool, now: i64) -> Result<()> {
         let tx = self.journal_transaction()?;
         ensure!(
             tx.execute(
@@ -189,19 +181,21 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn schedule_resume(&mut self, id: &str, now: i64) -> Result<()> {
+
+    fn schedule_resume(&mut self, id: &str, now: i64) -> Result<()> {
         let schedule = self.schedule_get(id)?;
         let next = schedule.definition.cadence.first(now)?;
         ensure!(self.conn.execute("UPDATE schedules SET state='active',next_due=?2 WHERE id=?1 AND state!='deleted' AND NOT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND status IN ('queued','running'))", params![id,next])? == 1, "Cannot resume a deleted schedule or one with pending work");
         Ok(())
     }
-    pub fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String> {
+
+    fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String> {
         let run = uuid::Uuid::new_v4().to_string();
         ensure!(self.conn.execute("INSERT INTO schedule_runs(id,schedule_id,occurrence,manual,status) SELECT ?2,id,?3,1,'queued' FROM schedules WHERE id=?1 AND state!='deleted'", params![id,run,now]).context("This schedule already has pending work")? == 1, "Schedule not found or deleted");
         Ok(run)
     }
-    /// Caller owns the daemon lock. Claim and cadence advancement are atomic.
-    pub fn schedule_claim(
+
+    fn schedule_claim(
         &mut self,
         _owner: &SchedulerGuard,
         now: i64,
@@ -258,11 +252,13 @@ impl Store {
         tx.commit()?;
         Ok(Some((schedule, run)))
     }
-    pub fn schedule_attach_session(&self, run: &str, session: &str) -> Result<()> {
+
+    fn schedule_attach_session(&self, run: &str, session: &str) -> Result<()> {
         ensure!(self.conn.execute("UPDATE schedule_runs SET session_id=?2 WHERE id=?1 AND status='running' AND session_id IS NULL", params![run,session])? == 1, "Run is not awaiting a session");
         Ok(())
     }
-    pub fn schedule_finish(
+
+    fn schedule_finish(
         &mut self,
         run: &str,
         status: RunStatus,
@@ -315,8 +311,8 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    /// Only the new exclusive runner can recover abandoned claims. No replay.
-    pub fn schedule_recover(&mut self, _owner: &SchedulerGuard, now: i64) -> Result<usize> {
+
+    fn schedule_recover(&mut self, _owner: &SchedulerGuard, now: i64) -> Result<usize> {
         let tx = self.journal_transaction()?;
         tx.execute("UPDATE attempts SET status='failed',detail='Scheduled runner interrupted' WHERE status='running' AND session_id IN (SELECT session_id FROM schedule_runs WHERE status='running')", [])?;
         tx.execute("UPDATE schedules SET state='paused' WHERE state!='deleted' AND id IN (SELECT schedule_id FROM schedule_runs WHERE status='running')", [])?;
@@ -324,12 +320,14 @@ impl Store {
         tx.commit()?;
         Ok(count)
     }
-    pub fn schedule_run(&self, id: &str) -> Result<Run> {
+
+    fn schedule_run(&self, id: &str) -> Result<Run> {
         self.conn
             .query_row("SELECT * FROM schedule_runs WHERE id=?1", [id], run_row)
             .context("Scheduled run not found")
     }
-    pub fn schedule_runs(&self, id: &str, limit: usize) -> Result<Vec<Run>> {
+
+    fn schedule_runs(&self, id: &str, limit: usize) -> Result<Vec<Run>> {
         let mut stmt = self.conn.prepare("SELECT * FROM schedule_runs WHERE schedule_id=?1 ORDER BY occurrence DESC,rowid DESC LIMIT ?2")?;
         Ok(stmt
             .query_map(params![id, limit.min(100)], run_row)?

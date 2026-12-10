@@ -23,9 +23,10 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
 pub use crate::domain::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
+pub use crate::domain::schedule::RequestedSchedule;
 pub use crate::domain::session::{Session, TurnFileCheckpointInput};
 pub use crate::domain::usage::{ModelUsage, UsageSample};
-pub use schedules::{RequestedSchedule, SchedulerGuard};
+pub use schedules::SchedulerGuard;
 
 pub const INTERRUPTED_SIDE_EFFECT_FREE: &str = "ERROR: Interrupted before this result was saved. The call has no side effects; repeat it if the result is still needed.";
 pub struct Store {

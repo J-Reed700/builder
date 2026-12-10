@@ -1,6 +1,7 @@
 //! Shared command surface for shell and interactive clients.
 use crate::ui::{self, panel};
 use anyhow::{Context, Result, ensure};
+use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::{
     config::Config,
     domain::schedule::{
