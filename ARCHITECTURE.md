@@ -829,7 +829,7 @@ checks what it resolved with `Config::check_run` (through `startup::open_stack`
 or `startup::start_profile`): referenced profiles exist, `routing.small`
 resolves, and `Profile::max_cost_usd` has a price for the running model and its
 per-model settings (`Profile::check_cost_cap`); `config validate` and `doctor`
-call `check_run` too. `startup::system_prompt` is the one place a session's system prompt is built,
+call `check_run` too. The remote handlers that read a chat's profile (routing, models, overrides, escalation, schedules and diagnostics) take the same steps through one function, `remote::session::Admitted::open`: the config, the folder's trust gate, then the profile with the chat's overrides and the host's flags, reporting which step stopped; a route that refuses on `check_run` asks `Admitted::check_run`. `startup::system_prompt` is the one place a session's system prompt is built,
 including a trusted project's `system_prompt`; a session stores it and a
 subagent has its own. `PermissionsConfig` (allow, deny and ask lists) and
 `SandboxConfig` are data with validation; the sandbox table is read by
