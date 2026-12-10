@@ -27,7 +27,6 @@ fn failed(name: &str, error: &anyhow::Error) -> Check {
         name: name.into(),
         status: CheckStatus::Fail,
         detail: format!("{error:#}"),
-        terminal: String::new(),
     }
 }
 
@@ -75,6 +74,7 @@ async fn checks(shared: &Shared) -> Vec<Check> {
         config_home: &options.config_home,
     })
     .await
+    .checks
     .into_iter()
     // The base URL can carry credentials and the host's storage path is the
     // host's business: the browser gets the checks' safe `detail` only.
