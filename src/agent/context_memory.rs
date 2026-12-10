@@ -182,7 +182,6 @@ impl<P: Provider> Agent<P> {
                 "A user message cannot fit the bounded memory extractor; original context is intact"
             );
             let request = request_for(&batch);
-            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
             let mut tally = cost::Tally::default();
             let reply = self

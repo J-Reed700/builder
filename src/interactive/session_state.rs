@@ -109,8 +109,7 @@ pub(super) struct Derived {
 }
 
 impl Derived {
-    /// What a session may start on: references resolve and a cost cap has a
-    /// price ([`Config::check_run`]).
+    /// What a session may start on: references resolve ([`Config::check_run`]).
     pub(super) fn check_run(&self) -> Result<()> {
         self.stack.config().check_run(&self.name, &self.profile)
     }

@@ -31,10 +31,10 @@ impl Group {
 /// [`FieldSpec`] declares one, so a new key has to be placed deliberately.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
-    /// Where requests go, whose credentials they carry, or what the host's
-    /// owner capped: the endpoint and wire protocol, the credential variable,
-    /// custom headers and body fields, transport and certificate settings,
-    /// routing to other profiles, and the spend cap. Applied to another
+    /// Where requests go or whose credentials they carry: the endpoint and
+    /// wire protocol, the credential variable, custom headers and body
+    /// fields, transport and certificate settings, and routing to other
+    /// profiles. Applied to another
     /// profile it would send that profile's requests to the wrong server with
     /// the wrong credentials. A remote client never sets these.
     Destination,
@@ -254,9 +254,6 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
     opt_field_spec!("reasoning_effort", Model, Scalar, "Reasoning effort: none, minimal, low, medium, high, xhigh or max (or unset for the model's default); /effort shows what a level sends", reasoning_effort,
         parse: parse_reasoning_effort, format: ReasoningEffort::to_string, clears: is_unset_or_auto,
         read: |p| p.reasoning_effort, write: |p, v| p.reasoning_effort = v),
-    opt_field_spec!("max_cost_usd", Destination, Scalar, "Spend cap in USD for the session (> 0; needs pricing; or unset)", max_cost_usd,
-        parse: parse_finite_f64, format: ToString::to_string, clears: is_unset_or_none,
-        read: |p| p.max_cost_usd, write: |p, v| p.max_cost_usd = v),
     opt_field_spec!("api_key_env", Destination, Scalar, "Environment variable that holds the API key (or unset)", api_key_env,
         parse: parse_env_var_name, format: Clone::clone, clears: is_unset_or_none,
         read: |p| p.api_key_env.clone(), write: |p, v| {

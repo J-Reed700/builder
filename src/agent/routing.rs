@@ -342,8 +342,7 @@ impl MacroPhaseRouter {
     }
 
     /// Never propose a move that `admission` refuses: a target the session
-    /// would refuse to start on (a project's cost cap with no price for the
-    /// target's model, a reference that does not resolve) is skipped, so the
+    /// would refuse to start on (a reference that does not resolve) is skipped, so the
     /// agent is never moved where the session cannot follow. A fallback chain
     /// goes on to its next target; a phase's role stays where it is and the
     /// proposal's notice says why; an explicit `/escalate` is an error naming
@@ -1370,7 +1369,7 @@ mod tests {
         profiles.insert("second".into(), claude);
         let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles)
             .with_admission(Admission::new(|name: &str, _: &Profile, _: bool| {
-                anyhow::ensure!(name == "local", "'{name}' has no pricing");
+                anyhow::ensure!(name == "local", "'{name}' cannot be started on");
                 Ok(())
             }));
         assert!(observe(&mut router, implementing()).is_some());
@@ -1585,14 +1584,11 @@ mod tests {
         assert_eq!(transition.to_model, "qwen4-35b-a3b");
     }
 
-    /// An admission that refuses the profile `claude`, as a session with a cost
-    /// cap would for a target that has no price.
+    /// An admission that refuses the profile `claude`, as it would for a target
+    /// a session could not start on.
     fn refusing_claude() -> Admission {
         Admission::new(|name: &str, _: &Profile, _: bool| {
-            anyhow::ensure!(
-                name != "claude",
-                "max_cost_usd is set but 'claude' has no pricing"
-            );
+            anyhow::ensure!(name != "claude", "'claude' cannot be started on");
             Ok(())
         })
     }
@@ -1614,7 +1610,7 @@ mod tests {
         assert_eq!(planner.resolved.as_ref().unwrap().profile, "claude");
         assert_eq!(
             planner.refusal.as_deref(),
-            Some("max_cost_usd is set but 'claude' has no pricing")
+            Some("'claude' cannot be started on")
         );
         assert!(table.rows[1].target.is_none() && table.rows[1].refusal.is_none());
         let reviewer = &table.rows[2];
@@ -1633,7 +1629,7 @@ mod tests {
         // ...and the error says why none was used, rather than nothing.
         let said = format!("{error:#}");
         assert!(
-            said.contains("claude") && said.contains("no pricing"),
+            said.contains("claude") && said.contains("cannot be started on"),
             "{said}"
         );
         // A chain goes on to the next admitted target.
@@ -1671,10 +1667,13 @@ mod tests {
         // The planner is `claude`: no move, and the notice says why.
         let proposal = router.propose_plan_mode(true).unwrap();
         assert!(proposal.transition().is_none());
-        assert!(proposal.notice().unwrap().contains("no pricing"));
+        assert!(proposal.notice().unwrap().contains("cannot be started on"));
         // The reviewer is `claude` too: `/escalate` is an error naming the reason.
         let error = router.propose_escalation(None).unwrap_err();
-        assert!(format!("{error:#}").contains("no pricing"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("cannot be started on"),
+            "{error:#}"
+        );
         let proposal = router.propose_escalation(Some("local")).unwrap();
         assert!(proposal.transition().is_none());
     }
@@ -1696,7 +1695,7 @@ mod tests {
         assert!(
             proposal
                 .notice()
-                .is_some_and(|said| said.contains("no pricing")),
+                .is_some_and(|said| said.contains("cannot be started on")),
             "{:?}",
             proposal.notice()
         );
@@ -1726,11 +1725,14 @@ mod tests {
         };
         let proposal = router.propose_round(stalled).unwrap();
         assert!(proposal.transition().is_none());
-        assert!(proposal.notice().unwrap().contains("no pricing"));
+        assert!(proposal.notice().unwrap().contains("cannot be started on"));
         router.commit(proposal).unwrap();
         assert!(!router.standing.escalated);
         let error = router.propose_escalation(None).unwrap_err();
-        assert!(format!("{error:#}").contains("no pricing"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("cannot be started on"),
+            "{error:#}"
+        );
     }
 
     #[test]
