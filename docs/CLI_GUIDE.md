@@ -69,7 +69,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
+Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -313,6 +313,7 @@ A repository can ship `.builder.toml`, `.builder/config.toml` and `.builder/conf
 default_profile = "cloud"            # one of your own profiles
 favorites = ["cloud/big"]
 max_cost_usd = 5.0                   # can only lower your cap
+system_prompt = "Prefer small, reviewable diffs."   # added to new sessions' system prompt
 
 [routing]                            # planner, implementer, reviewer, small
 reviewer = { profile = "cloud", model = "big" }
@@ -333,7 +334,7 @@ enabled = true                       # only true
 allow_network = false                # only false
 ```
 
-What a project may do is choosing among your own profiles (every profile it names must exist in your config), setting `[pipeline]` values, and tightening: `max_cost_usd` lowers your cap (or sets one where you have none), `[permissions]` adds `deny_*` and `ask_*` entries and `allow_*` lists keep only the entries your own list also has, `[sandbox]` can switch the sandbox on and the network off. A project alias may not redefine one of yours. When more than one file sets the same thing, the later file wins, except that caps take the lowest and lists accumulate.
+What a project may do is choosing among your own profiles (every profile it names must exist in your config), setting `[pipeline]` values, adding text to the system prompt with `system_prompt` (up to 16 KiB; a session keeps the prompt it started with, so a change applies to sessions started afterwards, not to resumed ones, and subagents do not receive it), and tightening: `max_cost_usd` lowers your cap (or sets one where you have none), `[permissions]` adds `deny_*` and `ask_*` entries and `allow_*` lists keep only the entries your own list also has, `[sandbox]` can switch the sandbox on and the network off. A project alias may not redefine one of yours. When more than one file sets the same thing, the later file wins, except that caps take the lowest and lists accumulate.
 
 Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
 
@@ -360,7 +361,21 @@ output_per_million = 1.6
 
 Aliases and favorites name `profile/model` (the first `/` separates them, so `openrouter/meta-llama/llama-3` keeps its model id whole); a profile that does not exist, an alias loop and a chain over four aliases are errors in `config validate`. They are not server model aliases: a llama-gate's own aliases are resolved by the server. Aliases resolve when you type `--model` or `/model`, and favorites are listed first in the model picker (see [Choosing a model](#choosing-a-model)). A project's aliases apply to `--model`; `/model` reads your own config's.
 
-A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `reasoning_effort`, `stream`, `tools`, `completion`, `extra_body` and `pricing`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets, `[[profiles.NAME.fallback]]` with `profile` and an optional `model`, and `routing.small`, the target for utility calls such as compaction and memory extraction; both are validated (a missing profile is an error naming the setting) and are read by the failover and utility-call code in a later version.
+A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `reasoning_effort`, `stream`, `tools`, `completion`, `extra_body` and `pricing`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets and `routing.small`, described next.
+
+### Fallback targets
+
+```toml
+[[profiles.local.fallback]]
+profile = "cloud"
+model = "big"                     # optional; the target profile's own model otherwise
+```
+
+When the profile in use keeps failing in a way another attempt could have cured (a timeout, a rate limit, a server error, a dropped stream) and its own `max_attempts` retries have run out, the run continues on the first fallback target that has not failed. A rejection (a bad request, a refused key, an unknown model) never fails over, since every endpoint would repeat it. Only targets listed in your own config can be chosen; a project cannot add one. The move is a profile switch like `/profile`: session approvals end, the output allowance starts over for the new profile, and a notice names the failure and the target. The chain is the session's: a target that failed is not returned to (not by the chain and not by a routing role) until you pick a profile with `/profile`, and a chain with nothing left ends the run with the original error. A resumed session starts on its saved profile again.
+
+### Utility calls: `routing.small`
+
+`routing.small` names the profile and model that answer utility calls: compaction (including its user-memory handoff) and background memory extraction. It is not a routing phase: the session never moves to it, and what it spends is billed at its own price. It is resolved against your profiles like every other target, and a target that does not exist or cannot chat is an error when a session starts, never a silent fall back to the model in use. `memory.extraction_profile`, when set, still decides memory extraction. A `/profile` switch re-reads `routing.small` from the profile it switches to. Session titles are not model-generated, so they do not use it.
 
 ### Pricing and the cost cap
 
@@ -374,7 +389,9 @@ output_per_million = 15.0
 cache_read_per_million = 0.3      # optional; cached prompt tokens cost the input price without it
 ```
 
-`pricing` may sit on the profile or, for one model, under `[profiles.NAME.models."ID".pricing]`. A `max_cost_usd` without a price for the model that will run is a configuration error when a session starts (and in `config validate` and `doctor`), because a cap that cannot be measured would never stop anything. Builder does not yet add up what a session spends or stop at the cap; the price table and the check are in place for that.
+`pricing` may sit on the profile or, for one model, under `[profiles.NAME.models."ID".pricing]`. A `max_cost_usd` without a price for the model that will run is a configuration error when a session starts (and in `config validate` and `doctor`), because a cap that cannot be measured would never stop anything. Every model call the session makes is added to its cost ledger, which is stored with the session: the main loop's rounds (including a round that was rejected or cut off, since the provider billed it), subagents, compaction and its memory handoff, memory extraction and research analysis. A call costs what the server reported (prompt, cached and cache-written, and output tokens) at the price of the model that answered; a model with no price adds its tokens and no cost, and `/cost` says so. Before each request Builder compares the session's total with the cap of the profile in use and refuses with an error when the cap is spent; the session and its saved work are kept, and `/set max_cost_usd=<usd>` or a new session continues. Resuming a session or running `builder run --session` continues from what it already spent. A single request can still end above the cap, since its cost is known only afterwards, and parallel subagents each pass the check before any of them finishes. The cap read is the active profile's, so a switch to a profile with no `max_cost_usd` lifts it, and a switch to one with no price for its model is refused at the next request.
+
+`/cost` shows the total against the cap and, for each model, the calls, tokens and cost.
 
 ### Choosing a model
 
