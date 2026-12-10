@@ -44,7 +44,9 @@ Input history lasts for the current process. Submitted conversations remain dura
 | `builder resume 5e20a117` | Resume by unique ID prefix |
 | `builder run --session 5e20a117 "Now add tests"` | Continue a session in a script |
 | `builder export 5e20a117 --json` | Export full messages and tool calls |
-| `builder models` | Discover endpoint models |
+| `builder models` | Discover the active profile's models |
+| `builder models --all` | Ask every chat profile's server (sends each profile's credentials to its own endpoint) and list `profile/model` |
+| `builder --effort high run "..."` | Set the reasoning effort for one run |
 | `builder trust [PATH]` | Trust a workspace's own hooks, MCP servers and project settings, pinned to those files as they are now (default: the current workspace) |
 | `builder untrust [PATH]` | Remove that trust |
 | `builder doctor` | Validate config/storage/discovery and actively probe generation, JSON, and native/parallel tool calls |
@@ -53,6 +55,7 @@ Input history lasts for the current process. Submitted conversations remain dura
 | `builder config validate` | Check every profile, alias, favorite and project file; exits nonzero on errors |
 | `builder config set KEY=VALUE ...` | Save settings into the selected profile (the keys `--set` takes) |
 | `builder config add NAME ...` / `config remove NAME` | Add a profile, never replacing one; remove one nothing uses |
+| `builder config presets` / `config connect PRESET [--name NAME] [--default]` | List the built-in provider presets; add one as a profile, never replacing one |
 
 Auto-compaction is enabled by default. At 75% of the configured window (estimated input plus tool schemas and reserved output), Builder summarizes older context and continues. `/compact` runs it manually. Checkpoints preserve the exact system instructions, latest user request, recent complete tool exchanges, and explicit denial/uncertainty constraints. A deterministic inventory of the newest 32 distinct returned file ranges (up to 4 KiB of entries) is rebuilt from original results at each compaction, including legacy sessions. It survives a model omitting those filenames; it records historical reads, not proof of understanding or current file contents. Compaction also restores up to eight recent exact read results as complete call/result pairs, deduplicated and checked against current source hashes. This working set uses at most 8,192 estimated tokens, one sixteenth of the context window, and one quarter of the older context, with further reduction when instructions need the space. Changed, deleted, or legacy files without a source hash are not restored this way; they remain available through targeted reads. Retained exact source can be used directly after compaction. The summary prompt retains per-file findings, unresolved questions, and the next concrete action. Earlier context becomes a **lossy handoff summary**; original messages remain on disk in `/history` and `/history archived`. Summaries are saved only after all chunks succeed; cancellation or failure preserves the previous context. Oversized restored sessions are summarized in bounded fragments. An oversized latest prompt or system instruction is never silently shortened.
 
@@ -66,7 +69,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
+Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -195,7 +198,7 @@ A shell prefix is matched against the commands a command line would run, not aga
 
 `allow_tools` names tools approved at every risk level. A shell prefix matches whole tokens (`cargo test` allows `cargo test --workspace`, not `cargo test_evil`), and a command containing `;`, `&&`, `||`, `|`, `&`, backticks, `$(`, a redirection or a newline never matches one. The allowlists never override `--approval read-only`, which denies every write and command, and `--auto` approves everything not covered by `deny_*` or `ask_*`. Unknown fields in the table are rejected.
 
-The approval prompt also offers session grants. For a tool other than a shell command, `[a]lways` approves every later call of that tool at the same risk level (a grant for a verification run does not cover applying a patch). A shell command never offers `[a]lways`: it offers `[p]`, which names exactly what it grants. For an ordinary command that is the program with any arguments (`` `ls` with any arguments ``); for a subcommand tool it is the subcommand (`` `cargo test` with any arguments ``). Everything that could approve more than you saw grants only that exact command, compared as written (trimmed at both ends, never with whitespace inside it collapsed): shells (`sh`, `bash`, `zsh`, `busybox`, ...), interpreters (`python*`, `node*`, `ruby*`, `perl*`, `java`, ...), wrappers and launchers (`env`, `sudo`, `nice`, `timeout`, `xargs`, `ssh`, ...), `awk`, `sed`, `tar`, shell builtins (`eval`, `exec`, `source`), `make` and `just`, downloaders (`curl`, `wget`), destructive binaries (`rm`, `dd`, `mkfs*`, `chmod`, `chown`), subcommand tools given a leading flag (`git -C . push`), and the subcommands that run code (`npm`/`yarn`/`pnpm` `run`, `exec`, `x`, `dlx`; `npx`, `bunx`, `uvx`, `pipx` `run`; `cargo run`, `go run`, `docker`/`podman` `run` and `exec`, `kubectl exec`). The program name ignores quotes, backslashes and the directory, so `"sh"` and `/bin/sh` count as `sh`; a command whose first word is an expansion, glob or assignment (`$SHELL`, `FOO=1 cmd`) and compound commands offer no `[p]`. Session grants end on `/profile`, `/escalate`, an automatic profile switch and `/clear`, and `/status` lists them. Remote chats and scheduled runs do not use these allowlists or grants (they do apply `deny_*` and `ask_*`; a remote chat puts an ask to the browser's approval prompt, a scheduled run refuses it).
+The approval prompt also offers session grants. For a tool other than a shell command, `[a]lways` approves every later call of that tool at the same risk level (a grant for a verification run does not cover applying a patch). A shell command never offers `[a]lways`: it offers `[p]`, which names exactly what it grants. For an ordinary command that is the program with any arguments (`` `ls` with any arguments ``); for a subcommand tool it is the subcommand (`` `cargo test` with any arguments ``). Everything that could approve more than you saw grants only that exact command, compared as written (trimmed at both ends, never with whitespace inside it collapsed): shells (`sh`, `bash`, `zsh`, `busybox`, ...), interpreters (`python*`, `node*`, `ruby*`, `perl*`, `java`, ...), wrappers and launchers (`env`, `sudo`, `nice`, `timeout`, `xargs`, `ssh`, ...), `awk`, `sed`, `tar`, shell builtins (`eval`, `exec`, `source`), `make` and `just`, downloaders (`curl`, `wget`), destructive binaries (`rm`, `dd`, `mkfs*`, `chmod`, `chown`), subcommand tools given a leading flag (`git -C . push`), and the subcommands that run code (`npm`/`yarn`/`pnpm` `run`, `exec`, `x`, `dlx`; `npx`, `bunx`, `uvx`, `pipx` `run`; `cargo run`, `go run`, `docker`/`podman` `run` and `exec`, `kubectl exec`). The program name ignores quotes, backslashes and the directory, so `"sh"` and `/bin/sh` count as `sh`; a command whose first word is an expansion, glob or assignment (`$SHELL`, `FOO=1 cmd`) and compound commands offer no `[p]`. `/approval` shows the approval mode of the session and `/approval ask|read-only|trust` changes it for the rest of it, as `--approval` sets it at start. A session started with `--approval read-only` stays read-only: `/approval` refuses to lift it. Session grants end on `/profile`, `/escalate`, an automatic profile switch and `/clear`, and `/status` lists them. Remote chats and scheduled runs do not use these allowlists or grants (they do apply `deny_*` and `ask_*`; a remote chat puts an ask to the browser's approval prompt, a scheduled run refuses it).
 
 By default shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace (see the optional sandbox below). On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
 
@@ -332,7 +335,7 @@ allow_network = false                # only false
 
 What a project may do is choosing among your own profiles (every profile it names must exist in your config), setting `[pipeline]` values, and tightening: `max_cost_usd` lowers your cap (or sets one where you have none), `[permissions]` adds `deny_*` and `ask_*` entries and `allow_*` lists keep only the entries your own list also has, `[sandbox]` can switch the sandbox on and the network off. A project alias may not redefine one of yours. When more than one file sets the same thing, the later file wins, except that caps take the lowest and lists accumulate.
 
-Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
+Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
 
 ### Aliases, favorites and per-model settings
 
@@ -355,9 +358,9 @@ input_per_million = 0.4
 output_per_million = 1.6
 ```
 
-Aliases and favorites name `profile/model` (the first `/` separates them, so `openrouter/meta-llama/llama-3` keeps its model id whole); a profile that does not exist, an alias loop and a chain over four aliases are errors in `config validate`. They are not server model aliases: a llama-gate's own aliases are resolved by the server. Resolving an alias when you type `--model` or `/model`, and listing favorites first in the model picker, arrive with the model-selection commands; today the config accepts and validates them.
+Aliases and favorites name `profile/model` (the first `/` separates them, so `openrouter/meta-llama/llama-3` keeps its model id whole); a profile that does not exist, an alias loop and a chain over four aliases are errors in `config validate`. They are not server model aliases: a llama-gate's own aliases are resolved by the server. Aliases resolve when you type `--model` or `/model`, and favorites are listed first in the model picker (see [Choosing a model](#choosing-a-model)). A project's aliases apply to `--model`; `/model` reads your own config's.
 
-A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `stream`, `tools`, `completion`, `extra_body` and `pricing`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets, `[[profiles.NAME.fallback]]` with `profile` and an optional `model`, and `routing.small`, the target for utility calls such as compaction and memory extraction; both are validated (a missing profile is an error naming the setting) and are read by the failover and utility-call code in a later version.
+A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `reasoning_effort`, `stream`, `tools`, `completion`, `extra_body` and `pricing`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets, `[[profiles.NAME.fallback]]` with `profile` and an optional `model`, and `routing.small`, the target for utility calls such as compaction and memory extraction; both are validated (a missing profile is an error naming the setting) and are read by the failover and utility-call code in a later version.
 
 ### Pricing and the cost cap
 
@@ -373,6 +376,19 @@ cache_read_per_million = 0.3      # optional; cached prompt tokens cost the inpu
 
 `pricing` may sit on the profile or, for one model, under `[profiles.NAME.models."ID".pricing]`. A `max_cost_usd` without a price for the model that will run is a configuration error when a session starts (and in `config validate` and `doctor`), because a cap that cannot be measured would never stop anything. Builder does not yet add up what a session spends or stop at the cap; the price table and the check are in place for that.
 
+### Choosing a model
+
+`--model TEXT` and `/model TEXT` read the text one way, from the session's profile:
+
+1. An alias is replaced by its target, which is then read by the rules below.
+2. A model id the profile is known to serve: its configured `model`, a `models` entry, its preset's model, or (for `/model`) a model the active server has just listed. The match ignores case and uses the server's spelling.
+3. `PROFILE/MODEL`, where `PROFILE` is one of your profiles, selects that profile on that model (`PROFILE/` selects it on its own model). `--model` starts the run on that profile, over `--profile`; `/model` moves the session there as `/profile` does.
+4. Anything else is a model id on the current profile. An id with a slash such as `anthropic/claude-sonnet-4` on an OpenRouter profile therefore stays on OpenRouter, unless you also have a profile named `anthropic` and the profile has not listed that id.
+
+`/model` with no argument opens a picker (a plain list without a terminal). Only the active profile's server is asked for its models. Your other chat profiles are listed from what is already known, with a row that asks one profile's server when you choose it, because asking sends that profile's credentials to its endpoint. Choosing a model of another profile moves the session to it. `--pick-model` shows the same picker before a session starts, and `builder models --all` asks every profile. Favorites in `config.toml` are listed first and marked.
+
+`/model reset` returns to the profile's configured model and `/model save` writes the current one to `config.toml`. `--save` applies to the current profile only.
+
 ### Changing configuration from the command line
 
 Every command that writes changes your own `config.toml` through one locked update, whatever project files are in effect:
@@ -380,6 +396,7 @@ Every command that writes changes your own `config.toml` through one locked upda
 | Command | Effect |
 | --- | --- |
 | `config add NAME --base-url URL --model ID [...]` | Add a profile. A name that exists is refused, so credentials and tuning are never replaced; use `config set` or remove it first. |
+| `config connect PRESET [--name NAME] [--default]` | Add a built-in preset (`config presets` lists them) as a profile. It shares `config add`'s rule: a name that exists is refused. In a conversation, `/connect [PRESET [NAME]]` does the same and `/profile NAME` switches to it. |
 | `config set KEY=VALUE ...` | Save settings into the selected profile (`--profile NAME` selects). Takes the `--set` keys; all are saved or none. |
 | `config remove NAME` | Remove a profile, unless it is the default or a routing role, fallback, alias, favorite or memory setting still names it. The error lists them. |
 | `config validate` | Report errors (nonzero exit) and warnings for the whole configuration, including trusted project files. |
@@ -391,7 +408,9 @@ The override keys, for `config set`, `--set` and `/set`, include the existing pr
 | --- | --- |
 | `max_cost_usd` | Spend cap in USD; needs pricing; `unset` removes it |
 | `api_key_env` | Environment variable holding the API key; replaces a stored key |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `unset` or `auto` clears it (`none` is a level, not a way to clear it). `/effort` and `--effort` set it |
 | `headers.NAME` | A custom request header, a literal or an environment reference such as `{env:NAME}`; `unset` removes it. Values are shown redacted in `/set` and `/status`. |
+| `env_headers.NAME` | A custom request header read from the environment variable named by the value; `unset` removes it. Setting `headers.NAME` replaces `env_headers.NAME` and the reverse, so the newer choice wins. |
 | `routing.planner`, `.implementer`, `.reviewer`, `.small` | `model`, `profile/model` or `profile/`; `unset` clears |
 | `routing.escalate_on_stall` | `true` or `false` |
 
@@ -490,7 +509,7 @@ When a run withholds tools for a forced conclusion, the tool definitions stay in
 
 ### Reasoning effort
 
-`reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset (the default) leaves the model's own behavior. One table in `builder-provider` translates a level for each API; a level the API or model cannot express clamps to the nearest one it can:
+`reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset (the default) leaves the model's own behavior. Set it with `/effort LEVEL` in a conversation (`/effort` alone shows what the current level sends on this profile and model, read from the same table the requests use; `/effort unset` clears it), with `--effort LEVEL` for one run, `/set reasoning_effort=LEVEL`, or `reasoning_effort` in a profile or a `models` entry. It is not a project setting. One table in `builder-provider` translates a level for each API; a level the API or model cannot express clamps to the nearest one it can:
 
 | API | `none` | `minimal` … `high` | `xhigh` / `max` |
 |---|---|---|---|
@@ -502,7 +521,7 @@ When a run withholds tools for a forced conclusion, the tool definitions stay in
 
 The o-series takes only `low`..`high` and the original `gpt-5` only `minimal`..`high`, so `none`, `minimal` and `xhigh` clamp for them (to `low`, `minimal`, `high`). A thinking budget is kept 1024 tokens below the request's output allowance (Anthropic requires it below `max_tokens`; on Gemini thinking counts toward `maxOutputTokens`), and Builder never raises `max_tokens` to make room: with less than 2048 tokens there is no thinking at all. A Claude request that drops thinking because the last assistant message made a tool call drops it entirely and keeps your sampling settings.
 
-Chat Completions gets `reasoning_effort` only when you set a level, because most servers speaking that API do not know the field. An `extra_body.reasoning_effort` (or `extra_body.thinking`, `extra_body.reasoning`) you write yourself replaces Builder's translation.
+Chat Completions gets `reasoning_effort` only when you set a level, because most servers speaking that API do not know the field. `reasoning_effort` is no longer an alias for `extra_body.reasoning_effort`; write that key out if you want the raw field. An `extra_body.reasoning_effort` (or `extra_body.thinking`, `extra_body.reasoning`) you write yourself replaces Builder's translation.
 
 **Sampling.** A request that reasons takes no `temperature`, `top_p` or `top_k`, so Builder leaves them out of the final request body whenever thinking or reasoning is on in it (Anthropic thinking enabled, Responses `reasoning.effort` other than `none`, a Gemini `thinkingConfig` that thinks, Chat Completions with a level you set). Turning reasoning off, or a model that does not reason, keeps them. Where you wrote the reasoning field in `extra_body` yourself for Chat Completions, your sampling stays too.
 
@@ -525,7 +544,7 @@ When a profile names no credential, Builder may still send an environment variab
 
 ### Built-in presets
 
-Builder knows eleven ready-made profiles. Each is a starting point to copy into `config.toml`:
+Builder knows eleven ready-made profiles. `builder config presets` lists them, and `builder config connect PRESET` (or `/connect` in a conversation) adds one to `config.toml` as a profile, never replacing a profile of that name; it says which key variable the profile reads when that variable is not set:
 
 | Preset (aliases) | `api` | Base URL | Model | Key variable |
 |---|---|---|---|---|
@@ -565,7 +584,7 @@ A literal secret (an `api_key` or a `headers` value) may reference the environme
 
 `proxy_url` must be `http://` or `https://` (SOCKS is not supported) and applies to every request of the profile, including model discovery. `ca_cert_path` adds the certificates in a PEM file to the roots Builder trusts for that profile; a file with no certificate is an error. A changed credential, header value, environment variable, proxy or certificate file (its bytes, not only its path) rebuilds the HTTP client on the next profile change; nothing else does.
 
-Everything that shows a profile hides these secrets: `config show` and `Debug` print `[redacted]` for a literal secret and `<env:NAME>` for any secret that reads the environment (a single convention, for `env:` and `${}` alike), and a proxy URL's user and password are replaced by `redacted`. Errors never include a proxy URL or a header value.
+Everything that shows a profile hides these secrets: `config show`, `config show --effective`, `doctor`, `/status`, `/set` and `Debug` print `[redacted]` for a literal secret and `<env:NAME>` for any secret that reads the environment (a single convention, for `env:` and `${}` alike), and a proxy URL's user and password are replaced by `redacted`. `env_headers` holds variable names, never their values, so those names are shown (`<env:NAME>` in `/set` and `/status`). Errors never include a proxy URL or a header value; a value written where `env_headers` wants a variable name is not repeated back.
 
 ### Authentication and advanced settings
 
