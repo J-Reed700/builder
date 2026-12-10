@@ -134,7 +134,8 @@ pub(crate) async fn run(
         reap_memory_task(&mut memory_task);
         let messages = store.messages(&agent.session)?;
         if memory_task.is_none() && compaction_task.is_none() && !pending(&messages) {
-            memory_task = start_memory_task(agent, &state.home, &state.config);
+            memory_task =
+                start_memory_task(agent, &state.home, &state.config, state.extraction_target());
         }
         let window = agent.effective_context().await;
         let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());

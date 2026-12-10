@@ -451,11 +451,12 @@ async fn app(cli: Cli) -> Result<()> {
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
-    agent.route_utility_to(
-        agent
-            .profile
-            .resolve_small(&profile_name, &stack.config().profiles)?,
-    )?;
+    let inputs = SessionInputs::fixed(&session_overrides, &flags);
+    agent.route_utility_to(stack.utility_target(
+        &config,
+        &agent.profile,
+        &SessionInputs::read(&inputs),
+    )?)?;
     if let Some(fit) = agent.context_fit().await {
         eprintln!("{}", fit.notice());
     }
@@ -470,10 +471,7 @@ async fn app(cli: Cli) -> Result<()> {
             config.profiles.clone(),
         )
         .starting_on_chosen_model(&resolved.overrides, &agent.profile.model)
-        .with_admission(stack.admission(
-            config.clone(),
-            SessionInputs::fixed(&session_overrides, &flags),
-        ));
+        .with_admission(stack.admission(config.clone(), inputs));
         let router_opt = router.is_active().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,

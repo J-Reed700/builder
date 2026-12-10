@@ -32,7 +32,8 @@ pub(super) async fn drive_foreground(
             .messages(&agent.session)
             .is_ok_and(|messages| !pending(&messages))
     {
-        *memory_task = start_memory_task(agent, &state.home, &state.config);
+        *memory_task =
+            start_memory_task(agent, &state.home, &state.config, state.extraction_target());
     }
     result
 }

@@ -142,25 +142,27 @@ pub struct PermissionPolicy {
 
 impl PermissionPolicy {
     pub fn from_config(config: &PermissionsConfig) -> Self {
-        let config_shell_prefixes = config
+        let mut policy = Self::default();
+        policy.reload_config(config);
+        policy
+    }
+
+    /// Take the allow lists from `config` as it is now, keeping what was
+    /// granted in the session: an entry removed from the config stops
+    /// applying, and one added starts to.
+    pub fn reload_config(&mut self, config: &PermissionsConfig) {
+        self.config_shell_prefixes = config
             .allow_shell_prefixes
             .iter()
             .map(|p| normalize_prefix(p))
             .filter(|p| !p.is_empty())
             .collect();
-        let config_tools = config
+        self.config_tools = config
             .allow_tools
             .iter()
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty())
             .collect();
-        Self {
-            config_shell_prefixes,
-            config_tools,
-            session_shell_prefixes: Vec::new(),
-            session_exact_commands: BTreeSet::new(),
-            session_tools: Vec::new(),
-        }
     }
 
     /// Forget every `[a]lways` and `[p]refix` grant. Approvals were given for a
