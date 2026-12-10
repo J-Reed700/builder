@@ -9,9 +9,10 @@ use super::{
     split_system, tool_parts,
 };
 use crate::{
-    Activity, Event, OutputLimit, effort,
-    failure::Failure,
-    reply::{Reply, validate},
+    Activity, Event, OutputLimit,
+    endpoint::failure::Failure,
+    protocol::effort,
+    protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, ensure};
 use builder_core::config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};

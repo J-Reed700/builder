@@ -1,7 +1,7 @@
 //! Asking an endpoint, or each configured profile, which models it serves.
 
 use super::{Endpoint, probes::HttpProbe};
-use crate::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
+use crate::endpoint::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
 use anyhow::Result;
 use builder_core::config::Profile;
 use serde_json::Value;

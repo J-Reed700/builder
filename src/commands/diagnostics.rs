@@ -8,7 +8,7 @@ use builder_core::{
     config::{Gate, Profile, Resolved, Stack, TrustedWorkspace},
     store::Store,
 };
-use builder_provider::{Endpoint, discover_profile_models, models::merge_model_catalog};
+use builder_provider::{Endpoint, discover_profile_models, merge_model_catalog};
 use builder_tools::{Workspace, WorkspacePolicy};
 use std::path::Path;
 

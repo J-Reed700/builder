@@ -11,9 +11,10 @@ use super::{
     resolve_credential, sensitive, split_system, tool_parts,
 };
 use crate::{
-    Activity, Event, OutputLimit, effort,
-    failure::Failure,
-    reply::{MalformedToolCall, Reply, validate},
+    Activity, Event, OutputLimit,
+    endpoint::failure::Failure,
+    protocol::effort,
+    protocol::reply::{MalformedToolCall, Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{

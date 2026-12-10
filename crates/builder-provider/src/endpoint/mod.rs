@@ -2,10 +2,10 @@
 //! runtime settings, invalidatable capability probes, and the retry policy.
 //! The wire format is delegated to the profile's [`Protocol`], so every API
 //! shares the same guarantees.
-use crate::failure::{Failure, extract_http_error_detail, parse_retry_after};
-use crate::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
+use crate::endpoint::failure::{Failure, extract_http_error_detail, parse_retry_after};
+use crate::endpoint::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
+use crate::protocol::reply::Reply;
 use crate::protocol::{Options, Protocol};
-use crate::reply::Reply;
 use crate::{Event, OutputLimit, Provider, TransientFailure};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::{
@@ -25,6 +25,9 @@ use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
 mod discovery;
+pub(crate) mod failure;
+pub(crate) mod gate;
+pub(crate) mod models;
 mod probes;
 
 pub use discovery::discover_profile_models;

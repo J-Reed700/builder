@@ -1,7 +1,7 @@
 //! Dedicated `llama-gate` wire protocol, status parsing, and `/gate/switch`
 //! transport with typed errors and bounded retry/backoff.
 use crate::endpoint::Endpoint;
-use crate::failure::{extract_http_error_detail, parse_retry_after};
+use crate::endpoint::failure::{extract_http_error_detail, parse_retry_after};
 use anyhow::{Context, Result, ensure};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde_json::{Value, json};

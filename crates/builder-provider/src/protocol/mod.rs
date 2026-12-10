@@ -3,15 +3,18 @@
 //! body, and how a response (streamed or not) becomes a validated [`Reply`].
 //! Transport, retries, and capability probes stay in [`crate::Endpoint`].
 mod anthropic;
+pub(crate) mod effort;
 mod gemini;
 mod openai;
 mod openai_responses;
+pub(crate) mod reply;
+pub(crate) mod sse;
 
 use crate::{
     Event, SseDecoder,
-    failure::{Failure, retryable_status},
-    reply::Reply,
-    sse::TruncatedUtf8,
+    endpoint::failure::{Failure, retryable_status},
+    protocol::reply::Reply,
+    protocol::sse::TruncatedUtf8,
 };
 use anyhow::{Result, ensure};
 use builder_core::config::{

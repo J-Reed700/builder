@@ -4,9 +4,10 @@ use super::{
     resolve_credential, sensitive,
 };
 use crate::{
-    Activity, Event, OutputLimit, effort,
-    failure::Failure,
-    reply::{Reply, validate},
+    Activity, Event, OutputLimit,
+    endpoint::failure::Failure,
+    protocol::effort,
+    protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
