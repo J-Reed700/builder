@@ -189,6 +189,15 @@ impl Api {
         matches!(self, Self::OpenAi)
     }
 
+    /// The base URL a profile of this API gets when none is given, for the
+    /// APIs with one hosted endpoint everybody uses.
+    pub fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some(ANTHROPIC_BASE_URL),
+            Self::OpenAi | Self::OpenAiResponses | Self::Gemini => None,
+        }
+    }
+
     /// Top-level request-body keys the protocol sets itself. `extra_body` is
     /// merged over the body, so letting it name one of these would replace
     /// the conversation, the token budget, the tool choice or the stream
