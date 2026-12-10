@@ -275,6 +275,30 @@ async fn an_exhausted_chain_ends_the_run_with_the_original_failure() {
 }
 
 #[tokio::test]
+async fn a_chain_the_session_would_refuse_says_why_next_to_the_original_failure() {
+    let mut f = fixture(
+        vec![target("backup", "backup-model")],
+        vec![Step::Transient, Step::Reply("done")],
+    );
+    f.router
+        .set_admission(builder_core::config::Admission::new(|name, _, _| {
+            anyhow::bail!("max_cost_usd is set but '{name}' has no pricing")
+        }));
+    let (result, _) = f.run().await;
+    let error = result.unwrap_err();
+    // Still the failure that ended the run...
+    assert!(error.is::<TransientFailure>(), "{error:#}");
+    // ...and the reason the configured fallback was not used.
+    let said = format!("{error:#}");
+    assert!(
+        said.contains("backup") && said.contains("has no pricing"),
+        "{said}"
+    );
+    assert_eq!(f.asked().len(), 1);
+    assert_eq!(f.router.active_profile_name(), "primary");
+}
+
+#[tokio::test]
 async fn a_switch_that_fails_leaves_the_router_where_it_was() {
     let mut f = fixture(
         vec![target("backup", "backup-model")],
