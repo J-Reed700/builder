@@ -13,7 +13,6 @@ pub struct ProviderPreset {
     pub api: Api,
     pub base_url: &'static str,
     pub model: &'static str,
-    pub api_key_env: Option<&'static str>,
     pub context_tokens: usize,
     pub max_output_tokens: usize,
     pub description: &'static str,
@@ -26,11 +25,19 @@ impl ProviderPreset {
             api: self.api,
             base_url: self.base_url.to_owned(),
             model: self.model.to_owned(),
-            api_key_env: self.api_key_env.map(str::to_owned),
             context_tokens: self.context_tokens,
             max_output_tokens: self.max_output_tokens,
             ..Profile::default()
         }
+    }
+
+    /// The variables a profile made from this preset reads its key from when
+    /// it names none: the official vendor's own (see
+    /// [`default_api_key_envs_for_profile`]), the one table. A preset never
+    /// pins one of them as `api_key_env`, which would hide the others (an
+    /// `ANTHROPIC_OAUTH_TOKEN` of a Claude subscription, `GOOGLE_API_KEY`).
+    pub fn credential_envs(&self) -> &'static [&'static str] {
+        default_api_key_envs_for_profile(&self.to_profile())
     }
 
     /// Whether the server runs on this machine or its own network.
@@ -47,7 +54,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "https://api.openai.com/v1",
         model: "gpt-4.1",
-        api_key_env: Some("OPENAI_API_KEY"),
         context_tokens: 128_000,
         max_output_tokens: 16_384,
         description: "OpenAI Chat Completions API (GPT-4.1, GPT-4o)",
@@ -59,7 +65,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAiResponses,
         base_url: "https://api.openai.com/v1",
         model: "o3",
-        api_key_env: Some("OPENAI_API_KEY"),
         context_tokens: 200_000,
         max_output_tokens: 32_768,
         description: "OpenAI Responses API; reasoning round-trips and nothing is stored server-side (o3, GPT-5)",
@@ -71,7 +76,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::Anthropic,
         base_url: ANTHROPIC_BASE_URL,
         model: "claude-sonnet-4-5",
-        api_key_env: Some("ANTHROPIC_API_KEY"),
         context_tokens: 200_000,
         max_output_tokens: 16_384,
         description: "Anthropic Messages API (API key or Claude Pro/Max OAuth token)",
@@ -83,7 +87,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::Gemini,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         model: "gemini-2.5-pro",
-        api_key_env: Some("GEMINI_API_KEY"),
         context_tokens: 1_000_000,
         max_output_tokens: 32_768,
         description: "Google Gemini Developer API",
@@ -95,7 +98,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "https://openrouter.ai/api/v1",
         model: "anthropic/claude-sonnet-4",
-        api_key_env: Some("OPENROUTER_API_KEY"),
         context_tokens: 200_000,
         max_output_tokens: 16_384,
         description: "OpenRouter unified multi-provider gateway",
@@ -107,7 +109,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "https://api.deepseek.com/v1",
         model: "deepseek-chat",
-        api_key_env: Some("DEEPSEEK_API_KEY"),
         context_tokens: 128_000,
         max_output_tokens: 8_192,
         description: "DeepSeek API (deepseek-chat, deepseek-reasoner)",
@@ -119,7 +120,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "https://api.x.ai/v1",
         model: "grok-3",
-        api_key_env: Some("XAI_API_KEY"),
         context_tokens: 131_072,
         max_output_tokens: 16_384,
         description: "xAI Grok OpenAI-compatible API",
@@ -131,7 +131,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "http://localhost:11434/v1",
         model: "qwen3:8b",
-        api_key_env: None,
         context_tokens: 65_536,
         max_output_tokens: 16_384,
         description: "Local Ollama OpenAI-compatible server",
@@ -143,7 +142,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "http://127.0.0.1:8000/v1",
         model: "default",
-        api_key_env: None,
         context_tokens: 65_536,
         max_output_tokens: 16_384,
         description: "Local or LAN vLLM inference server",
@@ -155,7 +153,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "http://127.0.0.1:8080/v1",
         model: "default",
-        api_key_env: None,
         context_tokens: 65_536,
         max_output_tokens: 16_384,
         description: "llama-gate / llama.cpp server with slot and model-swap control",
@@ -167,7 +164,6 @@ const PRESETS: &[ProviderPreset] = &[
         api: Api::OpenAi,
         base_url: "http://127.0.0.1:1234/v1",
         model: "local-model",
-        api_key_env: None,
         context_tokens: 65_536,
         max_output_tokens: 16_384,
         description: "Local LM Studio OpenAI-compatible API",
@@ -225,7 +221,7 @@ const VENDORS: &[Vendor] = &[
         envs: &["XAI_API_KEY"],
     },
     Vendor {
-        domain: "googleapis.com",
+        domain: "generativelanguage.googleapis.com",
         apis: &[Api::Gemini, Api::OpenAi, Api::OpenAiResponses],
         envs: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     },
@@ -243,8 +239,9 @@ const VENDORS: &[Vendor] = &[
 /// A credential only goes to the vendor it belongs to, over TLS: the base URL
 /// must be `https` and its host the vendor's domain or a subdomain of it
 /// (`evilopenai.com`, `openai.com.evil.io` and `http://api.openai.com` all get
-/// nothing). That includes every host the vendor runs, such as
-/// `*.googleapis.com`. Local servers, tunnels and unknown gateways never
+/// nothing). A vendor that shares its domain with services anyone can host on
+/// (`<bucket>.storage.googleapis.com`) is listed by its API host alone
+/// (`generativelanguage.googleapis.com`). Local servers, tunnels and unknown gateways never
 /// receive an ambient key.
 pub fn default_api_key_envs_for_profile(profile: &Profile) -> &'static [&'static str] {
     let Ok(url) = Url::parse(&profile.base_url) else {
@@ -338,8 +335,10 @@ mod tests {
             ("llama-gate", &[]),
             ("lmstudio", &[]),
         ] {
-            let profile = find_preset(id).unwrap().to_profile();
-            assert_eq!(default_api_key_envs_for_profile(&profile), envs, "{id}");
+            let preset = find_preset(id).unwrap();
+            assert_eq!(preset.credential_envs(), envs, "{id}");
+            // Left to the vendor table: pinning one variable would hide the rest.
+            assert!(preset.to_profile().api_key_env.is_none(), "{id}");
         }
     }
 
@@ -348,10 +347,22 @@ mod tests {
         assert_eq!(
             on(
                 Api::Gemini,
-                "https://eu.generativelanguage.googleapis.com/v1"
+                "https://generativelanguage.googleapis.com/v1beta"
             ),
             ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
         );
+        // The rest of googleapis.com is not the Gemini API, and some of it is
+        // hosted by whoever owns the bucket or project.
+        for url in [
+            "https://googleapis.com/v1",
+            "https://storage.googleapis.com/v1",
+            "https://my-bucket.storage.googleapis.com/v1",
+            "https://us-central1-aiplatform.googleapis.com/v1",
+        ] {
+            for api in Api::ALL {
+                assert!(on(api, url).is_empty(), "{api} {url}");
+            }
+        }
         assert_eq!(on(Api::OpenAi, "https://openai.com/v1"), ["OPENAI_API_KEY"]);
         for url in [
             "https://evilopenai.com/v1",
