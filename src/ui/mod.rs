@@ -1,5 +1,7 @@
 //! Terminal adapter facade. Streaming, panels, and input prompts stay separate.
+mod ansi;
 mod help;
+pub mod markdown;
 pub mod memory;
 pub mod panel;
 mod renderer;
