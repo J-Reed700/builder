@@ -14,7 +14,6 @@ use builder_core::{
     config::{Config, ProfileOverrides, SessionInputs},
     domain::markers::SCHEDULED_PROMPT_HEADER,
     domain::schedule::{Access, Run, RunStatus, Schedule},
-    store::Store,
 };
 use builder_provider::Endpoint;
 use builder_tools::{Workspace, WorkspacePolicy};
@@ -27,7 +26,7 @@ pub fn now() -> i64 {
 /// One worker deliberately serializes scheduled work across workspaces. Scale
 /// only when workspace ownership and model capacity can be enforced together.
 pub async fn serve(home: &Path, config_home: &Path, once: bool) -> Result<()> {
-    let mut store = Store::open(home)?;
+    let mut store = builder_core::store::Store::open(home)?;
     let owner = store.scheduler_lock()?;
     let recovered = store.schedule_recover(&owner, now())?;
     eprintln!(
@@ -85,7 +84,7 @@ pub async fn serve(home: &Path, config_home: &Path, once: bool) -> Result<()> {
     }
 }
 async fn execute(
-    store: &mut Store,
+    store: &mut builder_core::store::Store,
     config_home: &Path,
     schedule: &Schedule,
     run: &Run,
