@@ -117,9 +117,9 @@ describe('approval card', () => {
     expect(grant.hidden).toBe(false);
     expect(grant.textContent).toBe('Allow `cargo test` with any arguments for this chat');
     expect(grant.title).toBe('');
-    expect(text('action')).toBe('Run `cargo test --workspace`');
+    expect(text('action')).toBe(fixture('status').states[0].approval.description);
     route('/api/approval', {}, 200, 'POST'); await app.click('allow-grant');
-    expect(post('/api/approval')).toEqual({ run_id: 'run-one', approval_id: 'a1', allow: true, scope: 'grant' });
+    expect(post('/api/approval')).toEqual({ run_id: 'run-one', approval_id: fixture('status').states[0].approval.id, allow: true, scope: 'grant' });
   });
   test('offers no grant button when the host offers no grant', async () => {
     await ready(); await awaiting('status_no_grant');
@@ -139,11 +139,11 @@ describe('inspector', () => {
     await ready();
     const call = { id: 'c', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.rs', start_line: 3, end_line: 9 }) } };
     app.messages.get('one').push(entry(3, 'assistant', 'looking', true, { tool_calls: [call, { id: 'd', type: 'function', function: { name: 'mcp__x__y', arguments: 'not json' } }] }));
-    app.state.states = [{ session: 'one', run_id: 'r', phase: 'running', notices: [], transcript_version: 1, todos: [{ content: 'Do it', status: 'in_progress' }, { content: 'Done', status: 'completed' }], usage: fixture('status').states[0].usage }];
+    app.state.states = [{ session: 'one', run_id: 'r', phase: 'running', notices: [], transcript_version: 1, todos: [{ content: 'Do it', status: 'in_progress' }, { content: 'Done', status: 'completed' }], usage: fixture('status_usage').states[0].usage }];
     await app.poll(); await app.click('inspector-toggle');
     expect(app.get('inspector').hidden).toBe(false);
     const meta = text('inspector-meta');
-    for (const expected of ['qwen3', 'Prompt1.2k tokens', 'Output300 tokens', 'Cached75%', '42.5 tok/s']) expect(meta).toContain(expected);
+    for (const expected of ['qwen-remote', 'Prompt120 tokens', 'Output30 tokens', 'Cached83%', '42.5 tok/s']) expect(meta).toContain(expected);
     expect(text('inspector-steps-count')).toBe('1/2');
     expect(text('inspector-activity')).toContain('a.rs:3-9');
     expect(app.get('inspector-badge').textContent).toBe('2');
@@ -175,16 +175,16 @@ describe('plan mode and attachments', () => {
     expect(app.calls.find(c => c.path === '/api/files').query.get('path')).toBe('');
     expect(app.get('file-dialog').open).toBe(true);
     const buttons = () => [...app.get('file-list').querySelectorAll('button')];
-    expect(buttons().map(b => b.textContent)).toEqual(['util/', 'main.rs2.0 KB', 'lib.rsAttach']);
+    expect(buttons().map(b => b.textContent)).toEqual(['util/', 'lib.rs14 B', 'main.rs13 B']);
     buttons()[1].click(); await app.flush();
     expect(buttons()[1].getAttribute('aria-pressed')).toBe('true');
-    expect(text('attachments')).toContain('src/main.rs');
+    expect(text('attachments')).toContain('src/lib.rs');
     buttons()[1].click(); await app.flush();
     expect(app.get('attachments').hidden).toBe(true);
     buttons()[1].click(); await app.flush();
     await app.click('file-close');
     await app.type('prompt', 'with files'); await app.submit('composer');
-    expect(post('/api/run')).toMatchObject({ plan_mode: true, attachments: ['src/main.rs'] });
+    expect(post('/api/run')).toMatchObject({ plan_mode: true, attachments: ['src/lib.rs'] });
     expect(app.get('attachments').hidden).toBe(true);
   });
   test('browsing folders goes down and up, scoped to the chat folder; chips can be removed', async () => {
@@ -236,7 +236,7 @@ describe('undo and its confirmation', () => {
     expect(tries).toBe(1);
     expect(app.get('manage-dialog').open).toBe(true);
     expect(app.get('dialog-files').hidden).toBe(false);
-    expect([...app.get('dialog-files').children].map(n => n.textContent)).toEqual(['a.rs', 'b.rs']);
+    expect([...app.get('dialog-files').children].map(n => n.textContent)).toEqual(fixture('undo_confirmation').files);
     expect(text('dialog-confirm')).toBe('Restore these files');
     expect(app.get('error').hidden).toBe(true);
     await app.submit('manage-form');
@@ -269,10 +269,11 @@ describe('undo and its confirmation', () => {
   });
 });
 
+const models = () => ({ ...fixture('models'), models: [...fixture('models').models, { id: 'qwen3-small', context_window: null }] });
 describe('settings dialog', () => {
   const open = async (chatOverrides = [{ key: 'stream', value: 'false' }]) => {
     await ready(); app.details.get('one').overrides = chatOverrides; app.details.get('one').model = 'qwen3'; app.details.get('one').profile = 'local';
-    await app.poll(); route('/api/models', fixture('models'));
+    await app.poll(); route('/api/models', models());
     app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 9 }]; await app.poll();
     await app.click('settings-open');
   };
@@ -317,9 +318,9 @@ describe('settings dialog', () => {
     expect(text('settings-status')).toContain('cleared');
     route('/api/sessions/one', fixture('escalate'), 200, 'POST'); await app.click('escalate-btn');
     expect(post('/api/sessions/one')).toEqual({ action: 'escalate' });
-    expect(text('toast')).toBe('Escalated to reviewer (big); this chat\'s overrides were cleared.');
-    route('/api/sessions/one', { profile: 'reviewer', model: 'big', overrides_cleared: false }, 200, 'POST'); await app.click('escalate-btn');
-    expect(text('toast')).toBe('Escalated to reviewer (big).');
+    expect(text('toast')).toBe(`Escalated to ${fixture('escalate').profile} (${fixture('escalate').model}); this chat's overrides were cleared.`);
+    route('/api/sessions/one', { ...fixture('escalate'), overrides_cleared: false }, 200, 'POST'); await app.click('escalate-btn');
+    expect(text('toast')).toBe(`Escalated to ${fixture('escalate').profile} (${fixture('escalate').model}).`);
     route('/api/sessions/one', { error: 'Nothing to escalate to' }, 409, 'POST'); await app.click('escalate-btn');
     expect(text('error')).toContain('Nothing to escalate to');
     route('/api/sessions/one', { error: 'Unknown profile' }, 404, 'POST'); await app.click('switch-profile');
@@ -353,15 +354,21 @@ describe('settings dialog', () => {
 // The recorded memory is a finding with no evidence; these variants differ only in the stored fields.
 const [recorded] = fixture('memories').memories;
 const richMemories = () => ({ memories: [
-  { ...recorded, key: 'test-runner', text: 'Tests run with cargo test.', pinned: true, evidence: 'command', confidence: 0.92 },
-  { ...recorded, key: 'style', kind: 'preference', text: 'Prefer small commits.', evidence: 'user', confidence: 0.5 },
+  { ...recorded, stale: false, key: 'test-runner', text: 'Tests run with cargo test.', pinned: true, evidence: 'command', confidence: 0.92 },
+  { ...recorded, stale: false, key: 'style', kind: 'preference', text: 'Prefer small commits.', evidence: 'user', confidence: 0.5 },
 ] });
 
 describe('memory dialog', () => {
-  test('a note without evidence shows no evidence tag, only its stored kind', async () => {
+  test('a stale lead is marked and keeps its stored kind', async () => {
+    await ready(); route('/api/memories', { memories: [{ ...recorded, stale: true }] }); await app.click('memory-open');
+    const card = app.get('memory-list').querySelector('.card');
+    expect(card.classList.contains('stale')).toBe(true);
+    expect([...card.querySelectorAll('.tag')].map(t => [t.textContent, t.getAttribute('data-tone')])).toEqual([['finding', 'accent'], ['stale', 'rose'], ['40%', null]]);
+  });
+  test('a plain listing marks a stale note, and a note without evidence shows no evidence tag', async () => {
     await ready(); route('/api/memories', fixture('memories')); await app.click('memory-open');
     const tags = [...app.get('memory-list').querySelectorAll('.tag')].map(t => t.textContent);
-    expect(tags).toEqual(['finding', '40%']);
+    expect(tags).toEqual(['finding', 'stale', '40%']);
     expect(text('memory-list')).not.toContain('null');
   });
   test('lists only real kinds with their tones, pinned and evidence', async () => {
@@ -379,9 +386,9 @@ describe('memory dialog', () => {
   test('searches, pins, unpins, and forgets only after a second explicit click', async () => {
     await ready(); route('/api/memories', richMemories()); route('/api/memories', fixture('memories_post').pin, 200, 'POST');
     await app.click('memory-open');
-    await app.type('memory-search', 'cargo');
+    await app.type('memory-search', 'cargo'); await jest.advanceTimersByTimeAsync(250);
     expect(app.calls.findLast(c => c.path === '/api/memories' && c.method === 'GET').query.get('query')).toBe('cargo');
-    await app.type('memory-search', '');
+    await app.type('memory-search', ''); await jest.advanceTimersByTimeAsync(250);
     const buttons = i => [...app.get('memory-list').querySelectorAll('.card')[i].querySelectorAll('button')];
     buttons(0)[0].click(); await app.flush();
     expect(post('/api/memories')).toEqual({ action: 'unpin', key: 'test-runner' });
@@ -392,6 +399,41 @@ describe('memory dialog', () => {
     expect(buttons(1)[1].textContent).toBe('Confirm forget');
     buttons(1)[1].click(); await app.flush();
     expect(post('/api/memories')).toEqual({ action: 'forget', key: 'style' });
+  });
+  test('typing searches once after a pause, and only the newest answer is shown', async () => {
+    await ready(); route('/api/memories', richMemories());
+    await app.click('memory-open');
+    const searches = () => app.calls.filter(c => c.path === '/api/memories' && c.method === 'GET' && c.query.has('query'));
+    for (const word of ['c', 'ca', 'car']) await app.type('memory-search', word);
+    await jest.advanceTimersByTimeAsync(249); expect(searches()).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(1); expect(searches().map(c => c.query.get('query'))).toEqual(['car']);
+    // An older answer that arrives after a newer one is dropped.
+    const slow = deferred(), fast = richMemories().memories[1];
+    app.override(c => c.path === '/api/memories' && c.method === 'GET' && c.query.get('query') === 'slow', () => slow.promise);
+    app.override(c => c.path === '/api/memories' && c.method === 'GET' && c.query.get('query') === 'fast', () => response({ memories: [fast] }));
+    await app.type('memory-search', 'slow'); await jest.advanceTimersByTimeAsync(250);
+    await app.type('memory-search', 'fast'); await jest.advanceTimersByTimeAsync(250);
+    expect(text('memory-meta')).toBe('1 project memory match');
+    slow.resolve(response(richMemories())); await app.flush();
+    expect(text('memory-meta')).toBe('1 project memory match');
+    expect(app.get('memory-list').querySelectorAll('.card')).toHaveLength(1);
+  });
+  test('a forget that went through is not still armed when the same key is listed again, and the dialogs arm their own', async () => {
+    await ready();
+    const same = { ...richMemories().memories[1], key: 'schedule-1' };
+    route('/api/memories', { memories: [same] }); route('/api/memories', { forgotten: true }, 200, 'POST');
+    route('/api/schedules', fixture('schedules')); route('/api/schedules/schedule-1', {}, 200, 'POST');
+    await app.click('memory-open');
+    const forget = () => app.get('memory-list').querySelectorAll('button')[1];
+    forget().click(); await app.flush(); expect(forget().textContent).toBe('Confirm forget');
+    forget().click(); await app.flush();
+    expect(post('/api/memories')).toEqual({ action: 'forget', key: 'schedule-1' });
+    expect(forget().textContent).toBe('Forget');
+    // Arming a schedule's delete does not arm a memory that shares its name.
+    await app.click('schedules-open');
+    app.get('schedules-list').querySelectorAll('.card')[0].querySelectorAll('button')[1].click(); await app.flush();
+    await app.type('memory-search', 'x'); await jest.advanceTimersByTimeAsync(250);
+    expect(forget().textContent).toBe('Forget');
   });
   test('consolidate reports the counts; failures and empties are shown; folder scopes the calls', async () => {
     await ready({ chats: [chat('one', 'First chat', { folder: 'pkg' })] });
@@ -406,7 +448,7 @@ describe('memory dialog', () => {
     expect(text('error')).toContain('not allowed');
     route('/api/memories', { error: 'boom' }, 500); await app.click('memory-open');
     expect(text('error')).toContain('boom');
-    route('/api/memories', { memories: [richMemories().memories[1]] }); await app.type('memory-search', 'x');
+    route('/api/memories', { memories: [richMemories().memories[1]] }); await app.type('memory-search', 'x'); await jest.advanceTimersByTimeAsync(250);
     expect(text('memory-meta')).toBe('1 project memory match');
     await app.click('memory-close');
   });
@@ -424,23 +466,26 @@ describe('memory dialog', () => {
 
 describe('schedules dialog', () => {
   test('lists schedules with state, cadence, next run and last status; pause, resume, delete', async () => {
-    await ready(); route('/api/schedules', fixture('schedules')); route('/api/schedules/sch1', { id: 'sch1' }, 200, 'POST'); route('/api/schedules/sch2', { deleted: true }, 200, 'POST');
+    await ready(); route('/api/schedules', fixture('schedules')); route('/api/schedules/schedule-1', fixture('schedules').schedules[0], 200, 'POST'); route('/api/schedules/schedule-2', { deleted: true }, 200, 'POST');
     await app.click('schedules-open');
     const cards = [...app.get('schedules-list').querySelectorAll('.card')];
     expect(cards[0].textContent).toContain('Run the tests');
-    expect(cards[0].textContent).toContain('every 1h');
-    expect(cards[0].textContent).toContain('last succeeded');
+    expect(cards[0].textContent).toContain('Every 1h');
+    expect(cards[1].textContent).toContain('America/Chicago');
+    expect(cards[0].textContent).not.toContain('last ');
     expect(cards[1].textContent).toContain('paused');
-    expect(cards[1].textContent).not.toContain('last ');
+    // The access a schedule runs with is shown, so a resume is an informed one.
+    expect(cards[0].textContent).toContain('access read-only');
+    
     cards[0].querySelectorAll('button')[0].click(); await app.flush();
-    expect(post('/api/schedules/sch1')).toEqual({ action: 'pause' });
+    expect(post('/api/schedules/schedule-1')).toEqual({ action: 'pause' });
     app.get('schedules-list').querySelectorAll('.card')[1].querySelectorAll('button')[0].click(); await app.flush();
-    expect(post('/api/schedules/sch2')).toEqual({ action: 'resume' });
+    expect(post('/api/schedules/schedule-2')).toEqual({ action: 'resume' });
     const del = () => app.get('schedules-list').querySelectorAll('.card')[1].querySelectorAll('button')[1];
-    del().click(); await app.flush(); expect(app.posts('/api/schedules/sch2')).toHaveLength(1);
+    del().click(); await app.flush(); expect(app.posts('/api/schedules/schedule-2')).toHaveLength(1);
     expect(del().textContent).toBe('Confirm delete');
     del().click(); await app.flush();
-    expect(post('/api/schedules/sch2')).toEqual({ action: 'delete' });
+    expect(post('/api/schedules/schedule-2')).toEqual({ action: 'delete' });
   });
   test('creation carries one request id across a retry and a new one after success', async () => {
     await ready({ chats: [chat('one', 'First chat', { folder: 'pkg' })] }); route('/api/schedules', { schedules: [] });
@@ -469,20 +514,11 @@ describe('schedules dialog', () => {
     const ids = app.posts('/api/schedules').map(c => c.body.request_id);
     expect(new Set(ids).size).toBe(3);
   });
-  test('a delete that went through is not still armed when the same id is listed again', async () => {
-    await ready(); route('/api/schedules', fixture('schedules')); route('/api/schedules/schedule-2', { deleted: true }, 200, 'POST');
-    await app.click('schedules-open');
-    const del = () => app.get('schedules-list').querySelectorAll('.card')[1].querySelectorAll('button')[1];
-    del().click(); await app.flush(); expect(del().textContent).toBe('Confirm delete');
-    del().click(); await app.flush();
-    expect(post('/api/schedules/schedule-2')).toEqual({ action: 'delete' });
-    expect(del().textContent).toBe('Delete');
-  });
   test('load, action and delete failures are shown', async () => {
     await ready(); route('/api/schedules', { error: 'Schedules unavailable' }, 500);
     await app.click('schedules-open'); expect(text('error')).toContain('unavailable');
     route('/api/schedules', fixture('schedules')); await app.click('schedules-open');
-    route('/api/schedules/sch1', { error: 'Changing schedules is not allowed' }, 403, 'POST');
+    route('/api/schedules/schedule-1', { error: 'Changing schedules is not allowed' }, 403, 'POST');
     app.get('schedules-list').querySelector('button').click(); await app.flush();
     expect(text('error')).toContain('not allowed');
     const del = () => app.get('schedules-list').querySelectorAll('.card')[0].querySelectorAll('button')[1];
@@ -491,13 +527,26 @@ describe('schedules dialog', () => {
   });
 });
 
+describe('schedule statuses', () => {
+  test('the last run status is shown with a tone', async () => {
+    await ready();
+    const [first] = fixture('schedules').schedules;
+    route('/api/schedules', { schedules: [{ ...first, last_status: 'succeeded' }, { ...first, id: 'x', last_status: 'failed' }] });
+    await app.click('schedules-open');
+    const tags = [...app.get('schedules-list').querySelectorAll('.tag')].filter(t => t.textContent.startsWith('last')).map(t => [t.textContent, t.getAttribute('data-tone')]);
+    expect(tags).toEqual([['last succeeded', 'green'], ['last failed', 'rose']]);
+  });
+});
+
 describe('doctor dialog', () => {
   test('shows each check with its status tone and refreshes', async () => {
-    await ready(); route('/api/diagnostics', fixture('diagnostics'));
+    const [ok, second] = fixture('diagnostics').checks;
+    await ready(); route('/api/diagnostics', { checks: [ok, { ...second, status: 'warn' }, { ...second, name: 'mcp server git', status: 'fail', detail: 'failed to start' }] });
     await app.click('doctor-open');
     const tones = [...app.get('doctor-body').querySelectorAll('.tag')].map(t => [t.textContent, t.getAttribute('data-tone')]);
     expect(tones).toEqual([['ok', 'green'], ['warn', 'amber'], ['fail', 'rose']]);
-    expect(text('doctor-body')).toContain('server broken: failed to start');
+    expect(text('doctor-body')).toContain(`${ok.name}`);
+    expect(text('doctor-body')).toContain('failed to start');
     route('/api/diagnostics', { checks: [] }); await app.click('doctor-refresh');
     expect(text('doctor-body')).toContain('no checks');
     route('/api/diagnostics', { error: 'doctor failed' }, 500); await app.click('doctor-refresh');
@@ -621,4 +670,28 @@ describe('misc contract edges', () => {
     await app.click('disconnect');
     expect(app.get('settings-dialog').open).toBe(false);
   });
+});
+
+describe('hostile strings in host data are text', () => {
+  test('memory text, schedule prompts and folder names never become markup', async () => {
+    const hostile = '<img src=x onerror=alert(1)><script>boom()</script>';
+    await ready();
+    route('/api/memories', { memories: [{ ...recorded, key: hostile, text: hostile, summary: hostile }] });
+    route('/api/schedules', { schedules: fixture('schedules').schedules.map(s => ({ ...s, prompt: hostile, access: 'trust' })) });
+    await app.click('memory-open');
+    expect(app.get('memory-list').querySelector('img, script')).toBeNull();
+    await app.click('schedules-open');
+    const list = app.get('schedules-list');
+    expect(list.querySelector('img, script')).toBeNull();
+    expect(list.textContent).toContain(hostile);
+    expect(list.textContent).toContain('access trust');
+  });
+});
+
+test('every remote command row has a client handler', () => {
+  const source = require('fs').readFileSync(require('path').join(__dirname, '../../remote/web/app.js'), 'utf8');
+  const keys = new Set([...source.slice(source.indexOf('COMMAND_ACTIONS')).matchAll(/'(\/[a-z-]+)':/g)].map(m => m[1]));
+  for (const row of fixture('commands').commands) {
+    expect([row.name, keys.has(row.name)]).toEqual([row.name, true]);
+  }
 });

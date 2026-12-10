@@ -904,31 +904,38 @@ $('overrides-clear').onclick = guard(() => setOverrides({ clear: true }, 'Sessio
 // evidence kind are shown as they are.
 const KIND_TONES = { finding: 'accent', preference: 'violet' };
 const kindTone = kind => KIND_TONES[kind] || '';
-const forgetting = new Set();
+const forgettingMemories = new Set();
+let memoriesVersion = 0, memoryTimer;
 async function loadMemories() {
+  const version = ++memoriesVersion;
   const query = $('memory-search').value.trim(), workspace = workspaceQuery();
   const data = await api('memories?' + [workspace, query ? `query=${encodeURIComponent(query)}` : ''].filter(Boolean).join('&'));
+  if (version !== memoriesVersion) return;
   $('memory-meta').textContent = `${data.memories.length} project ${data.memories.length === 1 ? 'memory' : 'memories'}${query ? ' match' : ''}`;
-  const change = (action, key) => guard(async () => { await api('memories', { action, key, ...(workspace ? { workspace: folderOf() } : {}) }); await loadMemories(); });
+  const change = (action, key) => guard(async () => { await api('memories', { action, key, ...(workspace ? { workspace: folderOf() } : {}) }); forgettingMemories.delete(key); await loadMemories(); });
   const rows = data.memories.map(m => {
     const tags = [tag(m.kind, kindTone(m.kind))];
     if (m.pinned) tags.push(tag('pinned', 'amber'));
+    if (m.stale) tags.push(tag('stale', 'rose'));
     if (m.evidence) tags.push(tag(m.evidence));
     tags.push(tag(`${Math.round(m.confidence * 100)}%`));
-    const sure = forgetting.has(m.key);
-    const forget = button(sure ? 'Confirm forget' : 'Forget', sure ? change('forget', m.key) : guard(() => { forgetting.add(m.key); return loadMemories(); }));
-    return card(m.key, tags, [button(m.pinned ? 'Unpin' : 'Pin', change(m.pinned ? 'unpin' : 'pin', m.key)), forget], m.text);
+    const sure = forgettingMemories.has(m.key);
+    const forget = button(sure ? 'Confirm forget' : 'Forget', sure ? change('forget', m.key) : guard(() => { forgettingMemories.add(m.key); return loadMemories(); }));
+    const node = card(m.key, tags, [button(m.pinned ? 'Unpin' : 'Pin', change(m.pinned ? 'unpin' : 'pin', m.key)), forget], m.text);
+    node.classList.toggle('stale', !!m.stale);
+    return node;
   });
   $('memory-list').replaceChildren(...(rows.length ? rows : [empty('No memories match.')]));
 }
 async function openMemory() {
-  setDrawer(false); $('memory-status').hidden = true; forgetting.clear();
+  setDrawer(false); $('memory-status').hidden = true; forgettingMemories.clear();
   if (!$('memory-dialog').open) $('memory-dialog').showModal();
   try { await loadMemories(); } catch (e) { error(e.message); }
 }
 $('memory-open').onclick = () => openMemory();
 $('memory-close').onclick = () => $('memory-dialog').close();
-$('memory-search').oninput = guard(() => loadMemories());
+// One search a pause in typing, and only the newest answer is shown.
+$('memory-search').oninput = () => { clearTimeout(memoryTimer); memoryTimer = setTimeout(guard(() => loadMemories()), 250); };
 $('memory-consolidate').onclick = guard(async () => {
   const { report } = await api('memories', { action: 'consolidate', ...(folderOf() ? { workspace: folderOf() } : {}) });
   status('memory-status', `Consolidated ${report.scanned} notes: merged ${report.merged_duplicates} duplicates, pruned ${report.pruned_stale} stale and ${report.pruned_capacity} over capacity, kept ${report.preserved_pins} pinned.`);
@@ -942,7 +949,7 @@ async function loadSchedules() {
   const data = await api('schedules' + (workspace ? '?' + workspace : ''));
   const rows = data.schedules.map(s => {
     const paused = s.state === 'paused';
-    const tags = [tag(s.state, paused ? 'amber' : 'green'), tag(s.cadence, 'accent'), tag(`profile ${s.profile}`)];
+    const tags = [tag(s.state, paused ? 'amber' : 'green'), tag(s.cadence, 'accent'), tag(`profile ${s.profile}`), tag(`access ${String(s.access).replace('_', '-')}`, s.access === 'trust' ? 'rose' : null)];
     if (s.next_due) tags.push(tag(`next ${new Date(s.next_due * 1000).toLocaleString()}`));
     if (s.last_status) tags.push(tag(`last ${s.last_status}`, s.last_status === 'succeeded' ? 'green' : 'rose'));
     const change = (action, label) => button(label, guard(async () => { await api(`schedules/${s.id}`, { action }); forgettingSchedules.delete(s.id); await loadSchedules(); }));
