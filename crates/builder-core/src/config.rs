@@ -22,7 +22,7 @@ pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile,
 pub use trust::{Gate, Gated, TrustChange, TrustState, TrustedWorkspace};
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
-pub use secret::Secret;
+pub use secret::{Secret, display_env_name};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -413,6 +413,12 @@ impl std::fmt::Debug for TransportOptions {
 /// the durable history, so the server's cached prefix ends before the turn it
 /// just generated and that turn is re-processed whether or not it carries its
 /// reasoning. Some servers also reject the field.
+///
+/// This governs the visible reasoning text only. The opaque provider state
+/// (Gemini thought signatures, Responses encrypted reasoning items, Anthropic
+/// signed thinking blocks) is a different thing: the API needs it back to keep
+/// a tool loop valid, so `strip` does not remove it, and it counts toward the
+/// prompt size. It is replayed only to the model that made it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningHistory {
@@ -776,6 +782,9 @@ pub struct SessionRuntimeConfig {
     pub completion: CompletionOptions,
     pub extra_body: BTreeMap<String, serde_json::Value>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Which server these requests go to ([`Profile::endpoint_key`]); stamped
+    /// on the provider state a reply carries.
+    pub endpoint: String,
 }
 
 impl SessionRuntimeConfig {
@@ -793,6 +802,7 @@ impl SessionRuntimeConfig {
             completion: profile.completion.clone(),
             extra_body: profile.extra_body.clone(),
             reasoning_effort: profile.reasoning_effort,
+            endpoint: profile.endpoint_key(),
         }
     }
 
@@ -807,14 +817,6 @@ impl From<&Profile> for SessionRuntimeConfig {
     }
 }
 impl Profile {
-    /// What identifies the server this profile points at: protocol and URL.
-    /// A session saves it with its profile, so a resume can tell that the
-    /// profile has been pointed somewhere else since.
-    #[must_use]
-    pub fn endpoint_key(&self) -> String {
-        format!("{} {}", self.api.as_str(), self.base_url)
-    }
-
     /// Whether the endpoint is on this machine or its own network.
     pub fn is_local(&self) -> bool {
         host::is_local_url(&self.base_url)
@@ -880,10 +882,10 @@ impl Profile {
             );
             // The value is not echoed: whoever wrote a credential here by
             // mistake must not see it repeated in an error or a log.
-            ensure!(
-                secret::is_valid_env_var_name(var),
-                "env_headers.{name} must be the name of an environment variable ([A-Za-z_][A-Za-z0-9_]*), not a value"
-            );
+            secret::check_env_var_name(var).with_context(|| format!("env_headers.{name}"))?;
+        }
+        if let Some(var) = &self.api_key_env {
+            secret::check_env_var_name(var).context("api_key_env")?;
         }
         if let Some(secret) = &self.api_key {
             secret.validate()?;
@@ -917,6 +919,36 @@ impl Profile {
         Ok(())
     }
 
+    /// A stable identity of the server this profile talks to: the scheme and
+    /// host (lowercased), port and path of `base_url`, without a trailing
+    /// slash, query or credentials. Two profiles with the same key reach the
+    /// same server, whatever they are named. The protocol leads, so a profile
+    /// pointed at the same URL over another API is a different endpoint: a
+    /// session saves the key with its profile, and a resume can tell that the
+    /// profile has been pointed somewhere else since.
+    #[must_use]
+    pub fn endpoint_key(&self) -> String {
+        format!("{} {}", self.api.as_str(), self.base_url_key())
+    }
+
+    fn base_url_key(&self) -> String {
+        match url::Url::parse(self.base_url.trim()) {
+            Ok(url) => {
+                let mut key = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+                if let Some(port) = url.port() {
+                    key.push_str(&format!(":{port}"));
+                }
+                key.push_str(url.path().trim_end_matches('/'));
+                key
+            }
+            Err(_) => self
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase(),
+        }
+    }
+
     /// This profile with its credentials hidden, for printing: a stored key,
     /// the value of each header and the proxy's user and password.
     /// `env_headers` holds the names of environment variables, never their
@@ -926,6 +958,12 @@ impl Profile {
         result.api_key = result.api_key.as_ref().map(Secret::redacted);
         for value in result.headers.values_mut() {
             *value = value.redacted();
+        }
+        // Names of variables are not secrets, but a key written where a name
+        // belongs must not be repeated: one display function masks those.
+        result.api_key_env = result.api_key_env.as_deref().map(secret::display_env_name);
+        for var in result.env_headers.values_mut() {
+            *var = secret::display_env_name(var);
         }
         result.transport = result.transport.redacted();
         result
@@ -2390,7 +2428,7 @@ allow_shell_prefixes = ["cargo test"]
         config.profiles.insert("p".into(), profile.clone());
         let mut overrides = ProfileOverrides::default();
         overrides
-            .parse_and_apply("headers.x-org=org-secret")
+            .parse_and_apply("headers.x-org=env:ORG_SECRET_VAR")
             .unwrap();
         overrides
             .parse_and_apply("env_headers.x-team=TEAM_TOKEN_VAR")

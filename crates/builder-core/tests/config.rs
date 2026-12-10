@@ -369,10 +369,7 @@ fn a_profile_with_a_bad_header_variable_proxy_or_extra_body_key_is_refused() {
             "[profiles.p.extra_body]\ngenerationConfig = {}",
             "generationConfig",
         ),
-        (
-            "[profiles.p.headers]\nX-A = \"Bearer ${1BAD}\"",
-            "environment variable name",
-        ),
+        ("[profiles.p.headers]\nX-A = \"Bearer ${1BAD}\"", "${...}"),
     ] {
         let error = profile(extra).unwrap_err().to_string();
         assert!(error.contains(message), "{extra}: {error}");
@@ -386,6 +383,69 @@ fn a_profile_with_a_bad_header_variable_proxy_or_extra_body_key_is_refused() {
     assert!(reserved("openai-responses", "store") && !reserved("openai-responses", "messages"));
     assert!(reserved("anthropic", "max_tokens") && !reserved("anthropic", "thinking"));
     assert!(reserved("gemini", "toolConfig") && !reserved("gemini", "safetySettings"));
+}
+
+/// A recognisable secret inside each malformed form is absent from the
+/// `Profile::validate` error, whatever the form and the field.
+#[test]
+fn profile_validation_never_echoes_a_malformed_secret() {
+    let validate = |extra: &str| {
+        let config = load(&format!("default_profile = \"p\"\n[profiles.p]\n{extra}")).unwrap();
+        format!("{:#}", config.profiles["p"].validate().unwrap_err())
+    };
+    for extra in [
+        "api_key = \"sk-${live SECRET}tail\"",
+        "api_key = \"env:sk-live-SECRET123\"",
+        "api_key = \"tok-${SECRET\"",
+        "api_key_env = \"sk-live-SECRET123\"",
+        "api_key_env = \"SECRET 1234567890abcdef\"",
+        "[profiles.p.headers]\nX-A = \"tok-${abc def SECRET}\"",
+        "[profiles.p.headers]\nX-A = { env = \"sk-live-SECRET123\" }",
+        "[profiles.p.env_headers]\nX-A = \"sk-live-SECRET123\"",
+        "[profiles.p.headers]\nX-A = \"{env:SECRET123}\"",
+    ] {
+        let error = validate(extra);
+        assert!(!error.contains("SECRET"), "{extra}: {error}");
+    }
+}
+
+/// A key written where a variable name belongs is valid (so no legitimate
+/// name can ever invalidate a config) but is masked in every display.
+#[test]
+fn a_key_shaped_variable_name_is_masked_everywhere_it_is_shown() {
+    let config = load(
+        "default_profile = \"p\"\n[profiles.p]\napi_key_env = \"sk_live_SECRETabc123\"\n[profiles.p.env_headers]\nX-A = \"ghp_SECRET0123456789abcdefABCDEF0123456789\"",
+    )
+    .unwrap();
+    let profile = &config.profiles["p"];
+    profile.validate().unwrap();
+    let shown = [
+        toml::to_string_pretty(&config.redacted()).unwrap(),
+        format!("{:?}", profile.redacted()),
+        builder_core::config::ProfileOverrides::describe_profile_setting(profile, "api_key_env")
+            .unwrap(),
+        builder_core::config::ProfileOverrides::describe_profile_setting(
+            profile,
+            "env_headers.x-a",
+        )
+        .unwrap(),
+    ]
+    .join("\n");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert!(
+        shown.contains("sk_l…") && shown.contains("looks like a key"),
+        "{shown}"
+    );
+    // The ordinary names stay readable.
+    let ordinary =
+        load("default_profile = \"p\"\n[profiles.p]\napi_key_env = \"HF_HUB_ENABLE_HF_TRANSFER\"")
+            .unwrap();
+    ordinary.profiles["p"].validate().unwrap();
+    assert!(
+        toml::to_string_pretty(&ordinary.redacted())
+            .unwrap()
+            .contains("HF_HUB_ENABLE_HF_TRANSFER")
+    );
 }
 
 #[test]

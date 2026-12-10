@@ -729,6 +729,9 @@ pub(super) async fn handle_set_command(
 
     let mut candidate = state.overrides().clone();
     candidate.apply_assignments(&args)?;
+    // Session overrides are stored in plain text: a header takes a reference
+    // to the environment, not the credential itself.
+    candidate.ensure_storable()?;
     state
         .apply_override_candidate(candidate, agent, store)
         .await?;
