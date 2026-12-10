@@ -346,6 +346,7 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
         max_rounds: Some(2),
         memory: Some(memory),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read only"))
@@ -393,6 +394,7 @@ async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(1),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -456,6 +458,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(1),
             utility: None,
+            notes_shown: Default::default(),
         };
         assert!(
             agent
@@ -736,6 +739,7 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1090,6 +1094,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         max_rounds: Some(2),
         memory: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)

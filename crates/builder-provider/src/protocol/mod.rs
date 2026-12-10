@@ -22,6 +22,15 @@ use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
+/// Stamp the state of a test reply the way the endpoint does: the model and
+/// server of the runtime that asked.
+#[cfg(test)]
+pub(crate) fn stamp_state(message: &mut Message, runtime: &SessionRuntimeConfig) {
+    let state = message.provider_state.as_mut().expect("a reply with state");
+    state.model = Some(runtime.model.clone());
+    state.endpoint = Some(runtime.endpoint.clone());
+}
+
 /// Upper bound on one response, streamed or buffered.
 pub(crate) const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -144,6 +153,23 @@ impl Protocol {
         self,
         response: reqwest::Response,
         stream: bool,
+        runtime: &SessionRuntimeConfig,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<Reply, Failure> {
+        let mut reply = self.decode_reply(response, stream, emit).await?;
+        // The parsers do not know where the reply came from; the state they
+        // keep is only good for that model on that server.
+        if let Some(state) = &mut reply.message.provider_state {
+            state.model = Some(runtime.model.clone());
+            state.endpoint = Some(runtime.endpoint.clone());
+        }
+        Ok(reply)
+    }
+
+    async fn decode_reply(
+        self,
+        response: reqwest::Response,
+        stream: bool,
         emit: &mut dyn FnMut(Event),
     ) -> std::result::Result<Reply, Failure> {
         match (self, stream) {
@@ -166,6 +192,14 @@ impl Protocol {
 /// [`default_api_key_envs_for_profile`]). Profile settings override the
 /// environment, and a host that is not an official vendor gets no ambient key.
 pub(super) fn resolve_credential(profile: &Profile) -> Result<Option<String>> {
+    resolve_credential_in(profile, |var| std::env::var(var).ok())
+}
+
+/// [`resolve_credential`] over any source of variables.
+fn resolve_credential_in(
+    profile: &Profile,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>> {
     if let Some(secret) = &profile.api_key {
         return secret.resolve().map(Some);
     }
@@ -174,7 +208,7 @@ pub(super) fn resolve_credential(profile: &Profile) -> Result<Option<String>> {
     }
     Ok(default_api_key_envs_for_profile(profile)
         .iter()
-        .find_map(|env| std::env::var(env).ok().filter(|v| !v.trim().is_empty())))
+        .find_map(|env| lookup(env).filter(|v| !v.trim().is_empty())))
 }
 
 /// Empty tool-call arguments mean "no arguments": a zero-argument tool then
@@ -351,7 +385,19 @@ pub(crate) fn in_stream_error(source: &str, error: &Value) -> Failure {
             || status.map_or_else(|| "error".to_owned(), |status| status.to_string()),
             str::to_owned,
         );
-    let reason = format!("{source} returned an in-stream {label}");
+    // The server's own words help more than its label, but one line of them:
+    // an error body can be long and is not ours to print whole.
+    let detail: String = text("message")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect();
+    let detail = detail.trim();
+    let reason = if detail.is_empty() {
+        format!("{source} returned an in-stream {label}")
+    } else {
+        format!("{source} returned an in-stream {label}: {detail}")
+    };
     if transient {
         Failure::transient(reason)
     } else {
@@ -372,9 +418,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn stamp() -> SessionRuntimeConfig {
+        SessionRuntimeConfig {
+            model: "m".into(),
+            ..SessionRuntimeConfig::from_profile(&Profile::default())
+        }
+    }
+
     async fn decode(protocol: Protocol, body: &[u8]) -> std::result::Result<Reply, Failure> {
         let response = reqwest::Response::from(http::Response::new(body.to_vec()));
-        protocol.decode(response, true, &mut |_| {}).await
+        protocol.decode(response, true, &stamp(), &mut |_| {}).await
     }
 
     const ANTHROPIC: Protocol = Protocol::Anthropic { oauth: false };
@@ -406,6 +459,62 @@ mod tests {
             "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"hi\"}}}}\n\n{tail}"
         )
         .into_bytes()
+    }
+
+    /// What `config connect` makes of each preset reads the vendor's own
+    /// variables, so a subscription token or a Google key works as it does
+    /// for a profile written by hand.
+    #[test]
+    fn a_connected_preset_reads_every_ambient_variable_of_its_vendor() {
+        use builder_core::config::find_preset;
+        let only =
+            |var: &'static str| move |name: &str| (name == var).then(|| "the-key".to_owned());
+        for (preset, var) in [
+            ("anthropic", "ANTHROPIC_OAUTH_TOKEN"),
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            ("gemini", "GOOGLE_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+        ] {
+            let profile = find_preset(preset).unwrap().to_profile();
+            assert_eq!(
+                resolve_credential_in(&profile, only(var))
+                    .unwrap()
+                    .as_deref(),
+                Some("the-key"),
+                "{preset} with only {var}"
+            );
+            assert_eq!(resolve_credential_in(&profile, |_| None).unwrap(), None);
+        }
+        // An explicit variable still wins over the ambient table.
+        let mut profile = find_preset("anthropic").unwrap().to_profile();
+        profile.api_key_env = Some("MY_KEY".into());
+        let lookup = |name: &str| Some(format!("value-of-{name}"));
+        let error = resolve_credential_in(&profile, lookup).unwrap_err();
+        assert!(error.to_string().contains("MY_KEY"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_provider_state_of_a_reply_records_the_model_that_made_it() {
+        let body = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs\",\"encrypted_content\":\"ENC\",\"summary\":[]}}\n\n\
+            data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m\",\"delta\":\"hi\"}\n\n\
+            data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        let response = reqwest::Response::from(http::Response::new(body.to_vec()));
+        let reply = Protocol::OpenAiResponses
+            .decode(
+                response,
+                true,
+                &SessionRuntimeConfig {
+                    model: "gpt-5".into(),
+                    ..stamp()
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let state = reply.message.provider_state.expect("reasoning kept");
+        assert_eq!(state.model.as_deref(), Some("gpt-5"));
+        assert_eq!(state.endpoint, Some(stamp().endpoint));
     }
 
     #[tokio::test]

@@ -1578,8 +1578,9 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
     let req = host.requests.lock().unwrap()[0].clone();
     assert_eq!(req["model"], "qwen4-overridden");
     assert_eq!(req["reasoning_effort"], "low");
-    // A reasoning request takes no sampling parameters.
-    assert!(req.get("temperature").is_none(), "{req}");
+    // Chat Completions to a model that is not an OpenAI reasoning family keeps
+    // the sampling asked for beside the effort.
+    assert!(req.get("temperature").is_some(), "{req}");
 
     control.shutdown().await;
     server.abort();

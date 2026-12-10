@@ -104,6 +104,7 @@ impl Fixture {
             approval: ApprovalMode::Trust,
             max_rounds: Some(10),
             utility: None,
+            notes_shown: Default::default(),
         };
         Self { home, store, agent }
     }

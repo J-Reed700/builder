@@ -152,6 +152,7 @@ impl Fixture {
             // Above the final-rounds budget notice, which varies per round.
             max_rounds: Some(20),
             utility: None,
+            notes_shown: Default::default(),
         };
         let mut events = Vec::new();
         agent
@@ -440,6 +441,7 @@ async fn a_run_has_no_round_budget_unless_one_is_requested() {
         approval: ApprovalMode::Trust,
         max_rounds: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)

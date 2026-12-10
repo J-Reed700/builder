@@ -510,6 +510,95 @@ async fn config_connect_adds_a_preset_and_refuses_to_replace_a_profile() {
     assert!(unknown.contains("Unknown preset"), "{unknown}");
 }
 
+/// `config connect anthropic` with only a Claude subscription token set: the
+/// profile it makes does not pin `ANTHROPIC_API_KEY`, so the token is enough.
+#[tokio::test]
+async fn config_connect_anthropic_works_with_only_the_oauth_token_set() {
+    let run = |oauth: Option<&str>| {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
+        command
+            .env_remove("BUILDER_HOME")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN")
+            .arg("--home")
+            .arg(home.path())
+            .arg("-C")
+            .arg(workspace.path())
+            .args(["config", "connect", "anthropic"])
+            .stdin(std::process::Stdio::null());
+        if let Some(token) = oauth {
+            command.env("ANTHROPIC_OAUTH_TOKEN", token);
+        }
+        async move {
+            let output = command.output().await.unwrap();
+            let profile = Config::load(home.path()).unwrap().profiles["anthropic"].clone();
+            (ok(&output), profile)
+        }
+    };
+    let (report, profile) = run(Some("sk-ant-oat-test")).await;
+    assert!(!report.contains("none of which is set"), "{report}");
+    assert!(profile.api_key_env.is_none(), "{profile:?}");
+    // With neither set, the report names both variables.
+    let (report, _) = run(None).await;
+    assert!(
+        report.contains("ANTHROPIC_OAUTH_TOKEN or ANTHROPIC_API_KEY"),
+        "{report}"
+    );
+}
+
+/// `config validate` says what a profile asks that will not reach the model,
+/// as warnings, and never as errors.
+#[tokio::test]
+async fn config_validate_warns_about_sampling_and_effort_that_are_not_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cli = Cli::new(home.path(), workspace.path());
+    ok(&cli
+        .run(&[
+            "config",
+            "connect",
+            "openai-responses",
+            "--name",
+            "reasoner",
+        ])
+        .await);
+    ok(&cli
+        .run(&[
+            "--profile",
+            "reasoner",
+            "config",
+            "set",
+            "temperature=0.3",
+            "reasoning_effort=high",
+        ])
+        .await);
+    ok(&cli
+        .run(&["config", "connect", "anthropic", "--name", "claude"])
+        .await);
+    ok(&cli
+        .run(&[
+            "--profile",
+            "claude",
+            "config",
+            "set",
+            "model=my-deployment",
+            "reasoning_effort=high",
+        ])
+        .await);
+    let output = ok(&cli.run(&["config", "validate"]).await);
+    assert!(
+        output.contains("[warning] profiles.reasoner: temperature not sent"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[warning] profiles.claude: reasoning_effort high is ignored"),
+        "{output}"
+    );
+    assert!(output.contains("configuration valid"), "{output}");
+}
+
 #[tokio::test]
 async fn doctor_fails_on_required_tool_probes_and_warns_about_an_unadvertised_model() {
     let server = serve(

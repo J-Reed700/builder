@@ -244,6 +244,7 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
             max_rounds: Some(2),
             memory: None,
             utility: None,
+            notes_shown: Default::default(),
         };
         agent
             .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -362,6 +363,7 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
         max_rounds: Some(1),
         memory: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)

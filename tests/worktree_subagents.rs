@@ -272,6 +272,7 @@ impl Fixture {
             approval,
             max_rounds: Some(6),
             utility: None,
+            notes_shown: Default::default(),
         }
     }
 }

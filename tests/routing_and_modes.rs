@@ -235,6 +235,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         approval: ApprovalMode::Trust,
         max_rounds: Some(10),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "Update hello.txt").unwrap();
 
@@ -386,6 +387,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
         approval: ApprovalMode::Trust,
         max_rounds: Some(10),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "Fix data.txt").unwrap();
 
@@ -538,6 +540,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         approval: ApprovalMode::Trust,
         max_rounds: Some(10),
         utility: None,
+        notes_shown: Default::default(),
     };
 
     // Turn 1: /plan on
@@ -845,6 +848,7 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(4),
         utility: None,
+        notes_shown: Default::default(),
     };
 
     let mut emit = |_: AgentEvent| {};
@@ -1457,6 +1461,7 @@ fn routed_fixture(profile: Profile, replies: Vec<Message>) -> RoutedFixture {
         approval: ApprovalMode::Trust,
         max_rounds: Some(12),
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "work").unwrap();
     RoutedFixture {

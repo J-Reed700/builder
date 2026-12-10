@@ -9,6 +9,7 @@ mod execution;
 mod guard;
 mod progress;
 mod request;
+pub mod request_notes;
 pub mod routing;
 mod run;
 pub mod subagent;
@@ -110,6 +111,10 @@ pub struct Agent<P> {
     /// workspace, so it is never routed and its calls are billed at its own
     /// model's price. `None` leaves those calls to this agent's own model.
     pub utility: Option<Box<Agent<P>>>,
+    /// The request notes this agent has already shown (see [`request_notes`]).
+    /// Per agent, so a note shown in one session, subagent or scheduled run is
+    /// still shown in the next.
+    pub notes_shown: request_notes::Shown,
 }
 
 impl<P> Agent<P> {
@@ -281,6 +286,7 @@ impl Agent<Endpoint> {
                     approval: self.approval,
                     max_rounds: None,
                     utility: None,
+                    notes_shown: Default::default(),
                 }))
             })
             .transpose()?;

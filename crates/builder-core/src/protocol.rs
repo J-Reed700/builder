@@ -24,9 +24,11 @@ impl std::fmt::Display for Role {
 
 /// Reasoning continuity a provider needs back with an assistant turn and that
 /// means nothing to anyone else: Gemini's thought signatures, the Responses
-/// API's encrypted reasoning items. Builder never reads `data`; it stores it
-/// with the message and hands it back to the API that produced it
-/// ([`Message::provider_state_for`]), never to another.
+/// API's encrypted reasoning items, Anthropic's signed thinking blocks.
+/// Builder never reads `data`; it stores it with the message and hands it back
+/// to the API and the model that produced it ([`Message::provider_state_for`]),
+/// never to another: a signature from one model is rejected by the next, and
+/// that rejection is permanent for the request.
 ///
 /// It is part of the durable history, so it persists and resumes with the
 /// session, counts toward prompt-size estimates (it is sent on every request),
@@ -34,6 +36,16 @@ impl std::fmt::Display for Role {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderState {
     pub api: Api,
+    /// The model that produced `data`. State saved before this was recorded
+    /// has none, so it is never replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The endpoint it came from ([`Profile::endpoint_key`](crate::config::Profile::endpoint_key)):
+    /// the same model id on another server (a gateway, Azure, Vertex) checks
+    /// signatures and encrypted items on its own terms. Without one, never
+    /// replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     pub data: Value,
 }
 
@@ -72,12 +84,17 @@ impl Message {
         }
     }
 
-    /// The provider state to replay when this turn goes to `api`: `None` when
-    /// there is none or it came from a different API.
-    pub fn provider_state_for(&self, api: Api) -> Option<&Value> {
+    /// The provider state to replay when this turn goes to `model` on `api`
+    /// at `endpoint`: `None` when there is none, or it came from a different
+    /// API, model or endpoint, or does not say where it came from.
+    pub fn provider_state_for(&self, api: Api, model: &str, endpoint: &str) -> Option<&Value> {
         self.provider_state
             .as_ref()
-            .filter(|state| state.api == api)
+            .filter(|state| {
+                state.api == api
+                    && state.model.as_deref() == Some(model)
+                    && state.endpoint.as_deref() == Some(endpoint)
+            })
             .map(|state| &state.data)
     }
 
@@ -249,6 +266,8 @@ mod tests {
         Message {
             provider_state: Some(ProviderState {
                 api,
+                model: Some("m1".into()),
+                endpoint: Some("https://e1".into()),
                 data: json!({"calls": {"c1": "opaque-signature-bytes"}}),
             }),
             ..Message::text(Role::Assistant, "answer")
@@ -259,17 +278,54 @@ mod tests {
     fn provider_state_is_replayed_only_to_the_api_that_made_it() {
         let message = with_state(Api::Gemini);
         assert_eq!(
-            message.provider_state_for(Api::Gemini),
+            message.provider_state_for(Api::Gemini, "m1", "https://e1"),
             Some(&json!({"calls": {"c1": "opaque-signature-bytes"}}))
         );
         for api in [Api::OpenAi, Api::OpenAiResponses, Api::Anthropic] {
-            assert!(message.provider_state_for(api).is_none(), "{api}");
+            assert!(
+                message
+                    .provider_state_for(api, "m1", "https://e1")
+                    .is_none(),
+                "{api}"
+            );
         }
         assert!(
             Message::text(Role::Assistant, "x")
-                .provider_state_for(Api::Gemini)
+                .provider_state_for(Api::Gemini, "m1", "https://e1")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn provider_state_is_not_replayed_to_another_model_or_when_the_model_is_unknown() {
+        let message = with_state(Api::Gemini);
+        assert!(
+            message
+                .provider_state_for(Api::Gemini, "m2", "https://e1")
+                .is_none()
+        );
+        assert!(
+            message
+                .provider_state_for(Api::Gemini, "", "https://e1")
+                .is_none()
+        );
+        // The same model id on another endpoint is another server's business.
+        assert!(
+            message
+                .provider_state_for(Api::Gemini, "m1", "https://e2")
+                .is_none()
+        );
+        // State stored before the model was recorded has none, and is dropped.
+        let old: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":"x","provider_state":{"api":"gemini","data":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.provider_state.as_ref().unwrap().model, None);
+        assert!(
+            old.provider_state_for(Api::Gemini, "gemini-3-pro", "")
+                .is_none()
+        );
+        assert!(old.provider_state_for(Api::Gemini, "", "").is_none());
     }
 
     #[test]

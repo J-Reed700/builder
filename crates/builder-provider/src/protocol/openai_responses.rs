@@ -20,9 +20,12 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Reasoning items to send back, from the turn's stored state.
-fn reasoning_items(message: &Message) -> impl Iterator<Item = &Value> {
+fn reasoning_items<'a>(
+    message: &'a Message,
+    runtime: &SessionRuntimeConfig,
+) -> impl Iterator<Item = &'a Value> {
     message
-        .provider_state_for(Api::OpenAiResponses)
+        .provider_state_for(Api::OpenAiResponses, &runtime.model, &runtime.endpoint)
         .and_then(|data| data["reasoning"].as_array())
         .into_iter()
         .flatten()
@@ -47,7 +50,7 @@ pub(super) fn encode(
             }
             Role::User => input.push(user_text(message.content.as_deref().unwrap_or(""))),
             Role::Assistant => {
-                input.extend(reasoning_items(message).cloned());
+                input.extend(reasoning_items(message, runtime).cloned());
                 if let Some(text) = message.content.as_deref().filter(|t| !t.is_empty()) {
                     input.push(json!({
                         "type": "message",
@@ -118,13 +121,12 @@ pub(super) fn encode(
     if let Some(top_p) = runtime.completion.top_p {
         body["top_p"] = json!(top_p);
     }
-    let level = if options.suppress_thinking {
-        Some(builder_core::config::ReasoningEffort::None)
-    } else {
-        runtime.reasoning_effort
-    };
-    let reasoning = effort::responses(&runtime.model, level);
-    if reasoning.can_reason() {
+    let reasoning = effort::responses(
+        &runtime.model,
+        runtime.reasoning_effort,
+        options.suppress_thinking,
+    );
+    if reasoning.sends_reasoning() {
         // The items come back whatever the level, so the history can replay them.
         body["include"] = json!(["reasoning.encrypted_content"]);
         body["reasoning"] = match reasoning {
@@ -136,13 +138,19 @@ pub(super) fn encode(
     for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
-    // A reasoning request takes no sampling parameters.
-    if body
-        .get("reasoning")
-        .is_some_and(|reasoning| reasoning["effort"] != "none")
-    {
-        effort::drop_sampling(&mut body, ["temperature", "top_p", "top_k"]);
-    }
+    // Judged on the final body: reasoning is off only by an explicit `none`.
+    let reasoning_on = effort::openai_reasoning_on(
+        &runtime.model,
+        body.get("reasoning")
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str),
+    );
+    effort::enforce_sampling(
+        &mut body,
+        Api::OpenAiResponses,
+        &runtime.model,
+        reasoning_on,
+    );
     Ok(Request { body, prompt_bytes })
 }
 
@@ -243,6 +251,8 @@ impl Parts {
             tool_call_id: None,
             provider_state: (!self.items.is_empty()).then(|| ProviderState {
                 api: Api::OpenAiResponses,
+                model: None,
+                endpoint: None,
                 data: json!({"reasoning": self.items}),
             }),
         };
@@ -382,7 +392,10 @@ impl StreamState {
         match value["type"].as_str() {
             // The error event carries `code` and `message` at its top level.
             Some("error") => {
-                return Err(in_stream_error("OpenAI", &json!({"code": value["code"]})));
+                return Err(in_stream_error(
+                    "OpenAI",
+                    &json!({"code": value["code"], "message": value["message"]}),
+                ));
             }
             Some("response.failed") => {
                 return Err(in_stream_error("OpenAI", &value["response"]["error"]));
@@ -554,6 +567,96 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_is_sent_only_for_an_effort_or_a_reasoning_family() {
+        // No effort: a family reasons by itself and the items are asked for;
+        // anything else is sent nothing about reasoning.
+        for model in ["o3", "gpt-5", "gpt-5.1-codex", "codex-mini-latest"] {
+            let sent = body(&runtime(model, None), &user(), &[]);
+            assert_eq!(sent["reasoning"], json!({"summary": "auto"}), "{model}");
+            assert!(sent.get("include").is_some(), "{model}");
+        }
+        for model in [
+            "chatgpt-4o-latest",
+            "gpt-5-chat-latest",
+            "gpt-4.1",
+            "qwen3-32b",
+            "some-gateway-model",
+        ] {
+            let sent = body(&runtime(model, None), &user(), &[]);
+            assert!(sent.get("reasoning").is_none(), "{model}");
+            assert!(sent.get("include").is_none(), "{model}");
+        }
+        // An effort is the user's opt-in, for a model that can take it.
+        let opted = body(
+            &runtime("qwen3-32b", Some(ReasoningEffort::High)),
+            &user(),
+            &[],
+        );
+        assert_eq!(opted["reasoning"]["effort"], "high");
+        let chat = body(
+            &runtime("gpt-5-chat-latest", Some(ReasoningEffort::High)),
+            &user(),
+            &[],
+        );
+        assert!(chat.get("reasoning").is_none());
+        // A derived request switches reasoning off only where the model reasons.
+        let derived = Options {
+            suppress_thinking: true,
+            ..options()
+        };
+        let sent = encode(&runtime("qwen3-32b", None), &user(), &[], &derived)
+            .unwrap()
+            .body;
+        assert!(sent.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn sampling_is_kept_where_responses_accepts_it_and_dropped_where_it_is_rejected() {
+        let sampled = |model: &str, effort| {
+            let mut config = runtime(model, effort);
+            config.completion.temperature = Some(0.7);
+            config.completion.top_p = Some(0.9);
+            config.completion.presence_penalty = Some(0.5);
+            config.completion.frequency_penalty = Some(0.5);
+            config.completion.min_p = Some(0.1);
+            encode(&config, &user(), &[], &options()).unwrap()
+        };
+        // A reasoning family without an effort set still reasons: dropped.
+        let family = sampled("o3", None);
+        for key in [
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "min_p",
+        ] {
+            assert!(family.body.get(key).is_none(), "{key}");
+        }
+        // A model that is not a reasoning family keeps it, effort or not.
+        for effort in [None, Some(ReasoningEffort::High)] {
+            let kept = sampled("qwen3-32b", effort);
+            assert_eq!(kept.body["temperature"], 0.7);
+            assert_eq!(kept.body["top_p"], 0.9);
+        }
+        assert_eq!(sampled("gpt-5-chat-latest", None).body["temperature"], 0.7);
+        // `gpt-5.1` defaults to no reasoning, so with no effort set it takes
+        // sampling; with one it does not.
+        assert_eq!(sampled("gpt-5.1", None).body["temperature"], 0.7);
+        assert!(
+            sampled("gpt-5.1", Some(ReasoningEffort::Low))
+                .body
+                .get("temperature")
+                .is_none()
+        );
+        // A look-alike id is not a family, so it keeps sampling and gets no `reasoning`.
+        for model in ["o1-like-local", "o200k", "o3pro-local"] {
+            let kept = sampled(model, None);
+            assert_eq!(kept.body["temperature"], 0.7, "{model}");
+            assert!(kept.body.get("reasoning").is_none(), "{model}");
+        }
+    }
+
+    #[test]
     fn a_derived_request_asks_for_no_reasoning() {
         let options = Options {
             suppress_thinking: true,
@@ -647,6 +750,8 @@ mod tests {
         Message {
             provider_state: Some(ProviderState {
                 api: Api::OpenAiResponses,
+                model: Some("o3".into()),
+                endpoint: Some(runtime("o3", None).endpoint),
                 data: json!({"reasoning": [{"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC", "summary": []}]}),
             }),
             tool_calls: vec![ToolCall {
@@ -711,6 +816,33 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_history_strip_keeps_provider_state_and_send_changes_nothing_here() {
+        use builder_core::config::ReasoningHistory;
+        let messages = [Message::text(Role::User, "go"), reasoning_turn()];
+        for history in [ReasoningHistory::Strip, ReasoningHistory::Send] {
+            let mut config = runtime("o3", None);
+            config.reasoning_history = history;
+            let sent = body(&config, &messages, &[]).to_string();
+            assert!(sent.contains("ENC"), "{history:?}: the API needs it back");
+        }
+    }
+
+    #[test]
+    fn encrypted_reasoning_is_not_replayed_to_another_model_on_the_same_api() {
+        let messages = [Message::text(Role::User, "go"), reasoning_turn()];
+        // Made by `o3`: replayed to `o3`, never to `gpt-5` after a `/model`.
+        assert!(
+            body(&runtime("o3", None), &messages, &[])
+                .to_string()
+                .contains("ENC")
+        );
+        let after = body(&runtime("gpt-5", None), &messages, &[]).to_string();
+        assert!(!after.contains("ENC"), "{after}");
+        // The reply is still there, only its opaque state stays behind.
+        assert!(after.contains("Reading."));
+    }
+
+    #[test]
     fn a_reply_keeps_the_encrypted_items_in_its_provider_state() {
         let reply = parse(
             &json!({"status": "completed", "output": [
@@ -726,7 +858,7 @@ mod tests {
         assert_eq!(message.tool_calls[0].id, "call_abc");
         assert_eq!(message.tool_calls[0].function.arguments, "{}");
         assert_eq!(
-            message.provider_state_for(Api::OpenAiResponses).unwrap()["reasoning"][0]["encrypted_content"],
+            message.provider_state.as_ref().unwrap().data["reasoning"][0]["encrypted_content"],
             "ENC"
         );
         let usage = reply.usage.unwrap();
@@ -833,12 +965,7 @@ mod tests {
             r#"{"path":"."}"#
         );
         assert_eq!(reply.message.tool_calls[0].id, "call_1");
-        assert!(
-            reply
-                .message
-                .provider_state_for(Api::OpenAiResponses)
-                .is_some()
-        );
+        assert!(reply.message.provider_state.is_some());
         assert_eq!(reply.usage.unwrap().prompt_tokens, Some(50));
         assert_eq!(
             events
@@ -869,6 +996,20 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, Event::Usage(u) if u.prompt_tokens == Some(70)))
+        );
+    }
+
+    #[test]
+    fn a_stream_error_event_keeps_the_servers_message() {
+        let (reply, _) = stream_events(&[
+            json!({"type": "error", "code": "invalid_api_key", "message": "Incorrect key provided"}),
+        ]);
+        let failure = reply.unwrap_err();
+        assert!(!failure.retry);
+        assert!(failure.reason.contains("invalid_api_key"), "{failure:?}");
+        assert!(
+            failure.reason.contains("Incorrect key provided"),
+            "{failure:?}"
         );
     }
 

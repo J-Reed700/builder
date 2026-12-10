@@ -892,6 +892,7 @@ mod tests {
             approval: ApprovalMode::Trust,
             max_rounds: None,
             utility: None,
+            notes_shown: Default::default(),
         };
         let calls = [
             call("a", "read_file", json!({"path": "x"})),

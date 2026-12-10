@@ -403,6 +403,7 @@ mod tests {
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
             utility: None,
+            notes_shown: Default::default(),
         };
         let mut task = start_memory_task(&agent, home.path(), &config);
         assert_eq!(
@@ -597,6 +598,7 @@ mod tests {
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
             utility: None,
+            notes_shown: Default::default(),
         };
 
         let mut task = start_memory_task(&agent, home.path(), &config);
@@ -750,6 +752,7 @@ mod tests {
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(2),
             utility: None,
+            notes_shown: Default::default(),
         };
 
         let mut task = start_memory_task(&agent, home.path(), &config);

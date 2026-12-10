@@ -1232,6 +1232,8 @@ fn provider_state_survives_the_journal_and_a_checkpoint() {
     let assistant = Message {
         provider_state: Some(ProviderState {
             api: Api::Gemini,
+            model: Some("m".into()),
+            endpoint: Some("https://e".into()),
             data: serde_json::json!({"text": null, "calls": {"call_1": "sig"}}),
         }),
         ..Message::text(Role::Assistant, "answer")

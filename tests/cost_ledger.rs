@@ -108,6 +108,7 @@ fn fixture(profile: Profile, provider: Priced) -> Fixture {
         approval: ApprovalMode::Trust,
         max_rounds: None,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.submit(&mut store, "go").unwrap();
     Fixture {
@@ -269,6 +270,7 @@ async fn compaction_runs_on_the_utility_target_and_is_billed_at_its_price() {
         approval: ApprovalMode::Trust,
         max_rounds: None,
         utility: None,
+        notes_shown: Default::default(),
     }));
     for turn in 0..16 {
         f.store

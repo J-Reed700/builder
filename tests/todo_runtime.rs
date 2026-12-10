@@ -110,6 +110,7 @@ impl Fixture {
             approval: ApprovalMode::Trust,
             max_rounds: Some(8),
             utility: None,
+            notes_shown: Default::default(),
         }
     }
 }

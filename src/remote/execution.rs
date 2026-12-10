@@ -521,6 +521,7 @@ async fn drive(
         session: session.clone(),
         approval,
         utility: None,
+        notes_shown: Default::default(),
     };
     agent.route_utility_to(small)?;
     // What this run ignored or could not load shows in its status.
