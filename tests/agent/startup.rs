@@ -150,6 +150,37 @@ fn a_project_is_parsed_from_the_bytes_the_gate_read() {
 }
 
 #[test]
+fn a_session_saved_on_another_profile_starts_without_its_overrides() {
+    use builder_config::Stack;
+    use builder_store::Store;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("s", "local", home.path(), "system").unwrap();
+    let mut overrides = ProfileOverrides::default();
+    overrides
+        .apply_assignments(&["model=local-only".into(), "max_attempts=2".into()])
+        .unwrap();
+    let mut config = config(None);
+    config
+        .profiles
+        .insert("other".into(), config.profiles["local"].clone());
+    let local = Stack::open(&config, &[], Some("local")).unwrap();
+    store
+        .save_session_profile(&id, "local", &local.base().endpoint_key(), &overrides)
+        .unwrap();
+
+    // Opened on another profile (a host's `--profile`), the overrides made for
+    // `local` stay behind, even the portable ones, and the record is kept.
+    let other = Stack::open(&config, &[], Some("other")).unwrap();
+    let (restored, said) =
+        builder_app::bootstrap::startup::resumed_overrides(&mut store, &id, &other).unwrap();
+    assert_eq!(restored, ProfileOverrides::default());
+    assert!(said.is_empty());
+    let (kept, _) = builder_app::bootstrap::startup::saved_overrides(&store, &id, &local).unwrap();
+    assert_eq!(kept, overrides);
+}
+
+#[test]
 fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_servers() {
     use builder_config::Stack;
     use builder_store::Store;

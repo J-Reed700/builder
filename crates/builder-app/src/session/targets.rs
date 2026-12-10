@@ -7,9 +7,22 @@
 //! session there either; the session's own profile stays allowed, since it
 //! was admitted when the session started. The terminal fixes none.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use builder_config::{Admission, Config, Profile, SessionInputs, Stack};
 use std::sync::{Arc, Mutex};
+
+/// The refusal of a move away from the profile a host fixes ([`admission`]),
+/// typed so a caller can answer it apart from the others.
+#[derive(Debug)]
+pub struct HostFixesProfile;
+
+impl std::fmt::Display for HostFixesProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The host fixes the endpoint profile")
+    }
+}
+
+impl std::error::Error for HostFixesProfile {}
 
 /// Whether `fixed` is a profile other than `name`.
 pub fn fixes_another(fixed: Option<&str>, name: &str) -> bool {
@@ -24,7 +37,8 @@ fn pins_away_from(fixed: Option<&str>, stack: &Stack, name: &str) -> bool {
 
 /// [`Stack::admission`] for a session on `stack`, under `fixed`: no role,
 /// fallback or escalation may move the session to another profile than the
-/// one fixed, as no request may select one.
+/// one fixed, as no request may select one. That refusal is a
+/// [`HostFixesProfile`].
 pub fn admission(
     stack: &Stack,
     user: &Config,
@@ -37,10 +51,9 @@ pub fn admission(
     };
     let own = stack.name().to_owned();
     Admission::new(move |name, profile, same_endpoint| {
-        ensure!(
-            name == own || !fixes_another(Some(&fixed), name),
-            "The host fixes the endpoint profile"
-        );
+        if name != own && fixes_another(Some(&fixed), name) {
+            return Err(HostFixesProfile.into());
+        }
         admission.check(name, profile, same_endpoint)
     })
 }

@@ -7,7 +7,7 @@ use super::{RemoteOptions, error::ApiError};
 use anyhow::Result;
 use builder_app::agent::RoleTable;
 use builder_config::{
-    Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override,
+    Config, Gate, Profile, ProfileOverrides, Resolved, SessionInputs, Stack, describe_override,
 };
 use builder_core::domain::session::SessionRepository;
 use builder_store::{Session, Store};
@@ -56,7 +56,7 @@ impl ChatProfile {
             }
             None => ProfileOverrides::default(),
         };
-        let effective = Self::effective(options, &stack, &overrides)?;
+        let effective = Self::resolved(options, &stack, &overrides)?.profile;
         Ok(Self {
             stack,
             overrides,
@@ -64,13 +64,16 @@ impl ChatProfile {
         })
     }
 
-    pub(super) fn effective(
+    /// The chat on `stack` with its stored `overrides`, the project's values
+    /// and the host's flags for that profile: the profile it runs, and the
+    /// overrides that make it, which the router reads a chosen model from.
+    pub(super) fn resolved(
         options: &RemoteOptions,
         stack: &Stack,
         overrides: &ProfileOverrides,
-    ) -> Result<Profile> {
+    ) -> Result<Resolved> {
         let flags = options.flags_for(stack.config(), stack.name())?;
-        Ok(stack.resolve(overrides.clone(), &flags)?.profile)
+        stack.resolve(overrides.clone(), &flags)
     }
 }
 
@@ -247,8 +250,9 @@ pub(super) fn edit_overrides(
         next.set_model(model)
             .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     }
-    let running = ChatProfile::effective(options, stack, &next)
-        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let running = ChatProfile::resolved(options, stack, &next)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
+        .profile;
     config
         .check_run(profile, &running)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
@@ -268,12 +272,19 @@ pub(super) fn role_table(
     overrides: &ProfileOverrides,
 ) -> Result<RoleTable, ApiError> {
     let name = stack.name();
-    let running = ChatProfile::effective(options, stack, overrides)
+    let running = ChatProfile::resolved(options, stack, overrides)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-    let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
+    let inputs = SessionInputs::shared(overrides, options.typed_flags(user));
     let admission =
         builder_app::session::targets::admission(stack, user, inputs, options.profile.as_deref());
-    Ok(builder_app::session::router_for(name, &running, user, overrides, admission).role_table())
+    Ok(builder_app::session::router_for(
+        name,
+        &running.profile,
+        user,
+        &running.overrides,
+        admission,
+    )
+    .role_table())
 }
 
 /// A role target this edit sets must be one the router would adopt. One it
@@ -379,7 +390,8 @@ pub(super) fn overrides_json(overrides: &ProfileOverrides) -> Vec<Value> {
         .collect()
 }
 
-/// The chat's state from the store, as `GET /api/sessions/{id}` returns it.
+/// The chat's state from the store, as `GET /api/sessions/{id}` returns it,
+/// on the profile it runs on at this host ([`RemoteOptions::chat_profile`]).
 /// A profile that no longer resolves is reported in `profile_error` and not
 /// shown as a valid blank.
 pub(super) fn view(
@@ -390,10 +402,11 @@ pub(super) fn view(
 ) -> Result<Value> {
     let archived = store.chat_archived(&session.id)?;
     let tip = store.chat_tip(&session.id)?;
+    let profile = options.chat_profile(session);
     let mut value = json!({
         "id": session.id,
         "title": session.title,
-        "profile": session.profile,
+        "profile": profile,
         "model": null,
         "overrides": [],
         "archived": archived,
@@ -405,7 +418,7 @@ pub(super) fn view(
             config,
             Some((store, &session.id)),
             &gate,
-            Some(&session.profile),
+            Some(profile),
         )
     }) {
         Ok(chat) => {

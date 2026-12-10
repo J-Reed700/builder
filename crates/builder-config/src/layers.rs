@@ -189,6 +189,31 @@ impl TypedFlags {
             on: stack.endpoint_id(),
         }
     }
+
+    /// The flags that apply on the endpoint `here` identifies
+    /// ([`endpoint_id`]): all of them on the one they were typed for, anywhere
+    /// else only the portable ones, with the keys left out. Flags that name no
+    /// endpoint were typed for `asking`'s.
+    ///
+    /// # Errors
+    /// A key that cannot be reset.
+    pub fn applied_on(&self, here: &str, asking: &str) -> Result<(ProfileOverrides, Vec<String>)> {
+        let typed_for = if self.on.is_empty() { asking } else { &self.on };
+        let mut flags = self.flags.clone();
+        let dropped = if here == typed_for {
+            Vec::new()
+        } else {
+            flags.retain_portable()?
+        };
+        Ok((flags, dropped))
+    }
+}
+
+/// What identifies the endpoint profile `name` selects: its name, server URL
+/// and protocol, the same three the router compares.
+#[must_use]
+pub fn endpoint_id(name: &str, profile: &Profile) -> String {
+    format!("{name} {}", profile.endpoint_key())
 }
 
 impl SessionInputs {
@@ -625,17 +650,7 @@ impl Stack {
         );
         // The flags describe the endpoint they were typed for: on it they all
         // apply, anywhere else only the portable ones.
-        let typed_on = if typed.on.is_empty() {
-            self.endpoint_id()
-        } else {
-            typed.on.clone()
-        };
-        let mut flags = typed.flags.clone();
-        let dropped = if stack.endpoint_id() == typed_on {
-            Vec::new()
-        } else {
-            flags.retain_portable()?
-        };
+        let (flags, dropped) = typed.applied_on(&stack.endpoint_id(), &self.endpoint_id())?;
         let mut session = keep_session.cloned().unwrap_or_default();
         if let Some(model) = model.filter(|model| *model != stack.base().model) {
             session.set_model(model)?;
@@ -798,11 +813,10 @@ impl Stack {
         self
     }
 
-    /// What identifies the endpoint this stack selects: the profile's name,
-    /// server URL and protocol, the same three the router compares.
+    /// What identifies the endpoint this stack selects ([`endpoint_id`]).
     #[must_use]
     pub fn endpoint_id(&self) -> String {
-        format!("{} {}", self.name, self.base.endpoint_key())
+        endpoint_id(&self.name, &self.base)
     }
 
     /// What the project's files asked for that was left out (an alias a

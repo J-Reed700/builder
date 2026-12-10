@@ -82,11 +82,10 @@ fn host(home: &Path, workspace: &Path, origin: &str) -> RemoteControl {
         config_home: home.to_owned(),
         workspace: workspace.to_owned(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::Ask,
         max_rounds: None,
         origin: origin.into(),
-        started_on: None,
     })
     .unwrap()
 }

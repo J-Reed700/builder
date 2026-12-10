@@ -176,7 +176,7 @@ The global `--model`, `--base-url`, `--set KEY=VALUE` and `--pipeline KEY=VALUE`
 - **Endpoint-bound overrides** apply only to the profile the host was started on (`--profile NAME`, or the default profile): `--model`, `--base-url`, and the `--set` keys `model`, `base_url`, `api`, `context_tokens`, `max_output_tokens`, `stream_usage` (a server capability), `reasoning_history` (model-specific), `completion.*` (sampling) and `extra_body.*`. A chat that selects another profile keeps that profile's own endpoint, credentials, model and sampling, so a local `--base-url` never receives a cloud profile's API key.
 - **Behavior overrides** apply to every profile: the remaining `--set` keys (`stream`, `tools`, `auto_compact`, `compact_at_percent`, `max_attempts`, the timeouts) and every `--pipeline` setting, since they describe how this host drives any model.
 
-`--profile` also fixes the profile for every chat. The profile list shows the effective model for each profile.
+`--profile` also fixes the profile for every chat. A chat saved on another profile runs on the fixed one, without the overrides it saved there, as `builder resume --profile` would resume it, and its record moves to the fixed profile at its next run. The profile list shows the effective model for each profile.
 
 Chats started through the browser load skills and MCP servers through the same trust-gated loader as the terminal. A workspace's `.builder/mcp.json` is honored only when the workspace is in the user config's `trusted_workspaces`; otherwise it is ignored, never spawned, and the run's notices say so.
 

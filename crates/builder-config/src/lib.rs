@@ -17,7 +17,7 @@ pub mod trust;
 mod validate;
 pub use layers::{
     Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
-    Source, Stack, Switched, TypedFlags, dropped_flags_notice, load_project,
+    Source, Stack, Switched, TypedFlags, dropped_flags_notice, endpoint_id, load_project,
 };
 pub use model_settings::ModelSettings;
 pub use overrides::{

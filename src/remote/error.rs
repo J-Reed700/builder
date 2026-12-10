@@ -206,11 +206,10 @@ mod tests {
             config_home: home.path().into(),
             workspace: workspace.clone(),
             profile: None,
-            overrides: Default::default(),
+            flags: Default::default(),
             approval: builder_app::agent::ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         })
         .unwrap();
         let shared = control.shared.clone();

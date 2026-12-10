@@ -355,11 +355,10 @@ impl Host {
             config_home: home.path().into(),
             workspace: workspace.path().into(),
             profile: None,
-            overrides: Default::default(),
+            flags: Default::default(),
             approval,
             max_rounds: Some(5),
             origin: url.clone(),
-            started_on: None,
         })
         .unwrap();
         let token = std::fs::read_to_string(control.token_path()).unwrap();
@@ -727,11 +726,10 @@ async fn pause_during_approval_rejects_late_allow_and_restart_does_not_run() {
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::Ask,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     assert_eq!(
@@ -1149,11 +1147,10 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
         config_home: config_home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1517,11 +1514,13 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides,
+        flags: builder_config::TypedFlags {
+            flags: overrides,
+            ..Default::default()
+        },
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1584,6 +1583,108 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
 
     control.shutdown().await;
     server.abort();
+    host.control.shutdown().await;
+}
+
+/// A host that fixes its profile runs a chat saved on another one on its own,
+/// as `builder resume --profile` would: the overrides saved for the old
+/// profile stay behind, the record moves, and the host's `--model` stands
+/// against the router's first move as the terminal's does.
+#[tokio::test]
+async fn a_fixed_host_runs_a_chat_saved_on_another_profile_on_its_own() {
+    let host = Host::new(vec![answer("On the fixed profile")], ApprovalMode::ReadOnly).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    let (local, base) = config
+        .profile(None)
+        .map(|(n, p)| (n.to_owned(), p))
+        .unwrap();
+    let mut fixed = base.clone();
+    // A planner on the same server: without the chosen model the first round
+    // would go to it.
+    fixed.routing.planner = Some(builder_config::RoleTarget {
+        profile: None,
+        model: Some("planner-model".into()),
+    });
+    config.profiles.insert("fixed".into(), fixed);
+    config.save(host.home.path()).unwrap();
+
+    let mut store = Store::open(host.home.path()).unwrap();
+    let workspace = host.workspace.path().canonicalize().unwrap();
+    let id = store.create("hi", &local, &workspace, "system").unwrap();
+    let mut saved = builder_config::ProfileOverrides::default();
+    saved
+        .apply_assignments(&["temperature=0.9".into()])
+        .unwrap();
+    store
+        .save_session_profile(&id, &local, &base.endpoint_key(), &saved)
+        .unwrap();
+
+    let mut flags = builder_config::ProfileOverrides::default();
+    flags.set_model("host-model").unwrap();
+    let control = RemoteControl::new(RemoteOptions {
+        home: host.home.path().into(),
+        config_home: host.home.path().into(),
+        workspace: host.workspace.path().into(),
+        profile: Some("fixed".into()),
+        flags: builder_config::TypedFlags {
+            flags,
+            ..Default::default()
+        },
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(5),
+        origin: host.url.clone(),
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = control.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let get = |path: String| {
+        host.client
+            .get(format!("http://{address}/api/{path}"))
+            .header("x-builder-token", &host.token)
+            .send()
+    };
+
+    // Shown on the host's profile, without the old profile's overrides.
+    let shown: Value = get(format!("sessions/{id}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shown["profile"], "fixed");
+    assert_eq!(shown["overrides"], json!([]));
+
+    let response = host
+        .client
+        .post(format!("http://{address}/api/run"))
+        .header("x-builder-token", &host.token)
+        .header("origin", &host.url)
+        .json(&json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "session": id,
+            "operation": {"action": "message", "prompt": "Go on"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = host.requests.lock().unwrap()[0].clone();
+    assert_eq!(request["model"], "host-model");
+    assert_ne!(request.get("temperature"), Some(&json!(0.9)), "{request}");
+    control.shutdown().await;
+    server.abort();
+    assert_eq!(store.session(&id).unwrap().profile, "fixed");
     host.control.shutdown().await;
 }
 
@@ -3432,11 +3533,10 @@ async fn undo_restoring_files_follows_the_host_ceiling() {
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4291,11 +4391,10 @@ async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_run_and_conf
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

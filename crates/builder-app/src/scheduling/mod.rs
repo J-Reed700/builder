@@ -5,7 +5,7 @@ use crate::{
     memory::MemoryRuntime,
 };
 use anyhow::{Context, Result, ensure};
-use builder_config::{Config, ProfileOverrides, SessionInputs};
+use builder_config::{Config, ProfileOverrides, SessionInputs, TypedFlags};
 use builder_core::domain::{
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
@@ -158,15 +158,19 @@ where
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
     )?;
-    let mut router = crate::agent::MacroPhaseRouter::new(
-        definition.profile.clone(),
-        agent.profile.clone(),
-        stack.config().profiles.clone(),
-    )
-    .with_admission(stack.admission(
-        config.clone(),
-        SessionInputs::fixed(&ProfileOverrides::default(), &ProfileOverrides::default()),
-    ));
+    // A scheduled run has no overrides and no flags of its own.
+    let mut router = crate::session::router_for(
+        &definition.profile,
+        &agent.profile,
+        stack.config(),
+        &ProfileOverrides::default(),
+        crate::session::targets::admission(
+            &stack,
+            &config,
+            SessionInputs::shared(&ProfileOverrides::default(), TypedFlags::default()),
+            None,
+        ),
+    );
     let router = router.is_active().then_some(&mut router);
     agent
         .run_with_options(

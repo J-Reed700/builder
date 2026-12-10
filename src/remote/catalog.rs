@@ -215,7 +215,7 @@ async fn routing(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> R
     read(shared, move |store, options| {
         let session = scoped_session(store, options, &id)?;
         let admitted = Admitted::open(options, Some((store, &id)), &session.workspace, |_| {
-            Some(session.profile.clone())
+            Some(options.chat_profile(&session).to_owned())
         })?;
         session::routing_view(
             options,
@@ -284,11 +284,13 @@ async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQue
                 _ => (None, &options.workspace),
             };
             let admitted = Admitted::open(options, saved, workspace, |config| {
-                Some(options.profile.clone().unwrap_or_else(|| {
-                    chosen
-                        .as_ref()
-                        .map_or_else(|| config.default_profile.clone(), |s| s.profile.clone())
-                }))
+                Some(match &chosen {
+                    Some(session) => options.chat_profile(session).to_owned(),
+                    None => options
+                        .profile
+                        .clone()
+                        .unwrap_or_else(|| config.default_profile.clone()),
+                })
             })?;
             Ok((admitted.chat.name().to_owned(), admitted.chat.effective))
         }
@@ -466,7 +468,7 @@ fn apply(
             let Admitted {
                 config, mut chat, ..
             } = Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
-                Some(stored.profile.clone())
+                Some(options.chat_profile(&stored).to_owned())
             })?;
             session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
             builder_app::session::save_record(
@@ -539,20 +541,22 @@ fn apply(
     })
 }
 
-/// `/escalate` for a chat ([`escalate_stored`]), with the router's admission
-/// of the chat's stack. A host that fixes its profile answers a move to
-/// another endpoint with 403; every other refusal is a conflict.
+/// `/escalate` for a chat ([`escalate_stored`]), with the admission every run
+/// of the chat has ([`builder_app::session::targets::admission`]). A host
+/// that fixes its profile answers a move to another one with 403; every other
+/// refusal is a conflict.
 fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiError> {
     let options = &shared.options;
     let stored = store.session(id)?;
     let Admitted { config, chat, .. } =
         Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
-            Some(stored.profile.clone())
+            Some(options.chat_profile(&stored).to_owned())
         })?;
-    let flags = options.flags_for(&config, chat.name())?;
-    let admission = chat.stack.admission(
-        config.clone(),
-        builder_config::SessionInputs::fixed(&chat.overrides, &flags),
+    let admission = builder_app::session::targets::admission(
+        &chat.stack,
+        &config,
+        builder_config::SessionInputs::shared(&chat.overrides, options.typed_flags(&config)),
+        options.profile.as_deref(),
     );
     let stored = StoredChat {
         session: id,
@@ -561,7 +565,7 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
         overrides: &chat.overrides,
         running: &chat.effective,
     };
-    match escalate_stored(store, &stored, admission, options.profile.is_some()) {
+    match escalate_stored(store, &stored, admission) {
         Ok(escalated) => {
             if escalated.crossed {
                 shared.end_grants(id);
@@ -656,6 +660,11 @@ mod tests {
     /// `local` has a reviewer: the profile `cloud` (another endpoint) or, when
     /// `same_endpoint`, a bigger model on `local` itself.
     fn fixture(same_endpoint: bool) -> Fixture {
+        fixture_on(same_endpoint, None)
+    }
+
+    /// [`fixture`] on a host that fixes the profile `fixed`, if any.
+    fn fixture_on(same_endpoint: bool, fixed: Option<&str>) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -679,12 +688,11 @@ mod tests {
             home: home.path().into(),
             config_home: home.path().into(),
             workspace: workspace.path().into(),
-            profile: None,
-            overrides: Default::default(),
+            profile: fixed.map(str::to_owned),
+            flags: Default::default(),
             approval: ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         })
         .unwrap();
         let mut store = Store::open(home.path()).unwrap();
@@ -767,6 +775,40 @@ mod tests {
         let error = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();
         assert_eq!(f.store.session(&f.id).unwrap().profile, "local");
         drop(error);
+    }
+
+    #[test]
+    fn a_host_that_fixes_its_profile_refuses_a_reviewer_on_another_with_403() {
+        let mut f = fixture_on(false, Some("local"));
+        grant(&f);
+        let error = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(f.store.session(&f.id).unwrap().profile, "local");
+        assert!(granted(&f));
+    }
+
+    #[test]
+    fn a_chat_saved_on_another_profile_escalates_from_the_one_the_host_fixes() {
+        let mut f = fixture_on(true, Some("local"));
+        let cloud = Config::load(f._home.path()).unwrap().profiles["cloud"].clone();
+        let mut saved = ProfileOverrides::default();
+        saved.apply_assignments(&["stream=false".into()]).unwrap();
+        f.store
+            .save_session_profile(&f.id, "cloud", &cloud.endpoint_key(), &saved)
+            .unwrap();
+        // `local`'s reviewer, a bigger model there: `cloud` has none.
+        let value = escalate(&f.control.shared, &mut f.store, &f.id).unwrap();
+        assert_eq!(value["profile"], "local");
+        assert_eq!(value["model"], "big");
+        assert_eq!(f.store.session(&f.id).unwrap().profile, "local");
+        let (kept, _) = f
+            .store
+            .session_overrides(&f.id, &Config::default().profiles["local"])
+            .unwrap();
+        assert!(
+            kept.get("stream").is_none(),
+            "cloud's override stays behind"
+        );
     }
 
     #[test]
