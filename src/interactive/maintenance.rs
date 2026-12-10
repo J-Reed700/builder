@@ -300,6 +300,7 @@ pub(super) fn start_memory_task(
 mod tests {
     use super::*;
     use builder::agent::{ApprovalMode, SYSTEM};
+    use builder_core::domain::memory::MemoryRepository;
     use builder_core::domain::protocol::{Message, Role};
     use builder_core::domain::session::SessionRepository;
 

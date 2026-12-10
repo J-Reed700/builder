@@ -1,7 +1,7 @@
 //! Versioned memory persistence and durable evidence queries.
 use super::Store;
 use crate::{
-    domain::memory::{Memory, MemoryKind, TaskState, validate_vector},
+    domain::memory::{Memory, MemoryKind, MemoryRepository, TaskState, validate_vector},
     domain::protocol::{Message, ToolCall},
 };
 use anyhow::{Result, ensure};
@@ -33,28 +33,6 @@ PRAGMA user_version=4;";
 const MEMORY_QUERY_ROWS: usize = 64;
 
 impl Store {
-    /// Select source reads independently of intervening shell results and prose.
-    /// Both halves of the tool exchange must still be active and durable.
-    pub fn memory_source_reads(
-        &self,
-        session: &str,
-        after: i64,
-        call_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(i64, Message, ToolCall)>> {
-        self.memory_tool_exchanges("read_file", session, after, call_id, limit)
-    }
-    /// Select active finished shell executions in chronological order so episodic
-    /// memory can learn from failure → passing fix sequences.
-    pub fn memory_shell_runs(
-        &self,
-        session: &str,
-        after: i64,
-        call_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(i64, Message, ToolCall)>> {
-        self.memory_tool_exchanges("shell", session, after, call_id, limit)
-    }
     /// The newest `limit` active, finished exchanges of tool `tool` after
     /// sequence `after`, oldest first, as `(result seq, result, request)`.
     ///
@@ -109,9 +87,30 @@ impl Store {
         exchanges.reverse();
         Ok(exchanges)
     }
-    /// Select active user messages after `after` in chronological order for
-    /// capturing explicit user corrections and persistent preferences.
-    pub fn memory_user_messages(
+}
+
+impl MemoryRepository for Store {
+    fn memory_source_reads(
+        &self,
+        session: &str,
+        after: i64,
+        call_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message, ToolCall)>> {
+        self.memory_tool_exchanges("read_file", session, after, call_id, limit)
+    }
+
+    fn memory_shell_runs(
+        &self,
+        session: &str,
+        after: i64,
+        call_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, Message, ToolCall)>> {
+        self.memory_tool_exchanges("shell", session, after, call_id, limit)
+    }
+
+    fn memory_user_messages(
         &self,
         session: &str,
         after: i64,
@@ -135,12 +134,14 @@ impl Store {
         messages.reverse();
         Ok(messages)
     }
-    pub fn memory_latest_user(&self, session: &str) -> Result<Option<(i64, Message)>> {
+
+    fn memory_latest_user(&self, session: &str) -> Result<Option<(i64, Message)>> {
         let row: Option<(i64, String)> = self.conn.query_row("SELECT seq,body FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user' ORDER BY seq DESC LIMIT 1", [session], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         row.map(|(seq, body)| Ok((seq, serde_json::from_str(&body)?)))
             .transpose()
     }
-    pub fn memory_events(
+
+    fn memory_events(
         &self,
         session: &str,
         after: i64,
@@ -159,35 +160,35 @@ impl Store {
         result.reverse();
         Ok(result)
     }
-    pub fn memory_event_active(&self, session: &str, seq: i64) -> Result<bool> {
+
+    fn memory_event_active(&self, session: &str, seq: i64) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1)",
             params![session, seq],
             |r| r.get(0),
         )?)
     }
-    pub fn memory_latest_seq(&self, session: &str) -> Result<i64> {
+
+    fn memory_latest_seq(&self, session: &str) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?1 AND active=1",
             [session],
             |r| r.get(0),
         )?)
     }
-    pub fn memory_get(
-        &self,
-        scope: &str,
-        key: &str,
-        revision: Option<i64>,
-    ) -> Result<Option<Memory>> {
+
+    fn memory_get(&self, scope: &str, key: &str, revision: Option<i64>) -> Result<Option<Memory>> {
         let body:Option<String>=self.conn.query_row("SELECT r.body FROM memory_revisions r JOIN memories m ON r.scope=m.scope AND r.key=m.key WHERE m.scope=?1 AND m.key=?2 AND m.forgotten=0 AND r.revision=COALESCE(?3,m.revision)",params![scope,key,revision],|r|r.get(0)).optional()?;
         body.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
-    pub fn memory_list(&self, scope: &str) -> Result<Vec<Memory>> {
+
+    fn memory_list(&self, scope: &str) -> Result<Vec<Memory>> {
         let mut stmt=self.conn.prepare("SELECT r.body FROM memories m JOIN memory_revisions r ON r.scope=m.scope AND r.key=m.key AND r.revision=m.revision WHERE m.scope=?1 AND m.forgotten=0 ORDER BY m.rowid DESC LIMIT 10000")?;
         let rows = stmt.query_map([scope], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
-    pub fn memory_put(&mut self, scope: &str, expected: i64, mut memory: Memory) -> Result<Memory> {
+
+    fn memory_put(&mut self, scope: &str, expected: i64, mut memory: Memory) -> Result<Memory> {
         ensure!(
             !memory.key.is_empty()
                 && memory.key.len() <= 100
@@ -267,7 +268,8 @@ impl Store {
         tx.commit()?;
         Ok(memory)
     }
-    pub fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()> {
+
+    fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()> {
         let tx = self.journal_transaction()?;
         ensure!(tx.execute("UPDATE memories SET forgotten=1 WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,expected])?==1,"Memory revision conflict or missing memory");
         tx.execute(
@@ -281,7 +283,8 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
+
+    fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>> {
         let words = query
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|s| !s.is_empty())
@@ -297,7 +300,8 @@ impl Store {
             .query_map(params![scope, words], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub fn memory_vector(
+
+    fn memory_vector(
         &self,
         scope: &str,
         key: &str,
@@ -322,7 +326,8 @@ impl Store {
             })
             .transpose()
     }
-    pub fn memory_set_vector(
+
+    fn memory_set_vector(
         &mut self,
         scope: &str,
         key: &str,
@@ -338,7 +343,8 @@ impl Store {
         ensure!(self.conn.execute("INSERT OR REPLACE INTO memory_vectors SELECT scope,key,revision,?4,?5 FROM memories WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,revision,fingerprint,bytes])?==1,"Embedding target revision changed or was forgotten");
         Ok(())
     }
-    pub fn memory_save_task(&mut self, session: &str, state: &TaskState) -> Result<()> {
+
+    fn memory_save_task(&mut self, session: &str, state: &TaskState) -> Result<()> {
         ensure!(
             state.next_action.len() <= 1200
                 && state.questions.len() <= 8
@@ -352,11 +358,13 @@ impl Store {
         self.conn.execute("INSERT INTO memory_tasks VALUES(?1,?2,?3) ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,body=excluded.body",params![session,state.source_seq,serde_json::to_string(state)?])?;
         Ok(())
     }
-    pub fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
+
+    fn memory_task(&self, session: &str) -> Result<Option<TaskState>> {
         let body:Option<String>=self.conn.query_row("SELECT t.body FROM memory_tasks t JOIN messages m ON m.session_id=t.session AND m.seq=t.through_seq WHERE t.session=?1 AND m.active=1",[session],|r|r.get(0)).optional()?;
         body.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
-    pub fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
+
+    fn memory_extraction_cursor(&self, session: &str) -> Result<i64> {
         // Only completed batches are considered. Rows left as 'attempted' by
         // older versions recorded a failed generation and are eligible again.
         Ok(self
@@ -369,7 +377,8 @@ impl Store {
             .optional()?
             .unwrap_or(0))
     }
-    pub fn memory_extraction_done(&mut self, session: &str, seq: i64) -> Result<()> {
+
+    fn memory_extraction_done(&mut self, session: &str, seq: i64) -> Result<()> {
         self.conn.execute("INSERT INTO memory_extraction VALUES(?1,?2,'done') ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq,status='done'",params![session,seq])?;
         Ok(())
     }

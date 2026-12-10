@@ -7,6 +7,7 @@
 //! of it; everything here is a person's action.
 
 use super::{ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation};
+use builder_core::domain::memory::MemoryRepository;
 use builder_core::{
     domain::memory::{EvidenceKind, Memory, MemoryKind},
     store::Store,
@@ -388,6 +389,7 @@ impl Memories for StoreMemories<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::memory::MemoryRepository;
     use builder_core::domain::session::SessionRepository;
     use builder_core::{
         domain::memory::{Evidence, digest},
