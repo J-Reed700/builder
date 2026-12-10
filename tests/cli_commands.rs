@@ -1610,7 +1610,7 @@ async fn doctor_and_models_still_work_when_a_trusted_projects_file_is_broken() {
 }
 
 #[tokio::test]
-async fn model_text_through_a_project_alias_says_where_it_went() {
+async fn model_text_through_a_project_alias_says_where_it_went_and_pick_model_excludes_model() {
     let server = serve(
         Tools::Faithful,
         json!({"data":[{"id":"test-model"}]}),
@@ -1660,6 +1660,14 @@ async fn model_text_through_a_project_alias_says_where_it_went() {
     .await;
     ok(&output);
     assert!(!stderr(&output).contains("Using "), "{}", stderr(&output));
+
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "x", "--pick-model", "chat"],
+    )
+    .await;
+    assert!(failed(&output).contains("--pick-model"));
 }
 
 #[tokio::test]
