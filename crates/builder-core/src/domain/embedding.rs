@@ -4,13 +4,15 @@
 use anyhow::Result;
 use std::{future::Future, pin::Pin};
 
-/// An embedding in progress, boxed so the runtime can hold any [`Embedder`].
-pub type BoxedEmbedding<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
+/// An embedding in progress, boxed so the runtime can hold any [`Embedder`],
+/// and `Send` so it can run on a spawned task.
+pub type BoxedEmbedding<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// Turns text into vectors. Every vector returned passes
 /// [`validate_vector`](super::memory::validate_vector). An embedder is `Send`
-/// so that an agent holding one can still move between threads.
-pub trait Embedder: Send {
+/// so that an agent holding one can still move between threads, and `Sync` so
+/// that an embedding, which borrows it, is `Send` too.
+pub trait Embedder: Send + Sync {
     /// The vector for `text`.
     fn embed<'a>(&'a self, text: &'a str) -> BoxedEmbedding<'a, Vec<f32>>;
 
