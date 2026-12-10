@@ -43,7 +43,7 @@ pub struct Switch {
 
 impl Switch {
     /// What a session may start on: references resolve ([`Config::check_run`]).
-    pub fn check_run(&self) -> Result<()> {
+    pub(super) fn check_run(&self) -> Result<()> {
         self.stack.config().check_run(&self.name, &self.profile)
     }
 
