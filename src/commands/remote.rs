@@ -42,6 +42,7 @@ pub(crate) async fn run(
         approval: cli.approval_mode(),
         max_rounds: cli.max_rounds.map(usize::from),
         origin: public_origin,
+        started_on: None,
     })?;
     match command {
         Some(RemoteCommand::Connect {

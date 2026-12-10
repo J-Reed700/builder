@@ -815,9 +815,16 @@ fn save_session_overrides(home: &std::path::Path, session: &str, assignments: &[
                 .collect::<Vec<String>>(),
         )
         .unwrap();
-    builder_core::store::Store::open(home)
+    let mut store = builder_core::store::Store::open(home).unwrap();
+    let profile = store
+        .sessions()
         .unwrap()
-        .save_session_overrides(session, &overrides)
+        .into_iter()
+        .find(|saved| saved.id == session)
+        .unwrap()
+        .profile;
+    store
+        .save_session_profile(session, &profile, "", &overrides)
         .unwrap();
 }
 

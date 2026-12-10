@@ -782,14 +782,16 @@ pub(super) async fn switch_agent(
     Ok(())
 }
 
-/// Write the session's record: its profile and its own overrides, together.
+/// Write the session's record: its profile, the server that profile points at
+/// (`base`'s) and its own overrides, together.
 pub(super) fn save_session_record(
     store: &mut Store,
     session: &str,
     profile_name: &str,
+    base: &Profile,
     overrides: &ProfileOverrides,
 ) -> Result<()> {
-    store.save_session_profile(session, profile_name, overrides)
+    store.save_session_profile(session, profile_name, &base.endpoint_key(), overrides)
 }
 
 fn print_effective_settings(

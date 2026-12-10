@@ -38,6 +38,10 @@ pub struct RemoteOptions {
     pub approval: ApprovalMode,
     pub max_rounds: Option<usize>,
     pub origin: String,
+    /// The profile the host started on, which `overrides` were typed for. Set
+    /// once when the host starts ([`RemoteControl::new`]); until then, and for
+    /// a host built without one, it is `profile`, else the config's default.
+    pub started_on: Option<String>,
 }
 
 impl RemoteOptions {
@@ -51,7 +55,11 @@ impl RemoteOptions {
     /// (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) apply
     /// to every profile.
     pub(crate) fn flags_for(&self, config: &Config, name: &str) -> Result<ProfileOverrides> {
-        let started_on = self.profile.as_deref().unwrap_or(&config.default_profile);
+        let started_on = self
+            .started_on
+            .as_deref()
+            .or(self.profile.as_deref())
+            .unwrap_or(&config.default_profile);
         let mut flags = self.overrides.clone();
         if name != started_on {
             let _ = flags.retain_portable()?;
@@ -171,6 +179,9 @@ impl RemoteControl {
         let gate =
             builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
         let (stack, _) = crate::startup::open_stack(&config, &gate, options.profile.as_deref())?;
+        // Pinned here: a later change of `default_profile` in config.toml must
+        // not move the command-line overrides to another profile.
+        options.started_on = Some(stack.name().to_owned());
         let resolved = stack.resolve(
             ProfileOverrides::default(),
             &options.flags_for(&config, stack.name())?,
@@ -287,6 +298,7 @@ mod tests {
             approval: ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
+            started_on: None,
         }
     }
 
@@ -309,6 +321,23 @@ mod tests {
             )
             .unwrap()
             .profile
+    }
+
+    #[test]
+    fn the_profile_the_host_started_on_is_pinned_against_a_later_default() {
+        let mut config = config();
+        let mut host = options(None, &["model=local-override"]);
+        // Pinned once, as `RemoteControl::new` does.
+        host.started_on = Some("local".into());
+        assert_eq!(effective(&host, &config, "local").model, "local-override");
+        // config.toml now names another default: the flags still belong to the
+        // profile the host started on, and the new default is not given them.
+        config.default_profile = "cloud".into();
+        assert_eq!(effective(&host, &config, "local").model, "local-override");
+        assert_eq!(effective(&host, &config, "cloud").model, "cloud-model");
+        // Unpinned, they would have followed the default.
+        host.started_on = None;
+        assert_eq!(effective(&host, &config, "cloud").model, "local-override");
     }
 
     #[test]
