@@ -103,7 +103,7 @@ To give a new route a fixture:
    server would send.
 
 Current names: `commands`, `status`, `status_no_grant`, `session`, `models`,
-`files`, `memories`, `memories_consolidate`, `schedules`, `diagnostics`, `undo`,
+`files`, `memories`, `memories_post`, `schedules`, `diagnostics`, `undo`,
 `undo_confirmation`, `escalate`. Only `commands` is written by a Rust test so far; the
 others follow `pr19-api.md` until their routes' tests take them over.
 
