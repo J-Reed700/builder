@@ -9,8 +9,9 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-# Fixture-only `Config::save`. Tests enable it through a dev-dependency, so no
-# build of the application contains a config writer besides `Config::update`.
+# Fixture-only `Config::save`, and the pictures in `domain::image::fixtures`.
+# Tests enable it through a dev-dependency, so no build of the application
+# contains a config writer besides `Config::update`.
 test-support = []
 
 [dependencies]
