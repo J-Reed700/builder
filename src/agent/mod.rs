@@ -8,6 +8,7 @@ mod events;
 mod execution;
 pub use execution::Approval;
 mod guard;
+pub mod permissions;
 mod progress;
 mod request;
 pub mod request_notes;

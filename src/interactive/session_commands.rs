@@ -1279,9 +1279,9 @@ pub(super) async fn print_status_panel(
 #[cfg(test)]
 mod tests {
     use super::super::overrides::handle_model_command;
-    use super::super::permissions::ApprovalChoice;
     use super::*;
     use builder::agent::ApprovalMode;
+    use builder::agent::permissions::ApprovalChoice;
     use builder_core::{
         config::{RoleRouting, RoleTarget},
         protocol::{Message, Role},
