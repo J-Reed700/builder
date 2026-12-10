@@ -8,7 +8,7 @@ use builder::{
     ui::{self, memory as memory_ui, panel},
 };
 use builder_core::{
-    config::{self, Config, ConfigBaseline},
+    config::{self, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs},
     store::Store,
 };
 use builder_tools::Workspace;
@@ -230,11 +230,12 @@ pub(crate) async fn run(
             let saved = store.resolve(session)?;
             let _guard = store.lock(&saved.id)?;
             let workspace = Workspace::read_only(Path::new(&saved.workspace))?;
-            let (name, profile) =
-                config.profile(cli.profile.as_deref().or(Some(&saved.profile)))?;
-            let profile = profile
-                .resolve_small(&name, &config.profiles)?
-                .unwrap_or(profile);
+            let gate = config::Gate::read(workspace.root(), &config.trusted_workspaces)?;
+            let profile = extraction_profile(
+                config,
+                &gate,
+                cli.profile.as_deref().or(Some(&saved.profile)),
+            )?;
             let provider = MemoryRuntime::extraction_provider(&profile)?;
             let runtime = MemoryRuntime::from_config(config)?.context("Enable memory first")?;
             let extracted = runtime
@@ -268,6 +269,25 @@ pub(crate) async fn run(
         },
     };
     output.print(json)
+}
+
+/// The profile `memory refresh` extracts with, derived as a running session
+/// derives it, so the project's `max_cost_usd` and [`Config::check_run`] apply:
+/// `memory.extraction_profile`, else `routing.small`, else the profile `requested`
+/// names.
+fn extraction_profile(
+    config: &Config,
+    gate: &config::Gate,
+    requested: Option<&str>,
+) -> Result<Profile> {
+    let (stack, running) =
+        builder::startup::start_profile(config, gate, requested, &ProfileOverrides::default())?;
+    let inputs = SessionInputs::default();
+    let target = match stack.extraction_target(config, &inputs)? {
+        Some(profile) => Some(profile),
+        None => stack.utility_target(config, &running.profile, &inputs)?,
+    };
+    Ok(target.unwrap_or(running.profile))
 }
 
 pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Result<()> {
@@ -380,5 +400,37 @@ mod tests {
         home.repl("search v").await.unwrap();
         home.repl("status").await.unwrap();
         home.repl("consolidate").await.unwrap();
+    }
+
+    #[test]
+    fn refresh_extracts_under_the_project_cost_cap_like_a_session() {
+        use builder_core::config::{ModelPricing, TrustedWorkspace};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".builder.toml"), "max_cost_usd = 2.0").unwrap();
+        let mut config = Config::default();
+        let cheap = Profile {
+            base_url: "https://cheap.example.test/v1".into(),
+            model: "cheap-model".into(),
+            pricing: Some(ModelPricing::default()),
+            ..Profile::default()
+        };
+        let default = config.default_profile.clone();
+        config.profiles.get_mut(&default).unwrap().pricing = Some(ModelPricing::default());
+        config.profiles.insert("cheap".into(), cheap);
+        config.memory.extraction_profile = Some("cheap".into());
+        config.trusted_workspaces = vec![TrustedWorkspace::Path(dir.path().to_path_buf())];
+        let gate = config::Gate::read(dir.path(), &config.trusted_workspaces).unwrap();
+
+        // The project's cap follows the extraction to the other profile.
+        let profile = extraction_profile(&config, &gate, None).unwrap();
+        assert_eq!(
+            (profile.model.as_str(), profile.max_cost_usd),
+            ("cheap-model", Some(2.0))
+        );
+
+        // A target with no price cannot be held to the cap, so it is refused.
+        config.profiles.get_mut("cheap").unwrap().pricing = None;
+        let error = extraction_profile(&config, &gate, None).unwrap_err();
+        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
     }
 }
