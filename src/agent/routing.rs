@@ -150,6 +150,25 @@ pub struct RouteTransition {
     pub reason: TransitionReason,
 }
 
+impl RouteTransition {
+    /// The profile a session standing on `current` runs after this transition:
+    /// the same endpoint keeps `current` and swaps its model, another endpoint
+    /// takes the target profile whole. The terminal's [`Agent::apply_transition`]
+    /// and the remote `escalate` both read the rule here.
+    ///
+    /// [`Agent::apply_transition`]: crate::agent::Agent::apply_transition
+    pub fn resulting_profile(&self, current: &Profile) -> Profile {
+        if self.same_endpoint {
+            Profile {
+                model: self.to_model.clone(),
+                ..current.clone()
+            }
+        } else {
+            self.target_profile.clone()
+        }
+    }
+}
+
 /// Durable round signals inspected by [`MacroPhaseRouter::propose_round`].
 #[derive(Debug, Clone)]
 pub struct RoundSignal {

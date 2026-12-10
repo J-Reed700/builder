@@ -6,6 +6,7 @@ pub mod execution;
 mod lockfile;
 pub mod markers;
 pub mod protocol;
+pub mod regular_file;
 pub mod schedule;
 pub mod store;
 

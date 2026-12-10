@@ -4,13 +4,10 @@
 //! host would run, and its cadence is read by the one parser the schedule
 //! commands use.
 
-// A finished HTTP response is the error of a handler's helpers: the caller
-// returns it as is, so boxing it would only add a layer.
-#![allow(clippy::result_large_err)]
-
-use super::auth::{failure, problem};
+use super::auth::problem;
 use super::catalog::{chat_folder, folder_name};
-use super::ceiling::{Mutation, admit};
+use super::ceiling::{Mutation, admit, admit_schedule};
+use super::error::ApiError;
 use super::{RemoteOptions, Shared};
 use axum::{
     Json, Router,
@@ -31,6 +28,9 @@ use uuid::Uuid;
 
 /// Schedules one folder may hold. Each costs a model run on its cadence.
 pub(super) const MAX_PER_WORKSPACE: usize = 50;
+/// Schedules all folders of the host may hold together: a folder cap alone
+/// would let any number of subfolders hold fifty each.
+pub(super) const MAX_TOTAL: usize = 200;
 /// The wall-clock bound of a remote-created schedule's runs.
 const TIMEOUT_SECONDS: u64 = 1800;
 
@@ -70,8 +70,8 @@ enum Action {
     Delete,
 }
 
-fn bad(message: &str) -> Response {
-    problem(StatusCode::BAD_REQUEST, message)
+fn bad(message: &str) -> ApiError {
+    ApiError::bad_request(message)
 }
 
 fn json_state(state: &ScheduleState) -> Value {
@@ -79,7 +79,8 @@ fn json_state(state: &ScheduleState) -> Value {
 }
 
 /// The wire form of a schedule. Its workspace is a folder name relative to the
-/// host root, as `GET /api/folders` returns it.
+/// host root, as `GET /api/folders` returns it. `access` is what the schedule
+/// runs with, which a resume is checked against.
 fn schedule_body(
     store: &Store,
     options: &RemoteOptions,
@@ -93,6 +94,7 @@ fn schedule_body(
         "prompt": definition.prompt,
         "profile": definition.profile,
         "workspace": folder_name(options, &definition.workspace),
+        "access": serde_json::to_value(definition.access)?,
         "next_due": schedule.next_due,
         "state": json_state(&schedule.state),
         "last_status": last.map(|run| serde_json::to_value(run.status).unwrap_or(Value::Null)),
@@ -110,15 +112,16 @@ fn exposed(options: &RemoteOptions, schedule: &Schedule) -> bool {
 /// Run `work` against the store off the async threads.
 async fn blocking(
     shared: Arc<Shared>,
-    work: impl FnOnce(&mut Store, &RemoteOptions) -> Result<Response, Response> + Send + 'static,
+    work: impl FnOnce(&mut Store, &RemoteOptions) -> Result<Response, ApiError> + Send + 'static,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || {
-        let mut store = Store::open(&shared.options.home).map_err(failure)?;
+        let mut store = Store::open(&shared.options.home)?;
         work(&mut store, &shared.options)
     })
     .await;
     match result {
-        Ok(Ok(response) | Err(response)) => response,
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => error.into_response(),
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Schedule worker failed"),
     }
 }
@@ -131,9 +134,9 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
             None => options.workspace.clone(),
         };
         let mut schedules = Vec::new();
-        for schedule in store.schedules().map_err(failure)? {
+        for schedule in store.schedules()? {
             if schedule.definition.workspace.starts_with(&folder) {
-                schedules.push(schedule_body(store, options, &schedule).map_err(failure)?);
+                schedules.push(schedule_body(store, options, &schedule)?);
             }
         }
         Ok(Json(json!({"schedules": schedules})).into_response())
@@ -146,15 +149,15 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
         return refused.into_response();
     }
     if Uuid::parse_str(&request.request_id).is_err() {
-        return bad("request_id must be a UUID");
+        return bad("request_id must be a UUID").into_response();
     }
     let now = crate::scheduler::now();
     let cadence = match parse_cadence_text(&request.cadence, now) {
         Ok(cadence) => cadence,
-        Err(error) => return bad(&format!("{error:#}")),
+        Err(error) => return bad(&format!("{error:#}")).into_response(),
     };
     if request.prompt.trim().is_empty() || request.prompt.len() > 64 * 1024 {
-        return bad("Prompt must contain 1–65536 bytes");
+        return bad("Prompt must contain 1–65536 bytes").into_response();
     }
     blocking(shared, move |store, options| {
         let workspace = chat_folder(options, request.workspace.as_deref())
@@ -170,22 +173,49 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
             access: Access::ReadOnly,
             timeout_seconds: TIMEOUT_SECONDS,
         };
-        let created = store
-            .schedule_create_once(&definition, now, &request.request_id, MAX_PER_WORKSPACE)
+        // What the request asked for is refused before the store is touched;
+        // whatever the store then fails at is not the client's doing.
+        definition.validate().map_err(|error| bad(&format!("{error:#}")))?;
+        definition
+            .cadence
+            .first(now)
             .map_err(|error| bad(&format!("{error:#}")))?;
+        let created = store.schedule_create_once(
+            &definition,
+            now,
+            &request.request_id,
+            MAX_PER_WORKSPACE,
+            MAX_TOTAL,
+        )?;
         let (schedule, status) = match created {
             RequestedSchedule::Created(schedule) => (schedule, StatusCode::CREATED),
-            RequestedSchedule::Existing(schedule) => (schedule, StatusCode::OK),
+            RequestedSchedule::Existing(schedule) => {
+                // A request id names one request: the same id with another
+                // body is a client bug, not a retry, and says so.
+                let held = &schedule.definition;
+                if held.prompt != definition.prompt
+                    || held.workspace != definition.workspace
+                    || held.profile != definition.profile
+                    || format_cadence(&held.cadence) != format_cadence(&definition.cadence)
+                {
+                    return Err(ApiError::conflict(
+                        "That request_id created a different schedule; use a new request_id",
+                    ));
+                }
+                (schedule, StatusCode::OK)
+            }
             RequestedSchedule::AtLimit(held) => {
-                return Err(problem(
-                    StatusCode::CONFLICT,
-                    &format!(
-                        "This folder already has {held} schedules; delete one before adding another"
-                    ),
-                ));
+                return Err(ApiError::conflict(format!(
+                    "This folder already has {held} schedules; delete one before adding another"
+                )));
+            }
+            RequestedSchedule::AtTotalLimit(held) => {
+                return Err(ApiError::conflict(format!(
+                    "This host already has {held} schedules in all; delete one before adding another"
+                )));
             }
         };
-        let body = schedule_body(store, options, &schedule).map_err(failure)?;
+        let body = schedule_body(store, options, &schedule)?;
         Ok((status, Json(body)).into_response())
     })
     .await
@@ -197,13 +227,13 @@ fn profile_for(
     options: &RemoteOptions,
     workspace: &std::path::Path,
     requested: Option<&str>,
-) -> Result<String, Response> {
+) -> Result<String, ApiError> {
     if let (Some(fixed), Some(selected)) = (&options.profile, requested)
         && fixed != selected
     {
         return Err(bad("The host fixes the endpoint profile"));
     }
-    let config = Config::load(&options.config_home).map_err(failure)?;
+    let config = Config::load(&options.config_home)?;
     let name = requested
         .or(options.profile.as_deref())
         .unwrap_or(&config.default_profile);
@@ -229,26 +259,29 @@ async fn manage(
         return refused.into_response();
     }
     blocking(shared, move |store, options| {
-        let not_found = || problem(StatusCode::NOT_FOUND, "Schedule not found");
         let schedule = store
             .schedule_get(&id)
             .ok()
             .filter(|schedule| {
                 exposed(options, schedule) && !matches!(schedule.state, ScheduleState::Deleted)
             })
-            .ok_or_else(not_found)?;
+            .ok_or_else(|| ApiError::not_found("Schedule not found"))?;
+        // Pausing and deleting only stop runs. Resuming starts them again, with
+        // the access the schedule was made with, so it is held to the ceiling.
+        if request.action == Action::Resume {
+            admit_schedule(options.approval, schedule.definition.access)?;
+        }
         let now = crate::scheduler::now();
         match request.action {
             Action::Pause => store.schedule_pause(&schedule.id, false, now),
             Action::Delete => store.schedule_pause(&schedule.id, true, now),
             Action::Resume => store.schedule_resume(&schedule.id, now),
-        }
-        .map_err(failure)?;
+        }?;
         if request.action == Action::Delete {
             return Ok(Json(json!({"deleted": true})).into_response());
         }
-        let schedule = store.schedule_get(&schedule.id).map_err(failure)?;
-        Ok(Json(schedule_body(store, options, &schedule).map_err(failure)?).into_response())
+        let schedule = store.schedule_get(&schedule.id)?;
+        Ok(Json(schedule_body(store, options, &schedule)?).into_response())
     })
     .await
 }

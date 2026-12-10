@@ -3,6 +3,7 @@
 mod auth;
 mod catalog;
 mod ceiling;
+mod commands;
 pub mod connection;
 mod diagnostics;
 mod error;
@@ -173,6 +174,8 @@ struct Registry {
 
 struct Shared {
     options: RemoteOptions,
+    /// The host's own paths, to keep out of what a browser is shown.
+    paths: error::HostPaths,
     token: String,
     registry: Mutex<Registry>,
     /// Session approvals, one policy per chat. They are kept in memory only: a
@@ -182,6 +185,8 @@ struct Shared {
     closing: AtomicBool,
     worker: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    /// Memory searches in flight, which may call the embedding endpoint.
+    searches: Arc<Semaphore>,
 }
 
 impl Shared {
@@ -256,6 +261,7 @@ impl RemoteControl {
         let token = load_token(&options.home)?;
         Ok(Self {
             shared: Arc::new(Shared {
+                paths: error::HostPaths::of(&options),
                 options,
                 token,
                 registry: Mutex::new(Registry::default()),
@@ -264,6 +270,7 @@ impl RemoteControl {
                 closing: AtomicBool::new(false),
                 worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
                 readers: Arc::new(Semaphore::new(16)),
+                searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
             }),
         })
     }
@@ -279,6 +286,7 @@ impl RemoteControl {
     pub fn router(&self) -> Router {
         let api = Router::new()
             .merge(catalog::router())
+            .merge(commands::router())
             .merge(execution::router())
             .merge(memory::router())
             .merge(diagnostics::router())
@@ -288,6 +296,10 @@ impl RemoteControl {
             .route_layer(middleware::from_fn_with_state(
                 self.shared.clone(),
                 authenticate,
+            ))
+            .layer(middleware::from_fn_with_state(
+                self.shared.clone(),
+                error::normalize,
             ));
         Router::new()
             .merge(api)

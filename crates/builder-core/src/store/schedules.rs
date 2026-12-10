@@ -50,6 +50,8 @@ pub enum RequestedSchedule {
     Existing(Schedule),
     /// The workspace already holds this many schedules.
     AtLimit(usize),
+    /// All workspaces together already hold this many schedules.
+    AtTotalLimit(usize),
 }
 
 /// Exclusive process lifetime ownership, released when the guard drops and
@@ -90,13 +92,15 @@ impl Store {
     /// with the schedule it made: asking again returns that schedule and
     /// creates nothing, even after a restart and even if the schedule has
     /// since been paused or deleted. A workspace that already has
-    /// `max_per_workspace` schedules (deleted ones excluded) gets no more.
+    /// `max_per_workspace` schedules (deleted ones excluded) gets no more, and
+    /// neither does a store that already holds `max_total` in all.
     pub fn schedule_create_once(
         &mut self,
         definition: &Definition,
         now: i64,
         request_id: &str,
         max_per_workspace: usize,
+        max_total: usize,
     ) -> Result<RequestedSchedule> {
         definition.validate()?;
         let next = definition.cadence.first(now)?;
@@ -120,6 +124,14 @@ impl Store {
         )?;
         if held >= max_per_workspace {
             return Ok(RequestedSchedule::AtLimit(held));
+        }
+        let total: usize = tx.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE state!='deleted'",
+            [],
+            |row| row.get(0),
+        )?;
+        if total >= max_total {
+            return Ok(RequestedSchedule::AtTotalLimit(total));
         }
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(

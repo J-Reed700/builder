@@ -83,5 +83,20 @@ async fn checks(shared: &Shared) -> Vec<Check> {
 }
 
 async fn diagnostics(State(shared): State<Arc<Shared>>) -> Response {
-    Json(json!({"checks": checks(&shared).await})).into_response()
+    // Loading the config, opening the workspace and scanning for skills read
+    // the disk, so they run on the blocking pool, not an async worker.
+    let handle = tokio::runtime::Handle::current();
+    let worker = shared.clone();
+    let checks = tokio::task::spawn_blocking(move || handle.block_on(checks(&worker))).await;
+    let Ok(mut checks) = checks else {
+        return super::auth::problem(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Diagnostics worker failed",
+        );
+    };
+    // The host's own paths are its business: show them relative or as `~`.
+    for check in &mut checks {
+        check.detail = shared.paths.scrub(&check.detail);
+    }
+    Json(json!({"checks": checks})).into_response()
 }

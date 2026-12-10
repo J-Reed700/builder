@@ -351,11 +351,9 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
             }
             continue;
         }
-        // O_NONBLOCK keeps a FIFO from hanging the open; it does nothing to a
-        // regular file.
-        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-        let file = match openat(&dir, *part, flags, Mode::empty()) {
-            Ok(fd) => std::fs::File::from(fd),
+        // The shared opener: never a link, never blocks on a FIFO.
+        let file = match crate::regular_file::open_in(&dir, *part) {
+            Ok(file) => file,
             Err(Errno::ENOENT) => return Gated::Absent,
             Err(errno) => {
                 return Gated::Refused(match kind_at(&dir, part) {
@@ -365,9 +363,9 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
                 });
             }
         };
-        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        let Ok((file, _)) = crate::regular_file::confirm(file, Path::new(part)) else {
             return Gated::Refused(Refusal::NotAFile);
-        }
+        };
         let mut bytes = Vec::new();
         return match (&file).take(MAX_GATED_BYTES + 1).read_to_end(&mut bytes) {
             Err(error) => Gated::Refused(Refusal::Unreadable(error.kind())),

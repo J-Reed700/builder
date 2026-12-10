@@ -95,7 +95,7 @@ async fn history(
 }
 async fn read(
     shared: Arc<Shared>,
-    f: impl FnOnce(&Store, &RemoteOptions) -> Result<Value> + Send + 'static,
+    f: impl FnOnce(&Store, &RemoteOptions) -> Result<Value, ApiError> + Send + 'static,
 ) -> Response {
     match tokio::task::spawn_blocking(move || {
         f(&Store::open(&shared.options.home)?, &shared.options)
@@ -103,22 +103,25 @@ async fn read(
     .await
     {
         Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => failure(error),
+        Ok(Err(error)) => error.into_response(),
         Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, "Storage worker failed"),
     }
 }
+/// The chat `id`, which exists and lies inside the exposed folder. Anything
+/// else (a malformed id, an unknown one, a chat outside the root) is the same
+/// 404 on every route, so the answer does not say which.
 pub(super) fn scoped_session(
     store: &Store,
     options: &RemoteOptions,
     id: &str,
-) -> Result<builder_core::store::Session> {
-    let session = store.session(id)?;
+) -> Result<builder_core::store::Session, ApiError> {
+    let missing = || ApiError::not_found("No such chat");
+    let session = store.session(id).map_err(|_| missing())?;
     // A chat may live in any folder at or below the host root, so the boundary
     // is a prefix check rather than an exact match (see `chat_sessions_within`).
-    ensure!(
-        session.workspace.starts_with(&options.workspace),
-        "Session is outside the exposed workspace"
-    );
+    if !session.workspace.starts_with(&options.workspace) {
+        return Err(missing());
+    }
     Ok(session)
 }
 
@@ -241,6 +244,7 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelsQuery {
     session: Option<String>,
 }
@@ -255,8 +259,7 @@ async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQue
             let config = Config::load(&options.config_home)?;
             let (name, workspace) = match &query.session {
                 Some(id) => {
-                    let session = scoped_session(&store, options, id)
-                        .map_err(|error| ApiError::not_found(format!("{error:#}")))?;
+                    let session = scoped_session(&store, options, id)?;
                     (
                         options.profile.clone().unwrap_or(session.profile),
                         session.workspace,
@@ -342,9 +345,7 @@ enum ChatChange {
     },
 }
 
-/// The most overrides one request may carry and the most turns one undo may
-/// take back.
-const MAX_EDITS: usize = 32;
+/// The most turns one undo may take back.
 const MAX_UNDO_TURNS: usize = 100;
 
 async fn manage_chat(
@@ -364,16 +365,23 @@ async fn manage_chat(
     }
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         let mut store = Store::open(&shared.options.home)?;
-        scoped_session(&store, &shared.options, &id)
-            .map_err(|error| ApiError::not_found(format!("{error:#}")))?;
+        scoped_session(&store, &shared.options, &id)?;
         // Everything a change reads of the chat and writes back happens under
         // its lock, so no run starts between the two.
         let _guard = store.lock(&id)?;
+        let rewrites = matches!(
+            change,
+            ChatChange::Cancel { .. } | ChatChange::Rewind { .. } | ChatChange::Undo { .. }
+        );
         let value = apply(&shared, &mut store, &id, change)?;
-        // Remove stale terminal status after a transcript-management operation.
-        let mut registry = shared.registry.lock().unwrap();
-        registry.runs.remove(&id);
-        registry.order.retain(|entry| entry != &id);
+        // A change to the saved transcript makes the finished run's status
+        // stale. A rename or a profile change does not: the run's outcome, and
+        // the error of a failed one, stay visible.
+        if rewrites {
+            let mut registry = shared.registry.lock().unwrap();
+            registry.runs.remove(&id);
+            registry.order.retain(|entry| entry != &id);
+        }
         Ok(value)
     })
     .await;
@@ -405,7 +413,9 @@ fn apply(
     let options = &shared.options;
     Ok(match change {
         ChatChange::Rename { title } => {
-            store.rename_chat(id, &title)?;
+            store
+                .rename_chat(id, &title)
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
             json!({"renamed":true})
         }
         ChatChange::Archive { archived } => {
@@ -431,11 +441,6 @@ fn apply(
             unset,
             clear,
         } => {
-            if set.len() > MAX_EDITS || unset.len() > MAX_EDITS {
-                return Err(ApiError::bad_request(format!(
-                    "At most {MAX_EDITS} overrides per request"
-                )));
-            }
             let edit = OverrideEdit {
                 clear,
                 unset: &unset,
@@ -560,15 +565,8 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
     if crosses && options.profile.is_some() {
         return Err(ApiError::forbidden("The host fixes the endpoint profile"));
     }
-    let target = if crosses {
-        transition.target_profile.clone()
-    } else {
-        builder_core::config::Profile {
-            model: transition.to_model.clone(),
-            ..chat.effective.clone()
-        }
-    };
-    target
+    transition
+        .resulting_profile(&chat.effective)
         .validate()
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     router

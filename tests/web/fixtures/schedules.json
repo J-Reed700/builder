@@ -6,6 +6,7 @@
       "prompt": "Run the tests",
       "profile": "local",
       "workspace": "",
+      "access": "read_only",
       "next_due": 1790000000,
       "state": "active",
       "last_status": null
@@ -16,6 +17,7 @@
       "prompt": "Summarize changes",
       "profile": "local",
       "workspace": "",
+      "access": "read_only",
       "next_due": 1790000000,
       "state": "paused",
       "last_status": null

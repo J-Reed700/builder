@@ -28,43 +28,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const COMMANDS: &[(&str, &str)] = &[
-    ("/help", "Keyboard shortcuts and commands"),
-    ("/status", "Context usage and session details"),
-    ("/cost", "What this session has spent on model calls"),
-    ("/settings", "Pipeline features and budgets"),
-    ("/model", "Switch model or view server models"),
-    ("/profile", "List or switch profiles mid-session"),
-    ("/connect", "Add a profile from a built-in provider preset"),
-    ("/effort", "Show or set the reasoning effort"),
-    ("/approval", "Show or change the approval mode"),
-    ("/plan", "Toggle plan mode (inspect & design without edits)"),
-    ("/escalate", "Escalate to the reviewer profile"),
-    ("/set", "Override profile, sampling, or pipeline settings"),
-    ("/schedule", "Persistent automations and execution history"),
-    ("/memory", "Local memory settings and model setup"),
-    (
-        "/trust",
-        "Trust this workspace's hooks, MCP servers and settings",
-    ),
-    ("/history", "Show the saved conversation"),
-    ("/todo", "Show the agent's current todo list"),
-    ("/retry", "Continue an unfinished turn"),
-    ("/compact", "Summarize context; preserve original history"),
-    ("/cancel", "Cancel pending work and keep the conversation"),
-    ("/undo", "Undo the last turn(s) and restore workspace files"),
-    (
-        "/rewind",
-        "Edit the previous message and restore its files (--keep-files to keep)",
-    ),
-    (
-        "/clear",
-        "Start a fresh conversation; archive the current one",
-    ),
-    ("/attach ", "Attach a file from this workspace"),
-    ("/exit", "Save and leave"),
-];
-
 pub enum Input {
     Submit(String),
     Exit,
@@ -280,7 +243,7 @@ impl Composer {
             }
         }
     }
-    fn suggestions(&self) -> Vec<(&'static str, &'static str)> {
+    fn suggestions(&self) -> Vec<(String, &'static str)> {
         if self.menu_dismissed || self.buffer.draft.bytes > 32 || self.buffer.pastes() > 0 {
             return vec![];
         }
@@ -288,10 +251,10 @@ impl Composer {
         if !input.starts_with('/') {
             return vec![];
         }
-        COMMANDS
+        crate::command_table::COMMANDS
             .iter()
-            .copied()
-            .filter(|(command, _)| command.starts_with(input.as_str()))
+            .map(|command| (command.completion(), command.summary))
+            .filter(|(completion, _)| completion.starts_with(input.as_str()))
             .collect()
     }
     fn menu(&self) -> Vec<String> {
@@ -323,8 +286,8 @@ impl Composer {
         let suggestions = self.suggestions();
         if !suggestions.is_empty() {
             let selected = self.completion % suggestions.len();
-            let (command, _) = suggestions[selected];
-            let action = if self.buffer.content() == command {
+            let command = &suggestions[selected].0;
+            let action = if self.buffer.content() == *command {
                 "run"
             } else {
                 "choose"
@@ -351,9 +314,9 @@ impl Composer {
     fn complete(&mut self) {
         let options = self.suggestions();
         if !options.is_empty() {
-            let command = options[self.completion % options.len()].0;
+            let command = options[self.completion % options.len()].0.clone();
             self.buffer.clear();
-            self.insert(command);
+            self.insert(&command);
             self.completion = 0;
         }
     }
