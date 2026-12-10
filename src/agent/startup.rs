@@ -5,12 +5,9 @@
 //! [`start_profile`].
 use crate::{agent::SYSTEM, agent::instructions::InstructionLoader};
 use anyhow::Result;
+use builder_core::config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project};
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project},
-    store::Store,
-};
 use std::path::Path;
 
 /// The config stack for a session in the workspace `gate` was read for: the
@@ -90,7 +87,7 @@ pub fn system_prompt(
 /// # Errors
 /// The session record cannot be read or rewritten.
 pub fn resumed_overrides(
-    store: &mut Store,
+    store: &mut builder_core::store::Store,
     session: &str,
     stack: &Stack,
 ) -> Result<(ProfileOverrides, Vec<String>)> {
@@ -127,7 +124,7 @@ pub fn expire_images(store: &dyn ImageRepository, config: &Config) {
 /// [`expire_images`] for a process that does not otherwise open the store at
 /// start: the scheduler daemon and the remote server.
 pub fn expire_images_in(home: &Path, config: &Config) {
-    if let Ok(store) = Store::open(home) {
+    if let Ok(store) = builder_core::store::Store::open(home) {
         expire_images(&store, config);
     }
 }

@@ -76,25 +76,64 @@ impl<'ast> Visit<'ast> for Dependencies {
     }
 }
 
+fn parse(file: &Path) -> syn::File {
+    syn::parse_file(&fs::read_to_string(file).unwrap())
+        .unwrap_or_else(|error| panic!("{}: {error}", file.display()))
+}
+
 fn assert_boundaries(path: &Path, forbidden: &[&[&str]]) {
     for file in rust_files(path) {
-        let syntax = syn::parse_file(&fs::read_to_string(&file).unwrap())
-            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
-        let mut dependencies = Dependencies::default();
-        dependencies.visit_file(&syntax);
-        for dependency in dependencies.0 {
-            for prefix in forbidden {
-                assert!(
-                    !dependency
-                        .iter()
-                        .map(String::as_str)
-                        .take(prefix.len())
-                        .eq(prefix.iter().copied()),
-                    "{} crosses an architecture boundary via {}",
-                    file.display(),
-                    dependency.join("::"),
-                );
-            }
+        assert_syntax_boundaries(&file, &parse(&file), forbidden);
+    }
+}
+
+fn assert_syntax_boundaries(file: &Path, syntax: &syn::File, forbidden: &[&[&str]]) {
+    let mut dependencies = Dependencies::default();
+    dependencies.visit_file(syntax);
+    for dependency in dependencies.0 {
+        for prefix in forbidden {
+            assert!(
+                !dependency
+                    .iter()
+                    .map(String::as_str)
+                    .take(prefix.len())
+                    .eq(prefix.iter().copied()),
+                "{} crosses an architecture boundary via {}",
+                file.display(),
+                dependency.join("::"),
+            );
+        }
+    }
+}
+
+/// Remove `#[cfg(test)]` items, in inline modules too, and the functions
+/// named in `exempt`, so a rule can cover production code alone.
+fn retain_production(items: &mut Vec<syn::Item>, exempt: &[&str]) {
+    let test_only = |attrs: &[syn::Attribute]| {
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|ident| ident == "test")
+        })
+    };
+    items.retain(|item| match item {
+        syn::Item::Fn(function) => {
+            !test_only(&function.attrs)
+                && !exempt.contains(&function.sig.ident.to_string().as_str())
+        }
+        syn::Item::Mod(module) => !test_only(&module.attrs),
+        syn::Item::Impl(block) => !test_only(&block.attrs),
+        syn::Item::Use(import) => !test_only(&import.attrs),
+        _ => true,
+    });
+    for item in items {
+        if let syn::Item::Mod(syn::ItemMod {
+            content: Some((_, items)),
+            ..
+        }) = item
+        {
+            retain_production(items, exempt);
         }
     }
 }
@@ -108,7 +147,9 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
         "code_index",
         "research",
         "schedule",
+        "session",
         "todo",
+        "usage",
     ] {
         assert_boundaries(
             &root().join(format!("crates/builder-core/src/domain/{module}.rs")),
@@ -158,6 +199,43 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
     for file in rust_files(&root().join("src/code_index")) {
         if file.file_name().is_some_and(|name| name != "tests.rs") {
             assert_boundaries(&file, &[&["crate", "memory"]]);
+        }
+    }
+}
+
+#[test]
+fn application_code_reaches_storage_through_repository_ports() {
+    // Composition roots: they open the store, take its scheduler or session
+    // lock, or restore session overrides, which are config-typed and so have
+    // no port in the domain.
+    let roots: &[(&str, &[&str])] = &[
+        (
+            "src/agent/startup.rs",
+            &["resumed_overrides", "expire_images_in"],
+        ),
+        ("src/scheduler/mod.rs", &["serve", "execute"]),
+    ];
+    for module in [
+        "agent",
+        "memory",
+        "code_index",
+        "research",
+        "retrieval",
+        "scheduler",
+    ] {
+        for file in rust_files(&root().join("src").join(module)) {
+            // Test modules may construct a real store. The schedule commands
+            // are frontend code that only lives beside the scheduler.
+            if file.ends_with("tests.rs") || file.ends_with("src/scheduler/commands.rs") {
+                continue;
+            }
+            let exempt = roots
+                .iter()
+                .find(|(path, _)| file.ends_with(path))
+                .map_or(&[][..], |(_, functions)| functions);
+            let mut syntax = parse(&file);
+            retain_production(&mut syntax.items, exempt);
+            assert_syntax_boundaries(&file, &syntax, &[&["builder_core", "store"]]);
         }
     }
 }
