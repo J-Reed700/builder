@@ -735,28 +735,55 @@ values cannot be copied into it. `Config::add_profile` is the single place a
 profile is created (it refuses an existing name), for `config add` and any
 other creator.
 
-Trust is one module, `builder_core::config::trust`. `trust_state` answers for
-the canonical workspace root against `trusted_workspaces`, which exists only in
-the user's config (a project file that carries the key is rejected like any
-other key outside its allow-list). An entry is a plain path (trust by path) or
-`{ path, fingerprint }` (`TrustedWorkspace`); a pinned entry is trusted only
-while `fingerprint` (SHA-256 over the sorted relative-path and
-content-or-absence pairs of the gated files) still matches, otherwise the state
-is `Changed`. `gated_files` is the one list of those files (`PROJECT_FILES`
-plus `.builder/hooks.toml` and `.builder/mcp.json`); the gate, the fingerprint,
-the notice and the review all read it. `Workspace::open` asks `trust_state` for
-hooks and MCP, `commands::config::open_stack` for the project settings, and
-`trust::untrusted_notice` is the one notice, which names the ignored files and
-`builder trust`. `Config::change_trust` is the only writer of the list, through
-`Config::update`, and `commands::trust::apply` is its only caller: `builder
-trust`, `builder untrust`, `/trust` and the interactive start prompt all go
-through it. Only an interactive start (`Cli::is_interactive`) reaches
-`commands::trust::offer`, which reviews the untrusted text (hooks, MCP servers,
-setting keys; sanitized, redacted, bounded) and, on `t`, grants trust for the
-fingerprint it was shown, so a file swapped during the prompt is not trusted.
-`main.rs` then loads the user config, decides trust from it, loads the project
-files only if trusted (`config::load_project`), and opens the stack. A file in
-an untrusted workspace is not read at all.
+Trust is one module, `builder_core::config::trust`, and one read. A `trust::Gate`
+reads every gated file once per start (`Gate::read(root, &trusted_workspaces)`):
+at most 1 MiB each, regular files only, no symbolic link on the path. On unix every
+component is opened with `openat` from a directory fd, with `O_NOFOLLOW`
+(`O_DIRECTORY` for a parent), and the file is read only through the fd it was
+checked on, so a component swapped for a link while it is read is refused, not
+followed, and no path is looked up twice. On other platforms the path is
+checked, read, and required to canonicalize to itself afterwards: best effort,
+which narrows the race but does not close it. What is shown, pinned and honored
+is the same bytes either way. A
+file that is there but not read is `Gated::Refused(Refusal)`; it counts as
+present and is never honored, and the fingerprint records a fixed code for the
+kind of refusal under its own tag, never the message. The gate then decides the state against
+`trusted_workspaces`, which exists only in the user's config (a project file
+that carries the key is rejected like any other key outside its allow-list). An
+entry is a plain path (trust by path) or `{ path, fingerprint }`
+(`TrustedWorkspace`, read by hand so a malformed entry is named); a pinned
+entry is trusted only while `Gate::fingerprint` (SHA-256 over the sorted
+relative-path and content-or-absence pairs of the gated files, computed once
+from the bytes read) still matches, otherwise the state is `Changed`.
+`gated_files` is the one list of those files (`PROJECT_FILES` plus
+`.builder/hooks.toml` and `.builder/mcp.json`); the gate, the fingerprint, the
+notice, the review and the sandbox's protected paths all read it. Everything
+else works from the gate's bytes, so nothing is read twice and a file that
+changes during a start changes nothing in it: `load_project(&Gate)` parses the
+project settings, `Workspace::open(root, &Gate, config_dir, WorkspacePolicy)`
+parses the hooks and keeps the MCP bytes (`Workspace::honored_mcp`, passed to
+`ExtensionRuntime::load`), the review is rendered from them, and
+`Gate::notice` is the one notice, which names the ignored files and quotes the
+path in `builder trust`. `WorkspacePolicy { permissions, sandbox }` is a
+required argument of `open`, taken from the resolved stack's config
+(`WorkspacePolicy::of(stack.config())`), so the chat, the scheduler and remote
+chats enforce the same deny and ask lists and sandbox, a trusted project's
+tightenings included. `Config::change_trust` is the only writer of the list,
+through `Config::update`: `TrustChange::Grant(&Gate)` pins the fingerprint of
+the bytes the gate holds, which are the bytes that were reviewed, and
+`Revoke(path)` works for a deleted directory. `commands::trust` is its only
+caller: `builder trust` and `/trust` (`grant`: review, then confirm, or `--yes`),
+`builder untrust` (`revoke`) and the interactive start prompt (`offer`, which
+needs a terminal on stdin and stderr). The review (`Review`) treats the
+files as hostile and shows them verbatim (no redaction): commands and setting
+values are wrapped, never clipped; everything but printable ASCII is written
+out as `\u{..}` and backslashes are doubled (`trust::escape_untrusted`); more
+than 200 rows (or 600 wrapped lines) refuses the review and so the prompt; MCP
+environment (`NAME=value`), `enabled`, a server shadowing one of the
+user's, and each hook's tools, path globs and options are shown. `main.rs` reads the gate once,
+offers trust, and passes that gate to `open_selected_stack`, `Workspace::open`
+and the diagnostics. Workspace skills and `.builder/AGENTS.md`/`rules` are outside the gate:
+they are model instructions, not commands Builder runs.
 
 A project file is parsed into `ProjectConfig`, whose fields are the whole
 allow-list and which rejects every other key with `deny_unknown_fields`: choose
