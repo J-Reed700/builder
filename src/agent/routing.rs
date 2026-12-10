@@ -51,7 +51,7 @@ use builder_core::{
     config::{Api, Profile, ProfileOverrides, RoleRouting, RoleTarget},
     research::Phase,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// High-level execution phase for swap-minimizing multi-model routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +86,7 @@ pub enum TransitionReason {
     ImplementationEntered,
     StallEscalation,
     ManualEscalation,
+    Failover,
 }
 
 impl TransitionReason {
@@ -97,6 +98,7 @@ impl TransitionReason {
             Self::ImplementationEntered => "implementation phase",
             Self::StallEscalation => "repeated stall recovery",
             Self::ManualEscalation => "manual /escalate",
+            Self::Failover => "provider kept failing (failover)",
         }
     }
 }
@@ -183,6 +185,10 @@ struct Standing {
     entered: bool,
 }
 
+/// A profile name and model: what failover calls one place to run, and the
+/// key under which it remembers the ones that failed.
+type Target = (String, String);
+
 /// What the router would do, to apply to the agent and then
 /// [`commit`](MacroPhaseRouter::commit). Holds no reference to the router.
 #[derive(Debug, Clone)]
@@ -191,6 +197,9 @@ pub struct RouteProposal {
     transition: Option<RouteTransition>,
     /// Why a requested escalation was not made, to tell the user.
     notice: Option<String>,
+    /// The profile and model a failover leaves, which commit marks
+    /// unavailable.
+    failed: Option<Target>,
     /// The router's generation when this was computed.
     generation: u64,
 }
@@ -230,6 +239,11 @@ pub struct MacroPhaseRouter {
     generation: u64,
     model_swaps: usize,
     profile_switches: usize,
+    /// Targets that exhausted their retries on a transient failure. The
+    /// session does not return to them, so they are skipped as a failover
+    /// target and as a role's target, until the user picks a profile
+    /// explicitly.
+    unavailable: BTreeSet<Target>,
     /// The journal length at which a stall escalation handed the conversation
     /// to the reviewer; the no-progress budget counts from there. Kept here,
     /// not in a run, because the session stays on the reviewer when a run is
@@ -263,6 +277,7 @@ impl MacroPhaseRouter {
             generation: 0,
             model_swaps: 0,
             profile_switches: 0,
+            unavailable: BTreeSet::new(),
             stall_handoff: 0,
         }
     }
@@ -300,6 +315,17 @@ impl MacroPhaseRouter {
 
     pub fn is_configured(&self) -> bool {
         self.home_profile.routing.is_configured()
+    }
+
+    /// Whether the profile this router serves names fallback targets.
+    pub fn has_fallback(&self) -> bool {
+        !self.home_profile.fallback.is_empty()
+    }
+
+    /// Whether a run needs this router at all: it routes phases or it can
+    /// fail over.
+    pub fn is_active(&self) -> bool {
+        self.is_configured() || self.has_fallback()
     }
 
     pub fn phase(&self) -> MacroPhase {
@@ -349,6 +375,7 @@ impl MacroPhaseRouter {
     /// it (see the module policy).
     pub fn sync_external_profile_switch(&mut self, profile_name: String, profile: Profile) {
         self.generation += 1;
+        self.unavailable.clear();
         self.stall_handoff = 0;
         self.home_profile_name = profile_name.clone();
         self.home_profile = profile.clone();
@@ -404,6 +431,7 @@ impl MacroPhaseRouter {
         );
         self.generation += 1;
         self.standing = proposal.next;
+        self.unavailable.extend(proposal.failed);
         let Some(transition) = proposal.transition else {
             return Ok(());
         };
@@ -482,6 +510,46 @@ impl MacroPhaseRouter {
             ..self.standing
         };
         Ok(self.proposal(next, Some(target), TransitionReason::ManualEscalation))
+    }
+
+    /// Where to continue when the target in use kept failing on a transient
+    /// failure (`failure`), after its own retries ran out: the first of the
+    /// profile's `fallback` targets that has not failed, or `None` when none
+    /// is left and the failure should end the run. The failed target is
+    /// remembered when the proposal is committed and is not returned to for the
+    /// rest of the session, so a chain cannot ping-pong. The phase stands.
+    ///
+    /// # Errors
+    /// A fallback target that cannot be resolved.
+    pub fn propose_fallback(&self, failure: &anyhow::Error) -> Result<Option<RouteProposal>> {
+        let failed = (self.active_profile_name.clone(), self.active_model.clone());
+        for target in &self.home_profile.fallback {
+            let resolved = self.resolve_target(target)?;
+            let key = (
+                resolved.profile_name.clone(),
+                resolved.profile.model.clone(),
+            );
+            if key == failed || self.unavailable.contains(&key) {
+                continue;
+            }
+            let Some(transition) =
+                self.transition_to(self.standing.phase, resolved, TransitionReason::Failover)
+            else {
+                continue;
+            };
+            let notice = format!(
+                "{}/{} kept failing ({failure:#}); continuing on {}/{}",
+                failed.0, failed.1, transition.to_profile, transition.to_model
+            );
+            return Ok(Some(RouteProposal {
+                next: self.standing,
+                transition: Some(transition),
+                notice: Some(notice),
+                failed: Some(failed),
+                generation: self.generation,
+            }));
+        }
+        Ok(None)
     }
 
     /// Observe durable round state and decide whether to stay put (a proposal
@@ -566,11 +634,20 @@ impl MacroPhaseRouter {
         target: Option<ResolvedTarget>,
         reason: TransitionReason,
     ) -> RouteProposal {
-        let transition = target.and_then(|target| self.transition_to(next.phase, target, reason));
+        // A target that failed stays failed: the phase advances and the
+        // session stays where it is.
+        let transition = target
+            .filter(|target| {
+                !self
+                    .unavailable
+                    .contains(&(target.profile_name.clone(), target.profile.model.clone()))
+            })
+            .and_then(|target| self.transition_to(next.phase, target, reason));
         RouteProposal {
             next,
             transition,
             notice: None,
+            failed: None,
             generation: self.generation,
         }
     }
@@ -700,6 +777,57 @@ mod tests {
         };
         let profiles = BTreeMap::from([("local".into(), local.clone()), ("claude".into(), claude)]);
         (local, profiles)
+    }
+
+    /// A router whose profile falls back to `claude`, and whose reviewer role
+    /// is also `claude`.
+    fn failing_over_router() -> MacroPhaseRouter {
+        let (mut local, mut profiles) = local_and_cloud_profiles();
+        local.fallback = vec![RoleTarget {
+            profile: Some("claude".into()),
+            model: None,
+        }];
+        profiles.insert("local".into(), local.clone());
+        MacroPhaseRouter::new("local".into(), local, profiles)
+    }
+
+    fn fail_over(router: &mut MacroPhaseRouter) {
+        let failure = anyhow::anyhow!("HTTP 503");
+        let proposal = router.propose_fallback(&failure).unwrap().unwrap();
+        router.commit(proposal).unwrap();
+    }
+
+    #[test]
+    fn a_role_does_not_send_the_session_back_to_a_target_that_failed() {
+        let mut router = failing_over_router();
+        // Escalate the reviewer, then let it fail: the only fallback is the
+        // reviewer itself, so there is nowhere left to go.
+        let proposal = router.propose_escalation(None).unwrap();
+        router.commit(proposal).unwrap();
+        let failure = anyhow::anyhow!("HTTP 503");
+        assert!(router.propose_fallback(&failure).unwrap().is_none());
+        // Failing over from the local model marks it; the planner role (the
+        // same model) is then not re-entered by routing.
+        let mut router = failing_over_router();
+        fail_over(&mut router);
+        assert_eq!(router.active_profile_name(), "claude");
+        let proposal = router.propose_plan_mode(true).unwrap();
+        assert!(
+            proposal.transition().is_none(),
+            "the failed target stays failed"
+        );
+    }
+
+    #[test]
+    fn choosing_a_profile_explicitly_forgets_what_failed() {
+        let mut router = failing_over_router();
+        fail_over(&mut router);
+        let no_way_back = router.propose_escalation(Some("local")).unwrap();
+        assert!(no_way_back.transition().is_none());
+        let (_, profiles) = local_and_cloud_profiles();
+        router.sync_external_profile_switch("claude".into(), profiles["claude"].clone());
+        let allowed = router.propose_escalation(Some("local")).unwrap();
+        assert!(allowed.transition().is_some(), "local may be entered again");
     }
 
     fn router() -> MacroPhaseRouter {

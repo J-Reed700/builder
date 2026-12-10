@@ -142,7 +142,20 @@ async fn execute(
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
     )?;
-    agent.run(store, &mut |_| {}, &mut |_| false).await?;
+    let mut router = crate::agent::MacroPhaseRouter::new(
+        definition.profile.clone(),
+        agent.profile.clone(),
+        stack.config().profiles.clone(),
+    );
+    let router = router.is_active().then_some(&mut router);
+    agent
+        .run_with_options(
+            store,
+            &mut |_| {},
+            &mut |_| false,
+            crate::agent::RunOptions { router },
+        )
+        .await?;
     ensure!(
         !pending(&store.messages(&agent.session)?),
         "Agent stopped with unfinished work; inspect the session"

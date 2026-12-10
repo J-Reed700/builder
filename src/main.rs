@@ -410,7 +410,7 @@ async fn app(cli: Cli) -> Result<()> {
             config.profiles.clone(),
         )
         .starting_on_chosen_model(&resolved.overrides, &agent.profile.model);
-        let router_opt = router.is_configured().then_some(&mut router);
+        let router_opt = router.is_active().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,
             &mut store,
