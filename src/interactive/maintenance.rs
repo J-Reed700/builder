@@ -237,16 +237,11 @@ pub(super) fn start_memory_task(
                                     }
                                 }
                             } else {
-                                match memory.maintain_deterministic(&mut store, &workspace).await {
-                                    Ok(_) => format!(
-                                        "idle LLM extraction deferred ({}); deterministic consolidation complete",
-                                        guard.reason()
-                                    ),
-                                    Err(error) => format!(
-                                        "idle LLM extraction deferred ({}); consolidation failed: {error}",
-                                        guard.reason()
-                                    ),
-                                }
+                                memory.maintain_index(&mut store, &workspace).await;
+                                format!(
+                                    "idle LLM extraction deferred ({}); indexing complete",
+                                    guard.reason()
+                                )
                             };
                             if let Ok(mut status) = worker_memory_status.lock() {
                                 *status = next_status;
@@ -464,11 +459,15 @@ mod tests {
     struct IdleRun {
         status: String,
         chat_calls: usize,
-        notes: usize,
+        /// The keys of the notes after the idle pass.
+        notes: Vec<String>,
+        /// The keys left once the user asks for `memory consolidate`.
+        consolidated: Vec<String>,
     }
 
-    /// Run the idle memory worker, with an unextracted read and two
-    /// near-duplicate notes, against a server that advertises `total_slots`.
+    /// Run the idle memory worker, with an unextracted read, two near-duplicate
+    /// notes and a long-unverified one, against a server that advertises
+    /// `total_slots`.
     /// Returns once it either deferred extraction or called the model.
     async fn idle_worker_against_props_server(total_slots: usize) -> IdleRun {
         use axum::{
@@ -525,7 +524,8 @@ mod tests {
             .create("slot guard", "local", root.path(), SYSTEM)
             .unwrap();
 
-        // Add a read that would otherwise trigger extraction, plus two near-duplicate notes to verify consolidation still runs.
+        // Add a read that would otherwise trigger extraction, plus two near-duplicate
+        // notes and an old one nothing backs, which only a consolidation would remove.
         let mut call = Message::text(Role::Assistant, "");
         call.tool_calls.push(ToolCall {
             id: "read1".into(),
@@ -587,6 +587,26 @@ mod tests {
                 .unwrap();
         }
 
+        store
+            .memory_put(
+                &scope,
+                0,
+                Memory {
+                    key: "forgotten_old".into(),
+                    revision: 0,
+                    kind: MemoryKind::Finding,
+                    text: "an unrelated remark nothing backs any longer".into(),
+                    evidence: vec![],
+                    origin_session: session.clone(),
+                    origin_seq: seq,
+                    created_at: String::new(),
+                    pinned: false,
+                    confidence: Some(0.9),
+                    last_verified_at: Some("2020-01-01T00:00:00+00:00".into()),
+                },
+            )
+            .unwrap();
+
         let mut config = Config::default();
         config.memory.enabled = true;
         config.memory.embedding_backend = EmbeddingBackend::Lexical;
@@ -617,25 +637,43 @@ mod tests {
         stop_memory_task(&mut task).await;
         server.abort();
 
+        let keys = |store: &Store| -> Vec<String> {
+            store
+                .memory_list(&scope)
+                .unwrap()
+                .into_iter()
+                .map(|memory| memory.key)
+                .collect()
+        };
+        let notes = keys(&store);
+        builder::memory::consolidate_memories(
+            &mut store,
+            &Workspace::unenforced(root.path()).unwrap(),
+        )
+        .unwrap();
         IdleRun {
             status: outcome.expect("worker should either defer or extract"),
             chat_calls: chat_calls.load(Ordering::SeqCst),
-            notes: store.memory_list(&scope).unwrap().len(),
+            notes,
+            consolidated: keys(&store),
         }
     }
 
     #[tokio::test]
-    async fn idle_worker_defers_llm_extraction_on_single_slot_server_and_still_consolidates() {
+    async fn idle_worker_defers_llm_extraction_on_single_slot_server_and_changes_no_notes() {
         let run = idle_worker_against_props_server(1).await;
         assert!(run.status.contains("single-slot"), "{}", run.status);
         assert_eq!(
             run.chat_calls, 0,
             "single-slot KV-cache guard must block idle LLM extraction"
         );
-        assert_eq!(
-            run.notes, 1,
-            "deterministic consolidation must still run when LLM extraction is deferred"
-        );
+        // The idle pass leaves the near-duplicates and the old note in place...
+        let mut notes = run.notes.clone();
+        notes.sort();
+        assert_eq!(notes, ["forgotten_old", "shield_a", "shield_b"]);
+        // ...and `memory consolidate` still merges and prunes them.
+        assert_eq!(run.consolidated.len(), 1, "{:?}", run.consolidated);
+        assert!(run.consolidated[0].starts_with("shield_"));
     }
 
     /// The control for the test above: the same worker, scenario and server

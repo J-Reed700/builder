@@ -788,7 +788,7 @@ async fn drive_run(
                         )
                         .await;
                 } else {
-                    let _ = memory.maintain_deterministic(&mut store, &agent.workspace).await;
+                    memory.maintain_index(&mut store, &agent.workspace).await;
                 }
             }) => {},
         }
