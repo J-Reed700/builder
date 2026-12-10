@@ -5,6 +5,7 @@ pub mod command_table;
 pub mod completion;
 pub mod doctor;
 mod embedding;
+pub mod image_input;
 pub mod input;
 pub mod instructions;
 pub mod mcp_bridge;

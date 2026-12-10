@@ -68,6 +68,7 @@ pub(crate) async fn run(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     initial_prompt: Option<String>,
+    initial_images: Vec<String>,
     options: SessionOptions,
 ) -> Result<()> {
     let SessionOptions {
@@ -118,10 +119,20 @@ pub(crate) async fn run(
     let mut memory_task = None;
     let mut compaction_task = None;
     if let Some(prompt) = initial_prompt {
-        agent.submit(store, &prompt)?;
-        if let Err(error) = drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+        // The first prompt came from the command line or a pipe, so only
+        // `--image` attaches; a file that cannot be used leaves it unsent, and
+        // the session opens.
+        match prepare_images(agent, store, &prompt, Attach::Flags(&initial_images))
+            .and_then(|prepared| submit_prepared(agent, store, prepared))
         {
-            report(&error);
+            Ok(()) => {
+                if let Err(error) =
+                    drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+                {
+                    report(&error);
+                }
+            }
+            Err(error) => report(&error),
         }
     }
     let mut editor = builder::input::Composer::default();
@@ -458,12 +469,30 @@ pub(crate) async fn run(
                     Err(error) => report(&error),
                 }
             }
+            command if command == "/image" || command.starts_with("/image ") => {
+                stop_memory_task(&mut memory_task).await;
+                let args = command.strip_prefix("/image").unwrap_or("");
+                let sent = prepare_images(agent, store, args, Attach::Command)
+                    .and_then(|prepared| submit_prepared(agent, store, prepared));
+                match sent {
+                    Ok(()) => {
+                        if let Err(error) =
+                            drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+                        {
+                            report(&error);
+                        }
+                    }
+                    Err(error) => report(&error),
+                }
+            }
             _ if builder::input::is_unknown_command(line) => {
                 eprintln!("Unknown command. Type /help.")
             }
             _ => {
                 stop_memory_task(&mut memory_task).await;
-                match agent.submit(store, &prompt) {
+                let sent = prepare_images(agent, store, &prompt, Attach::Composer)
+                    .and_then(|prepared| submit_prepared(agent, store, prepared));
+                match sent {
                     Ok(()) => {
                         if let Err(error) =
                             drive_foreground(agent, store, true, &mut state, &mut memory_task).await
@@ -687,6 +716,56 @@ fn report(error: &anyhow::Error) {
         style("!").yellow(),
         ui::safe(&format!("{error:#}"))
     );
+}
+
+/// How a message's pictures are found.
+pub(crate) enum Attach<'a> {
+    /// Typed or dropped into the composer: an existing image file named by an
+    /// image extension is attached, anything else stays text.
+    Composer,
+    /// `/image PATH [text]`: the first token must be an image, and why not is said.
+    Command,
+    /// `--image PATH`: only the named files, each checked; the text is never searched.
+    Flags(&'a [String]),
+}
+
+/// Find the pictures of a message and keep their bytes in the store. An error
+/// means nothing is sent.
+pub(crate) fn prepare_images<P>(
+    agent: &Agent<P>,
+    store: &mut Store,
+    text: &str,
+    attach: Attach<'_>,
+) -> Result<builder::image_input::Prepared> {
+    use builder::image_input as input;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let origin = input::Origin {
+        cwd: agent.workspace.root(),
+        home: home.as_deref(),
+    };
+    match attach {
+        Attach::Composer => input::extract(text, &origin, store),
+        Attach::Command => input::extract_explicit(text, &origin, store),
+        Attach::Flags([]) => Ok(input::Prepared::plain(text)),
+        Attach::Flags(paths) => input::attach_paths(text, paths, &origin, store),
+    }
+}
+
+/// Send the message, one transcript line per attached picture.
+pub(crate) fn submit_prepared<P: builder_provider::Provider>(
+    agent: &Agent<P>,
+    store: &mut Store,
+    prepared: builder::image_input::Prepared,
+) -> Result<()> {
+    agent.submit_with_images(store, &prepared.text, prepared.images.clone())?;
+    for image in &prepared.images {
+        eprintln!(
+            "  {} {}",
+            style("attached").dim(),
+            ui::safe(&image.summary())
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

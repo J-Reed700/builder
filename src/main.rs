@@ -388,10 +388,18 @@ async fn app(cli: Cli) -> Result<()> {
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
     }
+    // Pictures are attached only where the user named them: `--image`, `/image`,
+    // or a path typed or dropped into the composer. Never from text a script
+    // or a pipe supplied.
+    let initial_images = match &cli.command {
+        Some(Command::Run { images, .. } | Command::Chat { images, .. }) => images.clone(),
+        _ => Vec::new(),
+    };
     let initial_prompt = match &cli.command {
         Some(Command::Run { prompt, .. })
         | Some(Command::Chat {
             prompt: Some(prompt),
+            ..
         }) => Some(if prompt == "-" {
             let mut text = String::new();
             io::stdin().read_to_string(&mut text)?;
@@ -461,10 +469,15 @@ async fn app(cli: Cli) -> Result<()> {
         eprintln!("{}", fit.notice());
     }
     if !interactive {
-        agent.submit(
+        // A path written in the prompt is just text; `--image` attaches, and
+        // one that cannot be used fails the run before anything is sent.
+        let prepared = interactive::prepare_images(
+            &agent,
             &mut store,
             initial_prompt.as_deref().context("Missing prompt")?,
+            interactive::Attach::Flags(&initial_images),
         )?;
+        interactive::submit_prepared(&agent, &mut store, prepared)?;
         let mut router = builder::agent::MacroPhaseRouter::new(
             profile_name.clone(),
             agent.profile.clone(),
@@ -495,6 +508,7 @@ async fn app(cli: Cli) -> Result<()> {
         &mut agent,
         &mut store,
         initial_prompt,
+        initial_images,
         interactive::SessionOptions {
             home,
             config_home,
