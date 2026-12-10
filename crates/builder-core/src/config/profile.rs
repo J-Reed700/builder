@@ -102,12 +102,6 @@ impl Profile {
         if let Some(pricing) = &self.pricing {
             pricing.validate()?;
         }
-        if let Some(cap) = self.max_cost_usd {
-            ensure!(
-                cap.is_finite() && cap > 0.0,
-                "max_cost_usd must be finite and greater than 0"
-            );
-        }
         Ok(())
     }
 
@@ -235,17 +229,6 @@ impl Profile {
             .transpose()
     }
 
-    /// A cost cap can only be enforced against a known price. Checked where an
-    /// agent starts, by [`Config::check_run`].
-    pub fn check_cost_cap(&self) -> Result<()> {
-        ensure!(
-            self.max_cost_usd.is_none() || self.pricing.is_some(),
-            "max_cost_usd is set but model '{}' has no pricing. Set `pricing.input_per_million` and `pricing.output_per_million` on the profile (or under `models.\"{}\"`), or remove max_cost_usd.",
-            self.model,
-            self.model
-        );
-        Ok(())
-    }
     pub fn endpoint(&self, suffix: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
     }

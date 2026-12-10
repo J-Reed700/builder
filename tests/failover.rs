@@ -279,7 +279,7 @@ async fn a_chain_the_session_would_refuse_says_why_next_to_the_original_failure(
     );
     f.router
         .set_admission(builder_core::config::Admission::new(|name, _, _| {
-            anyhow::bail!("max_cost_usd is set but '{name}' has no pricing")
+            anyhow::bail!("'{name}' routes to a profile that does not exist")
         }));
     let (result, _) = f.run().await;
     let error = result.unwrap_err();
@@ -288,7 +288,7 @@ async fn a_chain_the_session_would_refuse_says_why_next_to_the_original_failure(
     // ...and the reason the configured fallback was not used.
     let said = format!("{error:#}");
     assert!(
-        said.contains("backup") && said.contains("has no pricing"),
+        said.contains("backup") && said.contains("does not exist"),
         "{said}"
     );
     assert_eq!(f.asked().len(), 1);

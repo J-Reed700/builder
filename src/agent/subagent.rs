@@ -656,7 +656,6 @@ impl<P: Provider> Agent<P> {
         // retried one.
         allowance.next_response();
         let (attempt, message) = loop {
-            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
             let mut tally = cost::Tally::default();
             let response = self

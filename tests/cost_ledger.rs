@@ -1,5 +1,5 @@
 //! The session cost ledger: every model call is billed at the price of the
-//! model that answered, and a spent cap stops the next request.
+//! model that answered.
 use builder::agent::{Agent, ApprovalMode};
 use builder_core::{
     config::{ModelPricing, ModelSettings, Profile, SessionRuntimeConfig},
@@ -76,14 +76,13 @@ fn million_in_million_out() -> Usage {
     }
 }
 
-fn priced_profile(cap: Option<f64>) -> Profile {
+fn priced_profile() -> Profile {
     Profile {
         pricing: Some(ModelPricing {
             input_per_million: 1.0,
             output_per_million: 2.0,
             ..ModelPricing::default()
         }),
-        max_cost_usd: cap,
         ..Profile::default()
     }
 }
@@ -125,7 +124,7 @@ impl Fixture {
 #[tokio::test]
 async fn a_round_is_billed_at_the_price_of_the_model_that_answered() {
     let mut f = fixture(
-        priced_profile(None),
+        priced_profile(),
         Priced::new(&["done"], million_in_million_out()),
     );
     f.run().await.unwrap();
@@ -137,7 +136,7 @@ async fn a_round_is_billed_at_the_price_of_the_model_that_answered() {
 
 #[tokio::test]
 async fn a_per_model_price_overrides_the_profiles() {
-    let mut profile = priced_profile(None);
+    let mut profile = priced_profile();
     let model = profile.model.clone();
     profile.models.insert(
         model,
@@ -170,50 +169,8 @@ async fn a_model_with_no_price_is_counted_as_unpriced() {
 }
 
 #[tokio::test]
-async fn a_spent_cap_refuses_the_request_before_it_is_sent() {
-    let mut f = fixture(
-        priced_profile(Some(2.0)),
-        Priced::new(&["unused"], million_in_million_out()),
-    );
-    f.store
-        .record_cost(&f.agent.session, "earlier", &Usage::default(), Some(2.0))
-        .unwrap();
-    let error = f.run().await.unwrap_err();
-    assert!(error.to_string().contains("max_cost_usd"), "{error:#}");
-    assert_eq!(*f.agent.provider.requests.lock().unwrap(), 0);
-}
-
-#[tokio::test]
-async fn the_cap_is_checked_per_request_so_a_second_one_is_refused() {
-    // The first answer is a tool-free reply, so the run ends; resume it with a
-    // follow-up and the ledger already holds the first round's cost.
-    let mut f = fixture(
-        priced_profile(Some(2.5)),
-        Priced::new(&["one", "two"], million_in_million_out()),
-    );
-    f.run().await.unwrap();
-    f.agent.submit(&mut f.store, "again").unwrap();
-    let error = f.run().await.unwrap_err();
-    assert!(
-        error.to_string().contains("$3.0000 of its $2.50"),
-        "{error:#}"
-    );
-    assert_eq!(*f.agent.provider.requests.lock().unwrap(), 1);
-}
-
-#[tokio::test]
-async fn a_cap_on_a_model_with_no_price_is_refused_at_the_request() {
-    let mut profile = priced_profile(Some(5.0));
-    profile.pricing = None;
-    let mut f = fixture(profile, Priced::new(&["done"], million_in_million_out()));
-    let error = f.run().await.unwrap_err();
-    assert!(error.to_string().contains("no pricing"), "{error:#}");
-    assert_eq!(*f.agent.provider.requests.lock().unwrap(), 0);
-}
-
-#[tokio::test]
 async fn compaction_bills_its_memory_handoff_and_its_summary() {
-    let mut profile = priced_profile(None);
+    let mut profile = priced_profile();
     profile.context_tokens = 16384;
     profile.max_output_tokens = 2048;
     let mut f = fixture(
@@ -243,11 +200,8 @@ async fn compaction_bills_its_memory_handoff_and_its_summary() {
 
 #[tokio::test]
 async fn compaction_runs_on_the_utility_target_and_is_billed_at_its_price() {
-    let mut f = fixture(
-        priced_profile(None),
-        Priced::new(&[], million_in_million_out()),
-    );
-    let mut small = priced_profile(None);
+    let mut f = fixture(priced_profile(), Priced::new(&[], million_in_million_out()));
+    let mut small = priced_profile();
     small.model = "small-model".into();
     small.context_tokens = 16384;
     small.max_output_tokens = 2048;

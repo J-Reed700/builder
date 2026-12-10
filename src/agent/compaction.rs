@@ -1213,7 +1213,6 @@ impl<P: Provider> Agent<P> {
         let mut allowance = OutputAllowance::new(params.initial_budget);
         let mut shortened = false;
         loop {
-            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
             let mut tally = cost::Tally::default();
             let mut stage = SummaryStage::Waiting;

@@ -461,7 +461,6 @@ async fn run_loop<P: Provider>(
                 emit,
             )
             .await?;
-        cost::ensure_within_cap(store, &access.agent().session, &access.agent().profile)?;
         let attempt = store.begin_attempt(&access.agent().session)?;
         let mut reported = None;
         let mut tally = cost::Tally::default();

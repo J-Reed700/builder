@@ -6,8 +6,7 @@ use builder_provider::Endpoint;
 
 pub(super) fn print_cost_panel(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
     let costs = store.session_costs(&agent.session)?;
-    let cap = agent.profile.max_cost_usd;
-    let rows = cost_rows(&costs, cap);
+    let rows = cost_rows(&costs);
     println!(
         "\n{}",
         ui::panel::render(
@@ -23,16 +22,10 @@ pub(super) fn print_cost_panel(agent: &Agent<Endpoint>, store: &Store) -> Result
     Ok(())
 }
 
-fn cost_rows(costs: &[ModelCost], cap: Option<f64>) -> Vec<ui::panel::Row> {
+fn cost_rows(costs: &[ModelCost]) -> Vec<ui::panel::Row> {
     let spent: f64 = costs.iter().map(|cost| cost.usd).sum();
     let mut rows = vec![ui::panel::section("Spent")];
-    rows.push(ui::panel::field(
-        "Total",
-        match cap {
-            Some(cap) => format!("${spent:.4} of ${cap:.2} max_cost_usd"),
-            None => format!("${spent:.4} (no max_cost_usd set)"),
-        },
-    ));
+    rows.push(ui::panel::field("Total", format!("${spent:.4}")));
     if costs.is_empty() {
         rows.push(ui::panel::note("No model calls billed yet."));
         return rows;
@@ -83,19 +76,16 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_totals_the_models_against_the_cap() {
-        let rows = cost_rows(&[cost("a", 2, 0, 0.5), cost("b", 1, 1, 0.25)], Some(1.0));
+    fn the_panel_totals_the_models() {
+        let rows = cost_rows(&[cost("a", 2, 0, 0.5), cost("b", 1, 1, 0.25)]);
         let out = text(&rows);
-        assert!(out.contains("$0.7500 of $1.00 max_cost_usd"), "{out}");
+        assert!(out.contains("$0.7500"), "{out}");
         assert!(out.contains("1 of 1 calls had no pricing"), "{out}");
     }
 
     #[test]
     fn an_empty_ledger_says_so() {
-        let out = text(&cost_rows(&[], None));
-        assert!(
-            out.contains("no max_cost_usd set") && out.contains("No model calls"),
-            "{out}"
-        );
+        let out = text(&cost_rows(&[]));
+        assert!(out.contains("No model calls"), "{out}");
     }
 }

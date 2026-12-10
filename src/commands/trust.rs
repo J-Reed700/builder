@@ -1310,7 +1310,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refused_hooks_file_is_under_its_own_heading_and_says_what_trusting_it_does() {
-        let dir = workspace(&[(".builder.toml", "max_cost_usd = 1.0\n")]);
+        let dir = workspace(&[(".builder.toml", "system_prompt = \"first\"\n")]);
         std::fs::create_dir(dir.path().join(".builder")).unwrap();
         std::os::unix::fs::symlink("/dev/null", dir.path().join(HOOKS_FILE)).unwrap();
         let text = render(dir.path());
@@ -1331,12 +1331,12 @@ mod tests {
     #[test]
     fn a_changed_review_marks_the_files_that_changed_when_the_pin_knows_them() {
         let dir = workspace(&[
-            (".builder.toml", "max_cost_usd = 1.0\n"),
+            (".builder.toml", "system_prompt = \"first\"\n"),
             (HOOKS_FILE, HOOKS),
         ]);
         let root = dir.path().canonicalize().unwrap();
         let pins = [Gate::read(&root, &[]).unwrap().pin()];
-        std::fs::write(root.join(".builder.toml"), "max_cost_usd = 1.0\n\n").unwrap();
+        std::fs::write(root.join(".builder.toml"), "system_prompt = \"first\"\n\n").unwrap();
         let gate = Gate::read(&root, &pins).unwrap();
         let text = Review::of(&gate, &BTreeSet::new()).render().unwrap();
         assert!(
