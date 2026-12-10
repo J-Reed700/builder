@@ -4,6 +4,7 @@ mod auth;
 mod catalog;
 mod ceiling;
 pub mod connection;
+mod diagnostics;
 mod execution;
 mod files;
 mod memory;
@@ -214,6 +215,7 @@ impl RemoteControl {
             .merge(catalog::router())
             .merge(execution::router())
             .merge(memory::router())
+            .merge(diagnostics::router())
             .merge(files::router())
             .merge(schedules::router())
             .layer(DefaultBodyLimit::max(128 * 1024))

@@ -2481,3 +2481,80 @@ async fn attachments_follow_the_file_policy_and_need_a_message() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn diagnostics_show_mcp_servers_by_name_and_program_without_arguments() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    std::fs::write(
+        host.home.path().join("mcp.json"),
+        json!({"mcpServers": {"git": {
+            "command": "/opt/tools/bin/mcp-git",
+            "args": ["--token", "hunter2-secret"],
+            "env": {"API_KEY": "env-secret-value"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let report = host.get("diagnostics").await;
+    let text = report.to_string();
+    for secret in [
+        "hunter2-secret",
+        "env-secret-value",
+        "--token",
+        "/opt/tools",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    let checks = report["checks"].as_array().unwrap();
+    let server = checks
+        .iter()
+        .find(|check| check["name"] == "mcp server git")
+        .unwrap_or_else(|| panic!("the server is listed by name: {text}"));
+    assert_eq!(server["status"], "ok");
+    assert!(server["detail"].as_str().unwrap().contains("mcp-git"));
+    for name in ["configuration", "profile"] {
+        let check = checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(check["status"], "ok", "{name}");
+    }
+    // The doctor's base URL line stays on the host.
+    assert!(checks.iter().all(|check| check["name"] != "endpoint"));
+    assert!(!text.contains("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn a_broken_extension_configuration_is_a_failed_check_not_zero_servers() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    std::fs::write(host.home.path().join("mcp.json"), "{ not json").unwrap();
+    let report = host.get("diagnostics").await;
+    let extensions = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "extensions")
+        .unwrap_or_else(|| panic!("extensions are reported: {report}"));
+    assert_eq!(extensions["status"], "fail");
+    assert!(
+        extensions["detail"]
+            .as_str()
+            .unwrap()
+            .contains("configuration error")
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_report_a_dangling_profile_reference_as_a_failed_configuration() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    let name = config.default_profile.clone();
+    config.profiles.get_mut(&name).unwrap().routing.reviewer =
+        Some(builder_core::config::RoleTarget {
+            profile: Some("gone".into()),
+            model: None,
+        });
+    config.save(host.home.path()).unwrap();
+    let report = host.get("diagnostics").await;
+    let configuration = &report["checks"][0];
+    assert_eq!(configuration["name"], "configuration");
+    assert_eq!(configuration["status"], "fail");
+    assert!(configuration["detail"].as_str().unwrap().contains("'gone'"));
+}
