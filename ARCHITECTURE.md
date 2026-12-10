@@ -236,7 +236,7 @@ Configuration uses named profiles and environment-variable references for keys. 
 
 ## Extension rules
 
-- **Another wire protocol:** add an `Api` variant in `builder-core::config` (with its `reserved_body_keys`), a `Protocol` variant, a branch in `protocol/effort.rs`, and a `protocol/<name>.rs` module with `authorize`, `encode`, `parse`, and `stream` built on `read_events` and `in_stream_error`. Transport, retries, and validation come from `Endpoint` unchanged. A transport that is not HTTP request/response should implement `Provider` directly instead.
+- **Another wire protocol:** add an `Api` variant in `builder-core::domain::protocol` (with its `reserved_body_keys`), a `Protocol` variant, a branch in `protocol/effort.rs`, and a `protocol/<name>.rs` module with `authorize`, `encode`, `parse`, and `stream` built on `read_events` and `in_stream_error`. Transport, retries, and validation come from `Endpoint` unchanged. A transport that is not HTTP request/response should implement `Provider` directly instead.
 - **Another tool:** add a typed action, schema, risk classification, bounded executor, and permission/recovery tests. Keep journal ownership in the agent.
 - **Another UI:** consume `AgentEvent`, supply an approval callback, and preserve cancellation and session-lock ownership.
 - **Context compaction:** extend the checkpoint projection while preserving originals, tool batch boundaries, execution constraints, and cancellation atomicity.
