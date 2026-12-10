@@ -332,10 +332,11 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             let (mut overrides, _dropped) = store.session_overrides(&session.id, stack.base())?;
             if changes {
                 session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
-                store.save_session_profile(
+                crate::session::save_record(
+                    &mut store,
                     &session.id,
                     &name,
-                    &stack.base().endpoint_key(),
+                    stack.base(),
                     &overrides,
                 )?;
             }
@@ -361,7 +362,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             let id = store.create(prompt, &name, &workspace, &system)?;
             let guard = store.lock(&id)?;
             if changes {
-                store.save_session_profile(&id, &name, &stack.base().endpoint_key(), &overrides)?;
+                crate::session::save_record(&mut store, &id, &name, stack.base(), &overrides)?;
             }
             (id, guard, overrides)
         };

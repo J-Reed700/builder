@@ -162,6 +162,27 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
     }
 }
 
+/// The session service returns data to both frontends, the terminal and the
+/// remote host, so it may use neither of them, their presentation, or the
+/// crates they draw and serve with.
+#[test]
+fn session_service_does_not_depend_on_frontends() {
+    assert_boundaries(
+        &root().join("src/session"),
+        &[
+            &["crate", "ui"],
+            &["crate", "input"],
+            &["crate", "presentation"],
+            &["crate", "remote"],
+            &["console"],
+            &["crossterm"],
+            &["indicatif"],
+            &["axum"],
+            &["builder_gateway"],
+        ],
+    );
+}
+
 #[test]
 fn input_adapter_does_not_depend_on_provider_http_or_storage() {
     assert_boundaries(

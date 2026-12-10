@@ -467,10 +467,11 @@ fn apply(
                 Some(stored.profile.clone())
             })?;
             session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
-            store.save_session_profile(
+            crate::session::save_record(
+                store,
                 id,
                 chat.name(),
-                &chat.stack.base().endpoint_key(),
+                chat.stack.base(),
                 &chat.overrides,
             )?;
             session::view(options, &config, store, &store.session(id)?)?
@@ -507,7 +508,7 @@ fn apply(
                 .config()
                 .check_run(&profile, &running)
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            store.save_session_profile(id, &profile, &stack.base().endpoint_key(), &overrides)?;
+            crate::session::save_record(store, id, &profile, stack.base(), &overrides)?;
             shared.end_grants(id);
             session::view(options, &config, store, &store.session(id)?)?
         }
@@ -596,10 +597,11 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
                 .set_model(transition.to_model.clone())
                 .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
         }
-        store.save_session_profile(
+        crate::session::save_record(
+            store,
             id,
             &transition.to_profile,
-            &transition.target_profile.endpoint_key(),
+            &transition.target_profile,
             &overrides,
         )?;
         shared.end_grants(id);
@@ -613,12 +615,7 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
         overrides
             .set_model(transition.to_model.clone())
             .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-        store.save_session_profile(
-            id,
-            chat.name(),
-            &chat.stack.base().endpoint_key(),
-            &overrides,
-        )?;
+        crate::session::save_record(store, id, chat.name(), chat.stack.base(), &overrides)?;
         Ok(
             json!({"profile": chat.name(), "model": transition.to_model, "overrides_cleared": false}),
         )

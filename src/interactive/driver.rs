@@ -1,14 +1,14 @@
 use super::{
+    TerminalSession,
     maintenance::{MemoryTask, reap_memory_task, start_memory_task, stop_memory_task},
     permissions::{PermissionPolicy, TerminalPolicy},
-    session_state::SessionState,
 };
 use anyhow::{Result, ensure};
 use builder::{
     agent::{
         Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, changes_trust_boundary, pending,
     },
-    ui,
+    session, ui,
 };
 use builder_core::{config::PermissionsConfig, store::Store};
 use builder_provider::Endpoint;
@@ -18,7 +18,7 @@ pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
-    state: &mut SessionState,
+    state: &mut session::Session,
     memory_task: &mut Option<MemoryTask>,
 ) -> Result<()> {
     stop_memory_task(memory_task).await;
@@ -26,6 +26,7 @@ pub(super) async fn drive_foreground(
     let (router, permissions) = (&mut state.router, &mut state.permissions);
     let result = drive_with_options(agent, store, interactive, permissions, Some(router)).await;
     state.sync_after_run(agent, store, switches_before).await;
+    state.tell();
     reap_memory_task(memory_task);
     if memory_task.is_none()
         && store

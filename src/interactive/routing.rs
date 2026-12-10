@@ -2,12 +2,12 @@
 //! and a front end to the `routing.*` settings; every change goes through the
 //! same override set and unset `/set routing.*` uses, so there is no second
 //! write path, and the refusals shown are the router's own admission.
-use super::{model_menu, overrides::split_args, session_state::SessionState};
+use super::{TerminalSession, model_menu, overrides::split_args};
 use anyhow::{Result, bail, ensure};
 use builder::{
     agent::Agent,
     input::model::{Current, ModelPick},
-    ui,
+    session, ui,
 };
 use builder_core::{
     config::{ROUTING_KEYS, ROUTING_ROLES},
@@ -32,7 +32,7 @@ pub(super) async fn handle_routing_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let args = split_args(arg_str)?;
     state.refresh_config_from_disk();
@@ -87,7 +87,7 @@ async fn apply(
     unset: &[String],
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let mut candidate = state.overrides().clone();
     for key in unset {
@@ -106,7 +106,7 @@ async fn apply(
 async fn save(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let mut snapshot = state.overrides().clone();
     let others: Vec<String> = snapshot
@@ -121,7 +121,8 @@ async fn save(
         println!("No routing overrides to save.");
         return Ok(());
     }
-    state.save_to_config(agent, store, snapshot).await?;
+    let warning = state.save_to_config(agent, store, snapshot).await?;
+    crate::commands::config::report_unflushed(warning);
     println!(
         "Saved the routing for '{}' to config.toml and cleared it from the session.",
         ui::safe(&state.profile_name)
@@ -131,7 +132,7 @@ async fn save(
 }
 
 /// The role table, as the router sees the session's roles.
-fn print_table(state: &SessionState) {
+fn print_table(state: &session::Session) {
     let table = state.router.role_table();
     let session: Vec<String> = state.overrides().iter().map(|(key, _)| key).collect();
     let origin = |key: &str| {
@@ -195,7 +196,7 @@ fn prompt(text: &str) -> Result<String> {
 async fn pick(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let answer = prompt(
         "  Change which role? 1 planner, 2 implementer, 3 reviewer, 4 small, 5 stall (enter to leave): ",
@@ -269,7 +270,7 @@ mod tests {
     struct Fixture {
         agent: Agent<Endpoint>,
         store: Store,
-        state: SessionState,
+        state: session::Session,
         home: tempfile::TempDir,
         _workspace: tempfile::TempDir,
     }
@@ -292,8 +293,12 @@ mod tests {
             ..Config::default()
         };
         config.save(home.path()).unwrap();
-        let state =
-            SessionState::for_tests(home.path(), config, "local", ProfileOverrides::default());
+        let state = crate::interactive::session_for_tests(
+            home.path(),
+            config,
+            "local",
+            ProfileOverrides::default(),
+        );
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("t", "local", workspace.path(), "sys").unwrap();
         let agent = Agent::new(
