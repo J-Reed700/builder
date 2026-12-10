@@ -75,6 +75,21 @@ pub(super) fn encode(
             .as_object_mut()
             .expect("a message serializes as an object");
         object.remove("reasoning");
+        object.remove("images");
+        if message.role == Role::User && !message.images.is_empty() {
+            // Text, then the pictures as data URLs: the form llama.cpp,
+            // Ollama and vLLM accept on their OpenAI-compatible endpoints.
+            let mut parts =
+                vec![json!({"type": "text", "text": message.content.as_deref().unwrap_or("")})];
+            for image in &message.images {
+                let (media_type, data) = super::image_payload(image)?;
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{media_type};base64,{data}")},
+                }));
+            }
+            object.insert("content".into(), Value::Array(parts));
+        }
         if send_reasoning
             && message.role == Role::Assistant
             && let Some(text) = message
