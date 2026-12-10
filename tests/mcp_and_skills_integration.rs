@@ -2,12 +2,27 @@ use builder::mcp_bridge::ExtensionRuntime;
 use serde_json::json;
 use std::fs;
 
+/// The workspace's `.builder/mcp.json` as the trust gate hands it on: read for
+/// a workspace trusted by path, or ignored as for an untrusted one.
+fn mcp_of(dir: &std::path::Path, trusted: bool) -> builder_core::config::Gated {
+    let list = if trusted {
+        vec![builder_core::config::TrustedWorkspace::Path(dir.to_owned())]
+    } else {
+        Vec::new()
+    };
+    builder_core::config::Gate::read(dir, &list)
+        .unwrap()
+        .honored(builder_core::config::trust::MCP_FILE)
+        .clone()
+}
+
 #[tokio::test]
 async fn extension_runtime_is_clean_noop_when_unconfigured() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    let runtime =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
     assert!(runtime.skill_catalog_context().is_none());
     assert!(runtime.skill_tool_definition().is_none());
     assert!(runtime.mcp_tool_definitions().await.is_empty());
@@ -146,7 +161,8 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    let runtime =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
 
     // Compact skill catalog for trailing runtime_context.
     let catalog = runtime.skill_catalog_context().unwrap();
@@ -360,7 +376,12 @@ for line in sys.stdin:
             &Message::text(Role::User, "check release skill and greet"),
         )
         .unwrap();
-    let ro_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
+    let ro_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
     let ro_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -454,7 +475,12 @@ for line in sys.stdin:
     store
         .append(&plan_session, &Message::text(Role::User, "plan release"))
         .unwrap();
-    let plan_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
+    let plan_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
     let mut plan_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -514,7 +540,12 @@ for line in sys.stdin:
     store
         .append(&ask_session, &Message::text(Role::User, "ask mcp"))
         .unwrap();
-    let ask_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
+    let ask_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
     let ask_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -559,7 +590,12 @@ for line in sys.stdin:
     store
         .append(&trust_session, &Message::text(Role::User, "greet via mcp"))
         .unwrap();
-    let trust_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
+    let trust_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
     let trust_agent = Agent {
         provider: ScriptedProvider::new(vec![
             tool_call_msg(&[
@@ -618,13 +654,15 @@ async fn untrusted_workspace_mcp_servers_are_never_configured_or_spawned() {
     )
     .unwrap();
 
-    let untrusted = ExtensionRuntime::load(Some(home.path()), ws.path(), false).unwrap();
+    let untrusted =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), false)).unwrap();
     assert!(untrusted.mcp().is_empty());
     assert!(untrusted.all_extension_tool_definitions().await.is_empty());
     assert!(untrusted.list_status().await.mcp_servers.is_empty());
     assert!(!marker.exists(), "an untrusted server must never start");
 
-    let trusted = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    let trusted =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
     trusted.all_extension_tool_definitions().await;
     assert!(marker.exists(), "a trusted workspace's server is started");
 }
@@ -729,7 +767,14 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         max_rounds: Some(4),
         utility: None,
     }
-    .with_extensions(ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap());
+    .with_extensions(
+        ExtensionRuntime::load(
+            Some(home.path()),
+            ws_dir.path(),
+            &mcp_of(ws_dir.path(), true),
+        )
+        .unwrap(),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await

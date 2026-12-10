@@ -96,15 +96,16 @@ pub struct ExtensionRuntime {
 impl ExtensionRuntime {
     /// Discover both MCP servers and `SKILL.md` skills from explicit
     /// `(builder_home, workspace_root)` directories. The workspace's
-    /// `.builder/mcp.json` launches commands, so its servers are loaded only
-    /// when `trust_workspace` is true; an untrusted workspace never has a
-    /// server configured, spawned, or listed.
+    /// `.builder/mcp.json` launches commands, so `workspace_mcp` is what the
+    /// trust gate honored of it (`Workspace::honored_mcp`): an untrusted
+    /// workspace passes nothing, and never has a server configured, spawned,
+    /// or listed.
     pub fn load(
         builder_home: Option<&Path>,
         workspace_root: &Path,
-        trust_workspace: bool,
+        workspace_mcp: &builder_core::config::Gated,
     ) -> Result<Self> {
-        let mcp = McpManager::from_paths(builder_home, workspace_root, trust_workspace)?;
+        let mcp = McpManager::from_paths(builder_home, workspace_root, workspace_mcp)?;
         let skills = SkillRegistry::discover_from_paths(builder_home, Some(workspace_root))?;
         Ok(Self { mcp, skills })
     }

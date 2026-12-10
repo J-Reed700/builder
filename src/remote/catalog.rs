@@ -192,6 +192,8 @@ async fn chat_info(State(shared): State<Arc<Shared>>, Path(id): Path<String>) ->
 async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
     read(shared, move |_store, options| {
         let config = Config::load(&options.config_home)?;
+        // One read of the workspace's gated files for the whole listing.
+        let gate = builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces);
         let profiles: Vec<_> = config
             .profiles
             .iter()
@@ -199,7 +201,10 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
                 p.supports_chat() && options.profile.as_ref().is_none_or(|fixed| fixed == *name)
             })
             .map(|(name, p)| {
-                let model = crate::startup::open_stack(&config, &options.workspace, Some(name))
+                let model = gate
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+                    .and_then(|gate| crate::startup::open_stack(&config, gate, Some(name)))
                     .and_then(|(stack, _)| {
                         stack.resolve(
                             ProfileOverrides::default(),

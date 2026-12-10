@@ -256,9 +256,11 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             }
             None => chat_folder(options, request.workspace.as_deref())?,
         };
+        // Read once here; the run's workspace is opened from the same bytes.
+        let trust_gate = builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?;
         let (stack, _) = crate::startup::open_stack(
             &config,
-            &workspace,
+            &trust_gate,
             options
                 .profile
                 .as_deref()
@@ -295,22 +297,33 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             session,
             request,
             workspace,
+            trust_gate,
             permit,
             gate,
         ))
     })
     .await;
-    let (store, guard, config, (name, profile, small), session, request, workspace, permit, gate) =
-        match prepared {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(error)) => return failure(error),
-            Err(_) => {
-                return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not prepare session",
-                );
-            }
-        };
+    let (
+        store,
+        guard,
+        config,
+        (name, profile, small),
+        session,
+        request,
+        workspace,
+        trust_gate,
+        permit,
+        gate,
+    ) = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => return failure(error),
+        Err(_) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not prepare session",
+            );
+        }
+    };
     let run_id = request.request_id.clone();
     let operation = operation_name(&request.operation);
     let (cancel, receiver) = watch::channel(false);
@@ -373,6 +386,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             small,
                             request,
                             workspace,
+                            trust_gate,
                             approval,
                         },
                         receiver,
@@ -451,6 +465,8 @@ struct RunInput {
     small: Option<builder_core::config::Profile>,
     request: RunRequest,
     workspace: PathBuf,
+    /// The workspace's gated files as read when the run was prepared.
+    trust_gate: builder_core::config::Gate,
     approval: ApprovalMode,
 }
 
@@ -470,6 +486,7 @@ async fn drive(
         small,
         request,
         workspace,
+        trust_gate,
         approval,
     } = input;
     let session = run.snapshot.lock().unwrap().session.clone().unwrap();
@@ -484,7 +501,7 @@ async fn drive(
         profile,
         workspace: Workspace::open(
             &workspace,
-            &builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?,
+            &trust_gate,
             &shared.options.config_home,
             builder_tools::WorkspacePolicy::of(&config),
         )?,

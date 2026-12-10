@@ -167,13 +167,16 @@ async fn app(cli: Cli) -> Result<()> {
         // The one place Builder asks about trust; everything else only reports.
         commands::trust::offer(&mut config, &mut baseline, &config_home, workspace_dir)?;
     }
+    // The one read of the workspace's gated files for this start: the project
+    // settings, the hooks and the MCP servers all come from it.
+    let gate = config::Gate::read(workspace_dir, &config.trusted_workspaces)?;
     // The user's config decides whether this workspace is trusted; a trusted
     // workspace's project settings join the stack, an untrusted one's are
     // ignored (and `Workspace::notices` says so below).
     let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
     let (mut stack, _, flags) = commands::config::open_selected_stack(
         &config,
-        workspace_dir,
+        &gate,
         &cli,
         resume.as_ref().map(|s| s.profile.as_str()),
     )?;
@@ -222,8 +225,7 @@ async fn app(cli: Cli) -> Result<()> {
             references.as_ref(),
             &home,
             &config_home,
-            workspace_dir,
-            &config,
+            &gate,
             (&stack, &resolved),
             &provider,
             &mut store,
@@ -277,11 +279,8 @@ async fn app(cli: Cli) -> Result<()> {
                 if !same_profile {
                     // Another profile is a different endpoint: the session
                     // starts on it whole, with only the chosen model.
-                    (stack, _) = builder::startup::open_stack(
-                        &config,
-                        workspace_dir,
-                        Some(&chosen_profile),
-                    )?;
+                    (stack, _) =
+                        builder::startup::open_stack(&config, &gate, Some(&chosen_profile))?;
                     profile_name = stack.name().to_owned();
                     base_profile = stack.base().clone();
                     session_overrides = ProfileOverrides::default();
@@ -321,7 +320,6 @@ async fn app(cli: Cli) -> Result<()> {
             "Interactive mode requires a terminal. Use builder run - for piped input."
         );
     }
-    let gate = config::Gate::read(workspace_dir, &config.trusted_workspaces)?;
     let workspace = Workspace::open(
         workspace_dir,
         &gate,
@@ -363,7 +361,7 @@ async fn app(cli: Cli) -> Result<()> {
     let extensions = match builder::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
         workspace.root(),
-        workspace.config_trusted(),
+        workspace.honored_mcp(),
     ) {
         Ok(ext) => Some(ext),
         Err(error) => {

@@ -7,7 +7,7 @@ use crate::{
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::config::{Config, Gate, PermissionsConfig, SandboxConfig};
+use builder_core::config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -66,9 +66,11 @@ pub struct Workspace {
     sandbox: SandboxPolicy,
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
+    /// The workspace's `.builder/mcp.json` as the trust gate honored it: nothing
+    /// unless the workspace is trusted.
+    mcp: Gated,
     /// The notice for gated files an untrusted workspace has, from the gate.
     trust_notice: Option<String>,
-    trusted: bool,
     permissions: PermissionRules,
     /// A view that only reads: [`Self::execute`] refuses every action that is
     /// not a read, shell commands included. See [`Self::read_only`].
@@ -152,8 +154,9 @@ impl Workspace {
     }
 
     /// Open a workspace. `gate` holds the workspace's gated files as read once
-    /// at the start (see [`Gate`]); the workspace's hooks and MCP
-    /// servers are honored only when it found the workspace trusted. `config_dir` is Builder's user
+    /// at the start (see [`trust::Gate`]); its hooks and MCP servers are
+    /// honored only when it found the workspace trusted, and they are the
+    /// bytes it holds, not a second read. `config_dir` is Builder's user
     /// configuration directory as resolved once by the application: user
     /// hooks load from it, file tools refuse to touch it, and the sandbox
     /// hides it. `policy` is the `[permissions]` and `[sandbox]` config in
@@ -179,7 +182,7 @@ impl Workspace {
         let config_dir = config_dir
             .canonicalize()
             .unwrap_or_else(|_| config_dir.to_owned());
-        let hooks = HookRunner::load_for_workspace(&root, gate.is_trusted(), &config_dir);
+        let hooks = HookRunner::load_for_workspace(gate.honored(trust::HOOKS_FILE), &config_dir);
         let case_insensitive = filesystem_ignores_case(&root);
         Ok(Self {
             observed: Arc::new(Mutex::new(HashMap::new())),
@@ -190,8 +193,8 @@ impl Workspace {
                 .with_config_dir(config_dir.clone()),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
+            mcp: gate.honored(trust::MCP_FILE).clone(),
             trust_notice: gate.notice(),
-            trusted: gate.is_trusted(),
             permissions: PermissionRules::new(&policy.permissions, case_insensitive),
             read_only: false,
             config_dir,
@@ -223,10 +226,10 @@ impl Workspace {
         &self.config_dir
     }
 
-    /// Whether this workspace's executable `.builder` configuration (hooks and
-    /// MCP servers) may be honored.
-    pub fn config_trusted(&self) -> bool {
-        self.trusted
+    /// The workspace's `.builder/mcp.json` as the trust gate read and honored
+    /// it, for [`crate::mcp::McpManager::from_paths`]: absent unless trusted.
+    pub fn honored_mcp(&self) -> &Gated {
+        &self.mcp
     }
 
     /// Startup notices for the user: ignored untrusted configuration, and a
