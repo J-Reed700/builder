@@ -1,0 +1,127 @@
+// Connecting to the host (or its gateway), polling its status, and disconnecting.
+import { api, gatewayStatus, rememberToken, savedToken } from './api.js';
+import { controls, drafts, maybeSendQueued, posting, queued } from './chat.js';
+import { $, el, error } from './dom.js';
+import { renderAttachments, resetFiles } from './files.js';
+import { resetModels } from './models.js';
+import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
+import { clearCommands, loadCommands, setDrawer } from './shell.js';
+import { active, app, state } from './state.js';
+import { history, setInspector } from './transcript.js';
+
+let polling = false, gatewayPoll = false, runsKey = '';
+function showGatewaySetup(status) {
+  app.gatewayMode = true; app.token = 'gateway'; $('login').hidden = true; $('app').hidden = true; $('gateway-setup').hidden = false;
+  const name = status?.device?.name;
+  $('gateway-state').textContent = status?.paired ? `${name || 'Your computer'} is offline. Start Builder there, or generate a fresh pairing command.` : 'Builder is waiting for a computer.';
+}
+export async function initialize() {
+  try {
+    const status = await gatewayStatus();
+    if (status) {
+      app.gatewayMode = true; app.token = 'gateway';
+      if (status.connected) { $('gateway-setup').hidden = true; await connect('gateway', false); }
+      else showGatewaySetup(status);
+      return;
+    }
+  } catch (e) { error(e.message); if (e.gateway) { showGatewaySetup(); return; } }
+  if (savedToken()) connect(savedToken(), true); else $('login').hidden = false;
+}
+function applyApprovalCeiling(result) {
+  const ceiling = result.approval_ceiling || (result.approval_locked ? 'read-only' : result.approval_mode) || 'ask';
+  const rank = { 'read-only': 0, ask: 1, trust: 2 }, maxRank = rank[ceiling] ?? 1, select = $('approval-mode');
+  for (const opt of Array.from(select.options || [])) opt.disabled = (rank[opt.value] ?? 0) > maxRank;
+  if ((rank[select.value] ?? 0) > maxRank) select.value = ceiling;
+  select.disabled = maxRank === 0;
+  select.title = maxRank === 0 ? 'The host was started read-only' : maxRank === 1 ? 'The host caps permissions at ask; restart with --approval trust to allow auto-approve' : '';
+}
+// Polling backs off while nothing changes and while the page is hidden.
+const POLL_MS = 1200, POLL_IDLE_MAX_MS = 10000, POLL_HIDDEN_MS = 30000;
+let idleSteps = 0, pollTimer;
+function pollDelay() {
+  if (document.hidden) return POLL_HIDDEN_MS;
+  return Math.min(POLL_IDLE_MAX_MS, POLL_MS * 2 ** Math.max(0, idleSteps - 2));
+}
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => { await refresh(); schedulePoll(); }, pollDelay());
+}
+// Anything the user does, or a run that is working, returns polling to full speed.
+function wake() { if (idleSteps) { idleSteps = 0; schedulePoll(); } }
+document.addEventListener('pointerdown', wake);
+document.addEventListener('keydown', wake);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { idleSteps = 0; refresh().finally(schedulePoll); } });
+export async function refresh() {
+  if (polling || !app.token || $('app').hidden) return;
+  polling = true;
+  try {
+    const result = await api('status'); if (!app.token) return;
+    app.states = result.states; $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
+    applyApprovalCeiling(result);
+    const current = state().approval_mode || $('approval-mode').value;
+    $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
+    $('permission').setAttribute('data-mode', current);
+    controls(); renderSessions();
+    const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
+    const quiet = allKey === runsKey && !app.states.some(s => active(s) || s.phase === 'maintaining');
+    idleSteps = quiet ? idleSteps + 1 : 0;
+    if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
+    const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
+    // The chat's stored state changes with a run or a transcript, not with each notice.
+    const stored = [s.run_id, s.phase, s.transcript_version, app.selected].join('|');
+    if (app.selected && key !== app.historyKey) {
+      const version = app.epoch;
+      await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
+      if (version === app.epoch) { app.historyKey = key; app.metaKey = stored; }
+    }
+    maybeSendQueued();
+  } catch (e) { if (app.token) error(e.message + ' · No action is automatically resubmitted.'); } finally { polling = false; }
+}
+async function connect(value, remember) {
+  const version = ++app.connection; app.token = value;
+  try {
+    const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
+    if (!app.gatewayMode) rememberToken(remember ? app.token : '');
+    $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode; applyApprovalCeiling(result);
+    const options = () => profiles.profiles.map(p => { const option = el('option', '', `${p.name} · ${p.model}`); option.value = p.name; return option; });
+    $('profile').replaceChildren(...options()); $('profile').value = profiles.default_profile;
+    $('settings-profile').replaceChildren(...options()); $('settings-profile').value = profiles.default_profile;
+    const schedulable = options(); schedulable.unshift($('sched-profile').firstElementChild); $('sched-profile').replaceChildren(...schedulable);
+    $('login').hidden = true; $('gateway-setup').hidden = true; $('app').hidden = false; $('error').hidden = true;
+    await Promise.all([sessions(), loadCommands()]);
+    const latest = app.states.at(-1); if (latest?.session) await openSession(latest.session); else await openSession(null);
+    await refresh(); idleSteps = 0; schedulePoll();
+  } catch (e) {
+    if (version !== app.connection) return;
+    if (app.gatewayMode) showGatewaySetup(); else { app.token = ''; if (remember && /token/i.test(e.message)) rememberToken(''); $('app').hidden = true; $('login').hidden = false; }
+    error(e.message);
+  }
+}
+const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dialog', 'file-dialog', 'settings-dialog', 'memory-dialog', 'schedules-dialog', 'doctor-dialog'];
+$('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
+$('disconnect').onclick = () => {
+  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.planMode = false; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
+  resetFiles(); resetModels();
+  for (const id of DIALOGS) $(id).close();
+  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
+  $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
+  $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; $('toast').hidden = true;
+};
+$('create-invitation').onclick = async () => {
+  $('create-invitation').disabled = true; $('error').hidden = true;
+  try {
+    const response = await fetch('/api/gateway/invitations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(12000), cache: 'no-store' });
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(value.error || 'Could not create a pairing command');
+    $('connect-command').textContent = value.command; $('invitation').hidden = false;
+  } catch (e) { error(e.message); } finally { $('create-invitation').disabled = false; }
+};
+$('copy-connect').onclick = async () => { try { await navigator.clipboard.writeText($('connect-command').textContent); $('copy-connect').textContent = 'Copied'; } catch { error('Clipboard unavailable. Select the command and copy it manually.'); } };
+setInterval(async () => {
+  if (!app.gatewayMode || gatewayPoll || document.hidden || !$('app').hidden) return;
+  gatewayPoll = true;
+  try { const result = await gatewayStatus(); if (result?.connected) await connect('gateway', false); else if (result) showGatewaySetup(result); } catch (e) { error(e.message); }
+  finally { gatewayPoll = false; }
+}, 1500);
+
+export function resetIdle() { idleSteps = 0; }

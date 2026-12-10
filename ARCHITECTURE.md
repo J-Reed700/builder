@@ -644,6 +644,14 @@ overrides). The Docker distribution is static assets plus an nginx reverse
 proxy; it has no workspace mounts, provider keys, database, or tool executor.
 The host uses the same `Agent`, `Store`, `MemoryRuntime`, and session OS lock as
 the terminal. The dependency direction remains application → provider/tools → core.
+The browser client (`remote/web/`) is ES modules loaded by `index.html`'s
+`<script type="module" src="/app.js">`, which keeps the CSP at `script-src 'self'`:
+`app.js` is the entry, `state.js` holds the one `app` object the areas share, `dom.js`
+and `api.js` are the shared helpers, and each area (chat, transcript, sessions,
+connection, manage, settings, models, files, memories, schedules, doctor, shell) owns the
+state of its own dialog. The host and the gateway serve them from the one
+`WEB_CLIENT` table in `builder-remote-protocol`, so a module is listed once; Jest
+runs them as native modules.
 The outbound WebSocket connector (`src/remote/connection/`) enforces dial, handshake,
 and link deadlines, TCP keepalive, non-fatal `502`/`503`/`504` reconnect backoff with
 jitter and `Retry-After`, concurrent request dispatch (cap 32), systemd readiness /

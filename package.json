@@ -1,14 +1,15 @@
 {
   "name": "builder-tests",
   "private": true,
+  "type": "module",
   "description": "Browser unit and end-to-end tests for Builder Remote",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "test": "jest --coverage --runInBand",
-    "test:unit": "jest --runInBand",
-    "test:unit:watch": "jest --watch",
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage --runInBand",
+    "test:unit": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand",
+    "test:unit:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --watch",
     "test:browser": "playwright test",
     "test:browser:ui": "playwright test --ui",
     "test:rust": "cargo test --workspace --locked",
