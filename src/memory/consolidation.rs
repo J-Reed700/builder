@@ -58,7 +58,7 @@ impl Default for ConsolidationPolicy {
 }
 
 /// Summary statistics from a deterministic consolidation pass.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ConsolidationReport {
     pub scanned: usize,
     pub merged_duplicates: usize,
@@ -153,13 +153,7 @@ pub fn consolidate_memories_at(
             } else {
                 0
             };
-            // Evidence that checks out confirms the note now: its clock restarts.
-            let unconfirmed_days = if status == EvidenceStatus::Verified {
-                0
-            } else {
-                age_days
-            };
-            let decayed = decayed_confidence(&memory, unconfirmed_days, policy.half_life_days);
+            let decayed = decayed_for(&memory, status, age_days, policy);
             let norm_key = normalize_identifier(&memory.key);
             let tokens = normalized_tokens(&format!("{} {}", memory.key, memory.text));
             let norm_text = normalize_body(&memory.text);
@@ -352,6 +346,38 @@ fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// The confidence `memory` has at `now`: the value consolidation prunes by,
+/// and so the one to show a person. Pass the same `hashes` across a listing so
+/// each cited file is hashed once.
+pub fn current_confidence(
+    store: &Store,
+    workspace: &Workspace,
+    memory: &Memory,
+    hashes: &mut HashMap<String, Option<String>>,
+    now: DateTime<Utc>,
+    policy: &ConsolidationPolicy,
+) -> f32 {
+    let status = MemoryRuntime::evidence_status(store, workspace, memory, hashes);
+    let timestamp = verified_or_created_at(memory).unwrap_or(now);
+    decayed_for(memory, status, days_between(timestamp, now), policy)
+}
+
+/// Decay under the TTL rule. Evidence that checks out confirms the note now,
+/// so its clock restarts; any other note decays from its last confirmation.
+fn decayed_for(
+    memory: &Memory,
+    status: EvidenceStatus,
+    age_days: i64,
+    policy: &ConsolidationPolicy,
+) -> f32 {
+    let unconfirmed_days = if status == EvidenceStatus::Verified {
+        0
+    } else {
+        age_days
+    };
+    decayed_confidence(memory, unconfirmed_days, policy.half_life_days)
 }
 
 fn decayed_confidence(memory: &Memory, age_days: i64, half_life_days: f32) -> f32 {

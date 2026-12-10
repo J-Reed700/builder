@@ -3,6 +3,7 @@ pub mod consolidation;
 mod evidence;
 mod extraction;
 pub mod guard;
+pub mod ops;
 mod retrieval;
 mod tools;
 
@@ -14,6 +15,7 @@ use std::cell::Cell;
 
 pub use consolidation::{
     ConsolidationPolicy, ConsolidationReport, consolidate_memories, consolidate_memories_at,
+    current_confidence,
 };
 pub use extraction::EXTRACTION_EXISTING_NOTES_LIMIT;
 pub use guard::{
