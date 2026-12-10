@@ -655,7 +655,8 @@ import graph has no cycle: an area never imports one that imports it back, and w
 area has to call upward the entry wires it (`app.js` passes `maybeSendQueued` to
 `initialize`; the settings dialog passes its model chooser to `loadModels`). The host and
 the gateway serve the modules from the one `WEB_CLIENT` table in `builder-remote-protocol`,
-so a module is listed once; Jest runs them as native modules.
+so a module is listed once, and a test there fails on any import cycle, naming its modules;
+Jest runs them as native modules.
 The outbound WebSocket connector (`src/remote/connection/`) enforces dial, handshake,
 and link deadlines, TCP keepalive, non-fatal `502`/`503`/`504` reconnect backoff with
 jitter and `Retry-After`, concurrent request dispatch (cap 32), systemd readiness /
