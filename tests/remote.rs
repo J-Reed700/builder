@@ -1642,6 +1642,32 @@ async fn a_remote_run_reports_what_it_ignored_in_an_untrusted_workspace() {
     assert!(notices.contains("untrusted workspace"), "{state}");
 }
 
+// ---- contract fixtures ----
+
+/// Contract fixtures (T1). The Node tests in `tests/web` load these files, so
+/// the JSON a route really returns is what the browser code is tested against.
+/// Each test compares a response with the committed file and fails on drift;
+/// run with `UPDATE_FIXTURES=1` to rewrite the files after a deliberate change.
+/// Callers normalise ids, clocks and temporary paths first, so the files are
+/// deterministic.
+fn assert_fixture(name: &str, actual: &Value) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/web/fixtures")
+        .join(format!("{name}.json"));
+    let rendered = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
+    if std::env::var_os("UPDATE_FIXTURES").is_some_and(|value| value == "1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, rendered).unwrap();
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(
+        committed, rendered,
+        "tests/web/fixtures/{name}.json differs from the route's response; \
+         rerun with UPDATE_FIXTURES=1 and commit the file if the change is intended"
+    );
+}
+
 // ---- memory ----
 
 mod memory_routes {
@@ -1886,21 +1912,8 @@ mod memory_routes {
             "pin": pinned, "consolidate": consolidated,
             "forget": forgotten, "unknown_key": missing,
         });
-        for (name, value) in [("memories", listed), ("memories_post", post_fixture)] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("tests/web/fixtures/{name}.json"));
-            let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
-            if std::env::var_os("UPDATE_FIXTURES").is_some() {
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(&path, &text).unwrap();
-            }
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap_or_default(),
-                text,
-                "{} is out of date; rerun with UPDATE_FIXTURES=1",
-                path.display()
-            );
-        }
+        super::assert_fixture("memories", &listed);
+        super::assert_fixture("memories_post", &post_fixture);
     }
 }
 
@@ -2571,29 +2584,6 @@ async fn diagnostics_report_a_dangling_profile_reference_as_a_failed_configurati
     assert_eq!(configuration["name"], "configuration");
     assert_eq!(configuration["status"], "fail");
     assert!(configuration["detail"].as_str().unwrap().contains("'gone'"));
-}
-
-/// Contract fixtures (T1) for the files, schedules and diagnostics routes. The
-/// Node tests in `tests/web` load these files. The test compares each response
-/// with the committed file and fails on drift; rerun with `UPDATE_FIXTURES=1`
-/// after a deliberate change. Ids and clocks are normalised so the files are
-/// deterministic.
-fn assert_fixture(name: &str, actual: &Value) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/web/fixtures")
-        .join(format!("{name}.json"));
-    let rendered = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
-    if std::env::var_os("UPDATE_FIXTURES").is_some_and(|value| value == "1") {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, rendered).unwrap();
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert_eq!(
-        committed, rendered,
-        "tests/web/fixtures/{name}.json differs from the route's response; \
-         rerun with UPDATE_FIXTURES=1 and commit the file if the change is intended"
-    );
 }
 
 /// `schedule` with its id and due time replaced by fixed values.
