@@ -2558,3 +2558,87 @@ async fn diagnostics_report_a_dangling_profile_reference_as_a_failed_configurati
     assert_eq!(configuration["status"], "fail");
     assert!(configuration["detail"].as_str().unwrap().contains("'gone'"));
 }
+
+/// Contract fixtures (T1) for the files, schedules and diagnostics routes. The
+/// Node tests in `tests/web` load these files. The test compares each response
+/// with the committed file and fails on drift; rerun with `UPDATE_FIXTURES=1`
+/// after a deliberate change. Ids and clocks are normalised so the files are
+/// deterministic.
+fn assert_fixture(name: &str, actual: &Value) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/web/fixtures")
+        .join(format!("{name}.json"));
+    let rendered = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
+    if std::env::var_os("UPDATE_FIXTURES").is_some_and(|value| value == "1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, rendered).unwrap();
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(
+        committed, rendered,
+        "tests/web/fixtures/{name}.json differs from the route's response; \
+         rerun with UPDATE_FIXTURES=1 and commit the file if the change is intended"
+    );
+}
+
+/// `schedule` with its id and due time replaced by fixed values.
+fn normalised_schedule(mut schedule: Value, id: &str) -> Value {
+    schedule["id"] = json!(id);
+    schedule["next_due"] = json!(1_790_000_000);
+    schedule
+}
+
+#[tokio::test]
+async fn the_files_schedules_and_diagnostics_responses_match_their_contract_fixtures() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::create_dir_all(root.join("src/util")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub mod util;\n").unwrap();
+    std::fs::write(
+        host.home.path().join("mcp.json"),
+        json!({"mcpServers": {"git": {"command": "/opt/bin/mcp-git", "args": ["--serve"]}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    assert_fixture("files", &host.get("files?path=src").await);
+    assert_fixture("file", &host.get("file?path=src/main.rs").await);
+
+    let created = host
+        .post_schedule(
+            "schedules",
+            json!({"request_id": uuid::Uuid::new_v4().to_string(),
+                   "cadence": "every 1h", "prompt": "Run the tests"}),
+        )
+        .await;
+    assert_eq!(created.0, 201);
+    assert_fixture(
+        "schedules_post",
+        &normalised_schedule(created.1.clone(), "schedule-1"),
+    );
+    let (_, second) = host
+        .post_schedule(
+            "schedules",
+            json!({"request_id": uuid::Uuid::new_v4().to_string(),
+                   "cadence": "cron 0 9 * * 1-5 America/Chicago",
+                   "prompt": "Summarize changes"}),
+        )
+        .await;
+    host.post_schedule(
+        &format!("schedules/{}", second["id"].as_str().unwrap()),
+        json!({"action": "pause"}),
+    )
+    .await;
+    let mut listed = host.get("schedules").await;
+    // The list is ordered by due time; fix the order by prompt for the fixture.
+    let schedules = listed["schedules"].as_array_mut().unwrap();
+    schedules.sort_by_key(|schedule| schedule["prompt"].as_str().unwrap().to_owned());
+    for (index, schedule) in schedules.iter_mut().enumerate() {
+        *schedule = normalised_schedule(schedule.clone(), &format!("schedule-{}", index + 1));
+    }
+    assert_fixture("schedules", &listed);
+
+    assert_fixture("diagnostics", &host.get("diagnostics").await);
+}

@@ -1,0 +1,10 @@
+{
+  "id": "schedule-1",
+  "cadence": "Every 1h",
+  "prompt": "Run the tests",
+  "profile": "local",
+  "workspace": "",
+  "next_due": 1790000000,
+  "state": "active",
+  "last_status": null
+}

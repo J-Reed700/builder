@@ -1,0 +1,29 @@
+{
+  "checks": [
+    {
+      "name": "configuration",
+      "status": "ok",
+      "detail": "valid"
+    },
+    {
+      "name": "durable storage",
+      "status": "ok",
+      "detail": "available"
+    },
+    {
+      "name": "profile",
+      "status": "ok",
+      "detail": "local"
+    },
+    {
+      "name": "extensions",
+      "status": "ok",
+      "detail": "1 MCP servers, 0 skills"
+    },
+    {
+      "name": "mcp server git",
+      "status": "ok",
+      "detail": "program mcp-git · idle · 0 tools"
+    }
+  ]
+}
