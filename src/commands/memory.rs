@@ -198,20 +198,22 @@ pub(crate) async fn run(
                 setup_local_memory(&mut staged, home).await?;
             }
             MemoryRuntime::from_config(&staged)?;
-            config.update(config_home, Some(baseline), |latest| {
+            let ((), warning) = config.update(config_home, Some(baseline), |latest| {
                 latest.memory = staged.memory;
                 Ok(())
             })?;
+            super::config::report_unflushed(warning);
             Output::new(
                 serde_json::json!({"enabled":true,"backend":config.memory.embedding_backend,"local_model_dir":config.memory.local_model_dir,"note":"Restart running sessions to load memory settings"}),
                 memory_ui::enabled(&config.memory, width),
             )
         }
         MemoryCommand::Disable => {
-            config.update(config_home, Some(baseline), |latest| {
+            let ((), warning) = config.update(config_home, Some(baseline), |latest| {
                 latest.memory.enabled = false;
                 Ok(())
             })?;
+            super::config::report_unflushed(warning);
             Output::new(
                 serde_json::json!({"enabled":false}),
                 memory_ui::disabled(width),

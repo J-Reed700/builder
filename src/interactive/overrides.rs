@@ -1,5 +1,6 @@
 //! Interactive `/model` and `/set` runtime handlers and `llama-gate` pre-warm helpers.
 use super::{model_menu, session_commands::SessionState};
+use crate::commands;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{Agent, MacroPhaseRouter},
@@ -960,7 +961,7 @@ where
 {
     let expected = serde_json::to_value(&*base_profile)?;
     let mut updated = None;
-    config.update(config_home, None, |latest| {
+    let ((), warning) = config.update(config_home, None, |latest| {
         let profile = latest
             .profiles
             .get_mut(profile_name)
@@ -974,6 +975,7 @@ where
         updated = Some(profile.clone());
         Ok(())
     })?;
+    commands::config::report_unflushed(warning);
     *base_profile = updated.expect("the update ran");
     Ok(())
 }

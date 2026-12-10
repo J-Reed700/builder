@@ -748,9 +748,10 @@ pub(super) fn handle_connect_command(arg_str: &str, state: &mut SessionState) ->
         commands::config::print_presets("/connect");
         return Ok(());
     };
-    let (preset, name) = state.config.update(&state.config_home, None, |latest| {
+    let ((preset, name), warning) = state.config.update(&state.config_home, None, |latest| {
         latest.connect_preset(preset, args.get(1).map(String::as_str), false)
     })?;
+    commands::config::report_unflushed(warning);
     state.refresh_config_from_disk();
     println!(
         "\n  {}\n  Switch to it with /profile {}\n",
