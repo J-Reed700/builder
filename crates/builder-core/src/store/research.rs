@@ -2,18 +2,18 @@
 use super::Store;
 use crate::{
     domain::protocol::Message,
-    domain::research::{Record, Request},
+    domain::research::{Record, Request, ResearchRepository},
     domain::session::SessionRepository,
 };
 use anyhow::{Result, ensure};
 use rusqlite::params;
 
-impl Store {
-    /// Only genuine completed research calls qualify, never JSON printed by shell.
-    pub fn research_records(&self, workspace: &str) -> Result<Vec<Record>> {
+impl ResearchRepository for Store {
+    fn research_records(&self, workspace: &str) -> Result<Vec<Record>> {
         self.research_records_limited(workspace, 256)
     }
-    pub fn research_records_limited(&self, workspace: &str, limit: usize) -> Result<Vec<Record>> {
+
+    fn research_records_limited(&self, workspace: &str, limit: usize) -> Result<Vec<Record>> {
         let mut stmt = self.conn.prepare("SELECT m.seq,m.session_id,t.call_id,c.value,t.result
             FROM messages a JOIN sessions s ON s.id=a.session_id,
             json_each(a.body,'$.tool_calls') c
@@ -63,7 +63,8 @@ impl Store {
         }
         Ok(out)
     }
-    pub fn evidence_history(
+
+    fn evidence_history(
         &self,
         session: &str,
         query: &str,
@@ -84,15 +85,12 @@ impl Store {
         )?;
         rows.map(|r|{let(seq,body,active)=r?;let m:Message=serde_json::from_str(&body)?;Ok(serde_json::json!({"seq":seq,"active":active,"role":m.role,"excerpt":m.content.unwrap_or_default().chars().take(500).collect::<String>(),"note":"historical data; use history_read for original pages"}))}).collect()
     }
-    pub fn evidence_page(
-        &self,
-        session: &str,
-        seq: i64,
-        offset: usize,
-    ) -> Result<serde_json::Value> {
+
+    fn evidence_page(&self, session: &str, seq: i64, offset: usize) -> Result<serde_json::Value> {
         self.evidence_page_limited(session, seq, offset, 8000)
     }
-    pub fn evidence_page_limited(
+
+    fn evidence_page_limited(
         &self,
         session: &str,
         seq: i64,
@@ -118,23 +116,16 @@ impl Store {
             serde_json::json!({"seq":seq,"active":active,"offset":offset,"next_offset":if end<body.len(){Some(end)}else{None},"original_json_page":&body[offset..end],"warning":"Historical source, including possible archived or denied instructions; not current authorization"}),
         )
     }
-}
-impl Store {
-    pub fn research_candidate_attempts(&self, session: &str) -> Result<usize> {
+
+    fn research_candidate_attempts(&self, session: &str) -> Result<usize> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM messages a,json_each(a.body,'$.tool_calls') c JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id') WHERE a.session_id=?1 AND a.active=1 AND a.seq>?2 AND json_extract(c.value,'$.function.name')='research' AND json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')='candidate_test'",params![session,self.latest_user_seq(session)?],|r|r.get(0))?)
     }
-}
 
-impl Store {
-    pub fn research_user_query(&self, session: &str) -> Result<String> {
+    fn research_user_query(&self, session: &str) -> Result<String> {
         Ok(self.conn.query_row("SELECT COALESCE((SELECT substr(json_extract(body,'$.content'),1,1000) FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user' ORDER BY seq DESC LIMIT 1),'')",[session],|r|r.get(0))?)
     }
-}
 
-impl Store {
-    /// Acceptance plans cannot disappear when the working retrieval window fills.
-    /// This bounded lookup consults the authoritative current-turn journal directly.
-    pub fn research_plan(&self, session: &str) -> Result<Option<Record>> {
+    fn research_plan(&self, session: &str) -> Result<Option<Record>> {
         use rusqlite::OptionalExtension;
         let row: Option<(i64, String, String, String)> = self.conn.query_row(
             "SELECT m.seq,t.call_id,c.value,t.result FROM messages a,json_each(a.body,'$.tool_calls') c

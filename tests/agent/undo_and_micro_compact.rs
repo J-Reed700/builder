@@ -4,6 +4,7 @@
 
 use axum::{Json, Router, routing::post};
 use builder::agent::{Agent, AgentEvent, ApprovalMode, undo::UndoManager};
+use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,

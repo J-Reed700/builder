@@ -1318,6 +1318,7 @@ impl<P: Provider> Agent<P> {
 mod tests {
     use super::{SummaryProgress, expected_handoff, handoff_limit, working_budget};
     use crate::agent::{AgentEvent, SummaryStage};
+    use builder_core::domain::research::ResearchRepository;
     use builder_core::domain::session::SessionRepository;
     use builder_core::store::ToolOutcome;
     use std::collections::HashMap;

@@ -1,4 +1,6 @@
 //! Research requests and source evidence, independent of persistence.
+//! [`ResearchRepository`] is the port the application reads them through.
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,4 +171,42 @@ impl Request {
             Self::Status => "status",
         }
     }
+}
+
+/// Research records and evidence pages, read from committed tool exchanges
+/// and the journal. Only genuine completed research calls qualify, never
+/// JSON printed by a shell command.
+pub trait ResearchRepository {
+    /// The newest 256 research records of every session in `workspace`.
+    fn research_records(&self, workspace: &str) -> Result<Vec<Record>>;
+    /// The newest `limit` research records of every session in `workspace`,
+    /// at most 256.
+    fn research_records_limited(&self, workspace: &str, limit: usize) -> Result<Vec<Record>>;
+    /// Up to 16 excerpts of messages that contain `query`, newest first,
+    /// before the sequence number `before`; `archived` includes rewound ones.
+    fn evidence_history(
+        &self,
+        session: &str,
+        query: &str,
+        before: Option<i64>,
+        archived: bool,
+    ) -> Result<Vec<serde_json::Value>>;
+    /// An 8000-byte page of the original message `seq` from byte `offset`.
+    fn evidence_page(&self, session: &str, seq: i64, offset: usize) -> Result<serde_json::Value>;
+    /// A page of the original message `seq` from byte `offset`, of `bytes`
+    /// clamped to 256–8000.
+    fn evidence_page_limited(
+        &self,
+        session: &str,
+        seq: i64,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<serde_json::Value>;
+    /// How many candidate tests were claimed since the latest user message.
+    fn research_candidate_attempts(&self, session: &str) -> Result<usize>;
+    /// The first 1000 characters of the latest user message, empty when none.
+    fn research_user_query(&self, session: &str) -> Result<String>;
+    /// Acceptance plans cannot disappear when the working retrieval window fills.
+    /// This bounded lookup consults the authoritative current-turn journal directly.
+    fn research_plan(&self, session: &str) -> Result<Option<Record>>;
 }
