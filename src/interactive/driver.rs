@@ -5,11 +5,14 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use builder::{
-    agent::{Agent, AgentEvent, MacroPhaseRouter, RunOptions, changes_trust_boundary, pending},
+    agent::{
+        Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, changes_trust_boundary, pending,
+    },
     ui,
 };
 use builder_core::{config::PermissionsConfig, store::Store};
 use builder_provider::Endpoint;
+use builder_tools::Action;
 
 pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
@@ -20,14 +23,8 @@ pub(super) async fn drive_foreground(
 ) -> Result<()> {
     stop_memory_task(memory_task).await;
     let switches_before = state.router.profile_switches();
-    let result = drive_with_options(
-        agent,
-        store,
-        interactive,
-        &mut state.permissions,
-        Some(&mut state.router),
-    )
-    .await;
+    let (router, permissions) = (&mut state.router, &mut state.permissions);
+    let result = drive_with_options(agent, store, interactive, permissions, Some(router)).await;
     state.sync_after_run(agent, store, switches_before).await;
     reap_memory_task(memory_task);
     if memory_task.is_none()
@@ -69,10 +66,18 @@ async fn drive_with_options(
             end_grants_on_profile_change(&event, &mut permissions.borrow_mut());
             renderer.borrow_mut().event(event)
         };
-        let mut approve = |action: &builder_tools::Action| {
-            permissions
-                .borrow_mut()
-                .authorize_interactive(approval_mode, action)
+        let mut approve = |approval: &Approval<'_>| {
+            dispatch_approval(
+                &mut permissions.borrow_mut(),
+                approval,
+                |permissions, action, reason| {
+                    // The prompt that follows shows the call; this says why it
+                    // is being asked about.
+                    eprintln!("{}", ui::safe(&format!("Asking because {reason}.")));
+                    permissions.ask_interactive(action)
+                },
+                |permissions, action| permissions.authorize_interactive(approval_mode, action),
+            )
         };
         let task = agent.run_with_options(store, &mut emit, &mut approve, RunOptions { router });
         tokio::pin!(task);
@@ -108,6 +113,25 @@ async fn drive_with_options(
         outcome
     );
     Ok(())
+}
+
+/// Answer one call the agent put to the user. The agent decided at admission
+/// whether a `[permissions]` ask applies ([`Approval::ask_reason`]), and that is not
+/// judged again here: a configured ask is put to the user whatever the grants
+/// say, and any other call is authorized by the policy: grants, allow entries
+/// and the approval mode. `ask` and `authorize` are the terminal prompts, so a
+/// test can stand in for them.
+fn dispatch_approval(
+    permissions: &mut PermissionPolicy,
+    approval: &Approval<'_>,
+    ask: impl FnOnce(&mut PermissionPolicy, &Action, &str) -> bool,
+    authorize: impl FnOnce(&mut PermissionPolicy, &Action) -> bool,
+) -> bool {
+    if let Some(reason) = approval.ask_reason {
+        ask(permissions, approval.action, reason)
+    } else {
+        authorize(permissions, approval.action)
+    }
 }
 
 /// Session approvals were granted for the profile that was running. When a
@@ -150,6 +174,97 @@ mod tests {
         policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
         assert!(policy.session_summary().is_some());
         policy
+    }
+
+    /// The agent says whether a `[permissions]` ask applies; the driver sends an
+    /// asked call to the unconditional prompt and anything else to the policy,
+    /// without consulting the rules itself.
+    #[test]
+    fn an_asked_call_goes_to_the_ask_prompt_and_any_other_to_the_policy() {
+        let shell = Action::Shell {
+            command: "git push".into(),
+            timeout_secs: None,
+        };
+        for (asked, expect) in [(true, "ask"), (false, "authorize")] {
+            let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
+            let called = std::cell::RefCell::new(Vec::new());
+            let approval = Approval {
+                action: &shell,
+                ask_reason: asked.then_some("a rule"),
+            };
+            let answer = dispatch_approval(
+                &mut policy,
+                &approval,
+                |_, _, _| {
+                    called.borrow_mut().push("ask");
+                    true
+                },
+                |_, _| {
+                    called.borrow_mut().push("authorize");
+                    false
+                },
+            );
+            assert_eq!(*called.borrow(), [expect], "asked = {asked}");
+            assert_eq!(answer, asked, "the answer is the one prompt's");
+        }
+    }
+
+    /// A grant never answers an ask: the asked path does not consult grants.
+    #[test]
+    fn the_prompt_is_given_the_reason_the_agent_computed() {
+        let shell = Action::Shell {
+            command: "git push".into(),
+            timeout_secs: None,
+        };
+        let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
+        let approval = Approval {
+            action: &shell,
+            ask_reason: Some("it matches ask_shell_prefixes entry `git push`"),
+        };
+        let mut seen = String::new();
+        dispatch_approval(
+            &mut policy,
+            &approval,
+            |_, _, reason| {
+                seen = reason.to_owned();
+                true
+            },
+            |_, _| false,
+        );
+        assert_eq!(seen, "it matches ask_shell_prefixes entry `git push`");
+    }
+
+    #[test]
+    fn a_session_grant_does_not_answer_a_configured_ask() {
+        let shell = Action::Shell {
+            command: "git push".into(),
+            timeout_secs: None,
+        };
+        let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
+        policy.authorize_with(ApprovalMode::Ask, &shell, |_, _| ApprovalChoice::Prefix);
+        assert!(
+            policy.authorize_with(ApprovalMode::Ask, &shell, |_, _| {
+                panic!("a grant covers it")
+            }),
+            "granted"
+        );
+        let mut prompted = false;
+        let approval = Approval {
+            action: &shell,
+            ask_reason: Some("a rule"),
+        };
+        dispatch_approval(
+            &mut policy,
+            &approval,
+            |policy, action, _| {
+                policy.ask_with(action, |_, _| {
+                    prompted = true;
+                    ApprovalChoice::No
+                })
+            },
+            |_, _| panic!("an asked call reached the grants"),
+        );
+        assert!(prompted, "the user was not asked");
     }
 
     #[test]

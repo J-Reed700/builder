@@ -25,7 +25,7 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
         "// unrelated fixture line\n".repeat(400)
     );
     std::fs::write(temp.path().join("rates.js"), &source)?;
-    let workspace = Workspace::new(temp.path())?;
+    let workspace = Workspace::unenforced(temp.path())?;
     let mut store = Store::open(temp.path())?;
     let session = store.create(
         "live disposable progress check",
@@ -54,16 +54,14 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
     ])?;
     drop(store);
     let mut store = Store::open(temp.path())?;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone())?,
+    let agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::Ask,
-        max_rounds: Some(8),
-    };
+        session.clone(),
+        ApprovalMode::Ask,
+        Some(8),
+    );
     let mut calls = 0;
     let mut notices = 0;
     let started = std::time::Instant::now();
@@ -76,7 +74,7 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
                 AgentEvent::ProgressNudge { .. } => notices += 1,
                 _ => {}
             },
-            &mut |action| matches!(action, Action::EditFile { path, .. } if path == "rates.js"),
+            &mut |action| matches!(&**action, Action::EditFile { path, .. } if path == "rates.js"),
         ),
     )
     .await??;
@@ -138,16 +136,14 @@ async fn stalled_session_recovery_completes_run_with_multiple_edits() -> anyhow:
     }
     let before = store.messages(&session)?;
     store.checkpoint(&session, &before, &context)?;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone())?,
+    let agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
-        workspace: Workspace::new(temp.path())?,
-        session: session.clone(),
-        approval: ApprovalMode::Ask,
-        max_rounds: Some(40),
-    };
+        Workspace::unenforced(temp.path())?,
+        session.clone(),
+        ApprovalMode::Ask,
+        Some(40),
+    );
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(480),
@@ -165,7 +161,12 @@ async fn stalled_session_recovery_completes_run_with_multiple_edits() -> anyhow:
                 }
                 _ => {}
             },
-            &mut |action| matches!(action, Action::EditFile { .. } | Action::WriteFile { .. }),
+            &mut |action| {
+                matches!(
+                    &**action,
+                    Action::EditFile { .. } | Action::WriteFile { .. }
+                )
+            },
         ),
     )
     .await?;

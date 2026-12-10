@@ -18,7 +18,7 @@ pub(crate) async fn run(
     home: &Path,
     store: &mut Store,
 ) -> Result<()> {
-    let workspace = Workspace::new(&cli.workspace)?;
+    let workspace = Workspace::read_only(&cli.workspace)?;
     let scope = MemoryRuntime::scope(&workspace);
     let result = match command {
         MemoryCommand::Enable {
@@ -112,8 +112,12 @@ pub(crate) async fn run(
         MemoryCommand::Refresh { session } => {
             let saved = store.resolve(session)?;
             let _guard = store.lock(&saved.id)?;
-            let workspace = Workspace::new(Path::new(&saved.workspace))?;
-            let (_, profile) = config.profile(cli.profile.as_deref().or(Some(&saved.profile)))?;
+            let workspace = Workspace::read_only(Path::new(&saved.workspace))?;
+            let (name, profile) =
+                config.profile(cli.profile.as_deref().or(Some(&saved.profile)))?;
+            let profile = profile
+                .resolve_small(&name, &config.profiles)?
+                .unwrap_or(profile);
             let provider = MemoryRuntime::extraction_provider(&profile)?;
             let runtime = MemoryRuntime::from_config(config)?.context("Enable memory first")?;
             let extracted = runtime
@@ -123,7 +127,7 @@ pub(crate) async fn run(
                     &saved.id,
                     &workspace,
                     true,
-                    (profile.context_tokens, &mut |_| {}),
+                    (&profile, &mut |_| {}),
                 )
                 .await?;
             runtime.index_pending(store, &workspace).await?;

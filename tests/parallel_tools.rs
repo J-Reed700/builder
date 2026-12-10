@@ -55,7 +55,7 @@ fn setup() -> (tempfile::TempDir, tempfile::TempDir, Store, String) {
         .create(
             "parallel",
             "test",
-            Workspace::new(root.path()).unwrap().root(),
+            Workspace::unenforced(root.path()).unwrap().root(),
             SYSTEM,
         )
         .unwrap();
@@ -71,16 +71,14 @@ fn agent(
     profile: Profile,
     replies: Vec<Message>,
 ) -> Agent<Replies> {
-    Agent {
-        extensions: None,
-        provider: Replies(Mutex::new(replies)),
-        memory: None,
+    Agent::new(
+        Replies(Mutex::new(replies)),
         profile,
-        workspace: Workspace::new(root).unwrap(),
-        session: session.into(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-    }
+        Workspace::unenforced(root).unwrap(),
+        session.into(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
 }
 
 async fn run(agent: &Agent<Replies>, store: &mut Store) -> Vec<String> {

@@ -4,8 +4,10 @@ use super::{
     MemoryRuntime, bounded,
     consolidation::{ConsolidationReport, normalized_tokens},
 };
+use crate::agent::cost;
 use anyhow::{Context, Result, ensure};
 use builder_core::{
+    config::Profile,
     memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
     protocol::{Message, Role},
     store::Store,
@@ -81,7 +83,7 @@ impl MemoryRuntime {
         store: &mut Store,
         session: &str,
         workspace: &Workspace,
-        context_tokens: usize,
+        profile: &Profile,
     ) -> Result<()> {
         self.reset_network();
         // Preserve findings before spending the idle window on embeddings.
@@ -92,7 +94,7 @@ impl MemoryRuntime {
                 session,
                 workspace,
                 false,
-                (context_tokens, &mut |_| {}),
+                (profile, &mut |_| {}),
             )
             .await;
         // Run deterministic deduplication & staleness decay cleanly without LLM calls.
@@ -132,8 +134,9 @@ impl MemoryRuntime {
         session: &str,
         workspace: &Workspace,
         _force: bool,
-        context: (usize, &mut dyn FnMut(builder_provider::Event)),
+        context: (&Profile, &mut dyn FnMut(builder_provider::Event)),
     ) -> Result<bool> {
+        let (profile, emit) = context;
         let cursor = store.memory_extraction_cursor(session)?;
         let reads = store.memory_source_reads(session, cursor, None, 16)?;
         let user_messages = store.memory_user_messages(session, cursor, 32)?;
@@ -256,14 +259,20 @@ impl MemoryRuntime {
             Message::text(Role::User, serde_json::to_string(&payload)?),
         ];
         ensure!(
-            crate::agent::estimate_tokens(&request) + 2048 <= context.0,
+            crate::agent::estimate_tokens(&request) + 2048 <= profile.context_tokens,
             "Extraction input exceeds profile context budget; deferred"
         );
+        cost::ensure_within_cap(store, session, profile)?;
+        let mut tally = cost::Tally::default();
         let result = tokio::time::timeout(
             Duration::from_secs(90),
-            provider.complete_json(&request, 2048, context.1),
+            provider.complete_json(&request, 2048, &mut |event| {
+                tally.observe(&event);
+                emit(event);
+            }),
         )
         .await;
+        cost::charge(store, session, profile, tally)?;
         let message = match result {
             Ok(Ok(message)) => message,
             Ok(Err(error)) => {

@@ -1,4 +1,5 @@
 //! Model-round orchestration. Persist only complete, validated responses.
+use super::cost;
 use super::guard::{
     failed_tool_streak, invalid_tool_call_id, no_progress_streak, step_focus,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
@@ -9,8 +10,8 @@ use super::progress::{
 };
 use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::{
-    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, RunOptions, allowance::OutputAllowance,
-    pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, RunOptions,
+    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -21,7 +22,7 @@ use builder_core::{
     store::{AttemptOutcome, Store, ToolOutcome},
     todo::List as TodoList,
 };
-use builder_provider::{Event, OutputLimit, Provider};
+use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use builder_tools::Action;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -202,7 +203,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
         self.run_until(store, emit, approve, BudgetEnd::Pause, &mut allowance)
@@ -215,7 +216,7 @@ impl<P: Provider> Agent<P> {
         &mut self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         options: RunOptions<'_>,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
@@ -248,7 +249,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         budget_end: BudgetEnd,
         allowance: &mut OutputAllowance,
     ) -> Result<()> {
@@ -304,6 +305,8 @@ async fn route_round<P: Provider>(
     }
     *setup = RunSetup::build(agent).await;
     *allowance = OutputAllowance::new(agent.profile.max_output_tokens);
+    let window = agent.effective_context().await;
+    super::request_notes::announce(&agent.notes_shown, &agent.profile, window, emit);
     Ok(true)
 }
 
@@ -311,7 +314,7 @@ async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
     store: &mut Store,
     emit: &mut dyn FnMut(AgentEvent),
-    approve: &mut dyn FnMut(&Action) -> bool,
+    approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
     plan_mode: bool,
@@ -323,6 +326,13 @@ async fn run_loop<P: Provider>(
         memory.reset_network();
     }
     let mut setup = RunSetup::build(access.agent()).await;
+    let window = access.agent().effective_context().await;
+    super::request_notes::announce(
+        &access.agent().notes_shown,
+        &access.agent().profile,
+        window,
+        emit,
+    );
     let mut state = LoopState::default();
     let mut reported_warnings = ReportedWarnings::default();
 
@@ -436,8 +446,10 @@ async fn run_loop<P: Provider>(
                 emit,
             )
             .await?;
+        cost::ensure_within_cap(store, &access.agent().session, &access.agent().profile)?;
         let attempt = store.begin_attempt(&access.agent().session)?;
         let mut reported = None;
+        let mut tally = cost::Tally::default();
         let force_conclusion = round_plan.force_conclusion;
         // A forced conclusion keeps the tool definitions, so the definitions
         // part of the prompt stays as it was, and tells the server not to call
@@ -456,6 +468,7 @@ async fn run_loop<P: Provider>(
                 &setup.definitions,
                 allowance.tokens(),
                 &mut |event| {
+                    tally.observe(&event);
                     // A later report without prompt tokens, such as an
                     // output-only delta, must not erase an earlier count.
                     if let Event::Usage(usage) = &event
@@ -474,6 +487,17 @@ async fn run_loop<P: Provider>(
                 },
             )
             .await;
+        // A response is billed even when it is then rejected or cut off.
+        if let Err(error) = cost::charge(
+            store,
+            &access.agent().session,
+            &access.agent().profile,
+            tally,
+        ) {
+            emit(AgentEvent::MemoryNotice(format!(
+                "Model cost not recorded: {error:#}"
+            )));
+        }
         // Even a response cut off at the output limit reports its prompt.
         // Calibration is advisory: failing to save it must not lose the
         // response.
@@ -530,6 +554,31 @@ async fn run_loop<P: Provider>(
                 {
                     emit(AgentEvent::OutputRecovery { budget });
                     continue;
+                }
+                // The endpoint kept failing after its own retries: another
+                // target the user configured may answer.
+                if error.is::<TransientFailure>()
+                    && let Access::Routed { router, .. } = &access
+                {
+                    match router.propose_fallback(&error) {
+                        Ok(Some(proposal)) => {
+                            match route_round(&mut access, proposal, &mut setup, allowance, emit)
+                                .await
+                            {
+                                Ok(_) => continue,
+                                Err(switch) => {
+                                    return Err(error
+                                        .context(format!("The fallback failed too: {switch:#}")));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        // The failure that ended the run stays the error; the
+                        // reason no fallback was used goes with it.
+                        Err(why) => {
+                            return Err(error.context(format!("No fallback was used: {why:#}")));
+                        }
+                    }
                 }
                 return Err(error);
             }

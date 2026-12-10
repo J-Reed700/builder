@@ -1,13 +1,14 @@
 //! Dedicated `llama-gate` wire protocol, status parsing, and `/gate/switch`
 //! transport with typed errors and bounded retry/backoff.
+use crate::endpoint::Endpoint;
 use crate::failure::{extract_http_error_detail, parse_retry_after};
 use anyhow::{Context, Result, ensure};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const SWITCH_READ_TIMEOUT_SECS: u64 = 300;
-const SWITCH_REQUEST_TIMEOUT_SECS: u64 = 330;
+pub(crate) const SWITCH_READ_TIMEOUT_SECS: u64 = 300;
+pub(crate) const SWITCH_REQUEST_TIMEOUT_SECS: u64 = 330;
 const SWITCH_BODY_LIMIT: usize = 1024 * 1024;
 const MAX_SWITCH_ATTEMPTS: u32 = 3;
 const MAX_SWITCH_RETRY_DELAY_SECS: u64 = 60;
@@ -281,9 +282,6 @@ pub fn parse_gate_status(value: &Value) -> Option<GateStatus> {
 pub(crate) struct SwitchTransport<'a> {
     pub client: &'a reqwest::Client,
     pub headers: &'a HeaderMap,
-    pub connect_timeout_secs: u64,
-    pub idle_timeout_secs: u64,
-    pub request_timeout_secs: u64,
     pub max_attempts: u32,
 }
 
@@ -297,26 +295,7 @@ pub(crate) async fn switch_model(
     let model = model.trim();
     ensure!(!model.is_empty(), "Model name cannot be empty");
 
-    let swap_client;
-    let client = if transport.idle_timeout_secs < SWITCH_READ_TIMEOUT_SECS
-        || transport.request_timeout_secs < SWITCH_REQUEST_TIMEOUT_SECS
-    {
-        swap_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(transport.connect_timeout_secs))
-            .read_timeout(Duration::from_secs(
-                transport.idle_timeout_secs.max(SWITCH_READ_TIMEOUT_SECS),
-            ))
-            .timeout(Duration::from_secs(
-                transport
-                    .request_timeout_secs
-                    .max(SWITCH_REQUEST_TIMEOUT_SECS),
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        &swap_client
-    } else {
-        transport.client
-    };
+    let client = transport.client;
 
     let attempts = transport.max_attempts.clamp(1, MAX_SWITCH_ATTEMPTS);
     for attempt in 1..=attempts {
@@ -352,11 +331,15 @@ pub(crate) async fn switch_model(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_retry_after);
 
-        let bytes = read_bounded_bytes(response, SWITCH_BODY_LIMIT)
-            .await
-            .map_err(|err| GateSwitchError::Protocol {
-                detail: err.to_string(),
-            })?;
+        let bytes = Endpoint::read_bounded_bytes(
+            response,
+            SWITCH_BODY_LIMIT,
+            "Gate switch response exceeds 1 MiB",
+        )
+        .await
+        .map_err(|err| GateSwitchError::Protocol {
+            detail: err.to_string(),
+        })?;
 
         if !status.is_success() {
             let detail =
@@ -420,21 +403,6 @@ fn backoff_delay_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
     }
     let ceiling = (500u64 * 2u64.pow(attempt.saturating_sub(1))).min(15_000);
     rand::random_range(ceiling / 2..=ceiling)
-}
-
-async fn read_bounded_bytes(response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    use futures_util::StreamExt;
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| anyhow::anyhow!("Gate switch response stream failed"))?;
-        ensure!(
-            bytes.len().saturating_add(chunk.len()) <= max_bytes,
-            "Gate switch response exceeds 1 MiB"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

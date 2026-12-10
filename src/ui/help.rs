@@ -31,6 +31,10 @@ pub fn help(width: usize) -> String {
         panel::section("Context"),
         panel::field("/status", "Session, context estimate, and recovery state"),
         panel::field(
+            "/cost",
+            "What this session has spent, by model, against max_cost_usd",
+        ),
+        panel::field(
             "/compact",
             "Summarize context now and preserve the originals",
         ),
@@ -43,6 +47,18 @@ pub fn help(width: usize) -> String {
         panel::field(
             "/profile",
             "List available profiles or switch active profile mid-session",
+        ),
+        panel::field(
+            "/connect",
+            "Add a profile from a built-in provider preset (/connect <preset> [name])",
+        ),
+        panel::field(
+            "/effort",
+            "Show what the reasoning effort sends, or set it (/effort <level>|unset)",
+        ),
+        panel::field(
+            "/approval",
+            "Show or change the approval mode (/approval ask|read-only|trust)",
         ),
         panel::field(
             "/plan",
@@ -61,6 +77,10 @@ pub fn help(width: usize) -> String {
             "Schedule tasks; list, pause, resume, and inspect runs",
         ),
         panel::field("/memory", "Local memory settings and model setup"),
+        panel::field(
+            "/trust",
+            "Trust this workspace's own hooks, MCP servers and settings from the next start",
+        ),
         panel::section("Session"),
         panel::field("/help", "This list"),
         panel::field("/exit", "Save and leave"),

@@ -30,6 +30,9 @@ serde_yaml_ng = "0.10"
 json5 = "0.4"
 sha2 = "0.10"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["fs"] }
+
 [dev-dependencies]
 builder-core = { path = ".", features = ["test-support"] }
 tempfile = "3"

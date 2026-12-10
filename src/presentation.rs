@@ -436,6 +436,7 @@ mod tests {
                     },
                 }],
                 tool_call_id: None,
+                provider_state: None,
             },
         ];
         let md = format_session_markdown(&full, &messages);

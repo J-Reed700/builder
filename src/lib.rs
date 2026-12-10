@@ -8,6 +8,7 @@ pub mod input;
 pub mod instructions;
 pub mod mcp_bridge;
 pub mod scheduler;
+pub mod startup;
 pub mod ui;
 
 pub mod memory;

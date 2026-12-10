@@ -66,6 +66,24 @@ impl Failure {
     pub(crate) fn rejects_field(&self, field: &str) -> bool {
         !self.retry && matches!(self.status, Some(400 | 422)) && self.reason.contains(field)
     }
+    /// A definitive rejection (400 or 422) whose message names a signature,
+    /// an encrypted reasoning item or a thinking block: the server does not
+    /// accept the provider state replayed with the history.
+    pub(crate) fn rejects_provider_state(&self) -> bool {
+        let reason = self.reason.to_ascii_lowercase();
+        !self.retry
+            && matches!(self.status, Some(400 | 422))
+            && [
+                "signature",
+                "encrypted",
+                "thinking block",
+                "redacted_thinking",
+                "reasoning item",
+                "reasoning_item",
+            ]
+            .iter()
+            .any(|marker| reason.contains(marker))
+    }
     pub(crate) fn transient(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),

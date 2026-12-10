@@ -34,7 +34,7 @@ async fn lexical_search_refreshes_changed_source_and_never_returns_stale_text() 
         "fn old_shield_drop() -> f32 { 0.5 }\n",
     )
     .unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -83,7 +83,7 @@ async fn search_serves_published_generation_while_another_holder_writes() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("arena.rs"), "fn shield_drop() {}\n").unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -122,7 +122,7 @@ async fn irrelevant_query_abstains_without_dense_vectors() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("arena.rs"), "fn shield_drop() {}\n").unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -155,7 +155,7 @@ async fn each_retrieval_channel_votes_once_even_with_recursive_symbols() {
         "fn signal() { signal(); }\nfn relay() { signal(); }\n",
     )
     .unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -220,7 +220,7 @@ async fn held_out_issue_queries_localize_the_expected_file_at_rank_one() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, source).unwrap();
     }
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -288,7 +288,7 @@ async fn git_history_can_localize_current_code_but_is_labelled_historical() {
                 .success()
         );
     }
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -329,7 +329,7 @@ async fn exact_symbol_graph_expands_multiple_bounded_hops() {
         "pub fn entry() { middle(); }\n\npub fn middle() { target(); }\n\npub fn target() {}\n",
     )
     .unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings {
         code_index_semantic: false,
@@ -377,7 +377,7 @@ fn automatic_packet_uses_published_fresh_source_and_skips_raced_changes_read_onl
         "fn shield_drop_rate() -> f32 { 0.025 }\n",
     )
     .unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let settings = PipelineSettings::default();
     refresh(&mut store, &workspace, &settings).unwrap();
@@ -463,7 +463,7 @@ async fn local_model_indexes_code_and_serves_hybrid_results_offline() {
         "pub fn shield_drop_rate(mode: GameMode) -> f32 { if mode.is_arena() { 0.025 } else { 0.2 } }\n",
     )
     .unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let mut config = builder_core::config::Config::default();
     config.memory.enabled = true;

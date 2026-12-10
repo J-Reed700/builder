@@ -86,6 +86,7 @@ fn host(home: &Path, workspace: &Path, origin: &str) -> RemoteControl {
         approval: ApprovalMode::Ask,
         max_rounds: None,
         origin: origin.into(),
+        started_on: None,
     })
     .unwrap()
 }

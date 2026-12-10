@@ -65,7 +65,7 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
     let home = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -81,7 +81,11 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
     assert!(result.to_string().contains("0.025"));
     assert!(
         memory
-            .search(&store, &Workspace::new(other.path()).unwrap(), "shield")
+            .search(
+                &store,
+                &Workspace::unenforced(other.path()).unwrap(),
+                "shield"
+            )
             .await
             .unwrap()["notes"]
             .as_array()
@@ -140,7 +144,7 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
 async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_evidence() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -163,7 +167,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .is_err()
@@ -186,7 +190,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -204,7 +208,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -230,7 +234,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
 async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -257,7 +261,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .is_err()
@@ -280,7 +284,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
                 &session,
                 &workspace,
                 true,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
@@ -296,7 +300,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
 async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_task() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -332,16 +336,15 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
         ]),
         requests: Mutex::new(vec![]),
     };
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        memory: Some(memory),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    )
+    .with_memory(Some(memory));
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read only"))
         .await
@@ -362,7 +365,7 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
 async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -378,16 +381,15 @@ async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
         )]),
         requests: Mutex::new(vec![]),
     };
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: Some(MemoryRuntime::lexical()),
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(1),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(1),
+    )
+    .with_memory(Some(MemoryRuntime::lexical()));
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -412,7 +414,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
     for uncertain in [false, true] {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-        let workspace = Workspace::new(home.path()).unwrap();
+        let workspace = Workspace::unenforced(home.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
         store
@@ -437,19 +439,18 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
         if uncertain {
             store.claim_tool(&session, "forget1").unwrap();
         }
-        let agent = Agent {
-            extensions: None,
-            provider: Replies {
+        let agent = Agent::new(
+            Replies {
                 replies: Mutex::new(vec![]),
                 requests: Mutex::new(vec![]),
             },
-            memory: Some(memory),
-            profile: Profile::default(),
+            Profile::default(),
             workspace,
-            session: session.clone(),
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(1),
-        };
+            session.clone(),
+            ApprovalMode::ReadOnly,
+            Some(1),
+        )
+        .with_memory(Some(memory));
         assert!(
             agent
                 .run(&mut store, &mut |_| {}, &mut |_| panic!(
@@ -473,7 +474,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
 async fn automatic_packet_is_bounded_even_with_large_preferences_and_task() {
     use builder_core::memory::{Memory, MemoryKind, TaskState};
     let home = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -538,7 +539,7 @@ async fn live_embedding_index_survives_restart_and_retrieves_in_another_session(
     config.memory.document_prefix = "search_document: ".into();
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -631,7 +632,7 @@ async fn hybrid_indexing_is_durable_and_endpoint_failure_falls_back_without_losi
     config.memory.embedding_profile = Some("embedding-test".into());
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store.create("test", "local", home.path(), SYSTEM).unwrap();
     store
@@ -687,7 +688,7 @@ async fn hybrid_indexing_is_durable_and_endpoint_failure_falls_back_without_losi
 async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintenance() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "old source").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("memory failures", "local", home.path(), SYSTEM)
@@ -712,23 +713,22 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
                 &session,
                 &workspace,
                 false,
-                (32768, &mut |_| {})
+                (&window(32768), &mut |_| {})
             )
             .await
             .unwrap()
     );
     assert!(provider.requests.lock().unwrap().is_empty());
     read(&mut store, &session, &workspace, "fresh").await;
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: Some(memory),
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    )
+    .with_memory(Some(memory));
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -785,7 +785,7 @@ async fn embedding_deadline_opens_circuit_and_preserves_lexical_results() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("timeout", "local", home.path(), SYSTEM)
@@ -839,7 +839,7 @@ async fn default_local_memory_never_contacts_a_saved_remote_profile() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("local default", "local", workspace.root(), SYSTEM)
@@ -902,7 +902,7 @@ async fn local_semantic_vectors_persist_and_retrieve_offline() {
         "A mechanic repairs automobile engines. Bread dough uses flour and yeast.",
     )
     .unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("offline", "local", workspace.root(), SYSTEM)
@@ -949,7 +949,7 @@ async fn local_semantic_vectors_persist_and_retrieve_offline() {
 async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_retries() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "shield_chance is 0.025").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("single read", "local", home.path(), SYSTEM)
@@ -976,13 +976,13 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
     let memory = MemoryRuntime::lexical();
     assert!(
         memory
-            .maintain(&provider, &mut store, &session, &workspace, 32768)
+            .maintain(&provider, &mut store, &session, &workspace, &window(32768))
             .await
             .is_err()
     );
     assert_eq!(store.memory_extraction_cursor(&session).unwrap(), 0);
     memory
-        .maintain(&provider, &mut store, &session, &workspace, 32768)
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
     assert_eq!(
@@ -993,7 +993,7 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
         1
     );
     memory
-        .maintain(&provider, &mut store, &session, &workspace, 32768)
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
     assert_eq!(
@@ -1007,7 +1007,7 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
 async fn automatic_extraction_revises_stale_findings_instead_of_conflicting() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "shield_chance is 0.025").unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("stale finding", "local", home.path(), SYSTEM)
@@ -1025,7 +1025,7 @@ async fn automatic_extraction_revises_stale_findings_instead_of_conflicting() {
         requests: Mutex::new(vec![]),
     };
     memory
-        .maintain(&provider, &mut store, &session, &workspace, 32768)
+        .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
     let finding = store
@@ -1052,7 +1052,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         "pub fn shield_drop_rate() -> f32 { 0.025 }\n",
     )
     .unwrap();
-    let workspace = Workspace::new(home.path()).unwrap();
+    let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("index navigation", "local", home.path(), SYSTEM)
@@ -1066,9 +1066,8 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
     let mut profile = Profile::default();
     profile.pipeline.code_index_semantic = false;
     builder::code_index::refresh(&mut store, &workspace, &profile.pipeline).unwrap();
-    let agent = Agent {
-        extensions: None,
-        provider: Replies {
+    let agent = Agent::new(
+        Replies {
             replies: Mutex::new(vec![Message::text(
                 Role::Assistant,
                 "The indexed location is shield.rs.",
@@ -1077,11 +1076,10 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         },
         profile,
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        memory: None,
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1108,4 +1106,11 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
             .any(|s| s.contains("Builder code-index reference")),
         "derived context must not pollute durable history"
     );
+}
+
+fn window(context_tokens: usize) -> Profile {
+    Profile {
+        context_tokens,
+        ..Profile::default()
+    }
 }

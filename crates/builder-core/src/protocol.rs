@@ -1,4 +1,6 @@
+use crate::config::Api;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +22,33 @@ impl std::fmt::Display for Role {
     }
 }
 
+/// Reasoning continuity a provider needs back with an assistant turn and that
+/// means nothing to anyone else: Gemini's thought signatures, the Responses
+/// API's encrypted reasoning items, Anthropic's signed thinking blocks.
+/// Builder never reads `data`; it stores it with the message and hands it back
+/// to the API and the model that produced it ([`Message::provider_state_for`]),
+/// never to another: a signature from one model is rejected by the next, and
+/// that rejection is permanent for the request.
+///
+/// It is part of the durable history, so it persists and resumes with the
+/// session, counts toward prompt-size estimates (it is sent on every request),
+/// and is dropped when compaction replaces the turn with a summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderState {
+    pub api: Api,
+    /// The model that produced `data`. State saved before this was recorded
+    /// has none, so it is never replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The endpoint it came from ([`Profile::endpoint_key`](crate::config::Profile::endpoint_key)):
+    /// the same model id on another server (a gateway, Azure, Vertex) checks
+    /// signatures and encrypted items on its own terms. Without one, never
+    /// replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub data: Value,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub role: Role,
@@ -32,6 +61,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Opaque reasoning state of an assistant turn; see [`ProviderState`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<ProviderState>,
 }
 
 impl Message {
@@ -42,6 +74,7 @@ impl Message {
             reasoning: None,
             tool_calls: vec![],
             tool_call_id: None,
+            provider_state: None,
         }
     }
     pub fn tool(id: &str, content: String) -> Self {
@@ -51,8 +84,24 @@ impl Message {
         }
     }
 
+    /// The provider state to replay when this turn goes to `model` on `api`
+    /// at `endpoint`: `None` when there is none, or it came from a different
+    /// API, model or endpoint, or does not say where it came from.
+    pub fn provider_state_for(&self, api: Api, model: &str, endpoint: &str) -> Option<&Value> {
+        self.provider_state
+            .as_ref()
+            .filter(|state| {
+                state.api == api
+                    && state.model.as_deref() == Some(model)
+                    && state.endpoint.as_deref() == Some(endpoint)
+            })
+            .map(|state| &state.data)
+    }
+
     /// Serialized size of the representation that belongs in a future model
-    /// prompt. Reasoning is transcript-only and providers deliberately omit it.
+    /// prompt. Reasoning text is transcript-only and providers deliberately
+    /// omit it; provider state is replayed, so it counts (whichever API the
+    /// session is on, so a switch never makes the estimate too small).
     pub fn prompt_bytes(&self) -> Result<usize, serde_json::Error> {
         #[derive(Serialize)]
         struct PromptMessage<'a> {
@@ -62,6 +111,8 @@ impl Message {
             tool_calls: &'a [ToolCall],
             #[serde(skip_serializing_if = "Option::is_none")]
             tool_call_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            provider_state: Option<&'a ProviderState>,
         }
 
         serde_json::to_vec(&PromptMessage {
@@ -69,6 +120,7 @@ impl Message {
             content: self.content.as_deref(),
             tool_calls: &self.tool_calls,
             tool_call_id: self.tool_call_id.as_deref(),
+            provider_state: self.provider_state.as_ref(),
         })
         .map(|bytes| bytes.len())
     }
@@ -202,5 +254,106 @@ impl Usage {
                 None => self.timings = Some(other_timings),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn with_state(api: Api) -> Message {
+        Message {
+            provider_state: Some(ProviderState {
+                api,
+                model: Some("m1".into()),
+                endpoint: Some("https://e1".into()),
+                data: json!({"calls": {"c1": "opaque-signature-bytes"}}),
+            }),
+            ..Message::text(Role::Assistant, "answer")
+        }
+    }
+
+    #[test]
+    fn provider_state_is_replayed_only_to_the_api_that_made_it() {
+        let message = with_state(Api::Gemini);
+        assert_eq!(
+            message.provider_state_for(Api::Gemini, "m1", "https://e1"),
+            Some(&json!({"calls": {"c1": "opaque-signature-bytes"}}))
+        );
+        for api in [Api::OpenAi, Api::OpenAiResponses, Api::Anthropic] {
+            assert!(
+                message
+                    .provider_state_for(api, "m1", "https://e1")
+                    .is_none(),
+                "{api}"
+            );
+        }
+        assert!(
+            Message::text(Role::Assistant, "x")
+                .provider_state_for(Api::Gemini, "m1", "https://e1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_state_is_not_replayed_to_another_model_or_when_the_model_is_unknown() {
+        let message = with_state(Api::Gemini);
+        assert!(
+            message
+                .provider_state_for(Api::Gemini, "m2", "https://e1")
+                .is_none()
+        );
+        assert!(
+            message
+                .provider_state_for(Api::Gemini, "", "https://e1")
+                .is_none()
+        );
+        // The same model id on another endpoint is another server's business.
+        assert!(
+            message
+                .provider_state_for(Api::Gemini, "m1", "https://e2")
+                .is_none()
+        );
+        // State stored before the model was recorded has none, and is dropped.
+        let old: Message = serde_json::from_str(
+            r#"{"role":"assistant","content":"x","provider_state":{"api":"gemini","data":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.provider_state.as_ref().unwrap().model, None);
+        assert!(
+            old.provider_state_for(Api::Gemini, "gemini-3-pro", "")
+                .is_none()
+        );
+        assert!(old.provider_state_for(Api::Gemini, "", "").is_none());
+    }
+
+    #[test]
+    fn provider_state_round_trips_and_is_absent_from_messages_without_it() {
+        let message = with_state(Api::OpenAiResponses);
+        let restored: Message =
+            serde_json::from_str(&serde_json::to_string(&message).unwrap()).unwrap();
+        assert_eq!(restored, message);
+        let plain = serde_json::to_string(&Message::text(Role::User, "hi")).unwrap();
+        assert!(!plain.contains("provider_state"), "{plain}");
+        // History stored before the field existed still loads.
+        let old: Message = serde_json::from_str(r#"{"role":"assistant","content":"x"}"#).unwrap();
+        assert!(old.provider_state.is_none());
+    }
+
+    #[test]
+    fn prompt_size_counts_provider_state_but_not_reasoning_text() {
+        let plain = Message::text(Role::Assistant, "answer");
+        let stateful = with_state(Api::Gemini);
+        let extra = stateful.prompt_bytes().unwrap() - plain.prompt_bytes().unwrap();
+        assert!(extra >= "opaque-signature-bytes".len(), "{extra}");
+        let reasoned = Message {
+            reasoning: Some("long hidden reasoning ".repeat(50)),
+            ..plain.clone()
+        };
+        assert_eq!(
+            reasoned.prompt_bytes().unwrap(),
+            plain.prompt_bytes().unwrap()
+        );
     }
 }

@@ -1,9 +1,88 @@
 use anyhow::{Context, Result, ensure};
 use builder::{presentation, ui};
-use builder_core::{config::Profile, store::Store};
-use builder_provider::{Endpoint, models::merge_model_catalog};
-use builder_tools::Workspace;
-use std::path::{Path, PathBuf};
+use builder_core::{
+    config::{Gate, Profile, Resolved, Stack, TrustedWorkspace},
+    store::Store,
+};
+use builder_provider::{Endpoint, discover_profile_models, models::merge_model_catalog};
+use builder_tools::{Workspace, WorkspacePolicy};
+use std::path::Path;
+
+/// `builder models --all`: what every chat profile's server serves, one line
+/// per `profile/model`. The active profile is asked as the session would run
+/// it, with the flags and project settings in force.
+pub(crate) async fn list_all(stack: &Stack, resolved: &Resolved) -> Result<()> {
+    let profiles: Vec<(&str, &Profile)> = stack
+        .config()
+        .profiles
+        .iter()
+        .map(|(name, profile)| {
+            let profile = if name == stack.name() {
+                &resolved.profile
+            } else {
+                profile
+            };
+            (name.as_str(), profile)
+        })
+        .filter(|(_, profile)| profile.supports_chat())
+        .collect();
+    let catalog = discover_profile_models(&profiles).await;
+    for warning in &catalog.warnings {
+        eprintln!("! {}", ui::safe(warning));
+    }
+    for entry in &catalog.models {
+        let current = entry.profile == stack.name() && entry.model == resolved.profile.model;
+        let badges = presentation::format_model_badges(
+            entry.active,
+            entry.switching,
+            current,
+            entry.context_tokens,
+        );
+        let line = format!(
+            "{}/{}  {badges}",
+            ui::safe(&entry.profile),
+            ui::safe(&entry.model)
+        );
+        println!("{}", line.trim_end());
+    }
+    Ok(())
+}
+
+/// Where a profile's API key comes from, for `doctor`: never the key, and a
+/// variable name only through the one display function. A profile with no
+/// key of its own reads its vendor's variables when its host is the vendor's
+/// own, so a profile pointed at a gateway says it has none.
+pub(crate) fn credential_source(profile: &builder_core::config::Profile) -> String {
+    use builder_core::config::{default_api_key_envs_for_profile, display_env_name};
+    if profile.api_key.is_some() {
+        return "a key stored in config.toml".into();
+    }
+    if let Some(var) = &profile.api_key_env {
+        return format!("environment variable {}", display_env_name(var));
+    }
+    match default_api_key_envs_for_profile(profile) {
+        [] => "none (the profile names no key and its host is not a vendor's own)".into(),
+        vars => format!("the first set of {}", vars.join(", ")),
+    }
+}
+
+/// A warning for each `trusted_workspaces` entry that is a bare path. A path
+/// entry trusts whatever is at that path, now or after the directory is deleted
+/// and another repository put there, and whatever its gated files become.
+/// `builder trust` writes a pin instead, which a changed file or a different
+/// repository does not match.
+fn bare_trust_warnings(trusted: &[TrustedWorkspace]) -> Vec<String> {
+    trusted
+        .iter()
+        .filter_map(|entry| match entry {
+            TrustedWorkspace::Path(path) => Some(format!(
+                "trusted_workspaces lists `{}` as a bare path, which trusts whatever is there later; run `builder trust` in it to replace the entry with a pin",
+                path.display()
+            )),
+            TrustedWorkspace::Pinned { .. } => None,
+        })
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
@@ -11,13 +90,12 @@ pub(crate) async fn run(
     references: Option<&anyhow::Error>,
     home: &Path,
     config_home: &Path,
-    workspace: &Path,
-    trusted_workspaces: &[PathBuf],
-    profile_name: &str,
-    profile: &Profile,
+    gate: &Gate,
+    (stack, resolved): (&Stack, &Resolved),
     provider: &Endpoint,
     store: &mut Store,
 ) -> Result<()> {
+    let (profile_name, profile) = (stack.name(), &resolved.profile);
     if doctor {
         match references {
             Some(error) => println!(
@@ -32,14 +110,24 @@ pub(crate) async fn run(
             ui::safe(profile_name),
             profile.base_url
         );
-        let workspace = Workspace::open(workspace, trusted_workspaces, config_home)?;
+        println!("  credential: {}", ui::safe(&credential_source(profile)));
+        super::config::print_effective(stack, resolved)?;
+        let workspace = Workspace::open(
+            gate.root(),
+            gate,
+            config_home,
+            WorkspacePolicy::of(stack.config()),
+        )?;
         for notice in workspace.notices() {
             println!("! {}", ui::safe(&notice));
+        }
+        for warning in bare_trust_warnings(&stack.config().trusted_workspaces) {
+            println!("! {}", ui::safe(&warning));
         }
         match builder::mcp_bridge::ExtensionRuntime::load(
             Some(config_home),
             workspace.root(),
-            workspace.config_trusted(),
+            workspace.honored_mcp(),
         ) {
             Ok(extensions) => {
                 let status = extensions.list_status().await;
@@ -137,4 +225,45 @@ pub(crate) async fn run(
         failures.join(", ")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_core::config::{Api, Profile, find_preset};
+
+    #[test]
+    fn doctor_warns_about_a_bare_trust_path_and_not_a_pin() {
+        let bare = TrustedWorkspace::Path("/work/repo".into());
+        let warnings = bare_trust_warnings(&[bare]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("/work/repo") && warnings[0].contains("builder trust"));
+        let pinned = TrustedWorkspace::Pinned {
+            path: "/work/repo".into(),
+            fingerprint: "abc".into(),
+            files: Default::default(),
+        };
+        assert!(bare_trust_warnings(&[pinned]).is_empty());
+    }
+
+    #[test]
+    fn doctor_names_where_the_key_comes_from_and_never_the_key() {
+        let preset = find_preset("anthropic").unwrap().to_profile();
+        assert_eq!(
+            credential_source(&preset),
+            "the first set of ANTHROPIC_OAUTH_TOKEN, ANTHROPIC_API_KEY"
+        );
+        let gateway = Profile {
+            base_url: "https://gateway.corp.example/v1".into(),
+            ..preset.clone()
+        };
+        assert!(credential_source(&gateway).starts_with("none"));
+        let named = Profile {
+            api_key_env: Some("sk_live_SECRET0123456789".into()),
+            api: Api::Anthropic,
+            ..preset
+        };
+        let shown = credential_source(&named);
+        assert!(!shown.contains("SECRET"), "{shown}");
+    }
 }

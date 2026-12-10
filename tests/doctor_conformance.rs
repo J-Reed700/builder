@@ -64,6 +64,7 @@ fn assistant(content: Option<&str>, tool_calls: Vec<ToolCall>) -> Message {
         reasoning: None,
         tool_calls,
         tool_call_id: None,
+        provider_state: None,
     }
 }
 

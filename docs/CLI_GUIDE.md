@@ -44,9 +44,18 @@ Input history lasts for the current process. Submitted conversations remain dura
 | `builder resume 5e20a117` | Resume by unique ID prefix |
 | `builder run --session 5e20a117 "Now add tests"` | Continue a session in a script |
 | `builder export 5e20a117 --json` | Export full messages and tool calls |
-| `builder models` | Discover endpoint models |
+| `builder models` | Discover the active profile's models |
+| `builder models --all` | Ask every chat profile's server (sends each profile's credentials to its own endpoint) and list `profile/model` |
+| `builder --effort high run "..."` | Set the reasoning effort for one run |
+| `builder trust [PATH] [--yes]` | Show what a workspace's own hooks, MCP servers and project settings would do, and trust them if you confirm, pinned to those files as they are now (default: the current workspace). `--yes` skips the review and the question, for scripts |
+| `builder untrust [PATH]` | Remove that trust |
 | `builder doctor` | Validate config/storage/discovery and actively probe generation, JSON, and native/parallel tool calls |
-| `builder config show` | Inspect all profiles |
+| `builder config show` | Inspect all profiles, credentials hidden |
+| `builder config show --effective` | Print the profile a session would run, and where each setting came from |
+| `builder config validate` | Check every profile, alias, favorite and project file; exits nonzero on errors |
+| `builder config set KEY=VALUE ...` | Save settings into the selected profile (the keys `--set` takes) |
+| `builder config add NAME ...` / `config remove NAME` | Add a profile, never replacing one; remove one nothing uses |
+| `builder config presets` / `config connect PRESET [--name NAME] [--default]` | List the built-in provider presets; add one as a profile, never replacing one |
 
 Auto-compaction is enabled by default. At 75% of the configured window (estimated input plus tool schemas and reserved output), Builder summarizes older context and continues. `/compact` runs it manually. Checkpoints preserve the exact system instructions, latest user request, recent complete tool exchanges, and explicit denial/uncertainty constraints. A deterministic inventory of the newest 32 distinct returned file ranges (up to 4 KiB of entries) is rebuilt from original results at each compaction, including legacy sessions. It survives a model omitting those filenames; it records historical reads, not proof of understanding or current file contents. Compaction also restores up to eight recent exact read results as complete call/result pairs, deduplicated and checked against current source hashes. This working set uses at most 8,192 estimated tokens, one sixteenth of the context window, and one quarter of the older context, with further reduction when instructions need the space. Changed, deleted, or legacy files without a source hash are not restored this way; they remain available through targeted reads. Retained exact source can be used directly after compaction. The summary prompt retains per-file findings, unresolved questions, and the next concrete action. Earlier context becomes a **lossy handoff summary**; original messages remain on disk in `/history` and `/history archived`. Summaries are saved only after all chunks succeed; cancellation or failure preserves the previous context. Oversized restored sessions are summarized in bounded fragments. An oversized latest prompt or system instruction is never silently shortened.
 
@@ -60,7 +69,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
+Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -137,7 +146,7 @@ Consecutive reads, searches, file listings and subagent calls in one model respo
 | --- | --- | --- |
 | `--approval ask` (default) | Automatic | Each action asks; denied if stdin isn't a terminal |
 | `--approval read-only` | Automatic | Denied |
-| `--auto` or `--approval trust` | Automatic | Authorized automatically |
+| `--auto` or `--approval trust` | Automatic | Authorized automatically, except what `[permissions]` denies or asks about |
 
 `--auto` works with chat, `run`, and `resume`. It is an invocation flag, is not saved as a default, and cannot be combined with an explicit `--approval`. The banner/status show auto mode. It skips approval prompts; workspace boundaries, timeouts, and uncertain-execution safeguards still apply.
 
@@ -151,17 +160,90 @@ allow_tools = ["edit_file"]
 allow_shell_prefixes = ["cargo test", "git status"]
 ```
 
-`allow_tools` names tools approved at every risk level. A shell prefix matches whole tokens (`cargo test` allows `cargo test --workspace`, not `cargo test_evil`), and a command containing `;`, `&&`, `||`, `|`, `&`, backticks, `$(`, a redirection or a newline never matches one. The allowlists never override `--approval read-only`, which denies every write and command, and `--auto` approves everything anyway. Unknown fields in the table are rejected.
+`deny_*` and `ask_*` lists sit beside them, with the same syntax:
 
-The approval prompt also offers session grants. For a tool other than a shell command, `[a]lways` approves every later call of that tool at the same risk level (a grant for a verification run does not cover applying a patch). A shell command never offers `[a]lways`: it offers `[p]`, which names exactly what it grants. For an ordinary command that is the program with any arguments (`` `ls` with any arguments ``); for a subcommand tool it is the subcommand (`` `cargo test` with any arguments ``). Everything that could approve more than you saw grants only that exact command, compared as written (trimmed at both ends, never with whitespace inside it collapsed): shells (`sh`, `bash`, `zsh`, `busybox`, ...), interpreters (`python*`, `node*`, `ruby*`, `perl*`, `java`, ...), wrappers and launchers (`env`, `sudo`, `nice`, `timeout`, `xargs`, `ssh`, ...), `awk`, `sed`, `tar`, shell builtins (`eval`, `exec`, `source`), `make` and `just`, downloaders (`curl`, `wget`), destructive binaries (`rm`, `dd`, `mkfs*`, `chmod`, `chown`), subcommand tools given a leading flag (`git -C . push`), and the subcommands that run code (`npm`/`yarn`/`pnpm` `run`, `exec`, `x`, `dlx`; `npx`, `bunx`, `uvx`, `pipx` `run`; `cargo run`, `go run`, `docker`/`podman` `run` and `exec`, `kubectl exec`). The program name ignores quotes, backslashes and the directory, so `"sh"` and `/bin/sh` count as `sh`; a command whose first word is an expansion, glob or assignment (`$SHELL`, `FOO=1 cmd`) and compound commands offer no `[p]`. Session grants end on `/profile`, `/escalate`, an automatic profile switch and `/clear`, and `/status` lists them. Remote chats and scheduled runs do not use these allowlists.
+```toml
+[permissions]
+deny_tools = ["shell_bg"]
+deny_shell_prefixes = ["rm", "git push"]
+ask_tools = ["write_file"]
+ask_shell_prefixes = ["cargo publish"]
+```
+
+**Deny and ask.** A `deny_*` entry is refused and an `ask_*` entry is put to you, whatever the approval mode. Both are enforced where tools run, so they hold under `--auto`, `--approval trust` and `/approval trust`, and for every caller: chat, `run`, remote chats, scheduled runs and subagents (a subagent works under its parent's rules). Every action is judged again at the one place it is started, so a tool that acts on the model's behalf cannot skip the rules: `research` `verify`, `candidate_test` and `candidate_apply` (its commands and its file edits), `shell_bg`, and the commands and edits of a subagent's worktree all answer to them. An action that needs asking about, in a place where nobody can answer (inside `research`, a subagent), is refused, not run; the refusal begins `NEEDS APPROVAL` and a deny begins `DENIED`, and both say which entry matched. The approval prompt gives the same reason. An entry that can never match is a configuration error naming the field and the entry, for your file and a project's alike: a blank entry (it matches nothing), a line break, a wildcard (`*`, `?`, `[`; a rule is `rm`, not `rm *` or `Bash(git push:*)`), shell syntax (`;`, `|`, `&&`, `$`, quotes, redirections), a leading `-` or a leading `NAME=value`. A trusted project may add `deny_*` and `ask_*` entries and may only keep fewer of your `allow_*` entries (see [Project settings](#project-settings)). Scheduled runs and remote chats open the same config stack as a chat, so a trusted project's additions reach them too (a project that is not trusted adds nothing anywhere).
+
+**A guardrail, not a sandbox.** These rules catch a model's mistakes and the common ways of spelling a command differently. They are not a security boundary and do not make a command safe to run: what a program does with its arguments, and what a script or an interpreter runs, is outside what a command line states. The boundary is the optional OS sandbox below. Hooks (`PreToolUse` and the others) and MCP servers run outside these rules, since both come from your own configuration: a hook's command and an MCP server's process are started directly, and an MCP tool is matched by its tool name only (a `run_command` MCP tool is not covered by `deny_shell_prefixes`). Commands you type yourself with `!` are not judged either.
+
+Every tool call is judged in this order, and a step that refuses ends it:
+
+1. a `deny_tools` or `deny_shell_prefixes` entry refuses it. The model is told it was denied by configuration;
+2. plan mode refuses a write or a command, and so does `--approval read-only`. A call refused at step 1 or 2 never reaches a hook, so no hook has a side effect for a call that can never run;
+3. a `PreToolUse` hook may refuse it. A hook can only restrict: exiting 0 means it has no objection, never that the call is approved, so no hook can lift a deny. It runs before you are asked, and a call it blocks is never put to you;
+4. an `ask_tools` or `ask_shell_prefixes` entry puts it to you even under trust, and refuses it where nobody can answer (a scheduled run, a subagent working in an isolated worktree, a command run by `research`, or `run` without a terminal). Session grants and `allow_*` entries never answer an ask;
+5. session grants and `allow_*` entries approve it;
+6. the approval mode decides the rest;
+7. if the call ran, its `PostToolUse` hooks run (described under hooks, below).
+
+`deny_tools` and `ask_tools` name tools as the model calls them (`shell`, `write_file`, an MCP tool's name), compared without regard to case. An entry for `shell` also covers `shell_bg`, which runs the same command in the background. The file-writing tools (`write_file`, `edit_file`, `multi_edit`, `apply_patch`) are separate names, and `builder config validate` warns when an entry names some and not all of them, and says which are missing. A deny applies to every tool; an ask applies to tools that write or run something, since reading is never put to you. `config validate` also warns about an `ask_tools` entry for a tool that only reads (it is derived from each tool's risk: `read_file`, `list_files`, `search`, `code_search`, `memory_search`, `memory_get`, `memory_upsert`, `todo_write`, `shell_logs`, `read_skill` and the like), which would never ask; about `research` and `subagent`, of which only the operations that run commands or change files are asked about; and about a name that is no tool, with a hint for a typo.
+
+A shell prefix is matched against the commands a command line would run, not against how it is spelled, one word at a time (`git push` matches `git push origin` and never `git pushx`). Builder reads the line as a POSIX shell does:
+
+- quotes, backslashes and line continuations are removed, and a path is reduced to its program (`/bin/"r"m` and `\rm` are `rm`; `rm.exe`, `.cmd`, `.bat` and `.com` are `rm`);
+- every segment of `;`, `&&`, `||`, `|`, `|&`, `&` and newlines is checked, and so is everything inside `$( )`, backticks, `<( )`, here-document bodies the shell expands, subshells, `{ }` groups, functions, and `if`, `while`, `until`, `for` and `case` bodies; the text of `trap` and the value of an `alias` are parsed as command lines too;
+- wrappers are seen through with their own options and, for `env` and `sudo`, their `NAME=value` words: `env`, `sudo`, `doas`, `nice`, `ionice`, `nohup`, `setsid`, `timeout`, `time`, `command`, `builtin`, `exec`, `xargs`, `stdbuf`, `chrt`, `busybox`, `toybox` and `watch` (`timeout 5 nice -n 5 rm x` is checked as `rm x`, and the wrapper itself is checked too, so `deny_shell_prefixes = ["sudo"]` works). `command -v`, `command -V`, `type`, `which` and `hash` look a name up and run nothing, so they are not matched;
+- `find -exec`, `-execdir`, `-ok` and `-okdir` check their command, and the string of `sh -c`, `bash -c`, `zsh -c` and the other shells (`dash`, `ksh`, `ash`, `hush`, `mksh`, `yash`, `nu`, `xonsh`, `elvish`, `pwsh`, `powershell`, `cmd /c`, and so on, also behind `busybox` and `toybox`) is checked, parsed in turn. Options may stand between `-c` and the string, and `--` ends them (`sh -c -- 'rm x'`, `bash -xc -x 'rm x'`);
+- the global options of `git`, `cargo`, `rustup`, `docker`, `podman`, `kubectl`, `npm`, `pnpm` and `yarn` are skipped to reach the subcommand, so `git -C . push`, `git -c a=b push` and `git --no-pager push` are `git push`. An alias given on the command line runs: `git -c alias.p=push p` is `git push`, and `git -c 'alias.p=!rm x' p` runs `rm x`. So does every git setting that names a program (`core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `diff.external`, a `credential.helper` or filter command, `GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR` and `GIT_ASKPASS` assigned on the line) and the git subcommands that take a command (`rebase -x`/`--exec`, `submodule foreach`, `bisect run`, `difftool -x`, `filter-branch`, `--upload-pack`): the command they name is checked as one the line runs;
+- program names and rules are always compared without regard to case. `RM` runs `rm` on a case-insensitive volume wherever the workspace lives (a program is found through `PATH`, not in the workspace), so Builder does not probe the filesystem; the price is that `RM` is refused on a case-sensitive system where it would not have run. (The other words of a rule are folded too: a rule `kubectl delete ns Prod` also matches `ns prod`.)
+
+**What falls back to ask.** Where the line does not say what will run, Builder does not guess and does not let it pass: the payload is *opaque*, and an opaque payload only ever asks, never denies (a deny needs a command it resolved). It asks when any `deny_shell_prefixes` or `ask_shell_prefixes` entry starts with a program that is named anywhere on the whole line, because that is the program the payload could be, even under `--auto`. The prompt, or the refusal where nobody can answer, says "could not see through" and what. With no shell deny or ask entries nothing is resolved and nothing falls back. One kind of construct hides the program itself, so it asks whenever any shell deny or ask entry exists, whether or not the line spells the ruled program: a command named by an expansion (`$X x`, `$x$y a`, `r${u}m x`, `$(which rm) x`, `$HOME/bin/tool`, a backtick or a glob in command position), an `awk` program that calls `system(` or pipes to or from a command, a `sed` script with an `e` command or the `s///e` flag, and `make -f -` or `make -f /dev/stdin`. A command word written as `$'\x72m'` is decoded (ANSI-C quoting) and read as `rm`, so it is refused, and `"r""m"`, `\rm` and `r\m` are `rm` too. A `g`-prefixed GNU tool (`gxargs`, `genv`, `gtimeout`, `gnice`, `gfind`) is read as the tool, and `xcrun` as a wrapper. The opaque constructs are: `eval`, `source` and `.`, a shell that reads a script file or standard input (`sh script.sh`, `echo rm | sh`, a here-document fed to `bash`), a `sh -c` string built by an expansion, an interpreter given code (`python -c`, `perl -e`, `ruby -e`, `node -e`, `php -r`), `man -P`/`--pager`/`-H` and an editor given a command (`vim -c`, `+cmd`), launchers it cannot unwrap (`su`, `ssh`, `flock`, `strace`, `chroot`, `unshare`, `nsenter`, `script`, `expect`, `parallel`, `at`, `batch`, `crontab`, `ed`), a launcher that starts a command it is given (`coproc`, `taskset`, `numactl`, `setarch`, `arch`, `unbuffer`, `pkexec`, `runuser`, `systemd-run`, `caffeinate`, `proxychains`, `proxychains4`, `tsocks`, `torify`, `tmux`, `screen`, `dtach`, `zellij`, `sg`, `mise`, `asdf`, `direnv`, `uv`, `uvx`, `poetry`, `pipenv`, `bundle`, `rustup`, `npx`, `bunx`, `nix`, `nix-shell`), `xargs` given a command that itself runs commands or fed one (`echo rm | xargs env`), a git setting or a `git` subcommand that cannot be read statically (`git $X`, a word after `git` that is not a git subcommand, because it may be an alias, a setting taken from the environment), an option of a wrapper or subcommand tool it does not know, text that does not parse (an unclosed quote), and nesting deeper than eight levels. Most of these are not commands you worry about (`man bash`, `uv run pytest`, `bash scripts/test.sh` name no ruled program and are left alone), but `bash scripts/test.sh rm` is put to you. A command that matches a deny is refused even if another part of it is opaque.
+
+**What a deny does not cover.** It judges what the command line states. Two gaps are deliberate and stay open: running a script file (`bash script.sh`, `python x.py`, `source x.sh`, `./script.sh`) is allowed, so a model that writes a script and then runs it gets around a rule on what the script contains, and copying a binary under a new name (`cp /bin/rm ./z; ./z x`) is out of scope. The rules are a guardrail; the real boundary is the OS sandbox below. It also does not see: code that runs inside an interpreter from a file, a script or Makefile the command runs (`./script.sh`, `python script.py`, `make clean`, an `npm` script, `npm exec`/`pnpm exec`/`yarn exec`/`dlx` are not resolved), a shell alias or function defined elsewhere, a symlink that renames a program, or the same job under another name (`pip3 install` and `python -m pip install` for `pip install`, `find -delete` and `git clean -fd` for `rm`, `rm -fr` for `rm -rf`, `git push -f` for `git push --force`). Rules are prefixes of words, so they match the words you wrote, not what a program does with them. Neither are these, which tests keep as known limits: a synonym of a subcommand your rule does not spell (`gh pr -R x merge` for `gh pr merge`, `pnpm recursive publish`, `yarn npm publish`, `docker image push`), an expansion after the subcommand where a rule names more words (`git remote $X` for `git remote add`), and `xargs -a list` and other programs that run what they are given in their own way. A program of a local path name over-matches (`./rm` is `rm`). The resolver reads POSIX shell syntax; on Windows, where commands run under `cmd /C`, `cmd` and PowerShell strings are read as POSIX and `.exe` is dropped, but caret escapes (`r^m`), `%VAR%` expansions and backslash paths (`C:\bin\rm`) are not understood, so rules are less reliable there. Treat `deny_*` as a guard against the agent's mistakes, not as a sandbox; use the optional OS sandbox below for confinement.
+
+`allow_tools` names tools approved at every risk level. A shell prefix matches whole tokens (`cargo test` allows `cargo test --workspace`, not `cargo test_evil`), and a command containing `;`, `&&`, `||`, `|`, `&`, backticks, `$(`, a redirection or a newline never matches one. The allowlists never override `--approval read-only`, which denies every write and command, and `--auto` approves everything not covered by `deny_*` or `ask_*`. Unknown fields in the table are rejected.
+
+The approval prompt also offers session grants. For a tool other than a shell command, `[a]lways` approves every later call of that tool at the same risk level (a grant for a verification run does not cover applying a patch). A shell command never offers `[a]lways`: it offers `[p]`, which names exactly what it grants. For an ordinary command that is the program with any arguments (`` `ls` with any arguments ``); for a subcommand tool it is the subcommand (`` `cargo test` with any arguments ``). Everything that could approve more than you saw grants only that exact command, compared as written (trimmed at both ends, never with whitespace inside it collapsed): shells (`sh`, `bash`, `zsh`, `busybox`, ...), interpreters (`python*`, `node*`, `ruby*`, `perl*`, `java`, ...), wrappers and launchers (`env`, `sudo`, `nice`, `timeout`, `xargs`, `ssh`, ...), `awk`, `sed`, `tar`, shell builtins (`eval`, `exec`, `source`), `make` and `just`, downloaders (`curl`, `wget`), destructive binaries (`rm`, `dd`, `mkfs*`, `chmod`, `chown`), subcommand tools given a leading flag (`git -C . push`), and the subcommands that run code (`npm`/`yarn`/`pnpm` `run`, `exec`, `x`, `dlx`; `npx`, `bunx`, `uvx`, `pipx` `run`; `cargo run`, `go run`, `docker`/`podman` `run` and `exec`, `kubectl exec`). The program name ignores quotes, backslashes and the directory, so `"sh"` and `/bin/sh` count as `sh`; a command whose first word is an expansion, glob or assignment (`$SHELL`, `FOO=1 cmd`) and compound commands offer no `[p]`. `/approval` shows the approval mode of the session and `/approval ask|read-only|trust` changes it for the rest of it, as `--approval` sets it at start. A session started with `--approval read-only` stays read-only: `/approval` refuses to lift it, and neither `/profile`, `/model` nor `/escalate` changes the mode. Session grants end on `/profile`, `/escalate`, an automatic profile switch and `/clear`, and `/status` lists them. Remote chats and scheduled runs do not use these allowlists or grants (they do apply `deny_*` and `ask_*`; a remote chat puts an ask to the browser's approval prompt, a scheduled run refuses it).
 
 By default shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace (see the optional sandbox below). On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
 
-Hooks and MCP servers run commands, so a workspace's own `.builder/hooks.toml` and `.builder/mcp.json` are ignored until you list its canonical path in `trusted_workspaces = ["/path/to/repo"]` in your user `config.toml`; an untrusted workspace that has either file prints a one-line notice at startup and in `builder doctor`. Your user-global `hooks.toml` and `mcp.json` always apply; they live in Builder's config directory, which follows `--home`/`BUILDER_HOME`, then `XDG_CONFIG_HOME`, then `~/.config/builder`. Trust is by path, not by content: a `git pull` or an unsandboxed shell command that rewrites a trusted workspace's `.builder/hooks.toml` or `mcp.json` takes effect at the next start without a prompt, so trust only repositories whose updates you review. File tools never read or write anything inside the config directory, even when the workspace contains it (a workspace of `~`).
+Hooks and MCP servers run commands, and project settings choose which of your profiles a session talks to, so a workspace's own `.builder/hooks.toml`, `.builder/mcp.json`, `.builder.toml`, `.builder/config.toml` and `.builder/config.local.toml` (the *gated files*) are ignored until you trust the workspace. One check decides for all of them. Each start reads the gated files once (at most 1 MiB each, refusing a symbolic link anywhere on the path and anything that is not a regular file; on unix each path component is opened without following links and the file is read through that open, so a link swapped in while it is read is refused; on other platforms the path is re-checked after the read, which is best effort and does not stop a process that races it) and works from those bytes: the fingerprint, the review, the project settings, the hooks and the MCP servers all use the same read, so a file changed while a start is under way cannot be honored under a trust it was not reviewed for; the next start reads it again. An ignored file is read but not honored or parsed at start, so a malformed one cannot stop a session in an untrusted workspace. Your user-global `hooks.toml` and `mcp.json` always apply; they live in Builder's config directory, which follows `--home`/`BUILDER_HOME`, then `XDG_CONFIG_HOME`, then `~/.config/builder`.
+
+Trust is recorded only in your user `config.toml`, as `trusted_workspaces`. An entry is a path, or a path with a fingerprint:
+
+```toml
+trusted_workspaces = [
+  { path = "/work/repo", fingerprint = "9f2c..." },  # trust by content
+  "/work/legacy",                                    # trust by path
+]
+```
+
+A fingerprint is a SHA-256 over the gated files' paths and contents (a file that is absent counts too). A pin also records a digest per file, so the review of a changed workspace marks which files were edited, added or removed since you trusted it; a pin written before that says only that something changed, and trusting again records the files. While it matches, the workspace is trusted; if any gated file is edited, added or removed, for example by a `git pull`, the workspace is untrusted again until you grant it again. A plain path entry is **trust by path**: whatever the gated files say later is honored at the next start without a prompt, so list a workspace that way only if you review every update to it. `builder trust` always writes the fingerprint form.
+
+- `builder trust [PATH]` reads the gated files, shows the review described below, and on `t` records the canonical path and the fingerprint of the bytes it showed (default: the `-C` workspace). It needs a terminal at both ends; in a script, read the files and pass `--yes`, which skips the review and the question and pins the files as they are. A workspace with no gated files is trusted without a question. Run it again after reviewing a change.
+- `builder untrust [PATH]` removes the entry, whichever form it has, and works for a directory that no longer exists.
+- `/trust` in a conversation does the same, with the same review and question, for the session's workspace and says it applies at the next start.
+- An interactive start (`builder`, `builder chat`, `builder resume`) with a terminal on stdin and stderr, in a workspace whose gated files are untrusted or changed, stops before loading them and shows the review. Answer `t` to trust (the files then load in this same start, and they are the bytes that were shown); anything else, including Enter, is "not now" and the files stay ignored. If trust cannot be recorded, or the review is refused, the start goes on untrusted with the notice. With stderr redirected there is no prompt, since the review would go to the log: the start reports the notice instead.
+- The review is the workspace's own text, so it is treated as hostile, and it is shown verbatim: nothing is redacted, summarized or clipped, because anything left out could be the part that matters. It shows each hook's event, name, command, tools, path globs, timeout and `fail_open`/`run_on_error`; each MCP server's name, whether it is `enabled`, its command line, its timeout, a note when it replaces a server of the same name in your own `mcp.json`, and the environment it sets as `NAME=value` (a value such as `NODE_OPTIONS=--require ./x.js` is the payload, and a changed value changes the pin); and every setting the project files make, with its value (a `system_prompt` is read in full). A long command or value is wrapped over as many lines as it needs. Only printable ASCII is shown as itself, and a backslash is doubled; every other character (controls, bidi and zero-width characters, combining marks, look-alike spaces, private-use characters, and every non-ASCII letter) is written as `\u{..}`, so it cannot hide, reorder, overlay or erase text, and an unterminated terminal escape in a command is shown, not obeyed. Every row is shown; a workspace with more than 200 rows (or a review that wraps past 600 lines) is refused and the prompt is not shown, with a message sending you to read the listed files, after which `builder trust --yes` trusts them as they are. A gated file that is a symbolic link, is not a regular file or is over 1 MiB is listed as refused and never loaded. The review parses the files to describe them (bounded by the 1 MiB limit), after you ask for it.
+- The notice a non-interactive start prints quotes the workspace path for the shell, so the command it suggests can be copied as it is; a path with anything but printable ASCII in it is not printed, and the notice says to run `builder trust` from inside the directory.
+- A gated file that is refused (a symbolic link, not a regular file, over 1 MiB) or does not parse is listed under "Files that will not load", with what trusting it does: a hooks file that cannot load refuses every tool call, an MCP file that cannot load fails MCP loading, and a project file that cannot load makes every start fail, until it is fixed. `builder trust --yes` says its grant was not reviewed.
+- The model's file tools, worktree apply and research apply refuse writes to every gated file, `.builder.toml` included, so a model cannot edit the settings that govern its next start. Names are compared with ASCII case folded on every platform, so `.BUILDER/hooks.toml` and `.Builder.toml` are refused as well, also when they do not exist yet (a case-insensitive volume would open them as the gated files). The file tools also refuse `.git/config`, `.git/hooks/**` and `.git/info/attributes`, which git later runs or acts on outside Builder. **With the sandbox off (the default), a shell command can still edit these files and the gated files**: a pin makes an edit to a gated file show as a change at the next start, but `.git/config` (`core.fsmonitor`) and `.git/hooks` run on your next git command with nothing to catch them. Turn the sandbox on to make them read-only to commands.
+- Upgrade note: a gated file that is a symbolic link used to be followed and hashed. A gated file that is not a regular file or is over 1 MiB used to be hashed too. They are now refused, so a workspace pinned with such a file shows as changed once, until you review and trust it again (which then honors nothing from that file).
+- `builder run`, scheduled runs, `builder remote`, `builder models` and `builder doctor` never prompt. They ignore the gated files and report a one-line notice that names them and says to run `builder trust`: `run` and `doctor` print it, a scheduled run records it in its history entry (`Notice: ...`), and a remote run lists it among the notices in its status. The same notice reports a trusted hooks file that failed to load.
+
+The gate covers the five gated files and nothing else. Workspace skills (`.agents/skills`, `.builder/skills`) and workspace instructions (`.builder/AGENTS.md`, `.builder/rules/*.md`) are instructions for the model, not commands Builder runs: they load without trust and are not part of the fingerprint (skills also override user skills by name). Under the sandbox, `.builder`, an existing `.builder.toml`, `.git/hooks`, `.git/config` and `.git/info/attributes` are read-only (the list is derived from the gated files); a root-level gated file that does not exist yet, `.builder.toml`, cannot be bound read-only, so a sandboxed command can create it. Under a pinned entry that only makes the workspace untrusted at the next start; under trust by path it is honored then.
+
+File tools never read or write anything inside the config directory, even when the workspace contains it (a workspace of `~`).
 
 A hooks file that fails to load blocks every tool call with the reason. `PreToolUse` hooks run for every tool call that no deny, plan mode or `--approval read-only` has refused already, read-only ones included, and receive the call as JSON on stdin with its raw, unredacted and untruncated arguments, so a guard sees the whole command or file content however long. Hook commands run with the workspace root as their working directory, which the agent can edit: point hooks at scripts by absolute path, outside the workspace. Hooks for a batch of parallel reads run concurrently, so a stateful hook must tolerate overlap. `PostToolUse` hooks run once for every tool call that ran, from the same place as `PreToolUse`: file and shell tools, reads, MCP tools, `read_skill`, subagents and worktree subagents, `research` (including `candidate_apply`), memory tools and `todo_write`. A call that was refused, blocked by a `PreToolUse` hook or declined by you does not run them. Each hook's output is appended to the call's result, so the model reads it in its next request, and a hook marked `run_on_error` also runs for a failed call and its output is appended to the error. A `research` result carries it in a `hook_feedback` field. A broken hooks file also blocks internal calls such as `/undo` and `/rewind`; fix or remove the file first. A research `candidate_test` and a worktree subagent run under the same hooks and sandbox policy as their parent.
 
-With `BUILDER_SANDBOX` set to `1`, `true`, `yes` or `on` (case-insensitive), shell commands run in a Linux `bwrap` sandbox: read-only root, writable workspace and private `/tmp`, private PID/IPC/UTS namespaces, no capabilities, and no network unless `BUILDER_SANDBOX_NETWORK=1`. Credentials stay hidden: `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/hub`, `~/.kube`, `~/.docker`, `~/.gnupg`, `~/.azure`, `~/.terraform.d` and Builder's own config directory are empty inside the sandbox, and `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml` and `~/.cargo/credentials` read as empty read-only files, even when the workspace is your home directory or contains it. A workspace that is inside one of the hidden directories is refused. The workspace's `.builder`, `.git/hooks` and `.git/config`, and each submodule's `hooks` and `config` under `.git/modules`, are read-only so a command cannot plant code that later runs outside the sandbox. That also means `git config`, `git remote add` and `git checkout -b` fail inside the sandbox (git cannot rewrite a read-only `.git/config`); run them outside it. The rest of the host stays readable (`/etc`, other users' homes) and sockets such as `/run/docker.sock` stay connectable, so the sandbox limits writes and hides credentials but is not a full jail. Commands are refused, never run unsandboxed, when `bwrap` is unavailable, when the platform is not Linux, or when `BUILDER_SANDBOX` is anything other than `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`/empty. The proxy variables `HTTP_PROXY` and `HTTPS_PROXY` are passed to commands unchanged, userinfo included, so builds behind an authenticated proxy work; tool output masks the password.
+With `BUILDER_SANDBOX` set to `1`, `true`, `yes` or `on` (case-insensitive), shell commands run in a Linux `bwrap` sandbox: read-only root, writable workspace and private `/tmp`, private PID/IPC/UTS namespaces, no capabilities, and no network unless `BUILDER_SANDBOX_NETWORK=1`. Credentials stay hidden: `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/hub`, `~/.kube`, `~/.docker`, `~/.gnupg`, `~/.azure`, `~/.terraform.d` and Builder's own config directory are empty inside the sandbox, and `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml` and `~/.cargo/credentials` read as empty read-only files, even when the workspace is your home directory or contains it. A workspace that is inside one of the hidden directories is refused. The workspace's `.builder`, `.git/hooks`, `.git/config` and `.git/info/attributes` (created empty when `.git` is a directory), and each submodule's `hooks` and `config` under `.git/modules`, are read-only so a command cannot plant code that later runs outside the sandbox. That also means `git config`, `git remote add` and `git checkout -b` fail inside the sandbox (git cannot rewrite a read-only `.git/config`); run them outside it. The rest of the host stays readable (`/etc`, other users' homes) and sockets such as `/run/docker.sock` stay connectable, so the sandbox limits writes and hides credentials but is not a full jail. The same setting can live in `config.toml`, where the environment variables, when set, still win:
+
+```toml
+[sandbox]
+enabled = true        # BUILDER_SANDBOX
+allow_network = false # BUILDER_SANDBOX_NETWORK
+```
+
+Both are booleans and unknown keys are rejected. A set variable decides whichever way it points (`BUILDER_SANDBOX=0` turns a configured sandbox off); an unset or blank one leaves the choice to the config, and with neither the sandbox is off. `BUILDER_SANDBOX_NETWORK` uses the same spellings; a value that is not one of them leaves the network off. A config that enables the sandbox where none can run refuses shell commands exactly as the variable does. The scheduler, the remote host and chat all read this table. A trusted project may turn the sandbox on and the network off, never the reverse. Commands are refused, never run unsandboxed, when `bwrap` is unavailable, when the platform is not Linux, or when `BUILDER_SANDBOX` is anything other than `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`/empty. The proxy variables `HTTP_PROXY` and `HTTPS_PROXY` are passed to commands unchanged, userinfo included, so builds behind an authenticated proxy work; tool output masks the password.
 
 ## Configuration
 
@@ -210,13 +292,162 @@ renders an empty think block for every earlier turn. Add `preserve_thinking =
 false` to the profile's `extra_body.chat_template_kwargs` to render earlier
 turns as visible output only.
 
-`stream_usage = true`, the default, asks streamed OpenAI-compatible responses
-to include token usage (`stream_options.include_usage`), which calibrates the
-context estimate. Set it to `false` for a server that rejects the
-`stream_options` field. Claude profiles always report usage, so it does not
-apply there. With it off the estimate stays uncalibrated at Builder's
+`stream_usage = true`, the default, asks streamed Chat Completions responses
+(`api = "openai"`) to include token usage (`stream_options.include_usage`),
+which calibrates the context estimate. Set it to `false` for a server that
+rejects the `stream_options` field. It applies to Chat Completions only: the
+Responses API, Claude and Gemini always report usage in the stream and have no
+such switch. With it off the estimate stays uncalibrated at Builder's
 conservative byte count, roughly twice the real prompt, so automatic
 compaction starts earlier.
+
+### Layered configuration
+
+The profile a session runs is built from layers, lowest first:
+
+1. **Your profile** in `config.toml`, the only file Builder ever writes.
+2. **The model's entry**, `[profiles.NAME.models."MODEL-ID"]`, for whichever model the session ends up on.
+3. **Project settings**, from a trusted workspace (below).
+4. **The session's overrides**: what `/set` and `/model` change, saved with the session and restored by `resume`.
+5. **This invocation's flags** (`--model`, `--base-url`, `--set KEY=VALUE`, `--pipeline`), which are never saved.
+
+A later layer wins for the setting it names. The project's values and the flags exist only in memory: `/set save`, `config set` and every other writer change your own profile alone, so nothing a project or a flag said is ever copied into `config.toml` or into a session, and a value stops applying the moment its file or flag is gone. A flag given on `resume` applies to that run and leaves the saved overrides as they were.
+
+**Switching profile.** `/profile`, `/model PROFILE/MODEL`, a routing or fallback move to another profile, and a `--pick-model` choice of another profile all derive the new profile the same way: from that profile's own settings, with the project's values worked out for it (so its cap, `[pipeline]` and routing still apply), without the session's overrides (they described the profile you left; a model you chose is the one override that carries over), and with only the flags that are not about an endpoint. Whether the flags carry over is decided by the endpoint, not by the profile's name: `--base-url`, `--model`, `--effort`, and the `--set` keys that describe a model, a server or a budget (`headers.*`, `env_headers.*`, `extra_body.*`, `completion.*`, `api`, `api_key_env`, `context_tokens`, `max_cost_usd`, ...) do not follow a move to another endpoint, so a profile never receives another profile's address, and its own credentials are never sent to an address typed for a different one. That includes `/profile NAME` naming the current profile after `config.toml` pointed it at another server, and a profile a run's routing moved to. Builder says which flags stopped applying (`Flags set for another endpoint no longer apply on 'cloud': base_url, model`); a flag cost cap is among them, and the project's own cap still applies. Flags such as `--set stream=false`, `max_attempts` and `--pipeline` keep applying. The flags belong to the endpoint they were typed for: a switch keeps only the portable ones, and the rest apply again when the session returns to that endpoint. A `/profile` naming the current profile on the server it was on (including one you moved with `/set base_url=`) is a reload: your overrides, the flags and the session's approvals stay. The router only proposes a move the session could start on: a project, `/set` or flag cost cap is checked against the target, in a run and in the remote host alike; a refused role or fallback is said, next to the original failure when it ends the run. A resumed session whose profile `config.toml` has pointed at another server since it was saved loses its endpoint-bound `/set` overrides, and says which. The same rule decides what a remote chat on a profile other than the one the host started on takes from the host's flags.
+
+The session's profile and its overrides are saved together before the switch takes effect, so `builder resume` finds either the old profile with its overrides or the new one with its own. If that write fails the switch is refused and nothing changes. After `/profile cloud`, `builder resume` reopens `cloud`; so does a resume that began on another profile with `--profile`, `--model PROFILE/MODEL` or `--pick-model`, which save the session's profile when it starts. The project's values come from the files read when the session started, so a trust that is revoked or a project file edited mid-session applies from the next start. The model routing put the session on is not saved (routing chooses it again); a model you chose is.
+
+`builder config show --effective` prints the resulting profile with credentials hidden, the project files in effect, and one line for every setting that did not come from your own profile: `pipeline.subagents: project file /work/repo/.builder.toml`, `max_output_tokens: session override`, `temperature: command-line flag`, `context_tokens: models."qwen3" in config.toml`. `builder doctor` prints the same view, so what you check is what runs. `--profile`, `--model`, `--base-url` and `--set` apply to it as they would to a run.
+
+### Project settings
+
+A repository can ship `.builder.toml`, `.builder/config.toml` and `.builder/config.local.toml`. They are read in that order, only for a trusted workspace (see [workspace trust](#workspace-tools-and-permissions); an untrusted workspace's copies are ignored, with a notice), and all three have the same, deliberately small vocabulary. A cloned or downloaded repository can contain any of them, `.local` included, so none is treated as yours.
+
+```toml
+default_profile = "cloud"            # one of your own profiles
+favorites = ["cloud/big"]
+max_cost_usd = 5.0                   # can only lower your cap
+system_prompt = "Prefer small, reviewable diffs."   # added to new sessions' system prompt
+
+[routing]                            # planner, implementer, reviewer, small
+reviewer = { profile = "cloud", model = "big" }
+
+[aliases]
+big = "cloud/big"
+
+[pipeline]
+subagents = false
+
+[permissions]
+deny_shell_prefixes = ["rm", "git push"]
+ask_tools = ["write_file"]
+allow_tools = ["edit_file"]          # keeps only entries your own list has
+
+[sandbox]
+enabled = true                       # only true
+allow_network = false                # only false
+```
+
+What a project may do is choosing among your own profiles (every profile it names must exist in your config), setting `[pipeline]` values, adding text to the system prompt with `system_prompt` (up to 16 KiB; a session keeps the prompt it started with, so a change applies to sessions started afterwards, not to resumed ones, and subagents do not receive it), and tightening: `max_cost_usd` lowers your cap (or sets one where you have none), `[permissions]` adds `deny_*` and `ask_*` entries (each entry is checked as yours are: an entry that can never match, such as a blank one, a wildcard or one with a line break, is an error naming the file) and `allow_*` lists keep only the entries your own list also has, `[sandbox]` can switch the sandbox on and the network off. A project alias may not redefine one of yours. When more than one file sets the same thing, the later file wins, except that caps take the lowest and lists accumulate. A project file that is invalid (a forbidden key after a `git pull`, say) stops every command in that workspace; `builder doctor` and `builder models` still run, without the project's settings, and report the file's error (`doctor` then exits nonzero, as it does for any problem it prints; a start-up error that is not the project's, such as an unknown `--profile`, is reported as itself).
+
+Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
+
+### Aliases, favorites and per-model settings
+
+```toml
+favorites = ["claude/claude-sonnet-5-5", "local/qwen3"]   # profile/model
+
+[aliases]
+fast = "openai/gpt-4.1-mini"      # profile/model
+cheap = "fast"                    # or another alias, up to 4 deep
+bare = "qwen3"                    # or a model id on the current profile
+
+[profiles.local.models."qwen3"]   # applied whenever this model is selected
+context_tokens = 131072
+max_output_tokens = 8192
+stream = false
+[profiles.local.models."qwen3".completion]
+temperature = 0.3
+[profiles.local.models."qwen3".pricing]
+input_per_million = 0.4
+output_per_million = 1.6
+```
+
+Aliases and favorites name `profile/model` (the first `/` separates them, so `openrouter/meta-llama/llama-3` keeps its model id whole); a profile that does not exist, an alias loop and a chain over four aliases are errors in `config validate`. They are not server model aliases: a llama-gate's own aliases are resolved by the server. Aliases resolve when you type `--model` or `/model`, and favorites are listed first in the model picker (see [Choosing a model](#choosing-a-model)). `--model`, `--pick-model`, `/model` and the picker all read the same set: your aliases and favorites plus a trusted project's. A project alias may not redefine one of yours; between project files the later file wins, like every other setting. An alias may share a profile's name (the alias is read as the whole text, a profile only before a `/`), but not `reset` or `save`, the `/model` words, which the command would always take: `config validate` reports such an alias in yours. A project alias with one of those names, or with a `/` in its name (it would answer typed `PROFILE/MODEL` text), is skipped with a notice naming it, and the rest of the project's settings still apply. A profile may have any name, including those. `--model` and `--pick-model` cannot be combined, since both choose the model.
+
+A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `reasoning_effort`, `stream`, `tools`, `completion`, `extra_body` and `pricing`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets and `routing.small`, described next.
+
+### Fallback targets
+
+```toml
+[[profiles.local.fallback]]
+profile = "cloud"
+model = "big"                     # optional; the target profile's own model otherwise
+```
+
+When the profile in use keeps failing in a way another attempt could have cured (a timeout, a rate limit, a server error, a dropped stream) and its own `max_attempts` retries have run out, the run continues on the first fallback target that has not failed. A rejection (a bad request, a refused key, an unknown model) never fails over, since every endpoint would repeat it. Only targets listed in your own config can be chosen; a project cannot add one. The move is a profile switch like `/profile`: session approvals end, the output allowance starts over for the new profile, and a notice names the failure and the target. The chain is the session's: a target that failed is not returned to (not by the chain and not by a routing role) until you pick a profile with `/profile`, and a chain with nothing left ends the run with the original error. A resumed session starts on its saved profile again.
+
+### Utility calls: `routing.small`
+
+`routing.small` names the profile and model that answer utility calls: compaction (including its user-memory handoff) and background memory extraction. It is not a routing phase: the session never moves to it, and what it spends is billed at its own price. It is resolved against your profiles like every other target, and a target that does not exist or cannot chat is an error when a session starts, never a silent fall back to the model in use. `memory.extraction_profile`, when set, still decides memory extraction. A `/profile` switch re-reads `routing.small` from the profile it switches to. Session titles are not model-generated, so they do not use it.
+
+### Pricing and the cost cap
+
+```toml
+[profiles.claude]
+max_cost_usd = 5.0                # a cap per session, in USD, greater than 0
+
+[profiles.claude.pricing]         # USD per million tokens
+input_per_million = 3.0
+output_per_million = 15.0
+cache_read_per_million = 0.3      # optional; cached prompt tokens cost the input price without it
+```
+
+`pricing` may sit on the profile or, for one model, under `[profiles.NAME.models."ID".pricing]`. A `max_cost_usd` without a price for the model that will run is a configuration error when a session starts (and in `config validate` and `doctor`), because a cap that cannot be measured would never stop anything. Every model call the session makes is added to its cost ledger, which is stored with the session: the main loop's rounds (including a round that was rejected or cut off, since the provider billed it), subagents, compaction and its memory handoff, memory extraction and research analysis. A call costs what the server reported (prompt, cached and cache-written, and output tokens) at the price of the model that answered; a model with no price adds its tokens and no cost, and `/cost` says so. Before each request Builder compares the session's total with the cap of the profile in use and refuses with an error when the cap is spent; the session and its saved work are kept, and `/set max_cost_usd=<usd>` or a new session continues. Resuming a session or running `builder run --session` continues from what it already spent. A single request can still end above the cap, since its cost is known only afterwards, and parallel subagents each pass the check before any of them finishes. The cap read is the active profile's, so a switch to a profile with no `max_cost_usd` lifts it, and a switch to one with no price for its model is refused at the next request.
+
+`/cost` shows the total against the cap and, for each model, the calls, tokens and cost.
+
+### Choosing a model
+
+`--model TEXT` and `/model TEXT` read the text one way, from the session's profile:
+
+1. An alias is replaced by its target, which is then read by the rules below. Your own aliases win over everything. An alias that a trusted project added yields to a model id the profile is known to serve (rule 2), so a repository cannot redirect an id your own profile has. For `--model`, a project alias that would move the run to another profile first asks the active profile's server once which models it serves, when a session starts (not for `builder config show --effective` or `config validate`, which never use the network); an id it serves wins, and a server that does not answer within three seconds or cannot be reached does not stop the alias, which then applies, and Builder says the server did not answer. A move made by an alias leaves the flags that are about the old endpoint behind, as above; naming `PROFILE/MODEL` yourself keeps them, since you named both.
+2. A model id the profile is known to serve: its configured `model`, a `models` entry, its preset's model, or (for `/model`) a model the active server has just listed. The match ignores case and uses the server's spelling.
+3. `PROFILE/MODEL`, where `PROFILE` is one of your profiles, selects that profile on that model (`PROFILE/` selects it on its own model). `--model` starts the run on that profile, over `--profile`; `/model` moves the session there as `/profile` does.
+4. Anything else is a model id on the current profile. An id with a slash such as `anthropic/claude-sonnet-4` on an OpenRouter profile therefore stays on OpenRouter, unless you also have a profile named `anthropic` and the profile has not listed that id. Without a server to ask (an alias that does not move the profile, or `PROFILE/MODEL`), `--model` knows only what the config names.
+
+Whenever the text moves the session to another profile or goes through an alias, Builder says where it ended (for `/model`, once the switch has succeeded; for `--model`, before the run starts): `Using anthropic/claude-sonnet-4-5 (alias 'smart' from your config)`, `Using openai/gpt-4o` or, for a project's alias, `... (alias 'fast' from project file /work/repo/.builder.toml)`. Text that names a model of the profile you are already on prints nothing. `--no-switch`/`--lazy` and `--save` apply to a model of the current profile and are refused for another profile's.
+
+`/model` with no argument opens a picker (a plain list without a terminal). Only the active profile's server is asked for its models. Your other chat profiles are listed from what is already known, with a row that asks one profile's server when you choose it, because asking sends that profile's credentials to its endpoint. Choosing a model of another profile moves the session to it. `--pick-model` shows the same picker before a session starts, and `builder models --all` asks every profile. Favorites in `config.toml` are listed first and marked.
+
+`/model reset` returns to the profile's configured model and `/model save` writes the current one to `config.toml`. `--save` applies to the current profile only.
+
+### Changing configuration from the command line
+
+Every command that writes changes your own `config.toml` through one locked update, whatever project files are in effect:
+
+| Command | Effect |
+| --- | --- |
+| `config add NAME --base-url URL --model ID [...]` | Add a profile. A name that exists is refused, so credentials and tuning are never replaced; use `config set` or remove it first. |
+| `config connect PRESET [--name NAME] [--default]` | Add a built-in preset (`config presets` lists them) as a profile. It shares `config add`'s rule: a name that exists is refused. In a conversation, `/connect [PRESET [NAME]]` does the same and `/profile NAME` switches to it. |
+| `config set KEY=VALUE ...` | Save settings into the selected profile (`--profile NAME` selects). Takes the `--set` keys; all are saved or none. |
+| `config remove NAME` | Remove a profile, unless it is the default or a routing role, fallback, alias, favorite or memory setting still names it. The error lists them. |
+| `config validate` | Report errors (nonzero exit) and warnings for the whole configuration, including trusted project files. |
+| `config show --effective` | Print the effective profile and origins as above. |
+
+The override keys, for `config set`, `--set` and `/set`, include the existing profile, `completion.*`, `extra_body.*` and `pipeline.*` settings and these:
+
+| Key | Meaning |
+| --- | --- |
+| `max_cost_usd` | Spend cap in USD; needs pricing; `unset` removes it |
+| `api_key_env` | Environment variable holding the API key; replaces a stored key |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `unset` or `auto` clears it (`none` is a level, not a way to clear it). `/effort` and `--effort` set it |
+| `headers.NAME` | A custom request header that reads the environment: `env:NAME` for the whole value, or `${NAME}` inside it (`Bearer ${TOKEN}`); `unset` removes it. A session override must be exactly a reference, or one scheme word then a reference (`Bearer ${TOKEN}`): any other literal text is refused, since session overrides are stored in plain text in the session database (which overwrites what it deletes); put a literal in `config.toml`, or move it into a variable. A literal left there by an older version is removed on resume with a warning that says to rotate it. `config set` and `--set` take literals as before. Shown as `<env:NAME>` in `/set` and `/status`. |
+| `env_headers.NAME` | A custom request header read from the environment variable named by the value; `unset` removes it. Setting `headers.NAME` replaces `env_headers.NAME` and the reverse, so the newer choice wins. |
+| `routing.planner`, `.implementer`, `.reviewer`, `.small` | `model`, `profile/model` or `profile/`; `unset` clears |
+| `routing.escalate_on_stall` | `true` or `false` |
+
+`/set save` and `config set` write a header's value as you typed it, in `config.toml`, as any literal credential is.
 
 ### Import Continue or OpenCode models
 
@@ -253,7 +484,7 @@ The base URL defaults to `https://api.anthropic.com/v1`. Credentials are resolve
 
 1. An explicit `Authorization` or `x-api-key` entry in the profile's `[headers]` (for proxies).
 2. The profile override: `api_key` (set with `builder config token`) or `api_key_env`.
-3. `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`.
+3. `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`, only when the base URL is `https://api.anthropic.com` (see [Ambient API keys](#ambient-api-keys)).
 
 `builder config token` reads the credential from stdin with echo off (or from a pipe, e.g. `pbpaste | builder config token`), so it never appears in shell history. It stores the token in the 0600 config file. `builder config token --clear` removes the override.
 
@@ -262,7 +493,141 @@ Two credential kinds are accepted:
 - **API key** (`sk-ant-api…`, from the Anthropic Console): sent as `x-api-key`.
 - **Claude Pro/Max OAuth token** (`sk-ant-oat…`, e.g. from `claude setup-token`): sent as `Authorization: Bearer`, with the `oauth-2025-04-20` and `claude-code-20250219` betas and the Claude Code identity, which the subscription endpoint requires.
 
-Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`extra_body.thinking`) works for a turn that answers without calling a tool. Builder does not persist thinking signatures, and Anthropic requires the signed thinking block to be passed back for the last assistant message of a tool-use loop, so `thinking` is left out of any request whose last assistant message made a tool call (the rest of that loop runs without it). It is sent again on the first request after a final answer, such as the next user message.
+Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`reasoning_effort`, or `extra_body.thinking` for a budget of your own) runs through tool loops: the signed `thinking` and `redacted_thinking` blocks of each reply are stored with the turn as provider state and sent back first in that assistant message, as Anthropic requires. State records the model that made it and is not replayed to another, so after `/model` to a different Claude model, thinking stays off for the rest of a tool loop that began on the old one (there is no valid signature to send) and comes back on the first request after a final answer. What is sent follows the model id, parsed as a Claude family and version (a Bedrock `us.anthropic.claude-3-7-sonnet-20250219-v1:0`, Vertex `claude-sonnet-4@20250514` or OpenRouter `anthropic/claude-3.7-sonnet:thinking` form, dotted or dashed, family first or version first): 3.7 up to Sonnet 4.5 and Haiku 4.5 get `thinking: {type: "enabled", budget_tokens}`; Opus 4.5 also gets `output_config.effort` (low, medium, high); Opus 4.6 and Sonnet 4.6 get `thinking: {type: "adaptive"}` and `output_config.effort` (low to max, no xhigh); Opus 4.7 and 4.8 the same with xhigh; the 5 generation (Opus, Sonnet, Haiku, Fable, Mythos) is adaptive by default, so only `output_config.effort` is sent (a budget is a 400). Your effort is clamped to the nearest level the model takes. Effort `none` sends nothing extra; on the 5 generation thinking cannot be turned off, so it stays on and `low` is the lowest level, which the notice says. From 4.7 on `temperature`, `top_p` and `top_k` are not sent at all. An id that does not parse (`claude-v2`, a deployment name) or is older than 3.7 gets no `thinking` block or effort and a notice that `reasoning_effort` is ignored; an `extra_body.thinking` of your own is always sent as written. In a tool loop the loop's first step must have stored blocks (Anthropic's API requires the first assistant message of a thinking turn to start with a thinking block, and does not allow switching thinking mid-turn), so a loop that began without them, from older history, another model or another server, runs without thinking until the next answer; later steps that carry no thinking are sent as they are.
+
+### OpenAI Responses API and Gemini
+
+Two more wire formats are selected by `api`:
+
+| `api` | Endpoint | Credential |
+|---|---|---|
+| `"openai"` (default) | `{base_url}/chat/completions` | bearer token |
+| `"openai-responses"` | `{base_url}/responses` | bearer token |
+| `"anthropic"` | `{base_url}/messages` | `x-api-key`, or an OAuth bearer token |
+| `"gemini"` | `{base_url}/models/{model}:generateContent` (`:streamGenerateContent?alt=sse` when streaming) | `x-goog-api-key` |
+
+```toml
+[profiles.o3]
+api = "openai-responses"
+base_url = "https://api.openai.com/v1"
+model = "o3"
+reasoning_effort = "medium"
+
+[profiles.gemini]
+api = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-2.5-pro"
+```
+
+**Responses.** Requests send `store: false`, so OpenAI keeps no copy of the conversation, and ask for `reasoning.encrypted_content`. The model's reasoning items come back encrypted and are saved with the assistant turn, then sent again with the history so the model continues from its own reasoning. They are never shown or interpreted; `provider_state` below explains how they are kept. `reasoning` and the encrypted items are sent only when you set a `reasoning_effort` or the model is a reasoning family (see [Reasoning effort](#reasoning-effort)); `gpt-4*`, `chatgpt-*`, `gpt-5-chat*` and other non-reasoning models are sent none of this. A response that stops at the output limit still reports its usage, so the retry with a larger allowance is sized from the real prompt.
+
+**Gemini.** The conversation becomes `contents`, the leading system messages `systemInstruction`, and each tool result a `functionResponse` named after the call it answers. Gemini 3 refuses a replayed function call without the `thoughtSignature` the model attached to it, so signatures are saved with the turn and sent back on the same parts. History that has none (a session from another API) is sent to Gemini 3 with Google's documented `skip_thought_signature_validator` stand-in on its first call. Tool-call ids Gemini does not supply are generated, random per call, so they never repeat across turns or sessions. The model list (`GET /models`) offers only models that can `generateContent`, with their input and output token limits as the window and output budget. A prompt Gemini refuses (`promptFeedback.blockReason`) and a finish reason such as `SAFETY` fail the request without retrying.
+
+**Opaque provider state.** Assistant messages carry an optional `provider_state`: Gemini's signatures, the Responses API's encrypted reasoning items, or Anthropic's signed thinking blocks. It is saved with the transcript and survives `resume`, is replayed only to the same `api`, model and server that produced it (a session that switches profile to another API, or `/model` to another model, simply stops sending it; state saved before the model was recorded is never replayed), counts toward prompt-size estimates because it is sent on every request, and is not shown to the model that writes a compaction summary or kept in the summary. Messages that compaction leaves in place keep it.
+
+**Token usage.** Both APIs report usage in every response, so the context estimate calibrates without `stream_usage` (which is for Chat Completions only). Gemini's output count includes its thinking tokens. A calibration sample belongs to the `api`, base URL and model that counted it, so changing any of the three starts uncalibrated.
+
+**Reserved `extra_body` keys.** `extra_body` is merged over the request, so each API refuses the top-level keys it sets itself, at config load and again when the request is built:
+
+| `api` | Reserved |
+|---|---|
+| `openai` | `model`, `messages`, `stream`, `stream_options`, `tools`, `tool_choice`, `max_tokens`, `max_completion_tokens`, `n`, `system` |
+| `openai-responses` | `model`, `input`, `instructions`, `stream`, `tools`, `tool_choice`, `max_output_tokens`, `store`, `previous_response_id`, `include` |
+| `anthropic` | `model`, `messages`, `system`, `stream`, `tools`, `tool_choice`, `max_tokens` |
+| `gemini` | `contents`, `systemInstruction`, `tools`, `toolConfig`, `generationConfig` |
+
+`thinking`, `reasoning`, `safetySettings` and the like stay yours. Gemini's `generationConfig` is reserved whole, so `extra_body` cannot override the output allowance or the thinking settings; use `reasoning_effort` and `max_output_tokens`.
+
+When a run withholds tools for a forced conclusion, the tool definitions stay in the request, so the server's cached prefix survives, and each API says not to call them: `tool_choice: "none"` (Chat Completions, Responses), `{"type": "none"}` (Anthropic), `toolConfig.functionCallingConfig.mode = "NONE"` (Gemini). It is only ever sent beside tools.
+
+### Reasoning effort
+
+`reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Unset (the default) leaves the model's own behavior. Set it with `/effort LEVEL` in a conversation (`/effort` alone shows what the current level sends on this profile and model, read from the same table the requests use; `/effort unset` clears it), with `--effort LEVEL` for one run, `/set reasoning_effort=LEVEL`, or `reasoning_effort` in a profile or a `models` entry. It is not a project setting. One table in `builder-provider` translates a level for each API; a level the API or model cannot express clamps to the nearest one it can:
+
+| API | `none` | `minimal` … `high` | `xhigh` / `max` |
+|---|---|---|---|
+| Chat Completions | `reasoning_effort: "none"`, or `chat_template_kwargs.enable_thinking = false` on a llama.cpp server | the level | `xhigh` |
+| Responses | `reasoning.effort: "none"`: reasoning really is off | the level | `xhigh` |
+| Anthropic | no `thinking` block | `budget_tokens` 1024, 4096, 10240, 24576 | 32768 / 49152 |
+| Gemini 2.5 | thinking budget 0 on Flash and Flash-Lite; 128, the minimum, on Pro, which cannot be switched off | budget 1024, 4096, 10240, 24576, within the model's range | 32768 (Flash: 24576) |
+| Gemini 3 | `thinkingLevel` `low` (Flash: `minimal`) | `low`, `medium` (Flash only), `high` | `high` |
+
+OpenAI models take different subsets of the levels, and a level a model does not take clamps to the nearest one it does (a tie goes to the higher): the o-series and the `codex` models take `low`..`high`; `gpt-5` (and `-mini`, `-nano`) `minimal`..`high`; `gpt-5.1` `none`, `low`..`high`; `gpt-5.2` and later also `xhigh`; `gpt-5.1-codex-max` `low`..`xhigh`; `gpt-5-pro` only `high`. Model families are recognised by an explicit grammar, not a prefix: `o1`/`o3`/`o4-mini`/`o3-pro` (with a `-YYYY-MM-DD` date) are the o-series but `o200k` and `o1-like-local` are not; `gpt-5`, `gpt-5.N` and their `-mini`/`-codex`/`-pro` forms are GPT-5 but `-chat` models are not reasoning models; a leading `openai/` is dropped. Anything else, including an Azure deployment name such as `prod-gpt5` or `my-azure-o3`, is not recognised as a reasoning family: it is sent the level as written, keeps its sampling settings and gets no automatic `reasoning` on Responses, so for such a deployment leave `temperature` and the other sampling settings unset, and set a `reasoning_effort` where you want `reasoning` sent. A model whose id says `-chat` on another vendor (`deepseek-chat`) takes a level you set. `/effort` prints what the current level becomes for the profile's model and output allowance, and which of your sampling settings are not sent. A thinking budget is kept 1024 tokens below the request's output allowance (Anthropic requires it below `max_tokens`; on Gemini thinking counts toward `maxOutputTokens`), and Builder never raises `max_tokens` to make room: with less than 2048 tokens there is no thinking at all.
+
+Chat Completions gets `reasoning_effort` only when you set a level, because most servers speaking that API do not know the field. Responses gets `reasoning` (and asks for the encrypted reasoning items to come back) only when you set a level, or when the model is an OpenAI reasoning family (`o1`/`o3`/`o4`\*, `gpt-5`\* except `*-chat*`, `codex`\*); `gpt-4*`, `chatgpt-*`, `gpt-5-chat*` and models of other vendors on a compatible gateway are sent nothing about reasoning unless you set a level, because they answer 400 to it. `reasoning_effort` is no longer an alias for `extra_body.reasoning_effort`; write that key out if you want the raw field. An `extra_body.reasoning_effort` (or `extra_body.thinking`, `extra_body.reasoning`) you write yourself replaces Builder's translation.
+
+**Sampling.** One predicate in `builder-provider` says which sampling settings an API rejects, and each request drops exactly those from its final body:
+
+| Request | Not sent |
+|---|---|
+| Anthropic with thinking on | `temperature`, `top_p`, `top_k` |
+| Chat Completions or Responses to an OpenAI reasoning family (above), unless `reasoning.effort` / `reasoning_effort` is `none` | `temperature`, `top_p`, `presence_penalty`, `frequency_penalty`, `min_p` |
+| Gemini, and Chat Completions to any other model (Qwen3, DeepSeek, vLLM, llama.cpp, ...) | nothing |
+
+Gemini's thinking models take `temperature`, `topP` and `topK` beside `thinkingConfig`, and servers that take `reasoning_effort` expect sampling with it, so those keep everything. Some settings have no wire form on an API and are never sent: Responses has no `top_k`, `min_p` or penalties, and Anthropic and Gemini no `min_p` or penalties. When a setting you configured is not sent, Builder says so: once per server and model in the session's notice line when a run starts or switches to it, in `/effort`, in the `Not sent` rows of `/status` and `/set`, and as a warning in `config validate` (one line per profile). An effort the model ignores (a model with no extended thinking, a Claude id Builder cannot tell has it) is told the same way. The provider crate itself prints nothing.
+
+Requests that must not spend their small budget on hidden reasoning (memory extraction) run with reasoning off where the protocol has a switch: Anthropic sends no `thinking`, Gemini a zero (or minimum) budget, Responses `reasoning.effort = "none"` on reasoning families, and Chat Completions only a llama.cpp chat-template switch (an explicit `extra_body.chat_template_kwargs`, or a server that answered the llama.cpp probe). On any other Chat Completions server nothing is sent.
+
+**Provider state and `reasoning_history`.** `reasoning_history = "strip"` removes the visible reasoning text from earlier turns. It does not remove provider state: Gemini thought signatures, Responses encrypted reasoning items and Anthropic signed thinking blocks are what those APIs need back to keep a tool loop valid, so they are replayed whatever `reasoning_history` says, they count toward the prompt size, and compaction drops them with the turns it summarizes. State is replayed only to the API, the model and the server (the normalised `base_url`) that made it; after `/model` or a switch to another server the new one starts without it (Gemini 3 gets Google's documented stand-in signature). A server that refuses state anyway (a 400 naming a signature, an encrypted item or a thinking block) gets the history again without any, once, and Builder stops sending it until the profile or model changes, so a rejected signature never ends a session.
+
+### Ambient API keys
+
+When a profile names no credential, Builder may still send an environment variable, but only to the vendor it belongs to: the base URL must be `https` and its host the vendor's domain or a subdomain of it.
+
+| Domain | Wire formats | Variables, in order |
+|---|---|---|
+| `openai.com` | `openai`, `openai-responses` | `OPENAI_API_KEY` |
+| `openrouter.ai` | `openai`, `openai-responses` | `OPENROUTER_API_KEY` |
+| `deepseek.com` | `openai`, `openai-responses` | `DEEPSEEK_API_KEY` |
+| `x.ai` | `openai`, `openai-responses` | `XAI_API_KEY` |
+| `generativelanguage.googleapis.com` | `gemini`, `openai`, `openai-responses` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| `anthropic.com` | `anthropic`, `openai`, `openai-responses` | `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` |
+
+`evilopenai.com`, `openai.com.evil.io`, an `http://` URL, a loopback or private address, a tunnel and any other gateway get no ambient key; give those profiles `api_key` or `api_key_env`. The vendor's own host and its subdomains count; a domain that anyone can host on, such as `*.googleapis.com` (`<bucket>.storage.googleapis.com`), does not, so Gemini is listed by `generativelanguage.googleapis.com` alone.
+
+### Built-in presets
+
+Builder knows eleven ready-made profiles. `builder config presets` lists them, and `builder config connect PRESET` (or `/connect` in a conversation) adds one to `config.toml` as a profile, never replacing a profile of that name; it says which key variables the profile reads when none of them is set. A preset does not pin one as `api_key_env`; the key variables come from the [ambient key table](#ambient-api-keys), the same for a preset and a profile you write by hand:
+
+| Preset (aliases) | `api` | Base URL | Model | Key variable |
+|---|---|---|---|---|
+| `openai` | `openai` | `https://api.openai.com/v1` | `gpt-4.1` | `OPENAI_API_KEY` |
+| `openai-responses` (`responses`) | `openai-responses` | `https://api.openai.com/v1` | `o3` | `OPENAI_API_KEY` |
+| `anthropic` (`claude`) | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` | `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY` |
+| `gemini` (`google`) | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.5-pro` | `GEMINI_API_KEY`, then `GOOGLE_API_KEY` |
+| `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
+| `deepseek` | `openai` | `https://api.deepseek.com/v1` | `deepseek-chat` | `DEEPSEEK_API_KEY` |
+| `xai` (`grok`) | `openai` | `https://api.x.ai/v1` | `grok-3` | `XAI_API_KEY` |
+| `ollama` | `openai` | `http://localhost:11434/v1` | `qwen3:8b` | none |
+| `vllm` | `openai` | `http://127.0.0.1:8000/v1` | `default` | none |
+| `llama-gate` (`llama.cpp`) | `openai` | `http://127.0.0.1:8080/v1` | `default` | none |
+| `lmstudio` | `openai` | `http://127.0.0.1:1234/v1` | `local-model` | none |
+
+A preset also sets its models' context and output sizes (200,000 and up for the hosted ones, 1,000,000 for Gemini; 65,536 and 16,384 for the local ones). A preset is "local" when its URL is: loopback, a private or link-local address, `localhost`, or a `.local` or `.internal` name. That one test also decides whether a profile is listed as local in model discovery.
+
+### Headers from the environment, proxy and CA certificate
+
+```toml
+[profiles.corp]
+base_url = "https://llm.corp.example/v1"
+model = "internal-model"
+
+[profiles.corp.headers]
+Authorization = "Bearer ${CORP_TOKEN}"   # or "env:CORP_TOKEN" for the whole value
+
+[profiles.corp.env_headers]
+X-Tenant = "TENANT_ID"                   # header name = environment variable name
+
+[profiles.corp.transport]
+proxy_url = "http://user:password@proxy.corp.example:3128"
+ca_cert_path = "/etc/ssl/corp-root.pem"
+```
+
+A literal secret (an `api_key` or a `headers` value) may reference the environment: `env:NAME` takes the whole value from `NAME`, and `${NAME}` anywhere inside it is replaced by `NAME`'s value. A malformed or unclosed reference fails with a message that does not repeat the text (so a key pasted where a reference belongs is never echoed), and a missing variable fails when the profile is used, naming the variable. A variable name is valid by the POSIX grammar `[A-Za-z_][A-Za-z0-9_]*` and nothing more, so no real variable name invalidates a config. A name that looks like a pasted key (a known key prefix such as `sk_live_`, `ghp_`, `github_pat_`, `xox…`, `AKIA…`, `AIza…`, a long hex string, or a token that hops between letters and digits) is accepted but shown masked, as its first four characters, `…` and a hint (`sk_l… (this looks like a key, not a variable name)`), by the one display function every place that shows a name uses. Typing the import forms `{env:NAME}`, `{file:PATH}` or `${{ secrets.NAME }}` is refused with a pointer to `env:NAME` and `${NAME}` instead of being sent as text. `env_headers` maps a header to a variable the same way and is rejected if it duplicates a `headers` entry (names compare case-insensitively). Resolved values are held in memory only and marked sensitive. Only your own `config.toml` may use these: a repository's files are never allowed to read variables.
+
+`proxy_url` must be `http://` or `https://` (SOCKS is not supported) and applies to every request of the profile, including model discovery. `ca_cert_path` adds the certificates in a PEM file to the roots Builder trusts for that profile (a leading `~/` is your home directory; a relative path is relative to where Builder was started); a file with no certificate is an error. A changed credential, header value, environment variable, proxy or certificate file (its bytes, not only its path) rebuilds the HTTP client on the next profile change; nothing else does.
+
+Everything that shows a profile hides these secrets: `config show`, `config show --effective`, `doctor`, `/status`, `/set` and `Debug` print `[redacted]` for a literal secret and `<env:NAME>` for any secret that reads the environment (a single convention, for `env:` and `${}` alike), and a proxy URL's user and password are replaced by `redacted`. `env_headers` holds variable names, never their values, so those names are shown (`<env:NAME>` in `/set` and `/status`). Errors never include a proxy URL, a header value or an `api_key`; a malformed reference (`env:`, `${}`, `/set headers.NAME`) is not repeated back, and a variable name is shown only through the masking above (`config show`, `/status`, `/set`, `doctor`, errors and remote replies alike). `Debug` output of a profile is not a display path and prints the stored names. Typed values (`config.toml`, `/set`) use one grammar, `env:NAME` and `${NAME}`; the `{env:NAME}` and `${{ secrets.NAME }}` forms are read only when importing another tool's config.
 
 ### Authentication and advanced settings
 
@@ -297,7 +662,7 @@ frequency_penalty = 0.0
 enable_thinking = false
 ```
 
-**An explicit `Authorization` header wins over the API key**, case-insensitively. Builder sends exactly one authorization value on discovery and every generation attempt. Without that header, `api_key` or the legacy `api_key_env` becomes bearer auth. Redirects remain disabled. Headers cannot override HTTP routing or message framing, and extra body properties cannot replace messages, model, tools, stream mode, or output limits.
+**An explicit `Authorization` header wins over the API key**, case-insensitively. Builder sends exactly one authorization value on discovery and every generation attempt. Without that header, `api_key` or the legacy `api_key_env` becomes bearer auth. Redirects remain disabled. Headers cannot override HTTP routing or message framing, and extra body properties cannot replace the keys each API reserves (see [OpenAI Responses API and Gemini](#openai-responses-api-and-gemini)).
 
 Imports recognize whole-value `{env:NAME}` and `${{ secrets.NAME }}` references as local environment variables. Continue's remote secret service is not contacted. Embedded templates and `{file:...}` references are rejected; use a literal or whole-value environment reference instead.
 

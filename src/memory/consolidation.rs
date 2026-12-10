@@ -529,7 +529,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let workspace = Workspace::new(dir.path()).unwrap();
+            let workspace = Workspace::unenforced(dir.path()).unwrap();
             let mut store = Store::open(dir.path()).unwrap();
             let session = store.create("s", "local", dir.path(), "sys").unwrap();
             store

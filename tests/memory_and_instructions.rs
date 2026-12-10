@@ -145,7 +145,7 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     )
     .unwrap();
 
-    let workspace = Workspace::new(workspace_dir.path()).unwrap();
+    let workspace = Workspace::unenforced(workspace_dir.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
 
     let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
@@ -182,16 +182,14 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     });
     let round2_reply = Message::text(Role::Assistant, "tick returns 42.");
 
-    let agent = Agent {
-        extensions: None,
-        provider: ScriptedProvider::new(vec![round1_reply, round2_reply]),
-        memory: None,
-        profile: Profile::default(),
+    let agent = Agent::new(
+        ScriptedProvider::new(vec![round1_reply, round2_reply]),
+        Profile::default(),
         workspace,
         session,
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-    };
+        ApprovalMode::ReadOnly,
+        Some(4),
+    );
 
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -235,7 +233,7 @@ async fn episodic_extraction_learns_from_user_corrections_shell_fixes_and_ranks_
 {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("build.rs"), "fn main() {}\n").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store
         .create("episodic", "local", workspace.root(), SYSTEM)
@@ -346,7 +344,7 @@ async fn episodic_extraction_learns_from_user_corrections_shell_fixes_and_ranks_
             &session,
             &workspace,
             false,
-            (65536, &mut |_| {}),
+            (&window(65536), &mut |_| {}),
         )
         .await
         .unwrap();
@@ -414,7 +412,7 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
         )
         .unwrap();
         std::fs::write(workspace_dir.path().join("a.txt"), "a\n").unwrap();
-        let workspace = Workspace::new(workspace_dir.path()).unwrap();
+        let workspace = Workspace::unenforced(workspace_dir.path()).unwrap();
         let session = store
             .create("warnings", "local", workspace.root(), SYSTEM)
             .unwrap();
@@ -430,16 +428,14 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
                 arguments: json!({"path": "a.txt"}).to_string(),
             },
         });
-        let agent = Agent {
-            extensions: None,
-            provider: ScriptedProvider::new(vec![read, Message::text(Role::Assistant, "Done.")]),
-            memory: None,
-            profile: Profile::default(),
+        let agent = Agent::new(
+            ScriptedProvider::new(vec![read, Message::text(Role::Assistant, "Done.")]),
+            Profile::default(),
             workspace,
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(4),
-        };
+            ApprovalMode::ReadOnly,
+            Some(4),
+        );
         let mut notices = Vec::new();
         agent
             .run(
@@ -464,7 +460,7 @@ fn consolidation_deduplicates_decays_stale_notes_enforces_cap_and_preserves_pins
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("lib.rs"), "pub fn init() {}\n").unwrap();
     std::fs::write(dir.path().join("old.rs"), "pub fn legacy() {}\n").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store
         .create("consolidation", "local", workspace.root(), SYSTEM)
@@ -718,7 +714,7 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
         .insert("claude".into(), cloud_profile.clone());
     config.memory.extraction_profile = Some("claude".into());
     let (resolved, separate_endpoint) =
-        resolve_extraction_profile(&config, &single_profile).unwrap();
+        resolve_extraction_profile(&config, &single_profile, &single_profile).unwrap();
     assert!(separate_endpoint);
     assert_eq!(resolved.model, "claude-sonnet-4-5");
     let cloud_ep = Endpoint::new(resolved.clone()).unwrap();
@@ -727,4 +723,11 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
             .await
             .should_extract()
     );
+}
+
+fn window(context_tokens: usize) -> Profile {
+    Profile {
+        context_tokens,
+        ..Profile::default()
+    }
 }

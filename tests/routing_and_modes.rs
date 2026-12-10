@@ -150,6 +150,7 @@ fn tool_call_msg(id: &str, name: &str, args: Value) -> Message {
             },
         }],
         tool_call_id: None,
+        provider_state: None,
     }
 }
 
@@ -165,7 +166,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
     std::fs::write(ws_dir.join("hello.txt"), "hello world\n").unwrap();
 
     let mut store = Store::open(dir.path()).unwrap();
-    let workspace = Workspace::new(&ws_dir).unwrap();
+    let workspace = Workspace::unenforced(&ws_dir).unwrap();
     let session = store.create("routing", "local", &ws_dir, "system").unwrap();
 
     let local = Profile {
@@ -185,6 +186,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
                 model: None,
             }),
             escalate_on_stall: true,
+            ..Default::default()
         },
         ..Profile::default()
     };
@@ -223,16 +225,14 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         answer_msg("Updated hello.txt cleanly."),
     ]);
 
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local,
+        local,
         workspace,
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-    };
+        ApprovalMode::Trust,
+        Some(10),
+    );
     agent.submit(&mut store, "Update hello.txt").unwrap();
 
     let mut routed_events = Vec::new();
@@ -248,7 +248,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             routed_events.push((phase, profile, model, same_endpoint));
         }
     };
-    let mut approve = |_: &builder_tools::Action| true;
+    let mut approve = |_: &builder::agent::Approval<'_>| true;
 
     agent
         .run_with_options(
@@ -313,7 +313,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
     std::fs::write(ws_dir.join("data.txt"), "actual content\n").unwrap();
 
     let mut store = Store::open(dir.path()).unwrap();
-    let workspace = Workspace::new(&ws_dir).unwrap();
+    let workspace = Workspace::unenforced(&ws_dir).unwrap();
     let session = store
         .create("escalate", "local", &ws_dir, "system")
         .unwrap();
@@ -329,6 +329,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
                 model: None,
             }),
             escalate_on_stall: true,
+            ..Default::default()
         },
         ..Profile::default()
     };
@@ -372,16 +373,14 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
         answer_msg("Fixed after escalating to cloud reviewer."),
     ]);
 
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local,
+        local,
         workspace,
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-    };
+        ApprovalMode::Trust,
+        Some(10),
+    );
     agent.submit(&mut store, "Fix data.txt").unwrap();
 
     let mut routed_events = Vec::new();
@@ -397,7 +396,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
             routed_events.push((phase, profile, model, same_endpoint));
         }
     };
-    let mut approve = |_: &builder_tools::Action| true;
+    let mut approve = |_: &builder::agent::Approval<'_>| true;
 
     agent
         .run_with_options(
@@ -452,7 +451,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
     std::fs::write(ws_dir.join("notes.txt"), "context info\n").unwrap();
 
     let mut store = Store::open(dir.path()).unwrap();
-    let workspace = Workspace::new(&ws_dir).unwrap();
+    let workspace = Workspace::unenforced(&ws_dir).unwrap();
     let session = store.create("plan", "local", &ws_dir, "system").unwrap();
 
     let local = Profile {
@@ -469,6 +468,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             }),
             reviewer: None,
             escalate_on_stall: false,
+            ..Default::default()
         },
         ..Profile::default()
     };
@@ -505,6 +505,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
                 },
             ],
             tool_call_id: None,
+            provider_state: None,
         },
         // 3) Model outputs plan prose
         answer_msg("Plan: create out.txt with final content."),
@@ -521,23 +522,21 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         answer_msg("Executed the plan."),
     ]);
 
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local,
+        local,
         workspace,
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-    };
+        ApprovalMode::Trust,
+        Some(10),
+    );
 
     // Turn 1: /plan on
     agent
         .submit(&mut store, "Plan how to update files")
         .unwrap();
     let mut emit = |_: AgentEvent| {};
-    let mut approve = |_: &builder_tools::Action| true;
+    let mut approve = |_: &builder::agent::Approval<'_>| true;
     agent
         .run_with_options(
             &mut store,
@@ -811,7 +810,7 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
     let ws_dir = dir.path().join("ws");
     std::fs::create_dir_all(&ws_dir).unwrap();
     let mut store = Store::open(dir.path()).unwrap();
-    let workspace = Workspace::new(&ws_dir).unwrap();
+    let workspace = Workspace::unenforced(&ws_dir).unwrap();
     let session = store
         .create("profile-switch", "local", &ws_dir, "system")
         .unwrap();
@@ -827,19 +826,17 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
         ..Profile::default()
     };
 
-    let mut agent = Agent {
-        extensions: None,
-        provider: Endpoint::new(local_profile.clone()).unwrap(),
-        memory: None,
-        profile: local_profile,
+    let mut agent = Agent::new(
+        Endpoint::new(local_profile.clone()).unwrap(),
+        local_profile,
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(4),
+    );
 
     let mut emit = |_: AgentEvent| {};
-    let mut approve = |_: &builder_tools::Action| false;
+    let mut approve = |_: &builder::agent::Approval<'_>| false;
 
     // Turn 1 on local endpoint
     agent
@@ -903,6 +900,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
         permissions: PermissionsConfig {
             allow_shell_prefixes: vec!["printf".into()],
             allow_tools: vec![],
+            ..Default::default()
         },
         trusted_workspaces: Default::default(),
         default_profile: "local".into(),
@@ -914,6 +912,7 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
                 ..Profile::default()
             },
         )]),
+        ..Default::default()
     };
     config.save(home.path()).unwrap();
 
@@ -969,6 +968,65 @@ async fn config_shell_prefix_allowlist_works_in_ask_mode_but_never_overrides_rea
     );
 
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_chat_run() {
+    // `--approval trust` asks nothing, so only the project's deny rule can stop
+    // `touch`: the chat start must open its workspace from the stack that
+    // carries the project, not from the user's config alone.
+    let run = |project: Option<&'static str>| async move {
+        let (url, _state, server) =
+            spawn_mock_openai(vec!["SHELL:touch marker".into(), "Finished.".into()], None).await;
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            default_profile: "local".into(),
+            profiles: BTreeMap::from([(
+                "local".into(),
+                Profile {
+                    base_url: url,
+                    model: "test-model".into(),
+                    ..Profile::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        if let Some(project) = project {
+            std::fs::write(ws.path().join(".builder.toml"), project).unwrap();
+            config
+                .trusted_workspaces
+                .push(builder_core::config::TrustedWorkspace::Path(
+                    ws.path().canonicalize().unwrap(),
+                ));
+        }
+        config.save(home.path()).unwrap();
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
+            .args([
+                "--home",
+                home.path().to_str().unwrap(),
+                "-C",
+                ws.path().to_str().unwrap(),
+                "--approval",
+                "trust",
+                "run",
+                "make a marker",
+            ])
+            .output()
+            .await
+            .unwrap();
+        server.abort();
+        ws.path().join("marker").exists()
+    };
+    assert!(
+        run(None).await,
+        "without the project's rule the command runs"
+    );
+    assert!(
+        !run(Some("[permissions]\ndeny_shell_prefixes = [\"touch\"]\n")).await,
+        "the trusted project's deny rule must refuse it"
+    );
 }
 
 #[cfg(unix)]
@@ -1073,6 +1131,7 @@ sys.exit(proc.wait())
                             model: None,
                         }),
                         escalate_on_stall: true,
+                        ..Default::default()
                     },
                     ..Profile::default()
                 },
@@ -1086,6 +1145,7 @@ sys.exit(proc.wait())
                 },
             ),
         ]),
+        ..Default::default()
     };
     config.save(home.path()).unwrap();
 
@@ -1260,6 +1320,7 @@ sys.exit(proc.wait())
                 ..Profile::default()
             },
         )]),
+        ..Default::default()
     };
     config.save(home.path()).unwrap();
 
@@ -1344,6 +1405,7 @@ fn routed_local_profile() -> Profile {
                 model: None,
             }),
             escalate_on_stall: true,
+            ..Default::default()
         },
         ..Profile::default()
     }
@@ -1373,16 +1435,14 @@ fn routed_fixture(profile: Profile, replies: Vec<Message>) -> RoutedFixture {
     let mut store = Store::open(dir.path()).unwrap();
     let session = store.create("routed", "local", &ws_dir, "system").unwrap();
     let (provider, state) = RecordingProvider::new(replies);
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: None,
         profile,
-        workspace: Workspace::new(&ws_dir).unwrap(),
+        Workspace::unenforced(&ws_dir).unwrap(),
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(12),
-    };
+        ApprovalMode::Trust,
+        Some(12),
+    );
     agent.submit(&mut store, "work").unwrap();
     RoutedFixture {
         _dir: dir,

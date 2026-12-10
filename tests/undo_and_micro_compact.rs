@@ -162,7 +162,7 @@ async fn agent_turn_linked_checkpoints_support_undo_rewind_and_backup_pruning() 
     let workspace_dir = tempfile::tempdir().unwrap();
     std::fs::write(workspace_dir.path().join("lib.rs"), "alpha\none\n").unwrap();
 
-    let workspace = Workspace::new(workspace_dir.path())
+    let workspace = Workspace::unenforced(workspace_dir.path())
         .unwrap()
         .with_backup_policy(BackupRetentionPolicy {
             max_count: 2,
@@ -173,16 +173,14 @@ async fn agent_turn_linked_checkpoints_support_undo_rewind_and_backup_pruning() 
         .create("undo-e2e", "local", workspace_dir.path(), "system")
         .unwrap();
     let profile = test_profile(&server.url, 64_000);
-    let agent = Agent {
-        extensions: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
-        memory: None,
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: workspace.clone(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-    };
+        workspace.clone(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(10),
+    );
 
     // Execute Turn 1.
     agent
@@ -290,16 +288,14 @@ async fn micro_compaction_scenario(research: bool) {
     // Budget: 16_000 tokens, threshold at 75% = 12_000 tokens.
     let mut profile = test_profile(&server.url, 16_000);
     profile.pipeline.enabled = research;
-    let agent = Agent {
-        extensions: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
-        memory: None,
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::new(workspace_dir.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-    };
+        Workspace::unenforced(workspace_dir.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
 
     store
         .append(

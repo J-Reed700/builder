@@ -59,7 +59,7 @@ builder-core                durable domain types and SQLite repositories
     ├── recovery.rs         cancellation, rewind, and composer recovery
     └── ...                 memory, research, indexes, pages, schedules, todos, subagents
 builder-provider            chat/embedding transport (Endpoint), llama-gate client (gate.rs),
-                            model catalog merging (models.rs), wire protocols (OpenAI-compatible, Anthropic)
+                            model catalog merging (models.rs), reasoning-effort translation (effort.rs), wire protocols (Chat Completions, Responses, Anthropic, Gemini)
 builder-embedding           optional local embedding model runtime
 builder-tools               typed actions, schemas, display metadata, safe execution,
                             secret redaction (redact.rs), optional Linux bwrap sandbox (sandbox.rs),
@@ -191,10 +191,20 @@ Tools bound file sizes and returned output. A shell command has no deadline unle
 
 ## Protocol and configuration
 
-`Endpoint` is the single transport for every profile: it separates immutable `TransportConfig` (HTTP client, resolved credential headers, base URL, wire protocol, and client timeouts) from request-scoped `SessionRuntimeConfig` (active model, streaming/tools flags, token budgets, retry count, reasoning history mode, completion sampling options, and `extra_body`). Passing `SessionRuntimeConfig` into `Provider::complete_with_runtime` and syncing via `Provider::sync_runtime` / `Endpoint::reconfigure_in_place` gives `Agent` and `Endpoint` a single source of truth without rebuilding `reqwest::Client` on `/model`, `/set`, or `/settings`. The wire format is a closed `Protocol` enum chosen by the profile's `api` field. Each protocol module owns exactly three things for its API: turning a credential into headers, encoding the conversation into a request body, and decoding a streamed or buffered response into a `Reply` (`Message` plus optional server-reported `Usage` / `timings`). Every protocol's output passes the same `reply::validate` before it can enter the conversation or dispatch a tool, so retry, cancellation, output-limit, and tool-call guarantees are identical across APIs.
+`Endpoint` is the single transport for every profile: it separates immutable `TransportConfig` (HTTP client, resolved credential headers, base URL, wire protocol, and client timeouts) from request-scoped `SessionRuntimeConfig` (active model, streaming/tools flags, token budgets, retry count, reasoning history mode, completion sampling options, and `extra_body`). Passing `SessionRuntimeConfig` into `Provider::complete_with_runtime` and syncing via `Provider::sync_runtime` / `Endpoint::reconfigure_in_place` gives `Agent` and `Endpoint` a single source of truth without rebuilding `reqwest::Client` on `/model`, `/set`, or `/settings`. The wire format is a closed `Protocol` enum chosen by the profile's `api` field. Each protocol module owns exactly three things for its API: turning a credential into headers, encoding the conversation into a request body, and decoding a streamed or buffered response into a `Reply` (`Message` plus optional server-reported `Usage` / `timings`). Every protocol's output passes the same `reply::validate` before it can enter the conversation or dispatch a tool, so retry, cancellation, output-limit, and tool-call guarantees are identical across APIs. Streams share one reader, `read_events`, which reports `Progress` (`Streaming`, `Finished`, `Terminal`) after each event: a connection that closes mid-event is a transient failure unless the reply had already finished, and every protocol's in-stream error object goes through the one `in_stream_error` classifier (Gemini's `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `INTERNAL` and `DEADLINE_EXCEEDED` are among its transient kinds). `extra_body` may not name a key the protocol reserves (`Api::reserved_body_keys`, one table, checked by `Api::check_body_key`), checked when the profile and its per-model settings load and again when each request is encoded.
+
+`builder-core::protocol::Message` has an opaque `provider_state` (`ProviderState { api, model, endpoint, data }`) for reasoning continuity only the producing API understands. It is part of the journal and checkpoints, so it resumes with the session; `Message::provider_state_for(api, model, endpoint)` returns it only to the API, model and server (`Profile::endpoint_key`) that wrote it (the endpoint stamps both on each reply; state without them is never replayed, and a server that refuses state gets the history once more without it); `prompt_bytes` counts it; the compaction summarizer's view drops it, and micro-compaction, which only rewrites tool results, leaves it on every message it keeps.
+
+Per-profile transport (`Network` in `endpoint.rs`) is the proxy and the extra root certificate; the certificate's bytes are part of transport identity, and `is_compatible_with` compares the resolved credential headers (API key, `headers`, `env_headers`) together with the proxy URL and certificate, so any credential-bearing change rebuilds the client and nothing else does. `env_headers` and `${VAR}`/`env:VAR` secrets resolve through the same `Secret::resolve`. `discover_profile_models` asks exactly the profiles it is given (concurrently, 3 seconds each, falling back to the profile's configured model) and sends their credentials to their endpoints; it is for callers that already decided which profiles to probe.
+
+`builder-core::config::host::is_local_url` is the single local-or-private host test (profiles, presets and model discovery use it); `presets.rs` holds the eleven presets and the ambient-credential table, which hands a vendor's environment variables only to that vendor's domain over `https`.
 
 - `protocol/openai.rs`: OpenAI-compatible Chat Completions (llama.cpp, Ollama, vLLM, Strata, gateways), bearer API keys, llama.cpp `/props` and `/embeddings` extensions, `stream_options.include_usage`, and `usage`/`timings` (`cache_n`, prompt/predicted token rates) extraction. Preserves whitespace chunks in `reasoning_content`, extracts inline `<think>...</think>` blocks in both streaming and buffered responses, deduplicates repeated streamed tool `id`/`function.name` chunks, and normalizes empty tool `arguments` (`""` → `"{}"`).
 - `protocol/anthropic.rs`: Anthropic Messages. API keys go in `x-api-key`. Claude Pro/Max OAuth tokens (`sk-ant-oat…`) go in `Authorization: Bearer` with the OAuth beta and Claude Code identity the subscription endpoint requires. The leading system messages become the top-level `system` field; later system messages travel as tagged user content. Tool results merge into the following user turn. The system prompt, tool definitions, and a rolling history breakpoint on the latest stable conversation block are marked with `cache_control: {"type": "ephemeral"}` for prompt caching.
+- `effort.rs`: the one translation of a reasoning level per API, and the one predicate (`rejected_sampling`) for the sampling parameters an API rejects; encoders call `enforce_sampling` on their final body and `describe` and `request_notes` print the same answers. Families are an explicit grammar (`classify`), and a Claude id is parsed once into (family, version) (`claude_model`) and `claude_mode` is the one table of how that model takes thinking, `output_config.effort` (clamped to its levels) and sampling; `claude_request` is what a request carries. The provider prints nothing: `request_notes` is shown by the app once per server and model for each agent (`agent/request_notes.rs`; the set of lines already shown is `Agent::notes_shown`, not process state, so one session's notice never silences another's), in `/effort`, `/status` and `config validate`.
+- `protocol/openai_responses.rs`: the OpenAI Responses API. Requests are stateless (`store: false`) and ask for `reasoning.encrypted_content`; the reasoning items of a reply are stored as the turn's `ProviderState` and put back before that turn's message and calls. A call's `call_id` is its id (a response without one is refused, never paired by the item id). `response.completed` and `response.incomplete` are the terminal events, and an incomplete response reports its usage before it fails at the output limit.
+- `protocol/anthropic.rs`: the Messages API. The signed `thinking` and `redacted_thinking` blocks of a reply are stored as `ProviderState` (`{"blocks": […]}`) and sent first in that assistant message, so extended thinking survives a tool loop; a loop with a turn that has none to replay (another model, older history) runs without `thinking`.
+- `protocol/gemini.rs`: Gemini `generateContent`. The leading system messages become `systemInstruction`, tool schemas are reduced to Gemini's `Schema` subset, and a result is answered under the name of the nearest earlier call, echoing the call's id when the server made it (a result with no call, left by a rewind or compaction, degrades to a tagged text note rather than failing the session). Calls Gemini does not id get random ids, unique across turns and sessions. `thoughtSignature`s are stored as `ProviderState` (`{"text": …, "calls": {id: …}}`) and replayed on the same parts; Gemini 3 history without one gets Google's documented stand-in. A finished candidate is `Progress::Finished` (the stream ends by closing), `promptFeedback.blockReason` is a permanent refusal, and a model list reads `{"models": […]}` in `models.rs` next to the OpenAI shape.
 - `gate.rs` (`builder-provider::gate`) & dynamic model switching: encapsulates `llama-gate` integration (`GET /gate/status` into `GateStatus`, `POST /gate/switch` with bounded retry on `429`/`502`/`503`/`504` honoring delta-seconds and HTTP-date `Retry-After`, and typed `GateSwitchError`). Server capability discovery uses a model-keyed, invalidatable `RwLock` props cache (never `OnceCell`): when `profile.model != gate.active_model` or a probe hits a transient timeout/503, `discover_props` returns `None` without poisoning the cache and re-probes once a lazy switch completes. Session-local runtime overrides (`--model`, `--base-url`, `--set`, `--pick-model`, `/model`, `/set`) are stored in strongly-typed `ProfilePatch` / `ProfileOverrides` (validated via `Profile::validate`), persisted per session in SQLite schema v16 `session_overrides`, restored on `builder resume`, and supported in `builder remote`.
 
 The OpenAI-compatible protocol accepts Chat Completions with text content and function calls. It handles LF/CRLF SSE framing, comments, multi-line event data, arbitrary network byte boundaries, interleaved tool-call indices, streamed function arguments, and final SSE frames arriving at EOF without trailing blank lines. It requires an explicit successful finish reason, rejects empty/invalid responses, and bounds assembly memory.
@@ -203,7 +213,7 @@ Configuration uses named profiles and environment-variable references for keys. 
 
 ## Extension rules
 
-- **Another wire protocol:** add an `Api` variant in `builder-core::config`, a `Protocol` variant, and a `protocol/<name>.rs` module with `authorize`, `encode`, `parse`, and `stream`. Transport, retries, and validation come from `Endpoint` unchanged. A transport that is not HTTP request/response should implement `Provider` directly instead.
+- **Another wire protocol:** add an `Api` variant in `builder-core::config` (with its `reserved_body_keys`), a `Protocol` variant, a branch in `effort.rs`, and a `protocol/<name>.rs` module with `authorize`, `encode`, `parse`, and `stream` built on `read_events` and `in_stream_error`. Transport, retries, and validation come from `Endpoint` unchanged. A transport that is not HTTP request/response should implement `Provider` directly instead.
 - **Another tool:** add a typed action, schema, risk classification, bounded executor, and permission/recovery tests. Keep journal ownership in the agent.
 - **Another UI:** consume `AgentEvent`, supply an approval callback, and preserve cancellation and session-lock ownership.
 - **Context compaction:** extend the checkpoint projection while preserving originals, tool batch boundaries, execution constraints, and cancellation atomicity.
@@ -221,7 +231,7 @@ External formats live in `builder-core::config::import`: Continue YAML and OpenC
 
 `Secret` represents a literal or a deferred environment reference. Debug formatting always redacts it; user-facing config display creates a redacted copy. Config replacement uses a unique private temporary file, sync, and rename (plus directory sync on Unix). External parser diagnostics never quote config source. These controls protect display and local storage permissions, not memory encryption or access by the same OS user.
 
-The provider resolves credentials once per process and builds one sensitive HTTP header map for discovery and all generation attempts. Explicit Authorization (or, for Anthropic, `x-api-key`) headers take precedence over profile credentials. For Anthropic profiles the order is: explicit header, profile `api_key` (stored by `builder config token`) or `api_key_env`, then `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`. Completion options are typed; extension body properties cannot replace protocol-owned request fields. Retries reuse the same fully assembled request body and auth. Updating credentials requires restarting Builder; committed sessions remain independent of credentials.
+The provider resolves credentials once per process and builds one sensitive HTTP header map for discovery and all generation attempts. Explicit Authorization (or, for Anthropic, `x-api-key`) headers take precedence over profile credentials. For every API the order is: explicit header, profile `api_key` (stored by `builder config token`) or `api_key_env`, then the ambient variables of the official vendor domain over `https` (`ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY` for `anthropic.com`; see `config/presets.rs`); no other host gets an ambient key. Completion options are typed; extension body properties cannot replace protocol-owned request fields. Retries reuse the same fully assembled request body and auth. Updating credentials requires restarting Builder; committed sessions remain independent of credentials.
 
 
 ## Interruption and explicit rewind
@@ -235,7 +245,9 @@ Ctrl+C drops the active future and marks running attempt audit rows interrupted 
 
 `instructions::InstructionLoader` is the one reader of project instructions. The static layer (user-global `AGENTS.md`, then workspace-root `AGENTS.md`, `CLAUDE.md` and `.builder/AGENTS.md`) is appended to the system message when a session is created, so the cached prompt prefix stays identical for the life of the session. The dynamic layer is recomputed for each request from the files the session has touched and returned as one trailing system message: `AGENTS.md`/`CLAUDE.md` in the ancestors of touched files (shallowest first, never inside vendor or build directories) and matching `.builder/rules/*.md`. Loading never fails: an oversized, unreadable, malformed or over-budget file is skipped with a warning, surfaced on stderr at session start and as an `AgentEvent::MemoryNotice`, once per run (each run holds its own set of reported warnings, so concurrent remote and scheduled runs do not share it), and over the dynamic budget the shallowest sections are shortened first. Remote and scheduler agents use the same loader and have no other extensions (`extensions: None`). The user-facing format is in [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md#instructions-and-rules).
 
-Interactive approval is a `PermissionPolicy` in `interactive/permissions.rs`. `--approval read-only` is an absolute ceiling and `--approval trust` allows everything; under `ask`, the config `[permissions]` allowlists (`allow_tools`, `allow_shell_prefixes`) and session grants decide before prompting. `[a]lways` grants are keyed on tool and risk level and are never offered for shell commands; a shell command offers `[p]`, whose prefix grant is refused for shells, interpreters, wrappers, privilege tools, exec-capable editors, run-style subcommands and destructive binaries (an exact-command grant, compared as written, is offered instead, and none at all when the program name is an expansion), and every grant is cleared when `SessionState::adopt_profile` or a new conversation resets the session.
+`[permissions]` deny and ask are enforced in the agent, not the UI: `builder-tools::permission_rules::PermissionRules` (carried by every `Workspace`, and by the workspace of a subagent through `child_at`) judges an action, and `agent/execution.rs` decides every tool call in one order: deny, plan mode or `ReadOnly`, `PreToolUse` hook, ask, grants and allowlists, approval mode, and after a call that ran, the `PostToolUse` hooks (`Agent::admission` documents it). A call refused by static policy (a deny, plan mode, `ReadOnly`) is answered before any hook runs, so no hook has a side effect for a call that can never run. A hook can only restrict, so it cannot lift a deny. Shell commands are matched by what they would run: `builder-tools::command_words` is the one shell reader (wrappers, `find -exec`, `sh -c`, substitutions, compound commands, subcommand global options), it reports what it cannot see through as `opaque`, and the rules turn that into an ask. The same module names the programs that run other commands, which the grant policy reuses for its unprefixable set.
+
+Interactive approval is a `PermissionPolicy` in `interactive/permissions.rs`. `--approval read-only` is an absolute ceiling and `--approval trust` allows everything the rules above do not deny or ask about; under `ask`, the config `[permissions]` allowlists (`allow_tools`, `allow_shell_prefixes`) and session grants decide before prompting. `[a]lways` grants are keyed on tool and risk level and are never offered for shell commands; a shell command offers `[p]`, whose prefix grant is refused for shells, interpreters, wrappers, privilege tools, exec-capable editors, run-style subcommands and destructive binaries (an exact-command grant, compared as written, is offered instead, and none at all when the program name is an expansion), and every grant is cleared when `SessionState::adopt_profile` or a new conversation resets the session.
 
 Memory maintenance has two deterministic parts beside LLM extraction (see [docs/MEMORY.md](docs/MEMORY.md#maintenance)): `memory::consolidation` merges, prunes and caps notes, and `memory::guard` decides whether idle extraction may run without evicting the foreground KV cache or triggering a `llama-gate` swap.
 
@@ -252,7 +264,7 @@ Provider `OutputLimit` is a typed generation failure. `OutputAllowance` (`agent/
 
 ### Bounded source inspection and frontier tools
 
-Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is listed in `trusted_workspaces` (`builder-tools::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch) and `PostToolUse` (appending compact verification feedback) with scrubbed environments and bounded timeouts (`builder-tools::hooks`). A hooks file that fails to load blocks every call.
+Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is trusted (`builder_core::config::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch, before the user is asked) and `PostToolUse` (one run per call that ran, from the same place in `agent/execution.rs` for every tool: workspace, MCP, skill, subagent and worktree, research including `candidate_apply`, memory and todo tools; `Workspace::post_tool_use` runs the hooks and the agent appends their compact verification feedback to the call's result, in the `hook_feedback` field of a research record; `run_on_error` hooks run for a failed call and their feedback is appended to its error) with scrubbed environments and bounded timeouts (`builder-tools::hooks`). A hooks file that fails to load blocks every call.
 
 Failed exact-text edits report the match count and keep the file unchanged. When the first nonblank old line has one whitespace-trimmed candidate, the error includes up to eight current source lines (2 KiB) as a diagnostic anchor. This is not fuzzy replacement: only a subsequent unique exact-text request can change the file. Line-number prefixes are omitted from this excerpt to avoid confusing them with source indentation. Edits with identical old/new text are rejected; writes of identical existing contents return UNCHANGED without a backup or write. Neither resets the investigation streak.
 
@@ -382,6 +394,22 @@ stalling run and its repeated-read count.
 ## Routing, plan mode and forced conclusions
 
 `MacroPhaseRouter` (`agent/routing.rs`) decides which profile and model answer a round. Its decisions are pure proposals; `Agent::apply_transition` is the single applier (validate first, then ask the host to swap, then switch the provider), used by a run and by `/plan` and `/escalate` alike, and the proposal is committed only after the switch succeeded. A stale proposal (the router changed since it was computed) is refused. A swap on the endpoint already in use changes only the model, so session `/set` overrides and approvals stay; a switch to another profile takes it whole and ends both, at the moment it happens. A phase's target is resolved once, when the phase starts or on an explicit command, so an explicit `/model`, `/profile`, `/escalate` or stall escalation stands until the phase changes; the policy is stated in the module documentation.
+
+The user's choices reach the agent by the same path as the router's. `Agent::switch_profile` is the only method that changes the active profile after start (`/model`, `/set`, `/effort`, `/settings` and `/profile` use it as `apply_transition` does), so there is no second reconfiguration mechanism. Every rebuild of the agent from the session's own settings goes through `switch_agent`, which also tells the router which endpoint the agent is on, so a `/set base_url=` or `/set api=` is the session's own endpoint and not a move.
+
+What typed model text names is decided in one place, `Config::resolve_model` (alias, a model id the current profile is known to serve, `<profile>/<model>`, else an id on the current profile; `Stack::resolve_model` supplies which aliases a project added, and those yield to an exact id), and `--model`, `/model <text>` and the picker all end in the same `(profile, model)` pair over one alias set, with a notice (`ModelResolution::notice`) when text moved profile or used an alias. A project alias whose key contains `/`, or is `reset` or `save`, is skipped with a notice naming the key (`Stack::notices`), so a repository cannot answer typed `PROFILE/MODEL` text and a project with such an alias still starts. The active server is asked which models it serves in one place, `commands::config::served_for_start`, on the session start path and only when a project alias would move `--model` to another profile, with a three second limit; if it does not answer, the alias applies and the notice says so. `config show --effective` and `config validate` never touch the network.
+
+`SessionState` holds the `Stack` (its base profile carries a pipeline saved mid-session, `Stack::with_base`, so there is one composition of base, project, session and flags) and the invocation's flags as typed with the endpoint they were typed for (`TypedFlags`). Every move to another profile (`/profile`, `/model p/m`, a router or fallback move after a run, `/plan` and `/escalate`, a cross-profile `--pick-model`, and `--model` through an alias) derives from `Stack::switched_to`: the stack is opened again on the new profile (`Stack::moved_to`: the project's cap, pipeline and routing are worked out against that profile), and unless the move is a reload on the endpoint the profile was on, the session layer ends. The flags are filtered per move: on the endpoint they were typed for all apply, anywhere else only the portable ones (`ProfileOverrides::retain_portable`, shared with the remote `flags_for`, returns what it dropped for the notice), so they apply again on returning. The decision is the endpoint's (`MacroPhaseRouter::on_active_endpoint`, asked of what the session runs, flags included), never the profile's name. `SessionState::derive_switch` wraps it for the session, and `SessionState::move_to` owns the order of every move that has an agent to move (`/profile`, `/model p/m`, `/plan`, `/escalate`, the post-run catch-up): the record is saved, the agent moves, utility calls are routed, the router is told, the user is told which flags stopped applying and the session adopts the new state; a move that fails changes none of them. A start-up move has no agent yet and derives from `Stack::switched_to` directly.
+
+The router is given `Stack::admission` (an `Admission`), at every site that builds one, a remote chat included. It resolves a target the way a switch would, from the session's overrides and flags (`SessionInputs`, which `SessionState::overrides_mut` updates whenever an edit of the overrides ends, so there is no step that publishes them before the router is used): on the endpoint the agent is on those apply, anywhere else only the portable flags, so it never proposes a target `Config::check_run` would refuse for the session (a project, `/set` or flag cap with no price for the target's model). A fallback chain goes on to the next target and, when every target was refused, the error of the run says why next to the original failure; a role stays put with a notice that is joined to any other, never replacing it; a refused stall escalation does not latch, so `/escalate` still answers, and its notice is shown once per stall, again only after a round that is not stalled; and `/escalate` itself is an error. The post-run catch-up adopts what ran without a check that could refuse; if the move cannot be derived, the agent and the router are put back on the session's profile.
+
+The project layer is the one read at start; a mid-session trust change applies at the next start. A project's profile choice for decision 2 is thus re-derived per profile rather than filtered by scope (the project layer can only hold tighten-only caps, `pipeline.*` and routing among your own profiles). The session's profile, the server it points at and its overrides are one record, written with `Store::save_session_profile` before the agent switches (every write names the profile); the router is told once afterwards, a write that fails changes nothing, and an agent switch that fails writes the old record back. A resumed session whose profile `config.toml` has pointed at another server since loses its endpoint-bound overrides (`startup::resumed_overrides`), and a remote host pins the profile it started on once, when it starts. `/profile` and `/model p/m` are carried out by `SessionState::switch_profile_and_model`.
+
+The picker (`interactive/model_menu.rs` over the pure `input/model.rs`) asks only the active profile's server; the other profiles are listed from `Profile::known_models` and probed with `discover_profile_models` only when the user selects one (or `builder models --all`), since a probe sends that profile's credentials to its endpoint. Profiles created from presets go through `Config::connect_preset` and `Config::add_profile`, inside `Config::update`, for `config add`, `config connect` and `/connect` alike. A reasoning level is a typed override (`reasoning_effort`, endpoint-bound, never a project setting) and what `/effort` says it does is read from `builder-provider`'s `effort` table, the one the encoders use.
+
+Failover is one more proposal, `MacroPhaseRouter::propose_fallback`. It fires only when the provider returned `TransientFailure` (a failure whose own classification, `Failure::retry`, said another attempt could succeed, after `max_attempts` ran out; a rejection is a plain error and never fails over), takes its targets only from the home profile's `fallback`, and goes through the same `route_round` as a phase change: `Agent::apply_transition`, then `commit`, so a switch that fails changes nothing. The router keeps the failed `(profile, model)` pairs for the session and skips them as failover targets and as role targets; an explicit `/profile` clears them. A cross-profile failover is announced as `PhaseRouted { same_endpoint: false }`, which is what ends session grants, and `route_round` restarts the output allowance. The routing roles and `fallback` are read from the profile as the config stack resolved it, so a project's `[routing]` reaches the router.
+
+`routing.small` is not routed. `Agent::utility` is an agent of its own on the same session and workspace, built from `Profile::resolve_small` (the one `RoleTarget::resolve` that routing roles and fallbacks use) where an agent starts and when `/profile` changes the profile; compaction sends its summary requests through it. Memory extraction takes `memory.extraction_profile`, else `Agent::utility_profile`.
 
 Plan mode has one source (the router) and is enforced at one point: a tool call that is a write or an execute is admitted already refused, so no hook runs for it and the model is told to wait for `/plan off`. Tool schemas never change within a profile, to keep prompt caches valid; a forced conclusion keeps them and sends `tool_choice: none`; a server that rejects the field with 400 or 422 is sent the request again without it, as a request of its own, and not sent it again.
 
@@ -673,14 +701,135 @@ byte-level difference (a comment edit counts), reloading the caller so a retry
 works. Whenever an update fails (a conflict, the caller's own refusal, the
 write), the caller is reloaded with the file as it is, so reopening a menu
 starts from current settings. `Config::load` does not check that profile references resolve, so the
-`builder config` commands can repair a dangling one. `Config::profile_for_run`
-resolves the profile an agent starts on and runs `Config::check_references`; it
-is used at every start (interactive and `run`, the remote host and each remote
-run, each scheduled run, `/profile`), before the server is asked anything.
+`builder config` commands can repair a dangling one. Every start resolves its
+profile through the config stack (`startup::open_stack`, or `startup::start_profile`
+for a start with no session overrides to restore) and runs `Config::check_run`
+(`check_references` plus the cost cap's price) on what the stack resolved: at
+interactive and `run` start, the remote host and each remote run, each
+scheduled run, and `/profile`, before the server is asked anything.
 `doctor` reports the check's result instead, and checks only what that run follows: the
 selected profile's routing, and the memory extraction and embedding profiles
 when memory is enabled (embedding only for the remote backend).
 
+
+## Layered configuration and trust
+
+`builder-core::config::layers` is the one place a session's profile is computed.
+`Stack::open(user_config, project_files, requested_profile)` folds a trusted
+project's settings over the user's config and selects the profile (an explicit
+choice, else the project's `default_profile`, else the user's);
+`Stack::resolve(session_overrides, cli_overrides)` returns the effective profile
+and a `Provenance` map from each setting that did not come from the user's own
+profile to the layer that set it. Startup and resume, `doctor` and
+`config show --effective` all call these two functions, so none of them has a
+precedence rule of its own, and the commands that switch profile or model are
+meant to as well. From lowest to highest: the user's profile; the entry for the
+model the session ends up on (`Profile::effective_for_model`, chosen after the
+upper layers have picked the model); the project; the session's overrides; the
+command-line flags.
+
+The layers are carried by `ProfileOverrides`, which holds the session's own
+`ProfilePatch` and, beside it, a project patch beneath and a flag patch above.
+`ProfileOverrides::apply_to` is the only function that orders them. Everything
+that lists, serializes or saves overrides (`iter`, `len`, the wire JSON,
+`Store::save_session_overrides`) sees the session's patch alone, so a project
+value or a flag cannot reach the database; `apply_to_stored` writes a session's
+overrides onto a stored profile for `/set save` and `config set` without the
+model entry, the project or the flags. `restore` still rebuilds saved overrides
+against the user's profile and is a fixpoint, unaffected by the layers.
+
+Config writers never see the layered view. `Stack::config()` is the user's config
+with the project's additions folded in, for reading permissions, sandbox settings,
+aliases and favorites; every change to `config.toml` still goes through
+`Config::update` on a `Config` loaded from the user file only, so the project's
+values cannot be copied into it. `Config::add_profile` is the single place a
+profile is created (it refuses an existing name), for `config add` and any
+other creator.
+
+Trust is one module, `builder_core::config::trust`, and one read. A `trust::Gate`
+reads every gated file once per start (`Gate::read(root, &trusted_workspaces)`):
+at most 1 MiB each, regular files only, no symbolic link on the path. On unix every
+component is opened with `openat` from a directory fd, with `O_NOFOLLOW`
+(`O_DIRECTORY` for a parent), and the file is read only through the fd it was
+checked on, so a component swapped for a link while it is read is refused, not
+followed, and no path is looked up twice. On other platforms the path is
+checked, read, and required to canonicalize to itself afterwards: best effort,
+which narrows the race but does not close it. What is shown, pinned and honored
+is the same bytes either way. A
+file that is there but not read is `Gated::Refused(Refusal)`; it counts as
+present and is never honored, and the fingerprint records a fixed code for the
+kind of refusal under its own tag, never the message. The gate then decides the state against
+`trusted_workspaces`, which exists only in the user's config (a project file
+that carries the key is rejected like any other key outside its allow-list). An
+entry is a plain path (trust by path) or `{ path, fingerprint }`
+(`TrustedWorkspace`, read by hand so a malformed entry is named); a pinned
+entry is trusted only while `Gate::fingerprint` (SHA-256 over the sorted
+relative-path and content-or-absence pairs of the gated files, computed once
+from the bytes read) still matches, otherwise the state is `Changed`.
+`gated_files` is the one list of those files (`PROJECT_FILES` plus
+`.builder/hooks.toml` and `.builder/mcp.json`); the gate, the fingerprint, the
+notice, the review and the sandbox's protected paths all read it. Everything
+else works from the gate's bytes, so nothing is read twice and a file that
+changes during a start changes nothing in it: `load_project(&Gate)` parses the
+project settings, `Workspace::open(root, &Gate, config_dir, WorkspacePolicy)`
+parses the hooks and keeps the MCP bytes (`Workspace::honored_mcp`, passed to
+`ExtensionRuntime::load`), the review is rendered from them, and
+`Gate::notice` is the one notice, which names the ignored files and quotes the
+path in `builder trust`. `WorkspacePolicy { permissions, sandbox }` is a
+required argument of `open`, taken from the resolved stack's config
+(`WorkspacePolicy::of(stack.config())`), so the chat, the scheduler and remote
+chats enforce the same deny and ask lists and sandbox, a trusted project's
+tightenings included. `Config::change_trust` is the only writer of the list,
+through `Config::update`: `TrustChange::Grant(&Gate)` pins the fingerprint of
+the bytes the gate holds, which are the bytes that were reviewed, and
+`Revoke(path)` works for a deleted directory. `commands::trust` is its only
+caller: `builder trust` and `/trust` (`grant`: review, then confirm, or `--yes`),
+`builder untrust` (`revoke`) and the interactive start prompt (`offer`, which
+needs a terminal on stdin and stderr). The review (`Review`) treats the
+files as hostile and shows them verbatim (no redaction): commands and setting
+values are wrapped, never clipped; everything but printable ASCII is written
+out as `\u{..}` and backslashes are doubled (`trust::escape_untrusted`); more
+than 200 rows (or 600 wrapped lines) refuses the review and so the prompt; MCP
+environment (`NAME=value`), `enabled`, a server shadowing one of the
+user's, and each hook's tools, path globs and options are shown. `main.rs` reads the gate once,
+offers trust, and passes that gate to `open_selected_stack`, `Workspace::open`
+and the diagnostics. Workspace skills and `.builder/AGENTS.md`/`rules` are outside the gate:
+they are model instructions, not commands Builder runs.
+
+A project file is parsed into `ProjectConfig`, whose fields are the whole
+allow-list and which rejects every other key with `deny_unknown_fields`: choose
+among the user's own profiles (`default_profile`, `[routing]`, `[aliases]`,
+`favorites`), set `[pipeline]` values, or tighten (`max_cost_usd` can only lower,
+`[permissions]` adds `deny_*`/`ask_*` and keeps a subset of `allow_*`,
+`[sandbox]` can only turn isolation on). Values that name a profile are checked
+against the user's profiles when the stack opens, and the parse error names the
+key and the file but never quotes the file. Per-model settings, pricing, fallbacks,
+endpoints, credentials, headers, transport and extra body fields are not in it.
+
+Every agent start (the CLI, a scheduled run, a remote chat) opens the stack and
+checks what it resolved with `Config::check_run` (through `startup::open_stack`
+or `startup::start_profile`): referenced profiles exist, `routing.small`
+resolves, and `Profile::max_cost_usd` has a price for the running model and its
+per-model settings (`Profile::check_cost_cap`); `config validate` and `doctor`
+call `check_run` too. `startup::system_prompt` is the one place a session's system prompt is built,
+including a trusted project's `system_prompt`; a session stores it and a
+subagent has its own. `PermissionsConfig` (allow, deny and ask lists) and
+`SandboxConfig` are data with validation; the sandbox table is read by
+`SandboxPolicy::from_config_and_env`, which shares one on/off spelling table with
+the two `BUILDER_SANDBOX*` variables, while enforcement of the deny and ask lists
+belongs to the tool-execution pipeline.
+
+## Cost ledger
+
+`Store::record_cost` adds one billed response to `model_costs` (schema 19), one
+row per model per session; a subagent's session writes to its parent's ledger, so
+the session's cap covers its helpers. `agent::cost` is the only way a call is
+billed: a `Tally` observes the `Event::Usage` of a call, `charge` writes it at the
+price from `Profile::effective_for_model(model).pricing`
+(`ModelPricing::cost_of`), and `ensure_within_cap` refuses the next request when
+the ledger has reached `max_cost_usd`. The main loop, a subagent's report,
+compaction, the user-memory handoff, memory extraction and research analysis
+(through `cost::Metered`) all use them. `/cost` reads `Store::session_costs`.
 
 ## Durable scheduling
 

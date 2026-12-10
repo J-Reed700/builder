@@ -1,11 +1,13 @@
 use crate::{
-    Action,
+    Action, Risk,
     hooks::{HookContext, HookRunner, PreToolDecision},
+    permission_rules::{PermissionRules, UserApproval, Verdict},
     redact,
     sandbox::SandboxPolicy,
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
+use builder_core::config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -64,59 +66,158 @@ pub struct Workspace {
     sandbox: SandboxPolicy,
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
-    config_trusted: bool,
+    /// The workspace's `.builder/mcp.json` as the trust gate honored it: nothing
+    /// unless the workspace is trusted.
+    mcp: Gated,
+    /// The notice for gated files an untrusted workspace has, from the gate.
+    trust_notice: Option<String>,
+    permissions: PermissionRules,
+    /// A view that only reads: [`Self::execute`] refuses every action that is
+    /// not a read, shell commands included. See [`Self::read_only`].
+    read_only: bool,
     /// Builder's user configuration directory, as resolved by the caller (see
     /// [`builder_core::config::location::directory`]). File tools refuse it
     /// and the sandbox hides it.
     config_dir: PathBuf,
 }
 
-impl Workspace {
-    /// Open an untrusted workspace against the default user configuration
-    /// directory: only user-global hooks apply, and the workspace's own
-    /// `.builder/hooks.toml` is ignored. A caller that was given `--home` has
-    /// a resolved directory and must use [`Self::open`] instead.
-    pub fn new(root: &Path) -> Result<Self> {
-        Self::open(root, &[], &builder_core::config::location::directory(None)?)
+/// What every tool call in a workspace is held to besides the workspace's own
+/// files: the `[permissions]` deny and ask lists and the `[sandbox]` in effect.
+/// [`Workspace::open`] requires one, so a caller cannot open a workspace that
+/// enforces nothing by forgetting a builder call. Take it from the resolved
+/// stack's config ([`Self::of`]), so a trusted project's tightenings are in it.
+#[derive(Debug, Clone)]
+pub struct WorkspacePolicy {
+    pub permissions: PermissionsConfig,
+    pub sandbox: SandboxConfig,
+}
+
+impl WorkspacePolicy {
+    /// No deny or ask rules, the sandbox off unless `BUILDER_SANDBOX` turns it
+    /// on. Only for a view that cannot execute ([`Workspace::read_only`]) and
+    /// for a child that overwrites it with its parent's.
+    fn none() -> Self {
+        Self {
+            permissions: PermissionsConfig::default(),
+            sandbox: SandboxConfig::default(),
+        }
     }
 
-    /// Open a workspace, honoring its `.builder/hooks.toml` only when its
-    /// canonical root is listed in `trusted_workspaces` (the user config's
-    /// list; see [`crate::trust`]). `config_dir` is Builder's user
+    /// A policy that enforces nothing, for tests. It exists only under the
+    /// `test-support` feature (and in this crate's own tests), so no
+    /// production code can run tool calls without the stack's policy.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unenforced() -> Self {
+        Self::none()
+    }
+
+    /// The policy `config` sets.
+    pub fn of(config: &Config) -> Self {
+        Self {
+            permissions: config.permissions.clone(),
+            sandbox: config.sandbox.clone(),
+        }
+    }
+}
+
+impl Workspace {
+    /// A view of `root` that can only read: [`Self::execute`] refuses every
+    /// mutating action and every shell command, so nothing that holds one can
+    /// change the workspace or run a command through it. It honors none of the
+    /// workspace's own `.builder` configuration and loads the user's own hooks
+    /// from the default configuration directory. For what only reads and
+    /// indexes (the memory commands and worker, folder resolution); anything
+    /// that runs tool calls opens with [`Self::open`] and the stack's policy.
+    pub fn read_only(root: &Path) -> Result<Self> {
+        let mut view = Self::build(
+            root,
+            &Gate::unread(root)?,
+            &builder_core::config::location::directory(None)?,
+            WorkspacePolicy::none(),
+        )?;
+        view.read_only = true;
+        Ok(view)
+    }
+
+    /// A workspace that enforces nothing, honoring none of its own `.builder`
+    /// configuration, for tests. Only available under the `test-support`
+    /// feature, so a production caller has to choose [`Self::read_only`] or
+    /// [`Self::open`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unenforced(root: &Path) -> Result<Self> {
+        Self::build(
+            root,
+            &Gate::unread(root)?,
+            &builder_core::config::location::directory(None)?,
+            WorkspacePolicy::none(),
+        )
+    }
+
+    /// Open a workspace. `gate` holds the workspace's gated files as read once
+    /// at the start (see [`trust::Gate`]); its hooks and MCP servers are
+    /// honored only when it found the workspace trusted, and they are the
+    /// bytes it holds, not a second read. `config_dir` is Builder's user
     /// configuration directory as resolved once by the application: user
     /// hooks load from it, file tools refuse to touch it, and the sandbox
-    /// hides it.
-    pub fn open(root: &Path, trusted_workspaces: &[PathBuf], config_dir: &Path) -> Result<Self> {
+    /// hides it. `policy` is the `[permissions]` and `[sandbox]` config in
+    /// effect; the `BUILDER_SANDBOX*` variables still win over the sandbox.
+    pub fn open(
+        root: &Path,
+        gate: &Gate,
+        config_dir: &Path,
+        policy: WorkspacePolicy,
+    ) -> Result<Self> {
+        Self::build(root, gate, config_dir, policy)
+    }
+
+    fn build(root: &Path, gate: &Gate, config_dir: &Path, policy: WorkspacePolicy) -> Result<Self> {
         let root = root.canonicalize().context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
+        ensure!(
+            gate.root() == root,
+            "The trust gate was read for {}, not for {}",
+            gate.root().display(),
+            root.display()
+        );
         let config_dir = config_dir
             .canonicalize()
             .unwrap_or_else(|_| config_dir.to_owned());
-        let config_trusted = crate::trust::is_trusted(&root, trusted_workspaces);
-        let hooks = HookRunner::load_for_workspace(&root, config_trusted, &config_dir);
+        let hooks = HookRunner::load_for_workspace(gate.honored(trust::HOOKS_FILE), &config_dir);
         Ok(Self {
-            root,
             observed: Arc::new(Mutex::new(HashMap::new())),
             recent_mutations: Arc::new(Mutex::new(Vec::new())),
             protected_backups: Arc::new(Mutex::new(HashSet::new())),
             backup_policy: BackupRetentionPolicy::default(),
-            sandbox: SandboxPolicy::from_env().with_config_dir(config_dir.clone()),
+            sandbox: SandboxPolicy::from_config_and_env(&policy.sandbox)
+                .with_config_dir(config_dir.clone()),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
-            config_trusted,
+            mcp: gate.honored(trust::MCP_FILE).clone(),
+            trust_notice: gate.notice(),
+            permissions: PermissionRules::new(&policy.permissions),
+            read_only: false,
             config_dir,
+            root,
         })
     }
 
     /// A workspace rooted at `root` (a worktree or scratch copy) that runs
-    /// under this workspace's rules: the same hooks, sandbox policy and user
-    /// configuration directory. Its observed-file and undo state is its own,
+    /// under this workspace's rules: the same hooks, permission rules, sandbox
+    /// policy and user configuration directory. Its observed-file and undo state is its own,
     /// and its own `.builder` configuration is never honored, so only what
     /// this workspace already enforces applies.
     pub fn child_at(&self, root: &Path) -> Result<Self> {
-        Ok(Self::open(root, &[], &self.config_dir)?
-            .with_hooks(self.hooks.clone())
-            .with_sandbox(self.sandbox.clone()))
+        let mut child = Self::build(
+            root,
+            &Gate::unread(root)?,
+            &self.config_dir,
+            WorkspacePolicy::none(),
+        )?
+        .with_hooks(self.hooks.clone())
+        .with_permission_rules(self.permissions.clone())
+        .with_sandbox(self.sandbox.clone());
+        child.read_only = self.read_only;
+        Ok(child)
     }
 
     /// Builder's user configuration directory.
@@ -124,20 +225,18 @@ impl Workspace {
         &self.config_dir
     }
 
-    /// Whether this workspace's executable `.builder` configuration (hooks and
-    /// MCP servers) may be honored.
-    pub fn config_trusted(&self) -> bool {
-        self.config_trusted
+    /// The workspace's `.builder/mcp.json` as the trust gate read and honored
+    /// it, for [`crate::mcp::McpManager::from_paths`]: absent unless trusted.
+    pub fn honored_mcp(&self) -> &Gated {
+        &self.mcp
     }
 
     /// Startup notices for the user: ignored untrusted configuration, and a
     /// hooks file that failed to load (which blocks every tool call).
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
-        if !self.config_trusted
-            && let Some(notice) = crate::trust::untrusted_notice(&self.root)
-        {
-            notices.push(notice);
+        if let Some(notice) = &self.trust_notice {
+            notices.push(notice.clone());
         }
         if let Some(error) = self.hooks.load_error() {
             notices.push(format!(
@@ -357,6 +456,18 @@ impl Workspace {
         &self.hooks
     }
 
+    /// Enforce rules that were already built, as for a workspace that runs
+    /// under another's.
+    pub fn with_permission_rules(mut self, rules: PermissionRules) -> Self {
+        self.permissions = rules;
+        self
+    }
+
+    /// The deny and ask rules every tool call in this workspace answers to.
+    pub fn permissions(&self) -> &PermissionRules {
+        &self.permissions
+    }
+
     /// Access the workspace's bounded background shell manager.
     pub fn bg_shells(&self) -> &BgShellManager {
         &self.bg_shells
@@ -388,8 +499,12 @@ impl Workspace {
         );
         let rel = resolved.strip_prefix(&self.root)?;
         ensure!(
-            !rel.components()
-                .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".builder"))),
+            !rel.components().any(|c| {
+                c.as_os_str().to_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".builder")
+                })
+            }) && !builder_core::config::trust::is_gated_path(rel)
+                && !builder_core::config::trust::is_protected_git_path(rel),
             "Builder metadata and .git internals are protected"
         );
         ensure!(
@@ -923,9 +1038,16 @@ impl Workspace {
         Ok(truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT))
     }
 
-    /// Side-effect-free inspection. Synchronous and self-contained, so
-    /// several may run at once on blocking threads.
+    /// Side-effect-free inspection, judged against the `[permissions]` rules
+    /// like every other entry to the workspace. Synchronous and
+    /// self-contained, so several may run at once on blocking threads.
     pub fn inspect(&self, action: &Action) -> Result<String> {
+        self.enforce(action, None)?;
+        self.inspect_enforced(action)
+    }
+
+    /// [`Self::inspect`] for an action [`Self::enforce`] has already judged.
+    fn inspect_enforced(&self, action: &Action) -> Result<String> {
         let output = match action {
             Action::ListFiles { glob } => {
                 let files = self.files(glob.as_deref())?;
@@ -964,9 +1086,12 @@ impl Workspace {
     }
 
     /// Run the `PreToolUse` hooks for `action`, failing with the blocking
-    /// hook's reason. This is the single gate every tool call passes before it
-    /// runs, whatever the tool: the application calls it once per call at
-    /// dispatch, and [`Self::execute`] calls it for direct callers.
+    /// hook's reason. This is the single hook gate every tool call passes
+    /// before it runs, whatever the tool: the application calls it once per
+    /// call at dispatch, and [`Self::execute`] calls it for direct callers. It
+    /// does not judge the `[permissions]` rules, because the application asks
+    /// the user about an ask after the hooks: a shell command meets them where
+    /// it runs ([`Self::execute_gated`]).
     pub async fn gate(&self, action: &Action) -> Result<()> {
         if self.hooks.is_empty() {
             return Ok(());
@@ -980,45 +1105,97 @@ impl Workspace {
         Ok(())
     }
 
-    /// Gate `action`, then run it with its `PostToolUse` feedback.
+    /// Enforce the `[permissions]` rules on `action`, gate it, then run it. An
+    /// action that is denied, or that needs asking about, is refused: a direct
+    /// caller has nobody to ask. No `PostToolUse` hook runs here; the
+    /// application runs them once per call ([`Self::post_tool_use`]).
     pub async fn execute(&self, action: &Action) -> Result<String> {
+        self.enforce(action, None)?;
         self.gate(action).await?;
-        self.execute_gated(action).await
+        self.run_gated(action).await
     }
 
-    /// Run an action that already passed [`Self::gate`], appending
-    /// `PostToolUse` hook feedback to its output.
+    /// Run an action that already passed [`Self::gate`].
+    ///
+    /// The `[permissions]` rules are judged here, at the one place every
+    /// action passes on its way to running, so no caller can skip them: not the
+    /// agent, not `research` (verify, candidate_test and candidate_apply run
+    /// their commands and edits through here), not a worktree child. A deny
+    /// refuses the action. So does an ask, because this caller has not been
+    /// answered by anyone; a caller that asked the user and was told yes uses
+    /// [`Self::execute_approved`].
     pub async fn execute_gated(&self, action: &Action) -> Result<String> {
-        let result = self.execute_inner(action).await.map_err(redact_error);
+        self.enforce(action, None)?;
+        self.run_gated(action).await
+    }
+
+    /// [`Self::execute_gated`] for a call the user was asked about and
+    /// approved ([`UserApproval`]). A deny still refuses it.
+    pub async fn execute_approved(
+        &self,
+        action: &Action,
+        approval: UserApproval,
+    ) -> Result<String> {
+        self.enforce(action, Some(&approval))?;
+        self.run_gated(action).await
+    }
+
+    /// Judge `action` against `[permissions]`: the tool rules for every action
+    /// and the command rules for a shell command. Reading is never put to the
+    /// user, so an ask about a read is not one (`config validate` warns about
+    /// such an entry), though a deny refuses it.
+    fn enforce(&self, action: &Action, approval: Option<&UserApproval>) -> Result<()> {
+        if self.read_only && action.risk() != Risk::Read {
+            bail!(
+                "This workspace view is read-only; {} was not run",
+                action.tool_name()
+            );
+        }
+        match self.permissions.verdict(action) {
+            Verdict::Pass => Ok(()),
+            Verdict::Ask(_) if approval.is_some() || action.risk() == Risk::Read => Ok(()),
+            Verdict::Ask(reason) => bail!(
+                "NEEDS APPROVAL: {reason}. It is running where nobody can be asked, so it was not run. Do not retry it or work around it; choose a different action or ask the user."
+            ),
+            Verdict::Deny(reason) => bail!(
+                "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it."
+            ),
+        }
+    }
+
+    async fn run_gated(&self, action: &Action) -> Result<String> {
+        self.execute_inner(action).await.map_err(redact_error)
+    }
+
+    /// Run the `PostToolUse` hooks for a call that ran, and return the feedback
+    /// to append to its result, if any hook spoke. `succeeded` says whether the
+    /// call worked: a hook without `run_on_error` is skipped when it did not. This is the
+    /// other half of [`Self::gate`]: the application calls it once per call,
+    /// whatever the tool, so no tool family is left without it.
+    pub async fn post_tool_use(
+        &self,
+        action: &Action,
+        succeeded: bool,
+        output: &str,
+    ) -> Option<String> {
         if self.hooks.is_empty() {
-            return result;
+            return None;
         }
         let ctx = self.hook_context(action);
-        match result {
-            Ok(output) => {
-                let post = self
-                    .hooks
-                    .run_post_tool_use(&self.root, &ctx, true, &output)
-                    .await;
-                let Some(feedback) = HookRunner::format_post_feedback(&post) else {
-                    return Ok(output);
-                };
-                // The output is already within MAX_OUTPUT; shorten it to make
-                // room, so the feedback the model must act on is never cut.
-                let feedback = truncate(feedback, MAX_OUTPUT / 2);
-                let room = MAX_OUTPUT.saturating_sub(feedback.len() + 2);
-                Ok(format!("{}\n\n{feedback}", truncate(output, room)))
-            }
-            Err(error) => {
-                // Run `run_on_error` hooks if configured, preserving the
-                // typed error (e.g. `ShellFailure`) untouched.
-                let _ = self
-                    .hooks
-                    .run_post_tool_use(&self.root, &ctx, false, &format!("{error:#}"))
-                    .await;
-                Err(error)
-            }
-        }
+        let post = self
+            .hooks
+            .run_post_tool_use(&self.root, &ctx, succeeded, output)
+            .await;
+        HookRunner::format_post_feedback(&post)
+    }
+
+    /// `output` followed by the `feedback` of [`Self::post_tool_use`]. The
+    /// output is shortened to make room, so the feedback the model must act on
+    /// is never cut and the whole stays within the output limit.
+    pub fn with_post_feedback(output: String, feedback: &str) -> String {
+        let feedback = truncate(feedback.to_owned(), MAX_OUTPUT / 2);
+        let room = MAX_OUTPUT.saturating_sub(feedback.len() + 2);
+        format!("{}\n\n{feedback}", truncate(output, room))
     }
 
     /// Hook metadata for `action`, with its target path in the normalized
@@ -1063,7 +1240,7 @@ impl Workspace {
     async fn execute_inner(&self, action: &Action) -> Result<String> {
         let output = match action {
             Action::ListFiles { .. } | Action::ReadFile { .. } | Action::Search { .. } => {
-                return self.inspect(action);
+                return self.inspect_enforced(action);
             }
             Action::Subagent { .. } => bail!("Subagents require the application runtime"),
             Action::Research { .. }
@@ -1348,7 +1525,10 @@ mod tests {
         for i in 0..total {
             std::fs::write(temp.path().join(format!("f{i:05}.txt")), "").unwrap();
         }
-        let files = Workspace::new(temp.path()).unwrap().files(None).unwrap();
+        let files = Workspace::unenforced(temp.path())
+            .unwrap()
+            .files(None)
+            .unwrap();
         let expected: Vec<PathBuf> = (0..MAX_WALKED_FILES)
             .map(|i| PathBuf::from(format!("f{i:05}.txt")))
             .collect();

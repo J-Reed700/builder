@@ -8,7 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_core::{config::Config, store::Store};
+use builder_core::{
+    config::{Config, ProfileOverrides},
+    store::Store,
+};
 use builder_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -133,7 +136,7 @@ fn folder_name(options: &RemoteOptions, workspace: &FilePath) -> String {
 pub(super) fn chat_folder(options: &RemoteOptions, folder: Option<&str>) -> Result<PathBuf> {
     let folder = folder.unwrap_or("").trim();
     ensure!(folder.len() <= 4096, "Folder path is too long");
-    let root = Workspace::new(&options.workspace)?;
+    let root = Workspace::read_only(&options.workspace)?;
     let resolved = root.resolve(folder)?;
     ensure!(
         resolved.is_dir(),
@@ -189,6 +192,8 @@ async fn chat_info(State(shared): State<Arc<Shared>>, Path(id): Path<String>) ->
 async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
     read(shared, move |_store, options| {
         let config = Config::load(&options.config_home)?;
+        // One read of the workspace's gated files for the whole listing.
+        let gate = builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces);
         let profiles: Vec<_> = config
             .profiles
             .iter()
@@ -196,9 +201,17 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
                 p.supports_chat() && options.profile.as_ref().is_none_or(|fixed| fixed == *name)
             })
             .map(|(name, p)| {
-                let model = options
-                    .effective_profile(&config, name, p)
-                    .map(|effective| effective.model)
+                let model = gate
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+                    .and_then(|gate| crate::startup::open_stack(&config, gate, Some(name)))
+                    .and_then(|(stack, _)| {
+                        stack.resolve(
+                            ProfileOverrides::default(),
+                            &options.flags_for(&config, name)?,
+                        )
+                    })
+                    .map(|resolved| resolved.profile.model)
                     .unwrap_or_else(|_| p.model.clone());
                 json!({"name": name, "model": model})
             })

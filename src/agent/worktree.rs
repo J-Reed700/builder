@@ -852,7 +852,9 @@ fn short_sha(sha: &str) -> &str {
 
 fn is_internal_builder_artifact(path: &str) -> bool {
     let normalized = path.trim_start_matches("./");
-    normalized == ".builder" || normalized.starts_with(".builder/")
+    normalized == ".builder"
+        || normalized.starts_with(".builder/")
+        || builder_core::config::trust::is_gated_path(Path::new(normalized))
 }
 
 fn validate_safe_relative_path(rel: &str) -> Result<()> {
@@ -1011,6 +1013,19 @@ fn format_untracked_file_diff(path: &str, mode: &str, bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_gated_file_is_an_internal_artifact_a_worktree_never_applies() {
+        for file in builder_core::config::trust::gated_files() {
+            assert!(super::is_internal_builder_artifact(file), "{file}");
+            assert!(super::is_internal_builder_artifact(&format!("./{file}")));
+        }
+        assert!(!super::is_internal_builder_artifact("src/.builder.toml"));
+        assert!(
+            validate_safe_relative_path(".builder.toml").is_err(),
+            "an apply of the root gated file must be refused"
+        );
+    }
+
     use super::*;
 
     fn init_git_repo() -> tempfile::TempDir {
@@ -1143,7 +1158,7 @@ mod tests {
     }
 
     fn parent_workspace(repo: &Path) -> builder_tools::Workspace {
-        builder_tools::Workspace::new(repo).unwrap()
+        builder_tools::Workspace::unenforced(repo).unwrap()
     }
 
     /// Apply, collecting the undo records in the order they were handed over.

@@ -5,7 +5,7 @@ use super::{
     catalog::{chat_folder, scoped_session},
 };
 use crate::{
-    agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, SubagentActivity},
+    agent::{Agent, AgentEvent, ApprovalMode, SubagentActivity},
     memory::MemoryRuntime,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,7 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use builder_core::{
-    config::Config,
+    config::{Config, ProfileOverrides},
     store::{SessionGuard, Store},
 };
 use builder_provider::{Activity, Endpoint, Event};
@@ -242,15 +242,6 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile) {
             ensure!(fixed == selected, "The host fixes the endpoint profile");
         }
-        let (name, base_profile) = config.profile_for_run(
-            options
-                .profile
-                .as_deref()
-                .or(request.profile.as_deref())
-                .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
-        )?;
-        let profile = options.effective_profile(&config, &name, &base_profile)?;
-        ensure!(profile.supports_chat(), "Select a chat profile");
         // A saved chat is pinned to the folder it was created in; a new chat
         // resolves its folder from the request (the host root when omitted).
         let workspace = match &existing {
@@ -265,25 +256,74 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             }
             None => chat_folder(options, request.workspace.as_deref())?,
         };
+        // Read once here; the run's workspace is opened from the same bytes.
+        let trust_gate = builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?;
+        let (stack, _) = crate::startup::open_stack(
+            &config,
+            &trust_gate,
+            options
+                .profile
+                .as_deref()
+                .or(request.profile.as_deref())
+                .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
+        )?;
+        let name = stack.name().to_owned();
+        let resolved = stack.resolve(
+            ProfileOverrides::default(),
+            &options.flags_for(&config, &name)?,
+        )?;
+        stack.config().check_run(stack.name(), &resolved.profile)?;
+        // The router proposes only moves the session could start on, as every
+        // other run does (the user's config, with the flags this chat has).
+        let admission = stack.admission(
+            config.clone(),
+            builder_core::config::SessionInputs::fixed(
+                &ProfileOverrides::default(),
+                &options.flags_for(&config, &name)?,
+            ),
+        );
+        let profile = resolved.profile;
+        ensure!(profile.supports_chat(), "Select a chat profile");
+        let small = profile.resolve_small(&name, &config.profiles)?;
+        // The project's tightenings are part of the config this run reads.
+        let config = stack.config().clone();
         let session = if let Some(session) = existing {
             session.id
         } else {
             let RunAction::Message { prompt } = &request.operation else {
                 anyhow::bail!("Retry requires a saved session");
             };
-            let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.display());
-            crate::instructions::InstructionLoader::new(&workspace, Some(&options.config_home))
-                .append_static_instructions(&mut system);
+            let system =
+                crate::startup::system_prompt(&stack, &workspace, &options.config_home, None);
             store.create(prompt, &name, &workspace, &system)?
         };
         let guard = store.lock(&session)?;
         Ok((
-            store, guard, config, profile, session, request, workspace, permit, gate,
+            store,
+            guard,
+            config,
+            (name, profile, small, admission),
+            session,
+            request,
+            workspace,
+            trust_gate,
+            permit,
+            gate,
         ))
     })
     .await;
-    let (store, guard, config, profile, session, request, workspace, permit, gate) = match prepared
-    {
+    let (
+        store,
+        guard,
+        config,
+        (name, profile, small, admission),
+        session,
+        request,
+        workspace,
+        trust_gate,
+        permit,
+        gate,
+    ) = match prepared {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(error)) => return failure(error),
         Err(_) => {
@@ -350,9 +390,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             store,
                             guard,
                             config,
+                            profile_name: name,
                             profile,
+                            small,
+                            admission,
                             request,
                             workspace,
+                            trust_gate,
                             approval,
                         },
                         receiver,
@@ -425,9 +469,16 @@ struct RunInput {
     /// Held for the whole run and released before its terminal phase is published.
     guard: SessionGuard,
     config: Config,
+    profile_name: String,
     profile: builder_core::config::Profile,
+    /// Where the agent's utility calls go (`routing.small`).
+    small: Option<builder_core::config::Profile>,
+    /// What the router may move the run to ([`builder_core::config::Stack::admission`]).
+    admission: builder_core::config::Admission,
     request: RunRequest,
     workspace: PathBuf,
+    /// The workspace's gated files as read when the run was prepared.
+    trust_gate: builder_core::config::Gate,
     approval: ApprovalMode,
 }
 
@@ -442,29 +493,46 @@ async fn drive(
         mut store,
         guard,
         config,
+        profile_name,
         profile,
+        small,
+        admission,
         request,
         workspace,
+        trust_gate,
         approval,
     } = input;
     let session = run.snapshot.lock().unwrap().session.clone().unwrap();
     if profile.tools && profile.pipeline.todos {
         run.snapshot.lock().unwrap().todos = store.todos(&session)?;
     }
-    let agent = Agent {
-        memory: MemoryRuntime::from_config(&config)?,
-        extensions: None,
-        provider: Endpoint::new(profile.clone())?,
-        max_rounds: shared.options.max_rounds,
+    let mut agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
-        workspace: Workspace::open(
+        Workspace::open(
             &workspace,
-            &config.trusted_workspaces,
+            &trust_gate,
             &shared.options.config_home,
+            builder_tools::WorkspacePolicy::of(&config),
         )?,
-        session: session.clone(),
+        session.clone(),
         approval,
-    };
+        shared.options.max_rounds,
+    )
+    .with_memory(MemoryRuntime::from_config(&config)?);
+    agent.route_utility_to(small)?;
+    // What this run ignored or could not load shows in its status.
+    run.snapshot
+        .lock()
+        .unwrap()
+        .notices
+        .extend(agent.workspace.notices());
+    let mut router = crate::agent::MacroPhaseRouter::new(
+        profile_name,
+        agent.profile.clone(),
+        config.profiles.clone(),
+    )
+    .with_admission(admission);
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation
@@ -477,13 +545,16 @@ async fn drive(
     let _ = started.send(Ok(()));
     let mut emit = |event| event_update(&run, event);
     let approval_cancel = cancel.clone();
-    let mut approve = |action: &Action| ask(&run, action, &approval_cancel);
+    let mut approve = |approval: &crate::agent::Approval<'_>| ask(&run, approval, &approval_cancel);
     let result = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => None,
         result = tokio::time::timeout(Duration::from_secs(3600), async {
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
-            else { agent.run(&mut store, &mut emit, &mut approve).await }
+            else {
+                let router = router.is_active().then_some(&mut router);
+                agent.run_with_options(&mut store, &mut emit, &mut approve, crate::agent::RunOptions { router }).await
+            }
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
     store.interrupt_attempts(&session)?;
@@ -526,8 +597,11 @@ async fn drive(
         }
     }
     if maintenance && let Some(memory) = &agent.memory {
-        let (extraction_profile, separate_endpoint) =
-            crate::memory::resolve_extraction_profile(&config, &agent.profile)?;
+        let (extraction_profile, separate_endpoint) = crate::memory::resolve_extraction_profile(
+            &config,
+            &agent.profile,
+            agent.utility_profile(),
+        )?;
         let extraction_profile = extraction_profile.clone();
         let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
         tokio::select! {
@@ -547,7 +621,7 @@ async fn drive(
                             &mut store,
                             &session,
                             &agent.workspace,
-                            extraction_profile.context_tokens,
+                            &extraction_profile,
                         )
                         .await;
                 } else {
@@ -815,6 +889,7 @@ mod tests {
             approval,
             max_rounds: None,
             origin: "http://127.0.0.1:7432".into(),
+            started_on: None,
         }
     }
 

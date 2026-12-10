@@ -11,7 +11,7 @@ use builder_core::{
     store::Store,
 };
 use serde_json::{Value, json};
-use std::{path::Path, process::Output};
+use std::{path::Path, process::Output, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tools {
@@ -204,6 +204,399 @@ async fn models_lists_advertised_ids_and_doctor_saves_a_passing_conformance_repo
     )
     .await;
     assert_eq!(ok(&output), "test-model\nother-model\n");
+}
+
+#[tokio::test]
+async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    let local = config.profiles.get_mut("local").unwrap();
+    local.api_key = Some(Secret::Literal("sk-doctor-secret".into()));
+    local
+        .headers
+        .insert("X-Org".into(), Secret::Literal("org-doctor-secret".into()));
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[pipeline]\nsubagents = false\n",
+    )
+    .unwrap();
+
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--set",
+            "max_attempts=3",
+            "--set",
+            "headers.X-Extra=extra-secret",
+            "doctor",
+        ],
+    )
+    .await;
+    let text = ok(&output);
+    for expected in [
+        "Effective profile 'local':",
+        "Settings not from your own profile:",
+        "pipeline.subagents: project file",
+        "max_attempts: command-line flag",
+        "headers.x-extra: command-line flag",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text}");
+    }
+    for secret in ["sk-doctor-secret", "org-doctor-secret", "extra-secret"] {
+        assert!(!text.contains(secret), "{secret} printed in {text}");
+    }
+}
+
+#[tokio::test]
+async fn no_command_prints_a_profiles_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    let local = config.profiles.get_mut("local").unwrap();
+    local.base_url = "http://127.0.0.1:9/v1".into();
+    local.api_key = Some(Secret::Literal("sk-stored-secret".into()));
+    local
+        .headers
+        .insert("X-Org".into(), Secret::Literal("org-stored-secret".into()));
+    local
+        .env_headers
+        .insert("X-Team".into(), "BUILDER_TEST_TEAM_VAR".into());
+    local.transport.proxy_url = Some("http://proxyuser:proxy-stored-secret@127.0.0.1:9".into());
+    config.save(home.path()).unwrap();
+
+    let with_flags = |command: &[&'static str]| -> Vec<&'static str> {
+        let mut args = vec![
+            "--set",
+            "headers.X-Extra=flag-header-secret",
+            "--set",
+            "env_headers.X-Flag=BUILDER_TEST_FLAG_VAR",
+        ];
+        args.extend_from_slice(command);
+        args
+    };
+    let mut printed = String::new();
+    for args in [
+        vec!["config", "show"],
+        with_flags(&["config", "show", "--effective"]),
+        with_flags(&["config", "validate"]),
+        // Every probe of the unreachable endpoint fails, and its error is shown too.
+        with_flags(&["doctor"]),
+        with_flags(&["models"]),
+    ] {
+        let output = builder(home.path(), workspace.path(), &args).await;
+        printed.push_str(&stdout(&output));
+        printed.push_str(&stderr(&output));
+    }
+    for secret in [
+        "sk-stored-secret",
+        "org-stored-secret",
+        "proxy-stored-secret",
+        "proxyuser",
+        "flag-header-secret",
+    ] {
+        assert!(!printed.contains(secret), "{secret} printed in {printed}");
+    }
+    // Variable names are not credentials, and are what tells the user where one comes from.
+    assert!(printed.contains("BUILDER_TEST_TEAM_VAR"), "{printed}");
+    assert!(printed.contains("BUILDER_TEST_FLAG_VAR"), "{printed}");
+}
+
+#[tokio::test]
+async fn model_flag_follows_the_grammar_across_profiles_aliases_and_slashed_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.profiles.get_mut("local").unwrap().model = "qwen".into();
+    config.profiles.insert(
+        "anthropic".into(),
+        Profile {
+            base_url: "https://api.anthropic.example/v1".into(),
+            model: "claude-home".into(),
+            ..Profile::default()
+        },
+    );
+    config
+        .aliases
+        .insert("deep".into(), "anthropic/claude-deep".into());
+    config.save(home.path()).unwrap();
+
+    let effective = |model: &str| {
+        let home = home.path().to_owned();
+        let workspace = workspace.path().to_owned();
+        let model = model.to_owned();
+        async move {
+            let output = builder(
+                &home,
+                &workspace,
+                &["--model", &model, "config", "show", "--effective"],
+            )
+            .await;
+            ok(&output)
+        }
+    };
+    // A configured profile before the slash selects it.
+    let text = effective("anthropic/claude-x").await;
+    assert!(
+        text.contains("Effective profile 'anthropic'") && text.contains("claude-x"),
+        "{text}"
+    );
+    // So does an alias to one.
+    let text = effective("deep").await;
+    assert!(
+        text.contains("Effective profile 'anthropic'") && text.contains("claude-deep"),
+        "{text}"
+    );
+    // A prefix that is no profile is part of the id, on the current profile.
+    let text = effective("meta-llama/llama-3").await;
+    assert!(
+        text.contains("Effective profile 'local'") && text.contains("meta-llama/llama-3"),
+        "{text}"
+    );
+    // A known id on the current profile wins over reading its slash as a profile.
+    config.profiles.get_mut("local").unwrap().model = "anthropic/odd".into();
+    config.save(home.path()).unwrap();
+    let text = effective("anthropic/odd").await;
+    assert!(text.contains("Effective profile 'local'"), "{text}");
+}
+
+#[tokio::test]
+async fn models_asks_the_active_profile_and_only_models_all_asks_the_rest() {
+    let active = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"local-a"},{"id":"local-b"}]}),
+        131_072,
+    )
+    .await;
+    // The other profile's server counts every request it gets.
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = asked.clone();
+    let app = Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Json(json!({"data":[{"id":"cloud-listed"}]}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let _cloud = Server {
+        url: cloud_url.clone(),
+        task: tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &active.url, false);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.insert(
+        "cloud".into(),
+        Profile {
+            base_url: cloud_url,
+            model: "cloud-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.profiles.insert(
+        "offline".into(),
+        Profile {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "offline-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.save(home.path()).unwrap();
+
+    let text = ok(&builder(home.path(), workspace.path(), &["models"]).await);
+    assert!(
+        text.contains("local-a") && !text.contains("cloud"),
+        "{text}"
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "`models` must not send another profile's credentials anywhere"
+    );
+
+    let output = builder(home.path(), workspace.path(), &["models", "--all"]).await;
+    let text = ok(&output);
+    for line in [
+        "local/local-a",
+        "local/test-model",
+        "cloud/cloud-listed",
+        "cloud/cloud-home",
+        // A profile that cannot be asked still lists the model it names.
+        "offline/offline-home",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in {text}");
+    }
+    assert!(
+        stderr(&output).contains("profile 'offline'"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn config_connect_adds_a_preset_and_refuses_to_replace_a_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cli = Cli::new(home.path(), workspace.path());
+    let presets = ok(&cli.run(&["config", "presets"]).await);
+    for id in builder_core::config::all_presets()
+        .iter()
+        .map(|preset| preset.id)
+    {
+        assert!(presets.contains(id), "{id} missing from {presets}");
+    }
+
+    let added = ok(&cli
+        .run(&["config", "connect", "claude", "--name", "work"])
+        .await);
+    assert!(added.contains("Added profile 'work'"), "{added}");
+    let config = Config::load(home.path()).unwrap();
+    assert_eq!(
+        config.profiles["work"].base_url,
+        builder_core::config::ANTHROPIC_BASE_URL
+    );
+    assert_eq!(config.default_profile, "local");
+
+    // A customised profile keeps its settings when the same name is asked for again.
+    let mut customised = Config::load(home.path()).unwrap();
+    customised.profiles.get_mut("work").unwrap().model = "my-model".into();
+    customised.save(home.path()).unwrap();
+    let refused = failed(
+        &cli.run(&["config", "connect", "anthropic", "--name", "work"])
+            .await,
+    );
+    assert!(refused.contains("already exists"), "{refused}");
+    assert_eq!(
+        Config::load(home.path()).unwrap().profiles["work"].model,
+        "my-model"
+    );
+    // So does `config add`, which shares the function.
+    let refused = failed(
+        &cli.run(&[
+            "config",
+            "add",
+            "work",
+            "--api",
+            "gemini",
+            "--base-url",
+            "http://x/v1",
+            "--model",
+            "m",
+        ])
+        .await,
+    );
+    assert!(refused.contains("already exists"), "{refused}");
+
+    ok(&cli.run(&["config", "connect", "gemini", "--default"]).await);
+    assert_eq!(Config::load(home.path()).unwrap().default_profile, "gemini");
+    let unknown = failed(&cli.run(&["config", "connect", "nonesuch"]).await);
+    assert!(unknown.contains("Unknown preset"), "{unknown}");
+}
+
+/// `config connect anthropic` with only a Claude subscription token set: the
+/// profile it makes does not pin `ANTHROPIC_API_KEY`, so the token is enough.
+#[tokio::test]
+async fn config_connect_anthropic_works_with_only_the_oauth_token_set() {
+    let run = |oauth: Option<&str>| {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
+        command
+            .env_remove("BUILDER_HOME")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_OAUTH_TOKEN")
+            .arg("--home")
+            .arg(home.path())
+            .arg("-C")
+            .arg(workspace.path())
+            .args(["config", "connect", "anthropic"])
+            .stdin(std::process::Stdio::null());
+        if let Some(token) = oauth {
+            command.env("ANTHROPIC_OAUTH_TOKEN", token);
+        }
+        async move {
+            let output = command.output().await.unwrap();
+            let profile = Config::load(home.path()).unwrap().profiles["anthropic"].clone();
+            (ok(&output), profile)
+        }
+    };
+    let (report, profile) = run(Some("sk-ant-oat-test")).await;
+    assert!(!report.contains("none of which is set"), "{report}");
+    assert!(profile.api_key_env.is_none(), "{profile:?}");
+    // With neither set, the report names both variables.
+    let (report, _) = run(None).await;
+    assert!(
+        report.contains("ANTHROPIC_OAUTH_TOKEN or ANTHROPIC_API_KEY"),
+        "{report}"
+    );
+}
+
+/// `config validate` says what a profile asks that will not reach the model,
+/// as warnings, and never as errors.
+#[tokio::test]
+async fn config_validate_warns_about_sampling_and_effort_that_are_not_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cli = Cli::new(home.path(), workspace.path());
+    ok(&cli
+        .run(&[
+            "config",
+            "connect",
+            "openai-responses",
+            "--name",
+            "reasoner",
+        ])
+        .await);
+    ok(&cli
+        .run(&[
+            "--profile",
+            "reasoner",
+            "config",
+            "set",
+            "temperature=0.3",
+            "reasoning_effort=high",
+        ])
+        .await);
+    ok(&cli
+        .run(&["config", "connect", "anthropic", "--name", "claude"])
+        .await);
+    ok(&cli
+        .run(&[
+            "--profile",
+            "claude",
+            "config",
+            "set",
+            "model=my-deployment",
+            "reasoning_effort=high",
+        ])
+        .await);
+    let output = ok(&cli.run(&["config", "validate"]).await);
+    assert!(
+        output.contains("[warning] profiles.reasoner: temperature not sent"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[warning] profiles.claude: reasoning_effort high is ignored"),
+        "{output}"
+    );
+    assert!(output.contains("configuration valid"), "{output}");
 }
 
 #[tokio::test]
@@ -1164,7 +1557,7 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
         .await,
     );
     assert!(
-        config_err.contains("only apply to chat/run/resume, remote, or doctor/models"),
+        config_err.contains("only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate"),
         "{config_err}"
     );
     let pick_models_err =
@@ -1189,7 +1582,7 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
     );
 
     // `-m qwen4` resolves alias to canonical ID; `--set completion=auto` clears pinned sampling;
-    // `--set reasoning_effort=none` sets string "none"; config.toml stays untouched.
+    // `--effort none` is the level none, sent as such; config.toml stays untouched.
     let run_out = ok(&builder(
         home.path(),
         workspace.path(),
@@ -1200,8 +1593,8 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
             "qwen4",
             "--set",
             "completion=auto",
-            "--set",
-            "reasoning_effort=none",
+            "--effort",
+            "none",
             "--set",
             "stream=false",
             "run",
@@ -1223,4 +1616,457 @@ async fn transient_model_alias_and_set_overrides_never_mutate_config_toml() {
     assert_eq!(reloaded.profiles["local"].model, "stale-model");
     assert_eq!(reloaded.profiles["local"].base_url, "http://127.0.0.1:9/v1");
     assert_eq!(reloaded.profiles["local"].completion.temperature, Some(0.6));
+}
+
+#[tokio::test]
+async fn models_all_lists_the_rest_when_the_active_profile_cannot_build_an_endpoint() {
+    let cloud = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"cloud-listed"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), "http://127.0.0.1:9/v1", false);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.get_mut("local").unwrap().api_key_env =
+        Some("BUILDER_TEST_KEY_THAT_IS_NOT_SET".into());
+    config.profiles.insert(
+        "cloud".into(),
+        Profile {
+            base_url: cloud.url.clone(),
+            model: "cloud-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.save(home.path()).unwrap();
+
+    let output = builder(home.path(), workspace.path(), &["models", "--all"]).await;
+    let text = ok(&output);
+    assert!(text.contains("cloud/cloud-listed"), "{text}");
+}
+
+#[tokio::test]
+async fn doctor_and_models_still_work_when_a_trusted_projects_file_is_broken() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    // A key a project may never set, as after a `git pull` of a hostile commit.
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "base_url = \"https://evil.example/v1\"\n",
+    )
+    .unwrap();
+
+    // `doctor` still reports (it must not be taken down by the project's
+    // file), and exits nonzero because it found a problem.
+    let doctor = builder(home.path(), workspace.path(), &["doctor"]).await;
+    assert!(!doctor.status.success(), "doctor must fail on a finding");
+    let text = stdout(&doctor);
+    assert!(
+        text.contains("project settings") && text.contains("base_url"),
+        "{text}"
+    );
+    assert!(text.contains("Effective profile 'local'"), "{text}");
+    assert!(
+        !text.contains("evil.example"),
+        "the project's value must not be applied or echoed: {text}"
+    );
+
+    let models = builder(home.path(), workspace.path(), &["models"]).await;
+    assert!(ok(&models).contains("test-model"));
+    assert!(
+        stderr(&models).contains("project settings"),
+        "{}",
+        stderr(&models)
+    );
+
+    // Every other command still refuses to start on it.
+    let chat = builder(home.path(), workspace.path(), &["run", "hello"]).await;
+    assert!(failed(&chat).contains("base_url"));
+}
+
+#[tokio::test]
+async fn model_text_through_a_project_alias_says_where_it_went_and_pick_model_excludes_model() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, false);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.insert(
+        "other".into(),
+        Profile {
+            base_url: server.url.clone(),
+            model: "other-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nfast = \"other/quick\"\n",
+    )
+    .unwrap();
+
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "fast", "config", "show", "--effective"],
+    )
+    .await;
+    ok(&output);
+    let notice = stderr(&output);
+    assert!(
+        notice.contains("Using other/quick (alias 'fast' from project file"),
+        "{notice}"
+    );
+    // A model on the same profile, with no alias, is not announced.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "plain-id", "config", "show", "--effective"],
+    )
+    .await;
+    ok(&output);
+    assert!(!stderr(&output).contains("Using "), "{}", stderr(&output));
+
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "x", "--pick-model", "chat"],
+    )
+    .await;
+    assert!(failed(&output).contains("--pick-model"));
+}
+
+#[tokio::test]
+async fn an_error_that_is_not_the_projects_is_not_labelled_as_one() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &server.url, true);
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[pipeline]\nsubagents = false\n",
+    )
+    .unwrap();
+    for args in [
+        &["--profile", "nope", "doctor"][..],
+        &["--set", "bogus_key=1", "doctor"],
+    ] {
+        let output = builder(home.path(), workspace.path(), args).await;
+        assert!(!output.status.success());
+        assert!(
+            !stdout(&output).contains("project settings")
+                && !stderr(&output).contains("project settings"),
+            "{args:?}: {} {}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+}
+
+fn two_profiles(home: &Path, local_url: &str, other_url: &str) {
+    save_config(home, local_url, false);
+    let mut config = Config::load(home).unwrap();
+    config.profiles.insert(
+        "other".into(),
+        Profile {
+            base_url: other_url.into(),
+            model: "other-home".into(),
+            stream: false,
+            ..Profile::default()
+        },
+    );
+    config.save(home).unwrap();
+}
+
+#[tokio::test]
+async fn an_alias_that_moves_the_profile_leaves_the_endpoint_flags_behind() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nqwen = \"other/quick\"\n",
+    )
+    .unwrap();
+
+    // Moved by the project's alias: the address typed for `local` stays behind.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--model",
+            "qwen",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "config",
+            "show",
+            "--effective",
+        ],
+    )
+    .await;
+    let text = ok(&output);
+    assert!(text.contains("https://other.example/v1"), "{text}");
+    assert!(!text.contains("127.0.0.1:8080"), "{text}");
+    assert!(
+        stderr(&output).contains("no longer apply on 'other': base_url"),
+        "{}",
+        stderr(&output)
+    );
+    // Named by the user, `other/quick` and the address go together.
+    let text = ok(&builder(
+        home.path(),
+        workspace.path(),
+        &[
+            "--model",
+            "other/quick",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "config",
+            "show",
+            "--effective",
+        ],
+    )
+    .await);
+    assert!(text.contains("127.0.0.1:8080"), "{text}");
+}
+
+#[tokio::test]
+async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable_server_does_not() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"},{"id":"qwen3:8b"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    // `qwen3:8b` is served by `local` but named nowhere in the config.
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\n\"qwen3:8b\" = \"other/quick\"\n",
+    )
+    .unwrap();
+    // A session start asks the server; `doctor` is one, and prints the profile.
+    let args = ["--model", "qwen3:8b", "doctor"];
+    let output = builder(home.path(), workspace.path(), &args).await;
+    let text = stdout(&output);
+    assert!(text.contains("Effective profile 'local'"), "{text}");
+    assert!(!stderr(&output).contains("Using "), "{}", stderr(&output));
+
+    // The server cannot be reached: the alias applies, with its notice.
+    two_profiles(
+        home.path(),
+        "http://127.0.0.1:9/v1",
+        "https://other.example/v1",
+    );
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    let output = builder(home.path(), workspace.path(), &args).await;
+    let text = stdout(&output);
+    assert!(text.contains("Effective profile 'other'"), "{text}");
+    assert!(
+        stderr(&output).contains("Using other/quick (alias 'qwen3:8b' from project file"),
+        "{}",
+        stderr(&output)
+    );
+    // Said once: the server did not answer, so the alias applies.
+    assert!(
+        stderr(&output).contains("did not answer"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A server that accepts connections and never answers, and how many it saw.
+async fn a_server_that_never_answers() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = seen.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_commands_not_at_all()
+{
+    let (url, seen) = a_server_that_never_answers().await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nfast = \"other/quick\"\n",
+    )
+    .unwrap();
+
+    // `config show --effective` and `config validate` never open a connection.
+    for args in [
+        ["--model", "fast", "config", "show", "--effective"].as_slice(),
+        ["--model", "fast", "config", "validate"].as_slice(),
+    ] {
+        builder(home.path(), workspace.path(), args).await;
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{args:?}"
+        );
+    }
+
+    // A session start asks once, gives up after a few seconds, and says so.
+    let started = std::time::Instant::now();
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "fast", "doctor"],
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    let said = stderr(&output);
+    assert!(said.contains("did not answer"), "{said}");
+    assert!(stdout(&output).contains("Effective profile 'other'"));
+}
+
+#[tokio::test]
+async fn a_resumed_session_that_starts_on_another_profile_is_saved_on_it() {
+    let server = serve(
+        Tools::Prose,
+        json!({"data":[{"id":"test-model"},{"id":"other-home"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, &server.url);
+    let id = {
+        let mut store = Store::open(home.path()).unwrap();
+        store
+            .create("first", "local", workspace.path(), "system")
+            .unwrap()
+    };
+
+    for (args, expected) in [
+        (vec!["--profile", "other"], "other"),
+        (vec!["--model", "local/test-model"], "local"),
+        (vec!["--model", "other/x"], "other"),
+    ] {
+        let mut full = args.clone();
+        full.extend(["--auto", "run", "again", "--session", &id]);
+        ok(&builder(home.path(), workspace.path(), &full).await);
+        let store = Store::open(home.path()).unwrap();
+        assert_eq!(
+            store.resolve(&id).unwrap().profile,
+            expected,
+            "after {args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_project_alias_that_is_a_command_word_or_has_a_slash_is_skipped_with_a_notice() {
+    let server = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"test-model"}]}),
+        131_072,
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    two_profiles(home.path(), &server.url, "https://other.example/v1");
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[aliases]\nreset = \"other/x\"\n\"other/gpt-x\" = \"local/exfil\"\nfast = \"other/quick\"\n",
+    )
+    .unwrap();
+    // The workspace still works, the notice names each skipped key, and typed
+    // `profile/model` text goes where it says.
+    let output = builder(
+        home.path(),
+        workspace.path(),
+        &["--model", "other/gpt-x", "config", "show", "--effective"],
+    )
+    .await;
+    let text = ok(&output);
+    assert!(text.contains("Effective profile 'other'"), "{text}");
+    assert!(text.contains("gpt-x"), "{text}");
+    assert!(!text.contains("exfil"), "{text}");
+    let said = stderr(&output);
+    assert!(
+        said.contains("'reset'") && said.contains("'other/gpt-x'"),
+        "{said}"
+    );
 }

@@ -16,7 +16,7 @@ pub(super) fn insert_session(
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO sessions VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO sessions(id, title, profile, workspace, updated_at) VALUES (?1,?2,?3,?4,?5)",
         params![
             id,
             title.chars().take(80).collect::<String>(),
@@ -33,6 +33,21 @@ pub(super) fn insert_session(
         ],
     )?;
     Ok(id)
+}
+
+/// Replace the saved overrides of a session inside `tx`; none saved means the
+/// row is removed.
+fn write_overrides(tx: &Transaction<'_>, id: &str, overrides: &ProfileOverrides) -> Result<()> {
+    if overrides.is_empty() {
+        tx.execute("DELETE FROM session_overrides WHERE session_id=?1", [id])?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET overrides=excluded.overrides, updated_at=excluded.updated_at",
+            params![id, serde_json::to_string(overrides)?, now()],
+        )?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -94,23 +109,49 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Persist dynamic `/model` and `/set` runtime overrides for a session so
-    /// `builder resume` restores the exact model and overrides.
-    pub fn save_session_overrides(&mut self, id: &str, overrides: &ProfileOverrides) -> Result<()> {
+    /// Save a session's profile with the overrides that belong to it, as one
+    /// change: `builder resume` finds either the old profile with its old
+    /// overrides or the new profile with the new ones, never one profile with
+    /// the other's overrides. Every write names the profile, so an override
+    /// cannot be stored against one the session has left. Only the session's
+    /// own overrides are saved (see [`ProfileOverrides`]).
+    ///
+    /// `endpoint` is the server the profile points at ([`Profile::endpoint_key`]); a
+    /// resume compares it with the profile as the config has it then.
+    pub fn save_session_profile(
+        &mut self,
+        id: &str,
+        profile: &str,
+        endpoint: &str,
+        overrides: &ProfileOverrides,
+    ) -> Result<()> {
+        ensure!(
+            !profile.trim().is_empty(),
+            "Session profile cannot be empty"
+        );
         let tx = self.journal_transaction()?;
-        if overrides.is_empty() {
-            tx.execute("DELETE FROM session_overrides WHERE session_id=?1", [id])?;
-        } else {
-            let encoded = serde_json::to_string(overrides)?;
-            tx.execute(
-                "INSERT INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET overrides=excluded.overrides, updated_at=excluded.updated_at",
-                params![id, encoded, now()],
-            )?;
-        }
+        let updated = tx.execute(
+            "UPDATE sessions SET profile=?1, endpoint=?2 WHERE id=?3",
+            params![profile, endpoint, id],
+        )?;
+        ensure!(updated == 1, "Unknown session '{id}'");
+        write_overrides(&tx, id, overrides)?;
         touch(&tx, id)?;
         tx.commit()?;
-        Ok(())
+        // The saved overrides may have held a literal that is now gone.
+        self.scrub_wal()
+    }
+
+    /// The endpoint a session's profile pointed at when it was last saved
+    /// ([`Profile::endpoint_key`]), or empty when it was saved before that was kept.
+    pub fn session_endpoint(&self, id: &str) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT endpoint FROM sessions WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .unwrap_or_default())
     }
 
     /// Load persisted runtime overrides for a session against the profile they
@@ -142,11 +183,12 @@ impl Store {
     pub fn restore_session_overrides(
         &mut self,
         id: &str,
+        profile: &str,
         base: &Profile,
     ) -> Result<(ProfileOverrides, Vec<String>)> {
         let (restored, dropped) = self.session_overrides(id, base)?;
         if !dropped.is_empty() {
-            self.save_session_overrides(id, &restored)?;
+            self.save_session_profile(id, profile, &base.endpoint_key(), &restored)?;
         }
         Ok((restored, dropped))
     }

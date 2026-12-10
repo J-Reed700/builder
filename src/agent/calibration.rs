@@ -161,9 +161,13 @@ fn estimate(sample: UsageSample) -> u128 {
 }
 
 /// Identifies the endpoint and model that counted a prompt. A sample means
-/// nothing to another tokenizer, so a model switch starts uncalibrated.
+/// nothing to another tokenizer, so a model switch starts uncalibrated, and so
+/// does a change of `api` on the same URL and model: each API counts its own
+/// prompt (the Responses API and Gemini report their own totals, thinking
+/// included). The `api` is keyed by its config spelling, so the digest of an
+/// `openai` or `anthropic` profile is the one earlier versions stored.
 fn source(profile: &Profile) -> String {
-    let identity = serde_json::json!([profile.api, profile.base_url, profile.model]);
+    let identity = serde_json::json!([profile.api.as_str(), profile.base_url, profile.model]);
     digest(identity.to_string().as_bytes())
 }
 
@@ -238,26 +242,25 @@ impl<P: Provider> Agent<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Calibration, RequestSize};
+    use super::{Calibration, RequestSize, source};
     use crate::agent::{Agent, AgentEvent, ApprovalMode};
     use builder_core::{
-        config::Profile,
+        config::{Api, Profile},
+        memory::digest,
         store::{Store, UsageSample},
     };
     use builder_provider::Endpoint;
     use builder_tools::Workspace;
 
     fn agent_for(profile: &Profile, home: &std::path::Path, session: &str) -> Agent<Endpoint> {
-        Agent {
-            provider: Endpoint::new(profile.clone()).unwrap(),
-            memory: None,
-            extensions: None,
-            profile: profile.clone(),
-            workspace: Workspace::new(home).unwrap(),
-            session: session.to_owned(),
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-        }
+        Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
+            profile.clone(),
+            Workspace::unenforced(home).unwrap(),
+            session.to_owned(),
+            ApprovalMode::Trust,
+            None,
+        )
     }
 
     fn size(conversation: usize, overhead: usize) -> RequestSize {
@@ -485,6 +488,29 @@ mod tests {
         moved.base_url = "http://elsewhere.invalid/v1".into();
         assert_eq!(counted(&agent_for(&moved, home.path(), &first)), 100_000);
         assert_eq!(counted(&agent_for(&profile, home.path(), &other)), 100_000);
+    }
+
+    #[test]
+    fn every_api_keys_its_own_sample_and_the_old_keys_are_unchanged() {
+        let on = |api| {
+            source(&Profile {
+                api,
+                base_url: "https://api.example.com/v1".into(),
+                model: "m".into(),
+                ..Profile::default()
+            })
+        };
+        let sources: std::collections::HashSet<_> = Api::ALL.into_iter().map(on).collect();
+        assert_eq!(sources.len(), Api::ALL.len());
+        // What `[api, base_url, model]` digested to before the new APIs.
+        assert_eq!(
+            on(Api::Anthropic),
+            digest(br#"["anthropic","https://api.example.com/v1","m"]"#)
+        );
+        assert_eq!(
+            on(Api::OpenAi),
+            digest(br#"["openai","https://api.example.com/v1","m"]"#)
+        );
     }
 
     #[test]

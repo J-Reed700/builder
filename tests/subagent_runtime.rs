@@ -181,7 +181,7 @@ impl Fixture {
             .create(
                 "parent",
                 "test",
-                Workspace::new(root.path()).unwrap().root(),
+                Workspace::unenforced(root.path()).unwrap().root(),
                 SYSTEM,
             )
             .unwrap();
@@ -200,16 +200,14 @@ impl Fixture {
     }
 
     fn agent(&self, profile: Profile, provider: Router) -> Agent<Router> {
-        Agent {
-            extensions: None,
+        Agent::new(
             provider,
-            memory: None,
             profile,
-            workspace: Workspace::new(self.root.path()).unwrap(),
-            session: self.session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(6),
-        }
+            Workspace::unenforced(self.root.path()).unwrap(),
+            self.session.clone(),
+            ApprovalMode::Trust,
+            Some(6),
+        )
     }
 
     async fn run(&mut self, agent: &Agent<Router>) -> (anyhow::Result<()>, Vec<String>) {
