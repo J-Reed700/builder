@@ -226,7 +226,10 @@ impl Config {
                     report(
                         warning,
                         scope.clone(),
-                        format!("Environment variable '{var}' ({what}) is not set"),
+                        format!(
+                            "Environment variable '{}' ({what}) is not set",
+                            super::secret::display_env_name(var)
+                        ),
                     );
                 }
             }

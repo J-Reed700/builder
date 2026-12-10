@@ -165,7 +165,7 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
     let id = store.create("s", "local", home.path(), "system").unwrap();
     let mut overrides = ProfileOverrides::default();
     overrides
-        .apply_assignments(&["headers.X-Org=acme".into(), "max_attempts=2".into()])
+        .apply_assignments(&["headers.X-Org=env:PATH".into(), "max_attempts=2".into()])
         .unwrap();
     let was_on = |stack: &Stack| stack.base().endpoint_key();
     let config = config(None, false);

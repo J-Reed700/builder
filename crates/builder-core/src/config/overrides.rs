@@ -104,6 +104,9 @@ struct WireOverrides {
 
 impl Serialize for ProfileOverrides {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        // The one place session overrides leave the process: never in plain text.
+        self.ensure_storable()
+            .map_err(<S::Error as serde::ser::Error>::custom)?;
         WireOverrides {
             entries: self.patch.to_entries(),
         }
@@ -342,7 +345,7 @@ macro_rules! opt_field_spec {
 const FIELD_SPECS: &[FieldSpec] = &[
     scalar_spec!("model", Endpoint, "Model identifier or alias for requests", model, parse_required_string),
     scalar_spec!("base_url", Endpoint, "Endpoint base HTTP(S) URL", base_url, parse_required_string),
-    scalar_spec!("api", Endpoint, "Wire protocol: openai or anthropic", api, parse_api, format_api),
+    scalar_spec!("api", Endpoint, "Wire protocol: openai, openai-responses, anthropic or gemini", api, parse_api, format_api),
     scalar_spec!("stream", Host, "Stream responses via SSE (true or false)", stream, parse_bool),
     scalar_spec!("stream_usage", Endpoint, "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
     scalar_spec!("tools", Host, "Send workspace tool schemas (true or false)", tools, parse_bool),
@@ -476,7 +479,7 @@ pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         keys.extend_from_slice(&[
             (
                 "headers.<Header-Name>",
-                "Custom HTTP request header: a literal value or an environment reference such as {env:NAME} (use unset to remove)",
+                "Custom HTTP request header: a literal, or an environment reference: env:NAME or ${NAME} inside the value (/set keeps only references; use unset to remove)",
             ),
             (
                 "env_headers.<Header-Name>",
@@ -559,6 +562,14 @@ pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> 
             other => other.to_string(),
         });
     }
+    if canonical == "api_key_env" {
+        return Some(
+            profile
+                .api_key_env
+                .as_deref()
+                .map_or_else(|| "unset".into(), super::secret::display_env_name),
+        );
+    }
     find_spec(&canonical).map(|spec| (spec.describe)(profile))
 }
 
@@ -566,15 +577,20 @@ pub fn describe_profile_setting(profile: &Profile, key: &str) -> Option<String> 
 /// hidden. Never the secret itself, and the one convention
 /// [`Secret::redacted`] uses everywhere.
 fn secret_label(secret: &Secret) -> String {
-    match secret.redacted() {
-        Secret::Literal(label) => label,
-        Secret::Environment { env } => env_label(&env),
+    match secret {
+        Secret::Environment { env } => env_label(env),
+        literal => match literal.redacted() {
+            Secret::Literal(label) => label,
+            Secret::Environment { env } => env_label(&env),
+        },
     }
 }
 
-/// How a credential held in an environment variable is shown.
+/// How a credential held in an environment variable is shown: the variable's
+/// name through the one display function, which masks a name that looks like
+/// a pasted key.
 fn env_label(var: &str) -> String {
-    format!("<env:{var}>")
+    format!("<env:{}>", super::secret::display_env_name(var))
 }
 
 /// An override as `key=value` (or `key=unset`) for a status or `/set` listing.
@@ -585,11 +601,12 @@ pub fn describe_override(key: &str, action: &OverrideAction) -> String {
         OverrideAction::Unset => format!("{key}=unset"),
         OverrideAction::Set(value) => match Header::of_key(key) {
             Some((Header::Value, _)) => {
-                let secret = Secret::imported(value.clone())
-                    .unwrap_or_else(|_| Secret::Literal(value.clone()));
-                format!("{key}={}", secret_label(&secret))
+                format!("{key}={}", secret_label(&Secret::Literal(value.clone())))
             }
             Some((Header::Env, _)) => format!("{key}={}", env_label(value)),
+            None if key == "api_key_env" => {
+                format!("{key}={}", super::secret::display_env_name(value))
+            }
             None => format!("{key}={value}"),
         },
     }
@@ -730,6 +747,21 @@ impl ProfilePatch {
 }
 
 impl ProfileOverrides {
+    /// Whether the session's overrides may be written to the session store.
+    /// The store keeps them in plain text, so a header value that is a
+    /// literal (not `env:NAME` or `${NAME}`) is refused: whoever sets one
+    /// belongs in `config.toml`. Names the header, never its value. `/set`
+    /// checks this as it applies, and [`Serialize`] refuses to write what
+    /// fails it.
+    pub fn ensure_storable(&self) -> Result<()> {
+        for (name, patch) in &self.patch.headers {
+            if let FieldPatch::Set(value) = patch {
+                Secret::reference(value).with_context(|| format!("headers.{name}"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         supported_keys()
     }
@@ -965,7 +997,7 @@ impl ProfileOverrides {
                             !trimmed.bytes().any(|b| b == 127 || (b < 32 && b != b'\t')),
                             "Invalid custom header value; expected a single-line HTTP header"
                         );
-                        Secret::imported(trimmed.to_owned())?;
+                        Secret::typed(trimmed)?;
                     }
                     Header::Env => {
                         parse_env_var_name(&key, trimmed)?;
@@ -1118,6 +1150,13 @@ impl ProfileOverrides {
                         .insert(sub.to_owned(), FieldPatch::Set(parsed));
                 } else {
                     self.parse_and_apply(&format!("{canonical}={val}"))?;
+                    // Older stores may hold a literal header value; it is
+                    // dropped with a warning and never applied again.
+                    self.ensure_storable().map_err(|_| {
+                        anyhow::anyhow!(
+                            "held a literal value, kept in plain text in the session store and now removed; put it in config.toml or use env:NAME, and consider rotating it if it was a credential"
+                        )
+                    })?;
                 }
             }
         }
@@ -1152,7 +1191,7 @@ fn apply_header(
                 Header::Value => {
                     profile
                         .headers
-                        .insert(name.to_owned(), Secret::imported(value.clone())?);
+                        .insert(name.to_owned(), Secret::typed(value)?);
                 }
                 Header::Env => {
                     profile.env_headers.insert(name.to_owned(), value.clone());
@@ -1280,10 +1319,7 @@ fn is_unset_or_none(s: &str) -> bool {
 
 fn parse_env_var_name(key: &str, s: &str) -> Result<String> {
     let name = s.trim();
-    ensure!(
-        super::secret::is_valid_env_var_name(name),
-        "{key} must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*)"
-    );
+    super::secret::check_env_var_name(name).with_context(|| key.to_owned())?;
     Ok(name.to_owned())
 }
 
@@ -2032,8 +2068,8 @@ mod tests {
         "routing.reviewer=cloud/",
         "routing.small=tiny",
         "routing.escalate_on_stall=true",
-        "headers.X-Org={env:BUILDER_TEST_ORG}",
-        "headers.X-Plain=visible",
+        "headers.X-Org=env:BUILDER_TEST_ORG",
+        "headers.X-Plain=Bearer ${BUILDER_TEST_PLAIN}",
     ];
 
     #[test]
@@ -2076,10 +2112,10 @@ mod tests {
         assert_eq!(profile.headers.len(), 2);
         assert!(matches!(
             profile.headers.get("x-org"),
-            Some(Secret::Environment { env }) if env == "BUILDER_TEST_ORG"
+            Some(Secret::Literal(v)) if v == "env:BUILDER_TEST_ORG"
         ));
         assert!(
-            matches!(profile.headers.get("x-plain"), Some(Secret::Literal(v)) if v == "visible")
+            matches!(profile.headers.get("x-plain"), Some(Secret::Literal(v)) if v == "Bearer ${BUILDER_TEST_PLAIN}")
         );
 
         // Each clears again, and clearing a header removes the stored one.
@@ -2147,15 +2183,15 @@ mod tests {
     fn a_header_value_is_never_shown_as_typed() {
         let mut overrides = ProfileOverrides::default();
         let (key, action) = overrides
-            .parse_and_apply("headers.Authorization=Bearer sk-very-secret")
+            .parse_and_apply("headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}")
             .unwrap();
         assert_eq!(key, "headers.authorization");
         assert_eq!(
             describe_override(&key, &action),
-            "headers.authorization=[redacted]"
+            "headers.authorization=<env:BUILDER_TEST_TOKEN>"
         );
         let (key, action) = overrides
-            .parse_and_apply("headers.X-Org={env:BUILDER_TEST_ORG}")
+            .parse_and_apply("headers.X-Org=env:BUILDER_TEST_ORG")
             .unwrap();
         assert_eq!(
             describe_override(&key, &action),
@@ -2177,11 +2213,11 @@ mod tests {
             "headers.x-missing",
         ] {
             let shown = describe_profile_setting(&profile, key).unwrap();
-            assert!(!shown.contains("sk-very-secret"), "{key}: {shown}");
+            assert!(!shown.contains("Bearer"), "{key}: {shown}");
         }
         assert_eq!(
             describe_profile_setting(&profile, "headers.AUTHORIZATION").as_deref(),
-            Some("[redacted]")
+            Some("<env:BUILDER_TEST_TOKEN>")
         );
         assert_eq!(
             describe_profile_setting(&profile, "headers.x-missing").as_deref(),
@@ -2469,7 +2505,9 @@ mod tests {
             .insert("x-org".into(), Secret::Literal("literal".into()));
         let effective = overrides.apply_to(&base).unwrap();
         assert!(effective.headers.is_empty() && effective.env_headers.len() == 1);
-        overrides.parse_and_apply("headers.x-org=back").unwrap();
+        overrides
+            .parse_and_apply("headers.x-org=env:BACK_VAR")
+            .unwrap();
         assert!(!overrides.iter().any(|(key, _)| key == "env_headers.x-org"));
         let effective = overrides.apply_to(&sample_profile()).unwrap();
         assert!(effective.env_headers.is_empty() && effective.headers.len() == 1);
@@ -2492,5 +2530,84 @@ mod tests {
         assert!(dropped.is_empty(), "{dropped:?}");
         assert_eq!(restored, overrides);
         assert!(ProfileOverrides::is_endpoint_bound("env_headers.x-team"));
+    }
+
+    #[test]
+    fn the_api_description_names_every_protocol() {
+        let description = FIELD_SPECS
+            .iter()
+            .find(|spec| spec.key == "api")
+            .unwrap()
+            .description;
+        for api in Api::ALL {
+            assert!(description.contains(api.as_str()), "{description}");
+        }
+    }
+
+    /// A recognisable secret inside every malformed typed form never comes
+    /// back in an error from `/set`.
+    #[test]
+    fn set_errors_never_echo_the_rejected_text() {
+        for bad in [
+            "headers.X-Key=env:sk-live-SECRET123",
+            "headers.X-Key=tok-${SECRET 123}",
+            "headers.X-Key=tok-${SECRET123",
+            "headers.X-Key=\u{7f}SECRET123",
+            "headers.X-Key={env:SECRET123}",
+            "headers.X-Key=Bearer {env:SECRET123}",
+            "env_headers.X-Key=sk-live-SECRET123",
+            "api_key_env=sk-live-SECRET123",
+            "api_key_env=SECRET 123",
+        ] {
+            let error = format!(
+                "{:#}",
+                ProfileOverrides::default()
+                    .parse_and_apply(bad)
+                    .expect_err(bad)
+            );
+            assert!(!error.contains("SECRET"), "{bad} -> {error}");
+        }
+    }
+
+    #[test]
+    fn a_literal_header_value_is_never_stored_in_the_session_database() {
+        // Typed, a literal applies (`config set` writes it to the user's own
+        // file, `--set` never stores it)...
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("headers.Authorization=Bearer plain-secret")
+            .unwrap();
+        let profile = overrides.apply_to(&sample_profile()).unwrap();
+        assert!(profile.headers.contains_key("authorization"));
+        // ...but the session's own overrides refuse to be stored with it.
+        let error = overrides.ensure_storable().unwrap_err();
+        assert!(!format!("{error:#}").contains("plain-secret"), "{error:#}");
+        assert!(format!("{error:#}").contains("headers.authorization"));
+        let error = serde_json::to_string(&overrides).unwrap_err();
+        assert!(!error.to_string().contains("plain-secret"), "{error}");
+        // A reference stores fine, and so does everything else.
+        let mut stored = ProfileOverrides::default();
+        stored
+            .apply_assignments(&[
+                "headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}".into(),
+                "temperature=0.2".into(),
+            ])
+            .unwrap();
+        stored.ensure_storable().unwrap();
+        assert!(
+            serde_json::to_string(&stored)
+                .unwrap()
+                .contains("${BUILDER_TEST_TOKEN}")
+        );
+        // An older store that holds a literal drops it on restore, with a
+        // warning that names the header and never the value.
+        let json = r#"{"entries":{"headers.x-old":{"action":"set","value":"plain-secret"},"temperature":{"action":"set","value":"0.4"}}}"#;
+        let (restored, dropped) = ProfileOverrides::restore(json, &sample_profile()).unwrap();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].contains("headers.x-old") && !dropped[0].contains("plain-secret"));
+        assert!(dropped[0].contains("consider rotating"), "{dropped:?}");
+        let profile = restored.apply_to(&sample_profile()).unwrap();
+        assert!(profile.headers.is_empty());
+        assert_eq!(profile.completion.temperature, Some(0.4));
     }
 }
