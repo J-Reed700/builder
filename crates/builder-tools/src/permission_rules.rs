@@ -47,7 +47,7 @@ pub enum Verdict {
 }
 
 /// Proof that the user was asked about a call and said yes, which is what
-/// [`crate::Workspace::execute_approved`] takes. It can only come from an answer.
+/// [`crate::Workspace::execute_recorded`] takes. It can only come from an answer.
 #[derive(Debug)]
 pub struct UserApproval(());
 
