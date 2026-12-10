@@ -37,7 +37,9 @@ fn complete_generation_is_searchable_and_failed_replacement_preserves_it() {
     let valid = snapshot("fn shield_drop() {}");
     assert!(store.code_index_replace(&writer, &valid).unwrap());
     assert_eq!(
-        store.code_index_lexical("repo", "\"shield\"", 10).unwrap()[0]
+        store
+            .code_index_lexical("repo", &["shield".to_owned()], 10)
+            .unwrap()[0]
             .0
             .path,
         "arena.rs"
@@ -55,7 +57,9 @@ fn complete_generation_is_searchable_and_failed_replacement_preserves_it() {
         1
     );
     assert_eq!(
-        store.code_index_lexical("repo", "\"shield\"", 10).unwrap()[0]
+        store
+            .code_index_lexical("repo", &["shield".to_owned()], 10)
+            .unwrap()[0]
             .0
             .content,
         "fn shield_drop() {}"
@@ -125,7 +129,7 @@ fn history_replacement_is_atomic_searchable_and_content_addressed() {
     assert!(store.code_history_replace(&writer, &snapshot).unwrap());
     assert!(!store.code_history_replace(&writer, &snapshot).unwrap());
     let hits = store
-        .code_history_lexical("repo", "\"shield\"", 10)
+        .code_history_lexical("repo", &["shield".to_owned()], 10)
         .unwrap();
     assert_eq!(hits[0].0.paths, ["src/arena.rs"]);
     let invalid = CodeHistorySnapshot {
@@ -139,7 +143,7 @@ fn history_replacement_is_atomic_searchable_and_content_addressed() {
     assert!(store.code_history_replace(&writer, &invalid).is_err());
     assert_eq!(
         store
-            .code_history_lexical("repo", "\"shield\"", 10)
+            .code_history_lexical("repo", &["shield".to_owned()], 10)
             .unwrap()
             .len(),
         1
@@ -256,7 +260,7 @@ fn vectors_are_tracked_per_fingerprint_and_removed_paths_mark_the_index_stale() 
     store.code_index_remove_path(&writer, "arena.rs").unwrap();
     assert!(
         store
-            .code_index_lexical("repo", "\"shield\"", 10)
+            .code_index_lexical("repo", &["shield".to_owned()], 10)
             .unwrap()
             .is_empty()
     );
@@ -285,4 +289,13 @@ fn vectors_are_tracked_per_fingerprint_and_removed_paths_mark_the_index_stale() 
     let state = store.code_index_status("repo").unwrap().unwrap();
     assert_eq!(state.generation, 1);
     assert_eq!(state.status, "stale");
+}
+
+#[test]
+fn search_terms_are_quoted_as_phrases_so_they_are_never_query_syntax() {
+    assert_eq!(
+        match_any(&["say \"hi\"".into(), "NEAR".into()]),
+        "\"say \"\"hi\"\"\" OR \"NEAR\""
+    );
+    assert_eq!(match_any(&[]), "");
 }
