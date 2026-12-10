@@ -4,7 +4,6 @@ pub mod service;
 use crate::{
     agent::{Agent, ApprovalMode, pending},
     memory::MemoryRuntime,
-    ui,
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::{
@@ -23,7 +22,15 @@ pub fn now() -> i64 {
 
 /// One worker deliberately serializes scheduled work across workspaces. Scale
 /// only when workspace ownership and model capacity can be enforced together.
-pub async fn serve(home: &Path, config_home: &Path, once: bool) -> Result<()> {
+///
+/// `safe` makes a schedule's name and a run's detail safe to print: the
+/// caller's terminal sanitizer, since this layer has no terminal of its own.
+pub async fn serve(
+    home: &Path,
+    config_home: &Path,
+    once: bool,
+    safe: fn(&str) -> String,
+) -> Result<()> {
     let mut store = builder_core::store::Store::open(home)?;
     let owner = store.scheduler_lock()?;
     let recovered = store.schedule_recover(&owner, now())?;
@@ -38,7 +45,7 @@ pub async fn serve(home: &Path, config_home: &Path, once: bool) -> Result<()> {
             eprintln!(
                 "Running {} · {}",
                 &run.id[..8],
-                ui::safe(&schedule.definition.name)
+                safe(&schedule.definition.name)
             );
             let outcome = {
                 let task = execute(&mut store, config_home, &schedule, &run);
@@ -68,7 +75,7 @@ pub async fn serve(home: &Path, config_home: &Path, once: bool) -> Result<()> {
                 Some(Ok((status, detail))) => (*status, detail.clone()),
             };
             store.schedule_finish(&run.id, status, &detail, now())?;
-            eprintln!("{} · {:?} · {}", &run.id[..8], status, ui::safe(&detail));
+            eprintln!("{} · {:?} · {}", &run.id[..8], status, safe(&detail));
             if outcome.is_none() || once {
                 return Ok(());
             }

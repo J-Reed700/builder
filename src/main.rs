@@ -121,7 +121,7 @@ async fn app(cli: Cli) -> Result<()> {
             return Ok(());
         }
         builder::agent::startup::expire_images_in(&home, &config);
-        return builder::scheduler::serve(&home, &config_home, *once).await;
+        return builder::scheduler::serve(&home, &config_home, *once, ui::safe).await;
     }
     let mut store = Store::open(&home)?;
     builder::agent::startup::expire_images(&store, &config);

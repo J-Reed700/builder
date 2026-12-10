@@ -51,7 +51,7 @@ fn cli(home: &Path, args: &[&str]) -> std::process::Output {
 async fn serve_once(home: &Path) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match builder::scheduler::serve(home, home, true).await {
+        match builder::scheduler::serve(home, home, true, builder::ui::safe).await {
             Ok(()) => return Ok(()),
             Err(error)
                 if format!("{error:#}")
