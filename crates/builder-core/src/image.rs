@@ -115,7 +115,7 @@ impl ImageRef {
     /// The text that stands for this image when its bytes are missing or no
     /// longer match their hash.
     pub fn unavailable_marker(&self) -> String {
-        format!("[image unavailable: {}]", self.name)
+        format!("[image no longer stored: {}]", self.name)
     }
 
     /// The text that stands for this image when a request carries too many.
