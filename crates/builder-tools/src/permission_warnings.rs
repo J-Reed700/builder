@@ -9,7 +9,7 @@
 use crate::{Action, Risk};
 use builder_core::{
     config::PermissionsConfig,
-    protocol::{Function, ToolCall},
+    domain::protocol::{Function, ToolCall},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;

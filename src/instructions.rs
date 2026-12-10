@@ -18,7 +18,7 @@
 //! (shallowest) sections are truncated first.
 
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::protocol::{Message, Role};
+use builder_core::domain::protocol::{Message, Role};
 use builder_tools::{Action, redact};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -1018,7 +1018,7 @@ fn path_to_slash(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::protocol::{Function, ToolCall};
+    use builder_core::domain::protocol::{Function, ToolCall};
     use serde_json::json;
 
     #[test]

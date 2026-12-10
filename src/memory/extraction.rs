@@ -5,8 +5,8 @@ use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Profile,
-    memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
-    protocol::{Message, Role},
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::{Endpoint, Provider};

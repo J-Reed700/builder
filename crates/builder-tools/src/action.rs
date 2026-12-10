@@ -1,6 +1,6 @@
 use crate::workspace::LineEdit;
 use anyhow::Result;
-use builder_core::protocol::ToolCall;
+use builder_core::domain::protocol::ToolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 #[serde(tag = "name", content = "arguments", rename_all = "snake_case")]
 pub enum Action {
     Research {
-        request: builder_core::research::Request,
+        request: builder_core::domain::research::Request,
     },
     ListFiles {
         #[serde(default)]
@@ -76,7 +76,7 @@ pub enum Action {
         expected_revision: i64,
     },
     TodoWrite {
-        todos: builder_core::todo::List,
+        todos: builder_core::domain::todo::List,
     },
     Subagent {
         description: String,
@@ -176,7 +176,7 @@ impl Action {
             Self::MemoryGet { .. } => "memory_get",
             Self::MemoryUpsert { .. } => "memory_upsert",
             Self::MemoryForget { .. } => "memory_forget",
-            Self::TodoWrite { .. } => builder_core::todo::TOOL,
+            Self::TodoWrite { .. } => builder_core::domain::todo::TOOL,
             Self::Subagent { .. } => SUBAGENT_TOOL,
             Self::Shell { .. } => "shell",
             Self::ShellBg { .. } => "shell_bg",
@@ -242,11 +242,11 @@ impl Action {
         }
         match self {
             Self::Research { request } => match request {
-                builder_core::research::Request::Semantic { .. }
-                | builder_core::research::Request::Verify { .. }
-                | builder_core::research::Request::CandidateTest { .. } => Risk::Execute,
-                builder_core::research::Request::CandidateApply { .. }
-                | builder_core::research::Request::Retire { .. } => Risk::Write,
+                builder_core::domain::research::Request::Semantic { .. }
+                | builder_core::domain::research::Request::Verify { .. }
+                | builder_core::domain::research::Request::CandidateTest { .. } => Risk::Execute,
+                builder_core::domain::research::Request::CandidateApply { .. }
+                | builder_core::domain::research::Request::Retire { .. } => Risk::Write,
                 _ => Risk::Read,
             },
             Self::Subagent {

@@ -1050,7 +1050,7 @@ mod tests {
     #[test]
     fn describe_gives_the_numbers_the_encoded_body_carries_at_a_small_allowance() {
         use crate::protocol::{Options, Protocol};
-        use builder_core::protocol::{Message, Role};
+        use builder_core::domain::protocol::{Message, Role};
         let options = |max_output_tokens| Options {
             max_output_tokens,
             json_mode: false,

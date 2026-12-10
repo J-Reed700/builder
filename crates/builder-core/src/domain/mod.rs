@@ -1,0 +1,12 @@
+//! Domain values: messages and their markers, execution facts, memory,
+//! research, schedules, to-dos, code-index records and images. None of
+//! them depends on storage or an adapter (`tests/architecture.rs`).
+pub mod code_index;
+pub mod execution;
+pub mod image;
+pub mod markers;
+pub mod memory;
+pub mod protocol;
+pub mod research;
+pub mod schedule;
+pub mod todo;

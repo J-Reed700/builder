@@ -1,6 +1,6 @@
 //! Cancellation and rewind retain original evidence and uncertain outcomes.
 use super::{INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome, insert_message, touch};
-use crate::protocol::{Message, Role};
+use crate::domain::protocol::{Message, Role};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
 

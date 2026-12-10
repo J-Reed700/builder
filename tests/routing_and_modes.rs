@@ -17,7 +17,7 @@ use builder_core::{
         Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig,
         ToolChoice,
     },
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
 use builder_provider::{Endpoint, Event, Provider};

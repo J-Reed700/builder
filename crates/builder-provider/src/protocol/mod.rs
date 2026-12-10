@@ -17,7 +17,7 @@ use anyhow::{Result, ensure};
 use builder_core::config::{
     Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, default_api_key_envs_for_profile,
 };
-use builder_core::protocol::{Message, Role, ToolCall};
+use builder_core::domain::protocol::{Message, Role, ToolCall};
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
@@ -35,7 +35,9 @@ pub(crate) fn stamp_state(message: &mut Message, runtime: &SessionRuntimeConfig)
 /// An image's media type and base64 bytes, for a wire format. The agent loads
 /// the bytes into the request; a reference without them is a bug upstream, so
 /// it is an error here rather than a silently dropped picture.
-pub(crate) fn image_payload(image: &builder_core::image::ImageRef) -> Result<(&str, String)> {
+pub(crate) fn image_payload(
+    image: &builder_core::domain::image::ImageRef,
+) -> Result<(&str, String)> {
     use base64::Engine;
     let data = image.data.as_deref().ok_or_else(|| {
         anyhow::anyhow!("The image {} was not loaded into the request", image.name)
@@ -482,8 +484,8 @@ mod tests {
         }
     }
 
-    fn picture() -> builder_core::image::ImageRef {
-        let mut image = builder_core::image::ImageRef::describe(
+    fn picture() -> builder_core::domain::image::ImageRef {
+        let mut image = builder_core::domain::image::ImageRef::describe(
             "shot.png",
             b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x03\x08\x06\0\0\0",
         )

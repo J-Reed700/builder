@@ -7,7 +7,7 @@
 //! `.gitignore`, `.ignore` or the user's global excludes, and, once symlinks
 //! are followed, it still lies inside the chat's folder and passes the same
 //! tests. A file is opened by one helper
-//! ([`builder_core::regular_file::open`]) that never blocks on a pipe or
+//! ([`builder_core::files::regular_file::open`]) that never blocks on a pipe or
 //! follows a link, and the opened handle is checked: it is a regular file
 //! with a single hard link, so a name linked to a file elsewhere cannot lead
 //! outside. This is a blocklist and an ignore list, not a secret scanner.
@@ -22,8 +22,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_core::image::ImageRef;
-use builder_core::{regular_file, store::Store};
+use builder_core::domain::image::ImageRef;
+use builder_core::{files::regular_file, store::Store};
 use builder_tools::{is_sensitive_path, redact::redact_secrets};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
@@ -402,16 +402,18 @@ impl Policy {
             // picture (by content, not name), and a text file goes on from
             // there.
             let (mut file, inside) = self.open(path)?;
-            let head = builder_core::image::sniff(&mut file)?;
-            if builder_core::image::media_type(&head).is_some() {
+            let head = builder_core::domain::image::sniff(&mut file)?;
+            if builder_core::domain::image::media_type(&head).is_some() {
                 // A picture goes to the model as a picture, under its own caps.
-                builder_core::image::check_size(&name, file.metadata()?.len())
+                builder_core::domain::image::check_size(&name, file.metadata()?.len())
                     .map_err(FileError::TooLarge)?;
-                let bytes = builder_core::image::read_image(&name, &head, file)
+                let bytes = builder_core::domain::image::read_image(&name, &head, file)
                     .map_err(FileError::Invalid)?;
                 images.push((name, bytes));
-                builder_core::image::check_total(images.iter().map(|(_, b)| b.len() as u64))
-                    .map_err(FileError::TooLarge)?;
+                builder_core::domain::image::check_total(
+                    images.iter().map(|(_, b)| b.len() as u64),
+                )
+                .map_err(FileError::TooLarge)?;
                 continue;
             }
             // `read` stops one byte past what is left of the allowance, so a

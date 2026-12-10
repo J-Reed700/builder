@@ -5,7 +5,7 @@ use builder::agent::{
 };
 use builder_core::{
     config::{Profile, RoleTarget, SessionRuntimeConfig},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::{Event, Provider, TransientFailure};

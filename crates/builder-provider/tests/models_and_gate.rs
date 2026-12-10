@@ -732,8 +732,8 @@ async fn switch_gate_model_retries_transient_errors_and_returns_typed_invalid_mo
     // Endpoint::attempt preserves sanitized JSON error diagnostics on non-2xx.
     let chat_err = ep
         .complete(
-            &[builder_core::protocol::Message::text(
-                builder_core::protocol::Role::User,
+            &[builder_core::domain::protocol::Message::text(
+                builder_core::domain::protocol::Role::User,
                 "hi",
             )],
             &[],

@@ -20,7 +20,9 @@ use axum::{
     routing::get,
 };
 use builder_core::{
-    schedule::{Access, Definition, Schedule, ScheduleState, format_cadence, parse_cadence_text},
+    domain::schedule::{
+        Access, Definition, Schedule, ScheduleState, format_cadence, parse_cadence_text,
+    },
     store::{RequestedSchedule, Store},
 };
 use serde::Deserialize;

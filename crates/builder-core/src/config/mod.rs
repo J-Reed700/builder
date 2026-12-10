@@ -967,7 +967,7 @@ pub struct ConfigBaseline(Option<String>);
 
 impl ConfigBaseline {
     fn of(source: Option<&str>) -> Self {
-        Self(source.map(|source| crate::memory::digest(source.as_bytes())))
+        Self(source.map(|source| crate::domain::memory::digest(source.as_bytes())))
     }
 }
 
@@ -1378,7 +1378,7 @@ roles = ["chat"]
         );
         let (_, baseline) = saved_default(home.path());
         let bytes = std::fs::read(home.path().join("config.toml")).unwrap();
-        assert_eq!(baseline.0, Some(crate::memory::digest(&bytes)));
+        assert_eq!(baseline.0, Some(crate::domain::memory::digest(&bytes)));
     }
 
     #[test]
@@ -1410,7 +1410,8 @@ roles = ["chat"]
     fn an_update_whose_directory_cannot_be_flushed_is_still_saved() {
         let home = tempfile::tempdir().unwrap();
         let (mut config, mut baseline) = saved_default(home.path());
-        let Some(unflushable) = crate::atomic_file::unflushable_directory(home.path()) else {
+        let Some(unflushable) = crate::files::atomic_file::unflushable_directory(home.path())
+        else {
             return;
         };
 

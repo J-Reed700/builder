@@ -5,8 +5,8 @@
 
 use builder_core::{
     config::{Gate, PermissionsConfig},
-    memory::digest,
-    research::Patch,
+    domain::memory::digest,
+    domain::research::Patch,
 };
 use builder_tools::{Action, Workspace, WorkspacePolicy, permission_rules::UserApproval, research};
 

@@ -4,8 +4,8 @@ use builder::{
 };
 use builder_core::{
     config::{Config, PipelineSettings, Profile},
-    protocol::{Function, Message, Role, ToolCall},
-    research::{Artifact, Completion, Request, Selector},
+    domain::protocol::{Function, Message, Role, ToolCall},
+    domain::research::{Artifact, Completion, Request, Selector},
     store::Store,
 };
 use builder_provider::{Event, Provider};
@@ -407,7 +407,7 @@ async fn every_feature_toggle_rejects_its_operations_before_work_starts() {
                 path: "contract.json".into(),
                 line: 0,
                 character: 0,
-                feature: builder_core::research::SymbolFeature::Definition,
+                feature: builder_core::domain::research::SymbolFeature::Definition,
             },
         ),
         (
@@ -445,7 +445,7 @@ async fn every_feature_toggle_rejects_its_operations_before_work_starts() {
             "procedures",
             Request::Learn {
                 key: "x".into(),
-                phase: builder_core::research::Phase::Verify,
+                phase: builder_core::domain::research::Phase::Verify,
                 procedure: "x".into(),
                 applicability: "x".into(),
                 verification_ids: vec![],
@@ -456,7 +456,7 @@ async fn every_feature_toggle_rejects_its_operations_before_work_starts() {
             "procedures",
             Request::Recall {
                 query: "x".into(),
-                phase: builder_core::research::Phase::Verify,
+                phase: builder_core::domain::research::Phase::Verify,
             },
         ),
         (
@@ -924,7 +924,7 @@ fn research_wire_schema_exposes_arguments_and_decoder_keeps_operation_contracts(
             );
         }
     }
-    use builder_core::research::Request;
+    use builder_core::domain::research::Request;
     assert!(
         serde_json::from_value::<Request>(
             json!({"operation":"history_search","query":"record","include_archived":false})

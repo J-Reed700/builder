@@ -7,7 +7,7 @@ use axum::{
 };
 use builder_core::{
     config::{Config, EmbeddingBackend, Profile, Secret},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use serde_json::{Value, json};

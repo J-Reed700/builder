@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use builder::agent::{Agent, ApprovalMode, estimate_tokens};
 use builder_core::{
     config::{Config, Profile},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::{Endpoint, Event, Provider};

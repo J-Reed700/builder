@@ -1,6 +1,6 @@
 //! Bounded projections for external interfaces. Original transcript rows remain authoritative.
 use super::{Session, Store};
-use crate::protocol::Message;
+use crate::domain::protocol::Message;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;

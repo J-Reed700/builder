@@ -3,8 +3,8 @@
 use super::{Agent, AgentEvent};
 use anyhow::Result;
 use builder_core::{
-    image::{MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, RequestBudget},
-    protocol::Message,
+    domain::image::{MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, RequestBudget},
+    domain::protocol::Message,
     store::Store,
 };
 use std::{

@@ -3,7 +3,7 @@
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig, ToolChoice},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
 };
 use builder_provider::{Endpoint, Provider};
 use serde_json::{Value, json};

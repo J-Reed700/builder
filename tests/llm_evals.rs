@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
 use builder_core::{
     config::Config,
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
 use builder_provider::{Endpoint, Event};
@@ -253,7 +253,7 @@ async fn seed(
             "File: rates.json · {} total lines · {} bytes\nSource-SHA256: {}\n{}",
             historical.lines().count(),
             historical.len(),
-            builder_core::memory::digest(historical.as_bytes()),
+            builder_core::domain::memory::digest(historical.as_bytes()),
             numbered
         );
         store.complete_tool(session, &id, &result)?;

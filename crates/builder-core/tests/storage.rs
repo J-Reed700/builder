@@ -1,4 +1,4 @@
-use builder_core::image::ImageRef;
+use builder_core::domain::image::ImageRef;
 use builder_core::store::{Store, ToolRunState, UsageSample};
 
 /// The one per-checkout index database in a test home.
@@ -46,7 +46,7 @@ fn tool_completion_is_idempotent_and_requires_a_claim() {
 
 #[test]
 fn missing_finished_result_repairs_to_typed_uncertainty() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     use builder_core::store::ToolOutcome;
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -148,8 +148,8 @@ fn database_is_private_without_changing_existing_directory_permissions() {
 #[test]
 fn bulk_index_writer_cannot_block_conversation_persistence() {
     use builder_core::{
-        code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
-        protocol::{Message, Role},
+        domain::code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
+        domain::protocol::{Message, Role},
     };
 
     let home = tempfile::tempdir().unwrap();
@@ -265,7 +265,7 @@ fn read_then_write_transaction_waits_before_taking_a_snapshot() {
 
 #[test]
 fn broken_derived_index_does_not_make_the_journal_unavailable() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
 
     let home = tempfile::tempdir().unwrap();
     let store = Store::open(home.path()).unwrap();
@@ -369,7 +369,7 @@ fn v1_migration_preserves_messages_claims_and_session_identity() {
 
 #[test]
 fn redirect_is_atomic_if_saving_the_new_instruction_fails() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store
@@ -396,7 +396,7 @@ fn redirect_is_atomic_if_saving_the_new_instruction_fails() {
 
 #[test]
 fn interrupt_records_claimed_uncertainty_as_a_typed_atomic_outcome() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     use builder_core::store::ToolOutcome;
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -432,7 +432,7 @@ fn interrupt_records_claimed_uncertainty_as_a_typed_atomic_outcome() {
 
 #[test]
 fn rewind_preserves_originals_and_draft_across_restart() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store
@@ -470,7 +470,7 @@ fn rewind_preserves_originals_and_draft_across_restart() {
 
 #[test]
 fn v2_upgrade_preserves_rewind_draft_and_originals_and_checkpoints_reject_stale_context() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store
@@ -552,7 +552,7 @@ fn tool_outcomes_are_durable_atomic_and_independent_of_display_text() {
 
 #[test]
 fn chat_metadata_migration_preserves_transcript_claims_and_archive_state() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store
@@ -689,7 +689,7 @@ fn v12_upgrade_adds_subagent_links_and_side_effect_free_claims() {
 
 #[test]
 fn clear_archives_the_conversation_and_deactivates_checkpoints() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -1223,7 +1223,7 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
 fn provider_state_survives_the_journal_and_a_checkpoint() {
     use builder_core::{
         config::Api,
-        protocol::{Message, ProviderState, Role},
+        domain::protocol::{Message, ProviderState, Role},
     };
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -1256,8 +1256,8 @@ fn provider_state_survives_the_journal_and_a_checkpoint() {
     );
 }
 
-fn reported(prompt: u64, output: u64) -> builder_core::protocol::Usage {
-    builder_core::protocol::Usage {
+fn reported(prompt: u64, output: u64) -> builder_core::domain::protocol::Usage {
+    builder_core::domain::protocol::Usage {
         prompt_tokens: Some(prompt),
         completion_tokens: Some(output),
         cached_tokens: Some(10),
@@ -1353,7 +1353,7 @@ fn a_journal_from_the_build_that_priced_calls_still_opens_and_resumes() {
 
 #[test]
 fn turn_context_follows_its_turn_and_never_becomes_the_prompt() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store
@@ -1432,7 +1432,7 @@ fn tiny_png() -> Vec<u8> {
 
 #[test]
 fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("img", "local", home.path(), "system").unwrap();
@@ -1459,7 +1459,7 @@ fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
 
 #[test]
 fn the_same_picture_under_two_names_keeps_a_marker_for_each() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("img", "local", home.path(), "system").unwrap();
@@ -1489,7 +1489,7 @@ fn the_same_picture_under_two_names_keeps_a_marker_for_each() {
 
 #[test]
 fn the_transcript_names_each_picture_whose_bytes_expired() {
-    use builder_core::protocol::{Message, Role};
+    use builder_core::domain::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("img", "local", home.path(), "system").unwrap();

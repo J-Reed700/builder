@@ -1,5 +1,5 @@
 use builder_core::{
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 

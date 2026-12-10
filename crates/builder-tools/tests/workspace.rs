@@ -780,7 +780,8 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
         })
         .await
         .unwrap();
-    let Some(unflushable) = builder_core::atomic_file::unflushable_directory(dir.path()) else {
+    let Some(unflushable) = builder_core::files::atomic_file::unflushable_directory(dir.path())
+    else {
         return;
     };
 
@@ -853,7 +854,7 @@ async fn a_research_apply_cannot_change_the_root_gated_file() {
     )
     .unwrap();
     let workspace = Workspace::unenforced(dir.path()).unwrap();
-    let patch = builder_core::research::Patch {
+    let patch = builder_core::domain::research::Patch {
         path: ".builder.toml".into(),
         source_hash: "any".into(),
         old: "system_prompt = \"first\"".into(),

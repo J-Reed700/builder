@@ -1,8 +1,8 @@
 use super::*;
-use crate::code_index::{CodeIndexFile, CodeQuerySource};
+use crate::domain::code_index::{CodeIndexFile, CodeQuerySource};
 
 fn snapshot(text: &str) -> CodeIndexSnapshot {
-    let hash = crate::memory::digest(text.as_bytes());
+    let hash = crate::domain::memory::digest(text.as_bytes());
     CodeIndexSnapshot {
         snapshot_hash: hash.clone(),
         files: vec![CodeIndexFile {

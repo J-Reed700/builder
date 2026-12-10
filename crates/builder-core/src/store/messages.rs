@@ -1,6 +1,6 @@
 //! Active conversation, original history, and compaction checkpoints.
 use super::{Store, insert_message, now, touch};
-use crate::protocol::Message;
+use crate::domain::protocol::Message;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 

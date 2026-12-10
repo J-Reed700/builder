@@ -20,7 +20,7 @@ use builder_core::config::{
     Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice,
     default_api_key_envs_for_profile,
 };
-use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
+use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;

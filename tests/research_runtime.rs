@@ -5,8 +5,8 @@ use builder::{
 };
 use builder_core::{
     config::Profile,
-    protocol::{Function, Message, Role, ToolCall},
-    research::{Artifact, Phase, Request, Selector},
+    domain::protocol::{Function, Message, Role, ToolCall},
+    domain::research::{Artifact, Phase, Request, Selector},
     store::Store,
 };
 use builder_provider::{Event, Provider};
@@ -309,7 +309,7 @@ async fn candidate_runs_in_copy_and_application_rejects_source_drift() {
     )
     .await
     .unwrap();
-    let patches = vec![builder_core::research::Patch {
+    let patches = vec![builder_core::domain::research::Patch {
         path: "contract.json".into(),
         source_hash: f.workspace.source_hash("contract.json").unwrap(),
         old: "\"value\":1".into(),
@@ -524,7 +524,7 @@ async fn candidate_attempt_limit_survives_reopen_and_failed_commands() {
     let request = Request::CandidateTest {
         hypothesis_id: "hyp".into(),
         criterion: "response".into(),
-        patches: vec![builder_core::research::Patch {
+        patches: vec![builder_core::domain::research::Patch {
             path: "contract.json".into(),
             source_hash: f.workspace.source_hash("contract.json").unwrap(),
             old: "\"value\":1".into(),
@@ -568,7 +568,7 @@ impl Provider for Replies {
 
 #[tokio::test]
 async fn acceptance_requires_current_checks_and_independent_review_and_rejects_false_completion() {
-    use builder_core::research::Completion;
+    use builder_core::domain::research::Completion;
     let mut f = Fixture::new();
     f.run(
         "plan",
@@ -664,7 +664,7 @@ async fn acceptance_requires_current_checks_and_independent_review_and_rejects_f
 
 #[tokio::test]
 async fn adequate_review_can_finish_but_subsequent_contract_drift_revokes_it() {
-    use builder_core::research::Completion;
+    use builder_core::domain::research::Completion;
     let mut f = Fixture::new();
     f.run(
         "plan",
@@ -735,7 +735,7 @@ async fn adequate_review_can_finish_but_subsequent_contract_drift_revokes_it() {
 #[cfg(unix)]
 #[tokio::test]
 async fn language_server_results_are_versioned_and_server_edits_are_not_applied() {
-    use builder_core::research::SymbolFeature;
+    use builder_core::domain::research::SymbolFeature;
     let mut f = Fixture::new();
     let script = f._home.path().join("server.sh");
     let messages = [
@@ -935,7 +935,7 @@ async fn arbitrary_tool_output_cannot_forge_proof_and_evidence_is_workspace_scop
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelled_language_server_cannot_leave_its_process_group_running() {
-    use builder_core::research::SymbolFeature;
+    use builder_core::domain::research::SymbolFeature;
     let f = Fixture::new();
     let script = f._home.path().join("delayed.sh");
     let marker = f._home.path().join("escaped");
@@ -988,7 +988,7 @@ async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
     let request = Request::CandidateTest {
         hypothesis_id: "hyp".into(),
         criterion: "response".into(),
-        patches: vec![builder_core::research::Patch {
+        patches: vec![builder_core::domain::research::Patch {
             path: "contract.json".into(),
             source_hash: f.workspace.source_hash("contract.json").unwrap(),
             old: "\"value\":1".into(),

@@ -8,7 +8,7 @@ use axum::{
 };
 use builder_core::{
     config::{Profile, ReasoningHistory},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
 };
 use builder_provider::{Endpoint, Provider};
 use serde_json::{Value, json};

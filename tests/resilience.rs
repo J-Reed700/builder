@@ -1,9 +1,9 @@
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
 use builder::agent::{Agent, ApprovalMode, pending};
-use builder_core::protocol::Role;
+use builder_core::domain::protocol::Role;
 use builder_core::{
     config::Profile,
-    protocol::Message,
+    domain::protocol::Message,
     store::{Store, ToolOutcome, ToolRunState},
 };
 use builder_provider::{Endpoint, Event, Provider, SseDecoder};
@@ -3796,7 +3796,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
     let value: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
     let id = value["record_id"].as_str().unwrap();
     assert_eq!(id, format!("{session}:observation_1"));
-    let hypothesis = builder_core::research::Request::Hypothesis {
+    let hypothesis = builder_core::domain::research::Request::Hypothesis {
         claim: "The contract permits an optional value".into(),
         falsification: "The optional flag is false".into(),
         evidence_ids: vec![id.into()],
@@ -4957,11 +4957,11 @@ async fn a_later_usage_report_without_prompt_tokens_keeps_the_earlier_count() {
             _: &[Value],
             emit: &mut dyn FnMut(Event),
         ) -> anyhow::Result<Message> {
-            emit(Event::Usage(builder_core::protocol::Usage {
+            emit(Event::Usage(builder_core::domain::protocol::Usage {
                 prompt_tokens: Some(FIRST_REPORT as u64),
                 ..Default::default()
             }));
-            emit(Event::Usage(builder_core::protocol::Usage {
+            emit(Event::Usage(builder_core::domain::protocol::Usage {
                 completion_tokens: Some(2),
                 ..Default::default()
             }));

@@ -730,7 +730,7 @@ mod tests {
     };
     use builder_core::{
         config::{RoleRouting, RoleTarget},
-        protocol::{Message, Role},
+        domain::protocol::{Message, Role},
     };
     use builder_tools::Workspace;
 

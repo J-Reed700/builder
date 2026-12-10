@@ -228,7 +228,7 @@ struct Snapshot {
     transcript_version: u64,
     notices: VecDeque<String>,
     /// The session's current todo list, refreshed whenever the agent records one.
-    todos: Option<builder_core::todo::List>,
+    todos: Option<builder_core::domain::todo::List>,
     approval: Option<ApprovalRequest>,
     usage: SnapshotUsage,
     error: Option<String>,

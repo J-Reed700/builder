@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 use builder_core::{
     config::{Config, EmbeddingBackend, ModelRole},
-    memory::digest,
+    domain::memory::digest,
 };
 use builder_provider::Endpoint;
 use serde_json::json;

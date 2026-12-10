@@ -2,7 +2,7 @@
 //! CLI, and remote adapters. No terminal ANSI codes, HTTP calls, or runtime
 //! state belong here.
 use crate::agent::SubagentActivity;
-use builder_core::{protocol::Message, store::Session};
+use builder_core::{domain::protocol::Message, store::Session};
 use builder_provider::{GateStatus, ModelEntry};
 
 /// What a subagent is doing, as a lowercase phrase.
@@ -218,7 +218,7 @@ pub fn format_session_markdown(session: &Session, messages: &[Message]) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::protocol::{Function, Role, ToolCall};
+    use builder_core::domain::protocol::{Function, Role, ToolCall};
     use std::path::PathBuf;
 
     #[test]

@@ -3,8 +3,8 @@ use crate::{Action, Workspace};
 use anyhow::{Context, Result, ensure};
 use builder_core::config::PipelineSettings;
 use builder_core::{
-    memory::digest,
-    research::{Artifact, Observation, Patch, Phase, Selector},
+    domain::memory::digest,
+    domain::research::{Artifact, Observation, Patch, Phase, Selector},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Read};

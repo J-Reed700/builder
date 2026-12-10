@@ -8,7 +8,7 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Profile,
-    protocol::{Message, Role, ToolCall},
+    domain::protocol::{Message, Role, ToolCall},
     store::{AttemptOutcome, Store, ToolOutcome},
 };
 use builder_provider::{Event, OutputLimit, Provider};
@@ -1489,17 +1489,20 @@ mod tests {
         id: &str,
         name: &str,
         args: serde_json::Value,
-    ) -> builder_core::protocol::Message {
-        let mut msg =
-            builder_core::protocol::Message::text(builder_core::protocol::Role::Assistant, "");
-        msg.tool_calls.push(builder_core::protocol::ToolCall {
-            id: id.into(),
-            kind: "function".into(),
-            function: builder_core::protocol::Function {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        });
+    ) -> builder_core::domain::protocol::Message {
+        let mut msg = builder_core::domain::protocol::Message::text(
+            builder_core::domain::protocol::Role::Assistant,
+            "",
+        );
+        msg.tool_calls
+            .push(builder_core::domain::protocol::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: builder_core::domain::protocol::Function {
+                    name: name.into(),
+                    arguments: args.to_string(),
+                },
+            });
         msg
     }
 
@@ -1517,17 +1520,17 @@ mod tests {
 
     /// One assistant round: a call and its result.
     fn round(
-        messages: &mut Vec<builder_core::protocol::Message>,
+        messages: &mut Vec<builder_core::domain::protocol::Message>,
         id: &str,
         name: &str,
         args: serde_json::Value,
         result: String,
     ) {
         messages.push(tool_call_msg(id, name, args));
-        messages.push(builder_core::protocol::Message::tool(id, result));
+        messages.push(builder_core::domain::protocol::Message::tool(id, result));
     }
 
-    fn result<'a>(messages: &'a [builder_core::protocol::Message], id: &str) -> &'a str {
+    fn result<'a>(messages: &'a [builder_core::domain::protocol::Message], id: &str) -> &'a str {
         messages
             .iter()
             .find(|m| m.tool_call_id.as_deref() == Some(id))
@@ -1538,7 +1541,7 @@ mod tests {
     /// The stored outcomes the journal would hold: every edit changed its
     /// file and every other call succeeded.
     fn stored_outcomes(
-        messages: &[builder_core::protocol::Message],
+        messages: &[builder_core::domain::protocol::Message],
     ) -> HashMap<String, ToolOutcome> {
         messages
             .iter()
@@ -1558,10 +1561,10 @@ mod tests {
         text.starts_with("[superseded read of ")
     }
 
-    fn assistant_with_state() -> builder_core::protocol::Message {
+    fn assistant_with_state() -> builder_core::domain::protocol::Message {
         use builder_core::{
             config::Api,
-            protocol::{Message, ProviderState, Role},
+            domain::protocol::{Message, ProviderState, Role},
         };
         Message {
             reasoning: Some("thought".into()),
@@ -1577,13 +1580,13 @@ mod tests {
 
     #[test]
     fn the_summarizer_sees_neither_reasoning_nor_provider_state() {
-        let picture = builder_core::image::ImageRef::describe(
+        let picture = builder_core::domain::image::ImageRef::describe(
             "shot.png",
             b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x03\x08\x06\0\0\0",
         )
         .unwrap();
-        let seen = super::summarizer_view(&[builder_core::protocol::Message::text(
-            builder_core::protocol::Role::User,
+        let seen = super::summarizer_view(&[builder_core::domain::protocol::Message::text(
+            builder_core::domain::protocol::Role::User,
             "look",
         )
         .with_images(vec![picture])]);
@@ -1605,7 +1608,7 @@ mod tests {
     #[test]
     fn micro_compaction_keeps_provider_state_on_the_messages_it_leaves_intact() {
         use super::micro_compact_messages;
-        use builder_core::protocol::{Message, Role, ToolCall};
+        use builder_core::domain::protocol::{Message, Role, ToolCall};
         let mut messages = vec![
             Message::text(Role::User, "go"),
             assistant_with_state(),
@@ -1616,7 +1619,7 @@ mod tests {
         messages[1].tool_calls = vec![ToolCall {
             id: "c1".into(),
             kind: "function".into(),
-            function: builder_core::protocol::Function {
+            function: builder_core::domain::protocol::Function {
                 name: "shell".into(),
                 arguments: "{}".into(),
             },
@@ -2078,7 +2081,7 @@ mod tests {
             micro_compact_messages_with_seqs,
         };
         use builder_core::{
-            protocol::{Message, Role},
+            domain::protocol::{Message, Role},
             store::Store,
         };
         use serde_json::json;

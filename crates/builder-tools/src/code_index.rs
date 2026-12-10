@@ -2,9 +2,9 @@
 //! durable generation publication stays in `builder-core`.
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
     config::PipelineSettings,
-    memory::digest,
+    domain::code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
+    domain::memory::digest,
 };
 use ignore::WalkBuilder;
 use std::{collections::BTreeSet, io::Read, path::Path};

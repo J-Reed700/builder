@@ -1,7 +1,7 @@
 use axum::{Json, Router, routing::post};
 use builder_core::{
     config::Config,
-    schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},
+    domain::schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},
     store::Store,
 };
 use serde_json::{Value, json};
@@ -231,18 +231,20 @@ async fn the_saved_instruction_is_marked_so_it_never_becomes_a_correction() {
         .messages(session)
         .unwrap()
         .into_iter()
-        .find(|m| m.role == builder_core::protocol::Role::User)
+        .find(|m| m.role == builder_core::domain::protocol::Role::User)
         .and_then(|m| m.content)
         .unwrap();
     assert_eq!(
         instruction,
         format!(
             "{}{}",
-            builder_core::markers::SCHEDULED_PROMPT_HEADER,
+            builder_core::domain::markers::SCHEDULED_PROMPT_HEADER,
             definition.prompt
         )
     );
-    assert!(builder_core::markers::is_runtime_synthesized(&instruction));
+    assert!(builder_core::domain::markers::is_runtime_synthesized(
+        &instruction
+    ));
     server.abort();
 }
 #[tokio::test]

@@ -8,7 +8,7 @@ use builder::{
 };
 use builder_core::{
     config::{Gate, PermissionsConfig, Profile},
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
 use builder_provider::{Event, Provider};

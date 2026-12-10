@@ -1,8 +1,8 @@
 //! Research projections over committed tool exchanges.
 use super::Store;
 use crate::{
-    protocol::Message,
-    research::{Record, Request},
+    domain::protocol::Message,
+    domain::research::{Record, Request},
 };
 use anyhow::{Result, ensure};
 use rusqlite::params;
@@ -33,7 +33,7 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (seq, session, call_id, call, result) = row?;
-            let call: crate::protocol::ToolCall = serde_json::from_str(&call)?;
+            let call: crate::domain::protocol::ToolCall = serde_json::from_str(&call)?;
             let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
             if let Ok(request) = serde_json::from_value::<Request>(args["request"].clone()) {
                 let decoded = serde_json::from_str::<serde_json::Value>(&result).ok();
@@ -152,7 +152,7 @@ impl Store {
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
         ).optional()?;
         row.map(|(seq, call_id, call, result)| {
-            let call: crate::protocol::ToolCall = serde_json::from_str(&call)?;
+            let call: crate::domain::protocol::ToolCall = serde_json::from_str(&call)?;
             let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
             Ok(Record {
                 seq,

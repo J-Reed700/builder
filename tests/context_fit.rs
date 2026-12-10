@@ -1,7 +1,7 @@
 //! The profile's context window is a ceiling: a server that reports a
 //! smaller per-request window lowers it for the session, nothing raises it.
 use builder::agent::{Agent, ApprovalMode, ContextFit};
-use builder_core::{config::Profile, protocol::Message};
+use builder_core::{config::Profile, domain::protocol::Message};
 use builder_provider::{Event, Provider};
 use builder_tools::Workspace;
 use serde_json::Value;
@@ -291,7 +291,10 @@ impl Provider for Window {
             .lock()
             .unwrap()
             .push((messages.to_vec(), max_output_tokens));
-        Ok(Message::text(builder_core::protocol::Role::Assistant, "ok"))
+        Ok(Message::text(
+            builder_core::domain::protocol::Role::Assistant,
+            "ok",
+        ))
     }
     async fn complete(
         &self,
@@ -345,7 +348,7 @@ async fn a_run_lowers_its_output_allowance_to_a_window_the_server_shrank_to() {
 
 #[tokio::test]
 async fn compaction_sizes_its_requests_to_the_servers_window_not_the_configured_one() {
-    use builder_core::protocol::Role;
+    use builder_core::domain::protocol::Role;
     const SERVER: usize = 12_000;
     let home = tempfile::tempdir().unwrap();
     let profile = Profile {

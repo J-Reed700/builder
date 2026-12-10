@@ -12,7 +12,7 @@ use builder_core::{
     config::{
         Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice, TransportOptions,
     },
-    protocol::Message,
+    domain::protocol::Message,
 };
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -519,7 +519,7 @@ impl Endpoint {
                     .context("Invalid embedding value")
             })
             .collect::<Result<Vec<_>>>()?;
-        builder_core::memory::validate_vector(&vector)?;
+        builder_core::domain::memory::validate_vector(&vector)?;
         Ok(vector)
     }
 
@@ -760,7 +760,7 @@ impl Endpoint {
     }
 
     /// Execute a completion and return both the validated [`Message`] and
-    /// optional server [`builder_core::protocol::Usage`] / timings.
+    /// optional server [`builder_core::domain::protocol::Usage`] / timings.
     pub async fn complete_reply(
         &self,
         runtime: &SessionRuntimeConfig,

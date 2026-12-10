@@ -1,8 +1,8 @@
 //! Versioned memory persistence and durable evidence queries.
 use super::Store;
 use crate::{
-    memory::{Memory, MemoryKind, TaskState, validate_vector},
-    protocol::{Message, ToolCall},
+    domain::memory::{Memory, MemoryKind, TaskState, validate_vector},
+    domain::protocol::{Message, ToolCall},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};

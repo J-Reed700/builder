@@ -1,11 +1,11 @@
 //! Atomic generations, vectors, graph lookups, and retrieval telemetry.
 use super::{CodeIndexGuard, Store};
 use crate::{
-    code_index::{
+    domain::code_index::{
         CodeChunk, CodeHistoryEntry, CodeHistorySnapshot, CodeIndexSnapshot, CodeIndexStatus,
         CodeQuerySummary, CodeQueryTelemetry,
     },
-    memory::validate_vector,
+    domain::memory::validate_vector,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};

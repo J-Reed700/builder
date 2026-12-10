@@ -2,7 +2,7 @@
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
 use builder_core::{
     config::Config,
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::Endpoint;

@@ -111,7 +111,7 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
         "todo",
     ] {
         assert_boundaries(
-            &root().join(format!("crates/builder-core/src/{module}.rs")),
+            &root().join(format!("crates/builder-core/src/domain/{module}.rs")),
             &[
                 &["rusqlite"],
                 &["crate", "store"],

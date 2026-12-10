@@ -3,7 +3,7 @@
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_core::{
     config::Profile,
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::{INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome},
 };
 use builder_provider::{Event, Provider};

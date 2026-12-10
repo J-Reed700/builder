@@ -1,6 +1,6 @@
 use builder_core::{
-    memory::{Memory, MemoryKind, TaskState, cosine},
-    protocol::{Message, Role},
+    domain::memory::{Memory, MemoryKind, TaskState, cosine},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 
@@ -232,14 +232,16 @@ fn latest_user_survives_long_tool_runs_without_reloading_all_history() {
 fn request(calls: &[(&str, &str)]) -> Message {
     let mut message = Message::text(Role::Assistant, "");
     for (id, name) in calls {
-        message.tool_calls.push(builder_core::protocol::ToolCall {
-            id: (*id).into(),
-            kind: "function".into(),
-            function: builder_core::protocol::Function {
-                name: (*name).into(),
-                arguments: "{}".into(),
-            },
-        });
+        message
+            .tool_calls
+            .push(builder_core::domain::protocol::ToolCall {
+                id: (*id).into(),
+                kind: "function".into(),
+                function: builder_core::domain::protocol::Function {
+                    name: (*name).into(),
+                    arguments: "{}".into(),
+                },
+            });
     }
     message
 }
@@ -266,7 +268,7 @@ fn tool_exchange_queries_filter_by_tool_cursor_call_and_limit() {
         .unwrap();
     assert!(store.claim_tool(&session, "s3").unwrap());
 
-    let ids = |runs: Vec<(i64, Message, builder_core::protocol::ToolCall)>| {
+    let ids = |runs: Vec<(i64, Message, builder_core::domain::protocol::ToolCall)>| {
         runs.into_iter()
             .map(|(_, _, call)| call.id)
             .collect::<Vec<_>>()

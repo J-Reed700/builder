@@ -1,7 +1,7 @@
 //! The agent's ordered working checklist. A list is never separate mutable
 //! state: it is the latest successful `todo_write` request in active original
 //! history, so rewind, compaction and restart agree with the journal.
-use crate::{execution::ToolOutcome, protocol::Message};
+use crate::{domain::execution::ToolOutcome, domain::protocol::Message};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -128,7 +128,7 @@ impl List {
     }
 
     /// The list a `todo_write` call records, if its arguments are valid.
-    pub fn from_call(call: &crate::protocol::ToolCall) -> Option<Self> {
+    pub fn from_call(call: &crate::domain::protocol::ToolCall) -> Option<Self> {
         (call.function.name == TOOL)
             .then(|| Self::decode(&call.function.arguments))
             .flatten()
@@ -163,7 +163,7 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Function, Role, ToolCall};
+    use crate::domain::protocol::{Function, Role, ToolCall};
     use serde_json::json;
 
     fn item(content: &str, status: Status) -> Item {

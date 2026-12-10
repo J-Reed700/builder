@@ -2,7 +2,7 @@
 use super::MemoryRuntime;
 use anyhow::{Context, Result};
 use builder_core::{
-    memory::{Memory, MemoryKind},
+    domain::memory::{Memory, MemoryKind},
     store::Store,
 };
 use builder_tools::{Action, Workspace};

@@ -17,10 +17,10 @@ use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig, ToolChoice},
-    protocol::{Message, Role, ToolCall},
-    research::Phase,
+    domain::protocol::{Message, Role, ToolCall},
+    domain::research::Phase,
+    domain::todo::List as TodoList,
     store::{AttemptOutcome, Store, ToolOutcome},
-    todo::List as TodoList,
 };
 use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use builder_tools::Action;

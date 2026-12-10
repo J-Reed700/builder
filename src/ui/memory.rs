@@ -13,7 +13,7 @@ use crate::memory::{
     ops::{self, Entry, Found, Scope, SearchResult},
 };
 use builder_core::config::{EmbeddingBackend, MemorySettings};
-use builder_core::memory::{Memory, TaskState};
+use builder_core::domain::memory::{Memory, TaskState};
 
 /// How the settings read to a person.
 pub fn backend_label(settings: &MemorySettings) -> &'static str {
@@ -297,7 +297,7 @@ pub fn consolidation_summary(report: &ConsolidationReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::memory::{Evidence, EvidenceKind, MemoryKind};
+    use builder_core::domain::memory::{Evidence, EvidenceKind, MemoryKind};
     use unicode_width::UnicodeWidthStr;
 
     fn memory(key: &str, text: &str) -> Memory {
