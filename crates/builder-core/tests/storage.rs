@@ -1,3 +1,4 @@
+use builder_core::domain::code_index::CodeIndexRepository;
 use builder_core::domain::image::ImageRef;
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::session::SessionRepository;

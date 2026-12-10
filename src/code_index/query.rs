@@ -5,6 +5,7 @@ use super::{
 };
 use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
+use builder_core::domain::code_index::CodeIndexRepository;
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::{
     config::PipelineSettings,
