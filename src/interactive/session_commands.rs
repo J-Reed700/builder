@@ -2171,6 +2171,55 @@ mod tests {
         assert_eq!(agent.profile.base_url, "http://127.0.0.1:7/v1");
     }
 
+    #[tokio::test]
+    async fn a_literal_header_set_with_set_is_stored_applied_resumed_and_shown_redacted() {
+        use super::super::overrides::handle_set_command;
+        const LITERAL: &str = "plain-secret-123";
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session("", ProfileOverrides::default());
+        handle_set_command(
+            &format!("headers.X-Org={LITERAL}"),
+            &mut agent,
+            &mut store,
+            &mut state,
+        )
+        .await
+        .unwrap();
+
+        // Applied to the profile the agent sends requests with.
+        assert_eq!(agent.profile.headers["x-org"].resolve().unwrap(), LITERAL);
+
+        // Stored with the session, and applied again when it is resumed.
+        let (saved, dropped) = store
+            .session_overrides(&agent.session, state.stack.base())
+            .unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(&saved, state.overrides());
+        let resumed = saved.apply_to(state.stack.base()).unwrap();
+        assert_eq!(resumed.headers["x-org"].resolve().unwrap(), LITERAL);
+
+        // Shown redacted in the listing `/set` and `/status` print, in the
+        // profile's own display and in `Debug`.
+        let listed: Vec<String> = state
+            .overrides()
+            .iter()
+            .map(|(key, action)| builder_core::config::describe_override(&key, &action))
+            .collect();
+        let shown = [
+            listed.join("\n"),
+            ProfileOverrides::describe_profile_setting(&agent.profile, "headers.x-org").unwrap(),
+            format!("{:?}", state.overrides()),
+            format!("{:?}", agent.profile),
+        ]
+        .join("\n");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+    }
+
     /// A `bare` profile whose planner routes to a profile that does not exist,
     /// and `local` falling back to it.
     fn session_with_an_unadoptable_fallback() -> Session {

@@ -411,3 +411,19 @@ pub(super) fn view(
     }
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_literal_header_override_is_shown_to_a_client_redacted() {
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["headers.X-Org=plain-secret-123".into()])
+            .unwrap();
+        let shown = json!(overrides_json(&overrides)).to_string();
+        assert!(shown.contains("headers.x-org"), "{shown}");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+    }
+}
