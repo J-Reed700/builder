@@ -1,6 +1,8 @@
 # Save as ~/.config/builder/config.toml (or $XDG_CONFIG_HOME/builder/config.toml).
 # Edit this file directly. CLI configuration commands are optional helpers.
 default_profile = "local"
+# Days an attached picture may go unused before it is deleted (0 = keep forever).
+# image_retention_days = 30
 
 [profiles.local]
 base_url = "http://localhost:11434/v1"

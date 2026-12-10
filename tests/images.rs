@@ -245,14 +245,14 @@ async fn a_missing_or_damaged_blob_is_a_marker_with_one_notice_not_an_error() {
     let bodies = requests.lock().unwrap();
     assert_eq!(bodies.len(), 2, "every request was sent");
     let first = bodies[0].to_string();
-    assert!(first.contains("[image unavailable: gone.png]"));
-    assert!(first.contains("[image unavailable: damaged.png]"));
+    assert!(first.contains("[image no longer stored: gone.png]"));
+    assert!(first.contains("[image no longer stored: damaged.png]"));
     assert!(!first.contains("image_url"));
     drop(bodies);
     assert_eq!(
         s.notices
             .iter()
-            .filter(|n| n.contains("image unavailable"))
+            .filter(|n| n.contains("image no longer stored"))
             .count(),
         1,
         "once per session, not per request"

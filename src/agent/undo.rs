@@ -530,6 +530,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rewind_works_when_the_pictures_have_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("undo", "local", dir.path(), "system").unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
+        let picture = store.put_image("gone.png", &png).unwrap();
+        store
+            .append(
+                &session,
+                &Message::text(Role::User, "look").with_images(vec![picture.clone()]),
+            )
+            .unwrap();
+        store
+            .append(&session, &Message::text(Role::Assistant, "ok"))
+            .unwrap();
+        // Expired: the store drops it.
+        assert_eq!(store.expire_images_unused_since(i64::MAX).unwrap(), 1);
+        assert_eq!(store.image_data(&picture).unwrap(), None);
+        let outcome = UndoManager::new(&workspace)
+            .undo_turns(&mut store, &session, 1, true, false)
+            .unwrap();
+        assert_eq!(outcome.turns_undone, 1);
+        assert_eq!(outcome.pictures, ["gone.png"]);
+    }
+
+    #[tokio::test]
     async fn undo_restores_modified_and_deletes_created_files_across_turns() {
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();

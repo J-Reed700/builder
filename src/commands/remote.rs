@@ -15,6 +15,7 @@ pub(crate) async fn run(
     crate::commands::config::validate_transient_override_scope(cli)?;
     let mut overrides = cli.profile_overrides()?;
     let config = Config::load(&config_home)?;
+    builder::startup::expire_images_in(&home, &config);
     let gate = builder_core::config::Gate::read(&cli.workspace, &config.trusted_workspaces)?;
     let (_, resolved) =
         builder::startup::start_profile(&config, &gate, cli.profile.as_deref(), &overrides)?;

@@ -64,7 +64,7 @@ impl<P> Agent<P> {
     /// its marker. At most [`MAX_REQUEST_IMAGES`] images and
     /// [`MAX_REQUEST_IMAGE_BYTES`] go, newest first; an older one is sent as
     /// `[earlier image omitted: NAME]`. A blob that is missing, or whose
-    /// SHA-256 no longer matches, is sent as `[image unavailable: NAME]`: one
+    /// SHA-256 no longer matches, is sent as `[image no longer stored: NAME]`: one
     /// lost picture never fails a request. Each of the two is said once per
     /// server and model.
     pub(super) fn load_images(
@@ -104,7 +104,7 @@ impl<P> Agent<P> {
         let key = self.image_key();
         if lost > 0 && self.notes_shown.first_time(&key, LOST_NOTICE) {
             emit(AgentEvent::MemoryNotice(format!(
-                "{lost} attached image(s) are missing from the session store or damaged; sending [image unavailable: NAME] in their place"
+                "{lost} attached image(s) are missing from the session store or damaged; sending [image no longer stored: NAME] in their place"
             )));
         }
         if omitted > 0 && self.notes_shown.first_time(&key, OMITTED_NOTICE) {
