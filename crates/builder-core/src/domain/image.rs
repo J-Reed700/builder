@@ -1,7 +1,7 @@
 //! Images a user sends to the model: the reference a message carries, format
 //! detection from the bytes, the size caps and the token estimate. The bytes
 //! themselves live in the session store as content-addressed blobs.
-use crate::config::Api;
+use super::protocol::Api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, io::Cursor, io::Read, path::Path, sync::Arc};
