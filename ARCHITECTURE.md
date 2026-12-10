@@ -848,17 +848,15 @@ subagent has its own. `PermissionsConfig` (allow, deny and ask lists) and
 the two `BUILDER_SANDBOX*` variables, while enforcement of the deny and ask lists
 belongs to the tool-execution pipeline.
 
-## Cost ledger
+## Usage ledger
 
-`Store::record_cost` adds one billed response to `model_costs` (schema 19), one
-row per model per session; a subagent's session writes to its parent's ledger, so
-the session's cap covers its helpers. `agent::cost` is the only way a call is
-billed: a `Tally` observes the `Event::Usage` of a call, `charge` writes it at the
-price from `Profile::effective_for_model(model).pricing`
-(`ModelPricing::cost_of`), and `ensure_within_cap` refuses the next request when
-the ledger has reached `max_cost_usd`. The main loop, a subagent's report,
-compaction, the user-memory handoff, memory extraction and research analysis
-(through `cost::Metered`) all use them. `/cost` reads `Store::session_costs`.
+`Store::record_usage` adds one reported response to `model_costs` (schema 19), one
+row per model per session; a subagent's session writes to its parent's ledger.
+`agent::usage` is the only way a call is recorded: a `Tally` observes the
+`Event::Usage` of a call and `record_usage` writes it under the model the profile
+runs. The main loop, a subagent's report, compaction, the user-memory handoff,
+memory extraction and research analysis (through `usage::Metered`) all use them.
+`/cost` reads `Store::session_usage`: calls and tokens per model, with no prices.
 
 ## Durable scheduling
 

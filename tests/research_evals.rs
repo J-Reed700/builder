@@ -260,7 +260,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                 && r["runtime_completed"] == true
                 && r["false_verified"] == false
         });
-    let report = json!({"suite":"research-v1","model":profile.model,"cases":reports,"limitations":"Two small held-out Rust contracts, not a general SWE benchmark. Prompt bytes are not token usage. Dollar cost is unavailable without endpoint usage/pricing. No memory shared between cases or ablations."});
+    let report = json!({"suite":"research-v1","model":profile.model,"cases":reports,"limitations":"Two small held-out Rust contracts, not a general SWE benchmark. Prompt bytes are not token usage. Dollar cost is not reported. No memory shared between cases or ablations."});
     if let Ok(path) = std::env::var("BUILDER_RESEARCH_EVAL_OUTPUT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     } else {

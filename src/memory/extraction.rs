@@ -4,7 +4,7 @@ use super::{
     MemoryRuntime, bounded,
     consolidation::{ConsolidationReport, normalized_tokens},
 };
-use crate::agent::cost;
+use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Profile,
@@ -262,7 +262,7 @@ impl MemoryRuntime {
             crate::agent::estimate_tokens(&request) + 2048 <= profile.context_tokens,
             "Extraction input exceeds profile context budget; deferred"
         );
-        let mut tally = cost::Tally::default();
+        let mut tally = usage::Tally::default();
         let result = tokio::time::timeout(
             Duration::from_secs(90),
             provider.complete_json(&request, 2048, &mut |event| {
@@ -271,7 +271,7 @@ impl MemoryRuntime {
             }),
         )
         .await;
-        cost::charge(store, session, profile, tally)?;
+        usage::record_usage(store, session, profile, tally)?;
         let message = match result {
             Ok(Ok(message)) => message,
             Ok(Err(error)) => {
