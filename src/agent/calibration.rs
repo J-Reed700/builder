@@ -21,10 +21,7 @@ use super::{Agent, AgentEvent, estimate_history_text_tokens, estimate_image_toke
 use anyhow::Result;
 use builder_core::domain::usage::UsageRepository;
 use builder_core::{
-    config::Profile,
-    domain::memory::digest,
-    domain::protocol::Message,
-    store::{Store, UsageSample},
+    config::Profile, domain::memory::digest, domain::protocol::Message, domain::usage::UsageSample,
 };
 use builder_provider::Provider;
 
@@ -78,7 +75,7 @@ impl Calibration {
     /// being read. A row that reads but is invalid, with a zero estimate,
     /// counts as no sample; an unreadable row does not, because the sample
     /// behind it may be fine.
-    fn try_stored(store: &Store, session: &str, source: &str) -> Result<Self> {
+    fn try_stored(store: &dyn UsageRepository, session: &str, source: &str) -> Result<Self> {
         Ok(Self(
             store
                 .usage_sample(session, source)?
@@ -88,7 +85,7 @@ impl Calibration {
 
     /// Like `try_stored`, for reads that only count: calibration is advisory,
     /// so an unreadable store reads as uncalibrated.
-    fn stored(store: &Store, session: &str, source: &str) -> Self {
+    fn stored(store: &dyn UsageRepository, session: &str, source: &str) -> Self {
         Self::try_stored(store, session, source).unwrap_or(Self(None))
     }
 
@@ -193,13 +190,17 @@ impl<P: Provider> Agent<P> {
     /// Calibration only tightens the budget, so it is advisory: a store that
     /// cannot be read reads as uncalibrated, which is the conservative raw
     /// estimate, rather than failing the request.
-    pub(super) fn load_calibration(&self, store: &Store) -> Calibration {
+    pub(super) fn load_calibration(&self, store: &dyn UsageRepository) -> Calibration {
         Calibration::stored(store, &self.session, &source(&self.profile))
     }
 
     /// The conversation as the server would count it in a request without
     /// tool definitions or runtime packets.
-    pub(super) fn tool_free_tokens(&self, store: &Store, messages: &[Message]) -> usize {
+    pub(super) fn tool_free_tokens(
+        &self,
+        store: &dyn UsageRepository,
+        messages: &[Message],
+    ) -> usize {
         self.load_calibration(store)
             .conversation(estimate_history_text_tokens(messages, &self.profile))
             + estimate_image_tokens(messages, self.profile.api)
@@ -215,7 +216,7 @@ impl<P: Provider> Agent<P> {
     /// this request its calibration.
     pub(super) fn record_usage(
         &self,
-        store: &mut Store,
+        store: &mut dyn UsageRepository,
         raw: RequestSize,
         reported: usize,
     ) -> Result<Calibration> {
@@ -237,7 +238,7 @@ impl<P: Provider> Agent<P> {
     /// notice and the child starts uncalibrated.
     pub(super) fn seed_calibration(
         &self,
-        store: &mut Store,
+        store: &mut dyn UsageRepository,
         child: &str,
         child_profile: &Profile,
         emit: &mut dyn FnMut(AgentEvent),

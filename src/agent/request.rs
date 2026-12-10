@@ -1,15 +1,15 @@
 //! Build a bounded request without changing original conversation messages.
 use super::calibration::RequestSize;
 use super::{
-    Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
+    Agent, AgentEvent, Repositories, estimate_history_text_tokens, estimate_image_tokens,
+    estimate_tokens,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
+    domain::execution::ToolOutcome,
     domain::protocol::{Message, Role},
     domain::research::Phase,
-    store::{Store, ToolOutcome},
 };
 use builder_provider::Provider;
 use serde_json::Value;
@@ -46,7 +46,7 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 struct RuntimeBlock {
     plan_notice: Option<Message>,
     guidance: Option<Message>,
-    /// Files the user attached to this turn; see `Store::turn_context`.
+    /// Files the user attached to this turn; see `SessionRepository::turn_context`.
     attachment_packet: Option<Message>,
     instruction_packet: Option<Message>,
     skill_catalog_packet: Option<Message>,
@@ -94,7 +94,7 @@ impl<P: Provider> Agent<P> {
 
     pub(super) async fn prepare_request(
         &self,
-        store: &mut Store,
+        store: &mut impl Repositories,
         context: RequestContext<'_>,
         output_budget: usize,
         emit: &mut dyn FnMut(AgentEvent),

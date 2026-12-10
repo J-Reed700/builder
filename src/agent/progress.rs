@@ -1,8 +1,8 @@
 //! Prompt guidance derived from durable progress and todo state.
 
 use builder_core::{
+    domain::execution::ToolOutcome,
     domain::protocol::{Message, Role},
-    store::ToolOutcome,
 };
 use builder_tools::Action;
 

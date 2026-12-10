@@ -3,7 +3,7 @@
 //! captured file changes and bounded diff for worktree mode), so broad
 //! investigations or isolated edits never flood or corrupt the parent's context.
 use crate::agent::{
-    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, SubagentActivity,
     allowance::OutputAllowance,
     run::BudgetEnd,
     usage,
@@ -11,10 +11,12 @@ use crate::agent::{
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::session::SessionRepository;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
+    domain::execution::{AttemptOutcome, ToolOutcome},
     domain::protocol::{Message, Role, ToolCall},
-    store::{Store, ToolOutcome, TurnFileCheckpointInput},
+    domain::session::TurnFileCheckpointInput,
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
 use serde_json::Value;
@@ -233,14 +235,14 @@ struct ChildSetup<'a> {
 }
 
 /// What a finished child run leaves for the parent to report.
-struct ChildRun {
+struct ChildRun<S> {
     /// The child's report, or why none could be written.
     written: Result<String>,
     /// Tool calls the child made.
     calls: usize,
     session: String,
     /// The connection the child ran on, for reading its history.
-    store: Store,
+    store: S,
 }
 
 /// Parameters for executing a write-capable subagent inside an isolated git worktree.
@@ -329,14 +331,14 @@ impl<P: Provider> Agent<P> {
     /// session, linked to `call`, its progress forwarded to the parent through
     /// `emit`, and, when its run stopped or ended without an answer, its
     /// report written from what it gathered.
-    async fn run_child(
+    async fn run_child<S: Repositories>(
         &self,
-        store: &Store,
+        store: &S,
         call: &ToolCall,
         requested_model: Option<&str>,
         setup: ChildSetup<'_>,
         emit: &Emit<'_, '_>,
-    ) -> Result<ChildRun> {
+    ) -> Result<ChildRun<S>> {
         let ChildSetup {
             title,
             system,
@@ -430,7 +432,7 @@ impl<P: Provider> Agent<P> {
     /// progress events while it runs and only the report afterwards.
     pub(crate) async fn delegate(
         &self,
-        store: &Store,
+        store: &impl Repositories,
         call: &ToolCall,
         description: &str,
         prompt: &str,
@@ -502,7 +504,7 @@ impl<P: Provider> Agent<P> {
     /// timeout, cancellation, or panic.
     pub(crate) async fn delegate_worktree(
         &self,
-        store: &Store,
+        store: &impl Repositories,
         call: &ToolCall,
         req: WorktreeSubagentRequest<'_>,
         emit: &Emit<'_, '_>,
@@ -602,7 +604,11 @@ impl<P: Provider> Agent<P> {
     /// record as soon as that file is written. A file's record is therefore
     /// durable before the next one is touched, and `/undo` covers whatever a
     /// crash or failure leaves behind.
-    async fn apply_worktree(&self, store: &mut Store, worktree: &IsolatedWorktree) -> ApplyOutcome {
+    async fn apply_worktree(
+        &self,
+        store: &mut dyn SessionRepository,
+        worktree: &IsolatedWorktree,
+    ) -> ApplyOutcome {
         let refuse = |reason: String| ApplyOutcome {
             error: Some(anyhow::anyhow!(
                 "no undo records can be saved ({reason}), so nothing was applied"
@@ -645,7 +651,7 @@ impl<P: Provider> Agent<P> {
     /// allowance before it writes anything.
     async fn report(
         &self,
-        store: &mut Store,
+        store: &mut (impl SessionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
         allowance: &mut OutputAllowance,
     ) -> Result<String> {
@@ -672,17 +678,13 @@ impl<P: Provider> Agent<P> {
                 Ok(_) => {
                     store.finish_attempt(
                         attempt,
-                        builder_core::store::AttemptOutcome::Failed,
+                        AttemptOutcome::Failed,
                         "Tool request during a tool-free report",
                     )?;
                     anyhow::bail!("Subagent requested tools instead of reporting");
                 }
                 Err(error) => {
-                    store.finish_attempt(
-                        attempt,
-                        builder_core::store::AttemptOutcome::Failed,
-                        &error.to_string(),
-                    )?;
+                    store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
                     if error.is::<builder_provider::OutputLimit>()
                         && allowance
                             .grow(
@@ -700,7 +702,7 @@ impl<P: Provider> Agent<P> {
             }
         };
         store.append(&self.session, &message)?;
-        store.finish_attempt(attempt, builder_core::store::AttemptOutcome::Complete, "")?;
+        store.finish_attempt(attempt, AttemptOutcome::Complete, "")?;
         message
             .content
             .filter(|text| !text.trim().is_empty())
@@ -1276,6 +1278,7 @@ mod worktree_child_tests {
 mod child_model_tests {
     use super::*;
     use builder_core::domain::session::SessionRepository;
+    use builder_core::store::Store;
     use builder_core::{config::ModelSettings, domain::protocol::Function};
     use std::sync::Mutex;
 

@@ -7,10 +7,12 @@ use crate::agent::{
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::session::SessionRepository;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::Profile,
+    domain::execution::AttemptOutcome,
+    domain::execution::ToolOutcome,
     domain::protocol::{Message, Role, ToolCall},
-    store::{AttemptOutcome, Store, ToolOutcome},
 };
 use builder_provider::{Event, OutputLimit, Provider};
 use builder_tools::Action;
@@ -984,7 +986,7 @@ struct FragmentSummaryParams<'a> {
 impl<P: Provider> Agent<P> {
     pub async fn compact(
         &self,
-        store: &mut Store,
+        store: &mut (impl SessionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
         let context_tokens = self.effective_context().await;
@@ -995,7 +997,7 @@ impl<P: Provider> Agent<P> {
     /// offers now, which a run has already resolved for its round.
     pub(super) async fn checkpoint_context(
         &self,
-        store: &mut Store,
+        store: &mut (impl SessionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
         context_tokens: usize,
     ) -> Result<bool> {
@@ -1142,7 +1144,7 @@ impl<P: Provider> Agent<P> {
     #[allow(clippy::too_many_arguments)]
     async fn summarize_older_messages(
         &self,
-        store: &mut Store,
+        store: &mut (impl SessionRepository + UsageRepository),
         older: &[Message],
         latest_user_text: &str,
         initial_budget: usize,
@@ -1206,7 +1208,7 @@ impl<P: Provider> Agent<P> {
 
     async fn summarize_fragment(
         &self,
-        store: &mut Store,
+        store: &mut (impl SessionRepository + UsageRepository),
         mut request: Vec<Message>,
         params: FragmentSummaryParams<'_>,
         emit: &mut dyn FnMut(AgentEvent),

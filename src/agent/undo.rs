@@ -1,14 +1,14 @@
 //! Turn-linked file restoration for `/undo` and `/rewind`.
 //!
-//! [`UndoManager`] reads durable `turn_file_checkpoints` from [`Store`],
-//! collapses multi-turn edits per file to the earliest pre-turn state, and
-//! validates strict workspace path containment and backup integrity for every
-//! file before touching disk. A missing or pruned backup aborts the whole undo
-//! unless the file is provably unchanged since before the turn. Content that
-//! was edited outside Builder since the undone turn is copied to a fresh backup
-//! before it is overwritten or deleted, and each copy is reported. A file that
-//! already holds its pre-turn state (an undo being retried) is left alone and
-//! never reported as an external edit.
+//! [`UndoManager`] reads durable `turn_file_checkpoints` from the
+//! [`SessionRepository`], collapses multi-turn edits per file to the earliest
+//! pre-turn state, and validates strict workspace path containment and backup
+//! integrity for every file before touching disk. A missing or pruned backup
+//! aborts the whole undo unless the file is provably unchanged since before the
+//! turn. Content that was edited outside Builder since the undone turn is
+//! copied to a fresh backup before it is overwritten or deleted, and each copy
+//! is reported. A file that already holds its pre-turn state (an undo being
+//! retried) is left alone and never reported as an external edit.
 //!
 //! Undo restores file *content*, not mode: checkpoints do not record
 //! permissions, so a restored or recreated file keeps the mode it has now (or
@@ -25,7 +25,7 @@
 
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{domain::memory::digest, domain::session::TurnFileCheckpoint, store::Store};
+use builder_core::{domain::memory::digest, domain::session::TurnFileCheckpoint};
 use builder_tools::{Workspace, validate_backup_path};
 use std::collections::BTreeMap;
 
@@ -116,7 +116,8 @@ pub struct UndoOutcome {
     pub pictures: Vec<String>,
 }
 
-/// Coordinates turn-linked file checkpoints between [`Workspace`] and [`Store`].
+/// Coordinates turn-linked file checkpoints between [`Workspace`] and the
+/// [`SessionRepository`].
 pub struct UndoManager<'a> {
     workspace: &'a Workspace,
 }
@@ -135,7 +136,7 @@ impl<'a> UndoManager<'a> {
     /// fails the whole call with an error naming it.
     pub fn restore_to_turn(
         &self,
-        store: &Store,
+        store: &dyn SessionRepository,
         session_id: &str,
         min_turn_id: i64,
     ) -> Result<FileRestoreReport> {
@@ -277,7 +278,7 @@ impl<'a> UndoManager<'a> {
     /// Those of [`Self::undo_turns`] for a file that cannot be restored safely.
     pub fn files_to_restore(
         &self,
-        store: &Store,
+        store: &dyn SessionRepository,
         session_id: &str,
         turns: usize,
     ) -> Result<Vec<String>> {
@@ -302,7 +303,7 @@ impl<'a> UndoManager<'a> {
     /// 3. Prunes newly unreferenced backups in `.builder/backups/`.
     pub fn undo_turns(
         &self,
-        store: &mut Store,
+        store: &mut dyn SessionRepository,
         session_id: &str,
         turns: usize,
         restore_files: bool,
@@ -476,6 +477,7 @@ mod tests {
     use super::*;
     use builder_core::domain::image::ImageRepository;
     use builder_core::domain::session::SessionRepository;
+    use builder_core::store::Store;
     use builder_core::{
         domain::protocol::{Function, Message, Role, ToolCall},
         store::TurnFileCheckpointInput,
