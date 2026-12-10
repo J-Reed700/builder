@@ -4,7 +4,7 @@
 //! write them under the session lock.
 
 use super::{RemoteOptions, error::ApiError};
-use crate::agent::{MacroPhaseRouter, RoleTable};
+use crate::agent::RoleTable;
 use anyhow::Result;
 use builder_core::{
     config::{Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override},
@@ -272,9 +272,7 @@ pub(super) fn role_table(
     let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
     let admission =
         crate::session::targets::admission(stack, user, inputs, options.profile.as_deref());
-    let router = MacroPhaseRouter::new(name.to_owned(), running, user.profiles.clone())
-        .with_admission(admission);
-    Ok(router.role_table())
+    Ok(crate::session::router_for(name, &running, user, overrides, admission).role_table())
 }
 
 /// A role target this edit sets must be one the router would adopt. One it
