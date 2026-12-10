@@ -18,7 +18,7 @@
 
 use anyhow::Result;
 use builder_core::config::Profile;
-use builder_provider::{Endpoint, GateStatus, Provider, gate};
+use builder_provider::{Endpoint, GateStatus, Provider, is_model_mismatch};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
 
@@ -118,7 +118,7 @@ pub fn evaluate_idle_extraction_guard(
                 ),
             };
         }
-        if gate::is_model_mismatch(gate_status, &input.profile.model) {
+        if is_model_mismatch(gate_status, &input.profile.model) {
             let loaded = gate_status.active_model.as_deref().unwrap_or("unknown");
             return IdleExtractionDecision::Defer {
                 reason: format!(

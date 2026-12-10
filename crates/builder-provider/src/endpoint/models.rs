@@ -1,5 +1,5 @@
 //! Model catalog parsing and merging of `/v1/models` with optional [`GateStatus`].
-use crate::gate::{GateStatus, contains_ci, non_empty_str, positive_usize};
+use crate::endpoint::gate::{GateStatus, contains_ci, non_empty_str, positive_usize};
 use serde_json::Value;
 
 /// One advertised or switchable model entry returned by discovery.
@@ -400,7 +400,7 @@ mod tests {
                 "switching_to": null
             }
         });
-        let gate = crate::gate::parse_gate_status(&gate_json).unwrap();
+        let gate = crate::endpoint::gate::parse_gate_status(&gate_json).unwrap();
         assert!(
             !gate
                 .backend_aliases

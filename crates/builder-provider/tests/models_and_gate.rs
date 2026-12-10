@@ -583,7 +583,7 @@ async fn lazy_swap_does_not_poison_props_and_reprobes_automatically_after_swap()
 
 #[tokio::test]
 async fn a_gate_reply_over_a_mebibyte_is_refused() {
-    use builder_provider::gate::GateSwitchError;
+    use builder_provider::GateSwitchError;
 
     let (addr, server) = spawn_mock(|req| {
         if req.target == "/gate/switch" {
@@ -645,7 +645,7 @@ async fn a_swap_goes_through_the_profiles_proxy_like_any_other_request() {
 
 #[tokio::test]
 async fn switch_gate_model_retries_transient_errors_and_returns_typed_invalid_model() {
-    use builder_provider::gate::GateSwitchError;
+    use builder_provider::GateSwitchError;
     use std::sync::atomic::AtomicUsize;
 
     let attempts = Arc::new(AtomicUsize::new(0));

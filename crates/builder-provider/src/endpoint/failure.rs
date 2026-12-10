@@ -1,5 +1,5 @@
 use crate::OutputLimit;
-use crate::reply::{MalformedToolCall, MissingResponse};
+use crate::protocol::reply::{MalformedToolCall, MissingResponse};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 
