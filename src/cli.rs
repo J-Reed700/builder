@@ -196,16 +196,31 @@ pub enum ConfigCommand {
     },
     /// Remove a profile, unless it is the default or something still uses it.
     Remove { name: String },
+    /// List the built-in provider presets `connect` takes.
+    Presets,
+    /// Add a profile from a built-in provider preset (see `presets`); an
+    /// existing profile is never replaced.
+    Connect {
+        /// A preset id or alias.
+        preset: String,
+        /// Profile name; defaults to the preset's id.
+        #[arg(long)]
+        name: Option<String>,
+        /// Make the new profile the default.
+        #[arg(long)]
+        default: bool,
+    },
     /// Add a profile; an existing one is never replaced. URL includes /v1 if
     /// required by your server.
     /// `--api anthropic` talks to Claude directly (base URL defaults to
     /// https://api.anthropic.com/v1).
     Add {
         name: String,
-        /// Wire protocol: openai (any OpenAI-compatible server) or anthropic (Claude).
+        /// Wire protocol: openai (any OpenAI-compatible server), openai-responses,
+        /// anthropic (Claude) or gemini.
         #[arg(long, value_enum, default_value_t = ApiArg::Openai)]
         api: ApiArg,
-        /// Required for openai profiles; defaults to Anthropic for anthropic profiles.
+        /// Required except for anthropic profiles, which default to Anthropic.
         #[arg(long)]
         base_url: Option<String>,
         #[arg(long)]
@@ -237,13 +252,17 @@ pub enum ConfigCommand {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum ApiArg {
     Openai,
+    OpenaiResponses,
     Anthropic,
+    Gemini,
 }
 impl From<ApiArg> for builder_core::config::Api {
     fn from(value: ApiArg) -> Self {
         match value {
             ApiArg::Openai => Self::OpenAi,
+            ApiArg::OpenaiResponses => Self::OpenAiResponses,
             ApiArg::Anthropic => Self::Anthropic,
+            ApiArg::Gemini => Self::Gemini,
         }
     }
 }

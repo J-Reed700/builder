@@ -10,6 +10,7 @@ use super::{
     overrides::{await_gate_swap, effective_profile, split_args},
     permissions::PermissionPolicy,
 };
+use crate::{cli::Approval, commands};
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{
@@ -35,6 +36,9 @@ pub(super) struct SessionState {
     pub(super) overrides: ProfileOverrides,
     pub(super) router: MacroPhaseRouter,
     pub(super) permissions: PermissionPolicy,
+    /// The session started `--approval read-only`, which `/approval` may not
+    /// lift.
+    pub(super) approval_locked: bool,
 }
 
 impl SessionState {
@@ -67,6 +71,7 @@ impl SessionState {
             overrides,
             router,
             permissions,
+            approval_locked: false,
         }
     }
 
@@ -359,6 +364,72 @@ fn print_profile_list(state: &SessionState, agent: &Agent<Endpoint>) {
         );
     }
     println!("\n  Usage: /profile <name>\n");
+}
+
+/// Handle `/connect [preset [name]]`: list the built-in presets, or add one
+/// as a profile through the same function `builder config connect` uses. It
+/// does not switch to the new profile; `/profile` does.
+pub(super) fn handle_connect_command(arg_str: &str, state: &mut SessionState) -> Result<()> {
+    let args = split_args(arg_str)?;
+    ensure!(args.len() <= 2, "Usage: /connect [preset [name]]");
+    let Some(preset) = args.first() else {
+        commands::config::print_presets("/connect");
+        return Ok(());
+    };
+    let (preset, name) = state.config.update(&state.config_home, None, |latest| {
+        latest.connect_preset(preset, args.get(1).map(String::as_str), false)
+    })?;
+    state.refresh_config_from_disk();
+    println!(
+        "\n  {}\n  Switch to it with /profile {}\n",
+        commands::config::connect_report(preset, &name),
+        ui::safe(&name)
+    );
+    Ok(())
+}
+
+/// Handle `/approval [ask|read-only|trust]`: show or change how this session
+/// treats actions that need approval. A session started with `--approval
+/// read-only` stays read-only.
+pub(super) fn handle_approval_command(
+    arg_str: &str,
+    agent: &mut Agent<Endpoint>,
+    state: &SessionState,
+) -> Result<()> {
+    use clap::ValueEnum;
+    let modes: Vec<String> = Approval::value_variants()
+        .iter()
+        .filter_map(|mode| mode.to_possible_value())
+        .map(|value| value.get_name().to_owned())
+        .collect();
+    let usage = format!("Usage: /approval [{}]", modes.join("|"));
+    let args = split_args(arg_str)?;
+    ensure!(args.len() <= 1, "{usage}");
+    let Some(arg) = args.first() else {
+        println!(
+            "\n  Approval mode: {}{}\n  {usage}\n",
+            super::approval_label(agent.approval),
+            if state.approval_locked {
+                " (locked: this session started read-only)"
+            } else {
+                ""
+            }
+        );
+        return Ok(());
+    };
+    let mode: ApprovalMode = Approval::from_str(arg, true)
+        .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?
+        .into();
+    ensure!(
+        !state.approval_locked || mode == ApprovalMode::ReadOnly,
+        "This session started with --approval read-only, which /approval cannot lift. Restart without it to change the mode."
+    );
+    agent.approval = mode;
+    println!(
+        "\n  Approval mode: {}\n",
+        super::approval_label(agent.approval)
+    );
+    Ok(())
 }
 
 /// Handle `/plan [on|off|execute|status]`: interactive planning mode with
@@ -1563,6 +1634,68 @@ mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("--save"), "{error}");
         assert_eq!(state.profile_name, "local");
+    }
+
+    #[test]
+    fn connect_adds_a_preset_as_a_profile_and_never_replaces_one() {
+        let Session {
+            mut state, _home, ..
+        } = session_with_reviewer();
+        state.config.save(&state.config_home).unwrap();
+        handle_connect_command("", &mut state).unwrap();
+        handle_connect_command("ollama home", &mut state).unwrap();
+        assert!(state.config.profiles.contains_key("home"));
+        // On disk, not only in memory.
+        assert!(
+            Config::load(&state.config_home)
+                .unwrap()
+                .profiles
+                .contains_key("home")
+        );
+        assert_eq!(state.profile_name, "local", "connecting does not switch");
+
+        let error = handle_connect_command("lmstudio home", &mut state).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(
+            state.config.profiles["home"].base_url,
+            "http://localhost:11434/v1"
+        );
+        assert!(handle_connect_command("nonesuch", &mut state).is_err());
+        assert!(handle_connect_command("a b c", &mut state).is_err());
+    }
+
+    #[test]
+    fn approval_changes_the_mode_unless_the_session_started_read_only() {
+        let Session {
+            mut agent,
+            mut state,
+            _home,
+            ..
+        } = session_with_reviewer();
+        handle_approval_command("", &mut agent, &state).unwrap();
+        for (text, mode) in [
+            ("trust", ApprovalMode::Trust),
+            ("READ-ONLY", ApprovalMode::ReadOnly),
+            ("ask", ApprovalMode::Ask),
+        ] {
+            handle_approval_command(text, &mut agent, &state).unwrap();
+            assert_eq!(agent.approval, mode);
+        }
+        let error = handle_approval_command("auto", &mut agent, &state).unwrap_err();
+        assert!(
+            format!("{error}").contains("ask|read-only|trust"),
+            "{error}"
+        );
+        assert!(handle_approval_command("trust ask", &mut agent, &state).is_err());
+
+        state.approval_locked = true;
+        agent.approval = ApprovalMode::ReadOnly;
+        for text in ["ask", "trust"] {
+            let error = handle_approval_command(text, &mut agent, &state).unwrap_err();
+            assert!(error.to_string().contains("cannot lift"), "{error}");
+            assert_eq!(agent.approval, ApprovalMode::ReadOnly);
+        }
+        handle_approval_command("read-only", &mut agent, &state).unwrap();
     }
 
     #[test]
