@@ -93,12 +93,21 @@ pub enum Command {
         origin: Option<String>,
     },
     /// Start interactive chat (also the default command).
-    Chat { prompt: Option<String> },
+    Chat {
+        prompt: Option<String>,
+        /// Attach an image file to the first prompt; repeatable.
+        #[arg(long = "image", value_name = "PATH", requires = "prompt")]
+        images: Vec<String>,
+    },
     /// Run one task. Use '-' to read the prompt from stdin.
     Run {
         prompt: String,
         #[arg(long)]
         session: Option<String>,
+        /// Attach an image file; repeatable. Paths written in the prompt are
+        /// never attached on their own.
+        #[arg(long = "image", value_name = "PATH")]
+        images: Vec<String>,
     },
     /// Reopen a saved session and retry any unfinished turn.
     Resume { session: Option<String> },
