@@ -1,6 +1,6 @@
 use super::{
     maintenance::{MemoryTask, reap_memory_task, start_memory_task, stop_memory_task},
-    permissions::PermissionPolicy,
+    permissions::{PermissionPolicy, TerminalPolicy},
     session_commands::SessionState,
 };
 use anyhow::{Result, ensure};
@@ -150,7 +150,7 @@ fn end_grants_on_profile_change(event: &AgentEvent, permissions: &mut Permission
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interactive::permissions::ApprovalChoice;
+    use builder::agent::permissions::ApprovalChoice;
     use builder::agent::{ApprovalMode, MacroPhase, TransitionReason};
     use builder_tools::Action;
 
