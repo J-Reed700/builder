@@ -10,6 +10,7 @@ mod overrides;
 mod permissions;
 mod routing;
 mod session_commands;
+mod session_state;
 
 pub(crate) use driver::drive;
 pub(crate) use model_menu::pick as pick_model;
@@ -22,10 +23,11 @@ use self::{
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     routing::handle_routing_command,
     session_commands::{
-        SessionState, handle_approval_command, handle_connect_command, handle_escalate_command,
+        handle_approval_command, handle_connect_command, handle_escalate_command,
         handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
         print_status_panel,
     },
+    session_state::SessionState,
 };
 use crate::commands;
 use anyhow::{Context, Result, ensure};
