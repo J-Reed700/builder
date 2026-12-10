@@ -19,7 +19,7 @@ impl Workspace {
         path: &Path,
         content: &str,
         expected: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<FileMutationRecord>)> {
         ensure!(content.len() as u64 <= MAX_FILE, "Write exceeds 2 MiB");
         if path.exists() {
             ensure!(path.is_file(), "Not a regular file");
@@ -32,9 +32,12 @@ impl Workspace {
         // (which creates `.builder/`) nor a prior read of the file.
         if path.exists() && std::fs::read(path)? == content.as_bytes() {
             self.remember(path, builder_core::memory::digest(content.as_bytes()));
-            return Ok(format!(
-                "UNCHANGED: {} already has the requested contents; no file was written",
-                path.display()
+            return Ok((
+                format!(
+                    "UNCHANGED: {} already has the requested contents; no file was written",
+                    path.display()
+                ),
+                None,
             ));
         }
         ensure!(
@@ -117,19 +120,16 @@ impl Workspace {
         let after_sha256 = builder_core::memory::digest(content.as_bytes());
         self.remember(path, after_sha256.clone());
         let backup_rel = backup.as_ref().map(|(_, rel)| rel.clone());
-        if let Ok(rel) = path.strip_prefix(&self.root) {
-            let relative_path = rel.to_string_lossy().replace('\\', "/");
-            self.recent_mutations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(FileMutationRecord {
-                    relative_path,
-                    existed,
-                    backup_path: backup_rel.clone(),
-                    before_sha256,
-                    after_sha256,
-                });
-        }
+        let mutation = path
+            .strip_prefix(&self.root)
+            .ok()
+            .map(|rel| FileMutationRecord {
+                relative_path: rel.to_string_lossy().replace('\\', "/"),
+                existed,
+                backup_path: backup_rel.clone(),
+                before_sha256,
+                after_sha256,
+            });
         if backup_rel.is_some() {
             let mut protected = self
                 .protected_backups
@@ -141,7 +141,7 @@ impl Workspace {
             }
             let _ = backups::prune_backups_with_policy(&self.root, self.backup_policy, &protected);
         }
-        Ok(format!(
+        let receipt = format!(
             "Wrote {} bytes to {}.{}{}",
             content.len(),
             path.display(),
@@ -153,7 +153,22 @@ impl Workspace {
                     " Warning: the directory entry could not be flushed to disk, so the write may not survive a crash: {error}"
                 ))
                 .unwrap_or_default()
-        ))
+        );
+        Ok((receipt, mutation))
+    }
+
+    /// [`Self::write`], keeping the record of the mutation it made for the
+    /// caller that is running the action.
+    pub(super) fn record_write(
+        &self,
+        path: &Path,
+        content: &str,
+        expected: Option<&str>,
+        mutations: &mut Vec<FileMutationRecord>,
+    ) -> Result<String> {
+        let (receipt, mutation) = self.write(path, content, expected)?;
+        mutations.extend(mutation);
+        Ok(receipt)
     }
 
     pub(super) fn remember(&self, path: &Path, hash: String) {

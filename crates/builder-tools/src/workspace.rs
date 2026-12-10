@@ -48,7 +48,6 @@ const MAX_OUTPUT: usize = 32 * 1024;
 pub struct Workspace {
     root: PathBuf,
     observed: Arc<Mutex<HashMap<PathBuf, String>>>,
-    recent_mutations: Arc<Mutex<Vec<FileMutationRecord>>>,
     protected_backups: Arc<Mutex<HashSet<String>>>,
     backup_policy: BackupRetentionPolicy,
     sandbox: SandboxPolicy,
@@ -67,6 +66,14 @@ pub struct Workspace {
     /// [`builder_core::config::location::directory`]). File tools refuse it
     /// and the sandbox hides it.
     config_dir: PathBuf,
+}
+
+/// What an action returned, and the file mutations it made, including those
+/// made before it failed: a tool that errors after writing still changed the
+/// file. See [`Workspace::execute_recorded`].
+pub struct Recorded {
+    pub result: Result<String>,
+    pub mutations: Vec<FileMutationRecord>,
 }
 
 /// What every tool call in a workspace is held to besides the workspace's own
@@ -173,7 +180,6 @@ impl Workspace {
         let hooks = HookRunner::load_for_workspace(gate.honored(trust::HOOKS_FILE), &config_dir);
         Ok(Self {
             observed: Arc::new(Mutex::new(HashMap::new())),
-            recent_mutations: Arc::new(Mutex::new(Vec::new())),
             protected_backups: Arc::new(Mutex::new(HashSet::new())),
             backup_policy: BackupRetentionPolicy::default(),
             sandbox: SandboxPolicy::from_config_and_env(&policy.sandbox)
@@ -242,15 +248,6 @@ impl Workspace {
     pub fn with_backup_policy(mut self, policy: BackupRetentionPolicy) -> Self {
         self.backup_policy = policy;
         self
-    }
-
-    /// Drain and return file mutations captured since the previous call.
-    pub fn take_mutations(&self) -> Vec<FileMutationRecord> {
-        let mut guard = self
-            .recent_mutations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
     }
 
     /// Update the set of backup paths currently referenced by durable turn
@@ -488,7 +485,7 @@ impl Workspace {
     pub async fn execute(&self, action: &Action) -> Result<String> {
         self.enforce(action, None)?;
         self.gate(action).await?;
-        self.run_gated(action).await
+        self.run_gated(action).await.result
     }
 
     /// Run an action that already passed [`Self::gate`].
@@ -501,8 +498,7 @@ impl Workspace {
     /// answered by anyone; a caller that asked the user and was told yes uses
     /// [`Self::execute_approved`].
     pub async fn execute_gated(&self, action: &Action) -> Result<String> {
-        self.enforce(action, None)?;
-        self.run_gated(action).await
+        self.execute_recorded(action, None).await.result
     }
 
     /// [`Self::execute_gated`] for a call the user was asked about and
@@ -512,8 +508,25 @@ impl Workspace {
         action: &Action,
         approval: UserApproval,
     ) -> Result<String> {
-        self.enforce(action, Some(&approval))?;
-        self.run_gated(action).await
+        self.execute_recorded(action, Some(approval)).await.result
+    }
+
+    /// [`Self::execute_gated`], or [`Self::execute_approved`] when the user
+    /// approved the call, that also returns the file mutations the action
+    /// made, including those made before it failed: a tool that errors after
+    /// writing still changed the file.
+    pub async fn execute_recorded(
+        &self,
+        action: &Action,
+        approval: Option<UserApproval>,
+    ) -> Recorded {
+        match self.enforce(action, approval.as_ref()) {
+            Ok(()) => self.run_gated(action).await,
+            Err(error) => Recorded {
+                result: Err(error),
+                mutations: Vec::new(),
+            },
+        }
     }
 
     /// Judge `action` against `[permissions]`: the tool rules for every action
@@ -539,8 +552,13 @@ impl Workspace {
         }
     }
 
-    async fn run_gated(&self, action: &Action) -> Result<String> {
-        self.execute_inner(action).await.map_err(redact_error)
+    async fn run_gated(&self, action: &Action) -> Recorded {
+        let mut mutations = Vec::new();
+        let result = self
+            .execute_inner(action, &mut mutations)
+            .await
+            .map_err(redact_error);
+        Recorded { result, mutations }
     }
 
     /// Run the `PostToolUse` hooks for a call that ran, and return the feedback
@@ -613,7 +631,11 @@ impl Workspace {
         relative.to_string_lossy().replace('\\', "/")
     }
 
-    async fn execute_inner(&self, action: &Action) -> Result<String> {
+    async fn execute_inner(
+        &self,
+        action: &Action,
+        mutations: &mut Vec<FileMutationRecord>,
+    ) -> Result<String> {
         let output = match action {
             Action::ListFiles { .. } | Action::ReadFile { .. } | Action::Search { .. } => {
                 return self.inspect_enforced(action);
@@ -634,16 +656,17 @@ impl Workspace {
             Action::WriteFile { path, content } => {
                 let resolved = self.resolve(path)?;
                 let expected = self.observed_hash(&resolved);
-                self.write(&resolved, content, expected.as_deref())?
+                self.record_write(&resolved, content, expected.as_deref(), mutations)?
             }
             Action::EditFile { path, old, new } => {
                 let path = self.resolve(path)?;
                 let expected = self.observed_hash(&path);
                 let content = self.read(&path)?;
-                self.write(
+                self.record_write(
                     &path,
                     &replace(&content, old, new, false)?,
                     expected.as_deref(),
+                    mutations,
                 )?
             }
             Action::MultiEdit { path, edits } => {
@@ -666,7 +689,7 @@ impl Workspace {
                         },
                     )?;
                 }
-                self.write(&path, &content, expected.as_deref())?
+                self.record_write(&path, &content, expected.as_deref(), mutations)?
             }
             Action::ApplyPatch { path, patch, edits } => match (patch.as_deref(), edits.as_deref())
             {
@@ -675,7 +698,12 @@ impl Workspace {
                     let content = self.read(&resolved)?;
                     let outcome = patch::apply_unified_diff(&content, diff)?;
                     let expected = self.observed_hash(&resolved);
-                    let receipt = self.write(&resolved, &outcome.content, expected.as_deref())?;
+                    let receipt = self.record_write(
+                        &resolved,
+                        &outcome.content,
+                        expected.as_deref(),
+                        mutations,
+                    )?;
                     format_patch_receipt(receipt, &outcome)
                 }
                 (None, Some(line_edits)) => {
@@ -683,7 +711,12 @@ impl Workspace {
                     let content = self.read(&resolved)?;
                     let outcome = patch::apply_line_edits(&content, line_edits)?;
                     let expected = self.observed_hash(&resolved);
-                    let receipt = self.write(&resolved, &outcome.content, expected.as_deref())?;
+                    let receipt = self.record_write(
+                        &resolved,
+                        &outcome.content,
+                        expected.as_deref(),
+                        mutations,
+                    )?;
                     format_patch_receipt(receipt, &outcome)
                 }
                 (Some(_), Some(_)) => {
