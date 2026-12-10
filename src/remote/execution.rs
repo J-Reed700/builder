@@ -375,7 +375,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             &options.flags_for(&config, &name)?,
         );
         let snapshot = builder_core::config::SessionInputs::read(&inputs);
-        let small = stack.utility_target(&config, &profile, &snapshot)?;
+        let small = options.utility_target(&stack, &config, &profile, &snapshot)?;
         let extraction = stack.extraction_target(&config, &snapshot)?;
         let admission = options.admission(&stack, &config, inputs);
         // The project's tightenings are part of the config this run reads.
