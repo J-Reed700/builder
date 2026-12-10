@@ -89,6 +89,13 @@ impl RemoteOptions {
         })
     }
 
+    /// Whether the host fixes the endpoint profile to one other than `name`
+    /// and `name` is not the chat's own: a call there would move the chat to
+    /// a profile no request may select ([`Self::admission`]).
+    fn pins_away_from(&self, stack: &Stack, name: &str) -> bool {
+        name != stack.name() && self.fixes_another_than(name)
+    }
+
     /// [`Stack::utility_target`] under the profile the host fixes: a
     /// `routing.small` that names another profile is not used, as the router
     /// refuses a role that would move the chat there ([`Self::admission`]),
@@ -105,11 +112,33 @@ impl RemoteOptions {
             .small
             .as_ref()
             .and_then(|target| target.profile.as_deref())
-            .is_some_and(|name| name != stack.name() && self.fixes_another_than(name));
+            .is_some_and(|name| self.pins_away_from(stack, name));
         if elsewhere {
             return Ok(None);
         }
         stack.utility_target(user, running, inputs)
+    }
+
+    /// [`Stack::extraction_target`] under the profile the host fixes, the way
+    /// [`Self::utility_target`] is: a `memory.extraction_profile` that names
+    /// another profile is not used, and extraction runs on the utility
+    /// profile, as it does when the setting is unset.
+    pub(crate) fn extraction_target(
+        &self,
+        stack: &Stack,
+        user: &Config,
+        inputs: &SessionInputs,
+    ) -> Result<Option<Profile>> {
+        let elsewhere = user
+            .memory
+            .extraction_profile
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|name| self.pins_away_from(stack, name));
+        if elsewhere {
+            return Ok(None);
+        }
+        stack.extraction_target(user, inputs)
     }
 
     /// The command-line overrides that apply to a chat on the configured
@@ -508,6 +537,31 @@ mod tests {
             Some("cloud-model")
         );
         assert_eq!(utility(&options(Some("local"), &[])), None);
+    }
+
+    #[test]
+    fn a_pinned_host_does_not_send_memory_extraction_to_another_profile() {
+        let mut config = config();
+        config.memory.extraction_profile = Some("cloud".into());
+        let extraction = |host: &RemoteOptions| {
+            let stack = Stack::open(&config, &[], Some("local")).unwrap();
+            let inputs = SessionInputs::read(&SessionInputs::fixed(
+                &ProfileOverrides::default(),
+                &host.flags_for(&config, "local").unwrap(),
+            ));
+            host.extraction_target(&stack, &config, &inputs)
+                .unwrap()
+                .map(|profile| profile.model)
+        };
+        assert_eq!(
+            extraction(&options(None, &[])).as_deref(),
+            Some("cloud-model")
+        );
+        assert_eq!(
+            extraction(&options(Some("cloud"), &[])).as_deref(),
+            Some("cloud-model")
+        );
+        assert_eq!(extraction(&options(Some("local"), &[])), None);
     }
 
     #[test]
