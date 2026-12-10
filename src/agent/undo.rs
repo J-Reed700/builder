@@ -172,9 +172,11 @@ impl<'a> UndoManager<'a> {
             let path = planned.entry.path;
             match planned.action {
                 RestoreAction::Restore(bytes) => {
-                    self.workspace
+                    let warning = self
+                        .workspace
                         .restore_file_bytes(&path, &bytes)
                         .with_context(|| format!("Failed to restore '{path}'"))?;
+                    report.warnings.extend(warning);
                     report.restored.push(path);
                 }
                 RestoreAction::Delete => {
@@ -976,6 +978,36 @@ mod tests {
         );
         assert!(
             outcome.files.warnings[0].contains("recreated"),
+            "{:?}",
+            outcome.files.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_whose_directory_cannot_be_flushed_still_restores_and_warns() {
+        let mut fx = Fixture::new();
+        std::fs::write(fx.path("a.txt"), "original\n").unwrap();
+        fx.apply_change("a.txt", Some(b"changed\n"));
+        let Some(unflushable) = builder_core::atomic_file::unflushable_directory(fx.dir.path())
+        else {
+            return;
+        };
+
+        let outcome = fx.undo().unwrap();
+
+        drop(unflushable);
+        assert_eq!(outcome.files.restored, vec!["a.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(fx.path("a.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(
+            outcome
+                .files
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("could not be flushed")),
             "{:?}",
             outcome.files.warnings
         );
