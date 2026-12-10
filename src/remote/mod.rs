@@ -308,9 +308,21 @@ impl Shared {
     /// Drop `session`'s policy when it holds no grant, so a chat that never
     /// asked for one leaves nothing in the map.
     fn forget_ungranted(&self, session: &str) {
-        self.policies.lock().unwrap().retain(|id, policy| {
-            id != session || policy.lock().unwrap().session_summary().is_some()
+        // Poisoned locks are read through: this runs while a panic unwinds.
+        let mut policies = self
+            .policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ungranted = policies.get(session).is_some_and(|policy| {
+            policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_summary()
+                .is_none()
         });
+        if ungranted {
+            policies.remove(session);
+        }
     }
     /// Drop `session`'s policy, with its grants, when the chat is archived or
     /// gone, so the map follows the chats that can still run.

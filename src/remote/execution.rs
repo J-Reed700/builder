@@ -569,6 +569,19 @@ struct RunInput {
     attachments: super::files::Attachments,
 }
 
+/// Drops a chat's policy entry when the run ends, however it ends (finished,
+/// failed or panicked), unless the policy holds a grant.
+struct ForgetUngranted<'a> {
+    shared: &'a Shared,
+    session: &'a str,
+}
+
+impl Drop for ForgetUngranted<'_> {
+    fn drop(&mut self) {
+        self.shared.forget_ungranted(self.session);
+    }
+}
+
 /// Run `input` to its end. A run that fails keeps the chat's grants, but a
 /// chat that has none keeps no policy entry for it either.
 async fn drive(
@@ -579,11 +592,11 @@ async fn drive(
     started: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
     let session = run.snapshot.lock().unwrap().session.clone().unwrap();
-    let result = drive_run(&shared, run, input, cancel, started).await;
-    if result.is_err() {
-        shared.forget_ungranted(&session);
-    }
-    result
+    let _forget = ForgetUngranted {
+        shared: &shared,
+        session: &session,
+    };
+    drive_run(&shared, run, input, cancel, started).await
 }
 
 async fn drive_run(
@@ -1252,6 +1265,51 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("trust gate"), "{error:#}");
         assert!(shared.policies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panicking_run_leaves_no_policy_behind_unless_it_holds_a_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let control = crate::remote::RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            ..options_with_approval(ApprovalMode::Ask)
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let permissions = Config::default().permissions;
+        let panicking_run = |session: &str| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _forget = ForgetUngranted {
+                    shared: &shared,
+                    session,
+                };
+                panic!("the run panicked");
+            }));
+        };
+        shared.policy("bare", &permissions);
+        panicking_run("bare");
+        assert!(shared.policies.lock().unwrap().is_empty());
+        // A chat that holds a grant keeps its policy, and another chat's
+        // entry is left alone.
+        let granted = shared.policy("granted", &permissions);
+        shared.policy("other", &permissions);
+        let action = Action::Shell {
+            command: "cargo test".into(),
+            timeout_secs: None,
+        };
+        assert!(
+            granted
+                .lock()
+                .unwrap()
+                .authorize_with(ApprovalMode::Ask, &action, |_, _| ApprovalChoice::Prefix)
+        );
+        panicking_run("granted");
+        let mut kept: Vec<_> = shared.policies.lock().unwrap().keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["granted", "other"]);
     }
 
     #[test]
