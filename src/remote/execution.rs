@@ -156,6 +156,9 @@ struct RunRequest {
     workspace: Option<String>,
     /// `ask`, `read-only`, or `trust` for this run; defaults to the host's `--approval`.
     approval: Option<String>,
+    /// Workspace files sent to the model with this message, never saved in it.
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 
 async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest>) -> Response {
@@ -167,6 +170,18 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     {
         return problem(StatusCode::BAD_REQUEST, "Prompt must contain 1–65536 bytes");
     }
+    let attachments = match super::files::load_attachments(
+        &shared,
+        matches!(request.operation, RunAction::Message { .. }),
+        request.session.as_deref(),
+        request.workspace.as_deref(),
+        &request.attachments,
+    )
+    .await
+    {
+        Ok(attachments) => attachments,
+        Err(response) => return response,
+    };
     // Serialize only admission/storage preparation. Model runs remain independent.
     let gate = match shared.starts.clone().acquire_owned().await {
         Ok(gate) => gate,
@@ -398,6 +413,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             workspace,
                             trust_gate,
                             approval,
+                            attachments,
                         },
                         receiver,
                         started,
@@ -480,6 +496,7 @@ struct RunInput {
     /// The workspace's gated files as read when the run was prepared.
     trust_gate: builder_core::config::Gate,
     approval: ApprovalMode,
+    attachments: super::files::Attachments,
 }
 
 async fn drive(
@@ -501,6 +518,7 @@ async fn drive(
         workspace,
         trust_gate,
         approval,
+        attachments,
     } = input;
     let session = run.snapshot.lock().unwrap().session.clone().unwrap();
     if profile.tools && profile.pipeline.todos {
@@ -536,7 +554,8 @@ async fn drive(
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation
-        && let Err(error) = agent.submit(&mut store, prompt)
+        && let Err(error) =
+            agent.submit_with_context(&mut store, prompt, attachments.context().as_deref())
     {
         let _ = started.send(Err(format!("{error:#}")));
         return Err(error);

@@ -256,14 +256,16 @@ impl Policy {
         let mut files: Vec<(String, String)> = Vec::new();
         let mut total = 0usize;
         for path in paths {
+            // A file named twice is attached, and counted, once.
+            let (_, inside) = self.resolve(path)?;
+            if files.iter().any(|(seen, _)| *seen == show(&inside)) {
+                continue;
+            }
             // `read` stops one byte past what is left of the allowance, so a
             // file that does not fit reports itself truncated.
             let (shown, text, truncated) = self.read(path, ATTACHMENT_LIMIT - total)?;
             if truncated {
                 return Err(too_many_bytes());
-            }
-            if files.iter().any(|(seen, _)| *seen == shown) {
-                continue;
             }
             total += text.len();
             files.push((shown, text));
@@ -314,10 +316,6 @@ pub(super) struct Attachments {
 }
 
 impl Attachments {
-    pub(super) fn is_empty(&self) -> bool {
-        self.files.is_empty()
-    }
-
     /// The text the model is sent with the turn, never stored as the prompt:
     /// every file under its path, in a code fence longer than any run of
     /// backticks inside it, so the content cannot close its own fence.
@@ -344,12 +342,19 @@ fn longest_backtick_run(text: &str) -> usize {
 /// the saved chat's own, or the requested folder for a new one.
 pub(super) async fn load_attachments(
     shared: &Arc<Shared>,
+    is_message: bool,
     session: Option<&str>,
     workspace: Option<&str>,
     paths: &[String],
 ) -> Result<Attachments, Response> {
     if paths.is_empty() {
         return Ok(Attachments::default());
+    }
+    if !is_message {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "Only a message can carry attachments",
+        ));
     }
     let (shared, session, workspace, paths) = (
         shared.clone(),

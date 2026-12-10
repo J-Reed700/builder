@@ -2301,3 +2301,176 @@ async fn schedules_in_other_folders_are_listed_by_folder_and_outside_the_root_ar
         .await;
     assert_eq!(status, 404);
 }
+
+impl Host {
+    async fn run_message(
+        &self,
+        session: Option<&str>,
+        prompt: &str,
+        attachments: Value,
+    ) -> reqwest::Response {
+        self.post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": session,
+                "operation": {"action":"message","prompt":prompt},
+                "attachments": attachments,
+            }),
+        )
+        .await
+    }
+}
+
+/// The text the model was sent in its latest request, runtime block included.
+fn sent_text(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+#[tokio::test]
+async fn an_attachment_reaches_the_model_but_the_saved_message_is_the_prompt_alone() {
+    let host = Host::new(vec![answer("Read it")], ApprovalMode::Ask).await;
+    std::fs::write(
+        host.workspace.path().join("notes.md"),
+        "Intro\n```rust\nfn main() {}\n```\n",
+    )
+    .unwrap();
+    let response = host
+        .run_message(None, "Summarize the notes", json!(["notes.md"]))
+        .await;
+    assert_eq!(response.status(), 202);
+    let id = response.json::<Value>().await.unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.chat_phase(&id, &["complete"]).await;
+
+    // The model got the file, in a fence longer than the one inside it, and the prompt.
+    let sent = sent_text(host.requests.lock().unwrap().last().unwrap());
+    assert!(
+        sent.contains("[Attached file: notes.md]\n````\nIntro\n```rust\nfn main() {}\n```\n\n````"),
+        "{sent}"
+    );
+    assert!(sent.contains("Summarize the notes"));
+
+    // What is stored, shown and handed back is the prompt only.
+    let path = format!("sessions/{id}");
+    let history = host.get(&format!("{path}/messages")).await;
+    let users: Vec<&str> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["message"]["role"] == "user")
+        .map(|entry| entry["message"]["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, ["Summarize the notes"]);
+    let store = Store::open(host.home.path()).unwrap();
+    let stored = store.messages(&id).unwrap();
+    assert!(
+        stored
+            .iter()
+            .all(|m| !m.content.as_deref().unwrap_or("").contains("Attached file")),
+        "no stored message carries the file"
+    );
+    let tip = host.get(&path).await["tip"].as_i64().unwrap();
+    drop(store);
+    let rewound = host
+        .post(&path, json!({"action":"rewind","expected_tip":tip}))
+        .await;
+    assert_eq!(rewound.status(), 200);
+    assert_eq!(
+        rewound.json::<Value>().await.unwrap()["draft"],
+        "Summarize the notes"
+    );
+}
+
+#[tokio::test]
+async fn an_attachment_belongs_to_its_turn_alone() {
+    let host = Host::new(vec![answer("one"), answer("two")], ApprovalMode::Ask).await;
+    std::fs::write(host.workspace.path().join("a.txt"), "file contents here").unwrap();
+    let first = host
+        .run_message(None, "first", json!(["a.txt"]))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = first["session"].as_str().unwrap().to_owned();
+    host.chat_phase(&id, &["complete"]).await;
+    let second = host.run_message(Some(&id), "second", json!([])).await;
+    assert_eq!(second.status(), 202);
+    host.chat_phase(&id, &["complete"]).await;
+    let requests = host.requests.lock().unwrap();
+    assert!(sent_text(&requests[0]).contains("file contents here"));
+    assert!(!sent_text(&requests[1]).contains("file contents here"));
+}
+
+#[tokio::test]
+async fn attachments_over_256_kib_in_total_are_413_and_nothing_is_created() {
+    let host = Host::new(vec![answer("never")], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::write(root.join("a.txt"), "a".repeat(150 * 1024)).unwrap();
+    std::fs::write(root.join("b.txt"), "b".repeat(150 * 1024)).unwrap();
+    std::fs::write(root.join("small.txt"), "ok").unwrap();
+    // Each fits alone; together they do not.
+    let response = host
+        .run_message(None, "read both", json!(["a.txt", "b.txt"]))
+        .await;
+    assert_eq!(response.status(), 413);
+    assert!(
+        host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(host.requests.lock().unwrap().is_empty());
+    // The cap is on bytes in all, so a file named twice counts once.
+    let response = host
+        .run_message(None, "read", json!(["a.txt", "a.txt", "small.txt"]))
+        .await;
+    assert_eq!(response.status(), 202);
+    let id = response.json::<Value>().await.unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.chat_phase(&id, &["complete"]).await;
+}
+
+#[tokio::test]
+async fn attachments_follow_the_file_policy_and_need_a_message() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::write(root.join(".env"), "KEY=1").unwrap();
+    std::fs::write(root.join("image.bin"), [0u8, 1, 2]).unwrap();
+    std::fs::write(root.join("fine.txt"), "fine").unwrap();
+    for (attachments, expected) in [
+        (json!([".env"]), 403),
+        (json!(["../outside"]), 400),
+        (json!(["missing.txt"]), 404),
+        (json!(["image.bin"]), 413),
+        (json!(vec!["fine.txt"; 17]), 400),
+    ] {
+        let response = host.run_message(None, "read", attachments.clone()).await;
+        assert_eq!(response.status(), expected, "{attachments}");
+    }
+    let retry = host
+        .post(
+            "run",
+            json!({"request_id": uuid::Uuid::new_v4().to_string(), "session": null,
+                   "operation": {"action":"retry"}, "attachments": ["fine.txt"]}),
+        )
+        .await;
+    assert_eq!(retry.status(), 400);
+    assert!(host.requests.lock().unwrap().is_empty());
+    assert!(
+        host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
