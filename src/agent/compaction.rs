@@ -936,13 +936,14 @@ impl<P: Provider> Agent<P> {
             return Ok(false);
         }
 
+        // The output a request may reserve in this window, not the configured
+        // one: the server's window can be the smaller.
+        let max_output_tokens = self.fitted_output(context_tokens);
         let systems = collect_preserved_systems(&original, &older)?;
         // Generation includes hidden reasoning on some providers. Give that
         // generation room without forcing every stored handoff into the same
         // fixed cap. The final projection must still shrink below `before`.
-        let initial_budget = self
-            .profile
-            .max_output_tokens
+        let initial_budget = max_output_tokens
             .min((context_tokens / 4).max(1024))
             .min(16384);
         let summary_limit = handoff_limit(estimate_tokens(&older), context_tokens);
@@ -961,7 +962,9 @@ impl<P: Provider> Agent<P> {
             before: calibration.conversation(before),
             context_tokens,
         });
-        let protected_users = self.user_memory(store, &tail_users, emit).await?;
+        let protected_users = self
+            .user_memory(store, &tail_users, context_tokens, emit)
+            .await?;
         let inventory_cost = estimate_tokens(&[Message::text(Role::Assistant, &inventory)]);
         // Reserve retry headroom before choosing fragments so a length failure
         // can retry identical input with a larger output allowance. A fresh
@@ -973,11 +976,7 @@ impl<P: Provider> Agent<P> {
         let retained =
             collect_retained_messages(&systems, &protected_users, &original, latest_user, boundary);
         ensure!(
-            sent(&retained)
-                + self.profile.max_output_tokens
-                + summary_limit
-                + inventory_cost
-                + CONTEXT_HEADROOM
+            sent(&retained) + max_output_tokens + summary_limit + inventory_cost + CONTEXT_HEADROOM
                 < context_tokens,
             "Context budget: system and active user instructions leave no room for a summary. Original history is intact."
         );
@@ -1004,7 +1003,7 @@ impl<P: Provider> Agent<P> {
             sent(&retained) + estimate_tokens(std::slice::from_ref(&handoff)),
             context_tokens,
             self.profile.compact_at_percent,
-            self.profile.max_output_tokens,
+            max_output_tokens,
         );
         // Validate source freshness after summarization, right before committing.
         let edits = working_edits(
@@ -1031,7 +1030,7 @@ impl<P: Provider> Agent<P> {
         );
         let after = sent(&context);
         ensure!(
-            after < before && after + self.profile.max_output_tokens < context_tokens,
+            after < before && after + max_output_tokens < context_tokens,
             "Compaction did not free enough context; original history is intact"
         );
         ensure!(

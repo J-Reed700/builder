@@ -109,6 +109,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         tail_users: &[Message],
+        context_tokens: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<Vec<Message>> {
         let sources = store.user_sources(&self.session)?;
@@ -154,7 +155,7 @@ impl<P: Provider> Agent<P> {
         let mut offset = 0;
         while offset < new_sources.len() {
             let mut batch = Vec::new();
-            let budget = self.profile.max_output_tokens.min(16384);
+            let budget = self.fitted_output(context_tokens).min(16384);
             let request_for = |batch: &[(i64, Message)]| {
                 let data = serde_json::json!({
                     "active": memory.pins,
@@ -167,13 +168,11 @@ impl<P: Provider> Agent<P> {
                     Message::text(Role::User, data.to_string()),
                 ]
             };
-            let input_cap = (self.profile.context_tokens / 3).min(24000);
+            let input_cap = (context_tokens / 3).min(24000);
             for source in &new_sources[offset..] {
                 batch.push(source.clone());
                 let cost = estimate_tokens(&request_for(&batch));
-                if cost > input_cap
-                    || cost + budget + CONTEXT_HEADROOM >= self.profile.context_tokens
-                {
+                if cost > input_cap || cost + budget + CONTEXT_HEADROOM >= context_tokens {
                     batch.pop();
                     break;
                 }
