@@ -69,7 +69,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
+Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/routing`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -386,6 +386,28 @@ model = "big"                     # optional; the target profile's own model oth
 ```
 
 When the profile in use keeps failing in a way another attempt could have cured (a timeout, a rate limit, a server error, a dropped stream) and its own `max_attempts` retries have run out, the run continues on the first fallback target that has not failed. A rejection (a bad request, a refused key, an unknown model) never fails over, since every endpoint would repeat it. Only targets listed in your own config can be chosen; a project cannot add one. The move is a profile switch like `/profile`: session approvals end, the output allowance starts over for the new profile, and a notice names the failure and the target. The chain is the session's: a target that failed is not returned to (not by the chain and not by a routing role) until you pick a profile with `/profile`, and a chain with nothing left ends the run with the original error. A resumed session starts on its saved profile again.
+
+### `/routing`
+
+`/routing` shows each role (planner, implementer, reviewer, small): its target, the profile and model it resolves to, the endpoint, and whether the router would refuse it and why. The refusal is the router's own admission (a cost cap needs a price, references must resolve), so what the table says is what a run would do. Stall escalation is listed last. `[session]` marks a value set in this session rather than read from config.toml.
+
+```
+  Role routing for 'local'
+    planner      (unset)
+    implementer  (unset)
+    reviewer     cloud/ [session] -> cloud · cloud-model @ https://cloud.example/v1
+    small        (unset)
+    stall        on [session]
+```
+
+- `/routing <role> <target>` sets a role for the session; `<target>` is a model, `profile/model` or `profile/`. `/routing <role> unset` clears it.
+- `/routing stall on|off` sets `routing.escalate_on_stall`.
+- `/routing reset` drops the session's routing overrides.
+- `/routing save` writes only the routing keys to config.toml and clears them from the session.
+- With no arguments in a terminal, `/routing` offers a picker: choose the role, then a target from the model menu over your configured profiles.
+- A change leaves a model you chose standing, unless it changes the target of the role the session is in now. Setting a role target again also forgets that the target failed earlier. While a role has the session on another profile, a change is kept for the session and takes effect when it returns to its own.
+
+Every change is the same override `/set routing.*` makes, so there is one write path. A target naming a profile that does not exist or that admission refuses is shown with its reason and never proposed to the router.
 
 ### Utility calls: `routing.small`
 
