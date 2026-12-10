@@ -112,10 +112,9 @@ impl Protocol {
         }
     }
 
-    /// OpenAI-compatible servers may be llama.cpp and expose `/props` and
-    /// `/embeddings`; hosted Claude has neither.
+    /// See [`Api::has_server_extensions`].
     pub(crate) fn has_server_extensions(self) -> bool {
-        matches!(self, Self::OpenAi)
+        self.api().has_server_extensions()
     }
 
     pub(crate) fn encode(

@@ -176,6 +176,15 @@ impl Api {
         *self == Self::default()
     }
 
+    /// Whether a server speaking this API may be a llama.cpp or `llama-gate`
+    /// host that exposes `/props`, `/gate/status` and `/embeddings`. Only the
+    /// OpenAI-compatible chat API may; hosted Claude, Gemini and the
+    /// Responses API have none of them, so nothing is probed and there is no
+    /// local KV cache to protect.
+    pub fn has_server_extensions(self) -> bool {
+        matches!(self, Self::OpenAi)
+    }
+
     /// Top-level request-body keys the protocol sets itself. `extra_body` is
     /// merged over the body, so letting it name one of these would replace
     /// the conversation, the token budget, the tool choice or the stream

@@ -11,6 +11,8 @@ use axum::{
 use std::fmt;
 
 /// A remote action that changes state beyond the session's own model use.
+// The schedule and memory routes construct their variants.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // `RestoreFiles` and `Memory` are constructed by the undo and memory routes,
 // which land in their own commits of the PR #19 port.
@@ -50,15 +52,18 @@ pub(crate) enum Admission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refused(Mutation);
 
+impl Refused {
+    pub(crate) fn message(&self) -> String {
+        format!(
+            "This host was started read-only, so {} is not allowed remotely",
+            self.0
+        )
+    }
+}
+
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
-        problem(
-            StatusCode::FORBIDDEN,
-            &format!(
-                "This host was started read-only, so {} is not allowed remotely",
-                self.0
-            ),
-        )
+        problem(StatusCode::FORBIDDEN, &self.message())
     }
 }
 
