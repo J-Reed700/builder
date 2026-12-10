@@ -1345,18 +1345,14 @@ mod tests {
         config.profiles.insert("cloud".into(), cloud);
         let state =
             SessionState::for_tests(home.path(), config, "local", ProfileOverrides::default());
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(local.clone()).unwrap(),
-            memory: None,
-            profile: local,
+        let agent = Agent::new(
+            Endpoint::new(local.clone()).unwrap(),
+            local,
             workspace,
             session,
-            approval: ApprovalMode::Ask,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::Ask,
+            None,
+        );
         Session {
             agent,
             store,
@@ -2144,18 +2140,14 @@ mod tests {
             model: "test".into(),
             ..Profile::default()
         };
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
-            memory: None,
+        let agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
-            workspace: workspace.clone(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            workspace.clone(),
+            session.clone(),
+            ApprovalMode::Trust,
+            None,
+        );
 
         // Turn 1: edit note.txt
         store
@@ -2301,18 +2293,14 @@ mod tests {
             resolved.overrides,
             &resolved.profile,
         );
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(resolved.profile.clone()).unwrap(),
-            memory: None,
-            profile: resolved.profile,
-            workspace: Workspace::unenforced(home.path()).unwrap(),
+        let agent = Agent::new(
+            Endpoint::new(resolved.profile.clone()).unwrap(),
+            resolved.profile,
+            Workspace::unenforced(home.path()).unwrap(),
             session,
-            approval: ApprovalMode::Ask,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::Ask,
+            None,
+        );
         Session {
             agent,
             store,

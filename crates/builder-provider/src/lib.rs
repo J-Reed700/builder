@@ -110,6 +110,11 @@ pub trait Provider {
     fn context_capacity(&self) -> impl Future<Output = Option<usize>> {
         async { None }
     }
+    /// [`Self::context_capacity`] for `model`, which the host may be serving
+    /// for a request that is not the session's own (a subagent's model).
+    fn context_capacity_for(&self, _model: &str) -> impl Future<Output = Option<usize>> {
+        self.context_capacity()
+    }
 
     fn complete_with_budget(
         &self,
@@ -179,7 +184,10 @@ pub trait DynProvider {
         max_output_tokens: usize,
         emit: &'a mut dyn FnMut(Event),
     ) -> BoxedResponse<'a>;
-    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>>;
+    fn context_capacity_for_boxed<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<usize>> + 'a>>;
 }
 
 impl<P: Provider> DynProvider for P {
@@ -210,8 +218,11 @@ impl<P: Provider> DynProvider for P {
     ) -> BoxedResponse<'a> {
         Box::pin(self.complete_json(messages, max_output_tokens, emit))
     }
-    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>> {
-        Box::pin(self.context_capacity())
+    fn context_capacity_for_boxed<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<usize>> + 'a>> {
+        Box::pin(self.context_capacity_for(model))
     }
 }
 

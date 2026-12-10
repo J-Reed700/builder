@@ -147,18 +147,14 @@ async fn a_real_timeout_blocks_identical_side_effects_under_a_new_call_id() {
     let mut profile = builder_core::config::Profile::default();
     profile.pipeline.subagents = false;
     profile.pipeline.code_index = false;
-    let agent = builder::agent::Agent {
-        extensions: None,
-        provider: Retry(std::sync::atomic::AtomicUsize::new(0)),
-        memory: None,
+    let agent = builder::agent::Agent::new(
+        Retry(std::sync::atomic::AtomicUsize::new(0)),
         profile,
         workspace,
-        session: session.clone(),
-        approval: builder::agent::ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        builder::agent::ApprovalMode::Trust,
+        Some(3),
+    );
     agent.submit(&mut store, "run the check").unwrap();
     // The guard answers the retry instead of ending the run, so the run goes
     // on to its round cap; the retry never runs, whatever its timeout.

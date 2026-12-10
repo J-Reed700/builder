@@ -439,18 +439,15 @@ async fn app(cli: Cli) -> Result<()> {
             None
         }
     };
-    let mut agent = Agent {
-        memory: builder::memory::MemoryRuntime::from_config(&config)?,
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
         profile,
         workspace,
         session,
-        approval: cli.approval_mode(),
+        cli.approval_mode(),
         max_rounds,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    )
+    .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }

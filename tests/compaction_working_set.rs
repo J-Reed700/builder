@@ -94,18 +94,14 @@ impl Fixture {
             .unwrap();
         let mut profile = Profile::default();
         profile.pipeline.subagents = false;
-        let agent = Agent {
-            extensions: None,
-            provider: Model::default(),
-            memory: None,
+        let agent = Agent::new(
+            Model::default(),
             profile,
             workspace,
             session,
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(10),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::Trust,
+            Some(10),
+        );
         Self { home, store, agent }
     }
     fn read(&mut self, id: &str, path: &str) {

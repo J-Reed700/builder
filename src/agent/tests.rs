@@ -1546,21 +1546,17 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let initial = Profile::default();
-    let mut agent = super::Agent {
-        extensions: None,
-        provider: MockCapProvider(None),
-        memory: None,
-        profile: initial.clone(),
-        workspace: builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
-        session: builder_core::store::Store::open(home.path())
+    let mut agent = super::Agent::new(
+        MockCapProvider(None),
+        initial.clone(),
+        builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
+        builder_core::store::Store::open(home.path())
             .unwrap()
             .create("test", "local", workspace.path(), "sys")
             .unwrap(),
-        approval: super::ApprovalMode::ReadOnly,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        super::ApprovalMode::ReadOnly,
+        None,
+    );
 
     let mut invalid = initial.clone();
     invalid.model = "   ".into();

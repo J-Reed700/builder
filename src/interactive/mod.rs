@@ -671,18 +671,14 @@ mod tests {
         let session = store
             .create("test", "local", workspace.path(), "sys")
             .unwrap();
-        let mut agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(effective.clone()).unwrap(),
-            memory: None,
-            profile: effective,
-            workspace: builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
+        let mut agent = Agent::new(
+            Endpoint::new(effective.clone()).unwrap(),
+            effective,
+            builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::ReadOnly,
+            None,
+        );
 
         let fit = agent.context_fit().await.expect("server props should fit");
         assert_eq!(fit.server, 16_384);

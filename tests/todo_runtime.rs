@@ -97,21 +97,17 @@ impl Fixture {
     }
 
     fn agent(&self, profile: Profile, replies: Vec<Message>) -> Agent<Replies> {
-        Agent {
-            extensions: None,
-            provider: Replies {
+        Agent::new(
+            Replies {
                 replies: Mutex::new(replies),
                 requests: Mutex::new(vec![]),
             },
-            memory: None,
             profile,
-            workspace: Workspace::unenforced(self.root.path()).unwrap(),
-            session: self.session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(8),
-            utility: None,
-            notes_shown: Default::default(),
-        }
+            Workspace::unenforced(self.root.path()).unwrap(),
+            self.session.clone(),
+            ApprovalMode::Trust,
+            Some(8),
+        )
     }
 }
 

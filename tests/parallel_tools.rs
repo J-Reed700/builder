@@ -71,18 +71,14 @@ fn agent(
     profile: Profile,
     replies: Vec<Message>,
 ) -> Agent<Replies> {
-    Agent {
-        extensions: None,
-        provider: Replies(Mutex::new(replies)),
-        memory: None,
+    Agent::new(
+        Replies(Mutex::new(replies)),
         profile,
-        workspace: Workspace::unenforced(root).unwrap(),
-        session: session.into(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        Workspace::unenforced(root).unwrap(),
+        session.into(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
 }
 
 async fn run(agent: &Agent<Replies>, store: &mut Store) -> Vec<String> {

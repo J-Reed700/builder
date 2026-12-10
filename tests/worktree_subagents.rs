@@ -262,18 +262,14 @@ impl Fixture {
         profile: Profile,
         router: WorktreeRouter,
     ) -> Agent<WorktreeRouter> {
-        Agent {
-            extensions: None,
-            provider: router,
-            memory: None,
+        Agent::new(
+            router,
             profile,
-            workspace: Workspace::unenforced(self.root.path()).unwrap(),
-            session: self.session.clone(),
+            Workspace::unenforced(self.root.path()).unwrap(),
+            self.session.clone(),
             approval,
-            max_rounds: Some(6),
-            utility: None,
-            notes_shown: Default::default(),
-        }
+            Some(6),
+        )
     }
 }
 

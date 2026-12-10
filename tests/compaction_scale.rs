@@ -105,22 +105,18 @@ async fn many_user_turns_keep_active_context_bounded() -> Result<()> {
         )?;
         seed(&mut store, &session, rounds)?;
         let before = store.messages(&session)?;
-        let agent = Agent {
-            extensions: None,
-            provider: SmallSummary,
-            memory: None,
-            profile: Profile {
+        let agent = Agent::new(
+            SmallSummary,
+            Profile {
                 context_tokens: 163840,
                 max_output_tokens: 16384,
                 ..Profile::default()
             },
-            workspace: Workspace::unenforced(temp.path())?,
-            session: session.clone(),
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(1),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            Workspace::unenforced(temp.path())?,
+            session.clone(),
+            ApprovalMode::ReadOnly,
+            Some(1),
+        );
         let result = agent.compact(&mut store, &mut |_| {}).await;
         let after = store.messages(&session)?;
         eprintln!(
@@ -164,18 +160,14 @@ async fn live_many_turns_preserve_early_middle_and_recent_findings() -> Result<(
     let session = store.create("many-turn recall", &profile_name, temp.path(), "Answer from recorded synthetic findings. Follow user constraints and report uncertainty honestly.")?;
     let expected = seed(&mut store, &session, rounds)?;
     let before = store.messages(&session)?;
-    let agent = Agent {
-        extensions: None,
-        provider: Endpoint::new(profile.clone())?,
-        memory: None,
+    let agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
-        workspace: Workspace::unenforced(temp.path())?,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(temp.path())?,
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     let started = std::time::Instant::now();
     let compact = agent.compact(&mut store, &mut |_| {}).await;
     let mut failures = Vec::new();

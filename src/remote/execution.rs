@@ -506,23 +506,20 @@ async fn drive(
     if profile.tools && profile.pipeline.todos {
         run.snapshot.lock().unwrap().todos = store.todos(&session)?;
     }
-    let mut agent = Agent {
-        memory: MemoryRuntime::from_config(&config)?,
-        extensions: None,
-        provider: Endpoint::new(profile.clone())?,
-        max_rounds: shared.options.max_rounds,
+    let mut agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
-        workspace: Workspace::open(
+        Workspace::open(
             &workspace,
             &trust_gate,
             &shared.options.config_home,
             builder_tools::WorkspacePolicy::of(&config),
         )?,
-        session: session.clone(),
+        session.clone(),
         approval,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        shared.options.max_rounds,
+    )
+    .with_memory(MemoryRuntime::from_config(&config)?);
     agent.route_utility_to(small)?;
     // What this run ignored or could not load shows in its status.
     run.snapshot

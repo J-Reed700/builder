@@ -379,18 +379,14 @@ async fn denial_and_uncertain_claim_never_execute_research_commands() {
         if uncertain {
             f.store.claim_tool(&f.session, "check").unwrap();
         }
-        let agent = Agent {
-            extensions: None,
-            provider: NoModel,
-            profile: Profile::default(),
-            workspace: f.workspace,
-            session: f.session.clone(),
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(1),
-            memory: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            NoModel,
+            Profile::default(),
+            f.workspace,
+            f.session.clone(),
+            ApprovalMode::ReadOnly,
+            Some(1),
+        );
         assert!(
             agent
                 .run(&mut f.store, &mut |_| {}, &mut |_| panic!(
@@ -632,24 +628,20 @@ async fn acceptance_requires_current_checks_and_independent_review_and_rejects_f
         false
     );
     // The runtime may request bounded correction, but cannot accept an unsupported final.
-    let agent = Agent {
-        extensions: None,
-        provider: Replies(std::sync::Mutex::new(vec![
+    let agent = Agent::new(
+        Replies(std::sync::Mutex::new(vec![
             Message::text(
                 Role::Assistant,
                 "Everything is verified."
             );
             3
         ])),
-        profile: Profile::default(),
-        workspace: f.workspace,
-        session: f.session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-        memory: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Profile::default(),
+        f.workspace,
+        f.session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(4),
+    );
     assert!(
         agent
             .run(&mut f.store, &mut |_| {}, &mut |_| false)
@@ -839,21 +831,17 @@ async fn memory_disabled_also_disables_procedural_learning_and_automatic_recall(
             .unwrap()
             .contains("Assert the response contract")
     );
-    let agent = Agent {
-        extensions: None,
-        provider: Replies(std::sync::Mutex::new(vec![
+    let agent = Agent::new(
+        Replies(std::sync::Mutex::new(vec![
             call("newlearn", &learn(&["proof"], Some("stored"))),
             Message::text(Role::Assistant, "Procedural memory is disabled."),
         ])),
-        profile: Profile::default(),
-        workspace: f.workspace,
-        session: f.session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(3),
-        memory: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Profile::default(),
+        f.workspace,
+        f.session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(3),
+    );
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| false)
         .await
@@ -1041,21 +1029,17 @@ async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
     .unwrap();
     let mut profile = Profile::default();
     profile.pipeline.completion_retries = 0;
-    let agent = Agent {
-        extensions: None,
-        provider: Replies(std::sync::Mutex::new(vec![Message::text(
+    let agent = Agent::new(
+        Replies(std::sync::Mutex::new(vec![Message::text(
             Role::Assistant,
             "unverified proposal",
         )])),
         profile,
-        workspace: f.workspace,
-        session: f.session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(10),
-        memory: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        f.workspace,
+        f.session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(10),
+    );
     let error = agent
         .run(&mut f.store, &mut |_| {}, &mut |_| false)
         .await

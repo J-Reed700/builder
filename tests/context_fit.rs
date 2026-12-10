@@ -24,22 +24,18 @@ impl Provider for Reports {
 
 fn agent(server: Option<usize>, context_tokens: usize, max_output_tokens: usize) -> Agent<Reports> {
     let dir = tempfile::tempdir().unwrap();
-    Agent {
-        extensions: None,
-        provider: Reports(server),
-        memory: None,
-        profile: Profile {
+    Agent::new(
+        Reports(server),
+        Profile {
             context_tokens,
             max_output_tokens,
             ..Profile::default()
         },
-        workspace: Workspace::unenforced(dir.path()).unwrap(),
-        session: "test".into(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        Workspace::unenforced(dir.path()).unwrap(),
+        "test".into(),
+        ApprovalMode::ReadOnly,
+        None,
+    )
 }
 
 #[tokio::test]
@@ -145,21 +141,17 @@ async fn a_swap_to_a_model_with_a_larger_window_gets_the_larger_window() {
         max_output_tokens: 8192,
         ..Profile::default()
     };
-    let mut agent = Agent {
-        extensions: None,
-        provider: Gate {
+    let mut agent = Agent::new(
+        Gate {
             loaded: "planner".to_owned().into(),
             windows: [("planner", 32_768), ("implementer", 131_072)].into(),
         },
-        memory: None,
-        profile: planner.clone(),
-        workspace: Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
-        session: "test".into(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        planner.clone(),
+        Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
+        "test".into(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
     assert_eq!(agent.effective_context().await, 32_768);
     agent
         .apply_transition(&transition(&planner, "implementer", true, planner.clone()))
@@ -199,21 +191,17 @@ async fn a_same_endpoint_swap_keeps_the_sessions_settings_and_another_profile_is
         ..Profile::default()
     };
     cloud.completion.temperature = Some(0.9);
-    let mut agent = Agent {
-        extensions: None,
-        provider: Gate {
+    let mut agent = Agent::new(
+        Gate {
             loaded: "planner".to_owned().into(),
             windows: Default::default(),
         },
-        memory: None,
-        profile: local.clone(),
-        workspace: Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
-        session: "test".into(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        local.clone(),
+        Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
+        "test".into(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
     // The target a router resolves is the configured profile, without the
     // session's overrides.
     let configured = Profile {
@@ -247,18 +235,14 @@ async fn a_transition_is_validated_before_the_host_is_asked_to_swap() {
         loaded: "planner".to_owned().into(),
         windows: Default::default(),
     };
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local.clone(),
-        workspace: Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
-        session: "test".into(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        local.clone(),
+        Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
+        "test".into(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
     // A same-endpoint swap to an unusable model name is refused by validation.
     let error = agent
         .apply_transition(&transition(&local, "   ", true, local.clone()))
@@ -326,18 +310,14 @@ fn windowed(
 ) -> (Agent<Window>, builder_core::store::Store) {
     let mut store = builder_core::store::Store::open(home).unwrap();
     let session = store.create("window", "local", home, "system").unwrap();
-    let agent = Agent {
-        extensions: None,
-        provider: Window::new(capacity),
-        memory: None,
+    let agent = Agent::new(
+        Window::new(capacity),
         profile,
-        workspace: Workspace::unenforced(home).unwrap(),
+        Workspace::unenforced(home).unwrap(),
         session,
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::ReadOnly,
+        Some(4),
+    );
     (agent, store)
 }
 
