@@ -49,7 +49,8 @@ pub struct ImageRef {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    /// The bytes, present only on a message built for a request. Never saved.
+    /// The bytes, on a reference just attached and on a message built for a
+    /// request. Never serialized: the store keeps them as a blob.
     #[serde(skip)]
     pub data: Option<Arc<Vec<u8>>>,
 }
@@ -87,6 +88,24 @@ impl ImageRef {
         })?;
         check_size(name, data.len() as u64)?;
         Ok(media_type)
+    }
+
+    /// Validate `data` as an image and return the reference for a message,
+    /// carrying its bytes. A picture the models would shrink anyway is
+    /// shrunk ([`fit_for_models`]), so the hash, size and dimensions are the
+    /// kept bytes'. Every attachment comes through here, so a bad picture is
+    /// refused when it is attached.
+    ///
+    /// Nothing is stored: the store keeps the bytes, once however many times
+    /// the same picture is sent, in the transaction that appends the message
+    /// carrying the reference, so a picture attached and never sent leaves
+    /// nothing behind.
+    pub fn attach(name: &str, data: &[u8]) -> Result<Self, String> {
+        Self::validate(name, data)?;
+        let data = fit_for_models(data)?;
+        let mut image = Self::describe(name, &data)?;
+        image.data = Some(Arc::new(data.into_owned()));
+        Ok(image)
     }
 
     /// Check `data` is a supported image within the cap and describe it.
