@@ -27,7 +27,7 @@ The first launch immediately after building took 415.8 ms. Subsequent startup ru
 
 ```sh
 cargo build --release --locked
-python3 tests/terminal_smoke.py target/release/builder
+python3 tests/terminal/smoke.py target/release/builder
 ```
 
 The Python harness uses a real Unix pseudo-terminal with bracketed-paste sequences and a local mock HTTP endpoint. It measures process startup to visible composer, a 1 MiB paste to visible acknowledgment, and typing immediately after the paste. It then presses Enter and compares the endpoint's request payload exactly, including CRLF, indentation, Unicode, and source comments beginning with `//`.
@@ -47,19 +47,19 @@ Builder now labels the saved prompt awaiting the endpoint, connected-but-waiting
 
 Ctrl+V invokes `/usr/bin/pbpaste` with bounded output and a two-second subprocess timeout, then feeds the result through the same atomic paste insertion. The composer shows a clipboard-reading status first. Terminal key events remain queued during the read, preserving insertion order. Errors leave the draft unchanged. UTF-8, whitespace, and line endings are retained; no content is automatically submitted. This bypasses terminal clipboard delivery; it does not change Cmd+V or reduce model latency.
 
-To test the macOS clipboard shortcut against the local mock endpoint, run `python3 tests/terminal_smoke.py target/release/builder --clipboard`. This opt-in test reads the existing clipboard without replacing it and deletes its temporary history afterward. With text available, it checks exact payload preservation after Ctrl+V, Undo, and Redo; with an empty clipboard, it checks the error message and unchanged draft.
+To test the macOS clipboard shortcut against the local mock endpoint, run `python3 tests/terminal/smoke.py target/release/builder --clipboard`. This opt-in test reads the existing clipboard without replacing it and deletes its temporary history afterward. With text available, it checks exact payload preservation after Ctrl+V, Undo, and Redo; with an empty clipboard, it checks the error message and unchanged draft.
 
 
 ## Interrupt, steer, cancel, and rewind
 
 During model output, Ctrl+C drops the generation future and restores the composer. Typing a follow-up changes direction without requiring `/retry`. `/retry` continues the committed turn; `/cancel` closes it without contacting the model. `/rewind` archives the last user turn and puts its prompt back in the composer, with no automatic submission; it also restores the workspace files that turn edited unless you pass `--keep-files` (`/undo [N]` restores files for the last N turns without a draft). `/clear` closes any pending work, archives the entire conversation, and starts fresh from the system message; the transcript remains available in `/history archived`, and workspace changes are not undone. Rewound originals remain accessible with `/history archived`. Only files edited through Builder's file tools are restored, by content and not by permissions; anything you changed in them since is saved under `.builder/backups/` first and reported; shell commands and other side effects are not rolled back.
 
-`python3 tests/terminal_interrupt.py target/release/builder` uses a real PTY and local mock endpoint to test Ctrl+C during a stalled response, follow-up submission with earlier tool evidence, discarded partial output, editing a rewound prompt, cancellation without a new request, reopening paused sessions, and restoring a rewound draft across restart. It requires no credentials and never touches a real project.
+`python3 tests/terminal/interrupt.py target/release/builder` uses a real PTY and local mock endpoint to test Ctrl+C during a stalled response, follow-up submission with earlier tool evidence, discarded partial output, editing a rewound prompt, cancellation without a new request, reopening paused sessions, and restoring a rewound draft across restart. It requires no credentials and never touches a real project.
 
 
 ## Automatic and manual compaction
 
-`/status` shows the auto-compaction threshold (75% by default); the composer keeps only current context usage visible. The trigger includes estimated context, tool schemas, and reserved response tokens. `/compact` summarizes without continuing the task. Progress distinguishes summary generation from ordinary model output, and completion reports estimated before/after sizes. Original transcripts remain available in history. The real PTY test `python3 tests/terminal_compact.py target/release/builder` checks automatic triggering, output-limit and oversized-handoff retry and continuation, manual compaction, original history access, and checkpoint continuation after restart. A summary output-limit failure displays a compaction-specific retry notice; it gets one larger generation attempt per fragment while keeping the saved handoff small.
+`/status` shows the auto-compaction threshold (75% by default); the composer keeps only current context usage visible. The trigger includes estimated context, tool schemas, and reserved response tokens. `/compact` summarizes without continuing the task. Progress distinguishes summary generation from ordinary model output, and completion reports estimated before/after sizes. Original transcripts remain available in history. The real PTY test `python3 tests/terminal/compact.py target/release/builder` checks automatic triggering, output-limit and oversized-handoff retry and continuation, manual compaction, original history access, and checkpoint continuation after restart. A summary output-limit failure displays a compaction-specific retry notice; it gets one larger generation attempt per fragment while keeping the saved handoff small.
 
 The progress bar measures each fragment against the handoff size the model is
 expected to produce, not the ceiling it is told to stay under. Handoffs land far
@@ -133,7 +133,7 @@ Plain mode (`--plain`, `TERM=dumb`, or a redirected stdout) offers the same
 choices as numbered lists, with the settings list grouped under the same headings.
 
 Validate keyboard interaction, cancellation, persistence and live policy with
-`python3 tests/terminal_pipeline.py` and `python3 tests/terminal_memory.py` after
+`python3 tests/terminal/pipeline.py` and `python3 tests/terminal/memory.py` after
 `cargo build --locked`.
 
 ### Reports

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
-from terminal_smoke import Terminal
+from smoke import Terminal
 
 
 class Endpoint(http.server.BaseHTTPRequestHandler):

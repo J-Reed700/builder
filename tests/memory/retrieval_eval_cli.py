@@ -8,7 +8,7 @@ import tempfile
 binary = Path(sys.argv[1]).resolve()
 if sys.platform == "win32" and binary.suffix != ".exe":
     binary = binary.with_suffix(".exe")
-corpus = Path(__file__).resolve().parents[1] / "eval" / "retrieval"
+corpus = Path(__file__).resolve().parents[2] / "eval" / "retrieval"
 original = json.loads((corpus / "cases.json").read_text())
 for case in original:
     case["workspace"] = str(corpus / case["workspace"])

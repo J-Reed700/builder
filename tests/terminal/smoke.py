@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real Unix PTY regression: atomic large paste, exact payload, resize, cleanup.
 
-Run after cargo build: python3 tests/terminal_smoke.py [path/to/builder]
+Run after cargo build: python3 tests/terminal/smoke.py [path/to/builder]
 No third-party Python packages, model server, or credentials needed.
 """
 import errno

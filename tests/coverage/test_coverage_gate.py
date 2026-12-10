@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("coverage_gate", ROOT / "scripts/check_coverage.py")
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)

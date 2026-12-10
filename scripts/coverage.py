@@ -66,7 +66,7 @@ def main():
                 raise RuntimeError(f"Extended coverage did not record {suffix}; check instrumented binary and graceful shutdown")
     run("cargo", "llvm-cov", "report", "--workspace", "--lcov", "--output-path", str(output / "lcov.info"))
     run("cargo", "llvm-cov", "report", "--workspace", "--html", "--output-dir", str(output))
-    run(sys.executable, "tests/test_coverage_gate.py")
+    run(sys.executable, "tests/coverage/test_coverage_gate.py")
     run(sys.executable, "scripts/check_coverage.py")
 
 
