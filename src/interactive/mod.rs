@@ -1,24 +1,28 @@
 mod compaction;
+mod cost;
 mod driver;
 #[cfg(test)]
 #[path = "../../tests/support/mod.rs"]
 mod gate_support;
 mod maintenance;
+mod model_menu;
 mod overrides;
 mod permissions;
 mod session_commands;
 
 pub(crate) use driver::drive;
-pub(crate) use overrides::{picker_catalog, prewarm_gate_if_needed};
+pub(crate) use model_menu::pick as pick_model;
+pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
     driver::drive_foreground,
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
-    overrides::{handle_model_command, handle_set_command},
+    overrides::{handle_effort_command, handle_model_command, handle_set_command},
     session_commands::{
-        SessionState, handle_escalate_command, handle_plan_command, handle_profile_command,
-        handle_rewind_command, handle_undo_command, print_status_panel,
+        SessionState, handle_approval_command, handle_connect_command, handle_escalate_command,
+        handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
+        print_status_panel,
     },
 };
 use crate::commands;
@@ -28,7 +32,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{self, Config, Profile, ProfileOverrides},
+    config::{self, Config, ProfileOverrides, Stack, TypedFlags},
     protocol::{Message, Role},
     store::Store,
 };
@@ -40,11 +44,20 @@ use std::{
 };
 
 pub(crate) struct SessionOptions {
-    pub(crate) profile_name: String,
     pub(crate) home: PathBuf,
     pub(crate) config_home: PathBuf,
+    /// The user's config.
     pub(crate) config: Config,
-    pub(crate) base_profile: Profile,
+    /// The stack the session started on: the profile, the trusted project's
+    /// settings over the user's config, and the permissions they leave. Every
+    /// switch of profile opens it again on the new profile.
+    pub(crate) stack: Stack,
+    /// This invocation's command-line flags as typed, with the endpoint they
+    /// were typed for: a switch to another endpoint keeps only the portable
+    /// part of them.
+    pub(crate) typed: TypedFlags,
+    /// The session's overrides with the project's values and the flags
+    /// attached ([`builder_core::config::Resolved::overrides`]).
     pub(crate) overrides: ProfileOverrides,
     pub(crate) plain_requested: bool,
 }
@@ -56,23 +69,24 @@ pub(crate) async fn run(
     options: SessionOptions,
 ) -> Result<()> {
     let SessionOptions {
-        profile_name,
         home,
         config_home,
         config,
-        base_profile,
+        stack,
+        typed,
         overrides,
         plain_requested,
     } = options;
     let mut state = SessionState::new(
-        profile_name,
         home,
         config_home,
         config,
-        base_profile,
+        stack,
+        typed,
         overrides,
-        &agent.profile.model,
-    );
+        &agent.profile,
+    )
+    .locked_if_read_only(agent.approval);
     ui::banner(
         &state.profile_name,
         &agent.profile.model,
@@ -192,6 +206,31 @@ pub(crate) async fn run(
                     report(&error);
                 }
             }
+            "/trust" => {
+                // The same review and question as `builder trust`.
+                let said = crate::commands::trust::grant(
+                    &mut state.config,
+                    None,
+                    &state.config_home,
+                    agent.workspace.root(),
+                    &mut crate::commands::trust::Prompt {
+                        yes: false,
+                        can_prompt: crate::commands::trust::may_prompt(
+                            io::stdin().is_terminal(),
+                            io::stderr().is_terminal(),
+                        ),
+                        input: &mut io::stdin().lock(),
+                        output: &mut io::stderr(),
+                    },
+                );
+                match said {
+                    Ok(crate::commands::trust::Granted::Declined) => {
+                        println!("{}", crate::commands::trust::Granted::Declined.message())
+                    }
+                    Ok(pinned) => println!("{} It applies at the next start.", pinned.message()),
+                    Err(error) => report(&error),
+                }
+            }
             "/memory" => {
                 stop_memory_task(&mut memory_task).await;
                 handle_memory_command(agent, &mut state, plain).await;
@@ -222,6 +261,18 @@ pub(crate) async fn run(
                     report(&error);
                 }
             }
+            command if command == "/connect" || command.starts_with("/connect ") => {
+                let arg_str = command.strip_prefix("/connect").unwrap_or("");
+                if let Err(error) = handle_connect_command(arg_str, &mut state) {
+                    report(&error);
+                }
+            }
+            command if command == "/approval" || command.starts_with("/approval ") => {
+                let arg_str = command.strip_prefix("/approval").unwrap_or("");
+                if let Err(error) = handle_approval_command(arg_str, agent, &state) {
+                    report(&error);
+                }
+            }
             command if command == "/plan" || command.starts_with("/plan ") => {
                 stop_memory_task(&mut memory_task).await;
                 let arg_str = command.strip_prefix("/plan").unwrap_or("");
@@ -234,6 +285,13 @@ pub(crate) async fn run(
                 let arg_str = command.strip_prefix("/escalate").unwrap_or("");
                 if let Err(error) = handle_escalate_command(arg_str, agent, store, &mut state).await
                 {
+                    report(&error);
+                }
+            }
+            command if command == "/effort" || command.starts_with("/effort ") => {
+                stop_memory_task(&mut memory_task).await;
+                let arg_str = command.strip_prefix("/effort").unwrap_or("");
+                if let Err(error) = handle_effort_command(arg_str, agent, store, &mut state).await {
                     report(&error);
                 }
             }
@@ -251,6 +309,11 @@ pub(crate) async fn run(
                 if let Err(error) =
                     print_status_panel(agent, store, &state, memory_task.as_ref()).await
                 {
+                    report(&error);
+                }
+            }
+            "/cost" => {
+                if let Err(error) = cost::print_cost_panel(agent, store) {
                     report(&error);
                 }
             }
@@ -564,6 +627,7 @@ fn report(error: &anyhow::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::config::Profile;
 
     #[tokio::test]
     async fn settings_sync_keeps_applying_the_servers_context_window() {
@@ -596,6 +660,7 @@ mod tests {
             trusted_workspaces: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), base_profile.clone())]),
+            ..Default::default()
         };
         let mut overrides = ProfileOverrides::default();
         overrides
@@ -606,16 +671,14 @@ mod tests {
         let session = store
             .create("test", "local", workspace.path(), "sys")
             .unwrap();
-        let mut agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(effective.clone()).unwrap(),
-            memory: None,
-            profile: effective,
-            workspace: builder_tools::Workspace::new(workspace.path()).unwrap(),
+        let mut agent = Agent::new(
+            Endpoint::new(effective.clone()).unwrap(),
+            effective,
+            builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: None,
-        };
+            ApprovalMode::ReadOnly,
+            None,
+        );
 
         let fit = agent.context_fit().await.expect("server props should fit");
         assert_eq!(fit.server, 16_384);
@@ -623,15 +686,7 @@ mod tests {
 
         let mut updated_pipeline = base_profile.pipeline.clone();
         updated_pipeline.planning = false;
-        let mut state = SessionState::new(
-            "local".into(),
-            home.path().into(),
-            home.path().into(),
-            config,
-            base_profile,
-            overrides,
-            &agent.profile.model,
-        );
+        let mut state = SessionState::for_tests(home.path(), config, "local", overrides);
         state
             .apply_pipeline(updated_pipeline, &mut agent, &mut store)
             .await
@@ -642,8 +697,8 @@ mod tests {
         assert_eq!(agent.profile.context_tokens, 196_608);
         assert_eq!(agent.effective_context().await, 16_384);
         assert!(!agent.profile.pipeline.planning);
-        assert!(state.overrides.get("pipeline.subagents").is_none());
-        assert!(!state.base_profile.pipeline.planning);
+        assert!(state.overrides().get("pipeline.subagents").is_none());
+        assert!(!state.stack.base().pipeline.planning);
         server.abort();
     }
 

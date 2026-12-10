@@ -1,8 +1,185 @@
 use crate::cli::{Cli, ConfigCommand, PipelineCommand};
 use anyhow::{Context, Result, ensure};
-use builder::ui;
-use builder_core::config::{self, Config, ConfigBaseline, Profile};
+use builder::{startup::open_stack, ui};
+use builder_core::config::{
+    self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Gate, ModelResolution, Profile,
+    ProfileOverrides, Resolved, Stack, dropped_flags_notice,
+};
+use builder_provider::Endpoint;
 use std::path::Path;
+
+/// [`open_stack`] for the command line: the profile `--profile` names (or
+/// `fallback_profile`, such as a resumed session's), moved to the profile
+/// `--model` names when its text is `<profile>/<model>` or an alias to one,
+/// and the flags as overrides with `--model` resolved by the one grammar
+/// ([`Stack::resolve_model`], with the project's aliases in force, yielding to
+/// an exact model id of the profile). Text that moves the session to another
+/// profile, or went through an alias, is reported on stderr.
+///
+/// A move made by an alias keeps only the portable flags, like every other
+/// move to another endpoint ([`Stack::switched_to`]'s rule); naming
+/// `<profile>/<model>` yourself keeps them, since you named both.
+///
+/// `served` is the model ids the active profile's server serves, so an id it
+/// serves is not redirected by a project's alias ([`served_for_start`] asks
+/// for it, on the session start path only). This function never touches the
+/// network: `config show --effective` and `config validate` pass none.
+pub(crate) fn open_selected_stack(
+    config: &Config,
+    gate: &Gate,
+    cli: &Cli,
+    fallback_profile: Option<&str>,
+    served: &[String],
+) -> Result<(Stack, Option<String>, ProfileOverrides)> {
+    open_selected_stack_with(config, cli, fallback_profile, served, |profile| {
+        open_stack(config, gate, profile)
+    })
+}
+
+/// [`open_selected_stack`] for `doctor` and `models`, which must still work
+/// when a trusted project's file is broken (a forbidden key after a `git
+/// pull`): the stack opens through a gate that read nothing and honors
+/// nothing ([`Gate::unread`]), so no project file is read at all. An error
+/// from this is not the project's.
+pub(crate) fn open_selected_stack_ignoring_project(
+    config: &Config,
+    gate: &Gate,
+    cli: &Cli,
+    fallback_profile: Option<&str>,
+    served: &[String],
+) -> Result<(Stack, Option<String>, ProfileOverrides)> {
+    let unread = Gate::unread(gate.root())?;
+    open_selected_stack_with(config, cli, fallback_profile, served, |profile| {
+        open_stack(config, &unread, profile)
+    })
+}
+
+/// Whether a project's alias moved `resolution` to another profile than the
+/// stack's own.
+fn moved_by_project_alias(stack: &Stack, resolution: &ModelResolution) -> bool {
+    resolution.choice.profile != stack.name()
+        && resolution
+            .alias
+            .as_deref()
+            .is_some_and(|alias| stack.is_project_alias(alias))
+}
+
+fn open_selected_stack_with(
+    user: &Config,
+    cli: &Cli,
+    fallback_profile: Option<&str>,
+    served: &[String],
+    open: impl Fn(Option<&str>) -> Result<(Stack, Option<String>)>,
+) -> Result<(Stack, Option<String>, ProfileOverrides)> {
+    let (mut stack, notice) = open(cli.profile.as_deref().or(fallback_profile))?;
+    let mut flags = cli.profile_overrides()?;
+    if let Some(text) = &cli.model {
+        let resolution = stack.resolve_model(stack.name(), served, text)?;
+        if let Some(said) = resolution.notice(stack.name(), |alias| stack.alias_source(alias)) {
+            eprintln!("{}", ui::safe(&said));
+        }
+        let alias_moved = resolution.alias.is_some();
+        let choice = resolution.choice;
+        if choice.profile != stack.name() {
+            stack = stack.moved_to(user, &choice.profile)?;
+            if alias_moved {
+                let dropped = flags.retain_portable()?;
+                if let Some(said) = dropped_flags_notice(stack.name(), &dropped) {
+                    eprintln!("{}", ui::safe(&said));
+                }
+            }
+        }
+        flags.set_model(&choice.model)?;
+    }
+    Ok((stack, notice, flags))
+}
+
+/// How long the session start waits for the active server to list its models.
+const SERVED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The model ids the active profile's server serves, for `--model` text that a
+/// project's alias would move to another profile: an id the server serves is
+/// not redirected. Asked once, on the session start path and nowhere else, and
+/// only when the answer matters. A server that does not answer within a few
+/// seconds leaves the alias in force; the second value says so.
+pub(crate) async fn served_for_start(
+    config: &Config,
+    gate: &Gate,
+    cli: &Cli,
+    fallback_profile: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let Some(text) = &cli.model else {
+        return (Vec::new(), None);
+    };
+    let Ok((stack, _)) = open_stack(config, gate, cli.profile.as_deref().or(fallback_profile))
+    else {
+        return (Vec::new(), None);
+    };
+    let Ok(resolution) = stack.resolve_model(stack.name(), &[], text) else {
+        return (Vec::new(), None);
+    };
+    if !moved_by_project_alias(&stack, &resolution) {
+        return (Vec::new(), None);
+    }
+    let asked = async {
+        let flags = cli.profile_overrides()?;
+        let resolved = stack.resolve(ProfileOverrides::default(), &flags)?;
+        let catalog = Endpoint::new(resolved.profile)?.discover_models().await?;
+        anyhow::Ok(crate::interactive::served_ids(&catalog))
+    };
+    match tokio::time::timeout(SERVED_TIMEOUT, asked).await {
+        Ok(Ok(ids)) => (ids, None),
+        Ok(Err(_)) | Err(_) => (
+            Vec::new(),
+            Some(format!(
+                "The server of '{}' did not answer in {} seconds, so alias '{text}' applies.",
+                ui::safe(stack.name()),
+                SERVED_TIMEOUT.as_secs()
+            )),
+        ),
+    }
+}
+
+/// Print the profile a session would run, with credentials hidden, and which
+/// settings did not come from the user's own profile and from where. `config
+/// show --effective` and `doctor` print it, so they cannot disagree.
+pub(crate) fn print_effective(stack: &Stack, resolved: &Resolved) -> Result<()> {
+    println!(
+        "Effective profile '{}':\n{}",
+        ui::safe(stack.name()),
+        ui::safe(&toml::to_string_pretty(&resolved.profile.redacted())?)
+    );
+    if stack.project_files().is_empty() {
+        println!("Project settings: none in effect");
+    } else {
+        println!("Project settings:");
+        for path in stack.project_files() {
+            println!("  {}", ui::safe(&path.display().to_string()));
+        }
+    }
+    if resolved.provenance.is_empty() {
+        println!("Every setting is from your own profile.");
+    } else {
+        println!("Settings not from your own profile:");
+        for (key, source) in resolved.provenance.iter() {
+            println!("  {}: {}", ui::safe(key), ui::safe(&source.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// The settings of `profile` that will not reach the model, as warnings: the
+/// sampling fields its API rejects and a reasoning effort its model ignores.
+fn sampling_issues(scope: &str, profile: &Profile) -> Vec<ConfigIssue> {
+    builder::agent::request_notes::notes_for(profile, profile.context_tokens)
+        .into_iter()
+        .map(|message| ConfigIssue {
+            severity: ConfigIssueSeverity::Warning,
+            scope: scope.to_owned(),
+            message,
+        })
+        .collect()
+}
 
 /// Mutate, validate and save one named profile (defaulting to
 /// `config.default_profile`) through [`Config::update`].
@@ -33,6 +210,10 @@ where
 }
 
 pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
+    ensure!(
+        !(cli.pick_model && cli.model.is_some()),
+        "--model and --pick-model cannot be used together: --model names the model, --pick-model asks for one"
+    );
     if cli.pick_model {
         ensure!(
             matches!(
@@ -52,7 +233,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
             Some(crate::cli::Command::Config {
                 command: ConfigCommand::Add { .. }
             })
-        ) && (cli.model.is_some() || cli.base_url.is_some()))
+        ) && (cli.model.is_some() || cli.base_url.is_some() || cli.effort.is_some()))
     {
         ensure!(
             matches!(
@@ -63,10 +244,14 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                         | crate::cli::Command::Resume { .. }
                         | crate::cli::Command::Remote { .. }
                         | crate::cli::Command::Doctor
-                        | crate::cli::Command::Models
+                        | crate::cli::Command::Models { .. }
+                        | crate::cli::Command::Config {
+                            command: ConfigCommand::Show { effective: true }
+                                | ConfigCommand::Validate
+                        }
                 )
             ),
-            "Transient --model, --base-url, and --set overrides only apply to chat/run/resume, remote, or doctor/models."
+            "Transient --model, --base-url, --effort, and --set overrides only apply to chat/run/resume, remote, doctor/models, or config show --effective and validate."
         );
     }
     if cli.pipeline.is_empty() {
@@ -81,7 +266,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                     | crate::cli::Command::Resume { .. }
                     | crate::cli::Command::Remote { .. }
                     | crate::cli::Command::Doctor
-                    | crate::cli::Command::Models
+                    | crate::cli::Command::Models { .. }
                     | crate::cli::Command::Config {
                         command: ConfigCommand::Pipeline {
                             command: PipelineCommand::Show
@@ -166,7 +351,118 @@ pub(crate) fn run(
             config.update(config_home, Some(baseline), |_| Ok(()))?;
             println!("{}", config_home.join("config.toml").display());
         }
-        ConfigCommand::Show => println!("{}", toml::to_string_pretty(&config.redacted())?),
+        ConfigCommand::Show { effective: false } => {
+            println!("{}", toml::to_string_pretty(&config.redacted())?)
+        }
+        ConfigCommand::Show { effective: true } => {
+            let gate = Gate::read(&cli.workspace, &config.trusted_workspaces)?;
+            let (stack, notice, flags) = open_selected_stack(config, &gate, cli, None, &[])?;
+            notice
+                .iter()
+                .for_each(|notice| eprintln!("{}", ui::safe(notice)));
+            let resolved = stack.resolve(ProfileOverrides::default(), &flags)?;
+            print_effective(&stack, &resolved)?;
+        }
+        ConfigCommand::Validate => {
+            let gate = Gate::read(&cli.workspace, &config.trusted_workspaces)?;
+            let (stack, notice, flags) = open_selected_stack(config, &gate, cli, None, &[])?;
+            notice
+                .iter()
+                .for_each(|notice| eprintln!("{}", ui::safe(notice)));
+            let mut issues = stack.config().validate_all();
+            issues.extend(
+                builder_tools::permission_warnings::permission_warnings(
+                    &stack.config().permissions,
+                )
+                .into_iter()
+                .map(|message| ConfigIssue {
+                    severity: ConfigIssueSeverity::Warning,
+                    scope: "permissions".to_owned(),
+                    message,
+                }),
+            );
+            let mut notes: Vec<ConfigIssue> = Vec::new();
+            let mut report_error = |scope: &str, error: anyhow::Error| {
+                issues.push(ConfigIssue {
+                    severity: ConfigIssueSeverity::Error,
+                    scope: scope.to_owned(),
+                    message: format!("{error:#}"),
+                });
+            };
+            match stack.resolve(ProfileOverrides::default(), &flags) {
+                Err(error) => report_error("effective profile", error),
+                Ok(resolved) => {
+                    if let Err(error) = stack.config().check_run(stack.name(), &resolved.profile) {
+                        report_error("effective profile", error);
+                    }
+                    // What the profile asks that will not reach the model.
+                    notes.extend(sampling_issues("effective profile", &resolved.profile));
+                }
+            }
+            for (name, profile) in &stack.config().profiles {
+                notes.extend(sampling_issues(&format!("profiles.{name}"), profile));
+            }
+            issues.extend(notes);
+            let mut errors = 0;
+            for issue in &issues {
+                let label = match issue.severity {
+                    ConfigIssueSeverity::Warning => "warning",
+                    ConfigIssueSeverity::Error => {
+                        errors += 1;
+                        "error"
+                    }
+                };
+                println!(
+                    "  [{label}] {}: {}",
+                    ui::safe(&issue.scope),
+                    ui::safe(&issue.message)
+                );
+            }
+            ensure!(
+                errors == 0,
+                "Configuration validation failed with {errors} error(s)"
+            );
+            println!(
+                "✓ configuration valid ({} warning(s))",
+                issues.len() - errors
+            );
+        }
+        ConfigCommand::Set { assignments } => {
+            let mut overrides = ProfileOverrides::default();
+            overrides.apply_assignments(assignments)?;
+            let (name, ()) = update_profile(
+                config_home,
+                baseline,
+                config,
+                cli.profile.as_deref(),
+                |profile| {
+                    *profile = overrides.apply_to_stored(profile)?;
+                    Ok(())
+                },
+            )?;
+            println!(
+                "Updated profile {} ({} setting(s))",
+                ui::safe(&name),
+                overrides.len()
+            );
+        }
+        ConfigCommand::Remove { name } => {
+            config.update(config_home, Some(baseline), |latest| {
+                ensure!(
+                    latest.profiles.contains_key(name),
+                    "Unknown profile '{name}'"
+                );
+                latest.profiles.remove(name);
+                let dangling = latest.references_to(name);
+                ensure!(
+                    dangling.is_empty(),
+                    "Profile '{name}' is still used by {}; change those first",
+                    dangling.join(", ")
+                );
+                Ok(())
+            })?;
+            println!("Removed profile {}", ui::safe(name));
+        }
         ConfigCommand::Import {
             path,
             format,
@@ -198,6 +494,17 @@ pub(crate) fn run(
                 },
             )?;
             println!("Updated {} model: {}", ui::safe(&name), ui::safe(model));
+        }
+        ConfigCommand::Presets => print_presets("builder config connect"),
+        ConfigCommand::Connect {
+            preset,
+            name,
+            default,
+        } => {
+            let (preset, name) = config.update(config_home, Some(baseline), |latest| {
+                latest.connect_preset(preset, name.as_deref(), *default)
+            })?;
+            println!("{}", connect_report(preset, &name));
         }
         ConfigCommand::Use { name } => {
             config.update(config_home, Some(baseline), |latest| {
@@ -250,14 +557,11 @@ pub(crate) fn run(
             context_tokens,
             max_output_tokens,
         } => {
-            ensure!(!name.trim().is_empty(), "Profile name cannot be empty");
             let api: config::Api = (*api).into();
             let base_url = match (base_url, api) {
                 (Some(url), _) => url.clone(),
                 (None, config::Api::Anthropic) => config::ANTHROPIC_BASE_URL.into(),
-                (None, config::Api::OpenAi) => {
-                    anyhow::bail!("--base-url is required for OpenAI-compatible profiles")
-                }
+                (None, api) => anyhow::bail!("--base-url is required for api {api}"),
             };
             let profile = Profile {
                 api,
@@ -270,15 +574,54 @@ pub(crate) fn run(
                 max_output_tokens: *max_output_tokens,
                 ..Profile::default()
             };
-            profile.validate()?;
-            config.update(config_home, Some(baseline), |latest| {
-                latest.profiles.insert(name.clone(), profile);
-                Ok(())
+            let name = config.update(config_home, Some(baseline), |latest| {
+                latest.add_profile(name, profile, false)
             })?;
-            println!("Saved profile {}", ui::safe(name));
+            println!("Saved profile {}", ui::safe(&name));
         }
     }
     Ok(())
+}
+
+/// The built-in provider presets `connect` takes, one per line.
+pub(crate) fn print_presets(usage: &str) {
+    println!();
+    for preset in config::all_presets() {
+        println!(
+            "  {:<16} {} · {} · {}",
+            ui::safe(preset.id),
+            preset.api,
+            if preset.is_local() { "local" } else { "hosted" },
+            ui::safe(preset.model)
+        );
+        println!("  {:<16} {}", "", ui::safe(preset.description));
+    }
+    println!("\n  Usage: {usage} <preset> [name]\n");
+}
+
+/// What to tell the user after a preset was added as profile `name`: what it
+/// is, and the credential variable it will read when that is not set here.
+pub(crate) fn connect_report(preset: &config::ProviderPreset, name: &str) -> String {
+    let mut report = format!(
+        "Added profile '{}' ({} · {} · {}).",
+        ui::safe(name),
+        preset.display_name,
+        preset.api,
+        ui::safe(preset.model)
+    );
+    let envs = preset.credential_envs();
+    if !envs.is_empty()
+        && !envs
+            .iter()
+            .any(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
+    {
+        report.push_str(&format!(
+            "\n  It reads its key from {}, none of which is set; export one, or store a key with `builder config token -p {}`.",
+            envs.join(" or "),
+            ui::safe(name)
+        ));
+    }
+    report
 }
 
 /// Reads one line from stdin without echo when it is a terminal; piped input
@@ -349,6 +692,15 @@ mod tests {
 
         for good in [
             vec!["builder", "--model", "qwen4", "models"],
+            vec![
+                "builder",
+                "--model",
+                "qwen4",
+                "config",
+                "show",
+                "--effective",
+            ],
+            vec!["builder", "--set", "stream=false", "config", "validate"],
             vec!["builder", "--set", "stream=false", "doctor"],
             vec![
                 "builder",

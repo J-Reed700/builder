@@ -1,8 +1,9 @@
 //! Provider boundary and model transport. No UI or filesystem tools.
 //!
 //! [`Endpoint`] is the one transport for every configured model. The wire
-//! format it speaks (OpenAI-compatible or Anthropic Messages) is chosen by the
-//! profile's `api` and implemented in `protocol`.
+//! format it speaks (Chat Completions, the Responses API, Anthropic Messages
+//! or Gemini) is chosen by the profile's `api` and implemented in `protocol`.
+mod effort;
 mod endpoint;
 mod failure;
 pub mod gate;
@@ -16,9 +17,10 @@ use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     protocol::{Message, Usage},
 };
-pub use endpoint::Endpoint;
+pub use effort::{describe as describe_effort, request_notes};
+pub use endpoint::{Endpoint, discover_profile_models};
 pub use gate::{GateStatus, GateSwitchError, GateSwitchResult};
-pub use models::{ModelCatalog, ModelEntry};
+pub use models::{ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel};
 pub use reply::Reply;
 use serde_json::Value;
 pub use sse::SseDecoder;
@@ -90,6 +92,9 @@ pub trait Provider {
     /// Replace this provider's transport and runtime settings from another
     /// configured [`Profile`] (e.g. mid-session `/profile claude` or zero-VRAM
     /// cloud stall escalation). Default implementation updates runtime settings only.
+    /// Called by `Agent::switch_profile`, the one way a running session
+    /// changes profile; code that has no agent yet uses
+    /// [`Endpoint::reconfigure_in_place`] directly.
     fn switch_profile(&mut self, profile: &Profile) -> impl Future<Output = Result<()>> {
         self.sync_runtime(&SessionRuntimeConfig::from_profile(profile));
         async { Ok(()) }
@@ -104,6 +109,11 @@ pub trait Provider {
     /// Unknown capacity must never prevent normal generation.
     fn context_capacity(&self) -> impl Future<Output = Option<usize>> {
         async { None }
+    }
+    /// [`Self::context_capacity`] for `model`, which the host may be serving
+    /// for a request that is not the session's own (a subagent's model).
+    fn context_capacity_for(&self, _model: &str) -> impl Future<Output = Option<usize>> {
+        self.context_capacity()
     }
 
     fn complete_with_budget(
@@ -174,7 +184,10 @@ pub trait DynProvider {
         max_output_tokens: usize,
         emit: &'a mut dyn FnMut(Event),
     ) -> BoxedResponse<'a>;
-    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>>;
+    fn context_capacity_for_boxed<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<usize>> + 'a>>;
 }
 
 impl<P: Provider> DynProvider for P {
@@ -205,10 +218,28 @@ impl<P: Provider> DynProvider for P {
     ) -> BoxedResponse<'a> {
         Box::pin(self.complete_json(messages, max_output_tokens, emit))
     }
-    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>> {
-        Box::pin(self.context_capacity())
+    fn context_capacity_for_boxed<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<usize>> + 'a>> {
+        Box::pin(self.context_capacity_for(model))
     }
 }
+
+/// The endpoint kept failing in a way another attempt could have cured (a
+/// timeout, a rate limit, a server error, a dropped stream) until the
+/// profile's `max_attempts` ran out. Another endpoint may still answer, which
+/// is what separates it from a rejection (a bad request, a refused key, an
+/// unknown model) that every endpoint would repeat. The message is the
+/// failure's own.
+#[derive(Debug)]
+pub struct TransientFailure(pub String);
+impl std::fmt::Display for TransientFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TransientFailure {}
 
 /// A response exhausted its generation budget. Partial output is never usable.
 #[derive(Debug)]

@@ -3,11 +3,14 @@ mod allowance;
 mod calibration;
 mod compaction;
 mod context_memory;
+pub(crate) mod cost;
 mod events;
 mod execution;
+pub use execution::Approval;
 mod guard;
 mod progress;
 mod request;
+pub mod request_notes;
 pub mod routing;
 mod run;
 pub mod subagent;
@@ -103,9 +106,52 @@ pub struct Agent<P> {
     /// `None` runs until the work is done, the user stops it, or a loop guard
     /// ends a run that has stalled.
     pub max_rounds: Option<usize>,
+    /// Where utility calls go (compaction and the user-memory handoff that
+    /// comes with it): the `routing.small` target, which routing never moves
+    /// the session to. It is an agent of its own on the same session and
+    /// workspace, so it is never routed and its calls are billed at its own
+    /// model's price. `None` leaves those calls to this agent's own model.
+    pub utility: Option<Box<Agent<P>>>,
+    /// The request notes this agent has already shown (see [`request_notes`]).
+    /// Per agent, so a note shown in one session, subagent or scheduled run is
+    /// still shown in the next.
+    pub notes_shown: request_notes::Shown,
 }
 
 impl<P> Agent<P> {
+    /// The one way to build an agent: what a caller must choose, with the
+    /// state of a run that always starts empty (no memory, no extensions, no
+    /// utility agent, no request notes shown) set here. A caller that wants
+    /// memory or extensions adds them with [`Self::with_memory`] and
+    /// [`Self::with_extensions`].
+    pub fn new(
+        provider: P,
+        profile: Profile,
+        workspace: Workspace,
+        session: String,
+        approval: ApprovalMode,
+        max_rounds: Option<usize>,
+    ) -> Self {
+        Self {
+            provider,
+            memory: None,
+            extensions: None,
+            profile,
+            workspace,
+            session,
+            approval,
+            max_rounds,
+            utility: None,
+            notes_shown: Default::default(),
+        }
+    }
+
+    /// Give the agent a memory runtime (or none).
+    pub fn with_memory(mut self, memory: Option<crate::memory::MemoryRuntime>) -> Self {
+        self.memory = memory;
+        self
+    }
+
     /// Attach an [`ExtensionRuntime`] (MCP servers + `SKILL.md` skills) to this
     /// agent. Passing an empty runtime is a zero-overhead no-op.
     pub fn with_extensions(mut self, extensions: crate::mcp_bridge::ExtensionRuntime) -> Self {
@@ -215,9 +261,12 @@ impl<P: Provider> Agent<P> {
         Ok(())
     }
 
-    /// Switch the active profile mid-session while preserving conversation
-    /// history, session ID, and working reads. Delegates transport replacement
-    /// to [`Provider::switch_profile`].
+    /// Validate `profile` and make it the active one, keeping conversation
+    /// history, session ID, and working reads. This is the one way the profile
+    /// changes after start: a route transition, and the user's `/model`,
+    /// `/set`, `/effort`, `/profile` and `/settings`. The provider replaces
+    /// its transport only when the transport settings changed
+    /// ([`Provider::switch_profile`]).
     pub async fn switch_profile(&mut self, profile: Profile) -> Result<()> {
         profile.validate()?;
         self.provider.switch_profile(&profile).await?;
@@ -253,15 +302,33 @@ impl<P: Provider> Agent<P> {
 }
 
 impl Agent<Endpoint> {
-    /// Validate `profile` and update the existing [`Endpoint`] in place when
-    /// HTTP transport settings are unchanged (avoiding rebuilding
-    /// `reqwest::Client`), invalidating capability probes when the model or
-    /// transport changes.
-    pub async fn reconfigure_endpoint(&mut self, profile: Profile) -> Result<()> {
-        profile.validate()?;
-        self.provider.reconfigure_in_place(&profile).await?;
-        self.profile = profile;
+    /// Send utility calls to `small`, the profile `routing.small` resolves to
+    /// (see [`Profile::resolve_small`]), or back to this agent's own model
+    /// when it is `None`. Call it where an agent starts and whenever the
+    /// profile its routing is read from changes.
+    pub fn route_utility_to(&mut self, small: Option<Profile>) -> Result<()> {
+        self.utility = small
+            .map(|profile| {
+                profile.validate()?;
+                Ok::<_, anyhow::Error>(Box::new(Agent::new(
+                    Endpoint::new(profile.clone())?,
+                    profile,
+                    self.workspace.clone(),
+                    self.session.clone(),
+                    self.approval,
+                    None,
+                )))
+            })
+            .transpose()?;
         Ok(())
+    }
+
+    /// The profile utility calls run on: the `routing.small` target when one
+    /// is routed to, else this agent's own.
+    pub fn utility_profile(&self) -> &Profile {
+        self.utility
+            .as_deref()
+            .map_or(&self.profile, |utility| &utility.profile)
     }
 }
 

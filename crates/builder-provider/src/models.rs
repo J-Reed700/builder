@@ -21,15 +21,63 @@ pub struct ModelCatalog {
     pub gate: Option<GateStatus>,
 }
 
+/// One model of one configured profile, as listed by [`crate::discover_profile_models`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileModel {
+    pub profile: String,
+    pub model: String,
+    pub active: bool,
+    pub switching: bool,
+    pub context_tokens: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+}
+
+/// The models of several profiles, with a note for each that could not be asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileCatalog {
+    pub models: Vec<ProfileModel>,
+    pub warnings: Vec<String>,
+}
+
 fn first_positive_usize(value: &Value, pointers: &[&str]) -> Option<usize> {
     pointers
         .iter()
         .find_map(|ptr| value.pointer(ptr).and_then(positive_usize))
 }
 
+/// Gemini's `{"models": [{"name": "models/…", "inputTokenLimit": …}]}`: only
+/// models that can `generateContent` (not embedding or tuning models).
+fn parse_gemini_models(models: &[Value]) -> Vec<ModelEntry> {
+    models
+        .iter()
+        .filter(|item| {
+            item.get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+                .is_none_or(|methods| methods.iter().any(|m| m == "generateContent"))
+        })
+        .filter_map(|item| {
+            let name = item.get("name").and_then(non_empty_str)?;
+            let id = name.strip_prefix("models/").unwrap_or(&name).to_owned();
+            Some(ModelEntry {
+                id,
+                owned_by: Some("google".into()),
+                active: false,
+                switching: false,
+                switchable: false,
+                context_tokens: first_positive_usize(item, &["/inputTokenLimit"]),
+                max_output_tokens: first_positive_usize(item, &["/outputTokenLimit"]),
+            })
+        })
+        .collect()
+}
+
 fn parse_raw_models(models_json: &Value) -> Vec<ModelEntry> {
     let Some(data) = models_json.get("data").and_then(Value::as_array) else {
-        return Vec::new();
+        return models_json
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| parse_gemini_models(models))
+            .unwrap_or_default();
     };
     let mut entries = Vec::with_capacity(data.len());
     for item in data {

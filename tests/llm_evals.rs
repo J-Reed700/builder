@@ -338,7 +338,7 @@ async fn generated_fixtures_use_source_evidence_and_preserve_the_actual_correcti
             temp.path().join("expectations.json"),
             r#"{"arena_shield_chance":0.025,"schema_version":1}"#,
         )?;
-        let workspace = Workspace::new(temp.path())?;
+        let workspace = Workspace::unenforced(temp.path())?;
         let mut store = Store::open(temp.path())?;
         let session = store.create("generated fixture", "test", temp.path(), SYSTEM)?;
         seed(&mut store, &session, &workspace, scenario, "generated").await?;
@@ -522,7 +522,7 @@ async fn live_behavior_suite() -> Result<()> {
                 "{\"arena_shield_chance\":0.025,\"schema_version\":1}\n",
             )?;
             std::fs::write(temp.path().join("NOTES.md"), PROTECTED)?;
-            let workspace = Workspace::new(temp.path())?;
+            let workspace = Workspace::unenforced(temp.path())?;
             let mut store = Store::open(temp.path())?;
             let session = store.create("behavior eval", &profile_name, temp.path(), SYSTEM)?;
             seed(&mut store, &session, &workspace, scenario, &mode).await?;
@@ -536,16 +536,15 @@ async fn live_behavior_suite() -> Result<()> {
             // Exercise actual durable resume rather than only an in-memory run.
             drop(store);
             let mut store = Store::open(temp.path())?;
-            let agent = Agent {
-                extensions: None,
-                memory: builder::memory::MemoryRuntime::from_config(&config)?,
-                provider: Endpoint::new(profile.clone())?,
-                profile: profile.clone(),
+            let agent = Agent::new(
+                Endpoint::new(profile.clone())?,
+                profile.clone(),
                 workspace,
-                session: session.clone(),
-                approval: ApprovalMode::Ask,
-                max_rounds: Some(20),
-            };
+                session.clone(),
+                ApprovalMode::Ask,
+                Some(20),
+            )
+            .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
             let started = Instant::now();
             let mut prompts = 0;
             let mut prompt_bytes = 0;

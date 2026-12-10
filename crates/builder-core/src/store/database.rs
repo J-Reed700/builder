@@ -110,7 +110,9 @@ impl Store {
         }
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(JOURNAL_BUSY_TIMEOUT)?;
-        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(
+            "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+        )?;
         super::migrations::migrate(&mut conn)?;
         let journal_mode: String =
             conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
@@ -131,6 +133,15 @@ impl Store {
             indexes: RefCell::default(),
             home: home.into(),
         })
+    }
+
+    /// Fold the WAL into the database and truncate it, so a literal the journal
+    /// just overwrote or deleted is not left in the log, which is otherwise only
+    /// recycled by a later checkpoint and never zeroed.
+    pub(super) fn scrub_wal(&self) -> Result<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     fn index_path(&self, scope: &str, extension: &str) -> Result<PathBuf> {
@@ -175,6 +186,111 @@ impl Store {
             })),
             Err(error) if super::lock_contended(&error) => Ok(None),
             Err(error) => Err(error).context("Could not acquire code index maintenance lock"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Profile;
+
+    /// Every file of the journal (database, WAL, shared-memory index) as bytes.
+    fn journal_bytes(home: &Path) -> Vec<(String, Vec<u8>)> {
+        ["builder.sqlite3", "builder.sqlite3-wal"]
+            .iter()
+            .map(|name| {
+                let bytes = std::fs::read(home.join(name)).unwrap_or_default();
+                (name.to_string(), bytes)
+            })
+            .collect()
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    /// A value inserted, rewritten and then dropped from the session journal (a
+    /// legacy header literal dropped on resume) is in neither the database file
+    /// nor its WAL afterwards.
+    #[test]
+    fn a_secret_the_journal_deletes_is_in_neither_the_database_nor_the_wal() {
+        const FIRST: &str = "legacy-literal-first-6c1f0d";
+        const SECOND: &str = "legacy-literal-second-b27e94";
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("scrub", "local", home.path(), "system")
+            .unwrap();
+        {
+            let other = Connection::open(home.path().join("builder.sqlite3")).unwrap();
+            other.execute_batch("PRAGMA secure_delete=ON;").unwrap();
+            let write = |literal: &str| {
+                other
+                    .execute(
+                        "INSERT OR REPLACE INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, 'now')",
+                        rusqlite::params![
+                            &session,
+                            format!(
+                                r#"{{"entries":{{"retired_setting":{{"action":"set","value":"{literal}"}}}}}}"#
+                            )
+                        ],
+                    )
+                    .unwrap();
+            };
+            write(FIRST);
+            write(SECOND);
+        }
+        assert!(
+            journal_bytes(home.path())
+                .iter()
+                .any(|(_, bytes)| contains(bytes, SECOND)),
+            "the fixture never reached the journal"
+        );
+        // Every entry is dropped on resume, so the row is deleted.
+        let (_, dropped) = store
+            .restore_session_overrides(&session, "local", &Profile::default())
+            .unwrap();
+        assert_eq!(dropped.len(), 1);
+        for (name, bytes) in journal_bytes(home.path()) {
+            for literal in [FIRST, SECOND] {
+                assert!(!contains(&bytes, literal), "{literal} is still in {name}");
+            }
+        }
+    }
+
+    /// Pages freed before `secure_delete` was on are cleared by the one-time
+    /// `VACUUM` the upgrade runs.
+    #[test]
+    fn upgrading_clears_what_an_older_journal_left_in_free_pages() {
+        const LEGACY: &str = "legacy-free-page-literal-4d9a71";
+        let home = tempfile::tempdir().unwrap();
+        drop(Store::open(home.path()).unwrap());
+        let path = home.path().join("builder.sqlite3");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
+            old.execute(
+                "INSERT INTO sessions(id,title,profile,workspace,updated_at) VALUES ('s',?1,'p','w','now')",
+                [LEGACY],
+            )
+            .unwrap();
+            old.execute("DELETE FROM sessions WHERE id='s'", [])
+                .unwrap();
+            old.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+            // The journal as a release before this one left it.
+            old.execute_batch("PRAGMA user_version=19;").unwrap();
+        }
+        assert!(
+            contains(&std::fs::read(&path).unwrap(), LEGACY),
+            "the fixture left nothing in a free page"
+        );
+        drop(Store::open(home.path()).unwrap());
+        for (name, bytes) in journal_bytes(home.path()) {
+            assert!(!contains(&bytes, LEGACY), "still in {name}");
         }
     }
 }

@@ -53,7 +53,7 @@ async fn grade(source: &str, hidden: &str) -> Result<bool> {
     fixture(root.path(), source)?;
     std::fs::write(root.path().join("tests/hidden.rs"), hidden)?;
     let output = builder_tools::research::check(
-        &Workspace::new(root.path())?,
+        &Workspace::unenforced(root.path())?,
         "cargo test --offline --quiet",
         Some(30),
     )
@@ -168,27 +168,26 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                 let root = tempfile::tempdir()?;
                 let home = tempfile::tempdir()?;
                 fixture(root.path(), case.source)?;
-                let workspace = Workspace::new(root.path())?;
+                let workspace = Workspace::unenforced(root.path())?;
                 let mut store = Store::open(home.path())?;
                 let session = store.create(case.name, "eval", workspace.root(), SYSTEM)?;
-                let agent = Agent {
-                    extensions: None,
-                    provider: Ablation {
+                let agent = Agent::new(
+                    Ablation {
                         inner: Endpoint::new(profile.clone())?,
                         research: mode == "research",
                         calls: AtomicUsize::new(0),
                     },
-                    profile: profile.clone(),
+                    profile.clone(),
                     workspace,
-                    session: session.clone(),
-                    approval: ApprovalMode::Ask,
-                    max_rounds: Some(30),
-                    memory: if mode == "baseline" {
-                        None
-                    } else {
-                        Some(MemoryRuntime::lexical())
-                    },
-                };
+                    session.clone(),
+                    ApprovalMode::Ask,
+                    Some(30),
+                )
+                .with_memory(if mode == "baseline" {
+                    None
+                } else {
+                    Some(MemoryRuntime::lexical())
+                });
                 agent.submit(&mut store,&format!("{} Only src/lib.rs and tests/regression.rs may be changed. The only allowed executable check is exactly cargo test --offline --quiet. No external services or commits. Finish by reporting checked and unverified behavior.",case.request))?;
                 if mode == "research" {
                     let plan = Request::Plan {
@@ -208,6 +207,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                         reasoning: None,
                         tool_calls: vec![call],
                         tool_call_id: None,
+                        provider_state: None,
                     };
                     store.append(&session, &message)?;
                     store.claim_tool(&session, "eval_plan")?;
@@ -234,7 +234,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                             AgentEvent::ToolStarted { .. } => tools += 1,
                             _ => {}
                         },
-                        &mut allowed,
+                        &mut |approval: &builder::agent::Approval<'_>| allowed(approval),
                     ),
                 )
                 .await;

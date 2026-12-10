@@ -2,6 +2,10 @@
 
 mod auth;
 mod catalog;
+// Its callers are the mutating routes the PR #19 port adds; this allow goes
+// with the first of them.
+#[allow(dead_code)]
+mod ceiling;
 pub mod connection;
 mod execution;
 
@@ -9,8 +13,7 @@ use self::auth::{authenticate, headers, load_token};
 use crate::agent::ApprovalMode;
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
-use builder_core::config::{Config, Profile, ProfileOverrides};
-use builder_tools::Workspace;
+use builder_core::config::{Config, ProfileOverrides};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -35,37 +38,33 @@ pub struct RemoteOptions {
     pub approval: ApprovalMode,
     pub max_rounds: Option<usize>,
     pub origin: String,
+    /// The profile the host started on, which `overrides` were typed for. Set
+    /// once when the host starts ([`RemoteControl::new`]); until then, and for
+    /// a host built without one, it is `profile`, else the config's default.
+    pub started_on: Option<String>,
 }
 
 impl RemoteOptions {
-    /// `base`, the configured profile `name`, with the host's command-line
-    /// overrides. Endpoint-bound overrides ([`ProfileOverrides::is_endpoint_bound`]:
+    /// The command-line overrides that apply to a chat on the configured
+    /// profile `name`, to resolve through the config stack as its flags.
+    /// Endpoint-bound overrides ([`ProfileOverrides::is_endpoint_bound`]:
     /// `--model`, `--base-url`, and the `--set` keys that describe a model or
     /// server) apply only to the profile the host was started on: `--profile`,
     /// else the default. A chat that selects another profile keeps that
     /// profile's own endpoint. Overrides about how this host drives any model
     /// (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) apply
     /// to every profile.
-    pub(crate) fn effective_profile(
-        &self,
-        config: &Config,
-        name: &str,
-        base: &Profile,
-    ) -> Result<Profile> {
-        let started_on = self.profile.as_deref().unwrap_or(&config.default_profile);
-        if name == started_on {
-            return self.overrides.apply_to(base);
+    pub(crate) fn flags_for(&self, config: &Config, name: &str) -> Result<ProfileOverrides> {
+        let started_on = self
+            .started_on
+            .as_deref()
+            .or(self.profile.as_deref())
+            .unwrap_or(&config.default_profile);
+        let mut flags = self.overrides.clone();
+        if name != started_on {
+            let _ = flags.retain_portable()?;
         }
-        let mut general = self.overrides.clone();
-        let bound: Vec<String> = general
-            .iter()
-            .map(|(key, _)| key.to_owned())
-            .filter(|key| ProfileOverrides::is_endpoint_bound(key))
-            .collect();
-        for key in bound {
-            general.reset_key(&key)?;
-        }
-        general.apply_to(base)
+        Ok(flags)
     }
 }
 
@@ -159,7 +158,11 @@ pub struct RemoteControl {
 }
 impl RemoteControl {
     pub fn new(mut options: RemoteOptions) -> Result<Self> {
-        options.workspace = Workspace::new(&options.workspace)?.root().to_owned();
+        options.workspace = options
+            .workspace
+            .canonicalize()
+            .context("Workspace does not exist")?;
+        ensure!(options.workspace.is_dir(), "Workspace must be a directory");
         ensure!(
             options.origin.starts_with("http://") || options.origin.starts_with("https://"),
             "Origin must start with http:// or https://"
@@ -173,8 +176,17 @@ impl RemoteControl {
         );
         HeaderValue::from_str(&options.origin).context("Invalid origin")?;
         let config = Config::load(&options.config_home)?;
-        let (name, base_profile) = config.profile(options.profile.as_deref())?;
-        options.effective_profile(&config, &name, &base_profile)?;
+        let gate =
+            builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
+        let (stack, _) = crate::startup::open_stack(&config, &gate, options.profile.as_deref())?;
+        // Pinned here: a later change of `default_profile` in config.toml must
+        // not move the command-line overrides to another profile.
+        options.started_on = Some(stack.name().to_owned());
+        let resolved = stack.resolve(
+            ProfileOverrides::default(),
+            &options.flags_for(&config, stack.name())?,
+        )?;
+        stack.config().check_run(stack.name(), &resolved.profile)?;
         let token = load_token(&options.home)?;
         Ok(Self {
             shared: Arc::new(Shared {
@@ -265,7 +277,7 @@ impl Drop for RemoteControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::config::ReasoningHistory;
+    use builder_core::config::{Profile, ReasoningHistory, Stack};
 
     fn options(profile: Option<&str>, assignments: &[&str]) -> RemoteOptions {
         let mut overrides = ProfileOverrides::default();
@@ -286,6 +298,7 @@ mod tests {
             approval: ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
+            started_on: None,
         }
     }
 
@@ -296,6 +309,35 @@ mod tests {
         cloud.model = "cloud-model".into();
         config.profiles.insert("cloud".into(), cloud);
         config
+    }
+
+    /// The profile a chat on `name` runs, through the stack.
+    fn effective(host: &RemoteOptions, config: &Config, name: &str) -> Profile {
+        Stack::open(config, &[], Some(name))
+            .unwrap()
+            .resolve(
+                ProfileOverrides::default(),
+                &host.flags_for(config, name).unwrap(),
+            )
+            .unwrap()
+            .profile
+    }
+
+    #[test]
+    fn the_profile_the_host_started_on_is_pinned_against_a_later_default() {
+        let mut config = config();
+        let mut host = options(None, &["model=local-override"]);
+        // Pinned once, as `RemoteControl::new` does.
+        host.started_on = Some("local".into());
+        assert_eq!(effective(&host, &config, "local").model, "local-override");
+        // config.toml now names another default: the flags still belong to the
+        // profile the host started on, and the new default is not given them.
+        config.default_profile = "cloud".into();
+        assert_eq!(effective(&host, &config, "local").model, "local-override");
+        assert_eq!(effective(&host, &config, "cloud").model, "cloud-model");
+        // Unpinned, they would have followed the default.
+        host.started_on = None;
+        assert_eq!(effective(&host, &config, "cloud").model, "local-override");
     }
 
     #[test]
@@ -312,9 +354,7 @@ mod tests {
                 "pipeline.enabled=false",
             ],
         );
-        let local = host
-            .effective_profile(&config, "local", &config.profiles["local"])
-            .unwrap();
+        let local = effective(&host, &config, "local");
         assert_eq!(local.model, "local-override");
         assert_eq!(local.base_url, "http://127.0.0.1:9000/v1");
         assert_eq!(local.context_tokens, 32768);
@@ -322,9 +362,7 @@ mod tests {
 
         // A chat on another profile keeps its own endpoint, model, window and
         // sampling, so its credentials never go to the local server...
-        let cloud = host
-            .effective_profile(&config, "cloud", &config.profiles["cloud"])
-            .unwrap();
+        let cloud = effective(&host, &config, "cloud");
         assert_eq!(cloud.model, "cloud-model");
         assert_eq!(cloud.base_url, "https://api.example.com/v1");
         assert_eq!(
@@ -341,15 +379,11 @@ mod tests {
     fn server_capabilities_and_model_specific_settings_stay_on_the_started_profile() {
         let config = config();
         let host = options(None, &["stream_usage=false", "reasoning_history=send"]);
-        let local = host
-            .effective_profile(&config, "local", &config.profiles["local"])
-            .unwrap();
+        let local = effective(&host, &config, "local");
         assert!(!local.stream_usage);
         assert_eq!(local.reasoning_history, ReasoningHistory::Send);
 
-        let cloud = host
-            .effective_profile(&config, "cloud", &config.profiles["cloud"])
-            .unwrap();
+        let cloud = effective(&host, &config, "cloud");
         assert!(config.profiles["cloud"].stream_usage);
         assert_eq!(cloud.stream_usage, config.profiles["cloud"].stream_usage);
         assert_eq!(
@@ -362,15 +396,11 @@ mod tests {
     fn a_fixed_profile_receives_every_override() {
         let config = config();
         let host = options(Some("cloud"), &["model=pinned", "stream=false"]);
-        let cloud = host
-            .effective_profile(&config, "cloud", &config.profiles["cloud"])
-            .unwrap();
+        let cloud = effective(&host, &config, "cloud");
         assert_eq!(cloud.model, "pinned");
         assert!(!cloud.stream);
         // The default profile is not the one the host was started on.
-        let local = host
-            .effective_profile(&config, "local", &config.profiles["local"])
-            .unwrap();
+        let local = effective(&host, &config, "local");
         assert_eq!(local.model, config.profiles["local"].model);
     }
 }

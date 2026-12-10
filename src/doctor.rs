@@ -263,6 +263,7 @@ mod tests {
                 },
             ],
             tool_call_id: None,
+            provider_state: None,
         };
         assert_eq!(
             validate_tool_calls(&message, "n", &["first", "second"]),

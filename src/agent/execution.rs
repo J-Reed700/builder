@@ -1,5 +1,5 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode,
+    Agent, AgentEvent, ApprovalMode, cost,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
@@ -13,14 +13,17 @@ use builder_core::{
     store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
-use builder_tools::{Action, Risk};
+use builder_tools::{
+    Action, Risk, Workspace,
+    permission_rules::{UserApproval, Verdict},
+};
 
 impl<P: Provider> Agent<P> {
     pub(super) async fn recover_tools(
         &self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         plan_mode: bool,
         no_progress_since: usize,
     ) -> Result<()> {
@@ -166,6 +169,7 @@ impl<P: Provider> Agent<P> {
                 }
                 results
             };
+            self.post_hooks(&mut admitted, &results).await;
             for (entry, (result, outcome)) in admitted.into_iter().zip(results) {
                 self.commit(store, entry, result, outcome, emit)?;
             }
@@ -183,7 +187,7 @@ impl<P: Provider> Agent<P> {
     async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>]) {
         let verdicts = futures_util::future::join_all(admitted.iter().map(|entry| async {
             match (&entry.action, &entry.refusal) {
-                (Ok(action), None) => self
+                (Ok(action), None) if !self.read_only_refuses(action) => self
                     .workspace
                     .gate(action)
                     .await
@@ -197,6 +201,43 @@ impl<P: Provider> Agent<P> {
             if verdict.is_some() {
                 entry.refusal = verdict;
             }
+        }
+    }
+
+    /// Whether [`ApprovalMode::ReadOnly`] refuses `action`: anything but a
+    /// read, whatever the user would answer. [`Self::execute`] answers it with a
+    /// denial, so no hook is run for it.
+    fn read_only_refuses(&self, action: &Action) -> bool {
+        self.approval == ApprovalMode::ReadOnly && action.risk() != Risk::Read
+    }
+
+    /// Run the `PostToolUse` hooks for every admitted call that ran, the other
+    /// half of [`Self::gate_with_hooks`] and the one place they run for every
+    /// tool. A call answered without running (refused, blocked by a hook, or
+    /// declined by the user) is not shown to one. A group holds several calls
+    /// only when they are all side-effect-free, so no call waits on another's
+    /// hook. Each hook's feedback, on failure as on success, is kept to be
+    /// appended to the call's result.
+    async fn post_hooks(&self, admitted: &mut [Admitted<'_>], results: &[(String, ToolOutcome)]) {
+        let feedback = futures_util::future::join_all(admitted.iter().zip(results).map(
+            |(entry, (result, outcome))| async move {
+                let (Ok(action), None) = (&entry.action, &entry.refusal) else {
+                    return None;
+                };
+                let succeeded = match outcome {
+                    ToolOutcome::Succeeded | ToolOutcome::Changed => true,
+                    ToolOutcome::Failed | ToolOutcome::Uncertain => false,
+                    ToolOutcome::Denied | ToolOutcome::Unknown => return None,
+                };
+                let output = result.strip_prefix("ERROR: ").unwrap_or(result);
+                self.workspace
+                    .post_tool_use(action, succeeded, output)
+                    .await
+            },
+        ))
+        .await;
+        for (entry, feedback) in admitted.iter_mut().zip(feedback) {
+            entry.feedback = feedback;
         }
     }
 
@@ -222,6 +263,8 @@ impl<P: Provider> Agent<P> {
             action: Action::from_call(call),
             detail,
             refusal: None,
+            asked: None,
+            feedback: None,
         };
         self.commit(store, entry, reason, ToolOutcome::Failed, emit)
     }
@@ -315,6 +358,8 @@ impl<P: Provider> Agent<P> {
                         action,
                         detail,
                         refusal: Some(refusal(&violation)),
+                        asked: None,
+                        feedback: None,
                     }]);
                 }
             }
@@ -344,19 +389,76 @@ impl<P: Provider> Agent<P> {
                 name: call.function.name.clone(),
                 detail: detail.clone(),
             });
-            let refusal = (plan_mode
-                && action
-                    .as_ref()
-                    .is_ok_and(|action| matches!(action.risk(), Risk::Write | Risk::Execute)))
-            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
+            let (refusal, asked) = match &action {
+                Ok(action) => self.admission(action, plan_mode),
+                Err(_) => (None, None),
+            };
             admitted.push(Admitted {
                 call,
                 action,
                 detail,
                 refusal,
+                asked,
+                feedback: None,
             });
         }
         Ok(admitted)
+    }
+
+    /// The refusals decided before any hook runs, so a call that was never going
+    /// to run is not shown to one. They are the static steps of the decision
+    /// every tool call goes through, in this order:
+    ///
+    /// 1. a `[permissions]` deny refuses it, in every approval mode, for every
+    ///    caller, and nothing after this can undo that;
+    /// 2. plan mode refuses a write or an execution, and so does
+    ///    [`ApprovalMode::ReadOnly`] ([`Self::read_only_refuses`], answered by
+    ///    [`Self::execute`]);
+    /// 3. the `PreToolUse` hooks ([`Self::gate_with_hooks`]) may refuse it. A hook
+    ///    only restricts: its `Allow` means it has no objection, not that the
+    ///    call is approved, so it cannot lift a deny;
+    /// 4. a `[permissions]` ask puts the call to the user even under
+    ///    [`ApprovalMode::Trust`], and refuses it where nobody can be asked;
+    /// 5. session grants and `[permissions]` allow entries approve it;
+    /// 6. the approval mode decides what is left;
+    /// 7. a call that ran has its `PostToolUse` hooks run ([`Self::post_hooks`]).
+    ///
+    /// Steps 1 and 2 are decided here, at admission, for the reason above, apart
+    /// from read-only, which the hooks skip. Steps 4 to 6 are in
+    /// [`Self::execute`] and the callback it is given.
+    ///
+    /// The rules are judged once, here. Returns why the call is refused, if it
+    /// is, and why a `[permissions]` ask applies to it, if one does (step 4), which
+    /// [`Self::execute`] and the approve callback are told and do not re-derive.
+    /// The workspace judges a shell command again where it runs, which is the
+    /// check no caller can skip; this one lets the call be refused or asked
+    /// about before that.
+    fn admission(&self, action: &Action, plan_mode: bool) -> (Option<String>, Option<String>) {
+        let verdict = self.workspace.permissions().verdict(action);
+        if let Verdict::Deny(reason) = verdict {
+            return (
+                Some(format!(
+                    "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it; choose a different action or ask the user."
+                )),
+                None,
+            );
+        }
+        let refusal = (plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute))
+            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
+        let asked = match verdict {
+            Verdict::Ask(reason) => Some(reason),
+            _ => None,
+        };
+        (refusal, asked)
+    }
+
+    /// Run an action that was allowed, giving the workspace the user's yes when
+    /// an ask was put to them, so the check where it runs agrees.
+    async fn run_allowed(&self, action: &Action, approval: Option<UserApproval>) -> Result<String> {
+        match approval {
+            Some(approval) => self.workspace.execute_approved(action, approval).await,
+            None => self.workspace.execute_gated(action).await,
+        }
     }
 
     fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
@@ -434,7 +536,7 @@ impl<P: Provider> Agent<P> {
         store: &mut Store,
         entry: &Admitted<'_>,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> (String, ToolOutcome) {
         if let Some(reason) = &entry.refusal {
             return (reason.clone(), ToolOutcome::Failed);
@@ -448,17 +550,36 @@ impl<P: Provider> Agent<P> {
                 );
             }
         };
+        let approval = Approval {
+            action,
+            ask_reason: entry.asked.as_deref(),
+        };
         let allowed = match (action.risk(), self.approval) {
-            (Risk::Read, _) | (_, ApprovalMode::Trust) => true,
+            (Risk::Read, _) => true,
             (_, ApprovalMode::ReadOnly) => false,
-            (_, ApprovalMode::Ask) => approve(action),
+            (_, ApprovalMode::Ask) => approve(&approval),
+            // Only a configured ask is put to `approve` under trust, so a
+            // caller with nobody to ask answers no.
+            (_, ApprovalMode::Trust) => entry.asked.is_none() || approve(&approval),
         };
         if !allowed {
+            let why = entry
+                .asked
+                .as_deref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
             return (
-                "DENIED: The user did not authorize this tool. Do not repeat it.".into(),
+                format!("DENIED: The user did not authorize this tool{why}. Do not repeat it."),
                 ToolOutcome::Denied,
             );
         }
+        // A configured ask that was answered yes is what the workspace checks
+        // for where the call runs. A read is never put to the user.
+        let user_approval = entry
+            .asked
+            .as_ref()
+            .filter(|_| action.risk() != Risk::Read)
+            .and_then(|_| UserApproval::from_answer(allowed));
         let mutation_path = action.target_path().filter(|_| action.is_file_mutation());
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
         if mutation_path.is_some() {
@@ -482,9 +603,14 @@ impl<P: Provider> Agent<P> {
                     Err(anyhow::anyhow!(
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
+                } else if request.calls_model()
+                    && let Err(error) = cost::ensure_within_cap(store, &self.session, &self.profile)
+                {
+                    Err(error)
                 } else {
-                    crate::research::execute_with_settings(
-                        &self.provider,
+                    let metered = cost::Metered::new(&self.provider);
+                    let result = crate::research::execute_with_settings(
+                        &metered,
                         store,
                         &self.session,
                         &self.workspace,
@@ -492,7 +618,12 @@ impl<P: Provider> Agent<P> {
                         self.effective_context().await,
                         &self.profile.pipeline,
                     )
-                    .await
+                    .await;
+                    // Billed even when the analysis was then rejected.
+                    match cost::charge(store, &self.session, &self.profile, metered.into_tally()) {
+                        Ok(()) => result,
+                        Err(error) => result.and(Err(error)),
+                    }
                 }
             }
             Action::CodeSearch { query, limit } => {
@@ -577,14 +708,14 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                self.workspace.execute_gated(&shell).await
+                self.run_allowed(&shell, user_approval).await
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
             Action::McpTool { name, arguments } => match &self.extensions {
                 Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
                 None => Err(anyhow::anyhow!("No MCP servers are configured")),
             },
-            action => self.workspace.execute_gated(action).await,
+            action => self.run_allowed(action, user_approval).await,
         };
         // Record undo checkpoints before reporting, on success and failure
         // alike: a tool that errors after writing still changed the file.
@@ -689,19 +820,27 @@ impl<P: Provider> Agent<P> {
             call,
             action,
             detail,
+            feedback,
             ..
         } = entry;
         let is_research = matches!(&action, Ok(Action::Research { .. }));
-        let result = if is_research {
-            match serde_json::from_str::<serde_json::Value>(&result) {
-                Ok(mut value) if value["builder_research"] == 1 => {
-                    value["record_id"] = serde_json::json!(format!("{}:{}", self.session, call.id));
-                    serde_json::to_string(&value)?
+        // A research record is JSON that is read back, so its hook feedback
+        // goes inside it; any other result carries the feedback after it.
+        let result = match (
+            is_research
+                .then(|| serde_json::from_str::<serde_json::Value>(&result).ok())
+                .flatten(),
+            feedback,
+        ) {
+            (Some(mut value), feedback) if value["builder_research"] == 1 => {
+                value["record_id"] = serde_json::json!(format!("{}:{}", self.session, call.id));
+                if let Some(feedback) = feedback {
+                    value["hook_feedback"] = serde_json::json!(feedback);
                 }
-                _ => result,
+                serde_json::to_string(&value)?
             }
-        } else {
-            result
+            (_, Some(feedback)) => Workspace::with_post_feedback(result, &feedback),
+            (_, None) => result,
         };
         store.complete_tool_with_outcome(&self.session, &call.id, &result, outcome)?;
         emit(AgentEvent::ToolFinished {
@@ -769,6 +908,26 @@ fn with_warnings(result: String, warnings: &[String]) -> String {
     }
 }
 
+/// A tool call put to the approve callback.
+///
+/// It dereferences to the [`Action`]. `ask_reason` carries the decision the
+/// agent already made when it admitted the call: a `[permissions]` ask applies
+/// (the reason names the rule, or what could not be seen through), so the user
+/// is asked whatever grants or the approval mode say. The callback reads it
+/// instead of judging the rules again, and shows the reason.
+pub struct Approval<'a> {
+    pub action: &'a Action,
+    pub ask_reason: Option<&'a str>,
+}
+
+impl std::ops::Deref for Approval<'_> {
+    type Target = Action;
+
+    fn deref(&self) -> &Action {
+        self.action
+    }
+}
+
 /// A claimed call awaiting execution.
 struct Admitted<'a> {
     call: &'a ToolCall,
@@ -776,6 +935,10 @@ struct Admitted<'a> {
     detail: String,
     /// Why the guards answer this call instead of running it.
     refusal: Option<String>,
+    /// Why a `[permissions]` ask applies: the user answers before it runs.
+    asked: Option<String>,
+    /// What the `PostToolUse` hooks said about the result, for the model.
+    feedback: Option<String>,
 }
 
 /// The result recorded for a call the guards will not run. The run goes on:
@@ -841,16 +1004,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("skill", "t", home.path(), SYSTEM).unwrap();
-        let agent = Agent {
-            provider: NoModel,
-            memory: None,
-            extensions: None,
-            profile: Profile::default(),
-            workspace: builder_tools::Workspace::new(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-        };
+        let agent = Agent::new(
+            NoModel,
+            Profile::default(),
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            None,
+        );
         let calls = [
             call("a", "read_file", json!({"path": "x"})),
             call("b", "read_skill", json!({"name": "deploy"})),

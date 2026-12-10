@@ -3,17 +3,17 @@ mod commands;
 mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
-    agent::{Agent, SYSTEM},
-    input::model::{ModelPick, choose},
+    agent::Agent,
+    input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
 use builder_core::{
-    config::{self, Config, ProfileOverrides},
+    config::{self, Config, ProfileOverrides, SessionInputs, TypedFlags},
     store::Store,
 };
 use builder_provider::Endpoint;
-use builder_tools::Workspace;
+use builder_tools::{Workspace, WorkspacePolicy};
 use clap::Parser;
 use cli::{Cli, Command};
 use console::style;
@@ -72,6 +72,33 @@ async fn app(cli: Cli) -> Result<()> {
 
     if let Some(Command::Config { command }) = &cli.command {
         commands::config::run(command, &cli, &mut config, &mut baseline, &config_home)?;
+        return Ok(());
+    }
+    if let Some(Command::Trust { path, yes }) = &cli.command {
+        let workspace = path.as_deref().unwrap_or(&cli.workspace);
+        let said = commands::trust::grant(
+            &mut config,
+            Some(&mut baseline),
+            &config_home,
+            workspace,
+            &mut commands::trust::Prompt {
+                yes: *yes,
+                can_prompt: commands::trust::may_prompt(
+                    io::stdin().is_terminal(),
+                    io::stderr().is_terminal(),
+                ),
+                input: &mut io::stdin().lock(),
+                output: &mut io::stderr(),
+            },
+        )?;
+        println!("{}", said.message());
+        return Ok(());
+    }
+    if let Some(Command::Untrust { path }) = &cli.command {
+        let workspace = path.as_deref().unwrap_or(&cli.workspace);
+        let said =
+            commands::trust::revoke(&mut config, Some(&mut baseline), &config_home, workspace)?;
+        println!("{said}");
         return Ok(());
     }
     if let Some(Command::Daemon { once, service }) = &cli.command {
@@ -141,60 +168,126 @@ async fn app(cli: Cli) -> Result<()> {
         }) => Some(store.resolve(id)?),
         _ => None,
     };
-    let profile_name = cli
-        .profile
-        .as_deref()
-        .or_else(|| resume.as_ref().map(|s| s.profile.as_str()));
-    let diagnosing = matches!(cli.command, Some(Command::Models | Command::Doctor));
-    // Diagnostics report a profile's broken references instead of refusing to
-    // start on them; every other command starts an agent on the profile.
-    let (profile_name, base_profile) = if diagnosing {
-        config.profile(profile_name)?
-    } else {
-        config.profile_for_run(profile_name)?
-    };
-    let mut overrides = match &resume {
-        Some(saved)
-            if cli.profile.is_none() || cli.profile.as_deref() == Some(saved.profile.as_str()) =>
+    let workspace_dir = resume
+        .as_ref()
+        .map(|s| s.workspace.as_path())
+        .unwrap_or(&cli.workspace);
+    let interactive = cli.is_interactive();
+    // The one read of the workspace's gated files for this start: the trust
+    // prompt, the project settings, the hooks and the MCP servers all use it.
+    let mut gate = config::Gate::read(workspace_dir, &config.trusted_workspaces)?;
+    if interactive
+        && commands::trust::may_prompt(io::stdin().is_terminal(), io::stderr().is_terminal())
+    {
+        // The one place Builder asks about trust at start; everything else
+        // only reports. The review goes to stderr, so both ends must be a
+        // terminal or the user would answer a prompt they cannot see.
+        commands::trust::offer(&mut config, &mut baseline, &config_home, &mut gate)?;
+    }
+    // The user's config decides whether this workspace is trusted; a trusted
+    // workspace's project settings join the stack, an untrusted one's are
+    // ignored (and `Workspace::notices` says so below).
+    let diagnosing = matches!(cli.command, Some(Command::Models { .. } | Command::Doctor));
+    let resumed_profile = resume.as_ref().map(|s| s.profile.as_str());
+    let mut project_problem = false;
+    // The one place the active server is asked what it serves, and only for a
+    // project's alias that would move `--model` to another profile.
+    let (served, served_notice) =
+        commands::config::served_for_start(&config, &gate, &cli, resumed_profile).await;
+    if let Some(said) = served_notice {
+        eprintln!("{said}");
+    }
+    let (mut stack, _, flags) =
+        match commands::config::open_selected_stack(&config, &gate, &cli, resumed_profile, &served)
         {
-            let (restored, dropped) = store.restore_session_overrides(&saved.id, &base_profile)?;
-            for message in dropped {
-                eprintln!(
-                    "Warning: dropped saved override {}; resuming without it.",
-                    ui::safe(&message)
-                );
+            Ok(opened) => opened,
+            // A broken project file must not take `doctor` and `models` down
+            // with it: they run without the project's settings and say so. Only
+            // when the same start works without the project's layer is the
+            // project at fault; any other error is the user's own and stops here.
+            Err(error) if diagnosing => {
+                let opened = commands::config::open_selected_stack_ignoring_project(
+                    &config,
+                    &gate,
+                    &cli,
+                    resumed_profile,
+                    &served,
+                )
+                .map_err(|own| own.context("Could not open the selected profile"))?;
+                project_problem = true;
+                let problem = format!("project settings: {error:#}");
+                if matches!(cli.command, Some(Command::Doctor)) {
+                    println!("✗ {}", ui::safe(&problem));
+                } else {
+                    eprintln!("! {}", ui::safe(&problem));
+                }
+                opened
+            }
+            Err(error) => return Err(error),
+        };
+    let mut profile_name = stack.name().to_owned();
+    // Only the session's own overrides are saved; the project's values and
+    // this run's flags are layered over them by `stack.resolve`.
+    let mut session_overrides = match &resume {
+        Some(saved) if stack.name() == saved.profile => {
+            let (restored, warnings) =
+                builder::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
+            for warning in warnings {
+                eprintln!("{}", ui::safe(&warning));
             }
             restored
         }
         _ => ProfileOverrides::default(),
     };
-    overrides.merge_from(&cli.profile_overrides()?);
-    let mut profile = overrides.apply_to(&base_profile)?;
+    let mut flags = flags;
+    let mut resolved = stack.resolve(session_overrides.clone(), &flags)?;
+    let mut profile = resolved.profile.clone();
+    // Diagnostics report what the profile would trip over; every other command
+    // refuses to start on it, before asking the server anything.
+    let references = match stack.config().check_run(&profile_name, &profile) {
+        Err(error) if diagnosing => Some(error),
+        checked => checked.map(|()| None)?,
+    };
+    // Each profile's failure to build an endpoint is a warning of its own, so
+    // an active profile that cannot build one does not stop the listing.
+    if let Some(Command::Models { all: true }) = &cli.command {
+        return commands::diagnostics::list_all(&stack, &resolved).await;
+    }
     let mut provider = Endpoint::new(profile.clone())?;
     if cli.model.is_some()
         && !cli.pick_model
         && let Some(canonical) = provider.resolve_model(&profile.model).await
         && canonical != profile.model
     {
-        overrides.set_model(&canonical)?;
-        profile = overrides.apply_to(&base_profile)?;
+        flags.set_model(&canonical)?;
+        resolved = stack.resolve(session_overrides.clone(), &flags)?;
+        profile = resolved.profile.clone();
         provider.reconfigure_in_place(&profile).await?;
     }
+    // What was typed, and the endpoint it was typed for: a session that moves
+    // to another profile keeps only the portable part, and gets all of it
+    // back on returning here.
+    let typed = TypedFlags::for_stack(flags.clone(), &stack);
     if diagnosing {
-        let references = config.check_references(&profile_name);
-        return commands::diagnostics::run(
-            matches!(cli.command, Some(Command::Doctor)),
-            references.as_ref().err(),
+        let doctor = matches!(cli.command, Some(Command::Doctor));
+        commands::diagnostics::run(
+            doctor,
+            references.as_ref(),
             &home,
             &config_home,
-            &cli.workspace,
-            &config.trusted_workspaces,
-            &profile_name,
-            &profile,
+            &gate,
+            (&stack, &resolved),
             &provider,
             &mut store,
         )
-        .await;
+        .await?;
+        // `doctor` prints each failure it finds; it must also say so in its
+        // exit status, so a script can tell.
+        ensure!(
+            !doctor || (references.is_none() && !project_problem),
+            "doctor found a problem; see the lines marked ✗ above"
+        );
+        return Ok(());
     }
     ensure!(
         profile.supports_chat(),
@@ -218,31 +311,79 @@ async fn app(cli: Cli) -> Result<()> {
             }
             bail!("Interactive terminal required for --pick-model; pass --model <ID> instead");
         }
-        let config_model = overrides.get("model").map(|_| base_profile.model.as_str());
-        let picker = interactive::picker_catalog(&catalog);
-        match choose(&picker, &profile.model, config_model)? {
-            ModelPick::Selected(chosen) => {
-                overrides.set_model(&chosen)?;
-                profile = overrides.apply_to(&base_profile)?;
-                provider.reconfigure_in_place(&profile).await?;
-                interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
-                    .await?;
+        let config_model = resolved
+            .overrides
+            .get("model")
+            .map(|_| stack.base().model.as_str());
+        let current = Current {
+            profile: &profile_name,
+            model: &profile.model,
+        };
+        match interactive::pick_model(
+            stack.config(),
+            &profile_name,
+            &catalog,
+            current,
+            config_model,
+        )
+        .await?
+        {
+            ModelPick::Selected {
+                profile: chosen_profile,
+                model: chosen,
+            } => {
+                let same_profile = chosen_profile == profile_name;
+                if !same_profile {
+                    // Another profile is a different endpoint: the session
+                    // starts on it whole, with only the chosen model, the
+                    // project's values worked out for it and the flags that
+                    // are not about the endpoint the user was looking at.
+                    let switched =
+                        stack.switched_to(&config, &chosen_profile, Some(&chosen), &typed, None)?;
+                    if let Some(said) = switched.dropped_notice(&chosen_profile) {
+                        eprintln!("{}", ui::safe(&said));
+                    }
+                    flags = switched.flags;
+                    stack = switched.stack;
+                    profile_name = stack.name().to_owned();
+                    session_overrides = ProfileOverrides::default();
+                }
+                session_overrides.set_model(&chosen)?;
+                resolved = stack.resolve(session_overrides.clone(), &flags)?;
+                profile = resolved.profile.clone();
+                if same_profile {
+                    provider.reconfigure_in_place(&profile).await?;
+                    interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
+                        .await?;
+                } else {
+                    stack.config().check_run(&profile_name, &profile)?;
+                    ensure!(
+                        profile.supports_chat(),
+                        "Profile '{profile_name}' is for embedding/autocomplete/reranking"
+                    );
+                    provider = Endpoint::new(profile.clone())?;
+                }
             }
             ModelPick::ResetToConfig => {
-                let _ = overrides.reset_key("model");
-                profile = overrides.apply_to(&base_profile)?;
+                let _ = session_overrides.reset_key("model");
+                resolved = stack.resolve(session_overrides.clone(), &flags)?;
+                profile = resolved.profile.clone();
                 provider.reconfigure_in_place(&profile).await?;
             }
             ModelPick::Cancelled => return Ok(()),
         }
     }
+    if interactive {
+        ensure!(
+            io::stdin().is_terminal(),
+            "Interactive mode requires a terminal. Use builder run - for piped input."
+        );
+    }
     let workspace = Workspace::open(
-        resume
-            .as_ref()
-            .map(|s| s.workspace.as_path())
-            .unwrap_or(&cli.workspace),
-        &config.trusted_workspaces,
+        workspace_dir,
+        &gate,
         &config_home,
+        WorkspacePolicy::of(stack.config()),
     )?;
     for notice in workspace.notices() {
         eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
@@ -263,9 +404,7 @@ async fn app(cli: Cli) -> Result<()> {
     let session = if let Some(session) = resume {
         session.id
     } else {
-        let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
-        builder::instructions::InstructionLoader::new(workspace.root(), Some(&config_home))
-            .append_static_instructions(&mut system);
+        let system = builder::startup::system_prompt(&stack, workspace.root(), &config_home, None);
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,
@@ -274,21 +413,21 @@ async fn app(cli: Cli) -> Result<()> {
         )?
     };
     let _guard = store.lock(&session)?;
-    if !overrides.is_empty() {
-        store.save_session_overrides(&session, &overrides)?;
-    }
-    let interactive = !matches!(cli.command, Some(Command::Run { .. }));
-    if interactive {
-        ensure!(
-            io::stdin().is_terminal(),
-            "Interactive mode requires a terminal. Use builder run - for piped input."
-        );
-    }
+    // The record is what `builder resume` reads: the profile that runs, the
+    // server it points at and its own overrides, together. That also moves a
+    // resumed session that `--profile`, `--model p/m` or `--pick-model` took
+    // to another profile.
+    store.save_session_profile(
+        &session,
+        &profile_name,
+        &stack.base().endpoint_key(),
+        &session_overrides,
+    )?;
     let max_rounds = cli.max_rounds.map(usize::from);
     let extensions = match builder::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
         workspace.root(),
-        workspace.config_trusted(),
+        workspace.honored_mcp(),
     ) {
         Ok(ext) => Some(ext),
         Err(error) => {
@@ -300,19 +439,23 @@ async fn app(cli: Cli) -> Result<()> {
             None
         }
     };
-    let mut agent = Agent {
-        memory: builder::memory::MemoryRuntime::from_config(&config)?,
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
         profile,
         workspace,
         session,
-        approval: cli.approval_mode(),
+        cli.approval_mode(),
         max_rounds,
-    };
+    )
+    .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
+    agent.route_utility_to(
+        agent
+            .profile
+            .resolve_small(&profile_name, &stack.config().profiles)?,
+    )?;
     if let Some(fit) = agent.context_fit().await {
         eprintln!("{}", fit.notice());
     }
@@ -326,13 +469,17 @@ async fn app(cli: Cli) -> Result<()> {
             agent.profile.clone(),
             config.profiles.clone(),
         )
-        .starting_on_chosen_model(&overrides, &agent.profile.model);
-        let router_opt = router.is_configured().then_some(&mut router);
+        .starting_on_chosen_model(&resolved.overrides, &agent.profile.model)
+        .with_admission(stack.admission(
+            config.clone(),
+            SessionInputs::fixed(&session_overrides, &flags),
+        ));
+        let router_opt = router.is_active().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,
             &mut store,
             false,
-            &config.permissions,
+            &stack.config().permissions,
             router_opt,
         )
         .await;
@@ -351,12 +498,12 @@ async fn app(cli: Cli) -> Result<()> {
         &mut store,
         initial_prompt,
         interactive::SessionOptions {
-            profile_name,
             home,
             config_home,
             config,
-            base_profile,
-            overrides,
+            stack,
+            typed,
+            overrides: resolved.overrides,
             plain_requested: cli.plain,
         },
     )

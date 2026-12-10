@@ -2,12 +2,27 @@ use builder::mcp_bridge::ExtensionRuntime;
 use serde_json::json;
 use std::fs;
 
+/// The workspace's `.builder/mcp.json` as the trust gate hands it on: read for
+/// a workspace trusted by path, or ignored as for an untrusted one.
+fn mcp_of(dir: &std::path::Path, trusted: bool) -> builder_core::config::Gated {
+    let list = if trusted {
+        vec![builder_core::config::TrustedWorkspace::Path(dir.to_owned())]
+    } else {
+        Vec::new()
+    };
+    builder_core::config::Gate::read(dir, &list)
+        .unwrap()
+        .honored(builder_core::config::trust::MCP_FILE)
+        .clone()
+}
+
 #[tokio::test]
 async fn extension_runtime_is_clean_noop_when_unconfigured() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
 
-    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    let runtime =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
     assert!(runtime.skill_catalog_context().is_none());
     assert!(runtime.skill_tool_definition().is_none());
     assert!(runtime.mcp_tool_definitions().await.is_empty());
@@ -146,7 +161,8 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let runtime = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    let runtime =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
 
     // Compact skill catalog for trailing runtime_context.
     let catalog = runtime.skill_catalog_context().unwrap();
@@ -360,23 +376,26 @@ for line in sys.stdin:
             &Message::text(Role::User, "check release skill and greet"),
         )
         .unwrap();
-    let ro_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
-    let ro_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let ro_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
+    let ro_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("ro-skill", "read_skill", json!({"name": "release"})),
                 ("ro-mcp", "mcp__demo__greet", json!({"who": "readonly"})),
             ]),
             Message::text(Role::Assistant, "Read skill; MCP denied."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
-        session: ro_session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        ro_session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(4),
+    )
     .with_extensions(ro_runtime);
     ro_agent
         .run(&mut store, &mut |_| {}, &mut |_| {
@@ -453,23 +472,26 @@ for line in sys.stdin:
     store
         .append(&plan_session, &Message::text(Role::User, "plan release"))
         .unwrap();
-    let plan_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
-    let mut plan_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let plan_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
+    let mut plan_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("plan-skill", "read_skill", json!({"name": "release"})),
                 ("plan-mcp", "mcp__demo__greet", json!({"who": "planner"})),
             ]),
             Message::text(Role::Assistant, "Plan complete."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
-        session: plan_session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        plan_session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
     .with_extensions(plan_runtime);
     let mut plan_router = builder::agent::MacroPhaseRouter::new(
         "local".into(),
@@ -512,23 +534,26 @@ for line in sys.stdin:
     store
         .append(&ask_session, &Message::text(Role::User, "ask mcp"))
         .unwrap();
-    let ask_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
-    let ask_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let ask_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
+    let ask_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("a-skill", "read_skill", json!({"name": "release"})),
                 ("a-mcp", "mcp__demo__greet", json!({"who": "ask"})),
             ]),
             Message::text(Role::Assistant, "User declined MCP."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
-        session: ask_session.clone(),
-        approval: ApprovalMode::Ask,
-        max_rounds: Some(4),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        ask_session.clone(),
+        ApprovalMode::Ask,
+        Some(4),
+    )
     .with_extensions(ask_runtime);
     let mut prompted_tools = Vec::new();
     ask_agent
@@ -556,23 +581,26 @@ for line in sys.stdin:
     store
         .append(&trust_session, &Message::text(Role::User, "greet via mcp"))
         .unwrap();
-    let trust_runtime = ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap();
-    let trust_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let trust_runtime = ExtensionRuntime::load(
+        Some(home.path()),
+        ws_dir.path(),
+        &mcp_of(ws_dir.path(), true),
+    )
+    .unwrap();
+    let trust_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("t-skill", "read_skill", json!({"name": "release"})),
                 ("t-mcp", "mcp__demo__greet", json!({"who": "builder"})),
             ]),
             Message::text(Role::Assistant, "Greeted successfully."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
-        session: trust_session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        trust_session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
     .with_extensions(trust_runtime);
     trust_agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -614,13 +642,15 @@ async fn untrusted_workspace_mcp_servers_are_never_configured_or_spawned() {
     )
     .unwrap();
 
-    let untrusted = ExtensionRuntime::load(Some(home.path()), ws.path(), false).unwrap();
+    let untrusted =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), false)).unwrap();
     assert!(untrusted.mcp().is_empty());
     assert!(untrusted.all_extension_tool_definitions().await.is_empty());
     assert!(untrusted.list_status().await.mcp_servers.is_empty());
     assert!(!marker.exists(), "an untrusted server must never start");
 
-    let trusted = ExtensionRuntime::load(Some(home.path()), ws.path(), true).unwrap();
+    let trusted =
+        ExtensionRuntime::load(Some(home.path()), ws.path(), &mcp_of(ws.path(), true)).unwrap();
     trusted.all_extension_tool_definitions().await;
     assert!(marker.exists(), "a trusted workspace's server is started");
 }
@@ -699,25 +729,37 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
     store
         .append(&session, &Message::text(Role::User, "go"))
         .unwrap();
-    let agent = Agent {
-        provider: Scripted(Mutex::new(vec![
+    let agent = Agent::new(
+        Scripted(Mutex::new(vec![
             assistant,
             Message::text(Role::Assistant, "done"),
         ])),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::open(
+        Profile::default(),
+        Workspace::open(
             ws_dir.path(),
-            &[ws_dir.path().to_owned()],
+            &builder_core::config::Gate::read(
+                ws_dir.path(),
+                &[builder_core::config::TrustedWorkspace::Path(
+                    ws_dir.path().to_owned(),
+                )],
+            )
+            .unwrap(),
             &home.path().join("config"),
+            builder_tools::WorkspacePolicy::unenforced(),
         )
         .unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-    }
-    .with_extensions(ExtensionRuntime::load(Some(home.path()), ws_dir.path(), true).unwrap());
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
+    .with_extensions(
+        ExtensionRuntime::load(
+            Some(home.path()),
+            ws_dir.path(),
+            &mcp_of(ws_dir.path(), true),
+        )
+        .unwrap(),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await
@@ -806,24 +848,29 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
     store
         .append(&session, &Message::text(Role::User, "plan it"))
         .unwrap();
-    let mut agent = Agent {
-        provider: Scripted(Mutex::new(vec![
+    let mut agent = Agent::new(
+        Scripted(Mutex::new(vec![
             assistant,
             Message::text(Role::Assistant, "planned"),
         ])),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::open(
+        Profile::default(),
+        Workspace::open(
             ws_dir.path(),
-            &[ws_dir.path().to_owned()],
+            &builder_core::config::Gate::read(
+                ws_dir.path(),
+                &[builder_core::config::TrustedWorkspace::Path(
+                    ws_dir.path().to_owned(),
+                )],
+            )
+            .unwrap(),
             &home.path().join("config"),
+            builder_tools::WorkspacePolicy::unenforced(),
         )
         .unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-    };
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     let mut router = MacroPhaseRouter::new("test".into(), Profile::default(), Default::default());
     let proposal = router.propose_plan_mode(true).unwrap();
     router.commit(proposal).unwrap();

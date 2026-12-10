@@ -220,7 +220,7 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("contract.json"), "{}").unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let session = store
             .create("pending", "test", workspace.root(), SYSTEM)
             .unwrap();
@@ -231,19 +231,17 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
         let mut profile = Profile::default();
         profile.pipeline.verification = false;
         profile.pipeline.enabled = !disable_all;
-        let agent = Agent {
-            extensions: None,
-            provider: Replies::new(vec![Message::text(
+        let agent = Agent::new(
+            Replies::new(vec![Message::text(
                 Role::Assistant,
                 "Disabled check was not run.",
             )]),
             profile,
             workspace,
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(2),
-            memory: None,
-        };
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(2),
+        );
         agent
             .run(&mut store, &mut |_| {}, &mut |_| true)
             .await
@@ -281,7 +279,7 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("plan", "test", workspace.root(), SYSTEM)
         .unwrap();
@@ -348,19 +346,17 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
     );
     let mut profile = Profile::default();
     profile.pipeline.completion_gate = false;
-    let agent = Agent {
-        extensions: None,
-        provider: Replies::new(vec![Message::text(
+    let agent = Agent::new(
+        Replies::new(vec![Message::text(
             Role::Assistant,
             "No current verification.",
         )]),
         profile,
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(1),
-        memory: None,
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(1),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -374,7 +370,7 @@ async fn every_feature_toggle_rejects_its_operations_before_work_starts() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("toggles", "test", workspace.root(), SYSTEM)
         .unwrap();
@@ -530,7 +526,7 @@ async fn configured_snapshot_history_and_analysis_bounds_are_enforced() {
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     std::fs::write(root.path().join("caller.rs"), "fn main() {}\n").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("limits", "test", workspace.root(), SYSTEM)
         .unwrap();
@@ -726,7 +722,7 @@ async fn analysis_and_command_budgets_reach_the_real_executors() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("budgets", "test", workspace.root(), SYSTEM)
         .unwrap();

@@ -1,6 +1,6 @@
 //! Explicit, durable context checkpoints and zero-LLM deterministic micro-compaction.
 //! No tools execute while summarizing.
-use super::allowance::OutputAllowance;
+use super::{allowance::OutputAllowance, cost};
 use crate::agent::{
     Agent, AgentEvent, CONTEXT_HEADROOM, SummaryStage, estimate_history_tokens, estimate_tokens,
     pending,
@@ -179,6 +179,19 @@ pub fn micro_compact_messages_with_seqs(
 
     stats.after_tokens = estimate_tokens(&out);
     (out, stats)
+}
+
+/// The history as the summarizer reads it: answers and tool traffic, not
+/// reasoning streams or the opaque provider state that goes with them.
+fn summarizer_view(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| Message {
+            reasoning: None,
+            provider_state: None,
+            ..message.clone()
+        })
+        .collect()
 }
 
 fn collect_read_and_mutation_events(
@@ -1035,8 +1048,13 @@ impl<P: Provider> Agent<P> {
             before: calibration.conversation(before),
             context_tokens,
         });
-        let protected_users = self
-            .user_memory(store, &tail_users, context_tokens, emit)
+        // The summary requests go to the utility target when there is one, so
+        // they must fit its window as well as this agent's; what they produce
+        // is sized for this agent's.
+        let summarizer = self.utility.as_deref().unwrap_or(self);
+        let summary_window = context_tokens.min(summarizer.effective_context().await);
+        let protected_users = summarizer
+            .user_memory(store, &tail_users, summary_window, emit)
             .await?;
         let inventory_cost = estimate_tokens(&[Message::text(Role::Assistant, &inventory)]);
         // Reserve retry headroom before choosing fragments so a length failure
@@ -1055,7 +1073,7 @@ impl<P: Provider> Agent<P> {
         );
 
         let latest_user_text = original[latest_user].content.as_deref().unwrap_or("");
-        let notes = self
+        let notes = summarizer
             .summarize_older_messages(
                 store,
                 &older,
@@ -1064,7 +1082,7 @@ impl<P: Provider> Agent<P> {
                 reserved,
                 summary_limit,
                 summary_byte_limit,
-                context_tokens,
+                summary_window,
                 emit,
             )
             .await?;
@@ -1132,15 +1150,7 @@ impl<P: Provider> Agent<P> {
         context_tokens: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<String> {
-        // The summarizer reads answers and tool traffic, not reasoning streams.
-        let stripped: Vec<Message> = older
-            .iter()
-            .map(|m| Message {
-                reasoning: None,
-                ..(*m).clone()
-            })
-            .collect();
-        let serialized = serde_json::to_string(&stripped)?;
+        let serialized = serde_json::to_string(&summarizer_view(older))?;
         // Very large restored histories are handled in bounded fragments. No
         // prefix is discarded: every byte is either summarized or retained.
         let mut remaining = serialized.as_str();
@@ -1202,13 +1212,16 @@ impl<P: Provider> Agent<P> {
         let mut allowance = OutputAllowance::new(params.initial_budget);
         let mut shortened = false;
         loop {
+            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
+            let mut tally = cost::Tally::default();
             let mut stage = SummaryStage::Waiting;
             let mut prefill_reported = false;
             emit(params.progress.event(stage, prefill_reported));
             let result = self
                 .provider
                 .complete_with_budget(&request, &[], allowance.tokens(), &mut |event| {
+                    tally.observe(&event);
                     let before = stage;
                     stage = next_stage(stage, &event, params.expected);
                     // A new attempt reads the prompt again; whether the server
@@ -1227,6 +1240,7 @@ impl<P: Provider> Agent<P> {
                     }
                 })
                 .await;
+            cost::charge(store, &self.session, &self.profile, tally)?;
 
             match result {
                 Ok(message) => {
@@ -1542,6 +1556,59 @@ mod tests {
 
     fn is_tombstone(text: &str) -> bool {
         text.starts_with("[superseded read of ")
+    }
+
+    fn assistant_with_state() -> builder_core::protocol::Message {
+        use builder_core::{
+            config::Api,
+            protocol::{Message, ProviderState, Role},
+        };
+        Message {
+            reasoning: Some("thought".into()),
+            provider_state: Some(ProviderState {
+                api: Api::Gemini,
+                model: Some("m".into()),
+                endpoint: Some("https://e".into()),
+                data: serde_json::json!({"calls": {"c1": "sig"}}),
+            }),
+            ..Message::text(Role::Assistant, "answer")
+        }
+    }
+
+    #[test]
+    fn the_summarizer_sees_neither_reasoning_nor_provider_state() {
+        let view = super::summarizer_view(&[assistant_with_state()]);
+        assert_eq!(view[0].content.as_deref(), Some("answer"));
+        assert!(view[0].reasoning.is_none() && view[0].provider_state.is_none());
+        let sent = serde_json::to_string(&view).unwrap();
+        assert!(!sent.contains("sig") && !sent.contains("thought"), "{sent}");
+    }
+
+    #[test]
+    fn micro_compaction_keeps_provider_state_on_the_messages_it_leaves_intact() {
+        use super::micro_compact_messages;
+        use builder_core::protocol::{Message, Role, ToolCall};
+        let mut messages = vec![
+            Message::text(Role::User, "go"),
+            assistant_with_state(),
+            Message::tool("c1", "x".repeat(10_000)),
+            Message::text(Role::User, "next"),
+            assistant_with_state(),
+        ];
+        messages[1].tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: builder_core::protocol::Function {
+                name: "shell".into(),
+                arguments: "{}".into(),
+            },
+        }];
+        let outcomes = HashMap::from([("c1".to_owned(), ToolOutcome::Succeeded)]);
+        let (out, stats) = micro_compact_messages(&messages, &outcomes, 1, 100);
+        assert_eq!(stats.folded_outputs, 1, "the bulky result is folded");
+        for index in [1, 4] {
+            assert_eq!(out[index].provider_state, messages[index].provider_state);
+        }
     }
 
     #[test]

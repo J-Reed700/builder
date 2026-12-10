@@ -680,6 +680,71 @@ async fn set_save_persists_and_respects_optimistic_baseline_check() {
     );
 }
 
+/// With a trusted project layer and a flag in force, `/set` and `/set save`
+/// still write only the user's own profile: the project's values and the flag
+/// are not saved to `config.toml` or into the session, and a header's value is
+/// never printed.
+#[cfg(unix)]
+#[tokio::test]
+async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers_apply() {
+    let server = spawn_gate(default_gate_state()).await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    write_config(
+        home.path(),
+        &server.base_url,
+        "qwen3.8-flash-next",
+        262144,
+        300,
+        Some(0.6),
+        Some(0.85),
+    );
+    let mut config = Config::load(home.path()).unwrap();
+    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        workspace.path().canonicalize().unwrap(),
+    )];
+    config.save(home.path()).unwrap();
+    std::fs::write(
+        workspace.path().join(".builder.toml"),
+        "[pipeline]\nsubagents = false\n[aliases]\nfast = \"local/qwen4\"\n",
+    )
+    .unwrap();
+
+    let mut repl = PtySession::spawn(
+        home.path(),
+        workspace.path(),
+        &["--plain", "--set", "max_attempts=7"],
+    )
+    .await;
+    // A literal header value is refused (it would be stored in plain text) and
+    // the same line applies nothing; a reference is kept.
+    repl.send_line("/set temperature=0.4 headers.X-Org=pty-header-secret")
+        .await;
+    repl.send_line("/set temperature=0.9 headers.X-Org=env:PATH")
+        .await;
+    repl.send_line("/set save").await;
+    repl.send_line("/status").await;
+    let (status, output) = repl.finish().await;
+    assert!(status.success(), "output:\n{output}");
+    assert!(!output.contains("pty-header-secret"), "output:\n{output}");
+    assert!(
+        output.contains("not stored in session overrides"),
+        "output:\n{output}"
+    );
+    assert!(
+        output.contains("headers.x-org=<env:PATH>"),
+        "output:\n{output}"
+    );
+
+    let saved = Config::load(home.path()).unwrap();
+    let local = &saved.profiles["local"];
+    assert_eq!(local.completion.temperature, Some(0.9));
+    assert!(local.headers.contains_key("x-org"));
+    assert!(local.pipeline.subagents, "the project's value is not saved");
+    assert_eq!(local.max_attempts, 5, "the flag's value is not saved");
+    assert!(saved.aliases.is_empty(), "the project's alias is not saved");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn context_fit_unratchets_when_switching_from_small_to_large_model() {
@@ -747,8 +812,32 @@ async fn retries_cold_swap_429_and_503_before_succeeding() {
     assert_eq!(guard.chat_requests.len(), 3);
 }
 
+/// Save `assignments` as the session's own overrides, as `/set` does.
+fn save_session_overrides(home: &std::path::Path, session: &str, assignments: &[&str]) {
+    let mut overrides = builder_core::config::ProfileOverrides::default();
+    overrides
+        .apply_assignments(
+            &assignments
+                .iter()
+                .map(|assignment| (*assignment).into())
+                .collect::<Vec<String>>(),
+        )
+        .unwrap();
+    let mut store = builder_core::store::Store::open(home).unwrap();
+    let profile = store
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .find(|saved| saved.id == session)
+        .unwrap()
+        .profile;
+    store
+        .save_session_profile(session, &profile, "", &overrides)
+        .unwrap();
+}
+
 #[tokio::test]
-async fn session_overrides_persist_and_restore_on_resume() {
+async fn session_overrides_persist_and_flags_do_not() {
     let server = spawn_gate(default_gate_state()).await;
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
@@ -762,7 +851,7 @@ async fn session_overrides_persist_and_restore_on_resume() {
         Some(0.85),
     );
 
-    // Start a session with dynamic --model and --set overrides.
+    // Flags apply to the run they are given to and are not saved with the session.
     let first = run_cli(
         home.path(),
         workspace.path(),
@@ -771,8 +860,6 @@ async fn session_overrides_persist_and_restore_on_resume() {
             "qwen4",
             "--set",
             "temperature=0.25",
-            "--set",
-            "reasoning_effort=high",
             "run",
             "first turn",
         ],
@@ -785,8 +872,28 @@ async fn session_overrides_persist_and_restore_on_resume() {
     );
     let store = builder_core::store::Store::open(home.path()).unwrap();
     let session_id = store.sessions().unwrap()[0].id.clone();
+    assert!(
+        store
+            .session_overrides(&session_id, &builder_core::config::Profile::default())
+            .unwrap()
+            .0
+            .is_empty(),
+        "flags are not session overrides"
+    );
+    drop(store);
 
-    // Resume the session WITHOUT passing --model or --set: saved overrides must restore!
+    // The session's own overrides, as `/set` saves them, are restored on resume
+    // without any flag.
+    save_session_overrides(
+        home.path(),
+        &session_id,
+        &[
+            "model=qwen4-35b-a3b-ud-q6_k_xl",
+            "temperature=0.25",
+            "reasoning_effort=high",
+            "headers.X-Org=env:PATH",
+        ],
+    );
     let second = run_cli(
         home.path(),
         workspace.path(),
@@ -798,17 +905,52 @@ async fn session_overrides_persist_and_restore_on_resume() {
         "stderr:\n{}",
         String::from_utf8_lossy(&second.stderr)
     );
+    // A flag given on resume wins for that run and leaves what was saved alone.
+    let third = run_cli(
+        home.path(),
+        workspace.path(),
+        &[
+            "--set",
+            "temperature=0.9",
+            "run",
+            "--session",
+            &session_id,
+            "third turn",
+        ],
+    )
+    .await;
+    assert!(
+        third.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&third.stderr)
+    );
 
     let guard = server.state.lock().unwrap();
-    assert_eq!(guard.chat_requests.len(), 2);
-    for (idx, req) in guard.chat_requests.iter().enumerate() {
+    assert_eq!(guard.chat_requests.len(), 3);
+    let first_request = &guard.chat_requests[0];
+    assert_eq!(first_request["model"], "qwen4-35b-a3b-ud-q6_k_xl");
+    assert_eq!(first_request["temperature"], 0.25);
+    for (idx, temperature) in [(1, 0.25), (2, 0.9)] {
+        let req = &guard.chat_requests[idx];
         assert_eq!(
             req["model"], "qwen4-35b-a3b-ud-q6_k_xl",
             "turn {idx} reverted to config default: {req}"
         );
-        assert_eq!(req["temperature"], 0.25, "turn {idx}: {req}");
         assert_eq!(req["reasoning_effort"], "high", "turn {idx}: {req}");
+        // Chat Completions to a model that is not an OpenAI reasoning family
+        // keeps the sampling asked for, beside the effort.
+        assert_eq!(req["temperature"], temperature, "turn {idx}: {req}");
     }
+    drop(guard);
+    let (saved, _) = builder_core::store::Store::open(home.path())
+        .unwrap()
+        .session_overrides(&session_id, &builder_core::config::Profile::default())
+        .unwrap();
+    assert_eq!(
+        saved.get("temperature"),
+        Some(builder_core::config::OverrideAction::Set("0.25".into())),
+        "the flag on the third turn was not saved"
+    );
 }
 
 #[tokio::test]
@@ -825,16 +967,12 @@ async fn resume_drops_a_saved_override_that_no_longer_validates_and_keeps_the_re
         Some(0.6),
         Some(0.85),
     );
-    let first = run_cli(
-        home.path(),
-        workspace.path(),
-        &["--set", "temperature=0.25", "run", "first turn"],
-    )
-    .await;
+    let first = run_cli(home.path(), workspace.path(), &["run", "first turn"]).await;
     assert!(first.status.success());
     let store = builder_core::store::Store::open(home.path()).unwrap();
     let session_id = store.sessions().unwrap()[0].id.clone();
     drop(store);
+    save_session_overrides(home.path(), &session_id, &["temperature=0.25"]);
 
     // A later Builder version removed one setting and tightened another's range.
     let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();

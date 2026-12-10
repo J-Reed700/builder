@@ -1,5 +1,5 @@
 //! Bounded, extractive user memory. Selection is fallible; provenance is checked.
-use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens};
+use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, cost, estimate_tokens};
 use anyhow::{Result, ensure};
 use builder_core::{
     markers::MEMORY_SNAPSHOT_HEADER,
@@ -182,17 +182,22 @@ impl<P: Provider> Agent<P> {
                 "A user message cannot fit the bounded memory extractor; original context is intact"
             );
             let request = request_for(&batch);
+            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
+            let mut tally = cost::Tally::default();
+            let reply = self
+                .provider
+                .complete_with_budget(&request, &[], budget, &mut |event| {
+                    tally.observe(&event);
+                    // Do not expose provisional memory as a user-facing answer.
+                    if !matches!(event, builder_provider::Event::Delta(_)) {
+                        emit(AgentEvent::Model(event));
+                    }
+                })
+                .await;
+            cost::charge(store, &self.session, &self.profile, tally)?;
             let result: Result<Memory> = async {
-                let message = self
-                    .provider
-                    .complete_with_budget(&request, &[], budget, &mut |event| {
-                        // Do not expose provisional memory as a user-facing answer.
-                        if !matches!(event, builder_provider::Event::Delta(_)) {
-                            emit(AgentEvent::Model(event));
-                        }
-                    })
-                    .await?;
+                let message = reply?;
                 ensure!(
                     message.role == Role::Assistant && message.tool_calls.is_empty(),
                     "Memory extraction returned tools or a non-assistant message"

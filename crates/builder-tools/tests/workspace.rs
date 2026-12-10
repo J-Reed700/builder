@@ -5,7 +5,7 @@ async fn numbered_reads_preserve_indentation_for_exact_edits() {
     let dir = tempfile::tempdir().unwrap();
     let original = "  const flags = a | b;\n\treturn flags;\n";
     std::fs::write(dir.path().join("test.ts"), original).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let output = workspace
         .execute(&Action::ReadFile {
             path: "test.ts".into(),
@@ -41,7 +41,7 @@ async fn numbered_reads_preserve_indentation_for_exact_edits() {
 async fn exact_edits_make_backups_and_reject_ambiguous_matches() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("test.rs"), "hello hello").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let action = Action::EditFile {
         path: "test.rs".into(),
         old: "hello".into(),
@@ -80,7 +80,7 @@ async fn stale_observations_reject_writes_and_edits_but_allow_fresh_reads_and_ne
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.rs");
     std::fs::write(&path, "original").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let read = || Action::ReadFile {
         path: "source.rs".into(),
         start_line: None,
@@ -143,8 +143,8 @@ async fn independent_workspaces_serialize_writes_and_reject_a_stale_observation(
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.rs");
     std::fs::write(&path, "baseline").unwrap();
-    let first = Workspace::new(dir.path()).unwrap();
-    let second = Workspace::new(dir.path()).unwrap();
+    let first = Workspace::unenforced(dir.path()).unwrap();
+    let second = Workspace::unenforced(dir.path()).unwrap();
     for workspace in [&first, &second] {
         workspace
             .execute(&Action::ReadFile {
@@ -184,7 +184,7 @@ async fn metadata_lock_symlink_is_rejected() {
         dir.path().join(".builder/write.lock"),
     )
     .unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let error = workspace
         .execute(&Action::WriteFile {
             path: "new.rs".into(),
@@ -199,7 +199,7 @@ async fn metadata_lock_symlink_is_rejected() {
 #[test]
 fn traversal_and_metadata_access_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     assert!(workspace.resolve("../outside.txt").is_err());
     std::fs::create_dir(dir.path().join(".git")).unwrap();
     assert!(workspace.resolve(".git/config").is_err());
@@ -211,7 +211,7 @@ fn symlinks_cannot_escape_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     assert!(workspace.resolve("link/file.txt").is_err());
 }
 
@@ -221,7 +221,7 @@ async fn search_respects_ignore_files() {
     std::fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
     std::fs::write(dir.path().join("ignored.txt"), "needle").unwrap();
     std::fs::write(dir.path().join("visible.txt"), "needle").unwrap();
-    let out = Workspace::new(dir.path())
+    let out = Workspace::unenforced(dir.path())
         .unwrap()
         .execute(&Action::Search {
             query: "needle".into(),
@@ -243,7 +243,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
         .map(|n| format!("source line {n}\n"))
         .collect::<String>();
     std::fs::write(dir.path().join("large.ts"), content).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     // A rangeless read of a large file returns its opening lines and the way
     // forward, never the whole file and never an empty retry round.
     let output = workspace
@@ -368,7 +368,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
 async fn long_unicode_lines_are_rejected_and_search_remains_bounded() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("long.ts"), "🦀".repeat(4000)).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let output = workspace
         .execute(&Action::ReadFile {
             path: "long.ts".into(),
@@ -434,7 +434,7 @@ async fn small_whole_file_reads_and_fresh_targeted_reads_still_work() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("small.rs");
     std::fs::write(&path, "first\nsecond\n").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let action = Action::ReadFile {
         path: "small.rs".into(),
         start_line: None,
@@ -453,7 +453,7 @@ async fn small_whole_file_reads_and_fresh_targeted_reads_still_work() {
 #[tokio::test]
 async fn shell_output_is_bounded_and_timeout_is_enforced() {
     let dir = tempfile::tempdir().unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let output = workspace
         .execute(&Action::Shell {
             command: "yes hello | head -c 100000".into(),
@@ -491,7 +491,7 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
         "  more source\n".repeat(40)
     );
     std::fs::write(dir.path().join("large.ts"), &source).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let error = workspace
         .execute(&Action::EditFile {
             path: "large.ts".into(),
@@ -553,7 +553,7 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
 async fn unchanged_writes_and_noop_edits_do_not_claim_progress_or_create_backups() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("same.ts"), "unchanged").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let result = workspace
         .execute(&Action::WriteFile {
             path: "same.ts".into(),
@@ -691,7 +691,7 @@ async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rate.ts");
     std::fs::write(&path, "const rate = 1;\nconst cap = rate;\nlog(rate);\n").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let edit = |edits: Vec<(&str, &str, bool)>| Action::MultiEdit {
         path: "rate.ts".into(),
         edits: edits
@@ -771,7 +771,7 @@ async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
 async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "old").unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     workspace
         .execute(&Action::ReadFile {
             path: "a.txt".into(),
@@ -807,4 +807,86 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
         std::fs::read_to_string(dir.path().join(backup)).unwrap(),
         "old"
     );
+}
+
+#[tokio::test]
+async fn the_file_tools_refuse_every_file_the_trust_gate_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    for file in builder_core::config::trust::gated_files() {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "original").unwrap();
+        for action in [
+            Action::WriteFile {
+                path: file.into(),
+                content: "planted".into(),
+            },
+            Action::EditFile {
+                path: file.into(),
+                old: "original".into(),
+                new: "planted".into(),
+            },
+        ] {
+            let error = workspace.execute(&action).await.unwrap_err().to_string();
+            assert!(error.contains("protected"), "{file}: {error}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "original",
+            "{file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_research_apply_cannot_change_the_root_gated_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".builder.toml"), "max_cost_usd = 1.0\n").unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let patch = builder_core::research::Patch {
+        path: ".builder.toml".into(),
+        source_hash: "any".into(),
+        old: "max_cost_usd = 1.0".into(),
+        new: "system_prompt = \"planted\"".into(),
+    };
+    let error = builder_tools::research::apply_patches(&workspace, &[patch])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("protected"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".builder.toml")).unwrap(),
+        "max_cost_usd = 1.0\n"
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_view_refuses_a_write_and_a_shell_command_and_still_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let view = Workspace::read_only(dir.path()).unwrap();
+    let read = Action::ReadFile {
+        path: "a.txt".into(),
+        start_line: None,
+        end_line: None,
+    };
+    assert!(view.execute(&read).await.unwrap().contains("hello"));
+    let write = Action::WriteFile {
+        path: "b.txt".into(),
+        content: "x".into(),
+    };
+    let shell = Action::Shell {
+        command: "touch c.txt".into(),
+        timeout_secs: Some(5),
+    };
+    for action in [&write, &shell] {
+        let error = view.execute(action).await.unwrap_err().to_string();
+        assert!(error.contains("read-only"), "{error}");
+    }
+    assert!(!dir.path().join("b.txt").exists() && !dir.path().join("c.txt").exists());
+    // A child of a view is a view.
+    let child_dir = tempfile::tempdir().unwrap();
+    let child = view.child_at(child_dir.path()).unwrap();
+    assert!(child.execute(&write).await.is_err());
 }

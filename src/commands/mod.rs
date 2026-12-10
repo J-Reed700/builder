@@ -5,3 +5,4 @@ pub(super) mod diagnostics;
 pub(super) mod memory;
 pub(super) mod remote;
 pub(super) mod sessions;
+pub(super) mod trust;

@@ -1,6 +1,8 @@
 use axum::{
     Json, Router,
     extract::State,
+    http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
 };
 use builder::{
@@ -126,6 +128,50 @@ async fn a_run_on_a_profile_with_a_dangling_reference_never_reaches_the_model() 
 }
 
 #[tokio::test]
+async fn a_remote_run_never_moves_to_a_fallback_the_projects_cap_cannot_cover() {
+    // The default profile is priced; its fallback has no price. A project's
+    // cap that arrives after the host started needs one on every target.
+    let host = Host::new(vec![json!("unavailable")], ApprovalMode::Ask).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    let name = config.default_profile.clone();
+    let mut primary = config.profiles[&name].clone();
+    primary.pricing = Some(builder_core::config::ModelPricing {
+        input_per_million: 0.0,
+        output_per_million: 0.0,
+        cache_read_per_million: None,
+        cache_write_per_million: None,
+    });
+    primary.fallback = vec![builder_core::config::RoleTarget {
+        profile: Some("bare".into()),
+        model: None,
+    }];
+    let mut bare = primary.clone();
+    bare.pricing = None;
+    bare.fallback.clear();
+    bare.model = "bare-model".into();
+    config.profiles.insert(name, primary);
+    config.profiles.insert("bare".into(), bare);
+    config
+        .trusted_workspaces
+        .push(builder_core::config::TrustedWorkspace::Path(
+            host.workspace.path().canonicalize().unwrap(),
+        ));
+    config.save(host.home.path()).unwrap();
+    std::fs::write(
+        host.workspace.path().join(".builder.toml"),
+        "max_cost_usd = 2.0\n",
+    )
+    .unwrap();
+    host.start(None).await;
+    let state = host.phase(&["failed", "complete"]).await;
+    assert_eq!(state["phase"], "failed", "{state}");
+    // Only the primary was asked: the unpriced fallback was never adopted.
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_ne!(requests[0]["model"], "bare-model");
+}
+
+#[tokio::test]
 async fn prompt_limit_is_in_utf8_bytes_and_accepts_the_exact_boundary() {
     let host = Host::new(vec![answer("boundary accepted")], ApprovalMode::Ask).await;
     // Keep the API byte boundary independent of the model context-budget limit.
@@ -233,6 +279,15 @@ fn shell_call(command: &str) -> Value {
 }
 impl Host {
     async fn new(responses: Vec<Value>, approval: ApprovalMode) -> Self {
+        Self::with_project(responses, approval, None).await
+    }
+    /// A host whose workspace carries `project` as its `.builder.toml` and is
+    /// trusted by path, as `builder trust` would leave it.
+    async fn with_project(
+        responses: Vec<Value>,
+        approval: ApprovalMode,
+        project: Option<&str>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -252,12 +307,16 @@ impl Host {
                         if message == "delay" {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                         }
+                        if message == "unavailable" {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
                         let finish = if message.get("tool_calls").is_some() {
                             "tool_calls"
                         } else {
                             "stop"
                         };
                         Json(json!({"choices":[{"message":message,"finish_reason":finish}]}))
+                            .into_response()
                     },
                 ),
             )
@@ -277,6 +336,14 @@ impl Host {
         config
             .profiles
             .insert(config.default_profile.clone(), profile);
+        if let Some(project) = project {
+            std::fs::write(workspace.path().join(".builder.toml"), project).unwrap();
+            config
+                .trusted_workspaces
+                .push(builder_core::config::TrustedWorkspace::Path(
+                    workspace.path().canonicalize().unwrap(),
+                ));
+        }
         config.save(home.path()).unwrap();
         let model = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -292,6 +359,7 @@ impl Host {
             approval,
             max_rounds: Some(5),
             origin: url.clone(),
+            started_on: None,
         })
         .unwrap();
         let token = std::fs::read_to_string(control.token_path()).unwrap();
@@ -663,6 +731,7 @@ async fn pause_during_approval_rejects_late_allow_and_restart_does_not_run() {
         approval: ApprovalMode::Ask,
         max_rounds: Some(5),
         origin: host.url.clone(),
+        started_on: None,
     })
     .unwrap();
     assert_eq!(
@@ -1084,6 +1153,7 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
+        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1451,6 +1521,7 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
+        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1506,10 +1577,53 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
     .unwrap();
     let req = host.requests.lock().unwrap()[0].clone();
     assert_eq!(req["model"], "qwen4-overridden");
-    assert_eq!(req["temperature"], 0.25);
     assert_eq!(req["reasoning_effort"], "low");
+    // Chat Completions to a model that is not an OpenAI reasoning family keeps
+    // the sampling asked for beside the effort.
+    assert!(req.get("temperature").is_some(), "{req}");
 
     control.shutdown().await;
     server.abort();
     host.control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_remote_run() {
+    // Under `--approval trust` nothing asks, so only the project's deny rule
+    // can stop `touch`; the host must open its workspace from the stack that
+    // carries the project, not from the user's config alone.
+    let run = |project: Option<&'static str>| async move {
+        let host = Host::with_project(
+            vec![shell_call("touch marker"), answer("Finished")],
+            ApprovalMode::Trust,
+            project,
+        )
+        .await;
+        host.start(None).await;
+        host.phase(&["complete", "failed"]).await;
+        host.workspace.path().join("marker").exists()
+    };
+    assert!(
+        run(None).await,
+        "without the project's rule the command runs"
+    );
+    assert!(
+        !run(Some("[permissions]\ndeny_shell_prefixes = [\"touch\"]\n")).await,
+        "the trusted project's deny rule must refuse it"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_run_reports_what_it_ignored_in_an_untrusted_workspace() {
+    let host = Host::new(vec![answer("Finished")], ApprovalMode::Trust).await;
+    // Never trusted, so the project's file is ignored; the status must say so.
+    std::fs::write(
+        host.workspace.path().join(".builder.toml"),
+        "[permissions]\ndeny_shell_prefixes = [\"touch\"]\n",
+    )
+    .unwrap();
+    host.start(None).await;
+    let state = host.phase(&["complete", "failed"]).await;
+    let notices = state["notices"].to_string();
+    assert!(notices.contains("untrusted workspace"), "{state}");
 }

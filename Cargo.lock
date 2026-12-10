@@ -257,6 +257,7 @@ dependencies = [
  "directories",
  "fs2",
  "json5",
+ "nix",
  "rusqlite",
  "serde",
  "serde_json",
@@ -312,6 +313,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -329,6 +331,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "builder-core",
+ "builder-tools",
  "fs2",
  "globset",
  "ignore",

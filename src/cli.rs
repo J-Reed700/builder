@@ -27,6 +27,10 @@ pub struct Cli {
     /// Override the configured API base URL for this run without modifying config.toml.
     #[arg(long, global = true, value_name = "URL")]
     pub base_url: Option<String>,
+    /// Reasoning effort for this run: none, minimal, low, medium, high, xhigh
+    /// or max. `/effort` in a session shows what a level sends.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub effort: Option<builder_core::config::ReasoningEffort>,
     /// Override a profile, completion, extra_body, or pipeline setting for this run.
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     pub set: Vec<String>,
@@ -116,10 +120,27 @@ pub enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
+    /// Trust a workspace's own hooks, MCP servers and project settings,
+    /// pinned to the files as they are now (default: the current workspace).
+    /// Shows what they would do and asks first.
+    Trust {
+        path: Option<PathBuf>,
+        /// Trust without the review and the question, for scripts. Read the
+        /// files first: this pins them as they are.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop trusting a workspace (default: the current workspace).
+    Untrust { path: Option<PathBuf> },
     /// Check configuration, storage, and endpoint model discovery.
     Doctor,
     /// List models advertised by the active endpoint.
-    Models,
+    Models {
+        /// Ask every chat profile's server, not only the active one. Each
+        /// profile's credentials are sent to its own endpoint.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -162,17 +183,51 @@ pub enum ConfigCommand {
         #[arg(id = "profile_model", value_name = "MODEL")]
         model: String,
     },
-    /// Print configuration with API keys and header values redacted.
-    Show,
-    /// Add or replace a profile. URL includes /v1 if required by your server.
+    /// Print configuration with API keys and header values redacted. With
+    /// `--effective`, print the profile a session would run instead.
+    Show {
+        /// Print the effective profile and where each setting came from: your
+        /// profile, the trusted project's files, and this command's flags.
+        #[arg(long)]
+        effective: bool,
+    },
+    /// Check the whole configuration, project files included, for settings
+    /// that name profiles that do not exist, invalid values and unset
+    /// credential variables.
+    Validate,
+    /// Save one or more KEY=VALUE settings (the keys `--set` takes) into the
+    /// selected profile in config.toml.
+    Set {
+        #[arg(required = true, value_name = "KEY=VALUE")]
+        assignments: Vec<String>,
+    },
+    /// Remove a profile, unless it is the default or something still uses it.
+    Remove { name: String },
+    /// List the built-in provider presets `connect` takes.
+    Presets,
+    /// Add a profile from a built-in provider preset (see `presets`); an
+    /// existing profile is never replaced.
+    Connect {
+        /// A preset id or alias.
+        preset: String,
+        /// Profile name; defaults to the preset's id.
+        #[arg(long)]
+        name: Option<String>,
+        /// Make the new profile the default.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Add a profile; an existing one is never replaced. URL includes /v1 if
+    /// required by your server.
     /// `--api anthropic` talks to Claude directly (base URL defaults to
     /// https://api.anthropic.com/v1).
     Add {
         name: String,
-        /// Wire protocol: openai (any OpenAI-compatible server) or anthropic (Claude).
+        /// Wire protocol: openai (any OpenAI-compatible server), openai-responses,
+        /// anthropic (Claude) or gemini.
         #[arg(long, value_enum, default_value_t = ApiArg::Openai)]
         api: ApiArg,
-        /// Required for openai profiles; defaults to Anthropic for anthropic profiles.
+        /// Required except for anthropic profiles, which default to Anthropic.
         #[arg(long)]
         base_url: Option<String>,
         #[arg(long)]
@@ -204,13 +259,17 @@ pub enum ConfigCommand {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum ApiArg {
     Openai,
+    OpenaiResponses,
     Anthropic,
+    Gemini,
 }
 impl From<ApiArg> for builder_core::config::Api {
     fn from(value: ApiArg) -> Self {
         match value {
             ApiArg::Openai => Self::OpenAi,
+            ApiArg::OpenaiResponses => Self::OpenAiResponses,
             ApiArg::Anthropic => Self::Anthropic,
+            ApiArg::Gemini => Self::Gemini,
         }
     }
 }
@@ -230,6 +289,17 @@ impl From<ImportFormat> for builder_core::config::import::Format {
 }
 
 impl Cli {
+    /// Whether this invocation starts a conversation at a terminal, the only
+    /// kind that may stop to ask the user anything (such as whether to trust
+    /// the workspace). `run`, `doctor`, `models` and every other command
+    /// never prompt.
+    pub fn is_interactive(&self) -> bool {
+        matches!(
+            self.command,
+            None | Some(Command::Chat { .. } | Command::Resume { .. })
+        )
+    }
+
     pub fn approval_mode(&self) -> ApprovalMode {
         if self.auto {
             ApprovalMode::Trust
@@ -239,7 +309,9 @@ impl Cli {
     }
 
     /// Build validated runtime profile overrides from CLI flags
-    /// (`--pipeline`, `--set`, `--base-url`, `--model`).
+    /// (`--pipeline`, `--set`, `--base-url`, `--effort`). `--model` is not
+    /// among them: its text is resolved against the config first (see
+    /// `commands::config::open_selected_stack`).
     pub fn profile_overrides(&self) -> anyhow::Result<builder_core::config::ProfileOverrides> {
         let mut overrides = builder_core::config::ProfileOverrides::default();
         overrides.apply_pipeline_assignments(&self.pipeline)?;
@@ -247,8 +319,8 @@ impl Cli {
         if let Some(url) = &self.base_url {
             overrides.set_base_url(url)?;
         }
-        if let Some(model) = &self.model {
-            overrides.set_model(model)?;
+        if let Some(effort) = self.effort {
+            overrides.parse_and_apply(&format!("reasoning_effort={effort}"))?;
         }
         Ok(overrides)
     }
@@ -278,6 +350,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_conversation_is_interactive() {
+        let interactive = |args: &[&str]| {
+            let mut argv = vec!["builder"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv).unwrap().is_interactive()
+        };
+        for args in [&[][..], &["chat"], &["chat", "hi"], &["resume"]] {
+            assert!(interactive(args), "{args:?}");
+        }
+        for args in [
+            &["run", "hi"][..],
+            &["doctor"],
+            &["models"],
+            &["daemon"],
+            &["remote"],
+            &["sessions"],
+            &["trust"],
+            &["untrust"],
+        ] {
+            assert!(!interactive(args), "{args:?}");
+        }
+    }
+
+    #[test]
     fn remote_keeps_direct_mode_and_adds_gateway_pairing() {
         let direct = Cli::try_parse_from(["builder", "remote"]).unwrap();
         assert!(matches!(
@@ -302,6 +398,24 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn effort_flag_is_a_reasoning_override_and_rejects_unknown_levels() {
+        let cli = Cli::try_parse_from(["builder", "--effort", "xhigh", "run", "hi"]).unwrap();
+        let overrides = cli.profile_overrides().unwrap();
+        let profile = overrides
+            .apply_to(&builder_core::config::Profile::default())
+            .unwrap();
+        assert_eq!(
+            profile.reasoning_effort,
+            Some(builder_core::config::ReasoningEffort::Xhigh)
+        );
+        let error = Cli::try_parse_from(["builder", "--effort", "turbo", "run", "hi"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("must be one of"), "{error}");
     }
 
     #[test]

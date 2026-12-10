@@ -3,8 +3,9 @@
 //! captured file changes and bounded diff for worktree mode), so broad
 //! investigations or isolated edits never flood or corrupt the parent's context.
 use crate::agent::{
-    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
     allowance::OutputAllowance,
+    cost,
     run::BudgetEnd,
     worktree::{ApplyOutcome, ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
 };
@@ -134,6 +135,8 @@ impl Progress {
 /// agents have one concrete type, and restricted to the subagent's tool allowlist.
 pub struct Delegated<'a> {
     model: &'a dyn DynProvider,
+    /// The model the subagent runs, which the host serves for it.
+    child_model: &'a str,
     max_output_tokens: usize,
     allowed_tools: &'static [&'static str],
 }
@@ -153,10 +156,13 @@ impl Delegated<'_> {
 }
 
 impl Provider for Delegated<'_> {
-    /// The parent's model is the one asked, so a subagent sizes its requests
-    /// to the same window the parent does.
+    /// The subagent's own model is the one asked, so it sizes its requests to
+    /// the window of the model that answers them, which is not the parent's
+    /// when the subagent asked for another.
     async fn context_capacity(&self) -> Option<usize> {
-        self.model.context_capacity_boxed().await
+        self.model
+            .context_capacity_for_boxed(self.child_model)
+            .await
     }
 
     fn complete_with_runtime(
@@ -212,6 +218,18 @@ impl Provider for Delegated<'_> {
 }
 
 type Emit<'a, 'b> = RefCell<&'a mut (dyn FnMut(AgentEvent) + 'b)>;
+
+/// What differs between the children `delegate` and `delegate_worktree` run.
+struct ChildSetup<'a> {
+    title: String,
+    system: &'static str,
+    /// What the parent's progress line calls the subagent.
+    progress_label: String,
+    prompt: &'a str,
+    tools: &'static [&'static str],
+    workspace: builder_tools::Workspace,
+    approval: ApprovalMode,
+}
 
 /// What a finished child run leaves for the parent to report.
 struct ChildRun {
@@ -277,6 +295,18 @@ impl<P: Provider> Agent<P> {
         body: impl AsyncFnOnce(Profile) -> Result<T>,
     ) -> Result<T> {
         let mut profile = self.profile.clone();
+        let mut switched = false;
+        if let Some(raw_model) = requested_model {
+            ensure!(
+                !raw_model.trim().is_empty(),
+                "Subagent model override must not be empty"
+            );
+            if let Some(model) = self.child_model_switch(requested_model) {
+                switched = self.provider.switch_model(model).await?;
+                // The model's own window, output budget, pricing and sampling.
+                profile = self.profile.effective_for_model(model);
+            }
+        }
         // A full subagent reports instead of summarizing itself.
         profile.auto_compact = false;
         let pipeline = &mut profile.pipeline;
@@ -286,23 +316,112 @@ impl<P: Provider> Agent<P> {
         pipeline.progress_check_calls = pipeline.progress_check_calls.max(FOCUS_CALLS);
         pipeline.progress_recovery_rounds =
             pipeline.progress_recovery_rounds.min(FOCUS_RECOVERY_CALLS);
-
-        let mut switched = false;
-        if let Some(raw_model) = requested_model {
-            ensure!(
-                !raw_model.trim().is_empty(),
-                "Subagent model override must not be empty"
-            );
-            if let Some(model) = self.child_model_switch(requested_model) {
-                switched = self.provider.switch_model(model).await?;
-                profile.model = model.to_owned();
-            }
-        }
         let outcome = body(profile).await;
         if switched {
             let _ = self.provider.switch_model(&self.profile.model).await;
         }
         outcome
+    }
+
+    /// Run one child agent to its report under `setup`, on the model
+    /// `requested_model` names ([`Self::with_child_model`]): its durable
+    /// session, linked to `call`, its progress forwarded to the parent through
+    /// `emit`, and, when its run stopped or ended without an answer, its
+    /// report written from what it gathered.
+    async fn run_child(
+        &self,
+        store: &Store,
+        call: &ToolCall,
+        requested_model: Option<&str>,
+        setup: ChildSetup<'_>,
+        emit: &Emit<'_, '_>,
+    ) -> Result<ChildRun> {
+        let ChildSetup {
+            title,
+            system,
+            progress_label,
+            prompt,
+            tools,
+            workspace,
+            approval,
+        } = setup;
+        self.with_child_model(requested_model, async |profile| {
+            let mut child_store = store.reopen()?;
+            let session = child_store.create_subagent(&self.session, &call.id, &title, system)?;
+            self.seed_calibration(
+                &mut child_store,
+                &session,
+                &profile,
+                &mut *emit.borrow_mut(),
+            );
+            child_store.append(&session, &Message::text(Role::User, prompt))?;
+
+            let child = Agent::new(
+                Delegated {
+                    model: &self.provider,
+                    child_model: &profile.model,
+                    max_output_tokens: profile.max_output_tokens,
+                    allowed_tools: tools,
+                },
+                profile.clone(),
+                workspace,
+                session.clone(),
+                approval,
+                // It investigates until it answers, its context is full, or the
+                // focus guard ends a stalled search; then it reports.
+                None,
+            );
+
+            let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
+            let mut progress = Progress::default();
+            let reporting = Cell::new(false);
+            let mut forward = |event: AgentEvent| {
+                if let Some(activity) = progress.observe(event, Instant::now()) {
+                    (emit.borrow_mut())(AgentEvent::SubagentProgress {
+                        call_id: call.id.clone(),
+                        description: progress_label.clone(),
+                        actions: progress.actions,
+                        round: progress.rounds,
+                        reporting: reporting.get(),
+                        activity,
+                    });
+                }
+            };
+            // A child runs unattended: the only call it makes to `approve` is
+            // for a configured `ask`, which has no one to answer it.
+            let mut nobody_to_ask = |_: &Approval<'_>| false;
+            // Parent and child share this future type; boxing breaks the cycle.
+            let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> = Box::pin(child.run_until(
+                &mut child_store,
+                &mut forward,
+                &mut nobody_to_ask,
+                BudgetEnd::Report,
+                &mut allowance,
+            ));
+            let outcome = run.await;
+            reporting.set(true);
+            let written = match outcome {
+                Ok(()) => match final_answer(&child_store.messages(&session)?) {
+                    Some(answer) => Ok(answer),
+                    None => {
+                        child
+                            .report(&mut child_store, &mut forward, &mut allowance)
+                            .await
+                    }
+                },
+                Err(stopped) => child
+                    .report(&mut child_store, &mut forward, &mut allowance)
+                    .await
+                    .with_context(|| format!("its run had stopped: {stopped:#}")),
+            };
+            Ok(ChildRun {
+                written,
+                calls: progress.actions,
+                session,
+                store: child_store,
+            })
+        })
+        .await
     }
 
     /// Run one delegated read-only investigation to completion and return its report.
@@ -324,94 +443,27 @@ impl<P: Provider> Agent<P> {
             session,
             store: child_store,
         } = self
-            .with_child_model(model, async |profile| {
-                let mut child_store = store.reopen()?;
-                let session = child_store.create_subagent(
-                    &self.session,
-                    &call.id,
-                    &format!("subagent · {}", description.trim()),
-                    SYSTEM,
-                )?;
-                self.seed_calibration(
-                    &mut child_store,
-                    &session,
-                    &profile,
-                    &mut *emit.borrow_mut(),
-                );
-                child_store.append(&session, &Message::text(Role::User, prompt))?;
-
-                let child = Agent {
-                    provider: Delegated {
-                        model: &self.provider,
-                        max_output_tokens: profile.max_output_tokens,
-                        allowed_tools: &INSPECTION_TOOLS,
-                    },
-                    memory: None,
-                    extensions: None,
-                    // It investigates until it answers, its context is full, or the
-                    // focus guard ends a stalled search; then it reports.
-                    max_rounds: None,
-                    profile,
+            .run_child(
+                store,
+                call,
+                model,
+                ChildSetup {
+                    title: format!("subagent · {}", description.trim()),
+                    system: SYSTEM,
+                    progress_label: description.to_owned(),
+                    prompt,
+                    tools: &INSPECTION_TOOLS,
                     // A delegated report is not a current source read by the parent.
                     // Keep its observations separate so a child cannot silently bless
                     // the parent's stale write after another actor changes a file.
-                    // The child enforces the parent's hooks; reloading them here
-                    // would drop a trusted workspace's hooks, which only the parent
-                    // knows are trusted.
-                    workspace: builder_tools::Workspace::new(self.workspace.root())?
-                        .with_hooks(self.workspace.hooks().clone()),
-                    session: session.clone(),
+                    // The child runs under the parent's hooks and permission rules;
+                    // reloading them here would drop a trusted workspace's hooks,
+                    // which only the parent knows are trusted.
+                    workspace: self.workspace.child_at(self.workspace.root())?,
                     approval: ApprovalMode::ReadOnly,
-                };
-
-                let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
-                let mut progress = Progress::default();
-                let reporting = Cell::new(false);
-                let mut forward = |event: AgentEvent| {
-                    if let Some(activity) = progress.observe(event, Instant::now()) {
-                        (emit.borrow_mut())(AgentEvent::SubagentProgress {
-                            call_id: call.id.clone(),
-                            description: description.to_owned(),
-                            actions: progress.actions,
-                            round: progress.rounds,
-                            reporting: reporting.get(),
-                            activity,
-                        });
-                    }
-                };
-                let mut deny = |_: &builder_tools::Action| false;
-                // Parent and child share this future type; boxing breaks the cycle.
-                let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
-                    Box::pin(child.run_until(
-                        &mut child_store,
-                        &mut forward,
-                        &mut deny,
-                        BudgetEnd::Report,
-                        &mut allowance,
-                    ));
-                let outcome = run.await;
-                reporting.set(true);
-                let written = match outcome {
-                    Ok(()) => match final_answer(&child_store.messages(&session)?) {
-                        Some(answer) => Ok(answer),
-                        None => {
-                            child
-                                .report(&mut child_store, &mut forward, &mut allowance)
-                                .await
-                        }
-                    },
-                    Err(stopped) => child
-                        .report(&mut child_store, &mut forward, &mut allowance)
-                        .await
-                        .with_context(|| format!("its run had stopped: {stopped:#}")),
-                };
-                Ok(ChildRun {
-                    written,
-                    calls: progress.actions,
-                    session,
-                    store: child_store,
-                })
-            })
+                },
+                emit,
+            )
             .await?;
         match written {
             Ok(report) => Ok(format!(
@@ -463,84 +515,21 @@ impl<P: Provider> Agent<P> {
             session,
             store: mut child_store,
         } = self
-            .with_child_model(req.model, async |profile| {
-                let mut child_store = store.reopen()?;
-                let session = child_store.create_subagent(
-                    &self.session,
-                    &call.id,
-                    &format!("subagent [worktree] · {}", req.description.trim()),
-                    WORKTREE_SYSTEM,
-                )?;
-                self.seed_calibration(
-                    &mut child_store,
-                    &session,
-                    &profile,
-                    &mut *emit.borrow_mut(),
-                );
-                child_store.append(&session, &Message::text(Role::User, req.prompt))?;
-
-                let child = Agent {
-                    provider: Delegated {
-                        model: &self.provider,
-                        max_output_tokens: profile.max_output_tokens,
-                        allowed_tools: &WORKTREE_TOOLS,
-                    },
-                    memory: None,
-                    extensions: None,
-                    max_rounds: None,
-                    profile,
+            .run_child(
+                store,
+                call,
+                req.model,
+                ChildSetup {
+                    title: format!("subagent [worktree] · {}", req.description.trim()),
+                    system: WORKTREE_SYSTEM,
+                    progress_label: format!("{} [worktree]", req.description.trim()),
+                    prompt: req.prompt,
+                    tools: &WORKTREE_TOOLS,
                     workspace: self.worktree_child_workspace(&worktree)?,
-                    session: session.clone(),
                     approval: ApprovalMode::Trust,
-                };
-
-                let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
-                let mut progress = Progress::default();
-                let reporting = Cell::new(false);
-                let mut forward = |event: AgentEvent| {
-                    if let Some(activity) = progress.observe(event, Instant::now()) {
-                        (emit.borrow_mut())(AgentEvent::SubagentProgress {
-                            call_id: call.id.clone(),
-                            description: format!("{} [worktree]", req.description.trim()),
-                            actions: progress.actions,
-                            round: progress.rounds,
-                            reporting: reporting.get(),
-                            activity,
-                        });
-                    }
-                };
-                let mut allow_isolated = |_: &builder_tools::Action| true;
-                let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
-                    Box::pin(child.run_until(
-                        &mut child_store,
-                        &mut forward,
-                        &mut allow_isolated,
-                        BudgetEnd::Report,
-                        &mut allowance,
-                    ));
-                let outcome = run.await;
-                reporting.set(true);
-                let written = match outcome {
-                    Ok(()) => match final_answer(&child_store.messages(&session)?) {
-                        Some(answer) => Ok(answer),
-                        None => {
-                            child
-                                .report(&mut child_store, &mut forward, &mut allowance)
-                                .await
-                        }
-                    },
-                    Err(stopped) => child
-                        .report(&mut child_store, &mut forward, &mut allowance)
-                        .await
-                        .with_context(|| format!("its run had stopped: {stopped:#}")),
-                };
-                Ok(ChildRun {
-                    written,
-                    calls: progress.actions,
-                    session,
-                    store: child_store,
-                })
-            })
+                },
+                emit,
+            )
             .await?;
         let changed_files = worktree.changed_files()?;
         let raw_diff = worktree.diff()?;
@@ -667,13 +656,17 @@ impl<P: Provider> Agent<P> {
         // retried one.
         allowance.next_response();
         let (attempt, message) = loop {
+            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
+            let mut tally = cost::Tally::default();
             let response = self
                 .provider
                 .complete_with_runtime(&runtime, &messages, &[], allowance.tokens(), &mut |event| {
+                    tally.observe(&event);
                     emit(AgentEvent::Model(event))
                 })
                 .await;
+            cost::charge(store, &self.session, &self.profile, tally)?;
             match response {
                 Ok(message) if message.tool_calls.is_empty() => break (attempt, message),
                 Ok(_) => {
@@ -1240,17 +1233,17 @@ mod worktree_child_tests {
         git(&["commit", "-m", "init"]);
         let worktree = IsolatedWorktree::create(repo.path()).unwrap();
 
-        let agent = |sandbox: builder_tools::SandboxPolicy| Agent {
-            provider: Unreachable,
-            memory: None,
-            extensions: None,
-            max_rounds: None,
-            profile: Profile::default(),
-            workspace: builder_tools::Workspace::new(repo.path())
-                .unwrap()
-                .with_sandbox(sandbox),
-            session: String::new(),
-            approval: ApprovalMode::Trust,
+        let agent = |sandbox: builder_tools::SandboxPolicy| {
+            Agent::new(
+                Unreachable,
+                Profile::default(),
+                builder_tools::Workspace::unenforced(repo.path())
+                    .unwrap()
+                    .with_sandbox(sandbox),
+                String::new(),
+                ApprovalMode::Trust,
+                None,
+            )
         };
         let strict = agent(builder_tools::SandboxPolicy::strict())
             .worktree_child_workspace(&worktree)
@@ -1276,5 +1269,104 @@ mod worktree_child_tests {
         ) -> Result<Message> {
             unreachable!("the test never contacts a model")
         }
+    }
+}
+
+#[cfg(test)]
+mod child_model_tests {
+    use super::*;
+    use builder_core::{config::ModelSettings, protocol::Function};
+    use std::sync::Mutex;
+
+    /// Serves any model, reports each model's own window, and notes what each
+    /// request asked for.
+    #[derive(Default)]
+    struct Host {
+        asked: Mutex<Vec<(String, usize)>>,
+    }
+
+    impl Provider for Host {
+        async fn switch_model(&self, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn context_capacity(&self) -> Option<usize> {
+            Some(5_000)
+        }
+
+        async fn context_capacity_for(&self, model: &str) -> Option<usize> {
+            Some(if model == "big" { 40_000 } else { 5_000 })
+        }
+
+        async fn complete_with_runtime(
+            &self,
+            runtime: &SessionRuntimeConfig,
+            _: &[Message],
+            _: &[Value],
+            max_output_tokens: usize,
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((runtime.model.clone(), max_output_tokens));
+            Ok(Message::text(Role::Assistant, "the report"))
+        }
+
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            unreachable!("a child asks with its runtime")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subagent_on_another_model_runs_that_models_settings_and_window() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("s", "local", home.path(), "system").unwrap();
+        let mut profile = Profile {
+            model: "small".into(),
+            context_tokens: 60_000,
+            max_output_tokens: 8_000,
+            ..Profile::default()
+        };
+        profile.models.insert(
+            "big".into(),
+            ModelSettings {
+                context_tokens: Some(30_000),
+                max_output_tokens: Some(5_000),
+                ..ModelSettings::default()
+            },
+        );
+        let agent = Agent::new(
+            Host::default(),
+            profile,
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session,
+            ApprovalMode::Ask,
+            None,
+        );
+        let call = ToolCall {
+            id: "call-1".into(),
+            kind: "function".into(),
+            function: Function::default(),
+        };
+        let mut emit = |_: AgentEvent| {};
+        let emit = RefCell::new(&mut emit as &mut dyn FnMut(AgentEvent));
+        let report = agent
+            .delegate(&store, &call, "look", "find it", Some("big"), &emit)
+            .await
+            .unwrap();
+        assert!(report.contains("the report"), "{report}");
+        // The model's own output budget, in the model's own window: neither the
+        // parent's budget nor the window the host reports for the parent.
+        assert_eq!(
+            agent.provider.asked.lock().unwrap().as_slice(),
+            [("big".to_owned(), 5_000)]
+        );
     }
 }

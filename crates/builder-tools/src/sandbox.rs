@@ -7,7 +7,14 @@
 //! `$HOME` and Builder's own configuration directory hidden, and the
 //! workspace's `.builder`, `.git/hooks`, `.git/config` and every submodule's
 //! `hooks` and `config` read-only so a command cannot plant code that runs
-//! outside the sandbox.
+//! outside the sandbox. Builder's own protected paths are derived from the
+//! files the trust gate controls (`builder_core::config::trust::gated_files`):
+//! the top-level entry of each, so `.builder` and an existing `.builder.toml`.
+//! A path can be bound only if it exists, so a root-level gated file that is
+//! absent (`.builder.toml`) cannot be protected from a sandboxed command
+//! creating it. Under a pinned trust entry that is harmless (the new file
+//! changes the fingerprint and is untrusted); under trust by path it takes
+//! effect at the next start.
 //!
 //! The whole host filesystem stays readable (`/etc`, other users' homes) and
 //! sockets such as `/run/docker.sock` stay connectable: the sandbox protects
@@ -22,6 +29,7 @@
 
 use crate::env;
 use anyhow::{Result, bail, ensure};
+use builder_core::config::{SandboxConfig, trust};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -51,9 +59,14 @@ const HIDDEN_HOME_FILES: &[&str] = &[
     ".cargo/credentials",
 ];
 
-/// Workspace paths that stay read-only inside the sandbox, because Builder or
-/// git later executes whatever they contain outside it.
-const PROTECTED_WORKSPACE_PATHS: &[&str] = &[".builder", ".git/hooks", ".git/config"];
+/// Every workspace-relative path that stays read-only inside the sandbox.
+fn protected_relative_paths() -> Vec<&'static str> {
+    trust::gated_top_level()
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .chain(trust::PROTECTED_GIT_PATHS.iter().copied())
+        .collect()
+}
 
 /// How many directory levels below `.git/modules` are searched for submodule
 /// git directories. A module name may contain `/`, and a submodule may have
@@ -92,17 +105,33 @@ fn submodule_git_dirs(git: &Path) -> Vec<PathBuf> {
 
 /// Create the protected directories a sandboxed command could otherwise create
 /// and fill itself, since only a path that exists can be bound read-only:
-/// `.builder` always, and `hooks` in `.git` and in each submodule's git
+/// the directories of the gated files (`.builder`) always, and `hooks` in `.git` and in each submodule's git
 /// directory when `.git` is a repository directory. A `.git` file (a linked
 /// worktree) points outside the workspace, which the read-only root already
 /// covers. A workspace with no `.git` at all stays unprotected: a sandboxed
 /// `git init` can create one, so do not run git there outside the sandbox on a
 /// repository you did not create.
 fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
-    std::fs::create_dir_all(workspace_root.join(".builder"))?;
+    for (entry, is_dir) in trust::gated_top_level() {
+        if is_dir {
+            std::fs::create_dir_all(workspace_root.join(entry))?;
+        }
+    }
     let git = workspace_root.join(".git");
     if git.is_dir() {
         std::fs::create_dir_all(git.join("hooks"))?;
+        // An empty file, so there is something to bind read-only: otherwise a
+        // sandboxed command could create `info/attributes` itself.
+        std::fs::create_dir_all(git.join("info"))?;
+        let attributes = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(git.join("info/attributes"));
+        if let Err(error) = attributes
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
         for module in submodule_git_dirs(&git) {
             std::fs::create_dir_all(module.join("hooks"))?;
         }
@@ -112,8 +141,8 @@ fn create_protected_dirs(workspace_root: &Path) -> Result<()> {
 
 /// The workspace paths to re-bind read-only on top of the writable workspace.
 fn protected_workspace_paths(workspace_root: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = PROTECTED_WORKSPACE_PATHS
-        .iter()
+    let mut paths: Vec<PathBuf> = protected_relative_paths()
+        .into_iter()
         .map(|relative| workspace_root.join(relative))
         .filter(|path| path.exists())
         .collect();
@@ -143,18 +172,37 @@ pub enum SandboxMode {
     Unrecognized(String),
 }
 
+/// The one table of spellings an on/off environment variable accepts, read
+/// case-insensitively: `1`, `true`, `yes` and `on` are on; `0`, `false`, `no`
+/// and `off` are off. `None` when `value` is neither.
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// An environment value that says something: not unset and not blank.
+fn set_value(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 impl SandboxMode {
-    /// Parse a `BUILDER_SANDBOX` value, case-insensitively: `1`, `true`, `yes`
-    /// and `on` enable it; `0`, `false`, `no`, `off`, empty or unset disable
-    /// it; anything else is [`Self::Unrecognized`].
-    fn parse(value: Option<&str>) -> Self {
-        let Some(value) = value else {
-            return Self::Disabled;
-        };
-        match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Self::Enabled,
-            "" | "0" | "false" | "no" | "off" => Self::Disabled,
-            _ => Self::Unrecognized(value.trim().to_owned()),
+    /// The mode a `BUILDER_SANDBOX` value and the `[sandbox] enabled` config
+    /// setting ask for. A set variable decides, whichever way it points and
+    /// whatever the config says; a value [`parse_flag`] does not know is
+    /// [`Self::Unrecognized`] rather than a guess. Unset or blank, the config
+    /// decides, and with neither the sandbox is off.
+    fn resolve(env: Option<&str>, configured: Option<bool>) -> Self {
+        match set_value(env) {
+            Some(value) => match parse_flag(value) {
+                Some(true) => Self::Enabled,
+                Some(false) => Self::Disabled,
+                None => Self::Unrecognized(value.to_owned()),
+            },
+            None if configured == Some(true) => Self::Enabled,
+            None => Self::Disabled,
         }
     }
 }
@@ -191,17 +239,33 @@ impl SandboxPolicy {
         }
     }
 
-    /// Construct a policy from process environment variables:
-    /// - `BUILDER_SANDBOX` selects the [`SandboxMode`] (see [`SandboxMode::parse`])
-    /// - `BUILDER_SANDBOX_NETWORK=1|true|yes` permits network access inside the sandbox
-    pub fn from_env() -> Self {
-        let allow_network = std::env::var("BUILDER_SANDBOX_NETWORK")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+    /// The policy the `[sandbox]` config and the process environment ask for:
+    /// - `BUILDER_SANDBOX` over `enabled` selects the [`SandboxMode`]
+    /// - `BUILDER_SANDBOX_NETWORK` over `allow_network` permits network access
+    ///   inside the sandbox; a value that is not a recognized on/off spelling
+    ///   leaves it off
+    ///
+    /// A config that enables the sandbox where none can run is not a policy
+    /// of its own: shell commands are refused exactly as for the variable.
+    pub fn from_config_and_env(config: &SandboxConfig) -> Self {
+        Self::resolve(
+            config,
+            std::env::var("BUILDER_SANDBOX").ok().as_deref(),
+            std::env::var("BUILDER_SANDBOX_NETWORK").ok().as_deref(),
+        )
+    }
+
+    fn resolve(
+        config: &SandboxConfig,
+        sandbox_env: Option<&str>,
+        network_env: Option<&str>,
+    ) -> Self {
+        let allow_network = match set_value(network_env) {
+            Some(value) => parse_flag(value).unwrap_or(false),
+            None => config.allow_network.unwrap_or(false),
+        };
         Self {
-            mode: SandboxMode::parse(std::env::var("BUILDER_SANDBOX").ok().as_deref()),
+            mode: SandboxMode::resolve(sandbox_env, config.enabled),
             allow_network,
             home: home_dir(),
             ..Self::default()
@@ -488,7 +552,7 @@ mod tests {
         assert!(repo.path().join(".builder").is_dir());
         assert!(repo.path().join(".git/hooks").is_dir());
         let args = args_for(repo.path(), &SandboxPolicy::strict());
-        for relative in [".builder", ".git/hooks"] {
+        for relative in [".builder", ".git/hooks", ".git/info/attributes"] {
             let path = text(&repo.path().join(relative));
             assert!(
                 mount_at(&args, "--ro-bind", &path, &path).is_some(),
@@ -630,6 +694,7 @@ mod tests {
         std::fs::create_dir_all(workspace.path().join(".builder")).unwrap();
         std::fs::create_dir_all(workspace.path().join(".git/hooks")).unwrap();
         std::fs::write(workspace.path().join(".git/config"), "").unwrap();
+        std::fs::write(workspace.path().join(".builder.toml"), "").unwrap();
 
         let policy = policy_with_home(home.path()).with_config_dir(config_dir.path().to_owned());
         let args = args_for(workspace.path(), &policy);
@@ -678,12 +743,33 @@ mod tests {
             &text(workspace.path()),
         )
         .unwrap();
-        for relative in [".builder", ".git/hooks", ".git/config"] {
+        for relative in [".builder", ".builder.toml", ".git/hooks", ".git/config"] {
             let path = text(&workspace.path().join(relative));
             let at = mount_at(&args, "--ro-bind", &path, &path)
                 .unwrap_or_else(|| panic!("{relative} is not read-only"));
             assert!(at > bind_at, "{relative} must be bound after the workspace");
         }
+    }
+
+    #[test]
+    fn the_protected_list_follows_the_gated_files() {
+        let protected = protected_relative_paths();
+        for file in trust::gated_files() {
+            let top = file.split('/').next().unwrap();
+            assert!(protected.contains(&top), "{file} is not protected ({top})");
+        }
+        for git in trust::PROTECTED_GIT_PATHS {
+            assert!(protected.contains(git));
+        }
+        // An absent root-level gated file is not bound: only existing paths can be.
+        let workspace = tempfile::tempdir().unwrap();
+        create_protected_dirs(workspace.path()).unwrap();
+        assert!(workspace.path().join(".builder").is_dir());
+        assert!(!workspace.path().join(".builder.toml").exists());
+        assert!(
+            !protected_workspace_paths(workspace.path())
+                .contains(&workspace.path().join(".builder.toml"))
+        );
     }
 
     /// Every hiding mount comes after every bind that could cover it.
@@ -779,26 +865,95 @@ mod tests {
 
     #[test]
     fn sandbox_setting_is_parsed_strictly() {
+        let mode = |value: Option<&str>| SandboxMode::resolve(value, None);
         for enabled in ["1", "true", "YES", " On ", "TRUE"] {
-            assert_eq!(SandboxMode::parse(Some(enabled)), SandboxMode::Enabled);
+            assert_eq!(mode(Some(enabled)), SandboxMode::Enabled);
         }
         for disabled in ["0", "false", "No", "OFF", "", "  "] {
-            assert_eq!(SandboxMode::parse(Some(disabled)), SandboxMode::Disabled);
+            assert_eq!(mode(Some(disabled)), SandboxMode::Disabled);
         }
-        assert_eq!(SandboxMode::parse(None), SandboxMode::Disabled);
+        assert_eq!(mode(None), SandboxMode::Disabled);
         for other in ["bwrap", "enabled", "strict", "ture"] {
             assert_eq!(
-                SandboxMode::parse(Some(other)),
+                mode(Some(other)),
                 SandboxMode::Unrecognized(other.to_owned())
             );
         }
     }
 
     #[test]
+    fn a_set_variable_decides_and_otherwise_the_config_does() {
+        let config = |enabled, allow_network| SandboxConfig {
+            enabled,
+            allow_network,
+        };
+        let policy = |config: &SandboxConfig, sandbox, network| {
+            let policy = SandboxPolicy::resolve(config, sandbox, network);
+            (policy.mode, policy.allow_network)
+        };
+        let (enabled, disabled) = (SandboxMode::Enabled, SandboxMode::Disabled);
+
+        assert_eq!(
+            policy(&config(None, None), None, None),
+            (disabled.clone(), false)
+        );
+        // The config alone.
+        assert_eq!(
+            policy(&config(Some(true), Some(true)), None, None),
+            (enabled.clone(), true)
+        );
+        assert_eq!(
+            policy(&config(Some(false), Some(false)), None, None),
+            (disabled.clone(), false)
+        );
+        // A blank variable is not a decision.
+        assert_eq!(
+            policy(&config(Some(true), Some(true)), Some("  "), Some("")),
+            (enabled.clone(), true)
+        );
+        // A set variable wins in both directions.
+        assert_eq!(
+            policy(&config(Some(false), Some(false)), Some("1"), Some("yes")),
+            (enabled.clone(), true)
+        );
+        for off in ["0", "false", "no", "off"] {
+            assert_eq!(
+                policy(&config(Some(true), Some(true)), Some(off), Some(off)),
+                (disabled.clone(), false),
+                "{off}"
+            );
+        }
+        // "bwrap" is not a spelling of either variable.
+        assert_eq!(
+            policy(&config(Some(true), None), Some("bwrap"), Some("bwrap")),
+            (SandboxMode::Unrecognized("bwrap".into()), false)
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_config_that_enables_the_sandbox_where_none_can_run_refuses_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::resolve(
+            &SandboxConfig {
+                enabled: Some(true),
+                allow_network: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(policy.mode, SandboxMode::Enabled);
+        let error = wrap_shell_command(dir.path(), "echo hi", &policy)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.to_string().contains("Refusing to run"), "{error:#}");
+    }
+
+    #[test]
     fn an_unrecognized_sandbox_setting_refuses_shell_commands_and_names_the_value() {
         let dir = tempfile::tempdir().unwrap();
         let policy = SandboxPolicy {
-            mode: SandboxMode::parse(Some("strict")),
+            mode: SandboxMode::resolve(Some("strict"), None),
             ..SandboxPolicy::default()
         };
         let error = wrap_shell_command(dir.path(), "echo hi", &policy)

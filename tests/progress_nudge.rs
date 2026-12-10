@@ -66,7 +66,7 @@ impl Fixture {
             .create(
                 "nudge",
                 "test",
-                Workspace::new(root.path()).unwrap().root(),
+                Workspace::unenforced(root.path()).unwrap().root(),
                 SYSTEM,
             )
             .unwrap();
@@ -138,20 +138,18 @@ impl Fixture {
         approval: ApprovalMode,
         replies: Vec<Message>,
     ) -> (Vec<Request>, Vec<AgentEvent>) {
-        let agent = Agent {
-            extensions: None,
-            provider: Replies {
+        let agent = Agent::new(
+            Replies {
                 replies: Mutex::new(replies),
                 requests: Mutex::new(Vec::new()),
             },
-            memory: None,
-            profile: Profile::default(),
-            workspace: Workspace::new(self.root.path()).unwrap(),
-            session: self.session.clone(),
+            Profile::default(),
+            Workspace::unenforced(self.root.path()).unwrap(),
+            self.session.clone(),
             approval,
             // Above the final-rounds budget notice, which varies per round.
-            max_rounds: Some(20),
-        };
+            Some(20),
+        );
         let mut events = Vec::new();
         agent
             .run(
@@ -422,23 +420,21 @@ async fn a_run_has_no_round_budget_unless_one_is_requested() {
         replies.push(call(&format!("r{n}"), "read_file", json!({ "path": path })));
     }
     replies.push(done());
-    let agent = Agent {
-        extensions: None,
-        provider: Replies {
+    let agent = Agent::new(
+        Replies {
             replies: Mutex::new(replies),
             requests: Mutex::new(Vec::new()),
         },
-        memory: None,
-        profile: Profile {
+        Profile {
             context_tokens: 400_000,
             auto_compact: false,
             ..Profile::default()
         },
-        workspace: Workspace::new(f.root.path()).unwrap(),
-        session: f.session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: None,
-    };
+        Workspace::unenforced(f.root.path()).unwrap(),
+        f.session.clone(),
+        ApprovalMode::Trust,
+        None,
+    );
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await

@@ -1,18 +1,27 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{checkpoints, memory, schedules, subagents, usage};
+use super::{checkpoints, cost, memory, schedules, subagents, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version <= 18,
+        version <= 20,
         "Session database was created by a newer Builder version; upgrade Builder"
     );
-    if version < 18 {
+    if version < 20 {
         // WAL mode is persistent. Only migrations may change it or acquire
         // a write lock; opening a current journal is a read-only fast path.
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // `secure_delete` only clears pages freed from now on. An existing
+        // journal is rebuilt once, before the version moves, so pages freed by
+        // an older release (a legacy literal header) are cleared too, and the
+        // WAL that holds the rebuilt pages is truncated. A busy journal fails
+        // the open and the next one tries again.
+        if version > 0 {
+            conn.execute_batch("PRAGMA secure_delete=ON; VACUUM;")?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Authoritative journal is busy while applying a schema migration")?;
@@ -20,7 +29,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // connection waited for the writer lock.
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 18,
+            version <= 20,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
@@ -135,6 +144,24 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         }
         if version < 18 {
             tx.execute_batch(usage::SCHEMA)?;
+        }
+        if version < 19 {
+            tx.execute_batch(cost::SCHEMA)?;
+        }
+        if version < 20 {
+            // The server a session's profile pointed at when it was saved, so a
+            // resume can tell that the profile has since moved. Empty: unknown.
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='endpoint')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !present {
+                tx.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version=20;")?;
         }
         tx.commit()?;
     }

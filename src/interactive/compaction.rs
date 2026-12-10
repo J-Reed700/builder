@@ -70,6 +70,10 @@ pub(super) fn start_compaction(
     let home = home.to_path_buf();
     let config = config.clone();
     let profile = agent.profile.clone();
+    let utility = agent
+        .utility
+        .as_ref()
+        .map(|utility| utility.profile.clone());
     let workspace = agent.workspace.clone();
     let session = agent.session.clone();
     let approval = agent.approval;
@@ -85,16 +89,10 @@ pub(super) fn start_compaction(
                 let mut store = Store::open(&home)?;
                 let memory = builder::memory::MemoryRuntime::from_config(&config)?;
                 let provider = Endpoint::new(profile.clone())?;
-                let compact_agent = Agent {
-                    extensions: None,
-                    provider,
-                    memory,
-                    profile,
-                    workspace,
-                    session,
-                    approval,
-                    max_rounds,
-                };
+                let mut compact_agent =
+                    Agent::new(provider, profile, workspace, session, approval, max_rounds)
+                        .with_memory(memory);
+                compact_agent.route_utility_to(utility)?;
                 let event_state = worker_state.clone();
                 let session_for_interrupt = compact_agent.session.clone();
                 let mut renderer = ui::Renderer::new(true);
@@ -228,7 +226,7 @@ mod tests {
     /// A session with `findings` large assistant turns; a follow-up user
     /// message makes the earlier turns "older" context that can be summarized.
     fn agent(home: &std::path::Path, url: &str, findings: usize) -> Agent<Endpoint> {
-        let workspace = Workspace::new(home).unwrap();
+        let workspace = Workspace::unenforced(home).unwrap();
         let mut store = Store::open(home).unwrap();
         let session = store.create("compaction", "local", home, "system").unwrap();
         store
@@ -256,16 +254,14 @@ mod tests {
             stream: false,
             ..Profile::default()
         };
-        Agent {
-            extensions: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
-            memory: None,
+        Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
             workspace,
             session,
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-        }
+            ApprovalMode::Trust,
+            None,
+        )
     }
 
     async fn settled(task: &CompactionTask) {

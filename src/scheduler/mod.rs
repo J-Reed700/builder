@@ -3,19 +3,19 @@
 pub mod commands;
 pub mod service;
 use crate::{
-    agent::{Agent, ApprovalMode, SYSTEM, pending},
+    agent::{Agent, ApprovalMode, pending},
     memory::MemoryRuntime,
     ui,
 };
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    config::Config,
+    config::{Config, ProfileOverrides, SessionInputs},
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
 };
 use builder_provider::Endpoint;
-use builder_tools::Workspace;
+use builder_tools::{Workspace, WorkspacePolicy};
 use std::{path::Path, time::Duration};
 
 pub fn now() -> i64 {
@@ -90,22 +90,36 @@ async fn execute(
 ) -> Result<(RunStatus, String)> {
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
-    let (_, profile) = config.profile_for_run(Some(&definition.profile))?;
+    // The one read of the workspace's gated files for this run: the project
+    // settings, hooks and MCP servers all come from it.
+    let gate = builder_core::config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
+    let (stack, resolved) = crate::startup::start_profile(
+        &config,
+        &gate,
+        Some(&definition.profile),
+        &ProfileOverrides::default(),
+    )?;
+    let profile = resolved.profile;
     ensure!(
         profile.supports_chat(),
         "Scheduled profile must support chat"
     );
     let workspace = Workspace::open(
         &definition.workspace,
-        &config.trusted_workspaces,
+        &gate,
         config_home,
+        WorkspacePolicy::of(stack.config()),
     )?;
-    let mut system = format!(
-        "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
-        workspace.root().display()
+    // What an unattended run ignored or could not load, kept in its history.
+    let notices = workspace.notices();
+    let system = crate::startup::system_prompt(
+        &stack,
+        workspace.root(),
+        config_home,
+        Some(
+            "This is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
+        ),
     );
-    crate::instructions::InstructionLoader::new(workspace.root(), Some(config_home))
-        .append_static_instructions(&mut system);
     let session = store.create(
         &definition.name,
         &definition.profile,
@@ -114,24 +128,42 @@ async fn execute(
     )?;
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
-    let agent = Agent {
-        provider: Endpoint::new(profile.clone())?,
-        memory: MemoryRuntime::from_config(&config)?,
-        extensions: None,
+    let small = profile.resolve_small(&definition.profile, &config.profiles)?;
+    let mut agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
         workspace,
         session,
-        approval: match definition.access {
+        match definition.access {
             Access::ReadOnly => ApprovalMode::ReadOnly,
             Access::Trust => ApprovalMode::Trust,
         },
-        max_rounds: None,
-    };
+        None,
+    )
+    .with_memory(MemoryRuntime::from_config(&config)?);
+    agent.route_utility_to(small)?;
     agent.submit(
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
     )?;
-    agent.run(store, &mut |_| {}, &mut |_| false).await?;
+    let mut router = crate::agent::MacroPhaseRouter::new(
+        definition.profile.clone(),
+        agent.profile.clone(),
+        stack.config().profiles.clone(),
+    )
+    .with_admission(stack.admission(
+        config.clone(),
+        SessionInputs::fixed(&ProfileOverrides::default(), &ProfileOverrides::default()),
+    ));
+    let router = router.is_active().then_some(&mut router);
+    agent
+        .run_with_options(
+            store,
+            &mut |_| {},
+            &mut |_| false,
+            crate::agent::RunOptions { router },
+        )
+        .await?;
     ensure!(
         !pending(&store.messages(&agent.session)?),
         "Agent stopped with unfinished work; inspect the session"
@@ -151,13 +183,17 @@ async fn execute(
     Ok((
         status,
         format!(
-            "Task outcome: {outcome:?}. Session {}{}",
+            "Task outcome: {outcome:?}. Session {}{}{}",
             agent.session,
             if matches!(status, RunStatus::Succeeded | RunStatus::Unverified) {
                 ""
             } else {
                 ". Schedule paused; inspect the recorded evidence before resuming."
-            }
+            },
+            notices
+                .iter()
+                .map(|notice| format!(" Notice: {notice}"))
+                .collect::<String>()
         ),
     ))
 }

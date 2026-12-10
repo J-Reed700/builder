@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        18
+        20
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -820,7 +820,7 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
         .apply_assignments(&["temperature=0.3".into(), "reasoning_effort=high".into()])
         .unwrap();
     migrated
-        .save_session_overrides(&session, &overrides)
+        .save_session_profile(&session, "local", "", &overrides)
         .unwrap();
     drop(migrated);
 
@@ -829,7 +829,12 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
     assert_eq!(restored, overrides);
     assert!(dropped.is_empty(), "{dropped:?}");
     reopened
-        .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
+        .save_session_profile(
+            &session,
+            "local",
+            "",
+            &builder_core::config::ProfileOverrides::default(),
+        )
         .unwrap();
     assert!(
         reopened
@@ -837,6 +842,83 @@ fn v15_upgrade_and_session_overrides_roundtrip() {
             .unwrap()
             .0
             .is_empty()
+    );
+}
+
+#[test]
+fn a_session_changes_profile_and_overrides_together_or_not_at_all() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("moving", "local", home.path(), "system")
+        .unwrap();
+    let mut overrides = builder_core::config::ProfileOverrides::default();
+    overrides.set_model("cloud-model").unwrap();
+    store
+        .save_session_profile(
+            &session,
+            "local",
+            "",
+            &builder_core::config::ProfileOverrides::default(),
+        )
+        .unwrap();
+
+    store
+        .save_session_profile(&session, "cloud", "", &overrides)
+        .unwrap();
+    let saved = store.session(&session).unwrap();
+    assert_eq!(saved.profile, "cloud");
+    let base = builder_core::config::Profile::default();
+    assert_eq!(
+        store.session_overrides(&session, &base).unwrap().0,
+        overrides
+    );
+    // No overrides for the new profile removes the old profile's row.
+    store
+        .save_session_profile(
+            &session,
+            "local",
+            "openai http://old.example/v1",
+            &builder_core::config::ProfileOverrides::default(),
+        )
+        .unwrap();
+    assert_eq!(store.session(&session).unwrap().profile, "local");
+    // The endpoint the profile pointed at is saved with it.
+    assert_eq!(
+        store.session_endpoint(&session).unwrap(),
+        "openai http://old.example/v1"
+    );
+    assert_eq!(store.session_endpoint("no-such-session").unwrap(), "");
+    assert!(
+        store
+            .session_overrides(&session, &base)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    // If the overrides cannot be written, the profile does not move either.
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE session_overrides").unwrap();
+    drop(conn);
+    assert!(
+        store
+            .save_session_profile(&session, "cloud", "", &overrides)
+            .is_err()
+    );
+    assert_eq!(store.session(&session).unwrap().profile, "local");
+
+    let error = store
+        .save_session_profile("no-such-session", "cloud", "", &overrides)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Unknown session"),
+        "{error:#}"
+    );
+    assert!(
+        store
+            .save_session_profile(&session, "  ", "", &overrides)
+            .is_err()
     );
 }
 
@@ -1053,7 +1135,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
         .unwrap();
     drop(store);
     let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
-    db.execute_batch("DROP TABLE usage_samples; PRAGMA user_version=17;")
+    db.execute_batch("DROP TABLE model_costs; DROP TABLE usage_samples; PRAGMA user_version=17;")
         .unwrap();
     drop(db);
     let mut store = Store::open(home.path()).unwrap();
@@ -1065,7 +1147,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 20);
 }
 
 #[test]
@@ -1101,7 +1183,9 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     write_row(
         r#"{"entries":{"retired_setting":{"action":"set","value":"1"},"model":{"action":"set","value":"qwen4"}}}"#,
     );
-    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    let (restored, dropped) = store
+        .restore_session_overrides(&session, "local", &base)
+        .unwrap();
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(
         restored.get("model"),
@@ -1111,7 +1195,7 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     assert!(!saved.contains("retired_setting"), "{saved}");
     assert!(
         store
-            .restore_session_overrides(&session, &base)
+            .restore_session_overrides(&session, "local", &base)
             .unwrap()
             .1
             .is_empty()
@@ -1119,15 +1203,120 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
 
     // Every entry dropped: the row is deleted, so the next resume is silent.
     write_row(r#"{"entries":{"retired_setting":{"action":"set","value":"1"}}}"#);
-    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    let (restored, dropped) = store
+        .restore_session_overrides(&session, "local", &base)
+        .unwrap();
     assert!(restored.is_empty());
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(row(), None, "a stale row would warn on every resume");
     assert!(
         store
-            .restore_session_overrides(&session, &base)
+            .restore_session_overrides(&session, "local", &base)
             .unwrap()
             .1
             .is_empty()
     );
+}
+
+#[test]
+fn provider_state_survives_the_journal_and_a_checkpoint() {
+    use builder_core::{
+        config::Api,
+        protocol::{Message, ProviderState, Role},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("state", "local", home.path(), "system")
+        .unwrap();
+    let assistant = Message {
+        provider_state: Some(ProviderState {
+            api: Api::Gemini,
+            model: Some("m".into()),
+            endpoint: Some("https://e".into()),
+            data: serde_json::json!({"text": null, "calls": {"call_1": "sig"}}),
+        }),
+        ..Message::text(Role::Assistant, "answer")
+    };
+    store
+        .append(&id, &Message::text(Role::User, "question"))
+        .unwrap();
+    store.append(&id, &assistant).unwrap();
+    // A reopened store, as on resume, returns the state unchanged.
+    drop(store);
+    let mut store = Store::open(home.path()).unwrap();
+    assert_eq!(store.messages(&id).unwrap().last(), Some(&assistant));
+    // The context a checkpoint keeps is the same messages, state included.
+    let kept = store.messages(&id).unwrap();
+    store.checkpoint(&id, &kept, &kept).unwrap();
+    assert_eq!(
+        store.checkpoint_messages(&id).unwrap().unwrap().last(),
+        Some(&assistant)
+    );
+}
+
+fn billed(prompt: u64, output: u64) -> builder_core::protocol::Usage {
+    builder_core::protocol::Usage {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(output),
+        cached_tokens: Some(10),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_cost_ledger_adds_each_response_to_its_model() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("t", "p", home.path(), "s").unwrap();
+    assert!(store.session_costs(&id).unwrap().is_empty());
+    assert_eq!(store.session_spend(&id).unwrap(), 0.0);
+    store
+        .record_cost(&id, "big", &billed(100, 5), Some(0.25))
+        .unwrap();
+    store
+        .record_cost(&id, "big", &billed(200, 7), Some(0.5))
+        .unwrap();
+    store
+        .record_cost(&id, "local", &billed(50, 1), None)
+        .unwrap();
+    let costs = store.session_costs(&id).unwrap();
+    let big = costs.iter().find(|c| c.model == "big").unwrap();
+    assert_eq!(
+        (
+            big.calls,
+            big.unpriced_calls,
+            big.prompt_tokens,
+            big.cached_tokens,
+            big.output_tokens
+        ),
+        (2, 0, 300, 20, 12)
+    );
+    assert!((big.usd - 0.75).abs() < 1e-12);
+    let local = costs.iter().find(|c| c.model == "local").unwrap();
+    assert_eq!((local.calls, local.unpriced_calls, local.usd), (1, 1, 0.0));
+    assert!((store.session_spend(&id).unwrap() - 0.75).abs() < 1e-12);
+}
+
+#[test]
+fn a_subagent_spends_from_its_parents_ledger_and_survives_reopening() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let parent = store.create("t", "p", home.path(), "s").unwrap();
+    let child = store
+        .create_subagent(&parent, "call-1", "child", "s")
+        .unwrap();
+    store
+        .record_cost(&parent, "m", &billed(1, 1), Some(1.0))
+        .unwrap();
+    let mut other_connection = store.reopen().unwrap();
+    other_connection
+        .record_cost(&child, "m", &billed(1, 1), Some(2.0))
+        .unwrap();
+    drop(other_connection);
+    drop(store);
+    let store = Store::open(home.path()).unwrap();
+    assert!((store.session_spend(&parent).unwrap() - 3.0).abs() < 1e-12);
+    assert!((store.session_spend(&child).unwrap() - 3.0).abs() < 1e-12);
+    assert_eq!(store.session_costs(&parent).unwrap()[0].calls, 2);
 }
