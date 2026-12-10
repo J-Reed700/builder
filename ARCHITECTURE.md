@@ -396,6 +396,10 @@ stalling run and its repeated-read count.
 
 The user's choices reach the agent by the same path as the router's. `Agent::switch_profile` is the only method that changes the active profile after start (`/model`, `/set`, `/effort`, `/settings` and `/profile` use it as `apply_transition` does), so there is no second reconfiguration mechanism. What typed model text names is decided in one place, `Config::resolve_model_query` (alias, a model id the current profile is known to serve, `<profile>/<model>`, else an id on the current profile), and `--model`, `/model <text>` and the picker all end in the same `(profile, model)` pair; a pair on another profile is carried out by `SessionState::switch_profile_and_model`, which `/profile` also calls. The picker (`interactive/model_menu.rs` over the pure `input/model.rs`) asks only the active profile's server; the other profiles are listed from `Profile::known_models` and probed with `discover_profile_models` only when the user selects one (or `builder models --all`), since a probe sends that profile's credentials to its endpoint. Profiles created from presets go through `Config::connect_preset` and `Config::add_profile`, inside `Config::update`, for `config add`, `config connect` and `/connect` alike. A reasoning level is a typed override (`reasoning_effort`, endpoint-bound, never a project setting) and what `/effort` says it does is read from `builder-provider`'s `effort` table, the one the encoders use.
 
+Failover is one more proposal, `MacroPhaseRouter::propose_fallback`. It fires only when the provider returned `TransientFailure` (a failure whose own classification, `Failure::retry`, said another attempt could succeed, after `max_attempts` ran out; a rejection is a plain error and never fails over), takes its targets only from the home profile's `fallback`, and goes through the same `route_round` as a phase change: `Agent::apply_transition`, then `commit`, so a switch that fails changes nothing. The router keeps the failed `(profile, model)` pairs for the session and skips them as failover targets and as role targets; an explicit `/profile` clears them. A cross-profile failover is announced as `PhaseRouted { same_endpoint: false }`, which is what ends session grants, and `route_round` restarts the output allowance. The routing roles and `fallback` are read from the profile as the config stack resolved it, so a project's `[routing]` reaches the router.
+
+`routing.small` is not routed. `Agent::utility` is an agent of its own on the same session and workspace, built from `Profile::resolve_small` (the one `RoleTarget::resolve` that routing roles and fallbacks use) where an agent starts and when `/profile` changes the profile; compaction sends its summary requests through it. Memory extraction takes `memory.extraction_profile`, else `Agent::utility_profile`.
+
 Plan mode has one source (the router) and is enforced at one point: a tool call that is a write or an execute is admitted already refused, so no hook runs for it and the model is told to wait for `/plan off`. Tool schemas never change within a profile, to keep prompt caches valid; a forced conclusion keeps them and sends `tool_choice: none`; a server that rejects the field with 400 or 422 is sent the request again without it, as a request of its own, and not sent it again.
 
 ## Parallel execution and subagents
@@ -764,14 +768,30 @@ against the user's profiles when the stack opens, and the parse error names the
 key and the file but never quotes the file. Per-model settings, pricing, fallbacks,
 endpoints, credentials, headers, transport and extra body fields are not in it.
 
-`Profile::max_cost_usd` without a price for the running model is refused by
-`Profile::check_cost_cap`, called with `Config::check_profile_references` where
-an agent starts and by `config validate`. `PermissionsConfig` (allow, deny and
-ask lists) and `SandboxConfig` are data with validation; the sandbox table is
-read by `SandboxPolicy::from_config_and_env`, which shares one on/off spelling
-table with the two `BUILDER_SANDBOX*` variables, while enforcement of the deny
-and ask lists belongs to the tool-execution pipeline.
+Every agent start (the CLI, a scheduled run, a remote chat) opens the stack and
+checks what it resolved with `Config::check_run` (through `startup::open_stack`
+or `startup::start_profile`): referenced profiles exist, `routing.small`
+resolves, and `Profile::max_cost_usd` has a price for the running model and its
+per-model settings (`Profile::check_cost_cap`); `config validate` and `doctor`
+call `check_run` too. `startup::system_prompt` is the one place a session's system prompt is built,
+including a trusted project's `system_prompt`; a session stores it and a
+subagent has its own. `PermissionsConfig` (allow, deny and ask lists) and
+`SandboxConfig` are data with validation; the sandbox table is read by
+`SandboxPolicy::from_config_and_env`, which shares one on/off spelling table with
+the two `BUILDER_SANDBOX*` variables, while enforcement of the deny and ask lists
+belongs to the tool-execution pipeline.
 
+## Cost ledger
+
+`Store::record_cost` adds one billed response to `model_costs` (schema 19), one
+row per model per session; a subagent's session writes to its parent's ledger, so
+the session's cap covers its helpers. `agent::cost` is the only way a call is
+billed: a `Tally` observes the `Event::Usage` of a call, `charge` writes it at the
+price from `Profile::effective_for_model(model).pricing`
+(`ModelPricing::cost_of`), and `ensure_within_cap` refuses the next request when
+the ledger has reached `max_cost_usd`. The main loop, a subagent's report,
+compaction, the user-memory handoff, memory extraction and research analysis
+(through `cost::Metered`) all use them. `/cost` reads `Store::session_costs`.
 
 ## Durable scheduling
 
