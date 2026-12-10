@@ -351,8 +351,9 @@ impl RequestBudget {
 }
 
 /// How much of the start of a file is enough to tell whether it is an image:
-/// the size a JPEG gives follows its metadata blocks.
-pub const SNIFF_BYTES: u64 = 64 * 1024;
+/// the size a JPEG gives follows its metadata blocks (EXIF, ICC profile, XMP),
+/// which can be any length, so it is as much as an image may hold.
+pub const SNIFF_BYTES: u64 = MAX_IMAGE_BYTES;
 
 /// The media type of an image, from its magic bytes and a header that gives
 /// its size. Text that only begins `GIF89a` is not an image.
@@ -563,6 +564,29 @@ pub(crate) mod tests {
             assert!(!looks_like_image(&data), "{what}");
             assert!(ImageRef::describe("x", &data).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn a_jpeg_whose_size_follows_a_large_metadata_block_is_still_an_image() {
+        // An APP1 segment (EXIF, XMP) of 60000 bytes, then the frame header.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend(60_000u16.to_be_bytes());
+        jpeg.resize(4 + 60_000, 0);
+        jpeg.extend([0xFF, 0xC0, 0, 11, 8, 0, 20, 0, 30, 3, 1, 0x11, 0]);
+        let sniffed = &jpeg[..jpeg.len().min(SNIFF_BYTES as usize)];
+        assert_eq!(media_type(sniffed), Some("image/jpeg"));
+        // Several of them put it beyond the old 64 KiB.
+        let mut padded = vec![0xFF, 0xD8];
+        for _ in 0..3 {
+            padded.extend([0xFF, 0xE1]);
+            padded.extend(60_000u16.to_be_bytes());
+            padded.resize(padded.len() + 60_000 - 2, 0);
+        }
+        padded.extend(&jpeg[jpeg.len() - 13..]);
+        assert!(padded.len() > 64 * 1024);
+        let sniffed = &padded[..padded.len().min(SNIFF_BYTES as usize)];
+        assert_eq!(dimensions(sniffed), Some((30, 20)));
+        assert_eq!(media_type(sniffed), Some("image/jpeg"));
     }
 
     #[test]
