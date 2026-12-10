@@ -25,7 +25,7 @@ pub struct Renderer {
     heading_printed: bool,
     tool_started_at: Option<std::time::Instant>,
     tools: usize,
-    reflow: stream::Reflow,
+    markdown: super::markdown::Markdown,
     /// The calibrated size of the latest request, from `AgentEvent::PromptSize`.
     prompt_tokens: usize,
     model_activity: Option<ModelActivity>,
@@ -94,7 +94,10 @@ impl Renderer {
             heading_printed: false,
             tool_started_at: None,
             tools: 0,
-            reflow: stream::Reflow::default(),
+            markdown: super::markdown::Markdown::new(super::markdown::Mode::detect(
+                std::io::IsTerminal::is_terminal(&io::stdout()),
+                console::colors_enabled(),
+            )),
             prompt_tokens: 0,
             model_activity: None,
             running: Vec::new(),
@@ -295,7 +298,7 @@ impl Renderer {
                     if self.started {
                         println!();
                         self.started = false;
-                        self.reflow.reset();
+                        self.markdown.reset();
                     }
                     if self.running.is_empty() {
                         self.tool_started_at = Some(std::time::Instant::now());
@@ -623,7 +626,7 @@ impl Renderer {
             Event::Attempt { number, maximum } => {
                 self.finish_stream();
                 self.started = false;
-                self.reflow.reset();
+                self.markdown.reset();
                 self.pending.reset();
                 // The summarization bar stays in place across fragment requests.
                 if self.interactive && self.summary_bar {
@@ -691,7 +694,7 @@ impl Renderer {
                     if self.started {
                         println!();
                         self.started = false;
-                        self.reflow.reset();
+                        self.markdown.reset();
                     }
                     self.start_spinner(message, true);
                 } else if let Some(spinner) = &self.spinner {
@@ -714,25 +717,23 @@ impl Renderer {
             }
         }
     }
+    fn text_width() -> usize {
+        (console::Term::stdout().size().1 as usize).clamp(16, 100)
+    }
     pub fn flush(&mut self) {
-        let width = (console::Term::stdout().size().1 as usize)
-            .saturating_sub(4)
-            .clamp(12, 96);
+        let width = Self::text_width();
         let mut text = if self.pending.is_empty() {
             String::new()
         } else {
             let pending = self.pending.take();
-            self.reflow.push(&pending, width, "    ")
+            self.markdown.push(&pending, width)
         };
-        text.push_str(&self.reflow.flush_partial(width, "    "));
+        text.push_str(&self.markdown.flush_partial(width));
         self.write_stream(&text);
     }
     fn finish_stream(&mut self) {
         self.flush();
-        let width = (console::Term::stdout().size().1 as usize)
-            .saturating_sub(4)
-            .clamp(12, 96);
-        let text = self.reflow.finish(width, "    ");
+        let text = self.markdown.finish(Self::text_width());
         self.write_stream(&text);
     }
     fn write_stream(&mut self, text: &str) {
