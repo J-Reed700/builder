@@ -36,6 +36,7 @@ use builder::{
     agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
     ui,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{self, Config, ProfileOverrides, Stack, TypedFlags},
     domain::protocol::{Message, Role},
@@ -774,6 +775,7 @@ pub(crate) fn submit_prepared<P: builder_provider::Provider>(
 mod tests {
     use super::*;
     use builder_core::config::Profile;
+    use builder_core::domain::session::SessionRepository;
 
     /// The names the REPL's dispatch `match` handles, read from its own source.
     fn dispatched_commands() -> std::collections::BTreeSet<String> {

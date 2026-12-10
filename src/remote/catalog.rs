@@ -14,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, ProfileOverrides},
     store::Store,
@@ -686,6 +687,7 @@ mod tests {
         remote::{RemoteControl, RemoteOptions},
     };
     use builder_core::config::RoleTarget;
+    use builder_core::domain::session::SessionRepository;
     use builder_tools::Action;
 
     struct Fixture {

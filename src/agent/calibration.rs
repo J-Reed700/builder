@@ -260,6 +260,7 @@ impl<P: Provider> Agent<P> {
 mod tests {
     use super::{Calibration, RequestSize, source};
     use crate::agent::{Agent, AgentEvent, ApprovalMode};
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         config::{Api, Profile},
         domain::memory::digest,

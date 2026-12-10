@@ -194,6 +194,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::config::Profile;
+    use crate::domain::session::SessionRepository;
 
     /// Every file of the journal (database, WAL, shared-memory index) as bytes.
     fn journal_bytes(home: &Path) -> Vec<(String, Vec<u8>)> {

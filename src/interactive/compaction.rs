@@ -3,6 +3,7 @@ use builder::{
     agent::{Agent, AgentEvent},
     ui,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{config::Config, store::Store};
 use builder_provider::Endpoint;
 
@@ -199,6 +200,7 @@ mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
     use builder::agent::{ApprovalMode, SummaryStage};
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         config::Profile,
         domain::protocol::{Message, Role},

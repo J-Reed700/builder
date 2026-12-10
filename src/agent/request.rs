@@ -5,6 +5,7 @@ use super::{
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::protocol::{Message, Role},
     domain::research::Phase,

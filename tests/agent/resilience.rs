@@ -1,6 +1,7 @@
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
 use builder::agent::{Agent, ApprovalMode, pending};
 use builder_core::domain::protocol::Role;
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
     domain::protocol::Message,

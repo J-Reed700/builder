@@ -5,6 +5,7 @@ use super::{
     scope,
 };
 use anyhow::{Context, Result, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::PipelineSettings,
     domain::protocol::{Message, Role},

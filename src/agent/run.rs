@@ -15,6 +15,7 @@ use super::{
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig, ToolChoice},
     domain::protocol::{Message, Role, ToolCall},

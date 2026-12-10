@@ -1,4 +1,5 @@
 use builder::agent::mcp_bridge::ExtensionRuntime;
+use builder_core::domain::session::SessionRepository;
 use serde_json::json;
 use std::fs;
 

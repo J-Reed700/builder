@@ -6,6 +6,7 @@
 use super::{RemoteOptions, error::ApiError};
 use crate::agent::{MacroPhaseRouter, RoleTable};
 use anyhow::Result;
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override},
     store::{Session, Store},

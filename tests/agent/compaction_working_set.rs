@@ -1,6 +1,7 @@
 //! Compaction must leave an agent able to edit from exact source, without
 //! asking the model to reconstruct it from a lossy summary.
 use builder::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
     domain::protocol::{Function, Message, Role, ToolCall},

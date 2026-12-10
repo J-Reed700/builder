@@ -1,6 +1,7 @@
 //! Subagents: parallel, read-only, durable child sessions whose reports are
 //! the only thing the parent's context receives.
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
     domain::protocol::{Function, Message, Role, ToolCall, Usage},

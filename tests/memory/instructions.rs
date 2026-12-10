@@ -17,6 +17,7 @@ use builder::{
         check_idle_extraction_guard, consolidate_memories_at, resolve_extraction_profile,
     },
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Api, Profile},
     domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},

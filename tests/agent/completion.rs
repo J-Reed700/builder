@@ -1,4 +1,5 @@
 use builder::agent::completion::{Outcome, assess};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::PipelineSettings,
     domain::protocol::{Function, Message, Role, ToolCall},

@@ -264,6 +264,7 @@ mod tests {
     use super::*;
     use builder::agent::ApprovalMode;
     use builder_core::config::{Config, Profile, ProfileOverrides};
+    use builder_core::domain::session::SessionRepository;
     use std::collections::BTreeMap;
 
     struct Fixture {

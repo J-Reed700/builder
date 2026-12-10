@@ -1,6 +1,7 @@
 //! Bounded, extractive user memory. Selection is fallible; provenance is checked.
 use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens, usage};
 use anyhow::{Result, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::markers::MEMORY_SNAPSHOT_HEADER,
     domain::protocol::{Message, Role},

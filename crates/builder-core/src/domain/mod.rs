@@ -9,4 +9,5 @@ pub mod memory;
 pub mod protocol;
 pub mod research;
 pub mod schedule;
+pub mod session;
 pub mod todo;

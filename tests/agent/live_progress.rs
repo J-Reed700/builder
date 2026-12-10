@@ -1,5 +1,6 @@
 //! Opt-in endpoint check. Only disposable fixture files may be edited; shell is denied.
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Config,
     domain::protocol::{Message, Role},

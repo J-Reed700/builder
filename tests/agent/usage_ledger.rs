@@ -1,6 +1,7 @@
 //! The session usage ledger: every model call is recorded under the model that
 //! answered.
 use builder::agent::{Agent, ApprovalMode};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     domain::protocol::{Message, Role, Usage},

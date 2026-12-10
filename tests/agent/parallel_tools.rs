@@ -1,6 +1,7 @@
 //! Consecutive side-effect-free calls run together but are claimed, recorded
 //! and reported in call order; interrupting them never creates uncertainty.
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
     domain::protocol::{Function, Message, Role, ToolCall},

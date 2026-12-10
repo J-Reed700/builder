@@ -8,6 +8,7 @@ use crate::{
     ui,
 };
 use anyhow::{Context, Result, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, ProfileOverrides, SessionInputs},
     domain::markers::SCHEDULED_PROMPT_HEADER,

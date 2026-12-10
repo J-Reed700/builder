@@ -3,6 +3,7 @@
 use builder::agent::{
     Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, TransitionReason,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Profile, RoleTarget, SessionRuntimeConfig},
     domain::protocol::{Message, Role},

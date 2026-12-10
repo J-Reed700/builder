@@ -1,6 +1,7 @@
 //! The profile's context window is a ceiling: a server that reports a
 //! smaller per-request window lowers it for the session, nothing raises it.
 use builder::agent::{Agent, ApprovalMode, ContextFit};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{config::Profile, domain::protocol::Message};
 use builder_provider::{Event, Provider};
 use builder_tools::Workspace;

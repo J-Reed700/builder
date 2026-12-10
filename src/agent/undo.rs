@@ -24,10 +24,8 @@
 //! checkpoint describes, so the error names the offending file instead.
 
 use anyhow::{Context, Result, ensure};
-use builder_core::{
-    domain::memory::digest,
-    store::{Store, TurnFileCheckpoint},
-};
+use builder_core::domain::session::SessionRepository;
+use builder_core::{domain::memory::digest, domain::session::TurnFileCheckpoint, store::Store};
 use builder_tools::{Workspace, validate_backup_path};
 use std::collections::BTreeMap;
 
@@ -476,6 +474,7 @@ fn format_path_list(paths: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         domain::protocol::{Function, Message, Role, ToolCall},
         store::TurnFileCheckpointInput,

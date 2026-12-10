@@ -1,4 +1,5 @@
 use axum::{Json, Router, routing::post};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Config,
     domain::schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},

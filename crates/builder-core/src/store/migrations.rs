@@ -1,5 +1,5 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{checkpoints, images, ledger, memory, schedules, subagents, turn_context, usage};
+use super::{images, ledger, memory, schedules, sessions, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -112,7 +112,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         if version < 13 {
             // Side-effect-free claims (reads, subagents) may be closed as
             // retryable failures after an interruption instead of uncertain.
-            tx.execute_batch(subagents::SCHEMA)?;
+            tx.execute_batch(sessions::SUBAGENTS_SCHEMA)?;
             let migrated: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_runs') WHERE name='side_effect_free')",
                     [],
@@ -142,7 +142,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             )?;
         }
         if version < 17 {
-            tx.execute_batch(checkpoints::SCHEMA)?;
+            tx.execute_batch(sessions::CHECKPOINTS_SCHEMA)?;
         }
         if version < 18 {
             tx.execute_batch(usage::SCHEMA)?;
@@ -166,7 +166,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch("PRAGMA user_version=20;")?;
         }
         if version < 21 {
-            tx.execute_batch(turn_context::SCHEMA)?;
+            tx.execute_batch(sessions::TURN_CONTEXT_SCHEMA)?;
             tx.execute_batch(schedules::REQUEST_SCHEMA)?;
         }
         if version < 22 {

@@ -10,6 +10,7 @@ use builder::{
     },
     ui,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{config::PermissionsConfig, store::Store};
 use builder_provider::Endpoint;
 use builder_tools::Action;

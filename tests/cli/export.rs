@@ -1,3 +1,4 @@
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::protocol::{Message, Role},
     store::Store,
