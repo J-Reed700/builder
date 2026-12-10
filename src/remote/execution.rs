@@ -548,7 +548,7 @@ async fn drive(
     let _ = started.send(Ok(()));
     let mut emit = |event| event_update(&run, event);
     let approval_cancel = cancel.clone();
-    let mut approve = |action: &Action| ask(&run, action, &approval_cancel);
+    let mut approve = |approval: &crate::agent::Approval<'_>| ask(&run, approval, &approval_cancel);
     let result = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => None,

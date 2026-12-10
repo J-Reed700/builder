@@ -32,7 +32,7 @@ pub(super) enum Op {
     Redirect,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub(super) struct Word {
     /// The word after quote removal. An expansion keeps its source text, so a
     /// string handed to a shell parses as it was written.
@@ -477,21 +477,22 @@ impl Lexer {
             Some('\'') if !in_double_quotes => {
                 word.quoted = true;
                 self.at += 2;
+                let mut raw = String::new();
                 while let Some(c) = self.peek() {
                     if c == '\'' {
                         break;
                     }
+                    raw.push(c);
                     if c == '\\' {
-                        word.dynamic = true;
-                        word.text.push(c);
                         self.at += 1;
-                    }
-                    if let Some(c) = self.peek() {
-                        word.text.push(c);
+                        if let Some(escaped) = self.peek() {
+                            raw.push(escaped);
+                        }
                     }
                     self.at += 1;
                 }
                 self.at += 1;
+                word.text.push_str(&decode_ansi_c(&raw));
             }
             Some('"') if !in_double_quotes => self.at += 1,
             Some(next) if next.is_alphanumeric() || "_@*#?$!-".contains(next) => {
@@ -540,4 +541,104 @@ impl Lexer {
         }
         self.out.malformed = true;
     }
+}
+
+/// The text of a `$'...'` string with its escapes decoded the way bash does, so
+/// `$'\x72m'` is `rm`. Like bash, it ends at an escape that makes a NUL.
+fn decode_ansi_c(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut at = 0;
+    let digits = |from: usize, radix: u32, most: usize| -> (u32, usize) {
+        let mut value = 0;
+        let mut used = 0;
+        while used < most {
+            match chars.get(from + used).and_then(|c| c.to_digit(radix)) {
+                Some(digit) => value = value * radix + digit,
+                None => break,
+            }
+            used += 1;
+        }
+        (value, used)
+    };
+    let push = |bytes: &mut Vec<u8>, c: char| {
+        let mut buffer = [0u8; 4];
+        bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+    };
+    while at < chars.len() {
+        let c = chars[at];
+        at += 1;
+        if c != '\\' {
+            push(&mut bytes, c);
+            continue;
+        }
+        let Some(&escape) = chars.get(at) else {
+            bytes.push(b'\\');
+            break;
+        };
+        at += 1;
+        match escape {
+            'a' => bytes.push(7),
+            'b' => bytes.push(8),
+            'e' | 'E' => bytes.push(27),
+            'f' => bytes.push(12),
+            'n' => bytes.push(b'\n'),
+            'r' => bytes.push(b'\r'),
+            't' => bytes.push(b'\t'),
+            'v' => bytes.push(11),
+            '\\' | '\'' | '"' | '?' => push(&mut bytes, escape),
+            '0'..='7' => {
+                let (value, used) = digits(at - 1, 8, 3);
+                at = at - 1 + used;
+                if value & 0xff == 0 {
+                    break;
+                }
+                bytes.push((value & 0xff) as u8);
+            }
+            'x' => {
+                let (value, used) = digits(at, 16, 2);
+                if used == 0 {
+                    bytes.extend_from_slice(b"\\x");
+                } else {
+                    at += used;
+                    if value == 0 {
+                        break;
+                    }
+                    bytes.push(value as u8);
+                }
+            }
+            'u' | 'U' => {
+                let (value, used) = digits(at, 16, if escape == 'u' { 4 } else { 8 });
+                match (used, char::from_u32(value)) {
+                    (0, _) | (_, None) => {
+                        bytes.push(b'\\');
+                        push(&mut bytes, escape);
+                    }
+                    (_, Some(decoded)) => {
+                        at += used;
+                        if decoded == '\0' {
+                            break;
+                        }
+                        push(&mut bytes, decoded);
+                    }
+                }
+            }
+            'c' => match chars.get(at) {
+                Some(&control) => {
+                    at += 1;
+                    let value = (control as u32 & 0x1f) as u8;
+                    if value == 0 {
+                        break;
+                    }
+                    bytes.push(value);
+                }
+                None => bytes.extend_from_slice(b"\\c"),
+            },
+            other => {
+                bytes.push(b'\\');
+                push(&mut bytes, other);
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }

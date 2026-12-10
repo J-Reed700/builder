@@ -10,8 +10,8 @@ use super::progress::{
 };
 use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::{
-    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, RunOptions, allowance::OutputAllowance,
-    pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, RunOptions,
+    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -203,7 +203,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
         self.run_until(store, emit, approve, BudgetEnd::Pause, &mut allowance)
@@ -216,7 +216,7 @@ impl<P: Provider> Agent<P> {
         &mut self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         options: RunOptions<'_>,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
@@ -249,7 +249,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
-        approve: &mut dyn FnMut(&Action) -> bool,
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         budget_end: BudgetEnd,
         allowance: &mut OutputAllowance,
     ) -> Result<()> {
@@ -314,7 +314,7 @@ async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
     store: &mut Store,
     emit: &mut dyn FnMut(AgentEvent),
-    approve: &mut dyn FnMut(&Action) -> bool,
+    approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
     plan_mode: bool,

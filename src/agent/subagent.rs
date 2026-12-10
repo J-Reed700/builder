@@ -3,7 +3,7 @@
 //! captured file changes and bounded diff for worktree mode), so broad
 //! investigations or isolated edits never flood or corrupt the parent's context.
 use crate::agent::{
-    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
     allowance::OutputAllowance,
     cost,
     run::BudgetEnd,
@@ -381,7 +381,7 @@ impl<P: Provider> Agent<P> {
                         });
                     }
                 };
-                let mut deny = |_: &builder_tools::Action| false;
+                let mut deny = |_: &Approval<'_>| false;
                 // Parent and child share this future type; boxing breaks the cycle.
                 let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
                     Box::pin(child.run_until(
@@ -516,7 +516,7 @@ impl<P: Provider> Agent<P> {
                 // A worktree child runs unattended under trust, so the only call it
                 // makes to `approve` is for a configured `ask`, which has no one to
                 // answer it.
-                let mut nobody_to_ask = |_: &builder_tools::Action| false;
+                let mut nobody_to_ask = |_: &Approval<'_>| false;
                 let run: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
                     Box::pin(child.run_until(
                         &mut child_store,

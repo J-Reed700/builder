@@ -1,7 +1,7 @@
 use crate::{
-    Action,
+    Action, Risk,
     hooks::{HookContext, HookRunner, PreToolDecision},
-    permission_rules::{PermissionRules, filesystem_ignores_case},
+    permission_rules::{PermissionRules, UserApproval, Verdict},
     redact,
     sandbox::SandboxPolicy,
     text::truncate_bytes,
@@ -183,7 +183,6 @@ impl Workspace {
             .canonicalize()
             .unwrap_or_else(|_| config_dir.to_owned());
         let hooks = HookRunner::load_for_workspace(gate.honored(trust::HOOKS_FILE), &config_dir);
-        let case_insensitive = filesystem_ignores_case(&root);
         Ok(Self {
             observed: Arc::new(Mutex::new(HashMap::new())),
             recent_mutations: Arc::new(Mutex::new(Vec::new())),
@@ -195,7 +194,7 @@ impl Workspace {
             hooks,
             mcp: gate.honored(trust::MCP_FILE).clone(),
             trust_notice: gate.notice(),
-            permissions: PermissionRules::new(&policy.permissions, case_insensitive),
+            permissions: PermissionRules::new(&policy.permissions),
             read_only: false,
             config_dir,
             root,
@@ -500,9 +499,12 @@ impl Workspace {
         );
         let rel = resolved.strip_prefix(&self.root)?;
         ensure!(
-            !rel.components()
-                .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".builder")))
-                && !builder_core::config::trust::is_gated_path(rel),
+            !rel.components().any(|c| {
+                c.as_os_str().to_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".builder")
+                })
+            }) && !builder_core::config::trust::is_gated_path(rel)
+                && !builder_core::config::trust::is_protected_git_path(rel),
             "Builder metadata and .git internals are protected"
         );
         ensure!(
@@ -1036,9 +1038,16 @@ impl Workspace {
         Ok(truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT))
     }
 
-    /// Side-effect-free inspection. Synchronous and self-contained, so
-    /// several may run at once on blocking threads.
+    /// Side-effect-free inspection, judged against the `[permissions]` rules
+    /// like every other entry to the workspace. Synchronous and
+    /// self-contained, so several may run at once on blocking threads.
     pub fn inspect(&self, action: &Action) -> Result<String> {
+        self.enforce(action, None)?;
+        self.inspect_enforced(action)
+    }
+
+    /// [`Self::inspect`] for an action [`Self::enforce`] has already judged.
+    fn inspect_enforced(&self, action: &Action) -> Result<String> {
         let output = match action {
             Action::ListFiles { glob } => {
                 let files = self.files(glob.as_deref())?;
@@ -1077,9 +1086,12 @@ impl Workspace {
     }
 
     /// Run the `PreToolUse` hooks for `action`, failing with the blocking
-    /// hook's reason. This is the single gate every tool call passes before it
-    /// runs, whatever the tool: the application calls it once per call at
-    /// dispatch, and [`Self::execute`] calls it for direct callers.
+    /// hook's reason. This is the single hook gate every tool call passes
+    /// before it runs, whatever the tool: the application calls it once per
+    /// call at dispatch, and [`Self::execute`] calls it for direct callers. It
+    /// does not judge the `[permissions]` rules, because the application asks
+    /// the user about an ask after the hooks: a shell command meets them where
+    /// it runs ([`Self::execute_gated`]).
     pub async fn gate(&self, action: &Action) -> Result<()> {
         if self.hooks.is_empty() {
             return Ok(());
@@ -1093,51 +1105,97 @@ impl Workspace {
         Ok(())
     }
 
-    /// Gate `action`, then run it with its `PostToolUse` feedback.
+    /// Enforce the `[permissions]` rules on `action`, gate it, then run it. An
+    /// action that is denied, or that needs asking about, is refused: a direct
+    /// caller has nobody to ask. No `PostToolUse` hook runs here; the
+    /// application runs them once per call ([`Self::post_tool_use`]).
     pub async fn execute(&self, action: &Action) -> Result<String> {
+        self.enforce(action, None)?;
         self.gate(action).await?;
-        self.execute_gated(action).await
+        self.run_gated(action).await
     }
 
-    /// Run an action that already passed [`Self::gate`], appending
-    /// `PostToolUse` hook feedback to its output.
+    /// Run an action that already passed [`Self::gate`].
+    ///
+    /// The `[permissions]` rules are judged here, at the one place every
+    /// action passes on its way to running, so no caller can skip them: not the
+    /// agent, not `research` (verify, candidate_test and candidate_apply run
+    /// their commands and edits through here), not a worktree child. A deny
+    /// refuses the action. So does an ask, because this caller has not been
+    /// answered by anyone; a caller that asked the user and was told yes uses
+    /// [`Self::execute_approved`].
     pub async fn execute_gated(&self, action: &Action) -> Result<String> {
-        if self.read_only && action.risk() != crate::Risk::Read {
+        self.enforce(action, None)?;
+        self.run_gated(action).await
+    }
+
+    /// [`Self::execute_gated`] for a call the user was asked about and
+    /// approved ([`UserApproval`]). A deny still refuses it.
+    pub async fn execute_approved(
+        &self,
+        action: &Action,
+        approval: UserApproval,
+    ) -> Result<String> {
+        self.enforce(action, Some(&approval))?;
+        self.run_gated(action).await
+    }
+
+    /// Judge `action` against `[permissions]`: the tool rules for every action
+    /// and the command rules for a shell command. Reading is never put to the
+    /// user, so an ask about a read is not one (`config validate` warns about
+    /// such an entry), though a deny refuses it.
+    fn enforce(&self, action: &Action, approval: Option<&UserApproval>) -> Result<()> {
+        if self.read_only && action.risk() != Risk::Read {
             bail!(
                 "This workspace view is read-only; {} was not run",
                 action.tool_name()
             );
         }
-        let result = self.execute_inner(action).await.map_err(redact_error);
+        match self.permissions.verdict(action) {
+            Verdict::Pass => Ok(()),
+            Verdict::Ask(_) if approval.is_some() || action.risk() == Risk::Read => Ok(()),
+            Verdict::Ask(reason) => bail!(
+                "NEEDS APPROVAL: {reason}. It is running where nobody can be asked, so it was not run. Do not retry it or work around it; choose a different action or ask the user."
+            ),
+            Verdict::Deny(reason) => bail!(
+                "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it."
+            ),
+        }
+    }
+
+    async fn run_gated(&self, action: &Action) -> Result<String> {
+        self.execute_inner(action).await.map_err(redact_error)
+    }
+
+    /// Run the `PostToolUse` hooks for a call that ran, and return the feedback
+    /// to append to its result, if any hook spoke. `succeeded` says whether the
+    /// call worked: a hook without `run_on_error` is skipped when it did not. This is the
+    /// other half of [`Self::gate`]: the application calls it once per call,
+    /// whatever the tool, so no tool family is left without it.
+    pub async fn post_tool_use(
+        &self,
+        action: &Action,
+        succeeded: bool,
+        output: &str,
+    ) -> Option<String> {
         if self.hooks.is_empty() {
-            return result;
+            return None;
         }
         let ctx = self.hook_context(action);
-        match result {
-            Ok(output) => {
-                let post = self
-                    .hooks
-                    .run_post_tool_use(&self.root, &ctx, true, &output)
-                    .await;
-                let Some(feedback) = HookRunner::format_post_feedback(&post) else {
-                    return Ok(output);
-                };
-                // The output is already within MAX_OUTPUT; shorten it to make
-                // room, so the feedback the model must act on is never cut.
-                let feedback = truncate(feedback, MAX_OUTPUT / 2);
-                let room = MAX_OUTPUT.saturating_sub(feedback.len() + 2);
-                Ok(format!("{}\n\n{feedback}", truncate(output, room)))
-            }
-            Err(error) => {
-                // Run `run_on_error` hooks if configured, preserving the
-                // typed error (e.g. `ShellFailure`) untouched.
-                let _ = self
-                    .hooks
-                    .run_post_tool_use(&self.root, &ctx, false, &format!("{error:#}"))
-                    .await;
-                Err(error)
-            }
-        }
+        let post = self
+            .hooks
+            .run_post_tool_use(&self.root, &ctx, succeeded, output)
+            .await;
+        HookRunner::format_post_feedback(&post)
+    }
+
+    /// `output` followed by the `feedback` of [`Self::post_tool_use`]. The
+    /// output is shortened to make room, so the feedback the model must act on
+    /// is never cut and the whole stays within the output limit.
+    pub fn with_post_feedback(output: String, feedback: &str) -> String {
+        let feedback = truncate(feedback.to_owned(), MAX_OUTPUT / 2);
+        let room = MAX_OUTPUT.saturating_sub(feedback.len() + 2);
+        format!("{}\n\n{feedback}", truncate(output, room))
     }
 
     /// Hook metadata for `action`, with its target path in the normalized
@@ -1182,7 +1240,7 @@ impl Workspace {
     async fn execute_inner(&self, action: &Action) -> Result<String> {
         let output = match action {
             Action::ListFiles { .. } | Action::ReadFile { .. } | Action::Search { .. } => {
-                return self.inspect(action);
+                return self.inspect_enforced(action);
             }
             Action::Subagent { .. } => bail!("Subagents require the application runtime"),
             Action::Research { .. }

@@ -6,6 +6,7 @@ mod context_memory;
 pub(crate) mod cost;
 mod events;
 mod execution;
+pub use execution::Approval;
 mod guard;
 mod progress;
 mod request;
