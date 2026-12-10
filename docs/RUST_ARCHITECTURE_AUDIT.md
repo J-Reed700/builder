@@ -58,6 +58,11 @@ preserved. The `builder::subagent`, `builder::remote::connection`,
 `builder::memory::definitions`, and `builder_core::store` outcome paths remain
 available through facades or re-exports.
 
+That held for this change. The later split into layer crates moved
+`builder_core::store` to `builder_store` and `builder_core::config` to
+`builder_config`, and the application modules into `builder_app`, without
+facades; ARCHITECTURE.md has the current layout.
+
 One deliberate Rust library signature change narrows code-index `search`,
 `search_with_trace`, `maintain`, and `coverage` arguments from
 `Option<&MemoryRuntime>` to `Option<&EmbeddingRuntime>`. Callers with a memory
