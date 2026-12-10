@@ -1410,11 +1410,14 @@ fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
     let first = store.put_image("a.png", &data).unwrap();
     let second = store.put_image("copy.png", &data).unwrap();
     assert_eq!(first.hash, second.hash);
-    assert_eq!(store.image_count().unwrap(), 1);
-    assert_eq!(store.image_data(&first).unwrap(), Some(data));
+    // Attaching keeps the bytes with the reference and stores nothing.
+    assert_eq!(store.image_count().unwrap(), 0);
+    assert_eq!(store.image_data(&first).unwrap(), None);
 
     let message = Message::text(Role::User, "look [image: a.png]").with_images(vec![first.clone()]);
     store.append(&id, &message).unwrap();
+    assert_eq!(store.image_count().unwrap(), 1);
+    assert_eq!(store.image_data(&first).unwrap(), Some(data));
     let saved = store.messages(&id).unwrap().pop().unwrap();
     assert_eq!(saved.images, vec![first]);
     assert!(saved.images[0].data.is_none());

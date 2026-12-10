@@ -1,10 +1,14 @@
 //! Image bytes, kept once each by content hash. A message carries only the
-//! reference; the journal never holds the bytes.
+//! reference; the journal never holds the bytes. The bytes travel with the
+//! reference from attaching to the append of the message that carries them,
+//! and are stored in the same transaction as that message.
 use super::Store;
 use crate::image::{ImageRef, fit_for_models};
-use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use crate::protocol::Message;
+use anyhow::{Result, ensure};
+use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS image_blobs (
@@ -41,26 +45,50 @@ pub(super) fn add_last_used(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Keep the bytes of the pictures `message` carries (those that still have
+/// them, as attached) in `tx`, with the message itself, so a picture is never
+/// stored without the message that refers to it nor the message without the
+/// picture. A picture already stored counts as used now.
+pub(super) fn store_blobs(tx: &Transaction<'_>, message: &Message) -> Result<()> {
+    for image in &message.images {
+        let Some(data) = &image.data else {
+            continue;
+        };
+        let bytes: &[u8] = data.as_slice();
+        ensure!(
+            bytes.len() as u64 == image.bytes
+                && format!("{:x}", Sha256::digest(bytes)) == image.hash,
+            "The bytes of {} do not match its reference",
+            image.name
+        );
+        tx.execute(
+            "INSERT INTO image_blobs(hash,media_type,data,last_used) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(hash) DO UPDATE SET last_used=excluded.last_used",
+            params![image.hash, image.media_type, bytes, now()],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
-    /// Validate `data` as an image, keep its bytes (once, however many times
-    /// the same picture is sent) and return the reference for a message. A
-    /// picture the models would shrink anyway is stored shrunk
-    /// ([`fit_for_models`]). Attaching a picture that is already stored counts
-    /// as using it.
-    pub fn put_image(&mut self, name: &str, data: &[u8]) -> Result<ImageRef> {
+    /// Validate `data` as an image and return the reference for a message,
+    /// carrying its bytes. A picture the models would shrink anyway is
+    /// shrunk ([`fit_for_models`]), so the hash, size and dimensions are the
+    /// kept bytes'. A bad picture is refused here, when it is attached.
+    ///
+    /// Nothing is stored yet: the bytes are stored, once however many times
+    /// the same picture is sent, in the transaction that appends the message
+    /// carrying the reference, so a picture that is attached and never sent
+    /// leaves nothing behind. Appending counts as using a picture that is
+    /// already stored.
+    pub fn put_image(&self, name: &str, data: &[u8]) -> Result<ImageRef> {
         ImageRef::validate(name, data).map_err(anyhow::Error::msg)?;
         // Every attached picture comes through here, so this is the one place
         // that shrinks them: the hash, size and dimensions are the stored bytes',
         // and the one hash is taken of them.
         let data = fit_for_models(data).map_err(anyhow::Error::msg)?;
-        let image = ImageRef::describe(name, &data).map_err(anyhow::Error::msg)?;
-        let tx = self.journal_transaction()?;
-        tx.execute(
-            "INSERT INTO image_blobs(hash,media_type,data,last_used) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(hash) DO UPDATE SET last_used=excluded.last_used",
-            params![image.hash, image.media_type, &*data, now()],
-        )?;
-        tx.commit()?;
+        let mut image = ImageRef::describe(name, &data).map_err(anyhow::Error::msg)?;
+        image.data = Some(Arc::new(data.into_owned()));
         Ok(image)
     }
 
@@ -156,6 +184,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Role;
+
+    /// Attach `data` and send it: the picture is stored by the append of the
+    /// message that carries it, as in a session.
+    fn put(store: &mut Store, name: &str, data: &[u8]) -> ImageRef {
+        let image = store.put_image(name, data).unwrap();
+        let id = store
+            .create("t", "local", std::path::Path::new("."), "system")
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::text(Role::User, name).with_images(vec![image.clone()]),
+            )
+            .unwrap();
+        image
+    }
 
     #[test]
     fn a_missing_or_altered_blob_reads_as_none() {
@@ -163,7 +208,7 @@ mod tests {
         let mut store = Store::open(home.path()).unwrap();
         let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         data.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
-        let image = store.put_image("a.png", &data).unwrap();
+        let image = put(&mut store, "a.png", &data);
         assert_eq!(store.image_data(&image).unwrap(), Some(data.clone()));
         // Same length, different bytes: only the hash can tell.
         let mut altered = data.clone();
@@ -181,6 +226,51 @@ mod tests {
     }
 
     #[test]
+    fn an_attached_picture_that_is_never_sent_leaves_no_blob() {
+        let home = tempfile::tempdir().unwrap();
+        let data = blob(b"unsent");
+        let image = {
+            let store = Store::open(home.path()).unwrap();
+            let image = store.put_image("a.png", &data).unwrap();
+            // The bytes travel with the reference, and nothing is stored.
+            assert_eq!(image.data.as_deref(), Some(&data));
+            assert_eq!(store.image_count().unwrap(), 0);
+            // The process ends here: attached, never sent.
+            image
+        };
+        let store = Store::open(home.path()).unwrap();
+        assert_eq!(store.image_count().unwrap(), 0);
+        assert!(!store.image_stored(&image.hash).unwrap());
+        // A bad picture is still refused when it is attached.
+        assert!(store.put_image("x.png", b"not an image").is_err());
+    }
+
+    #[test]
+    fn a_picture_is_stored_with_its_message_or_not_at_all() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let id = store
+            .create("t", "local", std::path::Path::new("."), "system")
+            .unwrap();
+        let before = store.messages(&id).unwrap().len();
+        // A message whose bytes do not match its reference is refused whole.
+        let mut forged = store.put_image("a.png", &blob(b"forged")).unwrap();
+        forged.data = Some(Arc::new(blob(b"other")));
+        let refused = Message::text(Role::User, "x").with_images(vec![forged]);
+        assert!(store.append(&id, &refused).is_err());
+        // So is one whose message cannot be written: no such session.
+        let image = store.put_image("b.png", &blob(b"b")).unwrap();
+        let orphan = Message::text(Role::User, "y").with_images(vec![image.clone()]);
+        assert!(store.append("no-such-session", &orphan).is_err());
+        assert_eq!(store.image_count().unwrap(), 0);
+        assert_eq!(store.messages(&id).unwrap().len(), before);
+        // Both land together when it can be.
+        store.append(&id, &orphan).unwrap();
+        assert!(store.image_stored(&image.hash).unwrap());
+        assert_eq!(store.messages(&id).unwrap().len(), before + 1);
+    }
+
+    #[test]
     fn an_oversized_picture_is_stored_shrunk_and_once() {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
@@ -188,8 +278,8 @@ mod tests {
             &crate::image::tests::screenshot(2400, 1600),
             image::ImageFormat::Png,
         );
-        let first = store.put_image("big.png", &original).unwrap();
-        let second = store.put_image("again.png", &original).unwrap();
+        let first = put(&mut store, "big.png", &original);
+        let second = put(&mut store, "again.png", &original);
         assert_eq!(first.hash, second.hash);
         assert_eq!(store.image_count().unwrap(), 1);
         assert!(first.bytes < original.len() as u64);
@@ -234,8 +324,8 @@ mod tests {
     fn an_unused_blob_expires_at_the_retention_and_a_recent_one_stays() {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let old = store.put_image("old.png", &blob(b"old")).unwrap();
-        let recent = store.put_image("recent.png", &blob(b"recent")).unwrap();
+        let old = put(&mut store, "old.png", &blob(b"old"));
+        let recent = put(&mut store, "recent.png", &blob(b"recent"));
         set_last_used(&store, &old, 31 * DAY);
         set_last_used(&store, &recent, 29 * DAY);
         assert_eq!(store.expire_images(30).unwrap(), 1);
@@ -251,7 +341,7 @@ mod tests {
     fn zero_days_keeps_every_picture() {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let ancient = store.put_image("a.png", &blob(b"ancient")).unwrap();
+        let ancient = put(&mut store, "a.png", &blob(b"ancient"));
         set_last_used(&store, &ancient, 5000 * DAY);
         assert_eq!(store.expire_images(0).unwrap(), 0);
         assert!(store.image_data(&ancient).unwrap().is_some());
@@ -261,7 +351,7 @@ mod tests {
     fn sending_a_picture_refreshes_a_stale_last_use_and_a_fresh_one_is_not_written() {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let image = store.put_image("a.png", &blob(b"a")).unwrap();
+        let image = put(&mut store, "a.png", &blob(b"a"));
         set_last_used(&store, &image, 3 * DAY);
         assert!(store.image_data(&image).unwrap().is_some());
         assert!(now() - last_used(&store, &image) < 60, "stale: refreshed");
@@ -279,9 +369,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let data = blob(b"again");
-        let image = store.put_image("a.png", &data).unwrap();
+        let image = put(&mut store, "a.png", &data);
         set_last_used(&store, &image, 20 * DAY);
-        store.put_image("b.png", &data).unwrap();
+        put(&mut store, "b.png", &data);
         assert!(now() - last_used(&store, &image) < 60);
         assert_eq!(store.image_count().unwrap(), 1);
     }
@@ -297,12 +387,12 @@ mod tests {
         let mut store = Store::open(home.path()).unwrap();
         let database = home.path().join("builder.sqlite3");
         let wal = home.path().join("builder.sqlite3-wal");
-        let keeper = store.put_image("keep.png", &blob(&[7u8; 1000])).unwrap();
+        let keeper = put(&mut store, "keep.png", &blob(&[7u8; 1000]));
         let mut old = Vec::new();
         for n in 0..6u8 {
             let mut body = vec![n; 300_000];
             body[100..100 + MARK.len()].copy_from_slice(MARK);
-            old.push(store.put_image("old.png", &blob(&body)).unwrap());
+            old.push(put(&mut store, "old.png", &blob(&body)));
         }
         for image in &old {
             set_last_used(&store, image, 40 * DAY);
@@ -331,7 +421,7 @@ mod tests {
         let hash;
         {
             let mut store = Store::open(home.path()).unwrap();
-            hash = store.put_image("s.png", &data).unwrap().hash;
+            hash = put(&mut store, "s.png", &data).hash;
             // The journal as schema 22 left it: no last_used, no auto-vacuum.
             store
                 .conn
@@ -382,8 +472,8 @@ mod tests {
         assert_eq!(store.image_usage().unwrap(), (0, 0));
         let a = blob(b"aaaa");
         let b = blob(b"bbbbbbbb");
-        store.put_image("a.png", &a).unwrap();
-        store.put_image("b.png", &b).unwrap();
+        put(&mut store, "a.png", &a);
+        put(&mut store, "b.png", &b);
         assert_eq!(
             store.image_usage().unwrap(),
             (2, (a.len() + b.len()) as u64)
