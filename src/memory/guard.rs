@@ -18,7 +18,7 @@
 
 use anyhow::Result;
 use builder_core::config::Profile;
-use builder_provider::{Endpoint, GateStatus, Provider, is_model_mismatch};
+use builder_provider::{GateStatus, Provider, is_model_mismatch};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
 
@@ -177,8 +177,8 @@ pub fn evaluate_idle_extraction_guard(
 
 /// Probe live `llama-gate` status and server slot capacity for `provider` and
 /// evaluate [`evaluate_idle_extraction_guard`].
-pub async fn check_idle_extraction_guard(
-    provider: &Endpoint,
+pub async fn check_idle_extraction_guard<P: Provider>(
+    provider: &P,
     profile: &Profile,
     separate_endpoint: bool,
 ) -> IdleExtractionDecision {

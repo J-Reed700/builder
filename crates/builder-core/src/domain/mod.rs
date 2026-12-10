@@ -2,6 +2,7 @@
 //! research, schedules, to-dos, code-index records and images. None of
 //! them depends on storage or an adapter (`tests/architecture/main.rs`).
 pub mod code_index;
+pub mod embedding;
 pub mod execution;
 pub mod image;
 pub mod markers;
