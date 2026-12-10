@@ -31,6 +31,20 @@ pub(crate) fn stamp_state(message: &mut Message, runtime: &SessionRuntimeConfig)
     state.endpoint = Some(runtime.endpoint.clone());
 }
 
+/// An image's media type and base64 bytes, for a wire format. The agent loads
+/// the bytes into the request; a reference without them is a bug upstream, so
+/// it is an error here rather than a silently dropped picture.
+pub(crate) fn image_payload(image: &builder_core::image::ImageRef) -> Result<(&str, String)> {
+    use base64::Engine;
+    let data = image.data.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("The image {} was not loaded into the request", image.name)
+    })?;
+    Ok((
+        image.media_type.as_str(),
+        base64::engine::general_purpose::STANDARD.encode(data),
+    ))
+}
+
 /// Upper bound on one response, streamed or buffered.
 pub(crate) const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -422,6 +436,90 @@ mod tests {
             model: "m".into(),
             ..SessionRuntimeConfig::from_profile(&Profile::default())
         }
+    }
+
+    fn picture() -> builder_core::image::ImageRef {
+        let mut image = builder_core::image::ImageRef::describe(
+            "shot.png",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x03\x08\x06\0\0\0",
+        )
+        .unwrap();
+        image.data = Some(std::sync::Arc::new(vec![1, 2, 3]));
+        image
+    }
+
+    fn encoded(protocol: Protocol, message: Message) -> Value {
+        let options = Options {
+            max_output_tokens: 64,
+            json_mode: false,
+            suppress_thinking: false,
+            llama_cpp: false,
+        };
+        protocol
+            .encode(&stamp(), &[message], &[], &options)
+            .unwrap()
+            .body
+    }
+
+    #[test]
+    fn a_user_image_is_encoded_per_protocol() {
+        let with = Message::text(Role::User, "what is this?").with_images(vec![picture()]);
+        let data = "AQID";
+        assert_eq!(
+            encoded(Protocol::Anthropic { oauth: false }, with.clone())["messages"][0],
+            json!({"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+                {"type": "text", "text": "what is this?", "cache_control": {"type": "ephemeral"}}]})
+        );
+        assert_eq!(
+            encoded(Protocol::OpenAi, with.clone())["messages"][0],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}}]})
+        );
+        assert_eq!(
+            encoded(Protocol::OpenAiResponses, with.clone())["input"][0],
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "what is this?"},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{data}")}]})
+        );
+        assert_eq!(
+            encoded(Protocol::Gemini, with.clone())["contents"][0],
+            json!({"role": "user", "parts": [
+                {"inline_data": {"mime_type": "image/png", "data": data}},
+                {"text": "what is this?"}]})
+        );
+    }
+
+    #[test]
+    fn a_message_without_images_keeps_its_plain_text_form() {
+        let plain = Message::text(Role::User, "hi");
+        assert_eq!(
+            encoded(Protocol::OpenAi, plain.clone())["messages"][0],
+            json!({"role": "user", "content": "hi"})
+        );
+        assert!(
+            encoded(Protocol::Anthropic { oauth: false }, plain)["messages"][0]["content"][1]
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn an_image_that_was_not_loaded_is_an_error_not_a_dropped_picture() {
+        let mut image = picture();
+        image.data = None;
+        let message = Message::text(Role::User, "x").with_images(vec![image]);
+        let options = Options {
+            max_output_tokens: 64,
+            json_mode: false,
+            suppress_thinking: false,
+            llama_cpp: false,
+        };
+        assert!(
+            Protocol::OpenAi
+                .encode(&stamp(), &[message], &[], &options)
+                .is_err()
+        );
     }
 
     async fn decode(protocol: Protocol, body: &[u8]) -> std::result::Result<Reply, Failure> {
