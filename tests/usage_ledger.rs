@@ -1,8 +1,8 @@
-//! The session cost ledger: every model call is billed at the price of the
-//! model that answered.
+//! The session usage ledger: every model call is recorded under the model that
+//! answered.
 use builder::agent::{Agent, ApprovalMode};
 use builder_core::{
-    config::{ModelPricing, ModelSettings, Profile, SessionRuntimeConfig},
+    config::{Profile, SessionRuntimeConfig},
     protocol::{Message, Role, Usage},
     store::Store,
 };
@@ -12,13 +12,13 @@ use serde_json::Value;
 use std::{collections::VecDeque, sync::Mutex};
 
 /// Answers from a script, reporting `usage` with each answer.
-struct Priced {
+struct Scripted {
     replies: Mutex<VecDeque<Message>>,
     usage: Usage,
     requests: Mutex<usize>,
 }
 
-impl Priced {
+impl Scripted {
     fn new(replies: &[&str], usage: Usage) -> Self {
         Self {
             replies: Mutex::new(
@@ -33,7 +33,7 @@ impl Priced {
     }
 }
 
-impl Provider for Priced {
+impl Provider for Scripted {
     async fn complete_with_runtime(
         &self,
         _: &SessionRuntimeConfig,
@@ -68,7 +68,7 @@ impl Provider for Priced {
     }
 }
 
-fn million_in_million_out() -> Usage {
+fn a_million_each_way() -> Usage {
     Usage {
         prompt_tokens: Some(1_000_000),
         completion_tokens: Some(1_000_000),
@@ -76,24 +76,13 @@ fn million_in_million_out() -> Usage {
     }
 }
 
-fn priced_profile() -> Profile {
-    Profile {
-        pricing: Some(ModelPricing {
-            input_per_million: 1.0,
-            output_per_million: 2.0,
-            ..ModelPricing::default()
-        }),
-        ..Profile::default()
-    }
-}
-
 struct Fixture {
     _dir: tempfile::TempDir,
     store: Store,
-    agent: Agent<Priced>,
+    agent: Agent<Scripted>,
 }
 
-fn fixture(profile: Profile, provider: Priced) -> Fixture {
+fn fixture(profile: Profile, provider: Scripted) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store.create("t", "p", dir.path(), "system").unwrap();
@@ -122,62 +111,38 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn a_round_is_billed_at_the_price_of_the_model_that_answered() {
-    let mut f = fixture(
-        priced_profile(),
-        Priced::new(&["done"], million_in_million_out()),
-    );
-    f.run().await.unwrap();
-    let costs = f.store.session_costs(&f.agent.session).unwrap();
-    assert_eq!(costs.len(), 1);
-    assert_eq!(costs[0].model, Profile::default().model);
-    assert!((costs[0].usd - 3.0).abs() < 1e-9, "{costs:?}");
-}
-
-#[tokio::test]
-async fn a_per_model_price_overrides_the_profiles() {
-    let mut profile = priced_profile();
-    let model = profile.model.clone();
-    profile.models.insert(
-        model,
-        ModelSettings {
-            pricing: Some(ModelPricing {
-                input_per_million: 10.0,
-                output_per_million: 20.0,
-                ..ModelPricing::default()
-            }),
-            ..ModelSettings::default()
-        },
-    );
-    let mut f = fixture(profile, Priced::new(&["done"], million_in_million_out()));
-    f.run().await.unwrap();
-    assert!((f.store.session_spend(&f.agent.session).unwrap() - 30.0).abs() < 1e-9);
-}
-
-#[tokio::test]
-async fn a_model_with_no_price_is_counted_as_unpriced() {
+async fn a_round_is_recorded_under_the_model_that_answered() {
     let mut f = fixture(
         Profile::default(),
-        Priced::new(&["done"], million_in_million_out()),
+        Scripted::new(&["done"], a_million_each_way()),
     );
     f.run().await.unwrap();
-    let costs = f.store.session_costs(&f.agent.session).unwrap();
+    let usage = f.store.session_usage(&f.agent.session).unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].model, Profile::default().model);
     assert_eq!(
-        (costs[0].calls, costs[0].unpriced_calls, costs[0].usd),
-        (1, 1, 0.0)
+        (
+            usage[0].calls,
+            usage[0].prompt_tokens,
+            usage[0].output_tokens
+        ),
+        (1, 1_000_000, 1_000_000),
+        "{usage:?}"
     );
 }
 
 #[tokio::test]
-async fn compaction_bills_its_memory_handoff_and_its_summary() {
-    let mut profile = priced_profile();
-    profile.context_tokens = 16384;
-    profile.max_output_tokens = 2048;
+async fn compaction_records_its_memory_handoff_and_its_summary() {
+    let profile = Profile {
+        context_tokens: 16384,
+        max_output_tokens: 2048,
+        ..Profile::default()
+    };
     let mut f = fixture(
         profile,
-        Priced::new(
+        Scripted::new(
             &[r#"{"add":[],"retire":[]}"#, "handoff", "handoff", "handoff"],
-            million_in_million_out(),
+            a_million_each_way(),
         ),
     );
     for turn in 0..16 {
@@ -195,22 +160,31 @@ async fn compaction_bills_its_memory_handoff_and_its_summary() {
             .unwrap();
     }
     assert!(f.agent.compact(&mut f.store, &mut |_| {}).await.unwrap());
-    assert!(f.store.session_spend(&f.agent.session).unwrap() >= 6.0);
+    let calls: u64 = f
+        .store
+        .session_usage(&f.agent.session)
+        .unwrap()
+        .iter()
+        .map(|u| u.calls)
+        .sum();
+    assert!(calls >= 2, "the handoff and the summary: {calls}");
 }
 
 #[tokio::test]
-async fn compaction_runs_on_the_utility_target_and_is_billed_at_its_price() {
-    let mut f = fixture(priced_profile(), Priced::new(&[], million_in_million_out()));
-    let mut small = priced_profile();
-    small.model = "small-model".into();
-    small.context_tokens = 16384;
-    small.max_output_tokens = 2048;
+async fn compaction_runs_on_the_utility_target_and_is_recorded_under_its_model() {
+    let mut f = fixture(Profile::default(), Scripted::new(&[], a_million_each_way()));
+    let small = Profile {
+        model: "small-model".into(),
+        context_tokens: 16384,
+        max_output_tokens: 2048,
+        ..Profile::default()
+    };
     f.agent.profile.context_tokens = 16384;
     f.agent.profile.max_output_tokens = 2048;
     f.agent.utility = Some(Box::new(Agent::new(
-        Priced::new(
+        Scripted::new(
             &[r#"{"add":[],"retire":[]}"#, "handoff", "handoff", "handoff"],
-            million_in_million_out(),
+            a_million_each_way(),
         ),
         small,
         f.agent.workspace.clone(),
@@ -238,7 +212,7 @@ async fn compaction_runs_on_the_utility_target_and_is_billed_at_its_price() {
         0,
         "the session's own model was not asked"
     );
-    let costs = f.store.session_costs(&f.agent.session).unwrap();
-    assert_eq!(costs.len(), 1);
-    assert_eq!(costs[0].model, "small-model");
+    let usage = f.store.session_usage(&f.agent.session).unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].model, "small-model");
 }

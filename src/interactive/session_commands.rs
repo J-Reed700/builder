@@ -1717,7 +1717,6 @@ mod tests {
             "local".into(),
             Profile {
                 model: "local-model".into(),
-                pricing: Some(Default::default()),
                 ..Profile::default()
             },
         );
@@ -1726,7 +1725,6 @@ mod tests {
             Profile {
                 base_url: CLOUD_URL.into(),
                 model: "cloud-model".into(),
-                pricing: Some(Default::default()),
                 ..Profile::default()
             },
         );

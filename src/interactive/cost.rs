@@ -1,16 +1,16 @@
-//! `/cost`: what the session has spent, from the store's cost ledger.
+//! `/cost`: what the session has used of each model, from the store's ledger.
 use anyhow::Result;
 use builder::{agent::Agent, ui};
-use builder_core::store::{ModelCost, Store};
+use builder_core::store::{ModelUsage, Store};
 use builder_provider::Endpoint;
 
 pub(super) fn print_cost_panel(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
-    let costs = store.session_costs(&agent.session)?;
-    let rows = cost_rows(&costs);
+    let usage = store.session_usage(&agent.session)?;
+    let rows = usage_rows(&usage);
     println!(
         "\n{}",
         ui::panel::render(
-            "Cost",
+            "Usage",
             &format!(
                 "session {}",
                 agent.session.chars().take(8).collect::<String>()
@@ -22,33 +22,42 @@ pub(super) fn print_cost_panel(agent: &Agent<Endpoint>, store: &Store) -> Result
     Ok(())
 }
 
-fn cost_rows(costs: &[ModelCost]) -> Vec<ui::panel::Row> {
-    let spent: f64 = costs.iter().map(|cost| cost.usd).sum();
-    let mut rows = vec![ui::panel::section("Spent")];
-    rows.push(ui::panel::field("Total", format!("${spent:.4}")));
-    if costs.is_empty() {
-        rows.push(ui::panel::note("No model calls billed yet."));
-        return rows;
+/// `calls · prompt (cached) · output tokens` for one line of the panel.
+fn describe(calls: u64, prompt: u64, cached: u64, output: u64) -> String {
+    format!(
+        "{calls} calls · {} prompt ({} cached) · {} output tokens",
+        ui::panel::count(prompt as usize),
+        ui::panel::count(cached as usize),
+        ui::panel::count(output as usize),
+    )
+}
+
+fn usage_rows(usage: &[ModelUsage]) -> Vec<ui::panel::Row> {
+    if usage.is_empty() {
+        return vec![ui::panel::note("No model calls recorded yet.")];
     }
-    rows.push(ui::panel::section("By model"));
-    for cost in costs {
-        let unpriced = if cost.unpriced_calls > 0 {
-            format!(
-                "; {} of {} calls had no pricing and cost nothing here",
-                cost.unpriced_calls, cost.calls
-            )
-        } else {
-            String::new()
-        };
+    let total = |count: fn(&ModelUsage) -> u64| usage.iter().map(count).sum::<u64>();
+    let mut rows = vec![
+        ui::panel::section("Total"),
+        ui::panel::field(
+            "All models",
+            describe(
+                total(|u| u.calls),
+                total(|u| u.prompt_tokens),
+                total(|u| u.cached_tokens),
+                total(|u| u.output_tokens),
+            ),
+        ),
+        ui::panel::section("By model"),
+    ];
+    for model in usage {
         rows.push(ui::panel::field(
-            ui::safe(&cost.model),
-            format!(
-                "${:.4} · {} calls · {} prompt ({} cached) · {} output tokens{unpriced}",
-                cost.usd,
-                cost.calls,
-                ui::panel::count(cost.prompt_tokens as usize),
-                ui::panel::count(cost.cached_tokens as usize),
-                ui::panel::count(cost.output_tokens as usize),
+            ui::safe(&model.model),
+            describe(
+                model.calls,
+                model.prompt_tokens,
+                model.cached_tokens,
+                model.output_tokens,
             ),
         ));
     }
@@ -59,33 +68,41 @@ fn cost_rows(costs: &[ModelCost]) -> Vec<ui::panel::Row> {
 mod tests {
     use super::*;
 
-    fn cost(model: &str, calls: u64, unpriced: u64, usd: f64) -> ModelCost {
-        ModelCost {
+    fn usage(model: &str, calls: u64) -> ModelUsage {
+        ModelUsage {
             model: model.into(),
             calls,
-            unpriced_calls: unpriced,
             prompt_tokens: 1000,
             cached_tokens: 100,
             output_tokens: 50,
-            usd,
         }
     }
 
     fn text(rows: &[ui::panel::Row]) -> String {
-        ui::panel::render("Cost", "", rows, 120)
+        ui::panel::render("Usage", "", rows, 120)
     }
 
     #[test]
-    fn the_panel_totals_the_models() {
-        let rows = cost_rows(&[cost("a", 2, 0, 0.5), cost("b", 1, 1, 0.25)]);
-        let out = text(&rows);
-        assert!(out.contains("$0.7500"), "{out}");
-        assert!(out.contains("1 of 1 calls had no pricing"), "{out}");
+    fn the_panel_shows_tokens_per_model_and_no_dollars() {
+        let out = text(&usage_rows(&[usage("a", 2), usage("b", 1)]));
+        assert!(out.contains("By model"), "{out}");
+        assert!(
+            out.contains("2 calls") && out.contains("1 calls"),
+            "each model's calls: {out}"
+        );
+        assert!(
+            out.contains("1,000 prompt (100 cached)") || out.contains("1000 prompt (100 cached)"),
+            "{out}"
+        );
+        assert!(out.contains("50 output tokens"), "{out}");
+        // The total adds the models up.
+        assert!(out.contains("3 calls"), "{out}");
+        assert!(!out.contains('$'), "no dollar figure: {out}");
     }
 
     #[test]
     fn an_empty_ledger_says_so() {
-        let out = text(&cost_rows(&[]));
+        let out = text(&usage_rows(&[]));
         assert!(out.contains("No model calls"), "{out}");
     }
 }

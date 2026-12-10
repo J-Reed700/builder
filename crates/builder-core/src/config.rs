@@ -14,7 +14,7 @@ pub use layers::{
     Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
     Source, Stack, Switched, TypedFlags, dropped_flags_notice, load_project,
 };
-pub use model_settings::{ModelPricing, ModelSettings};
+pub use model_settings::ModelSettings;
 pub use overrides::{
     DisplayedKeys, OverrideAction, ProfileOverrides, ROUTING_KEYS, ROUTING_ROLES,
     describe_override, describe_profile_setting, displayed_keys, supported_keys,
@@ -72,9 +72,6 @@ pub struct Profile {
     /// whenever that model is selected. See [`Profile::effective_for_model`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelSettings>,
-    /// What this profile's model costs, per million tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ModelPricing>,
     /// How much hidden reasoning the model may spend. `None` leaves the
     /// model's own default; each API translates a level its own way. See
     /// [`ReasoningEffort`].
@@ -122,7 +119,6 @@ impl Default for Profile {
             completion: CompletionOptions::default(),
             extra_body: BTreeMap::new(),
             models: BTreeMap::new(),
-            pricing: None,
             reasoning_effort: None,
             transport: TransportOptions::default(),
             stream: true,
@@ -1900,7 +1896,6 @@ allow_shell_prefixes = ["cargo test"]
             "favorites",
             "fallback",
             "models",
-            "pricing",
             "permissions",
             "sandbox",
         ] {

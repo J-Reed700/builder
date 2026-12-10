@@ -1,12 +1,12 @@
-//! Billing every model call to the session's cost ledger.
+//! Recording every model call's token usage in the session's ledger.
 //!
-//! A call is billed from the `Event::Usage` the provider reported for each of
-//! its responses, at the price of the model that answered, so a response that
-//! was then rejected or cut off still counts: the provider charged for it.
-//! One [`Tally`] collects a call's reports; [`charge`] writes them down. Every
-//! call that spends the user's money goes through these two: a run's rounds,
-//! a subagent's rounds and report, compaction, user-memory handoffs, memory
-//! extraction and research analysis.
+//! A call is recorded from the `Event::Usage` the provider reported for each
+//! of its responses, under the model that answered, so a response that was
+//! then rejected or cut off still counts: the provider processed it. One
+//! [`Tally`] collects a call's reports; [`record_usage`] writes them down.
+//! Every model call goes through these two: a run's rounds, a subagent's
+//! rounds and report, compaction, user-memory handoffs, memory extraction and
+//! research analysis.
 use anyhow::Result;
 use builder_core::protocol::Message;
 use builder_core::{config::Profile, protocol::Usage, store::Store};
@@ -14,7 +14,7 @@ use builder_provider::{Event, Provider};
 use serde_json::Value;
 use std::cell::RefCell;
 
-/// The usage reports of one model call, to bill once the call is over.
+/// The usage reports of one model call, to record once the call is over.
 #[derive(Default)]
 pub struct Tally(Vec<Usage>);
 
@@ -31,7 +31,7 @@ impl Tally {
 
 /// A provider that notes the usage of every call made through it, for work
 /// that takes a provider and cannot carry a [`Tally`] itself (research
-/// analysis). Take the tally back with [`Metered::into_tally`] to bill it.
+/// analysis). Take the tally back with [`Metered::into_tally`] to record it.
 pub struct Metered<'a, P> {
     inner: &'a P,
     tally: RefCell<Tally>,
@@ -81,14 +81,16 @@ impl<P: Provider> Provider for Metered<'_, P> {
     }
 }
 
-/// Bill what `tally` collected to `session`'s ledger, at the price of the
-/// model `profile` runs. A model with no known price adds its tokens and no
-/// cost, which the ledger records as unpriced.
-pub fn charge(store: &mut Store, session: &str, profile: &Profile, tally: Tally) -> Result<()> {
-    let pricing = profile.effective_for_model(&profile.model).pricing;
+/// Record what `tally` collected in `session`'s ledger, under the model
+/// `profile` runs.
+pub fn record_usage(
+    store: &mut Store,
+    session: &str,
+    profile: &Profile,
+    tally: Tally,
+) -> Result<()> {
     for usage in tally.0 {
-        let usd = pricing.as_ref().map(|pricing| pricing.cost_of(&usage));
-        store.record_cost(session, &profile.model, &usage, usd)?;
+        store.record_usage(session, &profile.model, &usage)?;
     }
     Ok(())
 }
@@ -128,7 +130,7 @@ mod tests {
         assert_eq!(
             metered.into_tally().0.len(),
             2,
-            "empty reports are not billed"
+            "empty reports are not recorded"
         );
     }
 }

@@ -368,7 +368,7 @@ allow_network = false                # only false
 
 What a project may do is choosing among your own profiles (every profile it names must exist in your config), setting `[pipeline]` values, adding text to the system prompt with `system_prompt` (up to 16 KiB; a session keeps the prompt it started with, so a change applies to sessions started afterwards, not to resumed ones, and subagents do not receive it), and tightening: `[permissions]` adds `deny_*` and `ask_*` entries (each entry is checked as yours are: an entry that can never match, such as a blank one, a wildcard or one with a line break, is an error naming the file) and `allow_*` lists keep only the entries your own list also has, `[sandbox]` can switch the sandbox on and the network off. A project alias may not redefine one of yours. When more than one file sets the same thing, the later file wins, except that lists accumulate. A project file that is invalid (a forbidden key after a `git pull`, say) stops every command in that workspace; `builder doctor` and `builder models` still run, without the project's settings, and report the file's error (`doctor` then exits nonzero, as it does for any problem it prints; a start-up error that is not the project's, such as an unknown `--profile`, is reported as itself).
 
-Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `pricing`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `image_retention_days`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
+Anything else is an error that names the key and the file, never the file's text: `base_url`, `api`, `api_key`, `api_key_env`, `headers`, `env_headers`, `transport`, `extra_body`, `model`, `reasoning_effort`, `completion`, `fallback`, `[models]`, `[profiles]`, `trusted_workspaces`, `image_retention_days`, `memory`, and a `[sandbox]` value that would loosen what you set: `enabled = false` and `allow_network = true` are refused rather than ignored.
 
 ### Aliases, favorites and per-model settings
 
@@ -386,14 +386,11 @@ max_output_tokens = 8192
 stream = false
 [profiles.local.models."qwen3".completion]
 temperature = 0.3
-[profiles.local.models."qwen3".pricing]
-input_per_million = 0.4
-output_per_million = 1.6
 ```
 
 Aliases and favorites name `profile/model` (the first `/` separates them, so `openrouter/meta-llama/llama-3` keeps its model id whole); a profile that does not exist, an alias loop and a chain over four aliases are errors in `config validate`. They are not server model aliases: a llama-gate's own aliases are resolved by the server. Aliases resolve when you type `--model` or `/model`, and favorites are listed first in the model picker (see [Choosing a model](#choosing-a-model)). `--model`, `--pick-model`, `/model` and the picker all read the same set: your aliases and favorites plus a trusted project's. A project alias may not redefine one of yours; between project files the later file wins, like every other setting. An alias may share a profile's name (the alias is read as the whole text, a profile only before a `/`), but not `reset` or `save`, the `/model` words, which the command would always take: `config validate` reports such an alias in yours. A project alias with one of those names, or with a `/` in its name (it would answer typed `PROFILE/MODEL` text), is skipped with a notice naming it, and the rest of the project's settings still apply. A profile may have any name, including those. `--model` and `--pick-model` cannot be combined, since both choose the model.
 
-A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `reasoning_effort`, `stream`, `tools`, `completion`, `extra_body` and `pricing`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets and `routing.small`, described next.
+A per-model entry may set `context_tokens`, `max_output_tokens`, `reasoning_history`, `reasoning_effort`, `stream`, `tools`, `completion` and `extra_body`; what it leaves out keeps the profile's value. Its window and output budget must fit together once laid over the profile. A profile can also name `fallback` targets and `routing.small`, described next.
 
 ### Fallback targets
 
@@ -431,19 +428,9 @@ Every change is the same override `/set routing.*` makes, so there is one write 
 
 `routing.small` names the profile and model that answer utility calls: compaction (including its user-memory handoff) and background memory extraction. It is not a routing phase: the session never moves to it, and what it spends is billed at its own price. It is resolved against your profiles like every other target, and a target that does not exist or cannot chat is an error when a session starts, never a silent fall back to the model in use. `memory.extraction_profile`, when set, still decides memory extraction. A `/profile` switch re-reads `routing.small` from the profile it switches to. Session titles are not model-generated, so they do not use it.
 
-### Pricing
+### Usage per model: `/cost`
 
-```toml
-[profiles.claude]
-[profiles.claude.pricing]         # USD per million tokens
-input_per_million = 3.0
-output_per_million = 15.0
-cache_read_per_million = 0.3      # optional; cached prompt tokens cost the input price without it
-```
-
-`pricing` may sit on the profile or, for one model, under `[profiles.NAME.models."ID".pricing]`. Every model call the session makes is added to its cost ledger, which is stored with the session: the main loop's rounds (including a round that was rejected or cut off, since the provider billed it), subagents, compaction and its memory handoff, memory extraction and research analysis. A call costs what the server reported (prompt, cached and cache-written, and output tokens) at the price of the model that answered; a model with no price adds its tokens and no cost, and `/cost` says so.
-
-`/cost` shows the total and, for each model, the calls, tokens and cost.
+`/cost` shows what the session has used of each model: the calls and the prompt, cached and output tokens, in total and per model. Every model call the session makes is added to this ledger, which is stored with the session: the main loop's rounds (including a round that was rejected or cut off, since the server processed it), subagents, compaction and its memory handoff, memory extraction and research analysis. A call adds what the server reported. Resuming a session continues from what it already used. Builder shows no prices and does not limit what a session uses.
 
 ### Choosing a model
 
