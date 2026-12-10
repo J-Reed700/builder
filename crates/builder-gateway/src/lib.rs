@@ -14,10 +14,13 @@ use axum::{
     routing::{any, get, post},
 };
 use builder_remote_protocol::{GatewayMessage, MAX_REQUEST_BODY};
-use connection::connect_host;
+use connection::{HOST_LIMITS, HostLimits, connect_host};
 use pairing::{create_invitation, gateway_status};
 use proxy::proxy;
-use security::{health, security_headers, validate_origin};
+use security::{
+    DEFAULT_PROXY_SECRET_HEADER, IpNet, health, security_headers, validate_origin,
+    validate_proxy_secret,
+};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -35,6 +38,13 @@ const MAX_PENDING_REQUESTS: usize = 32;
 pub struct GatewayOptions {
     pub origin: String,
     pub identity_header: Option<String>,
+    /// Optional shared secret required on every browser API request in
+    /// `proxy_secret_header` (defaults to `X-Builder-Proxy-Secret`).
+    pub proxy_secret: Option<String>,
+    /// Optional HTTP header name carrying `proxy_secret`.
+    pub proxy_secret_header: Option<String>,
+    /// Optional trusted reverse-proxy IPs, CIDRs, or `"loopback"`.
+    pub trusted_proxies: Vec<String>,
     pub data: PathBuf,
 }
 
@@ -46,11 +56,15 @@ pub struct Gateway {
 struct Shared {
     origin: String,
     identity_header: Option<HeaderName>,
+    proxy_secret: Option<String>,
+    proxy_secret_header: HeaderName,
+    trusted_proxies: Vec<IpNet>,
     device_path: PathBuf,
     device: Mutex<Option<DeviceRecord>>,
     invitations: Mutex<HashMap<String, Invitation>>,
     connection: Mutex<Option<Connection>>,
     pending: Mutex<HashMap<String, PendingRequest>>,
+    host_limits: HostLimits,
 }
 
 struct Invitation {
@@ -91,6 +105,17 @@ impl Gateway {
             .map(str::parse)
             .transpose()
             .context("BUILDER_GATEWAY_AUTH_HEADER is not a valid HTTP header name")?;
+        if let Some(secret) = options.proxy_secret.as_deref() {
+            validate_proxy_secret(secret)?;
+        }
+        let proxy_secret_header: HeaderName = options
+            .proxy_secret_header
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_PROXY_SECRET_HEADER)
+            .parse()
+            .context("BUILDER_GATEWAY_PROXY_SECRET_HEADER is not a valid HTTP header name")?;
+        let trusted_proxies = IpNet::parse_entries(&options.trusted_proxies)?;
         create_private_directory(&options.data)?;
         let device_path = options.data.join("device.json");
         let device = load_device(&device_path)?;
@@ -98,13 +123,30 @@ impl Gateway {
             shared: Arc::new(Shared {
                 origin: options.origin,
                 identity_header,
+                proxy_secret: options.proxy_secret,
+                proxy_secret_header,
+                trusted_proxies,
                 device_path,
                 device: Mutex::new(device),
                 invitations: Mutex::new(HashMap::new()),
                 connection: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
+                host_limits: HOST_LIMITS,
             }),
         })
+    }
+
+    /// Returns a startup warning when header-based proxy identity is enabled
+    /// without a shared proxy secret or trusted-proxy IP/CIDR allowlist.
+    pub fn security_warning(&self) -> Option<String> {
+        let header = self.shared.identity_header.as_ref()?;
+        if self.shared.proxy_secret.is_none() && self.shared.trusted_proxies.is_empty() {
+            Some(format!(
+                "WARNING: header-based authentication ({header}) is enabled without BUILDER_GATEWAY_PROXY_SECRET or BUILDER_GATEWAY_TRUSTED_PROXIES. Any peer that can reach this port (including other containers on a shared Docker proxy network) can spoof {header}. Configure BUILDER_GATEWAY_PROXY_SECRET and/or BUILDER_GATEWAY_TRUSTED_PROXIES."
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn router(&self) -> Router {

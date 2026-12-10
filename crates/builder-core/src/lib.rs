@@ -1,7 +1,10 @@
 //! Durable domain state. No terminal UI or model transport lives here.
+pub mod atomic_file;
 pub mod code_index;
 pub mod config;
 pub mod execution;
+mod lockfile;
+pub mod markers;
 pub mod protocol;
 pub mod schedule;
 pub mod store;

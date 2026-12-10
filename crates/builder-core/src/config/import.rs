@@ -94,6 +94,8 @@ fn finish(
     Ok(Imported {
         config: Config {
             memory: Default::default(),
+            permissions: Default::default(),
+            trusted_workspaces: Default::default(),
             default_profile,
             profiles,
         },

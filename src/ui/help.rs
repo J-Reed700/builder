@@ -17,8 +17,12 @@ pub fn help(width: usize) -> String {
         panel::field("/retry", "Continue an unfinished turn"),
         panel::field("/cancel", "End pending work and keep the completed context"),
         panel::field(
-            "/rewind",
-            "Archive the last turn and edit its message; workspace files stay changed",
+            "/undo [N]",
+            "Undo the last N turn(s) (default 1) and restore tracked workspace files",
+        ),
+        panel::field(
+            "/rewind [--keep-files]",
+            "Archive the last turn, edit its message, and restore files (--keep-files skips restore)",
         ),
         panel::field(
             "/clear",
@@ -36,6 +40,18 @@ pub fn help(width: usize) -> String {
             "Pipeline features and budgets for this profile",
         ),
         panel::field("/model", "Switch model or inspect available server models"),
+        panel::field(
+            "/profile",
+            "List available profiles or switch active profile mid-session",
+        ),
+        panel::field(
+            "/plan",
+            "Toggle plan mode (/plan on|off|execute); blocks writes & shell while planning",
+        ),
+        panel::field(
+            "/escalate",
+            "Switch to the configured reviewer profile (the local model stays loaded)",
+        ),
         panel::field(
             "/set",
             "Temporarily override profile, sampling, or pipeline settings",

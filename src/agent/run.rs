@@ -7,17 +7,24 @@ use super::progress::{
     Focus, FocusStage, Nudge, ReadLog, edit_focus, planning_reminder, progress_guidance,
     progress_nudge, todo_continuation, todo_packet,
 };
+use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::{
-    Agent, AgentEvent, ApprovalMode, estimate_history_tokens, pending, request::RequestContext,
-    subagent_slots,
+    Agent, AgentEvent, ApprovalMode, CONTEXT_HEADROOM, RunOptions, allowance::OutputAllowance,
+    pending, request::RequestContext, subagent_slots,
 };
+use crate::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_core::{
+    config::{Profile, SessionRuntimeConfig, ToolChoice},
     protocol::{Message, Role, ToolCall},
-    store::{AttemptOutcome, Store},
+    research::Phase,
+    store::{AttemptOutcome, Store, ToolOutcome},
+    todo::List as TodoList,
 };
 use builder_provider::{Event, OutputLimit, Provider};
 use builder_tools::Action;
+use serde_json::Value;
+use std::collections::HashMap;
 
 /// How a run ends at an explicit round cap or, for a reporting run, a full
 /// context.
@@ -33,6 +40,163 @@ pub(super) enum BudgetEnd {
     Report,
 }
 
+/// How a run reaches its agent. Only a routed run may switch the agent's
+/// profile between rounds, and it always holds the router that decides to, so
+/// a decision cannot be made that nothing is able to carry out.
+enum Access<'a, P> {
+    Fixed(&'a Agent<P>),
+    Routed {
+        agent: &'a mut Agent<P>,
+        router: &'a mut MacroPhaseRouter,
+    },
+}
+
+impl<P> Access<'_, P> {
+    fn agent(&self) -> &Agent<P> {
+        match self {
+            Self::Fixed(agent) => agent,
+            Self::Routed { agent, .. } => agent,
+        }
+    }
+
+    /// The journal length the no-progress budget counts from: the router's
+    /// record of where a stall escalation handed over, so that an interrupted
+    /// run on the reviewer, retried, does not hand it the stall again.
+    fn stall_handoff(&self) -> usize {
+        match self {
+            Self::Fixed(_) => 0,
+            Self::Routed { router, .. } => router.stall_handoff(),
+        }
+    }
+}
+
+/// What the analysis of a round advances. A round that is analyzed again
+/// (after an output-limit retry or a rejected response) starts from the
+/// counters it first started from, so each completed round counts once.
+#[derive(Default, Clone, Copy)]
+struct Counters {
+    exploration_rounds: usize,
+    /// Consecutive rounds that issued progress-stall guidance. Unlike
+    /// `exploration_rounds`, which is set to its cap when a hard stop is
+    /// reached, this counts rounds and is what routing reads.
+    stall_recoveries: usize,
+    failure_recoveries: usize,
+    nudged: usize,
+    focused: Option<FocusStage>,
+}
+
+#[derive(Default)]
+struct LoopState {
+    counters: Counters,
+    /// The counters at the start of the round being analyzed, keyed by the
+    /// length of the journal that round was analyzed against.
+    round: Option<(usize, Counters)>,
+    verification_recoveries: usize,
+    conclusion_rejections: usize,
+}
+
+/// What a run derives from the agent's profile and keeps for its rounds.
+/// Rebuilt when a route transition changes the profile.
+struct RunSetup {
+    runtime: SessionRuntimeConfig,
+    /// Tool JSON schemas, built once per setup and never filtered or mutated
+    /// within it. Filtering them on phase_routing, plan_mode,
+    /// restrict_discovery, edit_focus, or force_conclusion would invalidate
+    /// Strata/llama.cpp and Anthropic KV prefix caches; all constraints are
+    /// enforced via trailing runtime context and runtime call guards. Only a
+    /// change of profile, which changes the model and so the cache, rebuilds
+    /// them. A forced conclusion also sets `tool_choice` to none on that
+    /// request, which keeps the definitions in the prompt; Anthropic counts a
+    /// change of `tool_choice` against its cached message content, so that
+    /// one request pays for it, and the next round's `auto` pays again.
+    definitions: Vec<Value>,
+    parallel_notice: Option<Message>,
+}
+
+impl RunSetup {
+    async fn build<P: Provider>(agent: &Agent<P>) -> Self {
+        let capacity = if agent.profile.tools && agent.profile.pipeline.subagents {
+            agent.provider.parallel_capacity().await
+        } else {
+            None
+        };
+        let mut definitions = build_static_tool_definitions(&agent.profile, agent.memory.is_some());
+        if agent.profile.tools
+            && let Some(extensions) = &agent.extensions
+        {
+            definitions.extend(extensions.all_extension_tool_definitions().await);
+        }
+        Self {
+            runtime: SessionRuntimeConfig::from_profile(&agent.profile),
+            definitions,
+            parallel_notice: build_parallel_notice(&agent.profile, capacity),
+        }
+    }
+}
+
+/// The durable facts about a round that both routing and the round's guidance
+/// read, computed once.
+struct RoundFacts<'a> {
+    messages: &'a [Message],
+    history: &'a [Message],
+    outcomes: &'a HashMap<String, ToolOutcome>,
+    phase: Phase,
+    todos: Option<TodoList>,
+    /// Where the no-progress budget starts counting (see
+    /// [`Access::stall_handoff`]): a reviewer inherits the evidence, not the
+    /// stall that brought it in.
+    stall_handoff: usize,
+}
+
+impl<'a> RoundFacts<'a> {
+    fn new<P>(
+        agent: &Agent<P>,
+        messages: &'a [Message],
+        history: &'a [Message],
+        outcomes: &'a HashMap<String, ToolOutcome>,
+        stall_handoff: usize,
+    ) -> Self {
+        Self {
+            messages,
+            history,
+            outcomes,
+            stall_handoff,
+            phase: tool_phase(history, outcomes),
+            todos: (agent.profile.tools && agent.profile.pipeline.todos)
+                .then(|| TodoList::latest(history, outcomes))
+                .flatten()
+                .filter(|list| !list.is_finished()),
+        }
+    }
+
+    fn signal(&self, state: &LoopState) -> RoundSignal {
+        RoundSignal {
+            tool_phase: self.phase.clone(),
+            has_todo_list: self.todos.is_some(),
+            stall_recoveries: state.counters.stall_recoveries,
+            failure_recoveries: state.counters.failure_recoveries,
+        }
+    }
+}
+
+struct RoundPlan {
+    no_progress_calls: usize,
+    max_no_progress_calls: usize,
+    focus_meta: Option<FocusMeta>,
+    force_conclusion: bool,
+    restrict_discovery: bool,
+    guidance: Option<Message>,
+    continuation: Option<Message>,
+    todo_packet: Option<Message>,
+}
+
+struct FocusMeta {
+    stage: FocusStage,
+    step: (usize, usize),
+    item: String,
+    edit_failed: bool,
+}
+
 impl<P: Provider> Agent<P> {
     pub async fn run(
         &self,
@@ -40,7 +204,44 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
     ) -> Result<()> {
-        self.run_until(store, emit, approve, BudgetEnd::Pause).await
+        let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
+        self.run_until(store, emit, approve, BudgetEnd::Pause, &mut allowance)
+            .await
+    }
+
+    /// Run with swap-minimizing [`MacroPhaseRouter`] orchestration. Plan mode
+    /// is the router's: it has one source, which `/plan` changes.
+    pub async fn run_with_options(
+        &mut self,
+        store: &mut Store,
+        emit: &mut dyn FnMut(AgentEvent),
+        approve: &mut dyn FnMut(&Action) -> bool,
+        options: RunOptions<'_>,
+    ) -> Result<()> {
+        let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
+        let (access, plan_mode) = match options.router {
+            Some(router) => {
+                let plan_mode = router.plan_mode();
+                (
+                    Access::Routed {
+                        agent: self,
+                        router,
+                    },
+                    plan_mode,
+                )
+            }
+            None => (Access::Fixed(self), false),
+        };
+        run_loop(
+            access,
+            store,
+            emit,
+            approve,
+            BudgetEnd::Pause,
+            &mut allowance,
+            plan_mode,
+        )
+        .await
     }
 
     pub(super) async fn run_until(
@@ -49,302 +250,218 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
         budget_end: BudgetEnd,
+        allowance: &mut OutputAllowance,
     ) -> Result<()> {
-        if !pending(&store.messages(&self.session)?) {
+        run_loop(
+            Access::Fixed(self),
+            store,
+            emit,
+            approve,
+            budget_end,
+            allowance,
+            false,
+        )
+        .await
+    }
+}
+
+/// Apply the router's proposal for this round. When it carries a transition,
+/// switch the agent through [`Agent::apply_transition`] and commit the
+/// proposal the moment that succeeded, before anything slow that could be
+/// cancelled between the two. Then announce the switch, rebuild what the run
+/// derived from the old profile, and start the new profile's output
+/// allowance. Returns whether the profile changed.
+async fn route_round<P: Provider>(
+    access: &mut Access<'_, P>,
+    proposal: RouteProposal,
+    setup: &mut RunSetup,
+    allowance: &mut OutputAllowance,
+    emit: &mut dyn FnMut(AgentEvent),
+) -> Result<bool> {
+    let Access::Routed { agent, router } = access else {
+        return Ok(false);
+    };
+    if let Some(notice) = proposal.notice() {
+        emit(AgentEvent::MemoryNotice(notice.to_owned()));
+    }
+    let transition = proposal.transition().cloned();
+    if let Some(transition) = &transition {
+        agent.apply_transition(transition).await?;
+    }
+    router.commit(proposal)?;
+    let Some(transition) = transition else {
+        return Ok(false);
+    };
+    emit(AgentEvent::PhaseRouted {
+        phase: transition.to_phase,
+        profile: transition.to_profile,
+        model: transition.to_model,
+        same_endpoint: transition.same_endpoint,
+        reason: transition.reason,
+    });
+    if let Some(fit) = agent.context_fit().await {
+        emit(AgentEvent::MemoryNotice(fit.notice()));
+    }
+    *setup = RunSetup::build(agent).await;
+    *allowance = OutputAllowance::new(agent.profile.max_output_tokens);
+    Ok(true)
+}
+
+async fn run_loop<P: Provider>(
+    mut access: Access<'_, P>,
+    store: &mut Store,
+    emit: &mut dyn FnMut(AgentEvent),
+    approve: &mut dyn FnMut(&Action) -> bool,
+    budget_end: BudgetEnd,
+    allowance: &mut OutputAllowance,
+    plan_mode: bool,
+) -> Result<()> {
+    if !pending(&store.messages(&access.agent().session)?) {
+        return Ok(());
+    }
+    if let Some(memory) = &access.agent().memory {
+        memory.reset_network();
+    }
+    let mut setup = RunSetup::build(access.agent()).await;
+    let mut state = LoopState::default();
+    let mut reported_warnings = ReportedWarnings::default();
+
+    for round in 0.. {
+        if access.agent().max_rounds.is_some_and(|cap| round >= cap) {
+            break;
+        }
+        access
+            .agent()
+            .recover_tools(store, emit, approve, plan_mode, access.stall_handoff())
+            .await?;
+        let messages = store.messages(&access.agent().session)?;
+        if !pending(&messages) {
             return Ok(());
         }
-        if let Some(memory) = &self.memory {
-            memory.reset_network();
-        }
-        let capacity = if self.profile.tools && self.profile.pipeline.subagents {
-            self.provider.parallel_capacity().await
-        } else {
-            None
+        let history = store.history_messages(&access.agent().session)?;
+        let outcomes = store.tool_outcomes(&access.agent().session)?;
+        let mut facts = RoundFacts::new(
+            access.agent(),
+            &messages,
+            &history,
+            &outcomes,
+            access.stall_handoff(),
+        );
+        // A round analyzed again, after an output-limit retry or a rejected
+        // response, starts from the counters its first analysis started from
+        // and does not repeat the events that analysis announced; otherwise
+        // one stalled round would count as several.
+        let reentered = state.round.is_some_and(|(len, _)| len == history.len());
+        let round_start = match state.round {
+            Some((len, counters)) if len == history.len() => counters,
+            _ => state.counters,
         };
-        let parallel_notice = (self.profile.tools && self.profile.pipeline.subagents).then(|| {
-            let slots = subagent_slots(&self.profile, capacity);
-            let source = capacity.map_or_else(
-                || "The server does not report its parallel capacity".to_owned(),
-                |n| format!("The current model server reports {n} parallel inference slots"),
-            );
-            Message::text(Role::System, format!(
-                "Subagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. The main agent waits while they run, so it does not consume an additional inference slot. Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
-            ))
-        });
-        let mut output_budget = self.profile.max_output_tokens;
-        let mut recovered_output = false;
-        let mut exploration_rounds = 0;
-        let mut verification_recoveries = 0;
-        let mut failure_recoveries = 0;
-        let mut conclusion_rejections = 0;
-        let mut nudged = 0;
-        let mut focused = None;
-        for round in 0.. {
-            if self.max_rounds.is_some_and(|cap| round >= cap) {
-                break;
-            }
-            self.recover_tools(store, emit, approve).await?;
-            if !pending(&store.messages(&self.session)?) {
-                return Ok(());
-            }
-            let messages = store.messages(&self.session)?;
-            if !pending(&messages) {
-                return Ok(());
-            }
-            // Room for the answer and its one larger retry.
-            if budget_end == BudgetEnd::Report
-                && self
-                    .calibration
-                    .tokens(estimate_history_tokens(&messages, &self.profile))
-                    + 2 * output_budget
-                    >= self.profile.context_tokens * usize::from(self.profile.compact_at_percent)
-                        / 100
-            {
-                return Ok(());
-            }
-            // Use original, unrewound history: compaction and process restarts
-            // must not make a long investigation look like a fresh task.
-            let history = store.history_messages(&self.session)?;
-            let outcomes = store.tool_outcomes(&self.session)?;
-            let phase = tool_phase(&history, &outcomes);
-            let no_progress_calls = no_progress_streak(&history, &outcomes);
-            let progress_check_calls = self.profile.pipeline.progress_check_calls;
-            let progress_recovery_rounds = self.profile.pipeline.progress_recovery_rounds;
-            let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
-            let identical_shell_calls = self.profile.pipeline.identical_shell_calls;
-            let tool_guards = tool_guard_state(&history, &outcomes);
-            let repeated = tool_guards
-                .repetitions
-                .values()
-                .filter(|repetition| repetition.count >= identical_shell_calls)
-                .max_by_key(|repetition| repetition.count);
-            let failed_calls = failed_tool_streak(&history, &outcomes);
-            if failed_calls < self.profile.pipeline.failure_check_calls {
-                // A streak that ends (a file change, a new message) closes
-                // its recovery; the next streak is announced afresh.
-                failure_recoveries = 0;
-            }
-            let todos = (self.profile.tools && self.profile.pipeline.todos)
-                .then(|| builder_core::todo::List::latest(&history, &outcomes))
-                .flatten()
-                .filter(|list| !list.is_finished());
-            let reads = ReadLog::new(&history, &outcomes, &messages);
-            let can_edit = self.approval != ApprovalMode::ReadOnly;
-            // A text nudge does not stop a model that keeps reading, so an
-            // unfinished step that has gone long without an edit loses the
-            // tools it is circling with, in two stages.
-            let step = step_focus(&history, &outcomes);
-            let edit_focus_calls = self.profile.pipeline.edit_focus_calls;
-            let focus = todos
-                .as_ref()
-                .filter(|_| can_edit && step.calls >= edit_focus_calls)
-                .and_then(|list| {
-                    let (number, item) = list.current()?;
-                    let stage = if step.calls >= edit_focus_calls.saturating_mul(2) {
-                        FocusStage::Edit
-                    } else {
-                        FocusStage::Read
-                    };
-                    Some(Focus {
-                        stage,
-                        calls: step.calls,
-                        step: (number, list.items.len()),
-                        item: item.content.trim(),
-                        edit_failed: step.edit_failed,
-                        reads: &reads,
-                    })
-                });
-            if let Some(focus) = &focus
-                && Some(focus.stage) > focused
-            {
-                emit(AgentEvent::EditFocus {
-                    calls: focus.calls,
-                    step: focus.step,
-                    reads: focus.stage == FocusStage::Read,
-                });
-            }
-            focused = focus.as_ref().map(|focus| focus.stage);
-            let mut force_conclusion = false;
-            let mut guidance = if no_progress_calls >= max_no_progress_calls {
-                force_conclusion = true;
-                exploration_rounds = progress_recovery_rounds;
-                Some(progress_guidance(
-                    no_progress_calls,
-                    true,
-                    conclusion_rejections > 0,
-                ))
-            } else if failed_calls >= self.profile.pipeline.failure_check_calls
-                && exploration_rounds == 0
-            {
-                if failure_recoveries == 0 {
-                    emit(AgentEvent::ExplorationRecovery {
-                        calls: failed_calls,
-                    });
-                }
-                failure_recoveries += 1;
-                Some(Message::text(
-                    Role::System,
-                    "Runtime tool failure recovery: repeated calls have failed. Read the recorded error and the operation-specific schema before trying again. For a failed exact-text edit, use current source from a targeted read to rebuild a minimal replacement; historical snippets are not current source. Preserve unrelated current values. A successful read does not erase earlier edit failures. Do not repeat identical invalid arguments. For research finish, supply only operation, outcome and explanation; verification_ids belong to review/learn. If no research plan is active, report completed work and actual results directly. A tool error is not successful evidence. If unable to correct the request, report unfinished work and the concrete blocker. Denials and uncertain outcomes remain binding.",
-                ))
-            } else if no_progress_calls >= progress_check_calls {
-                // Tell the user once per multiple of the check, including
-                // after /retry, so a stalling run stays visible.
-                let bucket = no_progress_calls / progress_check_calls;
-                if bucket > nudged && focus.is_none() {
-                    nudged = bucket;
-                    emit(AgentEvent::ProgressNudge {
-                        calls: no_progress_calls,
-                        step: todos
-                            .as_ref()
-                            .and_then(|list| list.current().map(|(n, _)| (n, list.items.len()))),
-                        repeated_reads: reads.repeats(),
-                        planning: todos.is_none()
-                            && self.profile.tools
-                            && self.profile.pipeline.todos
-                            && can_edit,
-                    });
-                }
-                force_conclusion = no_progress_calls >= max_no_progress_calls
-                    || exploration_rounds + 1 >= progress_recovery_rounds;
-                exploration_rounds = exploration_rounds
-                    .saturating_add(1)
-                    .min(progress_recovery_rounds);
-                Some(progress_guidance(
-                    no_progress_calls,
-                    force_conclusion,
-                    conclusion_rejections > 0,
-                ))
-            } else {
-                exploration_rounds = 0;
-                None
-            };
-            if let Some(repeated) = repeated {
-                emit(AgentEvent::RepetitionNotice {
-                    name: repeated.name.clone(),
-                    count: repeated.count,
-                    limit: identical_shell_calls,
-                });
-                let warning = format!(
-                    "Runtime repetition check: the identical {} request already completed {} times since the latest user instruction or successful file edit. Do not request it again. Use its recorded result, choose a materially different action, or answer the user. A further identical request will not be run.",
-                    repeated.name, repeated.count
-                );
-                guidance = Some(match guidance {
-                    Some(mut message) => {
-                        let content = message.content.get_or_insert_with(String::new);
-                        content.push_str("\n\n");
-                        content.push_str(&warning);
-                        message
+        state.round = Some((history.len(), round_start));
+        state.counters = round_start;
+        let mut quiet = |_: AgentEvent| {};
+        let announce: &mut dyn FnMut(AgentEvent) = if reentered { &mut quiet } else { &mut *emit };
+        let mut round_plan = analyze_round(access.agent(), &facts, plan_mode, &mut state, announce);
+
+        // Evaluate swap-minimizing macro-phase routing BEFORE dispatching the
+        // model request, so Planner → (single swap) → Implementer and optional
+        // cloud escalation happen cleanly on phase boundaries.
+        if let Access::Routed { router, .. } = &access {
+            let proposal = router.propose_round(facts.signal(&state))?;
+            let stall_escalation = proposal
+                .transition()
+                .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
+            if route_round(&mut access, proposal, &mut setup, allowance, emit).await? {
+                // The round's guidance, tools and thresholds must describe the
+                // profile that will answer it. Analyze again from the counters
+                // the round began with; its events were already announced. A
+                // reviewer brought in by a stall starts from a clean slate, not
+                // from the stall that brought it, and a forced conclusion that
+                // withheld tools from the stalled model does not carry over.
+                state.counters = round_start;
+                if stall_escalation {
+                    state.counters.exploration_rounds = 0;
+                    state.counters.stall_recoveries = 0;
+                    state.counters.failure_recoveries = 0;
+                    if let Access::Routed { router, .. } = &mut access {
+                        router.record_stall_handoff(history.len());
                     }
-                    None => Message::text(Role::System, warning),
-                });
-            }
-            let remaining = self.max_rounds.map(|cap| cap - round);
-            // The liveness boundary must be mechanical. A text instruction to
-            // stop using tools is not enough for a model that keeps calling
-            // them, and pausing first makes /retry repeat the same failure.
-            let restrict_discovery = !force_conclusion && no_progress_calls >= progress_check_calls;
-            let definitions = if force_conclusion {
-                vec![]
-            } else if self.profile.tools {
-                let mut tool_pipeline = self.profile.pipeline.clone();
-                if self.memory.is_none() {
-                    tool_pipeline.procedures = false;
                 }
-                let mut tools = builder_tools::definitions_with_pipeline_and_phase(
-                    &tool_pipeline,
-                    tool_pipeline.phase_routing.then_some(&phase),
+                facts = RoundFacts::new(
+                    access.agent(),
+                    &messages,
+                    &history,
+                    &outcomes,
+                    access.stall_handoff(),
                 );
-                if self.memory.is_some() {
-                    tools.extend(crate::memory::definitions());
-                }
-                if let Some(focus) = &focus {
-                    let reads = focus.stage == FocusStage::Read || focus.edit_failed;
-                    tools.retain(|definition| {
-                        definition["function"]["name"].as_str().is_some_and(|name| {
-                            focus.stage.offers(name) || (reads && name == "read_file")
-                        })
-                    });
-                } else if restrict_discovery {
-                    tools.retain(|definition| {
-                        !matches!(
-                            definition["function"]["name"].as_str(),
-                            Some("list_files" | "search" | builder_tools::SUBAGENT_TOOL)
-                        )
-                    });
-                }
-                tools
-            } else {
-                vec![]
-            };
-            let planning = self.profile.tools && self.profile.pipeline.todos && can_edit;
-            // Everything that changes from round to round goes last, so an
-            // endpoint's prompt cache survives a long recovery.
-            let continuation = if let Some(focus) = focus.as_ref().filter(|_| !force_conclusion) {
-                Some(Message::text(Role::User, edit_focus(focus)))
-            } else if guidance.is_some() {
-                let mut text = if force_conclusion {
-                    "[Builder runtime continuation, not a new user request] Conclude the original task now using only the recorded evidence. Tools are unavailable in this request. Honor the user's requested final-answer format, including JSON-only when requested: do not output tool-call tags, function syntax, XML control markup, or a proposed tool request. State honestly what was completed, what remains unresolved, and any concrete blocker.".to_owned()
-                } else if restrict_discovery {
-                    progress_nudge(&Nudge {
-                        calls: no_progress_calls,
-                        check: progress_check_calls,
-                        todos: todos.as_ref(),
-                        planning,
-                        can_edit,
-                        reads: &reads,
-                    })
-                } else {
-                    "[Builder runtime continuation, not a new user request] Continue the unfinished task from the handoff and existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. Take the single next action identified in the handoff. If exact source is needed, read only that location, then apply the justified change. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned()
-                };
-                if let Some(list) = &todos
-                    && (force_conclusion || !restrict_discovery)
-                {
-                    text.push_str(&todo_continuation(list, force_conclusion));
-                }
-                Some(Message::text(Role::User, text))
-            } else if planning
-                && todos.is_none()
-                && no_progress_calls >= (progress_check_calls / 2).max(1)
-            {
-                Some(Message::text(
-                    Role::User,
-                    planning_reminder(no_progress_calls, progress_check_calls, &reads),
-                ))
-            } else {
-                None
-            };
-            let todo_packet = todos
-                .as_ref()
-                .map(|list| todo_packet(list, force_conclusion));
-            let (messages, estimate) = self
-                .prepare_request(
-                    store,
-                    RequestContext {
-                        messages,
-                        definitions: &definitions,
-                        parallel_notice: parallel_notice.as_ref(),
-                        remaining,
-                        phase: &phase,
-                        guidance,
-                        continuation,
-                        todo_packet,
-                    },
-                    output_budget,
-                    emit,
-                )
-                .await?;
-            let attempt = store.begin_attempt(&self.session)?;
-            // The final recovery response is buffered until validation. Otherwise
-            // a model that prints tool-control syntax as text can leak it into the
-            // terminal even though the response is subsequently rejected.
-            // Reasoning is never printed, and it is the only sign of life while
-            // a slow model works on its conclusion.
-            let mut reported = None;
-            let result = self
-                .provider
-                .complete_with_budget(&messages, &definitions, output_budget, &mut |event| {
-                    if let Event::Usage { prompt_tokens } = &event {
-                        reported = Some(*prompt_tokens);
+                round_plan =
+                    analyze_round(access.agent(), &facts, plan_mode, &mut state, &mut |_| {});
+            }
+        }
+
+        let effective_context_tokens = access.agent().effective_context().await;
+        allowance.fit_to(effective_context_tokens);
+        // Room for the answer and its one larger retry.
+        if budget_end == BudgetEnd::Report
+            && access
+                .agent()
+                .tool_free_tokens(store, &messages)
+                .saturating_add(allowance.largest_output())
+                >= effective_context_tokens * usize::from(access.agent().profile.compact_at_percent)
+                    / 100
+        {
+            return Ok(());
+        }
+
+        let remaining = access.agent().max_rounds.map(|cap| cap - round);
+        let (request_messages, raw) = access
+            .agent()
+            .prepare_request(
+                store,
+                RequestContext {
+                    messages: messages.clone(),
+                    history: &history,
+                    outcomes: &outcomes,
+                    definitions: &setup.definitions,
+                    parallel_notice: setup.parallel_notice.as_ref(),
+                    remaining,
+                    phase: &facts.phase,
+                    guidance: round_plan.guidance.take(),
+                    continuation: round_plan.continuation.take(),
+                    todo_packet: round_plan.todo_packet.take(),
+                    effective_context_tokens,
+                    plan_mode,
+                    reported_warnings: &mut reported_warnings,
+                },
+                allowance.tokens(),
+                emit,
+            )
+            .await?;
+        let attempt = store.begin_attempt(&access.agent().session)?;
+        let mut reported = None;
+        let force_conclusion = round_plan.force_conclusion;
+        // A forced conclusion keeps the tool definitions, so the definitions
+        // part of the prompt stays as it was, and tells the server not to call
+        // them (see `RunSetup::definitions` for what that costs Anthropic).
+        setup.runtime.tool_choice = if force_conclusion {
+            ToolChoice::None
+        } else {
+            ToolChoice::Auto
+        };
+        let result = access
+            .agent()
+            .provider
+            .complete_with_runtime(
+                &setup.runtime,
+                &request_messages,
+                &setup.definitions,
+                allowance.tokens(),
+                &mut |event| {
+                    // A later report without prompt tokens, such as an
+                    // output-only delta, must not erase an earlier count.
+                    if let Event::Usage(usage) = &event
+                        && let Some(tokens) = usage.effective_prompt_tokens()
+                    {
+                        reported = Some(usize::try_from(tokens).unwrap_or(usize::MAX));
                     }
                     if force_conclusion {
                         match event {
@@ -354,209 +471,534 @@ impl<P: Provider> Agent<P> {
                     } else {
                         emit(AgentEvent::Model(event));
                     }
-                })
-                .await;
-            // Even a response cut off at the output limit reports its prompt.
-            if let Some(tokens) = reported {
-                self.calibration
-                    .observe(estimate, usize::try_from(tokens).unwrap_or(usize::MAX));
-            }
-            match result {
-                Ok(message) => {
-                    // A larger allowance stays for the rest of the run: a model
-                    // that needed it once usually needs it again, and each
-                    // cut-off throws away a whole draft, which on a local
-                    // model is minutes of generation. The next response that
-                    // hits the limit may still ask for one more doubling.
-                    recovered_output = false;
-                    if force_conclusion
-                        && (!message.tool_calls.is_empty()
-                            || message
-                                .content
-                                .as_deref()
-                                .is_some_and(looks_like_tool_control_markup))
-                    {
-                        store.finish_attempt(
-                            attempt,
-                            AttemptOutcome::Failed,
-                            "Enforced conclusion returned tool-control syntax",
-                        )?;
-                        conclusion_rejections += 1;
-                        if conclusion_rejections == 1 && remaining.is_none_or(|left| left > 1) {
-                            emit(AgentEvent::MemoryNotice(
-                                "The model returned a tool request during the tool-free conclusion; it was not shown or executed. Retrying once for plain prose."
-                                    .into(),
-                            ));
-                            continue;
-                        }
-                        // A reporting run's caller asks for the answer itself.
-                        if budget_end == BudgetEnd::Report {
-                            bail!("The model requested tools in a tool-free conclusion round");
-                        }
-                        let fallback = Message::text(
-                            Role::Assistant,
-                            "Builder stopped this response because the model kept requesting tools after the no-progress safety boundary. No calls from the rejected response were executed. I could not verify that the requested task was completed.",
-                        );
-                        if let Some(content) = fallback.content.clone() {
-                            emit(AgentEvent::Model(Event::Delta(content)));
-                        }
-                        store.append(&self.session, &fallback)?;
-                        return Ok(());
+                },
+            )
+            .await;
+        // Even a response cut off at the output limit reports its prompt.
+        // Calibration is advisory: failing to save it must not lose the
+        // response.
+        let recorded =
+            reported.and_then(
+                |reported| match access.agent().record_usage(store, raw, reported) {
+                    Ok(calibration) => Some(calibration),
+                    Err(error) => {
+                        emit(AgentEvent::MemoryNotice(format!(
+                            "Prompt-size calibration not saved: {error:#}"
+                        )));
+                        None
                     }
-                    if message.tool_calls.len() > self.profile.pipeline.tool_calls_per_response {
-                        store.finish_attempt(
-                            attempt,
-                            AttemptOutcome::Failed,
-                            "Model returned an oversized tool batch",
-                        )?;
-                        bail!(
-                            "Model returned {} tool calls in one response; the configured limit is {}. The entire batch was rejected before execution. Session remains pending; send a follow-up or /retry.",
-                            message.tool_calls.len(),
-                            self.profile.pipeline.tool_calls_per_response
-                        );
-                    }
-                    if message
-                        .tool_calls
-                        .iter()
-                        .any(|call| !structurally_valid_tool_call(call))
-                    {
-                        store.finish_attempt(
-                            attempt,
-                            AttemptOutcome::Failed,
-                            "Model returned a malformed tool call",
-                        )?;
-                        bail!(
-                            "Model returned a malformed tool call. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
-                        );
-                    }
-                    // A call to a tool this step does not offer is answered
-                    // with the reason once the response is saved; it does not
-                    // end the run.
-                    let unavailable: Vec<ToolCall> = message
-                        .tool_calls
-                        .iter()
-                        .filter(|call| {
-                            !definitions.iter().any(|d| {
-                                d["function"]["name"].as_str() == Some(call.function.name.as_str())
-                            })
-                        })
-                        .cloned()
-                        .collect();
-                    if let Some(id) = invalid_tool_call_id(&message.tool_calls) {
-                        store.finish_attempt(
-                            attempt,
-                            AttemptOutcome::Failed,
-                            "Model used an empty or duplicate tool call ID within one response",
-                        )?;
-                        bail!(
-                            "Model used an empty or duplicate tool call ID {id:?} within one response. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
-                        );
-                    }
-                    // Never accept reuse of a call ID from an earlier generation.
-                    let old_ids = store.used_call_ids(&self.session)?;
-                    if message.tool_calls.iter().any(|c| old_ids.contains(&c.id)) {
-                        store.finish_attempt(
-                            attempt,
-                            AttemptOutcome::Failed,
-                            "Reused tool call ID",
-                        )?;
-                        bail!("Model reused a previous tool call ID; refusing ambiguous execution");
-                    }
-                    if !message.tool_calls.is_empty() && no_progress_calls >= max_no_progress_calls
-                    {
-                        store.finish_attempt(
-                            attempt,
-                            AttemptOutcome::Failed,
-                            "Durable no-progress tool execution limit reached",
-                        )?;
-                        bail!(
-                            "Stopped tool execution after {no_progress_calls} calls without new inspection evidence or a successful file edit since the latest user instruction. The configured limit is {max_no_progress_calls}; the entire response was rejected before execution. Existing evidence is preserved. Retry only to let the model answer without tools, or send a new instruction to continue a narrowed task."
-                        );
-                    }
-                    if message.tool_calls.is_empty()
-                        && self.profile.tools
-                        && self.profile.pipeline.enabled
-                        && self.profile.pipeline.planning
-                        && self.profile.pipeline.completion_gate
-                    {
-                        let state = crate::research::status_with_settings(
-                            store,
-                            &self.session,
-                            &self.workspace,
-                            &self.profile.pipeline,
-                        )?;
-                        if state["workflow_active"] == true && state["finish_valid"] != true {
-                            // Rejected final proposals remain in the attempt audit. They
-                            // are not accepted conversation completions or new user turns.
-                            store.finish_attempt(
-                                attempt,
-                                AttemptOutcome::Failed,
-                                &format!(
-                                    "Verification gate rejected final proposal: {}",
-                                    serde_json::to_string(&message)?
-                                ),
-                            )?;
-                            verification_recoveries += 1;
-                            emit(AgentEvent::MemoryNotice("Completion needs a research finish record: verify and review the criteria, or explicitly finish unverified/blocked.".into()));
-                            ensure!(
-                                verification_recoveries <= self.profile.pipeline.completion_retries,
-                                "Completion remains unverified after {} corrective rounds. Session is pending; inspect research status and finish with an honest outcome.",
-                                self.profile.pipeline.completion_retries
-                            );
-                            continue;
-                        }
-                    }
-                    if force_conclusion && let Some(content) = message.content.clone() {
-                        emit(AgentEvent::Model(Event::Delta(content)));
-                    }
-                    store.append(&self.session, &message)?;
-                    store.finish_attempt(attempt, AttemptOutcome::Complete, "")?;
-                    for call in &unavailable {
-                        self.refuse_call(
-                            store,
-                            call,
-                            format!(
-                                "NOT RUN: {} is not available for this step. Use one of the tools you were given; the step's instructions say which are paused and why.",
-                                call.function.name
-                            ),
-                            emit,
-                        )?;
-                    }
-                    if message.tool_calls.is_empty() {
-                        // Final answers return immediately. Optional extraction/indexing
-                        // resumes on a later pending turn, never after completion.
-                        return Ok(());
-                    }
-                }
-                Err(error) => {
-                    store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
-                    // One bounded retry with more generation room. Partial
-                    // text and tool calls from the failed attempt stay discarded.
-                    let larger = output_budget.saturating_mul(2).min(32768).min(
-                        self.profile
-                            .context_tokens
-                            .saturating_sub(self.calibration.tokens(estimate) + 1024),
-                    );
-                    if error.is::<OutputLimit>() && !recovered_output && larger > output_budget {
-                        recovered_output = true;
-                        output_budget = larger;
-                        emit(AgentEvent::OutputRecovery { budget: larger });
-                        continue;
-                    }
-                    return Err(error);
+                },
+            );
+
+        match result {
+            Ok(message) => {
+                // A response that completes ends here, whether it is saved or
+                // rejected for another try: the next one earns its own retry.
+                allowance.next_response();
+                match handle_model_response(
+                    access.agent(),
+                    store,
+                    attempt,
+                    message,
+                    &setup.definitions,
+                    &round_plan,
+                    remaining,
+                    budget_end,
+                    &mut state,
+                    emit,
+                )? {
+                    ResponseOutcome::Continue => continue,
+                    ResponseOutcome::Done => return Ok(()),
+                    ResponseOutcome::Committed => {}
                 }
             }
+            Err(error) => {
+                store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
+                // One bounded retry per response with more generation room.
+                // Partial text and tool calls from the failed attempt stay
+                // discarded.
+                if error.is::<OutputLimit>()
+                    && let Some(budget) = allowance.grow(
+                        effective_context_tokens.saturating_sub(
+                            recorded
+                                .unwrap_or_else(|| access.agent().load_calibration(store))
+                                .count(raw)
+                                .total()
+                                .saturating_add(CONTEXT_HEADROOM),
+                        ),
+                    )
+                {
+                    emit(AgentEvent::OutputRecovery { budget });
+                    continue;
+                }
+                return Err(error);
+            }
         }
-        if budget_end == BudgetEnd::Report {
-            self.recover_tools(store, emit, approve).await?;
-            return Ok(());
-        }
-        bail!(
-            "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
-            self.max_rounds.unwrap_or_default()
+    }
+    if budget_end == BudgetEnd::Report {
+        access
+            .agent()
+            .recover_tools(store, emit, approve, plan_mode, access.stall_handoff())
+            .await?;
+        return Ok(());
+    }
+    bail!(
+        "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
+        access.agent().max_rounds.unwrap_or_default()
+    )
+}
+
+fn build_parallel_notice(profile: &Profile, capacity: Option<usize>) -> Option<Message> {
+    (profile.tools && profile.pipeline.subagents).then(|| {
+        let slots = subagent_slots(profile, capacity);
+        let source = capacity.map_or_else(
+            || "The server does not report its parallel capacity".to_owned(),
+            |n| format!("The current model server reports {n} parallel inference slots"),
+        );
+        Message::text(
+            Role::System,
+            format!(
+                "Subagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. The main agent waits while they run, so it does not consume an additional inference slot. Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
+            ),
         )
+    })
+}
+
+fn build_static_tool_definitions(profile: &Profile, has_memory: bool) -> Vec<Value> {
+    if !profile.tools {
+        return vec![];
+    }
+    let mut tool_pipeline = profile.pipeline.clone();
+    if !has_memory {
+        tool_pipeline.procedures = false;
+    }
+    let mut tools = builder_tools::definitions_with_pipeline_and_phase(&tool_pipeline, None);
+    if has_memory {
+        tools.extend(crate::memory::definitions());
+    }
+    tools
+}
+
+fn analyze_round<P>(
+    agent: &Agent<P>,
+    facts: &RoundFacts,
+    plan_mode: bool,
+    state: &mut LoopState,
+    emit: &mut dyn FnMut(AgentEvent),
+) -> RoundPlan {
+    let RoundFacts {
+        messages,
+        history,
+        outcomes,
+        ..
+    } = *facts;
+    let no_progress_calls = no_progress_streak(history, outcomes, facts.stall_handoff);
+    let progress_check_calls = agent.profile.pipeline.progress_check_calls;
+    let progress_recovery_rounds = agent.profile.pipeline.progress_recovery_rounds;
+    let max_no_progress_calls = agent.profile.pipeline.max_no_progress_calls();
+    let identical_shell_calls = agent.profile.pipeline.identical_shell_calls;
+    let tool_guards = tool_guard_state(history, outcomes);
+    let repeated = tool_guards
+        .repetitions
+        .values()
+        .filter(|repetition| repetition.count >= identical_shell_calls)
+        .max_by_key(|repetition| repetition.count);
+    let failed_calls = failed_tool_streak(history, outcomes);
+    if failed_calls < agent.profile.pipeline.failure_check_calls {
+        // A streak that ends (a file change, a new message) closes
+        // its recovery; the next streak is announced afresh.
+        state.counters.failure_recoveries = 0;
+    }
+    let todos = facts.todos.as_ref();
+    let reads = ReadLog::new(history, outcomes, messages);
+    let can_edit = agent.approval != ApprovalMode::ReadOnly && !plan_mode;
+    let step = step_focus(history, outcomes);
+    let edit_focus_calls = agent.profile.pipeline.edit_focus_calls;
+    let focus = todos
+        .filter(|_| can_edit && step.calls >= edit_focus_calls)
+        .and_then(|list| {
+            let (number, item) = list.current()?;
+            let stage = if step.calls >= edit_focus_calls.saturating_mul(2) {
+                FocusStage::Edit
+            } else {
+                FocusStage::Read
+            };
+            Some(Focus {
+                stage,
+                calls: step.calls,
+                step: (number, list.items.len()),
+                item: item.content.trim(),
+                edit_failed: step.edit_failed,
+                reads: &reads,
+            })
+        });
+    if let Some(focus) = &focus
+        && Some(focus.stage) > state.counters.focused
+    {
+        emit(AgentEvent::EditFocus {
+            calls: focus.calls,
+            step: focus.step,
+            reads: focus.stage == FocusStage::Read,
+        });
+    }
+    state.counters.focused = focus.as_ref().map(|focus| focus.stage);
+
+    let mut force_conclusion = false;
+    let mut guidance = if no_progress_calls >= max_no_progress_calls {
+        force_conclusion = true;
+        state.counters.exploration_rounds = progress_recovery_rounds;
+        state.counters.stall_recoveries += 1;
+        Some(progress_guidance(
+            no_progress_calls,
+            true,
+            state.conclusion_rejections > 0,
+        ))
+    } else if failed_calls >= agent.profile.pipeline.failure_check_calls
+        && state.counters.exploration_rounds == 0
+    {
+        if state.counters.failure_recoveries == 0 {
+            emit(AgentEvent::ExplorationRecovery {
+                calls: failed_calls,
+            });
+        }
+        state.counters.failure_recoveries += 1;
+        Some(Message::text(
+            Role::System,
+            "Runtime tool failure recovery: repeated calls have failed. Read the recorded error and the operation-specific schema before trying again. For a failed exact-text edit, use current source from a targeted read to rebuild a minimal replacement; historical snippets are not current source. Preserve unrelated current values. A successful read does not erase earlier edit failures. Do not repeat identical invalid arguments. For research finish, supply only operation, outcome and explanation; verification_ids belong to review/learn. If no research plan is active, report completed work and actual results directly. A tool error is not successful evidence. If unable to correct the request, report unfinished work and the concrete blocker. Denials and uncertain outcomes remain binding.",
+        ))
+    } else if no_progress_calls >= progress_check_calls {
+        let bucket = no_progress_calls / progress_check_calls;
+        if bucket > state.counters.nudged && focus.is_none() {
+            state.counters.nudged = bucket;
+            emit(AgentEvent::ProgressNudge {
+                calls: no_progress_calls,
+                step: todos.and_then(|list| list.current().map(|(n, _)| (n, list.items.len()))),
+                repeated_reads: reads.repeats(),
+                planning: todos.is_none()
+                    && agent.profile.tools
+                    && agent.profile.pipeline.todos
+                    && can_edit,
+            });
+        }
+        force_conclusion = no_progress_calls >= max_no_progress_calls
+            || state.counters.exploration_rounds + 1 >= progress_recovery_rounds;
+        state.counters.exploration_rounds = state
+            .counters
+            .exploration_rounds
+            .saturating_add(1)
+            .min(progress_recovery_rounds);
+        state.counters.stall_recoveries += 1;
+        Some(progress_guidance(
+            no_progress_calls,
+            force_conclusion,
+            state.conclusion_rejections > 0,
+        ))
+    } else {
+        state.counters.exploration_rounds = 0;
+        state.counters.stall_recoveries = 0;
+        None
+    };
+
+    if let Some(repeated) = repeated {
+        emit(AgentEvent::RepetitionNotice {
+            name: repeated.name.clone(),
+            count: repeated.count,
+            limit: identical_shell_calls,
+        });
+        let warning = format!(
+            "Runtime repetition check: the identical {} request already completed {} times since the latest user instruction or successful file edit. Do not request it again. Use its recorded result, choose a materially different action, or answer the user. A further identical request will not be run.",
+            repeated.name, repeated.count
+        );
+        guidance = Some(match guidance {
+            Some(mut message) => {
+                let content = message.content.get_or_insert_with(String::new);
+                content.push_str("\n\n");
+                content.push_str(&warning);
+                message
+            }
+            None => Message::text(Role::System, warning),
+        });
+    }
+
+    let restrict_discovery = !force_conclusion && no_progress_calls >= progress_check_calls;
+    let planning = agent.profile.tools && agent.profile.pipeline.todos && can_edit;
+    let continuation = if let Some(focus) = focus.as_ref().filter(|_| !force_conclusion) {
+        Some(Message::text(Role::User, edit_focus(focus)))
+    } else if guidance.is_some() {
+        let mut text = if force_conclusion {
+            "[Builder runtime continuation, not a new user request] Conclude the original task now using only the recorded evidence. Tools are unavailable in this request. Honor the user's requested final-answer format, including JSON-only when requested: do not output tool-call tags, function syntax, XML control markup, or a proposed tool request. State honestly what was completed, what remains unresolved, and any concrete blocker.".to_owned()
+        } else if restrict_discovery {
+            progress_nudge(&Nudge {
+                calls: no_progress_calls,
+                check: progress_check_calls,
+                todos,
+                planning,
+                can_edit,
+                reads: &reads,
+            })
+        } else {
+            "[Builder runtime continuation, not a new user request] Continue the unfinished task from the handoff and existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. Take the single next action identified in the handoff. If exact source is needed, read only that location, then apply the justified change. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned()
+        };
+        if let Some(list) = todos
+            && (force_conclusion || !restrict_discovery)
+        {
+            text.push_str(&todo_continuation(list, force_conclusion));
+        }
+        Some(Message::text(Role::User, text))
+    } else if planning && todos.is_none() && no_progress_calls >= (progress_check_calls / 2).max(1)
+    {
+        Some(Message::text(
+            Role::User,
+            planning_reminder(no_progress_calls, progress_check_calls, &reads),
+        ))
+    } else {
+        None
+    };
+
+    let todo_packet = todos.map(|list| todo_packet(list, force_conclusion));
+    let focus_meta = focus.map(|focus| FocusMeta {
+        stage: focus.stage,
+        step: focus.step,
+        item: focus.item.to_owned(),
+        edit_failed: focus.edit_failed,
+    });
+
+    RoundPlan {
+        no_progress_calls,
+        max_no_progress_calls,
+        focus_meta,
+        force_conclusion,
+        restrict_discovery,
+        guidance,
+        continuation,
+        todo_packet,
     }
 }
+
+enum ResponseOutcome {
+    Continue,
+    Done,
+    Committed,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_model_response<P: Provider>(
+    agent: &Agent<P>,
+    store: &mut Store,
+    attempt: i64,
+    message: Message,
+    definitions: &[Value],
+    round_plan: &RoundPlan,
+    remaining: Option<usize>,
+    budget_end: BudgetEnd,
+    state: &mut LoopState,
+    emit: &mut dyn FnMut(AgentEvent),
+) -> Result<ResponseOutcome> {
+    if round_plan.force_conclusion
+        && (!message.tool_calls.is_empty()
+            || message
+                .content
+                .as_deref()
+                .is_some_and(looks_like_tool_control_markup))
+    {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Enforced conclusion returned tool-control syntax",
+        )?;
+        state.conclusion_rejections += 1;
+        if state.conclusion_rejections == 1 && remaining.is_none_or(|left| left > 1) {
+            emit(AgentEvent::MemoryNotice(
+                "The model returned a tool request during the tool-free conclusion; it was not shown or executed. Retrying once for plain prose."
+                    .into(),
+            ));
+            return Ok(ResponseOutcome::Continue);
+        }
+        if budget_end == BudgetEnd::Report {
+            bail!("The model requested tools in a tool-free conclusion round");
+        }
+        let fallback = Message::text(
+            Role::Assistant,
+            "Builder stopped this response because the model kept requesting tools after the no-progress safety boundary. No calls from the rejected response were executed. I could not verify that the requested task was completed.",
+        );
+        if let Some(content) = fallback.content.clone() {
+            emit(AgentEvent::Model(Event::Delta(content)));
+        }
+        store.append(&agent.session, &fallback)?;
+        return Ok(ResponseOutcome::Done);
+    }
+    if message.tool_calls.len() > agent.profile.pipeline.tool_calls_per_response {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Model returned an oversized tool batch",
+        )?;
+        bail!(
+            "Model returned {} tool calls in one response; the configured limit is {}. The entire batch was rejected before execution. Session remains pending; send a follow-up or /retry.",
+            message.tool_calls.len(),
+            agent.profile.pipeline.tool_calls_per_response
+        );
+    }
+    if message
+        .tool_calls
+        .iter()
+        .any(|call| !structurally_valid_tool_call(call))
+    {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Model returned a malformed tool call",
+        )?;
+        bail!(
+            "Model returned a malformed tool call. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
+        );
+    }
+    // A call to a tool not offered or paused in this phase/focus/plan step is
+    // answered with a crisp redirection once the response is saved; it does not
+    // end the run and keeps tool schemas 100% static for KV prefix caching.
+    let unavailable: Vec<(ToolCall, String)> = message
+        .tool_calls
+        .iter()
+        .filter_map(|call| {
+            disallowed_tool_reason(
+                call,
+                definitions,
+                round_plan.focus_meta.as_ref(),
+                round_plan.restrict_discovery,
+            )
+            .map(|reason| (call.clone(), reason))
+        })
+        .collect();
+    if let Some(id) = invalid_tool_call_id(&message.tool_calls) {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Model used an empty or duplicate tool call ID within one response",
+        )?;
+        bail!(
+            "Model used an empty or duplicate tool call ID {id:?} within one response. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
+        );
+    }
+    // Never accept reuse of a call ID from an earlier generation.
+    let old_ids = store.used_call_ids(&agent.session)?;
+    if message.tool_calls.iter().any(|c| old_ids.contains(&c.id)) {
+        store.finish_attempt(attempt, AttemptOutcome::Failed, "Reused tool call ID")?;
+        bail!("Model reused a previous tool call ID; refusing ambiguous execution");
+    }
+    if !message.tool_calls.is_empty()
+        && round_plan.no_progress_calls >= round_plan.max_no_progress_calls
+    {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Durable no-progress tool execution limit reached",
+        )?;
+        bail!(
+            "Stopped tool execution after {} calls without new inspection evidence or a successful file edit since the latest user instruction. The configured limit is {}; the entire response was rejected before execution. Existing evidence is preserved. Retry only to let the model answer without tools, or send a new instruction to continue a narrowed task.",
+            round_plan.no_progress_calls,
+            round_plan.max_no_progress_calls
+        );
+    }
+    if message.tool_calls.is_empty()
+        && agent.profile.tools
+        && agent.profile.pipeline.enabled
+        && agent.profile.pipeline.planning
+        && agent.profile.pipeline.completion_gate
+    {
+        let research_state = crate::research::status_with_settings(
+            store,
+            &agent.session,
+            &agent.workspace,
+            &agent.profile.pipeline,
+        )?;
+        if research_state["workflow_active"] == true && research_state["finish_valid"] != true {
+            store.finish_attempt(
+                attempt,
+                AttemptOutcome::Failed,
+                &format!(
+                    "Verification gate rejected final proposal: {}",
+                    serde_json::to_string(&message)?
+                ),
+            )?;
+            state.verification_recoveries += 1;
+            emit(AgentEvent::MemoryNotice(
+                "Completion needs a research finish record: verify and review the criteria, or explicitly finish unverified/blocked."
+                    .into(),
+            ));
+            ensure!(
+                state.verification_recoveries <= agent.profile.pipeline.completion_retries,
+                "Completion remains unverified after {} corrective rounds. Session is pending; inspect research status and finish with an honest outcome.",
+                agent.profile.pipeline.completion_retries
+            );
+            return Ok(ResponseOutcome::Continue);
+        }
+    }
+    if round_plan.force_conclusion
+        && let Some(content) = message.content.clone()
+    {
+        emit(AgentEvent::Model(Event::Delta(content)));
+    }
+    store.append(&agent.session, &message)?;
+    store.finish_attempt(attempt, AttemptOutcome::Complete, "")?;
+    for (call, reason) in &unavailable {
+        agent.refuse_call(store, call, reason.clone(), emit)?;
+    }
+    if message.tool_calls.is_empty() {
+        return Ok(ResponseOutcome::Done);
+    }
+    Ok(ResponseOutcome::Committed)
+}
+
+/// Why a call to a tool that is known but not offered this round is not run.
+/// Plan mode is not decided here: [`Agent::execute`] refuses a write or
+/// execute call, whatever its source, at the one point where it would run.
+fn disallowed_tool_reason(
+    call: &ToolCall,
+    definitions: &[Value],
+    focus: Option<&FocusMeta>,
+    restrict_discovery: bool,
+) -> Option<String> {
+    let name = call.function.name.as_str();
+    let known = definitions
+        .iter()
+        .any(|d| d["function"]["name"].as_str() == Some(name));
+    if !known {
+        return Some(format!(
+            "NOT RUN: {name} is not available for this step. Use one of the tools you were given; the step's instructions say which are paused and why."
+        ));
+    }
+    if let Some(focus) = focus {
+        let reads = focus.stage == FocusStage::Read || focus.edit_failed;
+        // A call that does not decode fails with its own error when it runs.
+        if let Ok(action) = Action::from_call(call)
+            && !(focus.stage.offers(&action)
+                || (reads && matches!(action, Action::ReadFile { .. })))
+        {
+            let reads_note = if reads {
+                " (read_file is also allowed for targeted ranges)"
+            } else {
+                ""
+            };
+            return Some(format!(
+                "NOT RUN: {name} is paused during edit focus for todo item {} of {} ({}). Make the change with edit_file, multi_edit, apply_patch or write_file, update the plan with todo_write, or run builds/tests with shell{reads_note}.",
+                focus.step.0, focus.step.1, focus.item
+            ));
+        }
+    } else if restrict_discovery
+        && Action::from_call(call).is_ok_and(|action| {
+            matches!(
+                action,
+                Action::ListFiles { .. } | Action::Search { .. } | Action::Subagent { .. }
+            )
+        })
+    {
+        return Some(format!(
+            "NOT RUN: {name} is paused during progress recovery because broad discovery has stalled. Use read_file on an established path, make an edit, write a plan with todo_write, or answer the user."
+        ));
+    }
+    None
+}
+
 fn looks_like_tool_control_markup(content: &str) -> bool {
     let content = content.trim_start();
     (content.starts_with("<tool_call>") || content.starts_with("<function="))

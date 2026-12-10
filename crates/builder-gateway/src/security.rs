@@ -2,15 +2,146 @@ use super::Shared;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
-    extract::Request,
-    http::{HeaderMap, HeaderValue, StatusCode},
+    extract::{ConnectInfo, Request},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+
+pub(super) const DEFAULT_PROXY_SECRET_HEADER: &str = "x-builder-proxy-secret";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IpNet {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl IpNet {
+    pub(super) fn parse_entries(entries: &[String]) -> Result<Vec<Self>> {
+        let mut parsed = Vec::new();
+        for raw in entries {
+            for token in raw.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if token.eq_ignore_ascii_case("loopback") {
+                    parsed.push(Self::parse_single("127.0.0.0/8")?);
+                    parsed.push(Self::parse_single("::1/128")?);
+                } else {
+                    parsed.push(Self::parse_single(token)?);
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn parse_single(token: &str) -> Result<Self> {
+        if let Some((addr_str, prefix_str)) = token.split_once('/') {
+            let addr: IpAddr = addr_str.trim().parse().with_context(|| {
+                format!("Invalid IP address in BUILDER_GATEWAY_TRUSTED_PROXIES: {token:?}")
+            })?;
+            let prefix: u8 = prefix_str.trim().parse().with_context(|| {
+                format!("Invalid CIDR prefix length in BUILDER_GATEWAY_TRUSTED_PROXIES: {token:?}")
+            })?;
+            Self::from_ip_prefix(addr, prefix, token)
+        } else {
+            let addr: IpAddr = token.parse().with_context(|| {
+                format!("Invalid IP/CIDR entry in BUILDER_GATEWAY_TRUSTED_PROXIES: {token:?}")
+            })?;
+            let prefix = match addr {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Self::from_ip_prefix(addr, prefix, token)
+        }
+    }
+
+    fn from_ip_prefix(addr: IpAddr, prefix: u8, raw: &str) -> Result<Self> {
+        match addr {
+            IpAddr::V4(v4) => {
+                ensure!(
+                    prefix <= 32,
+                    "IPv4 CIDR prefix exceeds /32 in BUILDER_GATEWAY_TRUSTED_PROXIES: {raw:?}"
+                );
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                ensure!(
+                    prefix <= 128,
+                    "IPv6 CIDR prefix exceeds /128 in BUILDER_GATEWAY_TRUSTED_PROXIES: {raw:?}"
+                );
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    pub(super) fn contains(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
+        match (*self, ip) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+pub(super) fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+}
+
+/// Shortest proxy secret accepted: guessing it must not be practical for a
+/// peer that can reach the gateway port.
+const MIN_PROXY_SECRET_BYTES: usize = 16;
+
+pub(super) fn validate_proxy_secret(secret: &str) -> Result<()> {
+    ensure!(
+        secret.len() >= MIN_PROXY_SECRET_BYTES,
+        "BUILDER_GATEWAY_PROXY_SECRET must be at least {MIN_PROXY_SECRET_BYTES} bytes"
+    );
+    // Proxies and HTTP stacks trim header values, so a secret with edge
+    // whitespace could never match what the proxy actually sends.
+    ensure!(
+        secret.trim() == secret,
+        "BUILDER_GATEWAY_PROXY_SECRET cannot start or end with whitespace"
+    );
+    HeaderValue::from_str(secret)
+        .context("BUILDER_GATEWAY_PROXY_SECRET must contain valid HTTP header characters")?;
+    Ok(())
+}
 
 pub(super) fn validate_origin(origin: &str) -> Result<()> {
     ensure!(
@@ -71,7 +202,33 @@ pub(super) fn problem(status: StatusCode, message: impl Into<String>) -> Respons
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
-pub(super) fn identity(headers: &HeaderMap, shared: &Shared) -> Result<String, Box<Response>> {
+pub(super) fn identity(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    shared: &Shared,
+) -> Result<String, Box<Response>> {
+    if !shared.trusted_proxies.is_empty() {
+        let allowed =
+            peer.is_some_and(|ip| shared.trusted_proxies.iter().any(|net| net.contains(ip)));
+        if !allowed {
+            return Err(Box::new(problem(
+                StatusCode::FORBIDDEN,
+                "Request did not arrive from a trusted reverse proxy",
+            )));
+        }
+    }
+    if let Some(expected_secret) = &shared.proxy_secret {
+        let supplied = headers
+            .get(&shared.proxy_secret_header)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_equal(supplied, expected_secret) {
+            return Err(Box::new(problem(
+                StatusCode::FORBIDDEN,
+                "Missing or invalid reverse-proxy secret",
+            )));
+        }
+    }
     let Some(header) = &shared.identity_header else {
         return Ok("local".into());
     };

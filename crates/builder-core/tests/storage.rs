@@ -1,4 +1,4 @@
-use builder_core::store::{Store, ToolRunState};
+use builder_core::store::{Store, ToolRunState, UsageSample};
 
 /// The one per-checkout index database in a test home.
 fn index_database(home: &std::path::Path) -> std::path::PathBuf {
@@ -327,7 +327,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        15
+        18
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -787,4 +787,347 @@ fn legacy_shared_index_is_removed_on_open() {
                 .exists()
         );
     }
+}
+
+#[test]
+fn v15_upgrade_and_session_overrides_roundtrip() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("v15 session", "local", home.path(), "system")
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE session_overrides; PRAGMA user_version=15;")
+        .unwrap();
+    drop(conn);
+
+    let mut migrated = Store::open(home.path()).unwrap();
+    assert_eq!(migrated.session(&session).unwrap().title, "v15 session");
+    let base = builder_core::config::Profile::default();
+    assert!(
+        migrated
+            .session_overrides(&session, &base)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    let mut overrides = builder_core::config::ProfileOverrides::default();
+    overrides.set_model("qwen4-35b-a3b-ud-q6_k_xl").unwrap();
+    overrides
+        .apply_assignments(&["temperature=0.3".into(), "reasoning_effort=high".into()])
+        .unwrap();
+    migrated
+        .save_session_overrides(&session, &overrides)
+        .unwrap();
+    drop(migrated);
+
+    let mut reopened = Store::open(home.path()).unwrap();
+    let (restored, dropped) = reopened.session_overrides(&session, &base).unwrap();
+    assert_eq!(restored, overrides);
+    assert!(dropped.is_empty(), "{dropped:?}");
+    reopened
+        .save_session_overrides(&session, &builder_core::config::ProfileOverrides::default())
+        .unwrap();
+    assert!(
+        reopened
+            .session_overrides(&session, &base)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
+    use builder_core::store::TurnFileCheckpointInput;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("v16 session", "local", home.path(), "system")
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    conn.execute_batch("DROP TABLE turn_file_checkpoints; PRAGMA user_version=16;")
+        .unwrap();
+    drop(conn);
+
+    let mut migrated = Store::open(home.path()).unwrap();
+    assert!(
+        migrated
+            .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &session,
+                turn_id: 2,
+                path: "src/lib.rs",
+                existed: true,
+                backup_path: Some(".builder/backups/first"),
+                before_sha256: Some("hash0"),
+                after_sha256: Some("hash1"),
+            })
+            .unwrap()
+    );
+    // Second edit in the same turn preserves earliest backup/before_sha256 and updates after_sha256.
+    assert!(
+        !migrated
+            .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &session,
+                turn_id: 2,
+                path: "src/lib.rs",
+                existed: true,
+                backup_path: Some(".builder/backups/second"),
+                before_sha256: Some("hash1"),
+                after_sha256: Some("hash2"),
+            })
+            .unwrap()
+    );
+
+    let cps = migrated.turn_file_checkpoints_from(&session, 2).unwrap();
+    assert_eq!(cps.len(), 1);
+    assert!(cps[0].existed);
+    assert_eq!(
+        cps[0].backup_path.as_deref(),
+        Some(".builder/backups/first")
+    );
+    assert_eq!(cps[0].before_sha256.as_deref(), Some("hash0"));
+    assert_eq!(cps[0].after_sha256.as_deref(), Some("hash2"));
+    let refs = migrated
+        .referenced_backup_paths_for_workspace(home.path())
+        .unwrap();
+    assert!(refs.contains(".builder/backups/first"));
+    assert!(!refs.contains(".builder/backups/second"));
+}
+
+fn sample(conversation: usize, overhead: usize, accepted: usize) -> UsageSample {
+    UsageSample {
+        conversation,
+        overhead,
+        accepted,
+    }
+}
+
+#[test]
+fn usage_sample_round_trips_for_its_source() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    store
+        .save_usage_sample(&id, "endpoint|model", sample(1200, 300, 700))
+        .unwrap();
+    drop(store);
+    let store = Store::open(home.path()).unwrap();
+    assert_eq!(
+        store.usage_sample(&id, "endpoint|model").unwrap(),
+        Some(sample(1200, 300, 700))
+    );
+}
+
+#[test]
+fn saving_a_usage_sample_replaces_the_previous_one_of_its_source() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
+    store
+        .save_usage_sample(&id, "a", sample(10, 20, 30))
+        .unwrap();
+    assert_eq!(
+        store.usage_sample(&id, "a").unwrap(),
+        Some(sample(10, 20, 30))
+    );
+}
+
+#[test]
+fn a_session_keeps_one_usage_sample_per_source() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
+    store
+        .save_usage_sample(&id, "b", sample(10, 20, 30))
+        .unwrap();
+    assert_eq!(store.usage_sample(&id, "a").unwrap(), Some(sample(1, 2, 3)));
+    assert_eq!(
+        store.usage_sample(&id, "b").unwrap(),
+        Some(sample(10, 20, 30))
+    );
+}
+
+#[test]
+fn usage_sample_from_another_source_reads_as_none() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    store
+        .save_usage_sample(&id, "endpoint|old-model", sample(1, 2, 3))
+        .unwrap();
+    assert_eq!(store.usage_sample(&id, "endpoint|new-model").unwrap(), None);
+}
+
+#[test]
+fn session_without_a_usage_sample_reads_as_none() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    let other = store
+        .create("other", "local", home.path(), "system")
+        .unwrap();
+    store
+        .save_usage_sample(&other, "a", sample(1, 2, 3))
+        .unwrap();
+    assert_eq!(store.usage_sample(&id, "a").unwrap(), None);
+    assert_eq!(store.usage_sample("missing", "a").unwrap(), None);
+}
+
+#[test]
+fn usage_sample_source_must_be_bounded_and_non_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    assert!(store.save_usage_sample(&id, "", sample(1, 2, 3)).is_err());
+    assert!(store.usage_sample(&id, "").is_err());
+    let long = "x".repeat(257);
+    assert!(
+        store
+            .save_usage_sample(&id, &long, sample(1, 2, 3))
+            .is_err()
+    );
+    let max = "x".repeat(256);
+    store.save_usage_sample(&id, &max, sample(1, 2, 3)).unwrap();
+}
+
+#[test]
+fn oversized_usage_sample_is_rejected_and_a_negative_row_reads_as_none() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    assert!(
+        store
+            .save_usage_sample(&id, "a", sample(usize::MAX, 0, 0))
+            .is_err()
+    );
+    store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    db.execute("UPDATE usage_samples SET accepted=-1", [])
+        .unwrap();
+    assert_eq!(store.usage_sample(&id, "a").unwrap(), None);
+}
+
+#[test]
+fn an_unreadable_usage_sample_row_is_an_error_not_an_absent_sample() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("usage", "local", home.path(), "system")
+        .unwrap();
+    store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    db.execute("UPDATE usage_samples SET accepted='unreadable'", [])
+        .unwrap();
+    assert!(store.usage_sample(&id, "a").is_err());
+}
+
+#[test]
+fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store
+        .create("keep me", "local", home.path(), "system")
+        .unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE usage_samples; PRAGMA user_version=17;")
+        .unwrap();
+    drop(db);
+    let mut store = Store::open(home.path()).unwrap();
+    assert_eq!(store.session(&id).unwrap().title, "keep me");
+    assert_eq!(store.usage_sample(&id, "a").unwrap(), None);
+    store.save_usage_sample(&id, "a", sample(1, 2, 3)).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 18);
+}
+
+#[test]
+fn resuming_rewrites_saved_overrides_after_dropping_entries() {
+    use builder_core::config::{OverrideAction, Profile};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("resume", "local", home.path(), "system")
+        .unwrap();
+    let base = Profile::default();
+    let row = || -> Option<String> {
+        rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT overrides FROM session_overrides WHERE session_id=?1",
+                [&session],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    let write_row = |json: &str| {
+        let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, 'now')",
+            rusqlite::params![&session, json],
+        )
+        .unwrap();
+    };
+
+    // Some entries survive: the row keeps exactly those.
+    write_row(
+        r#"{"entries":{"retired_setting":{"action":"set","value":"1"},"model":{"action":"set","value":"qwen4"}}}"#,
+    );
+    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(
+        restored.get("model"),
+        Some(OverrideAction::Set("qwen4".into()))
+    );
+    let saved = row().expect("surviving entries stay saved");
+    assert!(!saved.contains("retired_setting"), "{saved}");
+    assert!(
+        store
+            .restore_session_overrides(&session, &base)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // Every entry dropped: the row is deleted, so the next resume is silent.
+    write_row(r#"{"entries":{"retired_setting":{"action":"set","value":"1"}}}"#);
+    let (restored, dropped) = store.restore_session_overrides(&session, &base).unwrap();
+    assert!(restored.is_empty());
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(row(), None, "a stale row would warn on every resume");
+    assert!(
+        store
+            .restore_session_overrides(&session, &base)
+            .unwrap()
+            .1
+            .is_empty()
+    );
 }

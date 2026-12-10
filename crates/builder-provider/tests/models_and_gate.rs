@@ -213,7 +213,7 @@ async fn discover_models_merges_live_gate_and_plain_endpoints() {
         ..Profile::default()
     };
     let endpoint = Endpoint::new(profile).unwrap();
-    assert_eq!(endpoint.profile().model, "qwen3.8-flash-next");
+    assert_eq!(endpoint.runtime().model, "qwen3.8-flash-next");
 
     let catalog = endpoint.discover_models().await.unwrap();
     assert!(catalog.gate.is_some());
@@ -464,7 +464,8 @@ async fn props_clamps_to_gate_per_slot_and_guards_model_mismatch() {
     assert_eq!(active_ep.context_capacity().await, Some(260096));
     assert_eq!(active_ep.parallel_capacity().await, Some(3));
 
-    // Active mismatch: configured model differs from active_model -> do NOT misreport 3 slots!
+    // Active mismatch: configured model differs from active_model -> do NOT misreport
+    // the wrong loaded model's slots or per_slot_context, and do NOT poison the cache!
     let mismatch_ep = Endpoint::new(Profile {
         base_url: format!("http://{addr}/v1"),
         model: "qwen4-35b-a3b-ud-q6_k_xl".into(),
@@ -472,10 +473,307 @@ async fn props_clamps_to_gate_per_slot_and_guards_model_mismatch() {
     })
     .unwrap();
     assert_eq!(mismatch_ep.parallel_capacity().await, None);
-    assert_eq!(mismatch_ep.context_capacity().await, Some(260096));
+    assert_eq!(mismatch_ep.context_capacity().await, None);
     assert!(
         !saw_switch.load(Ordering::SeqCst),
         "props probe must never trigger POST /gate/switch"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn lazy_swap_does_not_poison_props_and_reprobes_automatically_after_swap() {
+    use std::sync::atomic::AtomicUsize;
+
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_flag = swapped.clone();
+    let status_hits = Arc::new(AtomicUsize::new(0));
+    let status_counter = status_hits.clone();
+
+    let (addr, server) = spawn_mock(move |req| {
+        let is_swapped = swapped_flag.load(Ordering::SeqCst);
+        if req.target == "/gate/status" {
+            status_counter.fetch_add(1, Ordering::SeqCst);
+            let (active, per_slot, slots) = if is_swapped {
+                ("qwen4-35b-a3b-ud-q6_k_xl", 260_096usize, 2usize)
+            } else {
+                ("qwen4-27b", 65_536usize, 1usize)
+            };
+            let slot_arr: Vec<Value> = (0..slots).map(|i| json!({"index": i})).collect();
+            return MockReply::json(
+                200,
+                "OK",
+                &json!({
+                    "backends": [{
+                        "id": 0,
+                        "up": true,
+                        "capacity": per_slot * slots,
+                        "layout": {"kind": "split", "per_slot": per_slot},
+                        "slots": slot_arr,
+                        "reported_model": active
+                    }],
+                    "switcher": {
+                        "active_model": active,
+                        "models": ["qwen4-27b", "qwen4-35b-a3b-ud-q6_k_xl"],
+                        "switching_to": null
+                    }
+                }),
+            );
+        }
+        if req.target.starts_with("/props?") {
+            let (n_ctx, slots) = if is_swapped {
+                (262_144usize, 2usize)
+            } else {
+                (65_536usize, 1usize)
+            };
+            return MockReply::json(
+                200,
+                "OK",
+                &json!({
+                    "total_slots": slots,
+                    "default_generation_settings": {"n_ctx": n_ctx}
+                }),
+            );
+        }
+        MockReply::not_found()
+    })
+    .await;
+
+    let mut ep = Endpoint::new(Profile {
+        base_url: format!("http://{addr}/v1"),
+        model: "qwen4-35b-a3b-ud-q6_k_xl".into(),
+        ..Profile::default()
+    })
+    .unwrap();
+
+    // Before swap: 27B (64K) is active while profile targets 35B-A3B (260K).
+    // Must return None instead of caching 64K!
+    assert_eq!(ep.context_capacity().await, None);
+    assert_eq!(ep.parallel_capacity().await, None);
+
+    // Once lazy swap finishes on the server, the SAME Endpoint re-probes and gets 260K / 2 slots!
+    swapped.store(true, Ordering::SeqCst);
+    assert_eq!(ep.context_capacity().await, Some(260_096));
+    assert_eq!(ep.parallel_capacity().await, Some(2));
+    let hits_after_match = status_hits.load(Ordering::SeqCst);
+    // Subsequent calls hit the cache for the matched model.
+    assert_eq!(ep.context_capacity().await, Some(260_096));
+    assert_eq!(status_hits.load(Ordering::SeqCst), hits_after_match);
+
+    // Updating model in-place reuses transport (no reqwest::Client rebuild) and invalidates cache.
+    let mut switched_profile = Profile {
+        base_url: format!("http://{addr}/v1"),
+        model: "qwen4-27b".into(),
+        ..Profile::default()
+    };
+    assert!(ep.reconfigure_in_place(&switched_profile).await.unwrap());
+    // Now 35B-A3B is active while profile targets 27B -> mismatch returns None!
+    assert_eq!(ep.context_capacity().await, None);
+    // Swapping back to 27B yields 65536 / 1 slot.
+    swapped.store(false, Ordering::SeqCst);
+    assert_eq!(ep.context_capacity().await, Some(65_536));
+    assert_eq!(ep.parallel_capacity().await, Some(1));
+
+    // Changing only sampling keeps transport reused AND cache valid for same model.
+    switched_profile.completion.temperature = Some(0.4);
+    assert!(ep.reconfigure_in_place(&switched_profile).await.unwrap());
+    assert_eq!(ep.runtime().completion.temperature, Some(0.4));
+    server.abort();
+}
+
+#[tokio::test]
+async fn switch_gate_model_retries_transient_errors_and_returns_typed_invalid_model() {
+    use builder_provider::gate::GateSwitchError;
+    use std::sync::atomic::AtomicUsize;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempt_counter = attempts.clone();
+    let (addr, server) = spawn_mock(move |req| {
+        if req.method == "POST" && req.target == "/gate/switch" {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            match body["model"].as_str().unwrap() {
+                "flaky-model" => {
+                    let n = attempt_counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let mut reply = MockReply::json(
+                            429,
+                            "Too Many Requests",
+                            &json!({"error": {"message": "cooldown active"}}),
+                        );
+                        reply
+                            .headers
+                            .push(("Retry-After".into(), "Wed, 21 Oct 2015 07:28:00 GMT".into()));
+                        return reply;
+                    }
+                    if n == 1 {
+                        let mut reply = MockReply::json(
+                            503,
+                            "Service Unavailable",
+                            &json!({"error": {"message": "draining"}}),
+                        );
+                        reply.headers.push(("Retry-After".into(), "0".into()));
+                        return reply;
+                    }
+                    return MockReply::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "status": "switched",
+                            "model": "flaky-model",
+                            "elapsed_s": 0.42
+                        }),
+                    );
+                }
+                "bad-model" => {
+                    return MockReply::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": {"message": "unknown model bad-model"}}),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if req.method == "POST" && req.target == "/v1/chat/completions" {
+            return MockReply::json(
+                400,
+                "Bad Request",
+                &json!({"error": {"message": "context length exceeded 65536"}}),
+            );
+        }
+        MockReply::not_found()
+    })
+    .await;
+
+    let ep = Endpoint::new(Profile {
+        base_url: format!("http://{addr}/v1"),
+        max_attempts: 3,
+        stream: false,
+        ..Profile::default()
+    })
+    .unwrap();
+
+    let switched = ep
+        .switch_gate_model("flaky-model")
+        .await
+        .unwrap()
+        .expect("retried switch succeeded");
+    assert_eq!(switched.status, "switched");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    let err = ep.switch_gate_model("bad-model").await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<GateSwitchError>(),
+        Some(GateSwitchError::InvalidModel { detail }) if detail.contains("unknown model bad-model")
+    ));
+
+    // Endpoint::attempt preserves sanitized JSON error diagnostics on non-2xx.
+    let chat_err = ep
+        .complete(
+            &[builder_core::protocol::Message::text(
+                builder_core::protocol::Role::User,
+                "hi",
+            )],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        chat_err
+            .to_string()
+            .contains("context length exceeded 65536"),
+        "{chat_err}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn transient_props_timeout_is_not_cached_permanently() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let (addr, server) = spawn_mock(move |req| {
+        if req.target.starts_with("/props?") {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return MockReply::json(503, "Service Unavailable", &json!({"error": "starting"}));
+            }
+            return MockReply::json(
+                200,
+                "OK",
+                &json!({
+                    "total_slots": 2,
+                    "default_generation_settings": {"n_ctx": 98304}
+                }),
+            );
+        }
+        MockReply::not_found()
+    })
+    .await;
+
+    let ep = Endpoint::new(Profile {
+        base_url: format!("http://{addr}/v1"),
+        ..Profile::default()
+    })
+    .unwrap();
+
+    // First probe returns 503 (transient) -> None, NOT cached.
+    assert_eq!(ep.context_capacity().await, None);
+    // Second probe succeeds and caches the real props.
+    assert_eq!(ep.context_capacity().await, Some(98_304));
+    assert_eq!(ep.parallel_capacity().await, Some(2));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn transport_reuse_compares_resolved_credentials_not_their_config() {
+    // The process environment cannot be mutated here, so the resolved value
+    // is varied through which env var the profile names. Cargo sets both.
+    let name = std::env::var("CARGO_PKG_NAME").unwrap();
+    let by_env = |var: &str| Profile {
+        base_url: "http://127.0.0.1:9/v1".into(),
+        api_key_env: Some(var.into()),
+        ..Profile::default()
+    };
+    let ep = Endpoint::new(by_env("CARGO_PKG_NAME")).unwrap();
+
+    // Same config: reusable. Different config resolving to the same secret:
+    // reusable, because the credential on the wire is unchanged.
+    assert!(ep.can_reuse_transport(&by_env("CARGO_PKG_NAME")));
+    assert!(ep.can_reuse_transport(&Profile {
+        api_key: Some(Secret::Literal(name.clone())),
+        api_key_env: None,
+        ..by_env("")
+    }));
+    // A different resolved credential is not, nor is a header secret change.
+    assert!(!ep.can_reuse_transport(&by_env("CARGO_PKG_VERSION")));
+    let header = |var: &str| Profile {
+        headers: [(
+            "x-team".to_string(),
+            Secret::Environment { env: var.into() },
+        )]
+        .into(),
+        ..by_env("CARGO_PKG_NAME")
+    };
+    let with_header = Endpoint::new(header("CARGO_PKG_NAME")).unwrap();
+    assert!(with_header.can_reuse_transport(&header("CARGO_PKG_NAME")));
+    assert!(!with_header.can_reuse_transport(&header("CARGO_PKG_VERSION")));
+}
+
+#[tokio::test]
+async fn model_list_errors_never_embed_the_request_url() {
+    let (addr, server) =
+        spawn_mock(|_| MockReply::json(401, "Unauthorized", &json!({"error": "nope"}))).await;
+    let ep = Endpoint::new(Profile {
+        base_url: format!("http://{addr}/v1"),
+        ..Profile::default()
+    })
+    .unwrap();
+    let message = ep.models().await.unwrap_err().to_string();
+    assert!(message.contains("401"), "{message}");
+    assert!(!message.contains(&addr.to_string()), "{message}");
     server.abort();
 }

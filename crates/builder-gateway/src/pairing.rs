@@ -1,6 +1,6 @@
 //! Invitation lifecycle and authenticated device enrollment.
 use super::security::{
-    constant_time_equal, hash, identity, is_hex_secret, problem, require_origin, secret,
+    constant_time_equal, hash, identity, is_hex_secret, peer_ip, problem, require_origin, secret,
 };
 use super::storage::{DeviceRecord, save_device};
 use super::{CompletedEnrollment, INVITATION_LIFETIME, Invitation, MAX_INVITATIONS, Shared};
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{Extensions, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use builder_remote_protocol::Credential;
@@ -18,8 +18,9 @@ use std::{sync::Arc, time::Instant};
 pub(super) async fn gateway_status(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Response {
-    let owner = match identity(&headers, &shared) {
+    let owner = match identity(&headers, peer_ip(&extensions), &shared) {
         Ok(owner) => owner,
         Err(response) => return *response,
     };
@@ -50,8 +51,9 @@ pub(super) async fn gateway_status(
 pub(super) async fn create_invitation(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Response {
-    let owner = match identity(&headers, &shared) {
+    let owner = match identity(&headers, peer_ip(&extensions), &shared) {
         Ok(owner) => owner,
         Err(response) => return *response,
     };

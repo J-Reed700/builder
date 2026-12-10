@@ -74,7 +74,6 @@ pub(super) fn start_compaction(
     let session = agent.session.clone();
     let approval = agent.approval;
     let max_rounds = agent.max_rounds;
-    let calibration = agent.calibration.clone();
     let worker = std::thread::Builder::new()
         .name("builder-compaction".into())
         .spawn(move || {
@@ -87,6 +86,7 @@ pub(super) fn start_compaction(
                 let memory = builder::memory::MemoryRuntime::from_config(&config)?;
                 let provider = Endpoint::new(profile.clone())?;
                 let compact_agent = Agent {
+                    extensions: None,
                     provider,
                     memory,
                     profile,
@@ -94,7 +94,6 @@ pub(super) fn start_compaction(
                     session,
                     approval,
                     max_rounds,
-                    calibration,
                 };
                 let event_state = worker_state.clone();
                 let session_for_interrupt = compact_agent.session.clone();
@@ -258,6 +257,7 @@ mod tests {
             ..Profile::default()
         };
         Agent {
+            extensions: None,
             provider: Endpoint::new(profile.clone()).unwrap(),
             memory: None,
             profile,
@@ -265,7 +265,6 @@ mod tests {
             session,
             approval: ApprovalMode::Trust,
             max_rounds: None,
-            calibration: Default::default(),
         }
     }
 

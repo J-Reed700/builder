@@ -58,17 +58,39 @@ While the model writes an action, such as a large edit after a line of prose, th
 
 Configure `auto_compact = false` to disable automatic summaries, or `compact_at_percent = 75` (50–90) to change the threshold in a model profile. Status shows the setting. These defaults also apply to existing profiles missing the new fields. Compaction uses the same endpoint without tools and adds model requests; it does not make inference faster. Its generation budget follows `max_output_tokens` up to 16,384. The accepted handoff allowance scales with the material being replaced and the context window, from 4,096 to 16,384 estimated tokens; it can use at most one quarter of the older context and one tenth of the full window. Hidden reasoning is stored in the transcript but excluded from prompt estimates and handoff sizing because it is not sent back, unless the profile sets `reasoning_history = "send"`; then the threshold check, the status percentage and the retained tail count it. If a fragment hits the output limit, Builder discards that partial summary and retries it once with twice the allowance (up to 32,768), reserving room in the context beforehand. A genuinely oversized visible handoff gets one separate shortening retry from the original evidence. Empty, tool-bearing, and oversized results report distinct errors; none replace saved history.
 
-Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 32,768 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
+Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/clear`, `/cancel`, `/rewind`, `/attach PATH`, `/exit`.
+Inside a conversation: `/help`, `/status`, `/settings`, `/model`, `/profile`, `/plan`, `/escalate`, `/set`, `/schedule`, `/memory`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/exit`. Press `/` for the same list with descriptions.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
-Use `/cancel` after pausing to end the pending response without sending another request. Use `/rewind` to archive the latest user message and everything after it, then restore that message as an editable draft. Edit it and press Enter to restart from that point; repeat `/rewind` to move back another user turn. The restored original draft survives restarting Builder. Prompts over 16 KiB are folded as paste blocks; small prompts remain directly editable. In `--plain` mode, Enter resends the displayed draft and typing replaces it.
+Use `/cancel` after pausing to end the pending response without sending another request. Use `/rewind` to archive the latest user message and everything after it, then restore that message as an editable draft. By default it also restores the workspace files that turn changed (see below); `--keep-files` leaves the files as they are. Edit the message and press Enter to restart from that point; repeat `/rewind` to move back another user turn. `/undo [N]` archives the last N turns (default 1) and restores their files without restoring a draft. The restored original draft survives restarting Builder. Prompts over 16 KiB are folded as paste blocks; small prompts remain directly editable. In `--plain` mode, Enter resends the displayed draft and typing replaces it.
 
-Rewind changes conversation context only: **file edits and other tool side effects remain**. The original transcript is retained in `/history archived`, and old tool IDs remain reserved. An interrupted tool with an uncertain outcome still stops for inspection—even with `--auto`. When a follow-up discovers that condition, the new message is saved; inspect the workspace and use `/retry` to continue.
+`/undo` and `/rewind` restore files from per-turn checkpoints that Builder records when its file tools edit, write or create a file: edited files return to their content before the turn, files the turn created are deleted, and a warning names any file that was changed outside Builder since. Content found on disk that Builder did not write (an edit of yours, or a file you recreated after the turn deleted it) is first saved under `.builder/backups/` and reported with its backup path; if it cannot be saved, or a file's own pre-turn backup is missing, the undo stops before changing anything. Only file content is restored, not permissions. **Shell commands, files changed by other processes, and other tool side effects are not rolled back**, and `/rewind --keep-files` skips the restore. The original transcript is retained in `/history archived`, and old tool IDs remain reserved. An interrupted tool with an uncertain outcome still stops for inspection—even with `--auto`. When a follow-up discovers that condition, the new message is saved; inspect the workspace and use `/retry` to continue.
 
-`/attach` sends small files (up to 200 lines and 12 KiB of formatted output) through the workspace read tool into the conversation. For larger files, send the path and describe the relevant question so the agent can search and read a targeted range. The workspace's root `AGENTS.md` is captured in the system message when the session is created. The model is instructed to respect additional applicable instructions it discovers.
+`/attach` sends small files (up to 200 lines and 12 KiB of formatted output) through the workspace read tool into the conversation. For larger files, send the path and describe the relevant question so the agent can search and read a targeted range. Project instructions and rules are loaded separately; see [Instructions and rules](#instructions-and-rules).
+
+## Instructions and rules
+
+Builder reads project instructions into two layers.
+
+- **At session start**, into the system prompt (so the server's prompt cache is reused every round): the user-global `AGENTS.md` in the config directory (`~/.config/builder/AGENTS.md`), then the workspace root's `AGENTS.md`, `CLAUDE.md` and `.builder/AGENTS.md`, in that order. A link that leaves the workspace is skipped with a warning. A resumed session keeps the system prompt it was created with.
+- **For each request**, as trailing runtime context that never changes the cached prefix, based on the files the session has read or edited: the `AGENTS.md` and `CLAUDE.md` in each parent directory of those files, shallowest first, and every `.builder/rules/*.md` rule that matches them. Vendor, build and version-control directories (`.git`, `node_modules`, `vendor`, `target`, `dist`, `build`, `.venv`, `venv`, `__pycache__`, `.tox`), matched by whole directory name at any depth (so `.github` is searched), are never searched, because their `AGENTS.md` files belong to dependencies.
+
+A rule is a Markdown file with optional YAML frontmatter:
+
+```markdown
+---
+globs: ["src/**/*.rs", "crates/**/*.rs"]   # or `paths:`; inline, block list or one string
+always_apply: false                         # or `alwaysApply`
+description: Rust conventions
+---
+Return `Result`; never `unwrap()` in library code.
+```
+
+A rule applies when a touched file matches one of its globs (`*`, `**`, `?`, `[a-z]`, `{a,b}`; a pattern without `/` also matches the file name, and a leading `/` or `./` anchors it at the workspace root), or when `always_apply` is true. Other frontmatter keys are ignored, whatever their shape. A rule with neither globs nor `always_apply`, including a file without frontmatter, would never apply, so Builder reports it instead of silently ignoring it.
+
+Each file may be at most 64 KiB; static instructions together at most 128 KiB, dynamic ones 24 KiB across at most 16 sections, and at most 64 rule files are read. Secrets in instruction files are redacted. A file that is oversized, unreadable, malformed or over budget is skipped with a warning (on stderr at session start, or a notice during a run, shown once per run); it never prevents a session from starting. When the dynamic sections exceed their budget, the shallowest are shortened or dropped first, so the most specific directory's instructions survive. Remote chats and scheduled runs load instructions the same way.
 
 ## Persistence and recovery
 
@@ -121,7 +143,25 @@ Consecutive reads, searches, file listings and subagent calls in one model respo
 
 The approval prompt shows the full proposed content, exact replacement, or shell command. A shell command runs until it exits, however long a build or test suite takes; the model sets `timeout_secs` only for a command that may never exit, such as a server, and `pipeline.command_timeout_secs` (default 0, no cap) caps every command when set. Cancelling the turn kills the command's process group. Edits require an unambiguous old-text match. Replacements use a temporary file plus rename; existing files are backed up under `.builder/backups/`. Parent directories must already exist. Search and listing respect ignore files. File tools reject workspace escape paths and symlinks pointing outside the workspace, and protect `.git` and `.builder` internals.
 
-Shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace. On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
+**Allowlists.** `[permissions]` in `config.toml` lets chosen actions skip the prompt under `--approval ask` in interactive chat and `run`:
+
+```toml
+[permissions]
+allow_tools = ["edit_file"]
+allow_shell_prefixes = ["cargo test", "git status"]
+```
+
+`allow_tools` names tools approved at every risk level. A shell prefix matches whole tokens (`cargo test` allows `cargo test --workspace`, not `cargo test_evil`), and a command containing `;`, `&&`, `||`, `|`, `&`, backticks, `$(`, a redirection or a newline never matches one. The allowlists never override `--approval read-only`, which denies every write and command, and `--auto` approves everything anyway. Unknown fields in the table are rejected.
+
+The approval prompt also offers session grants. For a tool other than a shell command, `[a]lways` approves every later call of that tool at the same risk level (a grant for a verification run does not cover applying a patch). A shell command never offers `[a]lways`: it offers `[p]`, which names exactly what it grants. For an ordinary command that is the program with any arguments (`` `ls` with any arguments ``); for a subcommand tool it is the subcommand (`` `cargo test` with any arguments ``). Everything that could approve more than you saw grants only that exact command, compared as written (trimmed at both ends, never with whitespace inside it collapsed): shells (`sh`, `bash`, `zsh`, `busybox`, ...), interpreters (`python*`, `node*`, `ruby*`, `perl*`, `java`, ...), wrappers and launchers (`env`, `sudo`, `nice`, `timeout`, `xargs`, `ssh`, ...), `awk`, `sed`, `tar`, shell builtins (`eval`, `exec`, `source`), `make` and `just`, downloaders (`curl`, `wget`), destructive binaries (`rm`, `dd`, `mkfs*`, `chmod`, `chown`), subcommand tools given a leading flag (`git -C . push`), and the subcommands that run code (`npm`/`yarn`/`pnpm` `run`, `exec`, `x`, `dlx`; `npx`, `bunx`, `uvx`, `pipx` `run`; `cargo run`, `go run`, `docker`/`podman` `run` and `exec`, `kubectl exec`). The program name ignores quotes, backslashes and the directory, so `"sh"` and `/bin/sh` count as `sh`; a command whose first word is an expansion, glob or assignment (`$SHELL`, `FOO=1 cmd`) and compound commands offer no `[p]`. Session grants end on `/profile`, `/escalate`, an automatic profile switch and `/clear`, and `/status` lists them. Remote chats and scheduled runs do not use these allowlists.
+
+By default shell commands run with **your user permissions**, not in an OS sandbox, and can access paths outside the workspace (see the optional sandbox below). On Unix, Builder owns a process group and terminates its non-detached descendants when a tool completes, times out, or is cancelled. Deliberately detached descendants are outside that guarantee; Windows currently kills the direct child only. File path checks are not an OS security boundary against concurrent malicious filesystem changes.
+
+Hooks and MCP servers run commands, so a workspace's own `.builder/hooks.toml` and `.builder/mcp.json` are ignored until you list its canonical path in `trusted_workspaces = ["/path/to/repo"]` in your user `config.toml`; an untrusted workspace that has either file prints a one-line notice at startup and in `builder doctor`. Your user-global `hooks.toml` and `mcp.json` always apply; they live in Builder's config directory, which follows `--home`/`BUILDER_HOME`, then `XDG_CONFIG_HOME`, then `~/.config/builder`. Trust is by path, not by content: a `git pull` or an unsandboxed shell command that rewrites a trusted workspace's `.builder/hooks.toml` or `mcp.json` takes effect at the next start without a prompt, so trust only repositories whose updates you review. File tools never read or write anything inside the config directory, even when the workspace contains it (a workspace of `~`).
+
+A hooks file that fails to load blocks every tool call with the reason. `PreToolUse` hooks run for every tool call that no deny, plan mode or `--approval read-only` has refused already, read-only ones included, and receive the call as JSON on stdin with its raw, unredacted and untruncated arguments, so a guard sees the whole command or file content however long. Hook commands run with the workspace root as their working directory, which the agent can edit: point hooks at scripts by absolute path, outside the workspace. Hooks for a batch of parallel reads run concurrently, so a stateful hook must tolerate overlap. `PostToolUse` hooks run once for every tool call that ran, from the same place as `PreToolUse`: file and shell tools, reads, MCP tools, `read_skill`, subagents and worktree subagents, `research` (including `candidate_apply`), memory tools and `todo_write`. A call that was refused, blocked by a `PreToolUse` hook or declined by you does not run them. Each hook's output is appended to the call's result, so the model reads it in its next request, and a hook marked `run_on_error` also runs for a failed call and its output is appended to the error. A `research` result carries it in a `hook_feedback` field. A broken hooks file also blocks internal calls such as `/undo` and `/rewind`; fix or remove the file first. A research `candidate_test` and a worktree subagent run under the same hooks and sandbox policy as their parent.
+
+With `BUILDER_SANDBOX` set to `1`, `true`, `yes` or `on` (case-insensitive), shell commands run in a Linux `bwrap` sandbox: read-only root, writable workspace and private `/tmp`, private PID/IPC/UTS namespaces, no capabilities, and no network unless `BUILDER_SANDBOX_NETWORK=1`. Credentials stay hidden: `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/hub`, `~/.kube`, `~/.docker`, `~/.gnupg`, `~/.azure`, `~/.terraform.d` and Builder's own config directory are empty inside the sandbox, and `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml` and `~/.cargo/credentials` read as empty read-only files, even when the workspace is your home directory or contains it. A workspace that is inside one of the hidden directories is refused. The workspace's `.builder`, `.git/hooks` and `.git/config`, and each submodule's `hooks` and `config` under `.git/modules`, are read-only so a command cannot plant code that later runs outside the sandbox. That also means `git config`, `git remote add` and `git checkout -b` fail inside the sandbox (git cannot rewrite a read-only `.git/config`); run them outside it. The rest of the host stays readable (`/etc`, other users' homes) and sockets such as `/run/docker.sock` stay connectable, so the sandbox limits writes and hides credentials but is not a full jail. Commands are refused, never run unsandboxed, when `bwrap` is unavailable, when the platform is not Linux, or when `BUILDER_SANDBOX` is anything other than `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`/empty. The proxy variables `HTTP_PROXY` and `HTTPS_PROXY` are passed to commands unchanged, userinfo included, so builds behind an authenticated proxy work; tool output masks the password.
 
 ## Configuration
 
@@ -140,15 +180,17 @@ model = "qwen3:8b"
 # api_key_env = "MY_MODEL_API_KEY"
 stream = true
 tools = true
-context_tokens = 32768
-max_output_tokens = 4096
+context_tokens = 65536
+max_output_tokens = 16384
 max_attempts = 5
 connect_timeout_secs = 10
-idle_timeout_secs = 90
+idle_timeout_secs = 300
 request_timeout_secs = 900
 # "strip" (default) | "send" — see below
 reasoning_history = "strip"
 ```
+
+These are the built-in defaults. Earlier versions defaulted to `context_tokens = 32768`, `max_output_tokens = 4096` and `idle_timeout_secs = 90`; a profile that omits a field now gets the values shown, while a value written in `config.toml` is always kept.
 
 `reasoning_history` decides whether an assistant turn's reasoning
 (`reasoning_content`) goes back to the server with the history. Thinking stays
@@ -167,6 +209,14 @@ On a template with Qwen's `preserve_thinking` switch, a stripped history still
 renders an empty think block for every earlier turn. Add `preserve_thinking =
 false` to the profile's `extra_body.chat_template_kwargs` to render earlier
 turns as visible output only.
+
+`stream_usage = true`, the default, asks streamed OpenAI-compatible responses
+to include token usage (`stream_options.include_usage`), which calibrates the
+context estimate. Set it to `false` for a server that rejects the
+`stream_options` field. Claude profiles always report usage, so it does not
+apply there. With it off the estimate stays uncalibrated at Builder's
+conservative byte count, roughly twice the real prompt, so automatic
+compaction starts earlier.
 
 ### Import Continue or OpenCode models
 
@@ -212,7 +262,7 @@ Two credential kinds are accepted:
 - **API key** (`sk-ant-api…`, from the Anthropic Console): sent as `x-api-key`.
 - **Claude Pro/Max OAuth token** (`sk-ant-oat…`, e.g. from `claude setup-token`): sent as `Authorization: Bearer`, with the `oauth-2025-04-20` and `claude-code-20250219` betas and the Claude Code identity, which the subscription endpoint requires.
 
-Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`extra_body.thinking`) is not yet supported in tool loops because Builder does not persist thinking signatures.
+Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`extra_body.thinking`) works for a turn that answers without calling a tool. Builder does not persist thinking signatures, and Anthropic requires the signed thinking block to be passed back for the last assistant message of a tool-use loop, so `thinking` is left out of any request whose last assistant message made a tool call (the rest of that loop runs without it). It is sent again on the first request after a final answer, such as the next user message.
 
 ### Authentication and advanced settings
 
@@ -265,7 +315,7 @@ An opt-in live test exercises a resumed compacted investigation against the conf
 BUILDER_LIVE_CONFIG_HOME="/path/to/builder/config-directory" cargo test --test live_progress compacted_investigation_reaches_a_real_edit -- --ignored --nocapture
 ```
 
-The context estimate uses serialized bytes divided by two plus message overhead; tool definitions and reserved output also count. It is a planning estimate, not the model's tokenizer, and deliberately high: typical tokenizers average three to four bytes per token, so on its own it runs close to twice the real prompt. When the server reports usage (`usage.prompt_tokens` from OpenAI-compatible servers, which Builder requests on streams with `stream_options.include_usage`; input plus cache tokens from Claude), each report anchors the estimate: the part of the next request the server already counted is taken exactly, and only growth since then is estimated at the conservative rate. The compaction trigger, the context-budget check, and the compaction notices use this calibrated figure. A report implying more than eight bytes per token is ignored as partial. Match `context_tokens` to the actual server context setting; against llama.cpp the probe corrects a value that is too large, but not one that is too small. The compaction status line displays both the estimate and configured window so the active value is visible. A server can still reject a request if its tokenizer or configured limit differs.
+The context estimate uses serialized bytes divided by two plus message overhead; tool definitions and reserved output also count. It is a planning estimate, not the model's tokenizer, and deliberately high: typical tokenizers average three to four bytes per token, so on its own it runs close to twice the real prompt. When the server reports usage (`usage.prompt_tokens` from OpenAI-compatible servers, which Builder requests on streams with `stream_options.include_usage` unless the profile sets `stream_usage = false`; input plus cache tokens from Claude), the latest report for each endpoint and model is saved with the session and calibrates later requests: the conversation and the tool and runtime overhead share one measured density: each is scaled by it up to its own measured share, and growth beyond that share counts at the conservative rate. Remote turns and resumed sessions keep the calibration, and so do subagents that run the same endpoint and model as their parent; after a model switch the new model is uncalibrated until its first report, and switching back finds the earlier model's report. The compaction trigger, the context-budget check, and the compaction notices use this calibrated figure. A report implying more than eight bytes per token is ignored as partial, one implying more than one token per byte is ignored as bogus, and the measured density can fall by at most one eighth per report, so one short report cannot shrink the budget in a single step. A server that keeps undercounting above that floor cannot be told apart from a denser tokenizer, and is trusted after a few reports. Match `context_tokens` to the actual server context setting; against llama.cpp the probe corrects a value that is too large, but not one that is too small. The compaction status line displays both the estimate and configured window so the active value is visible. A server can still reject a request if its tokenizer or configured limit differs.
 
 Resume uses the saved workspace and profile name. Profiles are resolved at startup, so editing a profile's endpoint/model changes subsequent runs. `--profile` can explicitly override the saved profile. No API keys are copied to the session. `doctor` runs active protocol conformance probes and stores their structured results by a non-secret endpoint/model/settings fingerprint. A passing probe establishes the tested protocol behavior, not coding quality.
 

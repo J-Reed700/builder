@@ -63,6 +63,9 @@ impl MemoryRuntime {
                     origin_session: session.into(),
                     origin_seq: store.memory_latest_seq(session)?,
                     created_at: String::new(),
+                    pinned: false,
+                    confidence: None,
+                    last_verified_at: None,
                 };
                 json!(store.memory_put(&scope, *expected_revision, memory)?)
             }

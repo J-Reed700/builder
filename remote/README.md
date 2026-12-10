@@ -145,6 +145,13 @@ If your model profile reads credentials from environment variables, add them to
 `~/.config/builder/remote.env` and restart the service. The installer will tell
 you if systemd lingering must be enabled to stay connected after logout.
 
+The service rides out proxy restarts and tunnel outages by itself, and its
+`Status:` line in `systemctl --user status` says what it is doing. Every
+connection step has a deadline and systemd's watchdog restarts anything that
+hangs past one. It stops only when the gateway refuses this computer's
+credential (exit status 78); generate a new connect command to re-pair. See
+[Connection lifecycle](../docs/REMOTE_CONTROL.md#connection-lifecycle).
+
 ## Update
 
 Update the gateway container:
@@ -163,6 +170,12 @@ Pairing credentials and conversations are preserved.
   tunnel.
 - Do not publish port 8080 directly to the internet. The supplied Compose file
   binds it to `127.0.0.1` by default.
+- On a shared Docker proxy network, set `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes, with no leading
+  or trailing whitespace, or the gateway refuses to start; sent by
+  your proxy in `X-Builder-Proxy-Secret` or `BUILDER_GATEWAY_PROXY_SECRET_HEADER`)
+  and/or `BUILDER_GATEWAY_TRUSTED_PROXIES` (comma-separated IPs, CIDRs, or
+  `loopback`) so peer containers cannot spoof `Remote-User`. The gateway logs a
+  startup warning when header auth runs without either restriction.
 - Only the single-use connector path bypasses browser SSO; it still requires a
   pairing code or saved device credential.
 - The gateway stores pairing state in `builder-gateway-data`. It does not mount

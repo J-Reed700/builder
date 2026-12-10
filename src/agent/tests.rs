@@ -142,7 +142,7 @@ fn no_progress_streak_counts_every_tool_and_resets_only_for_change_or_instructio
     ] {
         append_result(&mut history, name, result);
     }
-    assert_eq!(no_progress_streak(&history, &outcomes), 16);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 16);
     let repetitions = tool_guard_state(&history, &outcomes).repetitions;
     assert_eq!(
         repetitions
@@ -185,12 +185,12 @@ fn no_progress_streak_counts_every_tool_and_resets_only_for_change_or_instructio
         "ERROR: this is arbitrary tool text, not status",
     );
     outcomes.insert(changed, ToolOutcome::Changed);
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
     assert!(tool_guard_state(&history, &outcomes).repetitions.is_empty());
     append_result(&mut history, "search", "one match");
-    assert_eq!(no_progress_streak(&history, &outcomes), 1);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 1);
     history.push(Message::text(Role::User, "new instruction"));
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
     assert!(tool_guard_state(&history, &outcomes).repetitions.is_empty());
 }
 
@@ -228,7 +228,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
             ToolOutcome::Succeeded,
         );
     }
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
 
     append(
         &mut history,
@@ -238,7 +238,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "source 11",
         ToolOutcome::Succeeded,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 1);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 1);
 
     append(
         &mut history,
@@ -248,7 +248,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "updated source 11",
         ToolOutcome::Succeeded,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 0);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
 
     append(
         &mut history,
@@ -258,7 +258,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "ERROR: missing",
         ToolOutcome::Failed,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 1);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 1);
 
     append(
         &mut history,
@@ -268,7 +268,7 @@ fn unique_successful_inspection_evidence_resets_stagnation() {
         "   ",
         ToolOutcome::Succeeded,
     );
-    assert_eq!(no_progress_streak(&history, &outcomes), 2);
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 2);
 }
 
 #[test]
@@ -750,29 +750,106 @@ fn step_focus_counts_calls_on_the_current_item_until_the_plan_or_a_file_moves() 
 }
 
 #[test]
-fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading() {
-    for tool in [
-        "write_file",
-        "edit_file",
-        "multi_edit",
-        "shell",
-        "todo_write",
-    ] {
-        assert!(FocusStage::Read.offers(tool), "{tool}");
-        assert!(FocusStage::Edit.offers(tool), "{tool}");
+fn a_failed_apply_patch_asks_for_the_files_current_text() {
+    let mut history = vec![Message::text(Role::User, "fix it")];
+    let mut outcomes = Outcomes::new();
+    exchange(
+        &mut history,
+        &mut outcomes,
+        "p1",
+        "apply_patch",
+        json!({"path":"a.rs","patch":"--- a\n+++ a\n"}),
+        "ERROR: the patch does not apply",
+        Some(ToolOutcome::Failed),
+    );
+    assert!(step_focus(&history, &outcomes).edit_failed);
+}
+
+#[test]
+fn a_first_read_of_a_skill_is_new_evidence_like_any_other_inspection() {
+    let mut history = vec![Message::text(Role::User, "task")];
+    let mut outcomes = Outcomes::new();
+    for id in ["s1", "s2"] {
+        exchange(
+            &mut history,
+            &mut outcomes,
+            id,
+            "shell",
+            json!({"command": id}),
+            "ok",
+            Some(ToolOutcome::Succeeded),
+        );
     }
-    assert!(FocusStage::Read.offers("read_file"));
-    assert!(!FocusStage::Edit.offers("read_file"));
-    for tool in [
-        "search",
-        "list_files",
-        "code_search",
-        "subagent",
-        "research",
-        "memory_search",
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 2);
+    exchange(
+        &mut history,
+        &mut outcomes,
+        "k1",
+        "read_skill",
+        json!({"name":"deploy"}),
+        "skill body",
+        Some(ToolOutcome::Succeeded),
+    );
+    assert_eq!(no_progress_streak(&history, &outcomes, 0), 0);
+}
+
+#[test]
+fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading() {
+    let decode = |name: &str, arguments: serde_json::Value| {
+        builder_tools::Action::from_call(&ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: arguments.to_string(),
+            },
+        })
+        .unwrap()
+    };
+    for (tool, arguments) in [
+        ("write_file", serde_json::json!({"path":"a","content":"b"})),
+        (
+            "edit_file",
+            serde_json::json!({"path":"a","old":"b","new":"c"}),
+        ),
+        (
+            "multi_edit",
+            serde_json::json!({"path":"a","edits":[{"old":"b","new":"c"}]}),
+        ),
+        (
+            "apply_patch",
+            serde_json::json!({"path":"a","patch":"--- a\n+++ a\n"}),
+        ),
+        ("shell", serde_json::json!({"command":"cargo test"})),
+        ("shell_bg", serde_json::json!({"command":"cargo test"})),
+        ("shell_logs", serde_json::json!({"id":"j"})),
+        ("shell_stop", serde_json::json!({"id":"j"})),
+        ("todo_write", serde_json::json!({"todos":[]})),
     ] {
-        assert!(!FocusStage::Read.offers(tool), "{tool}");
-        assert!(!FocusStage::Edit.offers(tool), "{tool}");
+        let action = decode(tool, arguments);
+        assert!(FocusStage::Read.offers(&action), "{tool}");
+        assert!(FocusStage::Edit.offers(&action), "{tool}");
+    }
+    let read = decode("read_file", serde_json::json!({"path":"a"}));
+    assert!(FocusStage::Read.offers(&read));
+    assert!(!FocusStage::Edit.offers(&read));
+    for (tool, arguments) in [
+        ("search", serde_json::json!({"query":"q"})),
+        ("list_files", serde_json::json!({})),
+        ("code_search", serde_json::json!({"query":"q"})),
+        (
+            "subagent",
+            serde_json::json!({"description":"d","prompt":"p"}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"status"}}),
+        ),
+        ("memory_search", serde_json::json!({"query":"q"})),
+    ] {
+        let action = decode(tool, arguments);
+        assert!(!FocusStage::Read.offers(&action), "{tool}");
+        assert!(!FocusStage::Edit.offers(&action), "{tool}");
     }
     assert!(FocusStage::Read < FocusStage::Edit);
 }
@@ -1470,6 +1547,7 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
     let workspace = tempfile::tempdir().unwrap();
     let initial = Profile::default();
     let mut agent = super::Agent {
+        extensions: None,
         provider: MockCapProvider(None),
         memory: None,
         profile: initial.clone(),
@@ -1495,12 +1573,17 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
     let mut next = initial;
     next.model = "qwen4-35b-a3b-ud-q6_k_xl".into();
     next.context_tokens = 262_144;
-    let fit = agent
+    agent
         .reconfigure(next, MockCapProvider(Some(131_072)))
         .await
-        .unwrap()
-        .expect("smaller server window should refit");
+        .unwrap();
+    let fit = agent
+        .context_fit()
+        .await
+        .expect("smaller server window should lower the window");
     assert_eq!(fit.server, 131_072);
     assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
-    assert_eq!(agent.profile.context_tokens, 131_072);
+    // The profile keeps what was configured; the window is derived from it.
+    assert_eq!(agent.profile.context_tokens, 262_144);
+    assert_eq!(agent.effective_context().await, 131_072);
 }

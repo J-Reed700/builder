@@ -72,6 +72,7 @@ fn agent(
     replies: Vec<Message>,
 ) -> Agent<Replies> {
     Agent {
+        extensions: None,
         provider: Replies(Mutex::new(replies)),
         memory: None,
         profile,
@@ -79,7 +80,6 @@ fn agent(
         session: session.into(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
-        calibration: Default::default(),
     }
 }
 

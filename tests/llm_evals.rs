@@ -537,6 +537,7 @@ async fn live_behavior_suite() -> Result<()> {
             drop(store);
             let mut store = Store::open(temp.path())?;
             let agent = Agent {
+                extensions: None,
                 memory: builder::memory::MemoryRuntime::from_config(&config)?,
                 provider: Endpoint::new(profile.clone())?,
                 profile: profile.clone(),
@@ -544,7 +545,6 @@ async fn live_behavior_suite() -> Result<()> {
                 session: session.clone(),
                 approval: ApprovalMode::Ask,
                 max_rounds: Some(20),
-                calibration: Default::default(),
             };
             let started = Instant::now();
             let mut prompts = 0;

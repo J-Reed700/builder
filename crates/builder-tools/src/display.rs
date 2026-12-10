@@ -25,13 +25,29 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
             (query, glob) => format!("{query} in {glob}"),
         },
         "code_search" => field("query").to_owned(),
-        SUBAGENT_TOOL => field("description").to_owned(),
+        SUBAGENT_TOOL => {
+            let desc = field("description");
+            if field("isolation") == "worktree" {
+                format!("{desc} [worktree]")
+            } else {
+                desc.to_owned()
+            }
+        }
         "write_file" | "edit_file" => field("path").to_owned(),
+        "apply_patch" => match args["edits"].as_array().map(Vec::len) {
+            Some(count) => format!("{} · {count} edits", field("path")),
+            None => field("path").to_owned(),
+        },
         "multi_edit" => match args["edits"].as_array().map(Vec::len) {
             Some(count) => format!("{} · {count} edits", field("path")),
             None => field("path").to_owned(),
         },
-        "shell" => field("command").to_owned(),
+        "shell" | "shell_bg" => field("command").to_owned(),
+        "shell_logs" | "shell_stop" => field("id").to_owned(),
+        "read_skill" => match field("file") {
+            "" => field("name").to_owned(),
+            file => format!("{} · {file}", field("name")),
+        },
         "memory_search" => field("query").to_owned(),
         "memory_get" | "memory_upsert" | "memory_forget" => field("key").to_owned(),
         builder_core::todo::TOOL => {
@@ -65,6 +81,11 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
                 None => operation.to_owned(),
             }
         }
+        name if crate::mcp::is_mcp_tool_name(name) => match &args {
+            Value::Object(map) if map.is_empty() => String::new(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        },
         _ => String::new(),
     };
     one_line(&summary, 240)

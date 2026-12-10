@@ -4,7 +4,8 @@ mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{Agent, SYSTEM},
-    input::model::{ModelPick, choose, format_context_compact, model_badges},
+    input::model::{ModelPick, choose},
+    presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
 use builder_core::{
@@ -20,13 +21,23 @@ use std::io::{self, IsTerminal, Read};
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = app(Cli::parse()).await {
+    let result = app(Cli::parse()).await;
+    // The warm language-server pool is a static and is never dropped.
+    builder_tools::semantic::shutdown_global_pool().await;
+    if let Err(error) = result {
         eprintln!(
             "\n{} {}",
             style("error:").red().bold(),
             ui::safe(&format!("{error:#}"))
         );
-        std::process::exit(1);
+        let rejected = error
+            .downcast_ref::<builder::remote_connect::Rejected>()
+            .is_some();
+        std::process::exit(if rejected {
+            builder::remote_connect::EXIT_REJECTED
+        } else {
+            1
+        });
     }
 }
 
@@ -40,7 +51,7 @@ async fn app(cli: Cli) -> Result<()> {
             home.display()
         );
     }
-    let mut config = Config::load(&config_home)?;
+    let (mut config, mut baseline) = Config::load_with_baseline(&config_home)?;
     if let Some(Command::Remote {
         command,
         listen,
@@ -60,7 +71,7 @@ async fn app(cli: Cli) -> Result<()> {
     commands::config::validate_transient_override_scope(&cli)?;
 
     if let Some(Command::Config { command }) = &cli.command {
-        commands::config::run(command, &cli, &mut config, &config_home)?;
+        commands::config::run(command, &cli, &mut config, &mut baseline, &config_home)?;
         return Ok(());
     }
     if let Some(Command::Daemon { once, service }) = &cli.command {
@@ -104,7 +115,16 @@ async fn app(cli: Cli) -> Result<()> {
         _ => {}
     }
     if let Some(Command::Memory { command }) = &cli.command {
-        commands::memory::run(command, &cli, &mut config, &config_home, &home, &mut store).await?;
+        commands::memory::run(
+            command,
+            &cli,
+            &mut config,
+            &mut baseline,
+            &config_home,
+            &home,
+            &mut store,
+        )
+        .await?;
         return Ok(());
     }
     let resume = match &cli.command {
@@ -125,16 +145,30 @@ async fn app(cli: Cli) -> Result<()> {
         .profile
         .as_deref()
         .or_else(|| resume.as_ref().map(|s| s.profile.as_str()));
-    let (profile_name, base_profile) = config.profile(profile_name)?;
-    let mut overrides = ProfileOverrides::default();
-    overrides.apply_pipeline_assignments(&cli.pipeline)?;
-    overrides.apply_assignments(&cli.set)?;
-    if let Some(url) = &cli.base_url {
-        overrides.set_base_url(url)?;
-    }
-    if let Some(model) = &cli.model {
-        overrides.set_model(model)?;
-    }
+    let diagnosing = matches!(cli.command, Some(Command::Models | Command::Doctor));
+    // Diagnostics report a profile's broken references instead of refusing to
+    // start on them; every other command starts an agent on the profile.
+    let (profile_name, base_profile) = if diagnosing {
+        config.profile(profile_name)?
+    } else {
+        config.profile_for_run(profile_name)?
+    };
+    let mut overrides = match &resume {
+        Some(saved)
+            if cli.profile.is_none() || cli.profile.as_deref() == Some(saved.profile.as_str()) =>
+        {
+            let (restored, dropped) = store.restore_session_overrides(&saved.id, &base_profile)?;
+            for message in dropped {
+                eprintln!(
+                    "Warning: dropped saved override {}; resuming without it.",
+                    ui::safe(&message)
+                );
+            }
+            restored
+        }
+        _ => ProfileOverrides::default(),
+    };
+    overrides.merge_from(&cli.profile_overrides()?);
     let mut profile = overrides.apply_to(&base_profile)?;
     let mut provider = Endpoint::new(profile.clone())?;
     if cli.model.is_some()
@@ -144,12 +178,17 @@ async fn app(cli: Cli) -> Result<()> {
     {
         overrides.set_model(&canonical)?;
         profile = overrides.apply_to(&base_profile)?;
-        provider = Endpoint::new(profile.clone())?;
+        provider.reconfigure_in_place(&profile).await?;
     }
-    if matches!(cli.command, Some(Command::Models | Command::Doctor)) {
+    if diagnosing {
+        let references = config.check_references(&profile_name);
         return commands::diagnostics::run(
             matches!(cli.command, Some(Command::Doctor)),
+            references.as_ref().err(),
             &home,
+            &config_home,
+            &cli.workspace,
+            &config.trusted_workspaces,
             &profile_name,
             &profile,
             &provider,
@@ -169,46 +208,45 @@ async fn app(cli: Cli) -> Result<()> {
             || !io::stdout().is_terminal();
         if plain {
             if let Some(gate) = &catalog.gate {
-                eprintln!(
-                    "llama-gate: active {}{}",
-                    ui::safe(gate.active_model.as_deref().unwrap_or("none")),
-                    gate.per_slot_context
-                        .map_or_else(String::new, |c| format!(" · {}", format_context_compact(c)))
-                );
+                eprintln!("{}", ui::safe(&format_gate_status_line(gate)));
             }
             for entry in &catalog.models {
-                let badges = model_badges(entry, &profile.model);
-                if badges.is_empty() {
-                    println!("{}", ui::safe(&entry.id));
-                } else {
-                    println!("{}  {}", ui::safe(&entry.id), ui::safe(&badges));
-                }
+                println!(
+                    "{}",
+                    ui::safe(&format_model_entry_line(entry, &profile.model))
+                );
             }
             bail!("Interactive terminal required for --pick-model; pass --model <ID> instead");
         }
         let config_model = overrides.get("model").map(|_| base_profile.model.as_str());
-        match choose(&catalog, &profile.model, config_model)? {
+        let picker = interactive::picker_catalog(&catalog);
+        match choose(&picker, &profile.model, config_model)? {
             ModelPick::Selected(chosen) => {
                 overrides.set_model(&chosen)?;
                 profile = overrides.apply_to(&base_profile)?;
-                provider = Endpoint::new(profile.clone())?;
+                provider.reconfigure_in_place(&profile).await?;
                 interactive::prewarm_gate_if_needed(&provider, catalog.gate.as_ref(), &chosen)
                     .await?;
             }
             ModelPick::ResetToConfig => {
                 let _ = overrides.reset_key("model");
                 profile = overrides.apply_to(&base_profile)?;
-                provider = Endpoint::new(profile.clone())?;
+                provider.reconfigure_in_place(&profile).await?;
             }
             ModelPick::Cancelled => return Ok(()),
         }
     }
-    let workspace = Workspace::new(
+    let workspace = Workspace::open(
         resume
             .as_ref()
             .map(|s| s.workspace.as_path())
             .unwrap_or(&cli.workspace),
+        &config.trusted_workspaces,
+        &config_home,
     )?;
+    for notice in workspace.notices() {
+        eprintln!("  {} {}", style("!").yellow(), ui::safe(&notice));
+    }
     let initial_prompt = match &cli.command {
         Some(Command::Run { prompt, .. })
         | Some(Command::Chat {
@@ -226,17 +264,8 @@ async fn app(cli: Cli) -> Result<()> {
         session.id
     } else {
         let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
-        let instructions = workspace.root().join("AGENTS.md");
-        if instructions.is_file() {
-            let content = std::fs::read_to_string(instructions)?;
-            ensure!(
-                content.len() <= 64 * 1024,
-                "Workspace AGENTS.md exceeds 64 KiB"
-            );
-            system.push_str(&format!(
-                "\n\nWorkspace instructions (AGENTS.md):\n{content}"
-            ));
-        }
+        builder::instructions::InstructionLoader::new(workspace.root(), Some(&config_home))
+            .append_static_instructions(&mut system);
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,
@@ -245,6 +274,9 @@ async fn app(cli: Cli) -> Result<()> {
         )?
     };
     let _guard = store.lock(&session)?;
+    if !overrides.is_empty() {
+        store.save_session_overrides(&session, &overrides)?;
+    }
     let interactive = !matches!(cli.command, Some(Command::Run { .. }));
     if interactive {
         ensure!(
@@ -253,39 +285,68 @@ async fn app(cli: Cli) -> Result<()> {
         );
     }
     let max_rounds = cli.max_rounds.map(usize::from);
+    let extensions = match builder::mcp_bridge::ExtensionRuntime::load(
+        Some(&config_home),
+        workspace.root(),
+        workspace.config_trusted(),
+    ) {
+        Ok(ext) => Some(ext),
+        Err(error) => {
+            eprintln!(
+                "  {} extensions unavailable: {}",
+                style("!").yellow(),
+                ui::safe(&format!("{error:#}"))
+            );
+            None
+        }
+    };
     let mut agent = Agent {
         memory: builder::memory::MemoryRuntime::from_config(&config)?,
+        extensions: None,
         provider,
         profile,
         workspace,
         session,
         approval: cli.approval_mode(),
         max_rounds,
-        calibration: Default::default(),
     };
-    if let Some(fit) = agent.fit_context().await {
-        eprintln!(
-            "Context window: the server reports {} tokens per request; using that instead of the profile's {}.{}",
-            fit.server,
-            fit.configured,
-            fit.max_output_tokens
-                .map(|n| format!(" Output budget lowered to {n}."))
-                .unwrap_or_default()
-        );
+    if let Some(ext) = extensions {
+        agent = agent.with_extensions(ext);
+    }
+    if let Some(fit) = agent.context_fit().await {
+        eprintln!("{}", fit.notice());
     }
     if !interactive {
         agent.submit(
             &mut store,
             initial_prompt.as_deref().context("Missing prompt")?,
         )?;
-        interactive::drive(&agent, &mut store, false).await?;
+        let mut router = builder::agent::MacroPhaseRouter::new(
+            profile_name.clone(),
+            agent.profile.clone(),
+            config.profiles.clone(),
+        )
+        .starting_on_chosen_model(&overrides, &agent.profile.model);
+        let router_opt = router.is_configured().then_some(&mut router);
+        let run_result = interactive::drive(
+            &mut agent,
+            &mut store,
+            false,
+            &config.permissions,
+            router_opt,
+        )
+        .await;
+        if let Some(ext) = &agent.extensions {
+            ext.shutdown().await;
+        }
+        run_result?;
         if let Some(message) = store.messages(&agent.session)?.last() {
             println!("{}", ui::safe(message.content.as_deref().unwrap_or("")));
         }
         eprintln!("Session saved: {}", &agent.session[..8]);
         return Ok(());
     }
-    interactive::run(
+    let interactive_result = interactive::run(
         &mut agent,
         &mut store,
         initial_prompt,
@@ -299,5 +360,9 @@ async fn app(cli: Cli) -> Result<()> {
             plain_requested: cli.plain,
         },
     )
-    .await
+    .await;
+    if let Some(ext) = &agent.extensions {
+        ext.shutdown().await;
+    }
+    interactive_result
 }

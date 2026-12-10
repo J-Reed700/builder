@@ -118,3 +118,30 @@ fn event_budget_resets_after_each_committed_event() {
         );
     }
 }
+
+#[test]
+fn finish_flushes_final_buffered_event_at_eof_without_trailing_blank_line() {
+    let mut decoder = SseDecoder::default();
+    // Server closes stream after final `data:` line with no trailing `\n\n`.
+    assert!(
+        decoder
+            .push(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        decoder.finish().unwrap(),
+        [r#"{"choices":[{"finish_reason":"stop"}]}"#]
+    );
+    assert!(decoder.finish().unwrap().is_empty());
+
+    // Single trailing newline without second blank line also flushes at EOF.
+    let mut decoder = SseDecoder::default();
+    assert!(
+        decoder
+            .push(b"data: line1\ndata: line2\n")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(decoder.finish().unwrap(), ["line1\nline2"]);
+}

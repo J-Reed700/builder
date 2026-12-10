@@ -1,8 +1,8 @@
 use crate::cli::{Cli, MemoryCommand};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use builder::{memory::MemoryRuntime, ui};
 use builder_core::{
-    config::{self, Config},
+    config::{self, Config, ConfigBaseline},
     memory::{Memory, MemoryKind},
     store::Store,
 };
@@ -13,6 +13,7 @@ pub(crate) async fn run(
     command: &MemoryCommand,
     cli: &Cli,
     config: &mut Config,
+    baseline: &mut ConfigBaseline,
     config_home: &Path,
     home: &Path,
     store: &mut Store,
@@ -28,42 +29,38 @@ pub(crate) async fn run(
             document_prefix,
             embedding_revision,
         } => {
-            let previous = config.memory.clone();
-            config.memory.enabled = true;
+            // Set up on a copy: nothing is saved unless the result is usable.
+            let mut staged = config.clone();
+            staged.memory.enabled = true;
             if let Some(value) = query_prefix {
-                config.memory.query_prefix = value.clone();
+                staged.memory.query_prefix = value.clone();
             }
             if let Some(value) = document_prefix {
-                config.memory.document_prefix = value.clone();
+                staged.memory.document_prefix = value.clone();
             }
             if let Some(value) = embedding_revision {
-                config.memory.embedding_revision = value.clone();
+                staged.memory.embedding_revision = value.clone();
             }
             if *lexical {
-                config.memory.embedding_backend = config::EmbeddingBackend::Lexical;
+                staged.memory.embedding_backend = config::EmbeddingBackend::Lexical;
             } else if let Some(name) = embedding_profile {
-                config.memory.embedding_backend = config::EmbeddingBackend::Remote;
-                config.memory.embedding_profile = Some(name.clone());
+                staged.memory.embedding_backend = config::EmbeddingBackend::Remote;
+                staged.memory.embedding_profile = Some(name.clone());
             } else {
-                setup_local_memory(config, home).await?;
+                setup_local_memory(&mut staged, home).await?;
             }
-            if let Err(error) = MemoryRuntime::from_config(config) {
-                config.memory = previous;
-                return Err(error);
-            }
-            let mut latest = Config::load(config_home)?;
-            ensure!(
-                latest.memory == previous,
-                "Memory settings changed during setup; reopen /memory before saving"
-            );
-            latest.memory = config.memory.clone();
-            latest.save(config_home)?;
-            *config = latest;
+            MemoryRuntime::from_config(&staged)?;
+            config.update(config_home, Some(baseline), |latest| {
+                latest.memory = staged.memory;
+                Ok(())
+            })?;
             serde_json::json!({"enabled":true,"backend":config.memory.embedding_backend,"local_model_dir":config.memory.local_model_dir,"note":"Restart running sessions to load memory settings"})
         }
         MemoryCommand::Disable => {
-            config.memory.enabled = false;
-            config.save(config_home)?;
+            config.update(config_home, Some(baseline), |latest| {
+                latest.memory.enabled = false;
+                Ok(())
+            })?;
             serde_json::json!({"enabled":false})
         }
         MemoryCommand::Status => {
@@ -94,7 +91,10 @@ pub(crate) async fn run(
                     evidence: vec![],
                     origin_session: String::new(),
                     origin_seq: 0,
-                    created_at: String::new()
+                    created_at: String::new(),
+                    pinned: true,
+                    confidence: Some(1.0),
+                    last_verified_at: None,
                 }
             )?)
         }

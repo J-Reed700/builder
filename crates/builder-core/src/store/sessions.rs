@@ -1,9 +1,10 @@
 //! Session creation, lookup, and lifetime ownership.
-use super::{Session, SessionGuard, Store, now, private_lock_options};
+use super::{Session, SessionGuard, Store, now, private_lock_options, touch};
+use crate::config::{Profile, ProfileOverrides};
 use crate::protocol::{Message, Role};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 
 pub(super) fn insert_session(
@@ -91,5 +92,62 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Persist dynamic `/model` and `/set` runtime overrides for a session so
+    /// `builder resume` restores the exact model and overrides.
+    pub fn save_session_overrides(&mut self, id: &str, overrides: &ProfileOverrides) -> Result<()> {
+        let tx = self.journal_transaction()?;
+        if overrides.is_empty() {
+            tx.execute("DELETE FROM session_overrides WHERE session_id=?1", [id])?;
+        } else {
+            let encoded = serde_json::to_string(overrides)?;
+            tx.execute(
+                "INSERT INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET overrides=excluded.overrides, updated_at=excluded.updated_at",
+                params![id, encoded, now()],
+            )?;
+        }
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load persisted runtime overrides for a session against the profile they
+    /// will apply to, or empty defaults if none. An override that no longer
+    /// validates is dropped, not fatal: the second value describes each one so
+    /// the caller can tell the user.
+    pub fn session_overrides(
+        &self,
+        id: &str,
+        base: &Profile,
+    ) -> Result<(ProfileOverrides, Vec<String>)> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT overrides FROM session_overrides WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => ProfileOverrides::restore(&json, base),
+            None => Ok((ProfileOverrides::default(), Vec::new())),
+        }
+    }
+
+    /// [`Self::session_overrides`] for resuming a session: when entries were
+    /// dropped, the saved row is rewritten with what was kept (or deleted when
+    /// nothing was), so the same warning is not repeated on every resume.
+    pub fn restore_session_overrides(
+        &mut self,
+        id: &str,
+        base: &Profile,
+    ) -> Result<(ProfileOverrides, Vec<String>)> {
+        let (restored, dropped) = self.session_overrides(id, base)?;
+        if !dropped.is_empty() {
+            self.save_session_overrides(id, &restored)?;
+        }
+        Ok((restored, dropped))
     }
 }

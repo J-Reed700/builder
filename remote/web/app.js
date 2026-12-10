@@ -221,15 +221,31 @@ async function openSession(id, title) {
   } catch (e) { error(e.message); }
   if (!id) $('prompt').focus();
 }
+function applyApprovalCeiling(result) {
+  const ceiling = result.approval_ceiling || (result.approval_locked ? 'read-only' : result.approval_mode) || 'ask';
+  const rank = { 'read-only': 0, ask: 1, trust: 2 };
+  const maxRank = rank[ceiling] ?? 1;
+  const select = $('approval-mode');
+  if (select.options) {
+    for (const opt of Array.from(select.options)) opt.disabled = (rank[opt.value] ?? 0) > maxRank;
+  }
+  if ((rank[select.value] ?? 0) > maxRank) select.value = ceiling;
+  select.disabled = maxRank === 0;
+  select.title = maxRank === 0
+    ? 'The host was started read-only'
+    : maxRank === 1
+      ? 'The host caps permissions at ask; restart with --approval trust to allow auto-approve'
+      : '';
+}
 async function refresh() {
   if (polling || !token || $('app').hidden) return;
   polling = true;
   try {
     const result = await api('status'); if (!token) return;
     states = result.states; $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
+    applyApprovalCeiling(result);
     const current = state().approval_mode || $('approval-mode').value;
     $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
-    if (result.approval_locked) { $('approval-mode').value = 'read-only'; $('approval-mode').disabled = true; $('approval-mode').title = 'The host was started read-only'; }
     controls(); renderSessions();
     const allKey = states.map(s => s.run_id + ':' + s.phase).join('|');
     if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
@@ -249,7 +265,7 @@ async function connect(value, remember) {
   try {
     const [result, profiles] = await Promise.all([api('status'), api('profiles')]); states = result.states;
     if (!gatewayMode) rememberToken(remember ? token : '');
-    $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode; $('approval-mode').disabled = !!result.approval_locked;
+    $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode; applyApprovalCeiling(result);
     $('profile').replaceChildren(...profiles.profiles.map(p => { const option = document.createElement('option'); option.value = p.name; option.textContent = `${p.name} · ${p.model}`; return option; })); $('profile').value = profiles.default_profile;
     $('login').hidden = true; $('gateway-setup').hidden = true; $('app').hidden = false; $('error').hidden = true; await sessions();
     const latest = states.at(-1); if (latest?.session) await openSession(latest.session); else await openSession(null); await refresh();

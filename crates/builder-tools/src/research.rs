@@ -187,13 +187,15 @@ impl Snapshot {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
+            let relative = entry.path().strip_prefix(workspace.root())?;
+            if workspace.is_protected(relative) {
+                continue;
+            }
             ensure!(
                 files.len() < settings.snapshot_max_files,
                 "Source snapshot exceeds configured file limit"
             );
-            let path = entry
-                .path()
-                .strip_prefix(workspace.root())?
+            let path = relative
                 .to_str()
                 .context("Non-UTF8 source path")?
                 .to_owned();
@@ -324,7 +326,10 @@ pub async fn candidate_with_settings(
     let baseline = Snapshot::capture_with_settings(workspace, settings)?;
     let temp = tempfile::tempdir()?;
     baseline.copy_to(temp.path())?;
-    let isolated = Workspace::new(temp.path())?;
+    // The copy runs under the workspace's own hooks and sandbox policy, as
+    // a worktree child does; each inner `execute` gates again on top of the
+    // outer `research` call's gate.
+    let isolated = workspace.child_at(temp.path())?;
     apply_patches(&isolated, patches).await?;
     let tested = Snapshot::capture_with_settings(&isolated, settings)?;
     let output = check(&isolated, command, settings.command_timeout(timeout)).await?;

@@ -4,12 +4,13 @@ use super::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
     },
+    subagent::WorktreeSubagentRequest,
     subagent_slots,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     protocol::{Role, ToolCall},
-    store::{Store, ToolOutcome, ToolRunState},
+    store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
 use builder_tools::{Action, Risk};
@@ -20,6 +21,8 @@ impl<P: Provider> Agent<P> {
         store: &mut Store,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
+        plan_mode: bool,
+        no_progress_since: usize,
     ) -> Result<()> {
         // An interrupted side-effect-free call (an inspection or a subagent)
         // changed nothing, so it closes as a retryable failure, never as an
@@ -142,23 +145,27 @@ impl<P: Provider> Agent<P> {
         }
         let mut next = 0;
         while next < unresolved.len() {
-            let admitted = self.admit(store, &unresolved[next..], emit)?;
+            let mut admitted = self.admit(
+                store,
+                &unresolved[next..],
+                plan_mode,
+                no_progress_since,
+                emit,
+            )?;
             next += admitted.len();
-            let results =
-                if let Some(reason) = admitted.first().and_then(|entry| entry.refusal.clone()) {
-                    vec![(reason, ToolOutcome::Failed)]
-                } else if admitted
-                    .first()
-                    .is_some_and(|entry| self.side_effect_free(&entry.action))
-                {
-                    self.execute_side_effect_free(store, &admitted, emit).await
-                } else {
-                    let mut results = Vec::with_capacity(admitted.len());
-                    for entry in &admitted {
-                        results.push(self.execute(store, entry, approve).await);
-                    }
-                    results
-                };
+            self.gate_with_hooks(&mut admitted).await;
+            let results = if admitted
+                .first()
+                .is_some_and(|entry| self.side_effect_free(&entry.action))
+            {
+                self.execute_side_effect_free(store, &admitted, emit).await
+            } else {
+                let mut results = Vec::with_capacity(admitted.len());
+                for entry in &admitted {
+                    results.push(self.execute(store, entry, emit, approve).await);
+                }
+                results
+            };
             for (entry, (result, outcome)) in admitted.into_iter().zip(results) {
                 self.commit(store, entry, result, outcome, emit)?;
             }
@@ -168,6 +175,29 @@ impl<P: Provider> Agent<P> {
             tokio::task::yield_now().await;
         }
         Ok(())
+    }
+
+    /// Run the `PreToolUse` hooks for every admitted call. This is the one
+    /// gate for all tools (inspections, edits, shell, MCP, skills, subagents):
+    /// a blocked call is answered with the hook's reason instead of running.
+    async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>]) {
+        let verdicts = futures_util::future::join_all(admitted.iter().map(|entry| async {
+            match (&entry.action, &entry.refusal) {
+                (Ok(action), None) => self
+                    .workspace
+                    .gate(action)
+                    .await
+                    .err()
+                    .map(|error| format!("ERROR: {error:#}")),
+                _ => None,
+            }
+        }))
+        .await;
+        for (entry, verdict) in admitted.iter_mut().zip(verdicts) {
+            if verdict.is_some() {
+                entry.refusal = verdict;
+            }
+        }
     }
 
     /// Answer a call without running it: the reason becomes its result, so
@@ -200,24 +230,51 @@ impl<P: Provider> Agent<P> {
     fn side_effect_free(&self, action: &Result<Action>) -> bool {
         match action {
             Ok(action) if action.is_inspection() => true,
-            Ok(Action::Subagent { .. }) => self.profile.pipeline.subagents,
+            Ok(Action::Subagent {
+                isolation,
+                apply_patch,
+                ..
+            }) => {
+                self.profile.pipeline.subagents
+                    && isolation.as_deref() != Some("worktree")
+                    && !*apply_patch
+            }
             _ => false,
         }
+    }
+
+    /// Whether a side-effect-free call may run beside others. A subagent that
+    /// switches the host model changes what every concurrent request talks to,
+    /// so it runs alone.
+    fn parallel_safe(&self, action: &Result<Action>) -> bool {
+        self.side_effect_free(action)
+            && !matches!(
+                action,
+                Ok(Action::Subagent { model, .. })
+                    if self.child_model_switch(model.as_deref()).is_some()
+            )
     }
 
     /// Claim the next call, or a run of consecutive side-effect-free calls
     /// that execute together. Admission reads durable state; the first call
     /// keeps the original stop-and-explain semantics, and a later call that
     /// fails a check simply waits to be the first call of the next group.
+    ///
+    /// Plan mode is decided here and nowhere else: a write or execute call is
+    /// admitted already refused, so no `PreToolUse` hook runs for a call that
+    /// was never going to run and the model is told what plan mode told it,
+    /// whichever way the call arrived (a new response or a resumed batch).
     fn admit<'a>(
         &self,
         store: &mut Store,
         calls: &[&'a ToolCall],
+        plan_mode: bool,
+        no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<Vec<Admitted<'a>>> {
         let history = store.history_messages(&self.session)?;
         let outcomes = store.tool_outcomes(&self.session)?;
-        let no_progress = no_progress_streak(&history, &outcomes);
+        let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
         let guards = tool_guard_state(&history, &outcomes);
         let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
         let mut admitted: Vec<Admitted<'a>> = Vec::new();
@@ -225,8 +282,8 @@ impl<P: Provider> Agent<P> {
             let action = Action::from_call(call);
             let side_effect_free = self.side_effect_free(&action);
             if let Some(first) = admitted.first() {
-                let group_open = self.side_effect_free(&first.action)
-                    && side_effect_free
+                let group_open = self.parallel_safe(&first.action)
+                    && self.parallel_safe(&action)
                     && admitted.len() < self.profile.pipeline.parallel_tools
                     && no_progress + admitted.len() < max_no_progress_calls;
                 if !group_open {
@@ -287,14 +344,26 @@ impl<P: Provider> Agent<P> {
                 name: call.function.name.clone(),
                 detail: detail.clone(),
             });
+            let refusal = (plan_mode
+                && action
+                    .as_ref()
+                    .is_ok_and(|action| matches!(action.risk(), Risk::Write | Risk::Execute)))
+            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
             admitted.push(Admitted {
                 call,
                 action,
                 detail,
-                refusal: None,
+                refusal,
             });
         }
         Ok(admitted)
+    }
+
+    fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
+        match &self.extensions {
+            Some(extensions) => extensions.read_skill(name, file),
+            None => Err(anyhow::anyhow!("No skills are configured")),
+        }
     }
 
     /// Run claimed side-effect-free calls together. Inspections use blocking
@@ -316,17 +385,30 @@ impl<P: Provider> Agent<P> {
         };
         let slots = tokio::sync::Semaphore::new(subagent_slots(&self.profile, capacity));
         let runs = admitted.iter().map(|entry| async {
+            if let Some(reason) = &entry.refusal {
+                return (reason.clone(), ToolOutcome::Failed);
+            }
             let result = match &entry.action {
                 Ok(Action::Subagent {
                     description,
                     prompt,
+                    model,
+                    ..
                 }) => match slots.acquire().await {
                     Ok(_slot) => {
-                        self.delegate(store, entry.call, description, prompt, &emit)
-                            .await
+                        self.delegate(
+                            store,
+                            entry.call,
+                            description,
+                            prompt,
+                            model.as_deref(),
+                            &emit,
+                        )
+                        .await
                     }
                     Err(error) => Err(error.into()),
                 },
+                Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
                 Ok(action) => {
                     let workspace = self.workspace.clone();
                     let action = action.clone();
@@ -351,8 +433,12 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         entry: &Admitted<'_>,
+        emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Action) -> bool,
     ) -> (String, ToolOutcome) {
+        if let Some(reason) = &entry.refusal {
+            return (reason.clone(), ToolOutcome::Failed);
+        }
         let action = match &entry.action {
             Ok(action) => action,
             Err(error) => {
@@ -373,13 +459,17 @@ impl<P: Provider> Agent<P> {
                 ToolOutcome::Denied,
             );
         }
-        let mutation_path = match action {
-            Action::WriteFile { path, .. }
-            | Action::EditFile { path, .. }
-            | Action::MultiEdit { path, .. } => Some(path.as_str()),
-            _ => None,
-        };
+        let mutation_path = action.target_path().filter(|_| action.is_file_mutation());
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
+        if mutation_path.is_some() {
+            let _ = self.workspace.take_mutations();
+            if let Ok(referenced) =
+                store.referenced_backup_paths_for_workspace(self.workspace.root())
+            {
+                self.workspace.set_protected_backups(referenced);
+            }
+        }
+        let mut worktree_outcome = ToolOutcome::Succeeded;
         let execution = match action {
             Action::Research { request } => {
                 if self.memory.is_none()
@@ -399,7 +489,7 @@ impl<P: Provider> Agent<P> {
                         &self.session,
                         &self.workspace,
                         request,
-                        self.profile.context_tokens,
+                        self.effective_context().await,
                         &self.profile.pipeline,
                     )
                     .await
@@ -420,9 +510,51 @@ impl<P: Provider> Agent<P> {
             Action::TodoWrite { .. } if !self.profile.pipeline.todos => Err(anyhow::anyhow!(
                 "The todo list is disabled by pipeline configuration"
             )),
-            Action::Subagent { .. } => Err(anyhow::anyhow!(
-                "Subagents are disabled by pipeline configuration"
-            )),
+            Action::Subagent {
+                description,
+                prompt,
+                isolation,
+                apply_patch,
+                model,
+            } => {
+                if !self.profile.pipeline.subagents {
+                    Err(anyhow::anyhow!(
+                        "Subagents are disabled by pipeline configuration"
+                    ))
+                } else if isolation.as_deref() != Some("worktree") {
+                    Err(anyhow::anyhow!(
+                        "apply_patch is only supported when isolation is \"worktree\""
+                    ))
+                } else {
+                    if *apply_patch
+                        && let Ok(referenced) =
+                            store.referenced_backup_paths_for_workspace(self.workspace.root())
+                    {
+                        self.workspace.set_protected_backups(referenced);
+                    }
+                    let emit_cell = std::cell::RefCell::new(emit);
+                    match self
+                        .delegate_worktree(
+                            store,
+                            entry.call,
+                            WorktreeSubagentRequest {
+                                description,
+                                prompt,
+                                apply_patch: *apply_patch,
+                                model: model.as_deref(),
+                            },
+                            &emit_cell,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            worktree_outcome = outcome.outcome;
+                            Ok(outcome.report)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
             action if crate::memory::is_memory(action) => match &self.memory {
                 Some(memory) => {
                     memory
@@ -445,13 +577,25 @@ impl<P: Provider> Agent<P> {
                     command: command.clone(),
                     timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
                 };
-                self.workspace.execute(&shell).await
+                self.workspace.execute_gated(&shell).await
             }
-            action => self.workspace.execute(action).await,
+            Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
+            Action::McpTool { name, arguments } => match &self.extensions {
+                Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
+                None => Err(anyhow::anyhow!("No MCP servers are configured")),
+            },
+            action => self.workspace.execute_gated(action).await,
         };
+        // Record undo checkpoints before reporting, on success and failure
+        // alike: a tool that errors after writing still changed the file.
+        let mut warnings = Vec::new();
+        if mutation_path.is_some() {
+            let mutations = self.workspace.take_mutations();
+            warnings.extend(self.record_checkpoints(store, mutations.iter().map(FileEdit::from)));
+        }
         match execution {
             Ok(result) => {
-                let mut outcome = ToolOutcome::Succeeded;
+                let mut outcome = worktree_outcome;
                 if matches!(
                     action,
                     Action::Research {
@@ -467,7 +611,7 @@ impl<P: Provider> Agent<P> {
                         outcome = ToolOutcome::Changed;
                     }
                 }
-                (result, outcome)
+                (with_warnings(result, &warnings), outcome)
             }
             Err(error) => {
                 let outcome = match error.downcast_ref::<builder_tools::ShellFailure>() {
@@ -478,9 +622,58 @@ impl<P: Provider> Agent<P> {
                     }
                     _ => ToolOutcome::Failed,
                 };
-                (format!("ERROR: {error:#}"), outcome)
+                (
+                    with_warnings(format!("ERROR: {error:#}"), &warnings),
+                    outcome,
+                )
             }
         }
+    }
+
+    /// Record `edits` as undo checkpoints of the latest user turn and protect
+    /// their backups from pruning. Returns a warning naming every edit that
+    /// `/undo` will not cover, so a failure to record is never silent.
+    fn record_checkpoints<'a>(
+        &self,
+        store: &mut Store,
+        edits: impl Iterator<Item = FileEdit<'a>>,
+    ) -> Option<String> {
+        let edits: Vec<_> = edits.collect();
+        if edits.is_empty() {
+            return None;
+        }
+        let turn_id = match store.latest_user_seq(&self.session) {
+            Ok(turn_id) if turn_id > 0 => turn_id,
+            // Tools only run in answer to a user message, so this is not
+            // expected; if it ever happens the edits are uncovered, not hidden.
+            Ok(_) => return Some(uncovered_all(&edits, "the session has no user turn")),
+            Err(error) => return Some(uncovered_all(&edits, &format!("{error:#}"))),
+        };
+        let mut failures = Vec::new();
+        for edit in &edits {
+            if let Err(error) = store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &self.session,
+                turn_id,
+                path: edit.path,
+                existed: edit.existed,
+                backup_path: edit.backup_path,
+                before_sha256: edit.before_sha256,
+                after_sha256: edit.after_sha256,
+            }) {
+                failures.push((edit.path, format!("{error:#}")));
+            }
+        }
+        if let Ok(referenced) = store.referenced_backup_paths_for_workspace(self.workspace.root()) {
+            self.workspace.set_protected_backups(referenced.clone());
+            let _ = self.workspace.prune_backups(&referenced);
+        }
+        (!failures.is_empty()).then(|| {
+            failures
+                .iter()
+                .map(|(path, reason)| uncovered(path, reason))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     }
 
     /// Durably record one result, in call order, then report it.
@@ -532,6 +725,50 @@ impl<P: Provider> Agent<P> {
     }
 }
 
+/// One file edit to record as an undo checkpoint.
+struct FileEdit<'a> {
+    path: &'a str,
+    existed: bool,
+    backup_path: Option<&'a str>,
+    before_sha256: Option<&'a str>,
+    after_sha256: Option<&'a str>,
+}
+
+impl<'a> From<&'a builder_tools::FileMutationRecord> for FileEdit<'a> {
+    fn from(record: &'a builder_tools::FileMutationRecord) -> Self {
+        Self {
+            path: &record.relative_path,
+            existed: record.existed,
+            backup_path: record.backup_path.as_deref(),
+            before_sha256: record.before_sha256.as_deref(),
+            after_sha256: Some(&record.after_sha256),
+        }
+    }
+}
+
+fn uncovered(path: &str, reason: &str) -> String {
+    format!(
+        "WARNING: /undo will not restore {path}: its checkpoint could not be recorded ({reason})."
+    )
+}
+
+fn uncovered_all(edits: &[FileEdit<'_>], reason: &str) -> String {
+    edits
+        .iter()
+        .map(|edit| uncovered(edit.path, reason))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A tool result followed by any warnings about its side effects.
+fn with_warnings(result: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        result
+    } else {
+        format!("{result}\n\n{}", warnings.join("\n"))
+    }
+}
+
 /// A claimed call awaiting execution.
 struct Admitted<'a> {
     call: &'a ToolCall,
@@ -561,5 +798,75 @@ fn refusal(violation: &ToolGuardViolation<'_>) -> String {
             "NOT RUN: this identical {} request already ran {prior_count} times since the latest user message or file change, so its result would not change. Use the recorded result, change something first, or answer the user.",
             call.function.name
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{ApprovalMode, SYSTEM};
+    use builder_core::{
+        config::Profile,
+        protocol::{Function, Message},
+    };
+    use builder_provider::Event;
+    use serde_json::{Value, json};
+
+    struct NoModel;
+
+    impl Provider for NoModel {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            unreachable!("admission never generates")
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_skill_read_runs_in_a_parallel_group_and_closes_as_retryable_when_interrupted() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("skill", "t", home.path(), SYSTEM).unwrap();
+        let agent = Agent {
+            provider: NoModel,
+            memory: None,
+            extensions: None,
+            profile: Profile::default(),
+            workspace: builder_tools::Workspace::new(home.path()).unwrap(),
+            session: session.clone(),
+            approval: ApprovalMode::Trust,
+            max_rounds: None,
+        };
+        let calls = [
+            call("a", "read_file", json!({"path": "x"})),
+            call("b", "read_skill", json!({"name": "deploy"})),
+            call("c", "search", json!({"query": "q"})),
+        ];
+        let refs: Vec<&ToolCall> = calls.iter().collect();
+        let admitted = agent
+            .admit(&mut store, &refs, false, 0, &mut |_| {})
+            .unwrap();
+        assert_eq!(admitted.len(), 3, "one group, not three rounds");
+        // Interrupted before it finished, it changed nothing, so it closes as a
+        // retryable failure and never as an uncertain outcome.
+        assert!(
+            store
+                .close_interrupted_side_effect_free_tool(&session, "b")
+                .unwrap()
+        );
     }
 }

@@ -25,10 +25,13 @@ Caddy, Nginx, Traefik, HAProxy, Pangolin/Newt, and authenticated tunnel services
 
 - terminate HTTPS and forward HTTP plus WebSocket upgrades to port 8080;
 - protect browser routes with authentication;
-- replace any client-supplied identity header with a stable signed-in user value, matching `BUILDER_GATEWAY_AUTH_HEADER`; and
+- replace any client-supplied identity header with a stable signed-in user value, matching `BUILDER_GATEWAY_AUTH_HEADER`;
+- inject a shared proxy secret header matching `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes, with no leading or trailing whitespace; the gateway refuses to start otherwise; default header `X-Builder-Proxy-Secret`, customizable via `BUILDER_GATEWAY_PROXY_SECRET_HEADER`) and/or connect from an IP listed in `BUILDER_GATEWAY_TRUSTED_PROXIES` so other containers on a shared Docker network cannot spoof the identity header; and
 - let `/api/gateway/connect` bypass interactive login. Builder authenticates that route with a single-use invitation or saved 256-bit device credential.
 
 Set `BUILDER_GATEWAY_ORIGIN` to the exact browser origin, with no path or trailing slash. Never expose port 8080 directly to the internet.
+
+When `BUILDER_GATEWAY_AUTH_HEADER` is enabled without either `BUILDER_GATEWAY_PROXY_SECRET` or `BUILDER_GATEWAY_TRUSTED_PROXIES` (which accepts comma-separated IPs, CIDRs, or `loopback`), the gateway logs a startup warning because any peer able to reach port 8080 could otherwise forge the identity header. Whenever `BUILDER_GATEWAY_PROXY_SECRET` or `BUILDER_GATEWAY_TRUSTED_PROXIES` is configured, browser API requests fail closed with HTTP 403 if the secret is missing/mismatched or the peer IP is outside the allowlist.
 
 ## Pangolin/Newt example
 
@@ -115,7 +118,7 @@ After enrollment, the host saves a gateway-specific credential under `remote-gat
 builder -C /path/to/project remote connect https://builder.example.com
 ```
 
-The connector retries network failures with a bounded delay of one to thirty seconds. Authentication, TLS, protocol, and proxy routing failures stop with a concrete error instead of retrying forever. Reconnection never resubmits an API request.
+The connector keeps itself connected; see [Connection lifecycle](#connection-lifecycle). Reconnection never resubmits an API request.
 
 Generating a new invitation from the same signed-in identity replaces the paired device credential. This is also the current recovery flow if the host credential is lost. One gateway controls one paired computer; the workspace root can contain many projects, and each new chat chooses a subfolder.
 
@@ -139,6 +142,44 @@ journalctl --user -u builder-remote -f
 
 The installer reports when systemd lingering is disabled. Enable it if Builder should stay online after logout. Remove the service with `systemctl --user disable --now builder-remote`.
 
+## Connection lifecycle
+
+The connector is a small supervisor over three stages, each with its own deadline, so no failure can leave it waiting forever:
+
+| Stage | Deadline | What ends it |
+| --- | --- | --- |
+| Dial | 10 s for DNS and TCP, 15 s for TLS and the WebSocket upgrade | A proxy that accepts the connection but never answers the upgrade |
+| Handshake | 8 s to send hello, 10 s for the gateway's answer | A gateway that never authenticates |
+| Link | 50 s without any frame from the gateway | A half-open connection left by a NAT, proxy, or tunnel restart |
+
+While linked, the host pings after 15 s of silence and the gateway pings every 20 s, so a healthy link is never quiet for long. Each outbound frame must be accepted within 30 s, and on Linux `TCP_USER_TIMEOUT` (55 s) plus TCP keepalive bound a write to a peer that vanished. Relayed requests run concurrently, up to 32 at once (the gateway's own cap), so a slow request never delays another or the heartbeat; any request beyond the cap is answered `503` immediately. The gateway applies the same rule from its side: a host silent for 60 s is dropped and shown offline, and its pending requests fail at once.
+
+Every failure is classified once, and only the supervisor acts on the class:
+
+| Class | Examples | Response |
+| --- | --- | --- |
+| Transient | DNS failure, refused or reset connection, missed deadline, a gateway that closes during the handshake, a handshake or link frame that is not JSON, HTTP 408, 425, 429, or 5xx (a proxy whose tunnel is reconnecting answers 502 to 504) | Wait a random delay between 1 s and a ceiling that starts at 1 s and doubles to 60 s (never less than 1 s). `Retry-After` replaces that delay, floored at 1 s and capped at 5 min; the attempt still counts toward the doubling. |
+| Misconfigured | Redirect to a login page, 401, 403, 404, other 4xx, TLS validation, a message of a shape this version does not know during the handshake (a gateway speaking another protocol) | Wait between 15 s and a ceiling that starts at 15 s and doubles to 5 min, and say what to check. The fix happens elsewhere and is picked up without a restart. |
+| Rejected | The gateway refused the saved device credential, or closed the link with an error | Retry on the slow schedule; after three refusals in a row with no successful authentication between them, exit with status 78 and the status line `Rejected by the gateway; re-pair this computer`. |
+| Fatal | Invalid pairing code, an incompatible protocol version or host identity, a credential that cannot be saved, an invalid gateway URL, a gateway message over the wire limit | Exit with status 78 at once; the status line and error name the actual cause. Only a rejected device or pairing code needs re-pairing. |
+
+Once the link is established, a message of an unknown shape (one a newer gateway added) is ignored rather than dropping the link; only a frame that is not JSON ends it.
+
+A link that stayed up for 30 s resets the backoff, so a nightly proxy restart reconnects within about a second instead of inheriting the previous day's delay.
+
+Under systemd the connector reports `READY=1`, a one-line `STATUS=` describing what it is doing, and watchdog pings. It only pings while the current stage is within its deadline, so any hang that escapes the timeouts above is killed and restarted within `WatchdogSec` (60 s), with a core dump showing where it hung. The unit never stops restarting (`StartLimitIntervalSec=0`) except on status 78 (`RestartPreventExitStatus=78`), where retrying cannot help.
+
+## Model and settings overrides
+
+The global `--model`, `--base-url`, `--set KEY=VALUE` and `--pipeline KEY=VALUE` flags work with `builder remote` and `builder remote connect`; they are validated at startup and are never saved. Where they apply depends on what they describe:
+
+- **Endpoint-bound overrides** apply only to the profile the host was started on (`--profile NAME`, or the default profile): `--model`, `--base-url`, and the `--set` keys `model`, `base_url`, `api`, `context_tokens`, `max_output_tokens`, `stream_usage` (a server capability), `reasoning_history` (model-specific), `completion.*` (sampling) and `extra_body.*`. A chat that selects another profile keeps that profile's own endpoint, credentials, model and sampling, so a local `--base-url` never receives a cloud profile's API key.
+- **Behavior overrides** apply to every profile: the remaining `--set` keys (`stream`, `tools`, `auto_compact`, `compact_at_percent`, `max_attempts`, the timeouts) and every `--pipeline` setting, since they describe how this host drives any model.
+
+`--profile` also fixes the profile for every chat. The profile list shows the effective model for each profile.
+
+Chats started through the browser run without extensions: they start no MCP servers and load no skills, and the host's `[permissions]` allowlists do not apply; the browser's approval flow and the host's `--approval` ceiling decide.
+
 ## Direct local mode
 
 The original direct interface remains useful for a browser on the same computer:
@@ -153,7 +194,7 @@ Open `http://127.0.0.1:7432`, read the token file path Builder prints, and paste
 
 The web interface manages saved chats, folders below the workspace root, profiles, drafts, live output, approvals, pause/retry, rename, archive/restore, rewind, explicit compaction, and transcript export. It supports up to four concurrent chats. A session already open in another Builder process remains locked.
 
-Each run chooses ask, trust, or read-only permissions. Starting the host with `--approval read-only` is a hard ceiling that the browser cannot raise. Gateway ownership authenticates access; it is not an operating-system sandbox. Tool processes use the account running Builder.
+The host's configured `--approval` mode (`read-only`, `ask`, or `trust`) is a hard ceiling that no browser or API request can raise. Each run may keep the host's mode or tighten it (for example, `trust → ask → read-only`), while attempts to escalate (such as requesting `trust` from a host started with `--approval ask`) are rejected with HTTP 403, and a mode that does not exist (anything other than `ask`, `read-only` or `trust`) with HTTP 400. Gateway ownership authenticates access; it is not an operating-system sandbox. Tool processes use the account running Builder.
 
 The configured proxy identity is required for every browser API request. Browser mutations also require the exact configured gateway Origin. The connector route accepts only the versioned Builder wire protocol, limits messages and request concurrency, and authenticates credentials in constant time. Pairing and device secrets are never placed in gateway logs by Builder.
 
@@ -170,8 +211,10 @@ The configured proxy identity is required for every browser API request. Browser
 
 | Symptom | Check |
 | --- | --- |
-| Dashboard says the host is offline | Start `builder remote connect` on the paired computer and inspect its terminal or service log. |
-| Connector receives HTTP 302, 401, or 403 | Exempt only `/api/gateway/connect` from interactive login; the rest of the site should remain authenticated. |
+| Dashboard says the host is offline | Run `systemctl --user status builder-remote` on the paired computer: its `Status:` line says what the connector is doing and why the last attempt failed. Without the service, start `builder remote connect` and read its terminal. |
+| Service is `failed` with status 78 | The connector stopped because retrying cannot help; `systemctl --user status builder-remote` names the cause. Most often the gateway refused this computer's credential because it was paired again elsewhere: generate a connect command on the dashboard and re-run the installer with the new code. |
+| Connector reports HTTP 502, 503, or 504 | The proxy cannot reach the gateway yet, usually while its tunnel client reconnects. No action is needed; the connector retries on its own. If it persists, check the tunnel client and the gateway container. |
+| Connector reports a redirect, 401, or 403 | Exempt only `/api/gateway/connect` from interactive login; the rest of the site should remain authenticated. The connector picks up the fix within five minutes, or restart the service to retry at once. |
 | Dashboard receives 401 | Confirm the proxy forwards the identity header named by `BUILDER_GATEWAY_AUTH_HEADER`. |
 | Dashboard says another user owns the gateway | Sign in with the identity that paired it, or remove the gateway data volume only if you intend to erase enrollment. |
 | Pairing code is rejected | Generate a fresh command; codes expire after ten minutes and cannot enroll a second device identity. |

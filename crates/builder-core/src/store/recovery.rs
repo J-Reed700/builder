@@ -1,8 +1,21 @@
 //! Cancellation and rewind retain original evidence and uncertain outcomes.
 use super::{INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome, insert_message, touch};
 use crate::protocol::{Message, Role};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
+
+/// Result of rewinding one or more user turns in the durable journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindOutcome {
+    /// Original user prompt from the oldest rewound turn.
+    pub prompt: String,
+    /// Number of interrupted tools closed as uncertain.
+    pub uncertain: usize,
+    /// Sequence ID of the oldest rewound user turn.
+    pub cutoff_seq: i64,
+    /// Number of user turns archived.
+    pub turns_rewound: usize,
+}
 
 impl Store {
     /// Close pending calls without executing them, and optionally commit a new
@@ -23,55 +36,92 @@ impl Store {
         Ok(uncertain)
     }
     /// Archive the last user turn, retaining the original prompt as a durable
-    /// composer draft. Workspace side effects and tool claims are never undone.
+    /// composer draft. Workspace side effects and tool claims are never undone
+    /// by the store layer itself; use `UndoManager` to restore tracked files.
     pub fn rewind(&mut self, id: &str) -> Result<(String, usize)> {
+        let outcome = self.rewind_turns(id, 1, false, true)?;
+        Ok((outcome.prompt, outcome.uncertain))
+    }
+
+    /// Archive the last `turns` user turns atomically in the journal and clear
+    /// their `turn_file_checkpoints`.
+    ///
+    /// - `files_restored`: when `true`, the system note informs the model that
+    ///   tracked workspace files were restored to their pre-turn state; when
+    ///   `false`, it notes that workspace changes remain on disk.
+    /// - `save_draft`: when `true`, saves the oldest rewound user prompt into
+    ///   `composer_drafts` for editing.
+    pub fn rewind_turns(
+        &mut self,
+        id: &str,
+        turns: usize,
+        files_restored: bool,
+        save_draft: bool,
+    ) -> Result<RewindOutcome> {
         let messages = self.history_messages(id)?;
         let tx = self.journal_transaction()?;
-        let (seq, body): (i64, String) = tx
-            .query_row(
+        let user_turns: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
                 "SELECT seq,body FROM messages WHERE session_id=?1 AND active=1
-             AND json_extract(body, '$.role')='user' ORDER BY seq DESC LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .context("No previous user message to rewind")?;
-        let prompt = serde_json::from_str::<Message>(&body)?
+                 AND json_extract(body, '$.role')='user' ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![id, turns as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        ensure_turn_count(turns, user_turns.len())?;
+        let (cutoff_seq, body) = user_turns.last().expect("non-empty user_turns");
+        let cutoff_seq = *cutoff_seq;
+        let prompt = serde_json::from_str::<Message>(body)?
             .content
             .unwrap_or_default();
         let uncertain = close_pending(&tx, id, &messages)?;
+        let had_tool_calls = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM messages
+                WHERE session_id=?1 AND active=1 AND seq>=?2
+                  AND json_array_length(json_extract(body, '$.tool_calls')) > 0
+            )",
+            params![id, cutoff_seq],
+            |r| r.get::<_, bool>(0),
+        )?;
         tx.execute(
             "UPDATE context_checkpoints SET active=0 WHERE session_id=?1",
             [id],
         )?;
         tx.execute(
             "UPDATE messages SET active=0 WHERE session_id=?1 AND seq>=?2 AND active=1",
-            params![id, seq],
+            params![id, cutoff_seq],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_file_checkpoints WHERE session_id=?1 AND turn_id>=?2",
+            params![id, cutoff_seq],
         )?;
         // Keep the current filesystem state explicit when removing tool context.
-        if messages
-            .iter()
-            .rev()
-            .take_while(|m| m.role != Role::User)
-            .any(|m| !m.tool_calls.is_empty())
-        {
-            insert_message(
-                &tx,
-                id,
-                &Message::text(
-                    Role::System,
-                    "The user rewound the last conversation turn. Its transcript is archived. Workspace changes from that turn remain; inspect current files before editing or repeating actions. Any interrupted execution may have had side effects.",
-                ),
+        if had_tool_calls {
+            let notice = if files_restored {
+                "The user rewound the last conversation turn(s) and restored tracked workspace files to their pre-turn state. Its transcript is archived. Non-file side effects (such as shell commands) are not undone; inspect current files before editing or repeating actions."
+            } else {
+                "The user rewound the last conversation turn. Its transcript is archived. Workspace changes from that turn remain; inspect current files before editing or repeating actions. Any interrupted execution may have had side effects."
+            };
+            insert_message(&tx, id, &Message::text(Role::System, notice))?;
+        }
+        if save_draft {
+            tx.execute(
+                "INSERT INTO composer_drafts(session_id,prompt) VALUES (?1,?2)
+                ON CONFLICT(session_id) DO UPDATE SET prompt=excluded.prompt",
+                params![id, prompt],
             )?;
         }
-        tx.execute(
-            "INSERT INTO composer_drafts(session_id,prompt) VALUES (?1,?2)
-            ON CONFLICT(session_id) DO UPDATE SET prompt=excluded.prompt",
-            params![id, prompt],
-        )?;
         touch(&tx, id)?;
         tx.commit()?;
-        Ok((prompt, uncertain))
+        Ok(RewindOutcome {
+            prompt,
+            uncertain,
+            cutoff_seq,
+            turns_rewound: turns,
+        })
     }
     /// Close a pending turn without archiving anything, so an interrupted tool
     /// keeps its durable claim and typed outcome. A no-op when the turn is
@@ -111,6 +161,10 @@ impl Store {
             "UPDATE context_checkpoints SET active=0 WHERE session_id=?1",
             [id],
         )?;
+        tx.execute(
+            "DELETE FROM turn_file_checkpoints WHERE session_id=?1",
+            [id],
+        )?;
         touch(&tx, id)?;
         tx.commit()?;
         Ok(archived)
@@ -125,6 +179,19 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+/// Check that `turns` is a valid request given `active` user turns exist.
+pub(super) fn ensure_turn_count(turns: usize, active: usize) -> Result<()> {
+    ensure!(turns >= 1, "Must undo at least 1 turn");
+    if active == 0 {
+        bail!("No previous user message to rewind");
+    }
+    ensure!(
+        turns <= active,
+        "Cannot undo {turns} turns: only {active} active turn(s) exist"
+    );
+    Ok(())
 }
 
 fn close_pending(tx: &Transaction<'_>, id: &str, messages: &[Message]) -> Result<usize> {

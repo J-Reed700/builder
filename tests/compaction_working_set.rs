@@ -95,6 +95,7 @@ impl Fixture {
         let mut profile = Profile::default();
         profile.pipeline.subagents = false;
         let agent = Agent {
+            extensions: None,
             provider: Model::default(),
             memory: None,
             profile,
@@ -102,7 +103,6 @@ impl Fixture {
             session,
             approval: ApprovalMode::Trust,
             max_rounds: Some(10),
-            calibration: Default::default(),
         };
         Self { home, store, agent }
     }

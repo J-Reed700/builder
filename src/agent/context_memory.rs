@@ -1,14 +1,14 @@
 //! Bounded, extractive user memory. Selection is fallible; provenance is checked.
-use crate::agent::{Agent, AgentEvent, estimate_tokens};
+use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens};
 use anyhow::{Result, ensure};
 use builder_core::{
+    markers::MEMORY_SNAPSHOT_HEADER,
     protocol::{Message, Role},
     store::{AttemptOutcome, Store},
 };
 use builder_provider::Provider;
 use serde::{Deserialize, Serialize};
 
-const MARKER: &str = "[Source-backed user memory v1]\n";
 const VERBATIM_BYTES: usize = 4096;
 const MEMORY_BYTES: usize = 8192;
 const MAX_PINS: usize = 32;
@@ -109,6 +109,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         tail_users: &[Message],
+        context_tokens: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<Vec<Message>> {
         let sources = store.user_sources(&self.session)?;
@@ -128,7 +129,7 @@ impl<P: Provider> Agent<P> {
             .find(|m| m.role != Role::System)
             .filter(|m| m.role == Role::Assistant)
             .and_then(|m| m.content.as_deref())
-            .and_then(|s| s.strip_prefix(MARKER));
+            .and_then(|s| s.strip_prefix(MEMORY_SNAPSHOT_HEADER));
         let bytes = serde_json::to_vec(&users)?.len();
         if saved.is_none() && bytes <= VERBATIM_BYTES {
             return Ok(users[..users.len() - tail_users.len()].to_vec());
@@ -154,7 +155,7 @@ impl<P: Provider> Agent<P> {
         let mut offset = 0;
         while offset < new_sources.len() {
             let mut batch = Vec::new();
-            let budget = self.profile.max_output_tokens.min(16384);
+            let budget = self.fitted_output(context_tokens).min(16384);
             let request_for = |batch: &[(i64, Message)]| {
                 let data = serde_json::json!({
                     "active": memory.pins,
@@ -167,11 +168,11 @@ impl<P: Provider> Agent<P> {
                     Message::text(Role::User, data.to_string()),
                 ]
             };
-            let input_cap = (self.profile.context_tokens / 3).min(24000);
+            let input_cap = (context_tokens / 3).min(24000);
             for source in &new_sources[offset..] {
                 batch.push(source.clone());
                 let cost = estimate_tokens(&request_for(&batch));
-                if cost > input_cap || cost + budget + 1024 >= self.profile.context_tokens {
+                if cost > input_cap || cost + budget + CONTEXT_HEADROOM >= context_tokens {
                     batch.pop();
                     break;
                 }
@@ -231,7 +232,10 @@ impl<P: Provider> Agent<P> {
         Ok(vec![
             Message::text(
                 Role::Assistant,
-                format!("{MARKER}{}", serde_json::to_string(&memory)?),
+                format!(
+                    "{MEMORY_SNAPSHOT_HEADER}{}",
+                    serde_json::to_string(&memory)?
+                ),
             ),
             Message::text(
                 Role::Assistant,

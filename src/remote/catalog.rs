@@ -189,10 +189,26 @@ async fn chat_info(State(shared): State<Arc<Shared>>, Path(id): Path<String>) ->
 async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
     read(shared, move |_store, options| {
         let config = Config::load(&options.config_home)?;
-        let profiles: Vec<_> = config.profiles.iter().filter(|(name,p)| p.supports_chat() && options.profile.as_ref().is_none_or(|fixed| fixed==*name))
-            .map(|(name,p)|json!({"name":name,"model":p.model})).collect();
-        Ok(json!({"profiles":profiles,"default_profile":options.profile.as_ref().unwrap_or(&config.default_profile)}))
-    }).await
+        let profiles: Vec<_> = config
+            .profiles
+            .iter()
+            .filter(|(name, p)| {
+                p.supports_chat() && options.profile.as_ref().is_none_or(|fixed| fixed == *name)
+            })
+            .map(|(name, p)| {
+                let model = options
+                    .effective_profile(&config, name, p)
+                    .map(|effective| effective.model)
+                    .unwrap_or_else(|_| p.model.clone());
+                json!({"name": name, "model": model})
+            })
+            .collect();
+        Ok(json!({
+            "profiles": profiles,
+            "default_profile": options.profile.as_ref().unwrap_or(&config.default_profile)
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

@@ -37,10 +37,16 @@ pub(super) fn failed_tool_streak(
     failures
 }
 
+/// Consecutive tool calls without new inspection evidence or a file change,
+/// counted over `history[since..]`. A run that hands the conversation to a
+/// fresh model (a stall escalation) passes the journal length at the handoff
+/// as `since`, so the new model starts a budget of its own.
 pub(super) fn no_progress_streak(
     history: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
+    since: usize,
 ) -> usize {
+    let history = &history[since.min(history.len())..];
     let mut calls = std::collections::HashMap::new();
     let mut seen_evidence = std::collections::HashSet::new();
     let mut count = 0;
@@ -142,10 +148,7 @@ pub(super) fn step_focus(
             }
         }
         focus.edit_failed = outcome == Some(&ToolOutcome::Failed)
-            && matches!(
-                Action::from_call(call),
-                Ok(Action::WriteFile { .. } | Action::EditFile { .. } | Action::MultiEdit { .. })
-            );
+            && Action::from_call(call).is_ok_and(|action| action.is_file_mutation());
         focus.calls += 1;
     }
     focus
@@ -177,14 +180,9 @@ fn fresh_inspection_evidence(
         return None;
     }
     let action = Action::from_call(call).ok()?;
-    if !matches!(
-        action,
-        Action::ListFiles { .. }
-            | Action::ReadFile { .. }
-            | Action::Search { .. }
-            | Action::CodeSearch { .. }
-            | Action::Subagent { .. }
-    ) {
+    if !(action.is_inspection()
+        || matches!(action, Action::CodeSearch { .. } | Action::Subagent { .. }))
+    {
         return None;
     }
     Some((
