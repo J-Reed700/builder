@@ -141,7 +141,7 @@ pub fn resumed_overrides(
 /// delete the pictures unused for `config.image_retention_days` days and give
 /// their space back. It runs on a store the caller has open; a failure is
 /// reported and never stops the start, since the next start tries again.
-pub fn expire_images(store: &dyn ImageRepository, config: &Config) {
+pub fn expire_images(store: &mut dyn ImageRepository, config: &Config) {
     if let Err(error) = store.expire_images(config.image_retention_days) {
         eprintln!("Could not remove unused images: {error:#}");
     }

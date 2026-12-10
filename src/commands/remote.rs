@@ -16,8 +16,8 @@ pub(crate) async fn run(
     let mut overrides = cli.profile_overrides()?;
     let config = Config::load(&config_home)?;
     // The host opens the store again for itself.
-    if let Ok(store) = builder_store::Store::open(&home) {
-        builder_app::bootstrap::startup::expire_images(&store, &config);
+    if let Ok(mut store) = builder_store::Store::open(&home) {
+        builder_app::bootstrap::startup::expire_images(&mut store, &config);
     }
     let gate = builder_config::Gate::read(&cli.workspace, &config.trusted_workspaces)?;
     let (_, resolved) = builder_app::bootstrap::startup::start_profile(

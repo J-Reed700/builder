@@ -169,9 +169,9 @@ pub trait SessionRepository {
         search: &str,
     ) -> Result<Vec<ChatSession>>;
     /// Give the chat `id` a new title of 1–80 characters.
-    fn rename_chat(&self, id: &str, title: &str) -> Result<()>;
+    fn rename_chat(&mut self, id: &str, title: &str) -> Result<()>;
     /// Move the chat `id` into or out of the archived list.
-    fn archive_chat(&self, id: &str, archived: bool) -> Result<()>;
+    fn archive_chat(&mut self, id: &str, archived: bool) -> Result<()>;
     /// The sequence number of the chat's newest active message, 0 when empty.
     fn chat_tip(&self, id: &str) -> Result<i64>;
     /// Whether the chat's newest active message still awaits an answer.
@@ -214,16 +214,16 @@ pub trait SessionRepository {
     fn todos(&self, session: &str) -> Result<Option<List>>;
 
     /// Mark a dropped model future in the audit without changing retry context.
-    fn interrupt_attempts(&self, id: &str) -> Result<()>;
+    fn interrupt_attempts(&mut self, id: &str) -> Result<()>;
     /// Record that a model request started and return its attempt ID.
-    fn begin_attempt(&self, id: &str) -> Result<i64>;
+    fn begin_attempt(&mut self, id: &str) -> Result<i64>;
     /// Record how the attempt `attempt` ended.
-    fn finish_attempt(&self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()>;
+    fn finish_attempt(&mut self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()>;
     /// Claim before executing. An existing claim is never executed automatically.
-    fn claim_tool(&self, session: &str, call: &str) -> Result<bool>;
+    fn claim_tool(&mut self, session: &str, call: &str) -> Result<bool>;
     /// Claim a call the executor guarantees has no side effects. If it is
     /// interrupted, it closes as a retryable failure rather than uncertain.
-    fn claim_side_effect_free_tool(&self, session: &str, call: &str) -> Result<bool>;
+    fn claim_side_effect_free_tool(&mut self, session: &str, call: &str) -> Result<bool>;
     /// Close a side-effect-free claim that never recorded a result. Returns
     /// false, changing nothing, for any other claim state.
     fn close_interrupted_side_effect_free_tool(

@@ -122,14 +122,14 @@ impl ImageRepository for Store {
         )?)
     }
 
-    fn expire_images(&self, days: u32) -> Result<usize> {
+    fn expire_images(&mut self, days: u32) -> Result<usize> {
         if days == 0 {
             return Ok(0);
         }
         self.expire_images_unused_since(now() - i64::from(days) * DAY)
     }
 
-    fn expire_images_unused_since(&self, cutoff: i64) -> Result<usize> {
+    fn expire_images_unused_since(&mut self, cutoff: i64) -> Result<usize> {
         let gone = self
             .conn
             .execute("DELETE FROM image_blobs WHERE last_used < ?1", [cutoff])?;
@@ -406,7 +406,7 @@ mod tests {
                 .unwrap();
             assert_eq!(mode, 0, "the fixture is not incremental");
         }
-        let store = Store::open(home.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
         let (stored, used): (Vec<u8>, i64) = store
             .conn
             .query_row(
