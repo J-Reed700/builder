@@ -262,7 +262,6 @@ impl MemoryRuntime {
             crate::agent::estimate_tokens(&request) + 2048 <= profile.context_tokens,
             "Extraction input exceeds profile context budget; deferred"
         );
-        cost::ensure_within_cap(store, session, profile)?;
         let mut tally = cost::Tally::default();
         let result = tokio::time::timeout(
             Duration::from_secs(90),

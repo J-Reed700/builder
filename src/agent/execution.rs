@@ -608,10 +608,6 @@ impl<P: Provider> Agent<P> {
                     Err(anyhow::anyhow!(
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
-                } else if request.calls_model()
-                    && let Err(error) = cost::ensure_within_cap(store, &self.session, &self.profile)
-                {
-                    Err(error)
                 } else {
                     let metered = cost::Metered::new(&self.provider);
                     let result = crate::research::execute_with_settings(

@@ -144,10 +144,9 @@ pub(super) struct OverrideEdit<'a> {
 }
 
 /// A remote client may drive and tune the model of its own chat. It may never
-/// choose where requests go, whose credentials or certificates they carry, or
-/// what the host's owner capped (`base_url`, `api`, `api_key_env`, `headers.*`,
-/// `extra_body.*`, the spend cap; the role routing keys are the one
-/// exception): such a key is refused, naming it.
+/// choose where requests go or whose credentials or certificates they carry
+/// (`base_url`, `api`, `api_key_env`, `headers.*`, `extra_body.*`; the role
+/// routing keys are the one exception): such a key is refused, naming it.
 fn check_key(key: &str) -> Result<(), ApiError> {
     let key = key.trim();
     if !ProfileOverrides::is_remotely_settable(key) {

@@ -1,14 +1,13 @@
-//! Billing every model call to the session's cost ledger, and refusing the
-//! next one once the session's cap is spent.
+//! Billing every model call to the session's cost ledger.
 //!
 //! A call is billed from the `Event::Usage` the provider reported for each of
 //! its responses, at the price of the model that answered, so a response that
 //! was then rejected or cut off still counts: the provider charged for it.
 //! One [`Tally`] collects a call's reports; [`charge`] writes them down. Every
-//! call that spends the user's money goes through these two and
-//! [`ensure_within_cap`]: a run's rounds, a subagent's rounds and report,
-//! compaction, user-memory handoffs, memory extraction and research analysis.
-use anyhow::{Result, ensure};
+//! call that spends the user's money goes through these two: a run's rounds,
+//! a subagent's rounds and report, compaction, user-memory handoffs, memory
+//! extraction and research analysis.
+use anyhow::Result;
 use builder_core::protocol::Message;
 use builder_core::{config::Profile, protocol::Usage, store::Store};
 use builder_provider::{Event, Provider};
@@ -91,24 +90,6 @@ pub fn charge(store: &mut Store, session: &str, profile: &Profile, tally: Tally)
         let usd = pricing.as_ref().map(|pricing| pricing.cost_of(&usage));
         store.record_cost(session, &profile.model, &usage, usd)?;
     }
-    Ok(())
-}
-
-/// Refuse a request when the session has already spent what `profile` caps it
-/// at. A cap on a model with no price could never be reached, so that is
-/// refused too: this is the profile's own check, which also runs when an
-/// agent starts, repeated here because the model can change mid-session.
-pub fn ensure_within_cap(store: &Store, session: &str, profile: &Profile) -> Result<()> {
-    let priced = profile.effective_for_model(&profile.model);
-    priced.check_cost_cap()?;
-    let Some(cap) = priced.max_cost_usd else {
-        return Ok(());
-    };
-    let spent = store.session_spend(session)?;
-    ensure!(
-        spent < cap,
-        "This session has spent ${spent:.4} of its ${cap:.2} max_cost_usd, so no further request is sent. Raise the cap with `/set max_cost_usd=<usd>` or start a new session; /cost shows where it went."
-    );
     Ok(())
 }
 

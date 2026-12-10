@@ -1699,8 +1699,7 @@ mod tests {
     const CLOUD_URL: &str = "http://127.0.0.1:9/v1";
 
     /// A session on `local` with a trusted project's settings in the stack and
-    /// `flags` as this invocation's command line; `cloud` is another endpoint
-    /// with pricing, so a project's cost cap applies to it.
+    /// `flags` as this invocation's command line; `cloud` is another endpoint.
     fn project_session(project: &str, flags: ProfileOverrides) -> Session {
         project_session_with(project, flags, |_| {})
     }
@@ -1765,7 +1764,7 @@ mod tests {
         }
     }
 
-    const PROJECT: &str = "max_cost_usd = 2.0\n[pipeline]\nsubagents = false";
+    const PROJECT: &str = "[pipeline]\nsubagents = false";
 
     #[tokio::test]
     async fn flags_do_not_follow_a_profile_switch_but_the_projects_values_do() {
@@ -1784,10 +1783,9 @@ mod tests {
         handle_profile_command("cloud", &mut agent, &mut store, &mut state)
             .await
             .unwrap();
-        // The cloud profile keeps its own endpoint; the project's cap and
-        // pipeline, and the flag that is not about an endpoint, come along.
+        // The cloud profile keeps its own endpoint; the project's pipeline,
+        // and the flag that is not about an endpoint, come along.
         assert_eq!(agent.profile.base_url, CLOUD_URL);
-        assert_eq!(agent.profile.max_cost_usd, Some(2.0));
         assert!(!agent.profile.pipeline.subagents);
         assert!(!agent.profile.stream);
 
@@ -1797,11 +1795,10 @@ mod tests {
             .unwrap();
         assert_eq!(agent.profile.base_url, CLOUD_URL);
         assert_eq!(agent.profile.completion.temperature, Some(0.2));
-        assert_eq!(agent.profile.max_cost_usd, Some(2.0));
         assert!(!agent.profile.pipeline.subagents);
         let rederived = state.overrides().apply_to(state.stack.base()).unwrap();
         assert_eq!(rederived.base_url, CLOUD_URL);
-        assert_eq!(rederived.max_cost_usd, Some(2.0));
+        assert!(!rederived.pipeline.subagents);
     }
 
     #[tokio::test]
@@ -2102,7 +2099,6 @@ mod tests {
                 "model=flag-model".into(),
                 "extra_body.k=1".into(),
                 "headers.X-Org=acme".into(),
-                "max_cost_usd=0.5".into(),
                 "max_attempts=2".into(),
             ])
             .unwrap();
@@ -2132,7 +2128,6 @@ mod tests {
         assert_eq!(agent.profile.model, "local-model");
         assert!(agent.profile.extra_body.is_empty());
         assert!(agent.profile.headers.is_empty());
-        assert_eq!(agent.profile.max_cost_usd, None);
         assert_eq!(agent.profile.max_attempts, 2);
         assert_eq!(state.permissions.session_summary(), None);
     }
@@ -2155,7 +2150,6 @@ mod tests {
             .unwrap();
         assert_eq!(agent.profile.model, "flag-model");
         assert_eq!(agent.profile.completion.temperature, Some(0.2));
-        assert_eq!(agent.profile.max_cost_usd, Some(0.5));
         assert!(state.permissions.session_summary().is_some());
     }
 
@@ -2179,14 +2173,22 @@ mod tests {
         assert_eq!(agent.profile.base_url, "http://127.0.0.1:7/v1");
     }
 
-    /// A project cap, a `bare` profile with no price, and `local` falling back to it.
-    fn capped_session_with_an_unpriced_fallback() -> Session {
+    /// A `bare` profile whose planner routes to a profile that does not exist,
+    /// and `local` falling back to it.
+    fn session_with_an_unadoptable_fallback() -> Session {
         project_session_with(PROJECT, ProfileOverrides::default(), |config| {
             config.profiles.insert(
                 "bare".into(),
                 Profile {
                     base_url: "http://127.0.0.1:10/v1".into(),
                     model: "bare-model".into(),
+                    routing: RoleRouting {
+                        planner: Some(RoleTarget {
+                            profile: Some("clod".into()),
+                            model: None,
+                        }),
+                        ..RoleRouting::default()
+                    },
                     ..Profile::default()
                 },
             );
@@ -2204,9 +2206,9 @@ mod tests {
             mut store,
             mut state,
             _home,
-        } = capped_session_with_an_unpriced_fallback();
-        // The router's profiles carry the fallback; the project's cap needs a
-        // price `bare` does not have.
+        } = session_with_an_unadoptable_fallback();
+        // The router's profiles carry the fallback; `bare` routes its planner
+        // to a profile that does not exist.
         let refused = state
             .router
             .propose_fallback(&anyhow::anyhow!("HTTP 503"))
@@ -2309,7 +2311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_projects_pipeline_cap_and_aliases_survive_profile_switches_from_the_gates_bytes() {
+    async fn a_projects_pipeline_and_aliases_survive_profile_switches_from_the_gates_bytes() {
         use super::super::overrides::handle_model_command;
         let Session {
             mut agent,
@@ -2317,7 +2319,7 @@ mod tests {
             mut state,
             _home,
         } = project_session(
-            "max_cost_usd = 2.0\n[pipeline]\ntool_calls_per_response = 3\n[aliases]\nfast = \"cloud/small\"",
+            "[pipeline]\ntool_calls_per_response = 3\n[aliases]\nfast = \"cloud/small\"",
             ProfileOverrides::default(),
         );
         // The project's text lives only in the stack the gate produced: no
@@ -2334,7 +2336,6 @@ mod tests {
                 agent.profile.pipeline.tool_calls_per_response, 3,
                 "/profile {target}"
             );
-            assert_eq!(agent.profile.max_cost_usd, Some(2.0), "/profile {target}");
         }
         // `/model <project alias>` resolves through the alias instead of
         // becoming a model literally named `fast`.
@@ -2344,7 +2345,6 @@ mod tests {
         assert_eq!(state.profile_name, "cloud");
         assert_eq!(agent.profile.model, "small");
         assert_eq!(agent.profile.pipeline.tool_calls_per_response, 3);
-        assert_eq!(agent.profile.max_cost_usd, Some(2.0));
         handle_profile_command("local", &mut agent, &mut store, &mut state)
             .await
             .unwrap();
@@ -2393,26 +2393,6 @@ mod tests {
                     .on_active_endpoint(&state.profile_name, &agent.profile)
             );
         }
-    }
-
-    #[tokio::test]
-    async fn admission_reads_the_caps_the_session_sets_with_set() {
-        let mut session = session_with_planner();
-        // Without a cap the planner's model is a fine target.
-        let proposal = session.state.router.propose_plan_mode(true).unwrap();
-        assert!(proposal.transition().is_some());
-        session.state.router.reset_for_new_conversation();
-        // `/set max_cost_usd` needs a price for it, and `planner-model` has none.
-        set(&mut session, "max_cost_usd=2").await;
-        let proposal = session.state.router.propose_plan_mode(true).unwrap();
-        assert!(proposal.transition().is_none());
-        assert!(
-            proposal
-                .notice()
-                .is_some_and(|said| said.contains("planner-model")),
-            "{:?}",
-            proposal.notice()
-        );
     }
 
     #[tokio::test]

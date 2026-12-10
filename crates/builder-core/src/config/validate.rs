@@ -110,11 +110,10 @@ impl Config {
     }
 
     /// What an agent starting on `profile`, as it will run, needs from the
-    /// rest of the config: every reference it follows resolves, and a cost cap
-    /// has a price to be enforced against. Every agent start checks this.
+    /// rest of the config: every reference it follows resolves. Every agent
+    /// start checks this.
     pub fn check_run(&self, profile_name: &str, profile: &Profile) -> anyhow::Result<()> {
-        self.check_profile_references(profile_name, profile)?;
-        profile.effective_for_model(&profile.model).check_cost_cap()
+        self.check_profile_references(profile_name, profile)
     }
 
     /// [`Config::check_references`] for a profile as it will run, which is not
@@ -169,7 +168,7 @@ impl Config {
     }
 
     /// Audit the whole file: everything [`Config::check_references`] follows,
-    /// for every profile, plus aliases, favorites, permissions, cost caps and
+    /// for every profile, plus aliases, favorites, permissions and
     /// the environment variables credentials are read from.
     pub fn validate_all(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
@@ -193,9 +192,6 @@ impl Config {
         for (name, profile) in &self.profiles {
             let scope = format!("profiles.{name}");
             if let Err(problem) = profile.validate() {
-                report(error, scope.clone(), format!("{problem:#}"));
-            }
-            if let Err(problem) = profile.effective_for_model(&profile.model).check_cost_cap() {
                 report(error, scope.clone(), format!("{problem:#}"));
             }
             for reference in profile_references(name, profile) {

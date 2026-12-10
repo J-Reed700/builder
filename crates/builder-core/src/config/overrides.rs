@@ -50,7 +50,6 @@ pub struct ProfilePatch {
     pub request_timeout_secs: Option<u64>,
     pub reasoning_history: Option<ReasoningHistory>,
     pub reasoning_effort: Option<FieldPatch<ReasoningEffort>>,
-    pub max_cost_usd: Option<FieldPatch<f64>>,
     pub api_key_env: Option<FieldPatch<String>>,
     pub routing_planner: Option<FieldPatch<RoleTarget>>,
     pub routing_implementer: Option<FieldPatch<RoleTarget>>,
@@ -290,15 +289,6 @@ impl ProfileOverrides {
             }
         }
         Ok(())
-    }
-
-    /// The cap the session itself set (`/set max_cost_usd=...`), not the
-    /// project's or a flag's.
-    pub fn session_max_cost_usd(&self) -> Option<f64> {
-        match self.patch.max_cost_usd {
-            Some(FieldPatch::Set(cap)) => Some(cap),
-            _ => None,
-        }
     }
 
     pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
@@ -1083,7 +1073,6 @@ mod tests {
             "base_url",
             "api",
             "api_key_env",
-            "max_cost_usd",
             "completion",
             "headers.X-Org",
             "env_headers.X-Org",
@@ -1173,7 +1162,6 @@ mod tests {
             ("request_timeout_secs", false),
             ("reasoning_history", true),
             ("reasoning_effort", true),
-            ("max_cost_usd", true),
             ("api_key_env", true),
             ("routing.planner", true),
             ("routing.implementer", true),
@@ -1261,7 +1249,6 @@ mod tests {
     /// Everything the stack and `config set` can say about the settings added
     /// with it, in one list of `key=value` assignments.
     const STACK_KEYS: &[&str] = &[
-        "max_cost_usd=2.5",
         "api_key_env=BUILDER_TEST_KEY",
         "routing.planner=cloud/big",
         "routing.implementer=small-model",
@@ -1273,7 +1260,7 @@ mod tests {
     ];
 
     #[test]
-    fn spend_cap_key_variable_routing_and_headers_apply_validate_and_clear() {
+    fn key_variable_routing_and_headers_apply_validate_and_clear() {
         let mut base = sample_profile();
         base.api_key = Some(Secret::Literal("stored".into()));
         base.headers
@@ -1288,7 +1275,6 @@ mod tests {
             )
             .unwrap();
         let profile = overrides.apply_to(&base).unwrap();
-        assert_eq!(profile.max_cost_usd, Some(2.5));
         assert_eq!(profile.api_key_env.as_deref(), Some("BUILDER_TEST_KEY"));
         assert!(
             profile.api_key.is_none(),
@@ -1320,7 +1306,6 @@ mod tests {
 
         // Each clears again, and clearing a header removes the stored one.
         for key in [
-            "max_cost_usd",
             "api_key_env",
             "routing.planner",
             "routing.small",
@@ -1329,7 +1314,6 @@ mod tests {
             overrides.unset_field(key).unwrap();
         }
         let cleared = overrides.apply_to(&base).unwrap();
-        assert_eq!(cleared.max_cost_usd, None);
         assert_eq!(cleared.api_key_env, None);
         assert!(cleared.routing.planner.is_none() && cleared.routing.small.is_none());
         assert!(!cleared.headers.contains_key("x-org"));
@@ -1342,7 +1326,7 @@ mod tests {
         assert!(overrides.reset_key("routing").unwrap());
         assert!(overrides.reset_key("headers").unwrap());
         assert!(!overrides.reset_key("headers").unwrap());
-        assert!(overrides.reset_key("max_cost_usd").unwrap());
+        assert!(overrides.reset_key("api_key_env").unwrap());
         assert!(
             overrides
                 .apply_to(&base)
@@ -1357,9 +1341,6 @@ mod tests {
     #[test]
     fn the_new_keys_reject_bad_values_and_leave_the_overrides_unchanged() {
         for bad in [
-            "max_cost_usd=0",
-            "max_cost_usd=-1",
-            "max_cost_usd=lots",
             "api_key_env=not a name",
             "api_key_env=1BAD",
             "routing.planner=",
@@ -1467,10 +1448,6 @@ mod tests {
                 assert!(dropped.is_empty(), "{order:?} dropped {dropped:?}");
                 assert_eq!(restored.apply_to(&base).unwrap().routing, expected.routing);
                 assert_eq!(
-                    restored.apply_to(&base).unwrap().max_cost_usd,
-                    expected.max_cost_usd
-                );
-                assert_eq!(
                     restored.apply_to(&base).unwrap().headers.len(),
                     expected.headers.len()
                 );
@@ -1485,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_drops_a_new_key_whose_value_no_longer_validates() {
+    fn restore_drops_a_removed_key_and_a_new_key_whose_value_no_longer_validates() {
         let stored = r#"{"entries":{
             "max_cost_usd":{"action":"set","value":"-3"},
             "routing.small":{"action":"set","value":"tiny"},
@@ -1498,6 +1475,13 @@ mod tests {
             .map(|d| d.split(':').next().unwrap())
             .collect();
         assert_eq!(names, ["headers.host", "max_cost_usd"]);
+        // `max_cost_usd` is a key an earlier build stored and this one no longer has.
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.starts_with("max_cost_usd: ") && d.contains("max_cost_usd")),
+            "{dropped:?}"
+        );
         let kept: Vec<String> = restored.iter().map(|(key, _)| key).collect();
         assert_eq!(kept, ["routing.reviewer", "routing.small"]);
     }

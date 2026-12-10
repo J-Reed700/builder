@@ -1445,7 +1445,7 @@ mod tests {
     }
     #[test]
     fn a_pin_in_the_old_format_still_verifies_and_says_only_that_something_changed() {
-        let dir = workspace_with(&[(".builder.toml", "max_cost_usd = 1.0\n")]);
+        let dir = workspace_with(&[(".builder.toml", "system_prompt = \"first\"\n")]);
         let root = dir.path().canonicalize().unwrap();
         // `{ path, fingerprint }` as written before per-file digests existed.
         let source = format!(
@@ -1458,7 +1458,7 @@ mod tests {
             state(&root, &config.trusted_workspaces),
             TrustState::Trusted
         );
-        std::fs::write(root.join(".builder.toml"), "max_cost_usd = 2.0\n").unwrap();
+        std::fs::write(root.join(".builder.toml"), "system_prompt = \"second\"\n").unwrap();
         let changed = gate(&root, &config.trusted_workspaces);
         assert_eq!(changed.state(), TrustState::Changed);
         assert_eq!(changed.changes(), None);
@@ -1467,7 +1467,7 @@ mod tests {
     #[test]
     fn a_pin_records_each_file_so_a_changed_workspace_says_which() {
         let dir = workspace_with(&[
-            (".builder.toml", "max_cost_usd = 1.0\n"),
+            (".builder.toml", "system_prompt = \"first\"\n"),
             (HOOKS_FILE, "x = 1\n"),
             (MCP_FILE, "{}"),
         ]);
@@ -1482,7 +1482,7 @@ mod tests {
         assert_eq!(reread.trusted_workspaces, std::slice::from_ref(&pin));
         let pins = [pin];
         assert_eq!(state(&root, &pins), TrustState::Trusted);
-        std::fs::write(root.join(".builder.toml"), "max_cost_usd = 2.0\n").unwrap();
+        std::fs::write(root.join(".builder.toml"), "system_prompt = \"second\"\n").unwrap();
         std::fs::remove_file(root.join(MCP_FILE)).unwrap();
         std::fs::write(root.join(".builder/config.toml"), "").unwrap();
         let changed = gate(&root, &pins);
