@@ -220,7 +220,7 @@ dialog input { width: 100%; }
 .card.stale { border-style: dashed; border-color: #6a3340; }
 .card-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .card-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.card-title strong { overflow-wrap: anywhere; font-weight: 550; }
+.card-title strong, .card-title label { overflow-wrap: anywhere; font-weight: 550; }
 .card-actions, .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .card-actions button, .row button { padding: 6px 10px; font-size: 12px; }
 .card p { margin: 10px 0 0; font-size: 13px; color: #cfcfcf; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -400,3 +400,6 @@ dialog.wide { width: min(720px, 94%); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+.card .routing-refusal, #routing-status[data-tone=refused] { color: #ffd1bb; }
+.card select { max-width: 100%; }

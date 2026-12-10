@@ -474,6 +474,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_role_is_a_chat_setting_that_hides_the_one_in_config_toml() {
+        let mut config = config();
+        config.profiles.get_mut("local").unwrap().routing.planner =
+            Some(builder_core::config::RoleTarget::parse("cloud/").unwrap());
+        let host = options(None, &[]);
+        let stack = Stack::open(&config, &[], Some("local")).unwrap();
+        let planner = |overrides: &ProfileOverrides| {
+            let view = session::routing_view(&host, &config, &stack, overrides).unwrap();
+            view["roles"][0]["target"].clone()
+        };
+        let mut overrides = ProfileOverrides::default();
+        assert_eq!(planner(&overrides), "cloud/");
+        let set = ["routing.planner=unset".to_owned()];
+        let edit = session::OverrideEdit {
+            set: &set,
+            ..Default::default()
+        };
+        session::edit_overrides(&host, &config, &stack, &mut overrides, &edit).unwrap();
+        assert!(planner(&overrides).is_null());
+        // Resetting the key is the other thing: it returns to config.toml.
+        let unset = ["routing.planner".to_owned()];
+        let edit = session::OverrideEdit {
+            unset: &unset,
+            ..Default::default()
+        };
+        session::edit_overrides(&host, &config, &stack, &mut overrides, &edit).unwrap();
+        assert_eq!(planner(&overrides), "cloud/");
+    }
+
+    #[test]
     fn the_profile_the_host_started_on_is_pinned_against_a_later_default() {
         let mut config = config();
         let mut host = options(None, &["model=local-override"]);
