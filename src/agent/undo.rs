@@ -268,6 +268,31 @@ impl<'a> UndoManager<'a> {
         Ok(Some(bytes))
     }
 
+    /// The files undoing the last `turns` turns with `restore_files` would
+    /// change or delete: each checkpoint compared with what is on disk now,
+    /// reading only. A file already in its pre-turn state is not listed.
+    ///
+    /// # Errors
+    /// Those of [`Self::undo_turns`] for a file that cannot be restored safely.
+    pub fn files_to_restore(
+        &self,
+        store: &Store,
+        session_id: &str,
+        turns: usize,
+    ) -> Result<Vec<String>> {
+        let min_turn_id = store.rewind_cutoff_seq(session_id, turns)?;
+        let raw = store.turn_file_checkpoints_from(session_id, min_turn_id)?;
+        let mut files = Vec::new();
+        for entry in collapse_checkpoints(raw) {
+            let planned = self.plan_entry(entry)?;
+            if !matches!(planned.action, RestoreAction::Keep) {
+                files.push(planned.entry.path);
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
     /// Undo the last `turns` active user turns in `session_id`:
     /// 1. When `restore_files` is `true`, restores modified files from backup
     ///    and deletes files newly created in those turns (see the module docs
