@@ -21,7 +21,7 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
 use builder_core::config::{
-    Admission, Config, PermissionsConfig, ProfileOverrides, SessionInputs, Stack,
+    Admission, Config, PermissionsConfig, Profile, ProfileOverrides, SessionInputs, Stack,
 };
 use builder_remote_protocol::WEB_CLIENT;
 use serde::Serialize;
@@ -87,6 +87,29 @@ impl RemoteOptions {
             );
             admission.check(name, profile, same_endpoint)
         })
+    }
+
+    /// [`Stack::utility_target`] under the profile the host fixes: a
+    /// `routing.small` that names another profile is not used, as the router
+    /// refuses a role that would move the chat there ([`Self::admission`]),
+    /// and the chat's own profile serves its utility calls.
+    pub(crate) fn utility_target(
+        &self,
+        stack: &Stack,
+        user: &Config,
+        running: &Profile,
+        inputs: &SessionInputs,
+    ) -> Result<Option<Profile>> {
+        let elsewhere = running
+            .routing
+            .small
+            .as_ref()
+            .and_then(|target| target.profile.as_deref())
+            .is_some_and(|name| name != stack.name() && self.fixes_another_than(name));
+        if elsewhere {
+            return Ok(None);
+        }
+        stack.utility_target(user, running, inputs)
     }
 
     /// The command-line overrides that apply to a chat on the configured
@@ -461,6 +484,30 @@ mod tests {
             };
             assert_eq!(offered, expected, "{profile:?}");
         }
+    }
+
+    #[test]
+    fn a_pinned_host_does_not_send_utility_calls_to_another_profile() {
+        let mut config = config();
+        config.profiles.get_mut("local").unwrap().routing.small =
+            Some(builder_core::config::RoleTarget::parse("cloud/").unwrap());
+        let utility = |host: &RemoteOptions| {
+            let stack = Stack::open(&config, &[], Some("local")).unwrap();
+            let running = effective(host, &config, "local");
+            let inputs = SessionInputs::read(&SessionInputs::fixed(
+                &ProfileOverrides::default(),
+                &host.flags_for(&config, "local").unwrap(),
+            ));
+            host.utility_target(&stack, &config, &running, &inputs)
+                .unwrap()
+                .map(|profile| profile.model)
+        };
+        assert_eq!(utility(&options(None, &[])).as_deref(), Some("cloud-model"));
+        assert_eq!(
+            utility(&options(Some("cloud"), &[])).as_deref(),
+            Some("cloud-model")
+        );
+        assert_eq!(utility(&options(Some("local"), &[])), None);
     }
 
     #[test]
