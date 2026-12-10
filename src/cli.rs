@@ -80,7 +80,7 @@ pub enum Command {
         once: bool,
         /// Print a service definition for installation with the OS service manager.
         #[arg(long, value_enum, conflicts_with = "once")]
-        service: Option<builder_app::scheduling::service::ServiceFormat>,
+        service: Option<crate::commands::service::ServiceFormat>,
     },
     /// Control this workspace from a browser directly or through Builder Gateway.
     Remote {

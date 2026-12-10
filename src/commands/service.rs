@@ -74,3 +74,30 @@ pub fn render(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_templates_escape_arguments_without_executing_or_installing() {
+        let home = tempfile::tempdir().unwrap();
+        let systemd = render(
+            ServiceFormat::Systemd,
+            Path::new("/opt/My App/$builder%/builder"),
+            Some(home.path()),
+            home.path(),
+        )
+        .unwrap();
+        assert!(systemd.contains("\"/opt/My App/$$builder%%/builder\""));
+        let launchd = render(
+            ServiceFormat::Launchd,
+            Path::new("/opt/a&b/builder"),
+            None,
+            home.path(),
+        )
+        .unwrap();
+        assert!(launchd.contains("/opt/a&amp;b/builder"));
+        assert!(!launchd.contains("--home"));
+    }
+}

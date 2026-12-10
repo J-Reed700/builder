@@ -309,26 +309,8 @@ async fn configuration_failure_is_durable_and_does_not_poison_other_jobs() {
     server.abort();
 }
 #[test]
-fn service_templates_escape_arguments_without_executing_or_installing() {
-    use builder_app::scheduling::service::{ServiceFormat, render};
+fn daemon_prints_a_service_definition_without_installing_it() {
     let home = tempfile::tempdir().unwrap();
-    let systemd = render(
-        ServiceFormat::Systemd,
-        Path::new("/opt/My App/$builder%/builder"),
-        Some(home.path()),
-        home.path(),
-    )
-    .unwrap();
-    assert!(systemd.contains("\"/opt/My App/$$builder%%/builder\""));
-    let launchd = render(
-        ServiceFormat::Launchd,
-        Path::new("/opt/a&b/builder"),
-        None,
-        home.path(),
-    )
-    .unwrap();
-    assert!(launchd.contains("/opt/a&amp;b/builder"));
-    assert!(!launchd.contains("--home"));
     let output = cli(home.path(), &["daemon", "--service", "launchd"]);
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout).unwrap().contains("<plist"));
