@@ -43,6 +43,7 @@ impl MicroCompactStats {
         self.superseded_reads > 0 || self.folded_outputs > 0
     }
 
+    #[cfg(test)]
     pub fn saved_tokens(&self) -> usize {
         self.before_tokens.saturating_sub(self.after_tokens)
     }
@@ -65,30 +66,43 @@ struct ReadObservation {
 /// rules would say. Of the older results:
 ///
 /// 1. A `read_file` result is collapsed into a 1-line tombstone when a later
-///    read *returned* all of its lines, or a later successful edit changed the
-///    file after it was read.
+///    read *returned* all of its lines, or a later edit that changed the file
+///    (its stored outcome is `Changed`) came after it was read.
 /// 2. A tool output whose body exceeds `bulky_bytes` is folded into a compact
-///    head and tail.
+///    head and tail, except a read that is the cover of a collapsed one:
+///    folding it too would leave the prompt with no copy of the lines at all.
 ///
-/// System prompts, user messages and pins, and safety-critical tool outcomes
-/// (`DENIED:`, `ERROR:`, `CANCELLED:`, `NOT RUN:`, `Execution uncertain`) are
-/// never touched. Each tombstone and fold says where the original is only when
+/// System prompts, user messages and pins, and every result whose stored
+/// outcome is `Failed`, `Denied` or `Uncertain` are never touched. Protection
+/// follows that stored outcome and never the result's text, so a file that
+/// happens to quote an error message is compacted like any other. Each tombstone and fold says where the original is only when
 /// `tool_seqs` knows its message.
+#[cfg(test)]
 pub fn micro_compact_messages(
     messages: &[Message],
+    outcomes: &HashMap<String, ToolOutcome>,
     recent_rounds: usize,
     bulky_bytes: usize,
 ) -> (Vec<Message>, MicroCompactStats) {
-    micro_compact_messages_with_seqs(messages, &HashMap::new(), recent_rounds, bulky_bytes)
+    micro_compact_messages_with_seqs(
+        messages,
+        &HashMap::new(),
+        outcomes,
+        recent_rounds,
+        bulky_bytes,
+    )
 }
 
-/// Same as [`micro_compact_messages`], with the `messages.seq` of tool results
-/// keyed by `tool_call_id`, so a tombstone or fold can name the exact
-/// `research` `history_read` call that returns the original. Pass an empty map
-/// when the model has no such tool: the text then promises none.
+/// Same as the test-only `micro_compact_messages`, with the `messages.seq` of
+/// tool results keyed by `tool_call_id`, so a tombstone or fold can name the
+/// exact `research` `history_read` call that returns the original. Pass an
+/// empty map when the model has no such tool: the text then promises none.
+/// `outcomes` are the stored outcomes of the calls: only an edit that
+/// `Changed` its file invalidates earlier reads.
 pub fn micro_compact_messages_with_seqs(
     messages: &[Message],
     tool_seqs: &HashMap<String, i64>,
+    outcomes: &HashMap<String, ToolOutcome>,
     recent_rounds: usize,
     bulky_bytes: usize,
 ) -> (Vec<Message>, MicroCompactStats) {
@@ -110,8 +124,8 @@ pub fn micro_compact_messages_with_seqs(
         .map(|c| (c.id.as_str(), c))
         .collect();
 
-    let (reads, mutations) = collect_read_and_mutation_events(messages, &calls);
-    let superseded = find_superseded_read_indices(&reads, &mutations);
+    let (reads, mutations) = collect_read_and_mutation_events(messages, &calls, outcomes);
+    let (superseded, covers) = find_superseded_read_indices(&reads, &mutations);
     let (round_of, total_rounds) = assign_assistant_rounds(messages);
 
     let mut out = messages.to_vec();
@@ -131,14 +145,14 @@ pub fn micro_compact_messages_with_seqs(
         let Some(content) = msg.content.as_deref() else {
             continue;
         };
-        if is_protected_tool_result(content) {
+        let call_id = msg.tool_call_id.as_deref();
+        if call_id.is_some_and(|id| is_protected_outcome(outcomes.get(id))) {
             continue;
         }
-        let call_id = msg.tool_call_id.as_deref();
         let seq = call_id.and_then(|id| tool_seqs.get(id).copied());
 
-        if let Some(raw_path) = superseded.get(&idx) {
-            let tombstone = superseded_read_tombstone(raw_path, seq);
+        if let Some((raw_path, returned_range)) = superseded.get(&idx) {
+            let tombstone = superseded_read_tombstone(raw_path, *returned_range, seq);
             if tombstone.len() < content.len() {
                 msg.content = Some(tombstone);
                 stats.superseded_reads += 1;
@@ -146,7 +160,7 @@ pub fn micro_compact_messages_with_seqs(
             continue;
         }
 
-        if content.len() > bulky_bytes {
+        if content.len() > bulky_bytes && !covers.contains(&idx) {
             let tool_name = call_id
                 .and_then(|id| calls.get(id))
                 .map(|call| call.function.name.as_str());
@@ -165,6 +179,7 @@ pub fn micro_compact_messages_with_seqs(
 fn collect_read_and_mutation_events(
     messages: &[Message],
     calls: &HashMap<&str, &ToolCall>,
+    outcomes: &HashMap<String, ToolOutcome>,
 ) -> (Vec<ReadObservation>, Vec<(usize, String)>) {
     let mut reads = Vec::new();
     let mut mutations = Vec::new();
@@ -175,12 +190,12 @@ fn collect_read_and_mutation_events(
         let Some(content) = msg.content.as_deref() else {
             continue;
         };
-        if is_protected_tool_result(content) {
-            continue;
-        }
         let Some(call) = msg.tool_call_id.as_deref().and_then(|id| calls.get(id)) else {
             continue;
         };
+        if is_protected_outcome(outcomes.get(&call.id)) {
+            continue;
+        }
         let Ok(action) = Action::from_call(call) else {
             continue;
         };
@@ -192,7 +207,7 @@ fn collect_read_and_mutation_events(
                 returned_range: parse_returned_line_range(content),
             });
         } else if action.is_file_mutation()
-            && !content.starts_with("UNCHANGED:")
+            && outcomes.get(&call.id) == Some(&ToolOutcome::Changed)
             && let Some(path) = action.target_path()
         {
             mutations.push((idx, normalize_tool_path(path)));
@@ -201,31 +216,46 @@ fn collect_read_and_mutation_events(
     (reads, mutations)
 }
 
+/// A collapsed read's path and the lines it returned.
+type Superseded = (String, Option<(usize, usize)>);
+
 /// Reads whose content a later message makes redundant: an edit of the same
 /// file after the read, or a later read of the file that returned every line
 /// the earlier one returned. Whether the later read *asked for* those lines
-/// does not matter, because a read can return less than it asked for.
+/// does not matter, because a read can return less than it asked for. Also
+/// returns the reads that stand in for a collapsed one, which must keep their
+/// text.
+///
+/// An edit invalidates every earlier read of the file, not only the lines it
+/// touched, because it shifts the numbering of everything after it.
 fn find_superseded_read_indices(
     reads: &[ReadObservation],
     mutations: &[(usize, String)],
-) -> HashMap<usize, String> {
+) -> (HashMap<usize, Superseded>, HashSet<usize>) {
     let mut superseded = HashMap::new();
+    let mut covers = HashSet::new();
     for (pos, earlier) in reads.iter().enumerate() {
         let later_mutation = mutations
             .iter()
             .any(|(m_idx, path)| *m_idx > earlier.msg_idx && *path == earlier.norm_path);
-        let later_covering_read = reads[pos + 1..].iter().any(|later| {
+        let cover = reads[pos + 1..].iter().find(|later| {
             later.norm_path == earlier.norm_path
                 && matches!(
                     (later.returned_range, earlier.returned_range),
                     (Some((ls, le)), Some((es, ee))) if ls <= es && le >= ee
                 )
         });
-        if later_mutation || later_covering_read {
-            superseded.insert(earlier.msg_idx, earlier.raw_path.clone());
+        if later_mutation || cover.is_some() {
+            superseded.insert(
+                earlier.msg_idx,
+                (earlier.raw_path.clone(), earlier.returned_range),
+            );
+            if !later_mutation && let Some(cover) = cover {
+                covers.insert(cover.msg_idx);
+            }
         }
     }
-    superseded
+    (superseded, covers)
 }
 
 fn assign_assistant_rounds(messages: &[Message]) -> (Vec<usize>, usize) {
@@ -240,14 +270,13 @@ fn assign_assistant_rounds(messages: &[Message]) -> (Vec<usize>, usize) {
     (round_of, current)
 }
 
-fn is_protected_tool_result(content: &str) -> bool {
-    content.starts_with("DENIED:")
-        || content.starts_with("ERROR:")
-        || content.starts_with("CANCELLED:")
-        || content.starts_with("NOT RUN:")
-        || content.starts_with("[superseded read of ")
-        || content.contains("Execution uncertain")
-        || content.contains(FOLD_MARKER)
+/// Whether a result's stored outcome keeps it verbatim: a failure, a denial
+/// or an uncertain outcome is what the model must still be able to read.
+fn is_protected_outcome(outcome: Option<&ToolOutcome>) -> bool {
+    matches!(
+        outcome,
+        Some(ToolOutcome::Failed | ToolOutcome::Denied | ToolOutcome::Uncertain)
+    )
 }
 
 fn normalize_tool_path(path: &str) -> String {
@@ -259,13 +288,13 @@ fn normalize_tool_path(path: &str) -> String {
         .to_owned()
 }
 
+/// The first and last line number a `read_file` result returned, from its
+/// `{number:>5}|source` body lines. `None` when it has no numbered line.
 fn parse_returned_line_range(content: &str) -> Option<(usize, usize)> {
     let mut lines = content.lines().filter_map(|line| {
-        let line = line.trim_start();
-        let (number, _) = line
-            .split_once('|')
-            .filter(|(prefix, _)| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()))
-            .or_else(|| line.split_once("  "))?;
+        let (number, _) = line.trim_start().split_once('|').filter(|(prefix, _)| {
+            !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())
+        })?;
         number.parse::<usize>().ok()
     });
     let first = lines.next()?;
@@ -284,15 +313,23 @@ fn original_pointer(seq: Option<i64>) -> String {
     }
 }
 
-fn superseded_read_tombstone(path: &str, seq: Option<i64>) -> String {
+/// The tombstone for a collapsed read. It records the lines the read returned.
+fn superseded_read_tombstone(
+    path: &str,
+    returned_range: Option<(usize, usize)>,
+    seq: Option<i64>,
+) -> String {
+    let lines = returned_range
+        .map(|(first, last)| format!(" (lines {first}-{last})"))
+        .unwrap_or_default();
     format!(
-        "[superseded read of {path}; a later read or edit replaced it; {}]",
+        "[superseded read of {path}{lines}; a later read or edit replaced it; {}]",
         original_pointer(seq)
     )
 }
 
 /// Opens the marker that [`fold_bulky_tool_output`] leaves in the middle of a
-/// folded output, so a second pass recognizes its own work.
+/// folded output.
 const FOLD_MARKER: &str = "\n[... folded ";
 
 fn fold_bulky_tool_output(content: &str, tool_name: Option<&str>, seq: Option<i64>) -> String {
@@ -367,18 +404,9 @@ fn read_inventory(history: &[Message]) -> String {
         if result.starts_with("ERROR:") || result.starts_with("DENIED:") {
             continue;
         }
-        let mut lines = result.lines().filter_map(|line| {
-            let line = line.trim_start();
-            let (number, _) = line
-                .split_once('|')
-                .filter(|(prefix, _)| prefix.bytes().all(|b| b.is_ascii_digit()))
-                .or_else(|| line.split_once("  "))?;
-            number.parse::<usize>().ok()
-        });
-        let Some(first) = lines.next() else {
+        let Some((first, last)) = parse_returned_line_range(result) else {
             continue;
         };
-        let last = lines.next_back().unwrap_or(first);
         if !seen.insert((path.clone(), first, last)) {
             continue;
         }
@@ -1230,6 +1258,8 @@ impl<P: Provider> Agent<P> {
 mod tests {
     use super::{SummaryProgress, expected_handoff, handoff_limit, working_budget};
     use crate::agent::{AgentEvent, SummaryStage};
+    use builder_core::store::ToolOutcome;
+    use std::collections::HashMap;
 
     fn fraction(progress: &SummaryProgress, stage: SummaryStage, prefill: bool) -> f64 {
         match progress.event(stage, prefill) {
@@ -1446,6 +1476,16 @@ mod tests {
             .unwrap()
     }
 
+    /// The stored outcomes the journal would hold: every edit changed its file.
+    fn changed(messages: &[builder_core::protocol::Message]) -> HashMap<String, ToolOutcome> {
+        messages
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .filter(|call| call.function.name == "edit_file")
+            .map(|call| (call.id.clone(), ToolOutcome::Changed))
+            .collect()
+    }
+
     fn is_tombstone(text: &str) -> bool {
         text.starts_with("[superseded read of ")
     }
@@ -1502,7 +1542,7 @@ mod tests {
             json!({"path": "src/d.rs"}),
             numbered_range("src/d.rs", 1, 60),
         );
-        let (out, stats) = micro_compact_messages(&messages, 1, usize::MAX);
+        let (out, stats) = micro_compact_messages(&messages, &changed(&messages), 1, usize::MAX);
         assert!(
             !is_tombstone(result(&out, "full")),
             "the cut-off read kept lines 21-60 alive"
@@ -1564,7 +1604,7 @@ mod tests {
             "Wrote 4000 bytes to src/e.rs.".into(),
         );
         // Four rounds stay verbatim: `recent`, `recent_edit` and two more.
-        let (out, stats) = micro_compact_messages(&messages, 2, usize::MAX);
+        let (out, stats) = micro_compact_messages(&messages, &changed(&messages), 2, usize::MAX);
         assert!(is_tombstone(result(&out, "before")), "older than the edit");
         assert!(!is_tombstone(result(&out, "after")), "read after the edit");
         assert!(
@@ -1573,9 +1613,135 @@ mod tests {
         );
         assert_eq!(stats.superseded_reads, 1);
         // The same history with a wider window protects the first read too.
-        let (kept, stats) = micro_compact_messages(&messages, 6, usize::MAX);
+        let (kept, stats) = micro_compact_messages(&messages, &changed(&messages), 6, usize::MAX);
         assert!(!is_tombstone(result(&kept, "before")));
         assert!(!stats.changed());
+    }
+
+    #[test]
+    fn an_edit_that_changed_nothing_does_not_invalidate_earlier_reads() {
+        use super::micro_compact_messages;
+        use serde_json::json;
+        let mut messages = Vec::new();
+        round(
+            &mut messages,
+            "read",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
+        );
+        round(
+            &mut messages,
+            "noop",
+            "edit_file",
+            json!({"path": "src/a.rs", "old": "a", "new": "a"}),
+            "UNCHANGED: nothing to do".into(),
+        );
+        round(
+            &mut messages,
+            "tail",
+            "shell",
+            json!({"command": "true"}),
+            "ok".into(),
+        );
+        // The stored outcome says nothing changed, whatever the text says.
+        let outcomes = HashMap::from([("noop".to_owned(), ToolOutcome::Succeeded)]);
+        let (out, stats) = micro_compact_messages(&messages, &outcomes, 1, usize::MAX);
+        assert!(!is_tombstone(result(&out, "read")));
+        assert!(!stats.changed());
+        // The same history with the edit recorded as a change collapses it.
+        let outcomes = HashMap::from([("noop".to_owned(), ToolOutcome::Changed)]);
+        let (out, _) = micro_compact_messages(&messages, &outcomes, 1, usize::MAX);
+        assert!(is_tombstone(result(&out, "read")));
+    }
+
+    #[test]
+    fn the_read_that_replaced_a_collapsed_one_keeps_its_text() {
+        use super::micro_compact_messages;
+        use serde_json::json;
+        let mut messages = Vec::new();
+        round(
+            &mut messages,
+            "old",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
+        );
+        round(
+            &mut messages,
+            "cover",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            numbered_range("src/a.rs", 1, 60),
+        );
+        // A bulky read nothing replaced is still folded once it is old.
+        round(
+            &mut messages,
+            "alone",
+            "read_file",
+            json!({"path": "src/b.rs"}),
+            numbered_range("src/b.rs", 1, 60),
+        );
+        round(
+            &mut messages,
+            "tail",
+            "shell",
+            json!({"command": "true"}),
+            "ok".into(),
+        );
+        let (out, stats) = micro_compact_messages(&messages, &HashMap::new(), 1, 1024);
+        assert!(is_tombstone(result(&out, "old")));
+        assert_eq!(result(&out, "cover"), numbered_range("src/a.rs", 1, 60));
+        assert!(result(&out, "alone").contains("[... folded"));
+        assert_eq!((stats.superseded_reads, stats.folded_outputs), (1, 1));
+    }
+
+    #[test]
+    fn protection_follows_the_stored_outcome_and_never_the_text() {
+        use super::micro_compact_messages;
+        use serde_json::json;
+        let mut quoting = numbered_range("src/quote.rs", 1, 60);
+        quoting.push_str("    9|// Execution uncertain\n[... folded \n");
+        let mut messages = Vec::new();
+        // A file that quotes the runtime's own phrases is still just a file.
+        round(
+            &mut messages,
+            "quote",
+            "read_file",
+            json!({"path": "src/quote.rs"}),
+            quoting,
+        );
+        // A result whose outcome is a failure, a denial or an uncertain one is
+        // kept, whatever it says.
+        for id in ["failed", "denied", "uncertain", "fine"] {
+            round(
+                &mut messages,
+                id,
+                "shell",
+                json!({"command": id}),
+                "x".repeat(4096),
+            );
+        }
+        round(
+            &mut messages,
+            "tail",
+            "shell",
+            json!({"command": "true"}),
+            "ok".into(),
+        );
+        let outcomes = HashMap::from([
+            ("failed".to_owned(), ToolOutcome::Failed),
+            ("denied".to_owned(), ToolOutcome::Denied),
+            ("uncertain".to_owned(), ToolOutcome::Uncertain),
+            ("fine".to_owned(), ToolOutcome::Succeeded),
+        ]);
+        let (out, stats) = micro_compact_messages(&messages, &outcomes, 1, 1024);
+        assert!(result(&out, "quote").contains("[... folded"), "compacted");
+        for id in ["failed", "denied", "uncertain"] {
+            assert_eq!(result(&out, id).len(), 4096, "{id} is verbatim");
+        }
+        assert!(result(&out, "fine").contains("[... folded"));
+        assert_eq!(stats.folded_outputs, 2);
     }
 
     #[test]
@@ -1594,7 +1760,7 @@ mod tests {
         }
         // Every read is covered by a later one, but with a window of three
         // rounds none of them is old enough to change.
-        let (out, stats) = micro_compact_messages(&messages, 3, 100);
+        let (out, stats) = micro_compact_messages(&messages, &changed(&messages), 3, 100);
         assert_eq!(out, messages);
         assert!(!stats.changed());
     }
@@ -1633,7 +1799,8 @@ mod tests {
             "ok".into(),
         );
         let seqs = std::collections::HashMap::from([("old".into(), 7), ("log".into(), 9)]);
-        let (offered, _) = micro_compact_messages_with_seqs(&messages, &seqs, 1, 1024);
+        let (offered, _) =
+            micro_compact_messages_with_seqs(&messages, &seqs, &HashMap::new(), 1, 1024);
         let call = |seq: i64| {
             format!(
                 "research tool with request {{\"operation\":\"history_read\",\"seq\":{seq},\"offset\":0}}"
@@ -1651,18 +1818,13 @@ mod tests {
         );
 
         let (silent, stats) =
-            micro_compact_messages_with_seqs(&messages, &std::collections::HashMap::new(), 1, 1024);
+            micro_compact_messages_with_seqs(&messages, &HashMap::new(), &HashMap::new(), 1, 1024);
         assert!(stats.changed());
         for id in ["old", "log"] {
             let text = result(&silent, id);
             assert!(!text.contains("history_read"), "{text}");
             assert!(!text.contains("research"), "{text}");
         }
-        // A second pass recognizes its own tombstones and folds.
-        let (again, stats) =
-            micro_compact_messages_with_seqs(&silent, &Default::default(), 1, 1024);
-        assert!(!stats.changed());
-        assert_eq!(again, silent);
     }
 
     #[test]
@@ -1717,7 +1879,9 @@ mod tests {
             )
             .unwrap();
         store.claim_tool(&session, "s2").unwrap();
-        store.complete_tool(&session, "s2", &denied_aged).unwrap();
+        store
+            .complete_tool_with_outcome(&session, "s2", &denied_aged, ToolOutcome::Denied)
+            .unwrap();
 
         // Rounds 3..=6 (last 4 recent rounds): MUST stay verbatim
         for idx in 3..=6 {
@@ -1739,6 +1903,7 @@ mod tests {
         let (compacted, stats) = micro_compact_messages_with_seqs(
             &messages,
             &seqs,
+            &store.tool_outcomes(&session).unwrap(),
             MICRO_COMPACT_RECENT_ROUNDS,
             MICRO_COMPACT_BULKY_BYTES,
         );

@@ -420,6 +420,7 @@ async fn run_loop<P: Provider>(
                 RequestContext {
                     messages: messages.clone(),
                     history: &history,
+                    outcomes: &outcomes,
                     definitions: &setup.definitions,
                     parallel_notice: setup.parallel_notice.as_ref(),
                     remaining,
