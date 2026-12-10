@@ -62,7 +62,8 @@ builder-core                durable domain types and SQLite repositories
     ├── execution.rs        attempts and atomic tool claims/results
     ├── recovery.rs         cancellation, rewind, and composer recovery
     └── ...                 memory, research, indexes, pages, schedules, todos, subagents
-builder-provider            chat/embedding transport (Endpoint), llama-gate client (gate.rs),
+builder-provider            chat/embedding transport (Endpoint; endpoint/probes.rs asks the server for slots, context and gate status,
+                            endpoint/discovery.rs lists models), llama-gate client (gate.rs),
                             model catalog merging (models.rs), reasoning-effort translation (effort.rs), wire protocols (Chat Completions, Responses, Anthropic, Gemini)
 builder-embedding           optional local embedding model runtime
 builder-tools               typed actions, schemas, display metadata, safe execution,
@@ -199,7 +200,7 @@ Tools bound file sizes and returned output. A shell command has no deadline unle
 
 `builder-core::protocol::Message` has an opaque `provider_state` (`ProviderState { api, model, endpoint, data }`) for reasoning continuity only the producing API understands. It is part of the journal and checkpoints, so it resumes with the session; `Message::provider_state_for(api, model, endpoint)` returns it only to the API, model and server (`Profile::endpoint_key`) that wrote it (the endpoint stamps both on each reply; state without them is never replayed, and a server that refuses state gets the history once more without it); `prompt_bytes` counts it; the compaction summarizer's view drops it, and micro-compaction, which only rewrites tool results, leaves it on every message it keeps.
 
-Per-profile transport (`Network` in `endpoint.rs`) is the proxy and the extra root certificate; the certificate's bytes are part of transport identity, and `is_compatible_with` compares the resolved credential headers (API key, `headers`, `env_headers`) together with the proxy URL and certificate, so any credential-bearing change rebuilds the client and nothing else does. `env_headers` and `${VAR}`/`env:VAR` secrets resolve through the same `Secret::resolve`. `discover_profile_models` asks exactly the profiles it is given (concurrently, 3 seconds each, falling back to the profile's configured model) and sends their credentials to their endpoints; it is for callers that already decided which profiles to probe.
+Per-profile transport (`Network` in `endpoint.rs`) is the proxy and the extra root certificate; the certificate's bytes are part of transport identity, and `is_compatible_with` compares the resolved credential headers (API key, `headers`, `env_headers`) together with the proxy URL and certificate, so any credential-bearing change rebuilds the client and nothing else does. `env_headers` and `${VAR}`/`env:VAR` secrets resolve through the same `Secret::resolve`. `discover_profile_models` (`endpoint/discovery.rs`) asks exactly the profiles it is given (concurrently, 3 seconds each, falling back to the profile's configured model) and sends their credentials to their endpoints; it is for callers that already decided which profiles to probe.
 
 `builder-core::config::host::is_local_url` is the single local-or-private host test (profiles, presets and model discovery use it); `presets.rs` holds the eleven presets and the ambient-credential table, which hands a vendor's environment variables only to that vendor's domain over `https`.
 
