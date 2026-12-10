@@ -659,24 +659,66 @@ impl PermissionsConfig {
         self.lists().iter().all(|(_, list)| list.is_empty())
     }
 
-    /// A blank entry would match every command (an allow of it approves all of
-    /// them, a deny refuses all of them), and an entry with a line break can
-    /// never match one command line, so both are errors rather than rules.
+    /// An entry that can never match is an error and not a rule that silently
+    /// does nothing: a deny that matches nothing protects nothing. This is the
+    /// one check, for the user's file and a project's alike.
+    ///
+    /// A shell entry is a program and its leading words, compared whole word by
+    /// word (`git push` matches `git push origin`), so it cannot hold a wildcard
+    /// (`rm *`, `Bash(git push:*)`), a shell operator (`rm; ls`), a quote, a
+    /// leading `-` or a leading `NAME=value`. A tool entry is a tool's name. A
+    /// blank entry and one with a line break never match either.
     pub fn validate(&self) -> Result<()> {
         for (key, list) in self.lists() {
+            let shell = key.ends_with("_shell_prefixes");
             for entry in list {
                 ensure!(
                     !entry.trim().is_empty(),
-                    "{key} has a blank entry, which would match everything"
+                    "{key} has a blank entry, which never matches anything"
                 );
-                ensure!(
-                    !entry.contains(['\n', '\r']),
-                    "{key} entry {entry:?} contains a line break"
-                );
+                if let Some(why) = never_matches(entry, shell) {
+                    bail!("{key} entry {entry:?} can never match: {why}");
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Why `entry`, a shell prefix or a tool name, can never match.
+fn never_matches(entry: &str, shell: bool) -> Option<String> {
+    if entry.contains(['\n', '\r']) {
+        return Some("it contains a line break".into());
+    }
+    if let Some(glob) = entry.chars().find(|c| matches!(c, '*' | '?' | '[' | ']')) {
+        return Some(format!(
+            "`{glob}` is not a wildcard here; a shell entry matches whole words from the start (`git push` matches `git push origin`) and a tool entry is a tool's name"
+        ));
+    }
+    if !shell {
+        return entry
+            .trim()
+            .contains(char::is_whitespace)
+            .then(|| "a tool name has no spaces".into());
+    }
+    if let Some(operator) = entry.chars().find(|c| {
+        matches!(
+            c,
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '$' | '`' | '\\' | '"' | '\''
+        )
+    }) {
+        return Some(format!(
+            "`{operator}` is shell syntax, and an entry is a program and its words, not a command line"
+        ));
+    }
+    let first = entry.split_whitespace().next()?;
+    if first.starts_with('-') {
+        return Some("a command starts with a program, not an option".into());
+    }
+    if first.contains('=') {
+        return Some("a leading `NAME=value` is an assignment, not a program".into());
+    }
+    None
 }
 
 /// The `[sandbox]` table: whether shell commands run in the OS sandbox and
@@ -2024,24 +2066,67 @@ allow_shell_prefixes = ["cargo test"]
     }
 
     #[test]
-    fn a_permission_entry_that_would_match_everything_is_an_error() {
-        for (field, entry) in [
-            ("deny_shell_prefixes", ""),
-            ("ask_tools", "   "),
-            ("allow_shell_prefixes", ""),
-            ("allow_tools", "\t"),
-            ("deny_tools", "a\nb"),
+    fn a_permission_entry_that_can_never_match_is_an_error() {
+        for (field, entry, expected) in [
+            (
+                "deny_shell_prefixes",
+                "",
+                "blank entry, which never matches",
+            ),
+            ("ask_tools", "   ", "blank entry"),
+            ("allow_shell_prefixes", "", "blank entry"),
+            ("allow_tools", "\t", "blank entry"),
+            ("deny_tools", "a\nb", "line break"),
+            ("deny_shell_prefixes", "*", "not a wildcard"),
+            ("deny_shell_prefixes", "rm *", "not a wildcard"),
+            ("ask_shell_prefixes", "git push *", "not a wildcard"),
+            ("deny_shell_prefixes", "Bash(git push:*)", "not a wildcard"),
+            ("deny_shell_prefixes", "rm; ls", "shell syntax"),
+            ("deny_shell_prefixes", "git push && x", "shell syntax"),
+            ("deny_shell_prefixes", "cat | sh", "shell syntax"),
+            ("deny_shell_prefixes", "'rm'", "shell syntax"),
+            ("deny_shell_prefixes", "echo $HOME", "shell syntax"),
+            ("deny_shell_prefixes", "-rf", "starts with a program"),
+            ("deny_shell_prefixes", "FOO=1 rm", "assignment"),
+            ("allow_shell_prefixes", "cargo test *", "not a wildcard"),
+            ("deny_tools", "*", "not a wildcard"),
+            ("ask_tools", "edit file", "no spaces"),
         ] {
-            let source = format!("[permissions]\n{field} = [{entry:?}]\n");
-            let config: Config = toml::from_str(&format!(
-                "default_profile = \"local\"\n[profiles.local]\n{source}"
-            ))
-            .unwrap_or_else(|_| toml::from_str(&source).unwrap());
+            // `[permissions]` is a top-level table, so it comes before any
+            // `[profiles.*]` table in the file.
+            let source = format!(
+                "default_profile = \"local\"\n[permissions]\n{field} = [{entry:?}]\n[profiles.local]\n"
+            );
+            let config: Config = toml::from_str(&source).unwrap();
             let message = format!("{:#}", config.permissions.validate().unwrap_err());
             assert!(
-                message.contains(&format!("permissions.{field}")),
-                "{message}"
+                message.contains(&format!("permissions.{field}")) && message.contains(expected),
+                "{field} {entry:?}: {message}"
             );
+            assert!(
+                !message.contains("match everything"),
+                "a blank entry matches nothing: {message}"
+            );
+        }
+        // What can match is accepted.
+        for (field, entry) in [
+            ("deny_shell_prefixes", "rm"),
+            ("deny_shell_prefixes", "/bin/rm"),
+            ("deny_shell_prefixes", "git push"),
+            ("deny_shell_prefixes", "git push --force-with-lease"),
+            ("ask_shell_prefixes", "kubectl -n prod delete"),
+            ("allow_shell_prefixes", "cargo test"),
+            ("deny_tools", "mcp__github__create_issue"),
+            ("deny_tools", "shell_bg"),
+        ] {
+            let source = format!(
+                "default_profile = \"local\"\n[permissions]\n{field} = [{entry:?}]\n[profiles.local]\n"
+            );
+            let config: Config = toml::from_str(&source).unwrap();
+            config
+                .permissions
+                .validate()
+                .unwrap_or_else(|error| panic!("{entry}: {error:#}"));
         }
     }
 
