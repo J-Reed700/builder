@@ -259,11 +259,19 @@ pub(super) fn encode(
                     );
                 }
             }
-            Role::User => push(
-                &mut wire,
-                "user",
-                vec![text_block(text.unwrap_or("(empty)"))],
-            ),
+            Role::User => {
+                // Pictures first, as the API recommends, then the text.
+                let mut blocks = Vec::with_capacity(message.images.len() + 1);
+                for image in &message.images {
+                    let (media_type, data) = super::image_payload(image)?;
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": media_type, "data": data},
+                    }));
+                }
+                blocks.push(text_block(text.unwrap_or("(empty)")));
+                push(&mut wire, "user", blocks);
+            }
             Role::Assistant => {
                 // The thinking blocks come first, as the model made them.
                 let mut blocks: Vec<Value> = if thinking_on {
