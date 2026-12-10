@@ -2,12 +2,10 @@
 
 mod auth;
 mod catalog;
-// Its callers are the mutating routes the PR #19 port adds; this allow goes
-// with the first of them.
-#[allow(dead_code)]
 mod ceiling;
 pub mod connection;
 mod execution;
+mod memory;
 
 use self::auth::{authenticate, headers, load_token};
 use crate::agent::ApprovalMode;
@@ -213,6 +211,7 @@ impl RemoteControl {
         let api = Router::new()
             .merge(catalog::router())
             .merge(execution::router())
+            .merge(memory::router())
             .layer(DefaultBodyLimit::max(128 * 1024))
             .route_layer(middleware::from_fn_with_state(
                 self.shared.clone(),

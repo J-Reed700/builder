@@ -1,0 +1,22 @@
+{
+  "pin": {
+    "key": "build_tool",
+    "done": true
+  },
+  "consolidate": {
+    "report": {
+      "scanned": 1,
+      "merged_duplicates": 0,
+      "pruned_stale": 0,
+      "pruned_capacity": 0,
+      "preserved_pins": 1
+    }
+  },
+  "forget": {
+    "key": "build_tool",
+    "done": true
+  },
+  "unknown_key": {
+    "error": "Memory not found: 'build_tool' in project scope"
+  }
+}
