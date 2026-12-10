@@ -5,7 +5,8 @@ use super::{
     error::ApiError,
     session::{self, Admitted, ChatProfile, OverrideEdit},
 };
-use crate::agent::{MacroPhaseRouter, changes_trust_boundary, undo::UndoManager};
+use crate::agent::undo::UndoManager;
+use crate::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -468,10 +469,11 @@ fn apply(
                 Some(stored.profile.clone())
             })?;
             session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
-            store.save_session_profile(
+            crate::session::save_record(
+                store,
                 id,
                 chat.name(),
-                &chat.stack.base().endpoint_key(),
+                chat.stack.base(),
                 &chat.overrides,
             )?;
             session::view(options, &config, store, &store.session(id)?)?
@@ -495,20 +497,20 @@ fn apply(
             )?;
             let stack = ChatProfile::open(&config, &gate, Some(&profile))
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            // The profile whole: what was set for the old one does not follow.
-            let mut overrides = ProfileOverrides::default();
-            if let Some(text) = &model {
-                overrides
-                    .set_model(session::model_on(&stack, &profile, text)?)
-                    .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            let model = model
+                .as_deref()
+                .map(|text| session::model_on(&stack, &profile, text))
+                .transpose()?;
+            let flags = options
+                .flags_for(stack.config(), &profile)
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            match switch_stored(store, id, &stack, model, &flags) {
+                Ok(()) => {}
+                Err(NotSwitched::Refused(error)) => {
+                    return Err(ApiError::bad_request(format!("{error:#}")));
+                }
+                Err(NotSwitched::Store(error)) => return Err(error.into()),
             }
-            let running = ChatProfile::effective(options, &stack, &overrides)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            stack
-                .config()
-                .check_run(&profile, &running)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            store.save_session_profile(id, &profile, &stack.base().endpoint_key(), &overrides)?;
             shared.end_grants(id);
             session::view(options, &config, store, &store.session(id)?)?
         }
@@ -537,10 +539,9 @@ fn apply(
     })
 }
 
-/// `/escalate` for a chat: the same router decision, with the chat's stored
-/// profile standing in for the session the terminal keeps in memory. The
-/// router proposes, the target is validated as `Agent::apply_transition` would,
-/// and only then is the proposal committed and the move saved.
+/// `/escalate` for a chat ([`escalate_stored`]), with the router's admission
+/// of the chat's stack. A host that fixes its profile answers a move to
+/// another endpoint with 403; every other refusal is a conflict.
 fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiError> {
     let options = &shared.options;
     let stored = store.session(id)?;
@@ -548,81 +549,37 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
         Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
             Some(stored.profile.clone())
         })?;
-    let mut router = MacroPhaseRouter::new(
-        chat.name().to_owned(),
-        chat.effective.clone(),
-        config.profiles.clone(),
-    )
-    .starting_on_chosen_model(&chat.overrides, &chat.effective.model)
-    .with_admission(chat.stack.admission(
+    let flags = options.flags_for(&config, chat.name())?;
+    let admission = chat.stack.admission(
         config.clone(),
-        builder_core::config::SessionInputs::fixed(
-            &chat.overrides,
-            &options.flags_for(&config, chat.name())?,
-        ),
-    ));
-    let proposal = router
-        .propose_escalation(None)
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    let Some(transition) = proposal.transition().cloned() else {
-        return Err(ApiError::conflict(format!(
-            "Already on the reviewer: {} · {}",
-            chat.name(),
-            chat.effective.model
-        )));
+        builder_core::config::SessionInputs::fixed(&chat.overrides, &flags),
+    );
+    let stored = StoredChat {
+        session: id,
+        config: &config,
+        stack: &chat.stack,
+        overrides: &chat.overrides,
+        running: &chat.effective,
     };
-    let crosses = changes_trust_boundary(transition.same_endpoint);
-    if crosses && options.profile.is_some() {
-        return Err(ApiError::forbidden("The host fixes the endpoint profile"));
-    }
-    transition
-        .resulting_profile(&chat.effective)
-        .validate()
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    router
-        .commit(proposal)
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    if crosses {
-        // Another endpoint: the target profile whole, so the old overrides and
-        // approvals end. A model the reviewer role chose stays chosen.
-        let mut overrides = ProfileOverrides::default();
-        let configured = config
-            .profiles
-            .get(&transition.to_profile)
-            .map_or(transition.to_model.as_str(), |profile| {
-                profile.model.as_str()
-            });
-        if transition.to_model != configured {
-            overrides
-                .set_model(transition.to_model.clone())
-                .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    match escalate_stored(store, &stored, admission, options.profile.is_some()) {
+        Ok(escalated) => {
+            if escalated.crossed {
+                shared.end_grants(id);
+            }
+            Ok(json!({
+                "profile": escalated.profile,
+                "model": escalated.model,
+                "overrides_cleared": escalated.crossed,
+            }))
         }
-        store.save_session_profile(
-            id,
-            &transition.to_profile,
-            &transition.target_profile.endpoint_key(),
-            &overrides,
-        )?;
-        shared.end_grants(id);
-        Ok(
-            json!({"profile": transition.to_profile, "model": transition.to_model, "overrides_cleared": true}),
-        )
-    } else {
-        // A model swap on the endpoint in use keeps the chat's profile,
-        // overrides and approvals; it changes only the model.
-        let mut overrides = chat.overrides.clone();
-        overrides
-            .set_model(transition.to_model.clone())
-            .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-        store.save_session_profile(
-            id,
-            chat.name(),
-            &chat.stack.base().endpoint_key(),
-            &overrides,
-        )?;
-        Ok(
-            json!({"profile": chat.name(), "model": transition.to_model, "overrides_cleared": false}),
-        )
+        Err(NotEscalated::Refused(error)) => Err(ApiError::conflict(format!("{error:#}"))),
+        Err(NotEscalated::AlreadyThere { profile, model }) => Err(ApiError::conflict(format!(
+            "Already on the reviewer: {profile} · {model}"
+        ))),
+        Err(NotEscalated::Pinned) => {
+            Err(ApiError::forbidden("The host fixes the endpoint profile"))
+        }
+        Err(NotEscalated::Store(error)) => Err(error.into()),
     }
 }
 

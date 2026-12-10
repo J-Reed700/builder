@@ -4,7 +4,7 @@
 //! write them under the session lock.
 
 use super::{RemoteOptions, error::ApiError};
-use crate::agent::{MacroPhaseRouter, RoleTable};
+use crate::agent::RoleTable;
 use anyhow::Result;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
@@ -47,10 +47,13 @@ impl ChatProfile {
         name: Option<&str>,
     ) -> Result<Self> {
         let stack = Self::open(config, gate, name)?;
-        // Entries the profile can no longer take are dropped on restore, as
-        // they are in the terminal.
+        // Entries the profile can no longer take are dropped on restore, and
+        // so are endpoint-bound ones saved for another server, as they are
+        // when the terminal resumes.
         let overrides = match saved {
-            Some((store, session)) => store.session_overrides(session, stack.base())?.0,
+            Some((store, session)) => {
+                crate::agent::startup::saved_overrides(store, session, &stack)?.0
+            }
             None => ProfileOverrides::default(),
         };
         let effective = Self::effective(options, &stack, &overrides)?;
@@ -255,8 +258,9 @@ pub(super) fn edit_overrides(
 }
 
 /// The roles of a chat as its router would use them: the router's own table,
-/// whose refusals are [`Stack::admission`]'s, the check every move the router
-/// proposes passes. Nothing here restates those rules.
+/// whose refusals are the admission every move the router proposes passes
+/// ([`crate::session::targets::admission`]). Nothing here restates those
+/// rules.
 pub(super) fn role_table(
     options: &RemoteOptions,
     user: &Config,
@@ -267,9 +271,9 @@ pub(super) fn role_table(
     let running = ChatProfile::effective(options, stack, overrides)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
-    let router = MacroPhaseRouter::new(name.to_owned(), running, user.profiles.clone())
-        .with_admission(options.admission(stack, user, inputs));
-    Ok(router.role_table())
+    let admission =
+        crate::session::targets::admission(stack, user, inputs, options.profile.as_deref());
+    Ok(crate::session::router_for(name, &running, user, overrides, admission).role_table())
 }
 
 /// A role target this edit sets must be one the router would adopt. One it
