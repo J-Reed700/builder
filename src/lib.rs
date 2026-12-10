@@ -8,4 +8,5 @@ pub mod remote;
 pub mod research;
 pub mod retrieval;
 pub mod scheduler;
+pub mod session;
 pub mod ui;

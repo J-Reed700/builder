@@ -11,7 +11,6 @@ mod overrides;
 mod permissions;
 mod routing;
 mod session_commands;
-mod session_state;
 
 pub(crate) use driver::drive;
 pub(crate) use model_menu::pick as pick_model;
@@ -28,12 +27,12 @@ use self::{
         handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
         print_status_panel,
     },
-    session_state::SessionState,
 };
 use crate::commands;
 use anyhow::{Context, Result, ensure};
 use builder::{
     agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
+    session::{self, Notice},
     ui,
 };
 use builder_core::domain::session::SessionRepository;
@@ -84,7 +83,7 @@ pub(crate) async fn run(
         overrides,
         plain_requested,
     } = options;
-    let mut state = SessionState::new(
+    let mut state = session::Session::new(
         home,
         config_home,
         config,
@@ -528,7 +527,7 @@ fn approval_label(mode: ApprovalMode) -> &'static str {
 
 fn composer_status(
     agent: &Agent<Endpoint>,
-    state: &SessionState,
+    state: &session::Session,
     window: usize,
     messages: &[Message],
     compaction_task: Option<&CompactionTask>,
@@ -559,7 +558,7 @@ async fn handle_memory_command(
     args: &str,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
     plain: bool,
 ) {
     use builder::input::memory::{Choice, Setting};
@@ -650,7 +649,7 @@ async fn handle_memory_command(
 async fn handle_settings_command(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
     plain: bool,
 ) -> Result<()> {
     let shown = Config::load(&state.config_home)?
@@ -712,6 +711,58 @@ fn restored_answer(messages: &[Message]) -> Option<&str> {
         .last()
         .filter(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
         .and_then(|message| message.content.as_deref())
+}
+
+/// What the terminal shows of the session service, which returns data and
+/// never prints.
+pub(crate) trait TerminalSession {
+    /// [`session::Session::reload_config`] for a command about to read the
+    /// config: a failure is shown, and the command goes on with the last good
+    /// copy.
+    fn refresh_config_from_disk(&mut self);
+    /// Show what the session's use cases had to say since the last time, in
+    /// order.
+    fn tell(&mut self);
+}
+
+impl TerminalSession for session::Session {
+    fn refresh_config_from_disk(&mut self) {
+        if let Err(error) = self.reload_config() {
+            report(&error.context("Config could not be reloaded"));
+        }
+    }
+
+    fn tell(&mut self) {
+        for notice in self.take_notices() {
+            match notice {
+                Notice::Note(note) => eprintln!("  {}", ui::safe(&note)),
+                Notice::Problem(error) => report(&error),
+            }
+        }
+    }
+}
+
+/// A session on `profile` of `config`, for tests: its stack has no project
+/// layer, and the agent runs `overrides` over the profile.
+#[cfg(test)]
+pub(crate) fn session_for_tests(
+    home: &std::path::Path,
+    config: Config,
+    profile: &str,
+    overrides: ProfileOverrides,
+) -> session::Session {
+    let stack = Stack::open(&config, &[], Some(profile)).unwrap();
+    let running = overrides.apply_to(stack.base()).unwrap();
+    let typed = TypedFlags::for_stack(ProfileOverrides::default(), &stack);
+    session::Session::new(
+        home.into(),
+        home.into(),
+        config,
+        stack,
+        typed,
+        overrides,
+        &running,
+    )
 }
 
 fn report(error: &anyhow::Error) {
@@ -888,7 +939,8 @@ mod tests {
 
         let mut updated_pipeline = base_profile.pipeline.clone();
         updated_pipeline.planning = false;
-        let mut state = SessionState::for_tests(home.path(), config, "local", overrides);
+        let mut state =
+            crate::interactive::session_for_tests(home.path(), config, "local", overrides);
         state
             .apply_pipeline(updated_pipeline, &mut agent, &mut store)
             .await

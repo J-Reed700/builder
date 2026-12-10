@@ -1,0 +1,342 @@
+//! The session service: the use cases of a session that both frontends, the
+//! terminal and the remote host, carry out the same way. Moving between
+//! profiles, editing the session's overrides, routing, approval, and taking
+//! turns back all go through here, so the rule for each is written once.
+//!
+//! Nothing here prints or answers a request. A use case returns its outcome,
+//! an error, or [`Notice`]s for what it has to say along the way, and each
+//! frontend shows them its own way: the terminal parses, prints and prompts,
+//! the remote keeps its HTTP shapes and status codes.
+//!
+//! A terminal session lives as long as the process ([`Session`]). A remote
+//! chat lives in the store and is read again for every request; the functions
+//! that take a store and a session id serve it.
+
+mod approval;
+mod overrides;
+mod route;
+mod switch;
+pub mod targets;
+
+pub use approval::{AboveCeiling, admit_approval};
+pub use overrides::effective_profile;
+pub use route::{
+    Escalated, NotEscalated, StoredChat, ends_grants, enter_plan_mode_for_run, escalate_stored,
+    router_for,
+};
+pub use switch::{ApplyTransition, Moved, NotSwitched, Switch, switch_stored};
+
+use crate::agent::{ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
+use anyhow::{Context, Result};
+use builder_core::{
+    config::{Config, Profile, ProfileOverrides, SessionInputs, Stack, TypedFlags},
+    store::Store,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Something a use case has to tell the user besides its result, in the order
+/// it happened.
+#[derive(Debug)]
+pub enum Notice {
+    /// Information: the flags that stopped applying after a move, or why the
+    /// router did not move.
+    Note(String),
+    /// A step that failed without failing the use case, such as a record that
+    /// could not be written after the agent had already moved.
+    Problem(anyhow::Error),
+}
+
+/// A session that lives as long as its process: the profile it runs, its
+/// overrides and grants, and the moves between profiles that keep them
+/// consistent with the agent and the router.
+pub struct Session {
+    pub profile_name: String,
+    /// Where the session's data lives: memories and the store.
+    pub home: PathBuf,
+    pub config_home: PathBuf,
+    /// The user's config, as last read from disk.
+    pub config: Config,
+    /// The config stack of the session's profile: the trusted project's
+    /// settings over `config`. Every switch of profile opens it again on the
+    /// new profile ([`Self::derive_switch`]), so the project's layer follows
+    /// the profile it was worked out for.
+    pub stack: Stack,
+    /// This invocation's command-line flags. A switch to another profile keeps
+    /// only the portable ones ([`ProfileOverrides::retain_portable`]).
+    pub flags: ProfileOverrides,
+    /// The flags as typed, with the endpoint they were typed for: every switch
+    /// filters these, so they apply again on returning to that endpoint.
+    typed: TypedFlags,
+    /// The session's overrides with the project's values and the flags
+    /// attached; only the session's own are ever saved.
+    ///
+    /// Read through [`Self::overrides`] and written through
+    /// [`Self::overrides_mut`], which hands the new value to the shared
+    /// `inputs` that router admission reads, so the two never differ.
+    overrides: ProfileOverrides,
+    pub router: MacroPhaseRouter,
+    pub permissions: PermissionPolicy,
+    /// The most `/approval` may allow ([`admit_approval`]): read-only for a
+    /// session started `--approval read-only`, which it may not lift, and no
+    /// ceiling otherwise.
+    pub approval_ceiling: Option<ApprovalMode>,
+    /// The session's overrides and flags as router admission reads them. Kept
+    /// equal to `overrides` and `typed` by every write to them.
+    pub inputs: Arc<Mutex<SessionInputs>>,
+    /// What the session's use cases had to say since the frontend last took
+    /// it ([`Self::take_notices`]).
+    notices: Vec<Notice>,
+}
+
+/// An edit of the session's overrides. Dropping it hands the result to the
+/// inputs router admission reads, so a change is never visible to one and not
+/// the other.
+pub struct OverridesMut<'a> {
+    overrides: &'a mut ProfileOverrides,
+    inputs: &'a Mutex<SessionInputs>,
+}
+
+impl std::ops::Deref for OverridesMut<'_> {
+    type Target = ProfileOverrides;
+    fn deref(&self) -> &ProfileOverrides {
+        self.overrides
+    }
+}
+
+impl std::ops::DerefMut for OverridesMut<'_> {
+    fn deref_mut(&mut self) -> &mut ProfileOverrides {
+        self.overrides
+    }
+}
+
+impl Drop for OverridesMut<'_> {
+    fn drop(&mut self) {
+        self.inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overrides
+            .clone_from(self.overrides);
+    }
+}
+
+impl Session {
+    /// `running` is the effective profile the session's agent starts on.
+    pub fn new(
+        home: PathBuf,
+        config_home: PathBuf,
+        config: Config,
+        stack: Stack,
+        typed: TypedFlags,
+        overrides: ProfileOverrides,
+        running: &Profile,
+    ) -> Self {
+        let profile_name = stack.name().to_owned();
+        // What applies on the endpoint the session starts on.
+        let mut flags = typed.flags.clone();
+        if typed.on != stack.endpoint_id() {
+            let _ = flags.retain_portable();
+        }
+        let inputs = SessionInputs::shared(&overrides, typed.clone());
+        // The router reads its roles from the profile the session runs (the
+        // stack's project and flag values applied), so a trusted project's
+        // `[routing]` reaches it.
+        let router = router_for(
+            &profile_name,
+            running,
+            &config,
+            &overrides,
+            targets::admission(&stack, &config, inputs.clone(), None),
+        );
+        let permissions = PermissionPolicy::from_config(&stack.config().permissions);
+        Self {
+            profile_name,
+            home,
+            config_home,
+            config,
+            stack,
+            flags,
+            typed,
+            overrides,
+            router,
+            permissions,
+            approval_ceiling: None,
+            inputs,
+            notices: Vec::new(),
+        }
+    }
+
+    /// A session that started read-only stays read-only: `/approval` may not
+    /// lift it.
+    #[must_use]
+    pub fn locked_if_read_only(mut self, approval: ApprovalMode) -> Self {
+        self.approval_ceiling = (approval == ApprovalMode::ReadOnly).then_some(approval);
+        self
+    }
+
+    /// Read the user's config again, for the profiles, aliases and favorites
+    /// added since. Everything is worked out first and assigned together, so
+    /// a file that cannot be read, or that no longer fits the session's
+    /// profile (it was removed, or a project alias now points nowhere), is an
+    /// error and leaves the config, the stack and the router as they were.
+    ///
+    /// The session's own base profile is kept (it is what `/set save` checks
+    /// the file against, and `/profile` reloads it), and so are its
+    /// permissions (read once, at start); the stack that reads aliases and
+    /// favorites follows the file.
+    pub fn reload_config(&mut self) -> Result<()> {
+        let latest = Config::load(&self.config_home)?;
+        let stack = self
+            .stack
+            .moved_to(&latest, &self.profile_name)
+            .map(|stack| stack.with_base(self.stack.base().clone()))
+            .with_context(|| {
+                format!(
+                    "The reloaded config no longer fits profile '{}'; the session keeps the config it had",
+                    self.profile_name
+                )
+            })?;
+        let admission = targets::admission(&stack, &latest, self.inputs.clone(), None);
+        self.router.refresh_profiles(latest.profiles.clone());
+        self.router.set_admission(admission);
+        self.config = latest;
+        self.stack = stack;
+        Ok(())
+    }
+
+    /// The profile utility calls run on when the session runs `profile`
+    /// ([`targets::utility_target`]).
+    fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
+        targets::utility_target(
+            &self.stack,
+            &self.config,
+            profile,
+            &SessionInputs::read(&self.inputs),
+            None,
+        )
+    }
+
+    /// The profile `memory.extraction_profile` names, derived like a role
+    /// target ([`targets::extraction_target`]).
+    pub fn extraction_target(&self) -> Result<Option<Profile>> {
+        targets::extraction_target(
+            &self.stack,
+            &self.config,
+            &SessionInputs::read(&self.inputs),
+            None,
+        )
+    }
+
+    /// Tell the router about a command that may have changed the model. Only
+    /// a change of model is a choice of model, which then stands until the
+    /// phase changes; any other setting leaves the phase's role to apply.
+    pub fn note_model_choice(&mut self, before: &str, now: &str) {
+        if before != now {
+            self.router.sync_external_model(now.to_owned());
+        }
+    }
+
+    /// Start a new conversation in the same session: routing returns to its
+    /// initial phase and approvals granted in the old conversation end.
+    pub fn reset_for_new_conversation(&mut self) {
+        self.router.reset_for_new_conversation();
+        self.permissions.clear_session_grants();
+    }
+
+    /// What the session's use cases had to say since this was last asked, in
+    /// order, for the frontend to show.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// The session's overrides.
+    pub fn overrides(&self) -> &ProfileOverrides {
+        &self.overrides
+    }
+
+    /// The session's overrides, to change; what admission reads is updated
+    /// when the edit ends.
+    pub fn overrides_mut(&mut self) -> OverridesMut<'_> {
+        OverridesMut {
+            overrides: &mut self.overrides,
+            inputs: &self.inputs,
+        }
+    }
+
+    /// Write the session's profile, with the server it points at and the
+    /// session's own overrides, as one record.
+    pub fn save_record(&self, store: &mut Store, session: &str) -> Result<()> {
+        save_record(
+            store,
+            session,
+            &self.profile_name,
+            self.stack.base(),
+            &self.overrides,
+        )
+    }
+}
+
+/// Write a session's record: its profile, the server that profile points at
+/// (`base`'s) and its own overrides, together, so an override is never stored
+/// against a profile the session has left.
+pub fn save_record(
+    store: &mut Store,
+    session: &str,
+    profile_name: &str,
+    base: &Profile,
+    overrides: &ProfileOverrides,
+) -> Result<()> {
+    store.save_session_profile(session, profile_name, &base.endpoint_key(), overrides)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session on profile `local` of `config`, with no project layer and no
+    /// flags, its agent running `overrides` over the profile.
+    fn session_on(config: Config, overrides: ProfileOverrides) -> Session {
+        let stack = Stack::open(&config, &[], Some("local")).unwrap();
+        let running = overrides.apply_to(stack.base()).unwrap();
+        let typed = TypedFlags::for_stack(ProfileOverrides::default(), &stack);
+        Session::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            config,
+            stack,
+            typed,
+            overrides,
+            &running,
+        )
+    }
+
+    #[test]
+    fn the_router_reads_its_roles_from_the_profile_the_stack_resolved() {
+        // What a trusted project's `[routing]` becomes in the resolved stack.
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("routing.reviewer=project-reviewer")
+            .unwrap();
+        let mut config = Config::default();
+        config.profiles.insert("local".into(), Profile::default());
+        let session = session_on(config, overrides);
+        assert_eq!(
+            session
+                .router
+                .routing()
+                .reviewer
+                .as_ref()
+                .and_then(|t| t.model.as_deref()),
+            Some("project-reviewer")
+        );
+    }
+
+    #[test]
+    fn a_change_to_the_overrides_reaches_what_admission_reads_without_a_publish_step() {
+        let mut session = session_on(Config::default(), ProfileOverrides::default());
+        session.overrides_mut().set_model("edited-model").unwrap();
+        let shared = session.inputs.lock().unwrap();
+        assert_eq!(shared.overrides, *session.overrides());
+        assert!(shared.overrides.get("model").is_some());
+    }
+}

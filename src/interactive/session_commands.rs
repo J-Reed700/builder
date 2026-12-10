@@ -6,33 +6,35 @@
 //! easy to test independently of the terminal event loop.
 
 use super::{
+    TerminalSession,
     maintenance::{MemoryTask, configured_index_update_mode},
-    overrides::split_args,
-    session_state::{Moved, SessionState, apply_with_progress},
+    overrides::{await_gate_swap, split_args},
 };
 use crate::{cli::Approval, commands};
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{
-        Agent, ApprovalMode, RouteProposal, RouteTransition, changes_trust_boundary,
-        estimate_history_tokens, pending, switch_kind, undo::UndoManager,
+        Agent, ApprovalMode, RouteProposal, RouteTransition, estimate_history_tokens, pending,
+        switch_kind, undo::UndoManager,
     },
+    session::{self, ApplyTransition},
     ui,
 };
 use builder_core::domain::session::SessionRepository;
 use builder_core::store::Store;
 use builder_provider::Endpoint;
+use std::{future::Future, pin::Pin};
 
 /// Handle `/profile [name]`: list profiles or switch active profile mid-session
 /// without losing conversation history, session ID, or working reads. A switch
 /// to another endpoint ends the session's overrides and approvals
-/// ([`changes_trust_boundary`]); naming the profile the session is on reloads
+/// ([`builder::agent::changes_trust_boundary`]); naming the profile the session is on reloads
 /// it from `config.toml` and keeps them.
 pub(super) async fn handle_profile_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let args = split_args(arg_str)?;
     state.refresh_config_from_disk();
@@ -41,88 +43,57 @@ pub(super) async fn handle_profile_command(
         return Ok(());
     }
     ensure!(args.len() == 1, "Usage: /profile [name]");
-    state
-        .switch_profile_and_model(agent, store, &args[0], None)
-        .await
+    switch_profile_and_model(state, agent, store, &args[0], None).await
 }
 
-impl SessionState {
-    /// Move the session to profile `name`, on `model` when given and else on
-    /// the profile's own model: what `/profile` and a `/model` choice of
-    /// another profile both do. Another profile, or one that now names another
-    /// server, is taken whole: its own endpoint, the project's values worked
-    /// out for it, only the portable flags, and no overrides of the old
-    /// profile, so the session's overrides and approvals end with the old one
-    /// and a chosen model is then the session's one override. `/profile`
-    /// naming the current profile on the same server reloads it and keeps both
-    /// ([`changes_trust_boundary`]). The router treats the move as the user's
-    /// choice, which stands until the phase changes.
-    ///
-    /// The profile and its overrides are saved together before the agent
-    /// moves, so a failed write changes nothing; if the agent then cannot
-    /// move, the old record is written back.
-    pub(super) async fn switch_profile_and_model(
-        &mut self,
-        agent: &mut Agent<Endpoint>,
-        store: &mut Store,
-        name: &str,
-        model: Option<&str>,
-    ) -> Result<()> {
-        // `/profile` naming the profile the session runs reloads it from
-        // config.toml and keeps the overrides, the flags and the approvals, but
-        // only while it is still on the server it was on; if config.toml moved
-        // it, or any other profile is named, the profile is taken whole.
-        let reload = if model.is_none() && name == self.profile_name {
-            // An error here is not reported: the same profile is derived again
-            // below as a move to another endpoint, which fails with the same
-            // error if the config really is unusable.
-            self.derive_switch(name, None, true)
-                .ok()
-                .filter(|kept| self.router.on_active_endpoint(name, &kept.profile))
-        } else {
-            None
-        };
-        let derived = match reload {
-            Some(kept) => kept,
-            None => self.derive_switch(name, model, false)?,
-        };
-        derived.check_run()?;
+/// [`session::Session::switch_profile_and_model`], then what the terminal
+/// shows of it: the flags that stopped applying, and the profile the session
+/// now runs. What `/profile` and a `/model` choice of another profile both do.
+pub(super) async fn switch_profile_and_model(
+    state: &mut session::Session,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    name: &str,
+    model: Option<&str>,
+) -> Result<()> {
+    let previous_name = state.profile_name.clone();
+    let moved = state
+        .switch_profile_and_model(agent, store, name, model)
+        .await;
+    state.tell();
+    moved?;
+    let fit = agent.context_fit().await;
 
-        let previous_name = self.profile_name.clone();
-        self.move_to(derived, Moved::Switch, agent, store).await?;
-        let fit = agent.context_fit().await;
-
-        let window = agent.effective_context().await;
-        let output = agent.fitted_output(window);
-        let api_label = agent.profile.api.as_str();
-        let fitted_note = if fit.is_some() {
-            " (server-fitted)"
-        } else {
-            ""
-        };
-        let summary = format!(
-            "{api_label} · {} · {} ctx{fitted_note} · {} max output",
-            ui::safe(&agent.profile.model),
-            ui::panel::count(window),
-            ui::panel::count(output),
+    let window = agent.effective_context().await;
+    let output = agent.fitted_output(window);
+    let api_label = agent.profile.api.as_str();
+    let fitted_note = if fit.is_some() {
+        " (server-fitted)"
+    } else {
+        ""
+    };
+    let summary = format!(
+        "{api_label} · {} · {} ctx{fitted_note} · {} max output",
+        ui::safe(&agent.profile.model),
+        ui::panel::count(window),
+        ui::panel::count(output),
+    );
+    if previous_name == state.profile_name {
+        println!(
+            "\n  Profile: {} ({summary}) · conversation preserved\n",
+            ui::safe(&state.profile_name)
         );
-        if previous_name == self.profile_name {
-            println!(
-                "\n  Profile: {} ({summary}) · conversation preserved\n",
-                ui::safe(&self.profile_name)
-            );
-        } else {
-            println!(
-                "\n  Switched profile: {} → {} ({summary}) · conversation preserved\n",
-                ui::safe(&previous_name),
-                ui::safe(&self.profile_name)
-            );
-        }
-        Ok(())
+    } else {
+        println!(
+            "\n  Switched profile: {} → {} ({summary}) · conversation preserved\n",
+            ui::safe(&previous_name),
+            ui::safe(&state.profile_name)
+        );
     }
+    Ok(())
 }
 
-fn print_profile_list(state: &SessionState, agent: &Agent<Endpoint>) {
+fn print_profile_list(state: &session::Session, agent: &Agent<Endpoint>) {
     println!();
     for (name, profile) in &state.config.profiles {
         let mut badges = Vec::new();
@@ -163,7 +134,7 @@ fn print_profile_list(state: &SessionState, agent: &Agent<Endpoint>) {
 /// Handle `/connect [preset [name]]`: list the built-in presets, or add one
 /// as a profile through the same function `builder config connect` uses. It
 /// does not switch to the new profile; `/profile` does.
-pub(super) fn handle_connect_command(arg_str: &str, state: &mut SessionState) -> Result<()> {
+pub(super) fn handle_connect_command(arg_str: &str, state: &mut session::Session) -> Result<()> {
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 2, "Usage: /connect [preset [name]]");
     let Some(preset) = args.first() else {
@@ -189,7 +160,7 @@ pub(super) fn handle_connect_command(arg_str: &str, state: &mut SessionState) ->
 pub(super) fn handle_approval_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
-    state: &SessionState,
+    state: &session::Session,
 ) -> Result<()> {
     use clap::ValueEnum;
     let modes: Vec<String> = Approval::value_variants()
@@ -204,7 +175,7 @@ pub(super) fn handle_approval_command(
         println!(
             "\n  Approval mode: {}{}\n  {usage}\n",
             super::approval_label(agent.approval),
-            if state.approval_locked {
+            if state.approval_ceiling.is_some() {
                 " (locked: this session started read-only)"
             } else {
                 ""
@@ -215,11 +186,11 @@ pub(super) fn handle_approval_command(
     let mode: ApprovalMode = Approval::from_str(arg, true)
         .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?
         .into();
-    ensure!(
-        !state.approval_locked || mode == ApprovalMode::ReadOnly,
-        "This session started with --approval read-only, which /approval cannot lift. Restart without it to change the mode."
-    );
-    agent.approval = mode;
+    agent.approval = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
+        anyhow::anyhow!(
+            "This session started with --approval read-only, which /approval cannot lift. Restart without it to change the mode."
+        )
+    })?;
     println!(
         "\n  Approval mode: {}\n",
         super::approval_label(agent.approval)
@@ -233,7 +204,7 @@ pub(super) async fn handle_plan_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 1, "Usage: /plan [on|off|execute|status]");
@@ -285,7 +256,7 @@ pub(super) async fn handle_escalate_command(
     arg_str: &str,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
 ) -> Result<()> {
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 1, "Usage: /escalate [profile]");
@@ -309,43 +280,50 @@ pub(super) async fn handle_escalate_command(
     Ok(())
 }
 
-/// Carry out a router proposal for `/plan` or `/escalate`: apply its
-/// transition through [`Agent::apply_transition`], the same applier a run
-/// uses, commit it, and, when the session moved to another endpoint, make that
-/// profile the session's the way every switch does ([`SessionState::derive_switch`]:
-/// its approvals and overrides end with the old one, and its record is saved
-/// before the agent moves). A model swap on the same endpoint keeps both. The
-/// proposal is committed only after the switch succeeded, so a refused one
-/// leaves router, session and store as they were.
-///
-/// When the switch asks a `llama-gate` to load another model, the user is told
-/// and may skip the wait with Ctrl+C ([`super::overrides::await_gate_swap`]): the command is then
-/// cancelled, and the session stays as it was.
+/// [`session::Session::carry_out`] for `/plan` or `/escalate`, then what the
+/// terminal shows of it. When the move asks a `llama-gate` to load another
+/// model, the user is told and may skip the wait with Ctrl+C
+/// ([`GateProgress`]): the command is then cancelled, and the session stays as
+/// it was.
 async fn carry_out(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
-    state: &mut SessionState,
+    state: &mut session::Session,
     proposal: RouteProposal,
 ) -> Result<Option<RouteTransition>> {
-    let transition = proposal.transition().cloned();
-    if let Some(notice) = proposal.notice() {
-        eprintln!("  {}", ui::safe(notice));
+    let carried = state.carry_out(agent, store, proposal, &GateProgress).await;
+    state.tell();
+    carried
+}
+
+/// [`Agent::apply_transition`], with a gate's model load shown and skippable.
+pub(super) struct GateProgress;
+
+impl ApplyTransition for GateProgress {
+    fn apply<'a>(
+        &'a self,
+        agent: &'a mut Agent<Endpoint>,
+        transition: &'a RouteTransition,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        Box::pin(async move {
+            let loads = transition.same_endpoint
+                && agent
+                    .provider
+                    .gate_status()
+                    .await
+                    .is_some_and(|gate| gate.would_load(&transition.to_model));
+            if !loads {
+                return agent.apply_transition(transition).await;
+            }
+            match await_gate_swap(&transition.to_model, agent.apply_transition(transition)).await? {
+                Some(applied) => applied,
+                None => bail!(
+                    "Cancelled; staying on {}. llama-gate will load that model again before the next request",
+                    transition.from_model
+                ),
+            }
+        })
     }
-    match &transition {
-        Some(transition) if changes_trust_boundary(transition.same_endpoint) => {
-            let derived = state.derive_switch(&transition.to_profile, None, false)?;
-            derived.check_run()?;
-            state
-                .move_to(derived, Moved::Routed(Box::new(proposal)), agent, store)
-                .await?;
-        }
-        Some(transition) => {
-            apply_with_progress(agent, transition).await?;
-            state.router.commit(proposal)?;
-        }
-        None => state.router.commit(proposal)?,
-    }
-    Ok(transition)
 }
 
 /// Parse `/rewind [--keep-files]`. Returns `keep_files`.
@@ -479,7 +457,7 @@ pub(super) fn handle_undo_command(
 pub(super) async fn print_status_panel(
     agent: &Agent<Endpoint>,
     store: &Store,
-    state: &SessionState,
+    state: &session::Session,
     memory_task: Option<&MemoryTask>,
 ) -> Result<()> {
     let messages = store.messages(&agent.session)?;
@@ -738,7 +716,7 @@ mod tests {
     struct Session {
         agent: Agent<Endpoint>,
         store: Store,
-        state: SessionState,
+        state: session::Session,
         _home: tempfile::TempDir,
     }
 
@@ -794,8 +772,12 @@ mod tests {
         let mut config = Config::default();
         config.profiles.insert("local".into(), local.clone());
         config.profiles.insert("cloud".into(), cloud);
-        let state =
-            SessionState::for_tests(home.path(), config, "local", ProfileOverrides::default());
+        let state = crate::interactive::session_for_tests(
+            home.path(),
+            config,
+            "local",
+            ProfileOverrides::default(),
+        );
         let agent = Agent::new(
             Endpoint::new(local.clone()).unwrap(),
             local,
@@ -812,7 +794,7 @@ mod tests {
         }
     }
 
-    fn grant_edits(state: &mut SessionState) {
+    fn grant_edits(state: &mut session::Session) {
         let edit = builder_tools::Action::EditFile {
             path: "a.rs".into(),
             old: "a".into(),
@@ -822,29 +804,6 @@ mod tests {
             .permissions
             .authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
         assert!(state.permissions.session_summary().is_some());
-    }
-
-    #[test]
-    fn the_router_reads_its_roles_from_the_profile_the_stack_resolved() {
-        let home = tempfile::tempdir().unwrap();
-        let stored = Profile::default();
-        // What a trusted project's `[routing]` becomes in the resolved stack.
-        let mut overrides = ProfileOverrides::default();
-        overrides
-            .parse_and_apply("routing.reviewer=project-reviewer")
-            .unwrap();
-        let mut config = Config::default();
-        config.profiles.insert("local".into(), stored.clone());
-        let state = SessionState::for_tests(home.path(), config, "local", overrides);
-        assert_eq!(
-            state
-                .router
-                .routing()
-                .reviewer
-                .as_ref()
-                .and_then(|t| t.model.as_deref()),
-            Some("project-reviewer")
-        );
     }
 
     /// A session on `local`, whose planner is another model, served by a
@@ -1216,8 +1175,12 @@ mod tests {
         } = session_with_planner();
         let mut overrides = ProfileOverrides::default();
         overrides.set_model("my-own-model").unwrap();
-        let state =
-            SessionState::for_tests(&planned.home, planned.config.clone(), "local", overrides);
+        let state = crate::interactive::session_for_tests(
+            &planned.home,
+            planned.config.clone(),
+            "local",
+            overrides,
+        );
 
         assert_eq!(state.router.active_model(), "my-own-model");
         let proposal = state
@@ -1237,7 +1200,7 @@ mod tests {
     /// agent, then commit it.
     async fn route_like_a_run(
         agent: &mut Agent<Endpoint>,
-        state: &mut SessionState,
+        state: &mut session::Session,
         proposal: RouteProposal,
     ) {
         if let Some(transition) = proposal.transition() {
@@ -1507,7 +1470,7 @@ mod tests {
         );
         assert!(handle_approval_command("trust ask", &mut agent, &state).is_err());
 
-        state.approval_locked = true;
+        state.approval_ceiling = Some(ApprovalMode::ReadOnly);
         agent.approval = ApprovalMode::ReadOnly;
         for text in ["ask", "trust"] {
             let error = handle_approval_command(text, &mut agent, &state).unwrap_err();
@@ -1515,16 +1478,6 @@ mod tests {
             assert_eq!(agent.approval, ApprovalMode::ReadOnly);
         }
         handle_approval_command("read-only", &mut agent, &state).unwrap();
-    }
-
-    #[test]
-    fn a_change_to_the_overrides_reaches_what_admission_reads_without_a_publish_step() {
-        let mut session = session_with_reviewer();
-        let state = &mut session.state;
-        state.overrides_mut().set_model("edited-model").unwrap();
-        let shared = state.inputs.lock().unwrap();
-        assert_eq!(shared.overrides, *state.overrides());
-        assert!(shared.overrides.get("model").is_some());
     }
 
     #[test]
@@ -1738,7 +1691,7 @@ mod tests {
         let stack = Stack::open(&config, &files, Some("local")).unwrap();
         let resolved = stack.resolve(ProfileOverrides::default(), &flags).unwrap();
         let typed = TypedFlags::for_stack(flags.clone(), &stack);
-        let state = SessionState::new(
+        let state = session::Session::new(
             home.path().into(),
             home.path().into(),
             config,
@@ -2510,7 +2463,15 @@ mod tests {
             .unwrap();
         // As `main` would have started: the flags typed for `local`, applied.
         let typed = TypedFlags::for_stack(flags, &session.state.stack);
-        session.state.set_typed(typed);
+        session.state = session::Session::new(
+            session._home.path().into(),
+            session._home.path().into(),
+            session.state.config.clone(),
+            session.state.stack.clone(),
+            typed,
+            ProfileOverrides::default(),
+            &session.agent.profile,
+        );
         let Session {
             mut agent,
             mut store,
