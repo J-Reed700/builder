@@ -137,7 +137,8 @@ test('selected subfolder scopes a real tool write and existing chats keep that f
   await login(page, host); await page.locator('#folder').click();
   await page.getByRole('button', { name: 'src/', exact: true }).click();
   await page.getByRole('button', { name: 'Use this folder', exact: true }).click();
-  await page.getByLabel('Permissions').selectOption('trust'); await send(page, 'write in src'); await finished(page);
+  // The host's default --approval ceiling is ask, so the write is approved once.
+  await send(page, 'write in src'); await page.getByRole('button', { name: 'Allow once', exact: true }).click(); await finished(page);
   expect(await readFile(join(host.workspace, 'src', 'scoped.txt'), 'utf8')).toBe('inside src');
   await expect(readFile(join(host.workspace, 'scoped.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(page.locator('#folder')).toBeDisabled(); await expect(page.locator('#folder')).toHaveText('src');
@@ -210,4 +211,91 @@ test('long unbroken output fits the viewport and drawer keyboard focus stays con
     await page.keyboard.press('Escape'); await expect(menu).toBeFocused();
     await expect(menu).toHaveAttribute('aria-expanded', 'false');
   }
+});
+
+// The dialogs below sit on routes other parts of the remote API provide. A host
+// that lacks a route skips its journey, so each one starts running as soon as
+// the route exists (see docs/TESTING.md).
+async function needsRoute(test, host, path) {
+  const res = await fetch(`${host.url}/api/${path}`, { headers: { 'X-Builder-Token': host.token } });
+  test.skip(res.status === 404, `this host has no /api/${path}`);
+}
+async function tool(page, name) {
+  await drawer(page); await page.getByRole('button', { name, exact: true }).click();
+}
+
+test('the palette lists the host\'s remote commands and runs one', async ({ page, host }) => {
+  const { commands } = await host.api('commands');
+  await login(page, host);
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog', { name: 'Commands and chats' });
+  await expect(palette).toBeVisible();
+  for (const command of commands) await expect(palette.getByText(command.usage, { exact: true })).toBeVisible();
+  await page.getByLabel('Filter commands and chats').fill('/plan');
+  await palette.getByRole('option').first().click();
+  await expect(page.getByRole('button', { name: 'Plan', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#plan-banner')).toBeVisible();
+});
+
+test('the activity inspector shows the tool calls of a saved turn', async ({ page, host }) => {
+  const read = { role: 'assistant', tool_calls: [{ id: 'fixture-read', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'src/example.txt' }) } }] };
+  host.replies.push({ message: read }, { message: answer('Read it.') });
+  await login(page, host); await send(page, 'Read the example'); await finished(page);
+  await page.getByRole('button', { name: /^Activity/ }).click();
+  await expect(page.locator('#inspector-activity')).toContainText('src/example.txt');
+});
+
+test('a file can be attached from the browser and reaches the model as context', async ({ page, host }) => {
+  await needsRoute(test, host, 'files');
+  await login(page, host);
+  await page.getByRole('button', { name: 'Attach', exact: true }).click();
+  await page.getByRole('button', { name: 'src/' }).click();
+  await page.getByRole('button', { name: /example\.txt/ }).click();
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(page.locator('#attachments')).toContainText('src/example.txt');
+  await send(page, 'Read the attachment'); await finished(page);
+  expect(JSON.stringify(host.requests[0].messages)).toContain('fixture source');
+  const sessions = await host.api('sessions'); const history = await host.api(`sessions/${sessions.sessions[0].id}/messages`);
+  expect(history.entries.find(e => e.message.role === 'user').message.content).toBe('Read the attachment');
+});
+
+test('the memory dialog opens, searches and closes', async ({ page, host }) => {
+  await needsRoute(test, host, 'memories');
+  await login(page, host); await tool(page, 'Memory');
+  const dialog = page.getByRole('dialog', { name: 'Project memory' });
+  await expect(dialog).toBeVisible(); await expect(dialog.locator('#memory-meta')).toContainText('project memor');
+  await dialog.getByLabel('Search memories').fill('nothing matches this');
+  await expect(dialog.locator('#memory-list')).toContainText('No memories match');
+  await dialog.getByRole('button', { name: 'Close' }).click(); await expect(dialog).not.toBeVisible();
+});
+
+test('the schedules dialog creates, pauses and deletes a schedule', async ({ page, host }) => {
+  await needsRoute(test, host, 'schedules');
+  await login(page, host); await tool(page, 'Schedules');
+  const dialog = page.getByRole('dialog', { name: 'Schedules' });
+  await dialog.getByLabel('Cadence').fill('every 1h'); await dialog.getByLabel('Prompt').fill('Check the build');
+  await dialog.getByRole('button', { name: 'Create schedule' }).click();
+  await expect(dialog.locator('#schedules-list')).toContainText('Check the build');
+  await dialog.getByRole('button', { name: 'Pause' }).click();
+  await expect(dialog.getByRole('button', { name: 'Resume' })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Delete' }).click();
+  await dialog.getByRole('button', { name: 'Confirm delete' }).click();
+  await expect(dialog.locator('#schedules-list')).toContainText('No schedules');
+});
+
+test('the doctor dialog reports the host checks', async ({ page, host }) => {
+  await needsRoute(test, host, 'diagnostics');
+  await login(page, host); await tool(page, 'Doctor');
+  const dialog = page.getByRole('dialog', { name: 'Host diagnostics' });
+  await expect(dialog.locator('.card').first()).toBeVisible();
+  await dialog.getByRole('button', { name: 'Refresh' }).click();
+  await expect(dialog.locator('.card').first()).toBeVisible();
+});
+
+test('the model dialog lists the profile catalog for the open chat', async ({ page, host }) => {
+  await needsRoute(test, host, 'models');
+  await login(page, host); await send(page, 'hello'); await finished(page);
+  await tool(page, 'Model');
+  await expect(page.locator('#models-list .card').first()).toBeVisible();
+  await expect(page.locator('#models-meta')).toContainText('active model');
 });

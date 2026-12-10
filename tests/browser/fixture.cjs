@@ -28,6 +28,10 @@ async function startHost() {
   await writeFile(join(workspace, 'src', 'example.txt'), 'fixture source\n');
   const requests = [], replies = [], held = [];
   const model = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'browser-fixture' }, { id: 'browser-fixture-alt' }] })); return;
+    }
     if (req.url !== '/v1/chat/completions') {
       res.writeHead(404); res.end(); return;
     }
