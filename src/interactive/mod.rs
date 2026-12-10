@@ -775,7 +775,6 @@ pub(crate) fn submit_prepared<P: builder_provider::Provider>(
 mod tests {
     use super::*;
     use builder_core::config::Profile;
-    use builder_core::domain::session::SessionRepository;
 
     /// The names the REPL's dispatch `match` handles, read from its own source.
     fn dispatched_commands() -> std::collections::BTreeSet<String> {

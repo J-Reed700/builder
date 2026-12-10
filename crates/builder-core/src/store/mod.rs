@@ -22,7 +22,7 @@ use fs2::FileExt;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
-pub use crate::domain::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
+pub use crate::domain::execution::{ToolOutcome, ToolRunState};
 pub use crate::domain::schedule::RequestedSchedule;
 pub use crate::domain::session::{Session, TurnFileCheckpointInput};
 pub use crate::domain::usage::{ModelUsage, UsageSample};

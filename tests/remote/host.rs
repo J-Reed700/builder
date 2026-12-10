@@ -1662,13 +1662,9 @@ fn assert_fixture(name: &str, actual: &Value) {
 // ---- memory ----
 
 mod memory_routes {
-
-    use builder_core::domain::memory::MemoryRepository;
-
     use super::*;
     use builder::memory::MemoryRuntime;
     use builder_core::domain::memory::{Memory, MemoryKind};
-    use builder_core::domain::session::SessionRepository;
     use builder_tools::Workspace;
 
     fn scope(host: &Host) -> String {
