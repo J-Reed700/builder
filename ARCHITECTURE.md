@@ -52,6 +52,8 @@ builder-core                durable domain types and SQLite repositories
 ├── config/                 configuration parsing, import, typed ProfilePatch/ProfileOverrides;
 │                           profile.rs (profile validation, alias and model resolution),
 │                           persistence.rs (config.lock and atomic config.toml writes)
+│                           overrides/ (fields.rs FIELD_SPECS table and key grammar, apply.rs assignments,
+│                           describe.rs display of settings and overrides)
 └── store/                  private SQLite connections, migrations, and repositories
     ├── database.rs         journal/index connection lifecycle and index locks
     ├── migrations.rs       transactional journal schema upgrades
