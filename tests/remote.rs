@@ -1,6 +1,8 @@
 use axum::{
     Json, Router,
     extract::State,
+    http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
 };
 use builder::{
@@ -123,6 +125,50 @@ async fn a_run_on_a_profile_with_a_dangling_reference_never_reaches_the_model() 
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_remote_run_never_moves_to_a_fallback_the_projects_cap_cannot_cover() {
+    // The default profile is priced; its fallback has no price. A project's
+    // cap that arrives after the host started needs one on every target.
+    let host = Host::new(vec![json!("unavailable")], ApprovalMode::Ask).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    let name = config.default_profile.clone();
+    let mut primary = config.profiles[&name].clone();
+    primary.pricing = Some(builder_core::config::ModelPricing {
+        input_per_million: 0.0,
+        output_per_million: 0.0,
+        cache_read_per_million: None,
+        cache_write_per_million: None,
+    });
+    primary.fallback = vec![builder_core::config::RoleTarget {
+        profile: Some("bare".into()),
+        model: None,
+    }];
+    let mut bare = primary.clone();
+    bare.pricing = None;
+    bare.fallback.clear();
+    bare.model = "bare-model".into();
+    config.profiles.insert(name, primary);
+    config.profiles.insert("bare".into(), bare);
+    config
+        .trusted_workspaces
+        .push(builder_core::config::TrustedWorkspace::Path(
+            host.workspace.path().canonicalize().unwrap(),
+        ));
+    config.save(host.home.path()).unwrap();
+    std::fs::write(
+        host.workspace.path().join(".builder.toml"),
+        "max_cost_usd = 2.0\n",
+    )
+    .unwrap();
+    host.start(None).await;
+    let state = host.phase(&["failed", "complete"]).await;
+    assert_eq!(state["phase"], "failed", "{state}");
+    // Only the primary was asked: the unpriced fallback was never adopted.
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_ne!(requests[0]["model"], "bare-model");
 }
 
 #[tokio::test]
@@ -261,12 +307,16 @@ impl Host {
                         if message == "delay" {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                         }
+                        if message == "unavailable" {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
                         let finish = if message.get("tool_calls").is_some() {
                             "tool_calls"
                         } else {
                             "stop"
                         };
                         Json(json!({"choices":[{"message":message,"finish_reason":finish}]}))
+                            .into_response()
                     },
                 ),
             )

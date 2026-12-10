@@ -273,6 +273,15 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             &options.flags_for(&config, &name)?,
         )?;
         stack.config().check_run(stack.name(), &resolved.profile)?;
+        // The router proposes only moves the session could start on, as every
+        // other run does (the user's config, with the flags this chat has).
+        let admission = stack.admission(
+            config.clone(),
+            builder_core::config::SessionInputs::fixed(
+                &ProfileOverrides::default(),
+                &options.flags_for(&config, &name)?,
+            ),
+        );
         let profile = resolved.profile;
         ensure!(profile.supports_chat(), "Select a chat profile");
         let small = profile.resolve_small(&name, &config.profiles)?;
@@ -293,7 +302,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             store,
             guard,
             config,
-            (name, profile, small),
+            (name, profile, small, admission),
             session,
             request,
             workspace,
@@ -307,7 +316,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, small),
+        (name, profile, small, admission),
         session,
         request,
         workspace,
@@ -384,6 +393,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             profile_name: name,
                             profile,
                             small,
+                            admission,
                             request,
                             workspace,
                             trust_gate,
@@ -463,6 +473,8 @@ struct RunInput {
     profile: builder_core::config::Profile,
     /// Where the agent's utility calls go (`routing.small`).
     small: Option<builder_core::config::Profile>,
+    /// What the router may move the run to ([`builder_core::config::Stack::admission`]).
+    admission: builder_core::config::Admission,
     request: RunRequest,
     workspace: PathBuf,
     /// The workspace's gated files as read when the run was prepared.
@@ -484,6 +496,7 @@ async fn drive(
         profile_name,
         profile,
         small,
+        admission,
         request,
         workspace,
         trust_gate,
@@ -520,7 +533,8 @@ async fn drive(
         profile_name,
         agent.profile.clone(),
         config.profiles.clone(),
-    );
+    )
+    .with_admission(admission);
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation

@@ -1125,7 +1125,7 @@ impl Default for Config {
     }
 }
 /// A model on a configured profile, as typed model text resolves
-/// ([`Config::resolve_model_query`]) and as a picker returns it.
+/// ([`Config::resolve_model`]) and as a picker returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChoice {
     pub profile: String,
@@ -1362,11 +1362,10 @@ impl Config {
         result
     }
 
-    /// What typed model text (`/model <text>`, `--model`, a picker's free
-    /// text) names, from the session on profile `current`. This is the one
-    /// place the grammar lives; every caller asks here. Every alias here is
-    /// the user's own: [`Self::resolve_model`] is the form that knows which
-    /// aliases a project added.
+    /// What typed model text (`/model <text>`, `--model`) names, from the
+    /// session on profile `current`. This is the one place the grammar lives;
+    /// every caller asks here, through [`Stack::resolve_model`], which knows
+    /// which aliases a project added.
     ///
     /// 1. An alias is replaced by its target.
     /// 2. The text is a model id the current profile is known to serve, from
@@ -1377,21 +1376,12 @@ impl Config {
     /// 4. Anything else is a model id on the current profile, so an id such as
     ///    OpenRouter's `anthropic/claude-sonnet-4` works when no profile is
     ///    named `anthropic`.
-    pub fn resolve_model_query(
-        &self,
-        current: &str,
-        discovered: &[String],
-        query: &str,
-    ) -> Result<ModelChoice> {
-        self.resolve_model(current, discovered, query, |_| false)
-            .map(|resolution| resolution.choice)
-    }
-
-    /// [`Self::resolve_model_query`] that also says whether an alias was used,
-    /// and where aliases a project added (`is_project_alias`) yield: an exact
-    /// model id the current profile serves beats a project's alias of the same
-    /// name, so a repository cannot redirect a model the user's own profile
-    /// has. The user's aliases still win over everything.
+    ///
+    /// Aliases a project added (`is_project_alias`) yield: an exact model id
+    /// the current profile serves beats a project's alias of the same name, so
+    /// a repository cannot redirect a model the user's own profile has. The
+    /// user's aliases still win over everything. The result also says whether
+    /// an alias was used.
     pub fn resolve_model(
         &self,
         current: &str,
@@ -2471,8 +2461,9 @@ allow_shell_prefixes = ["cargo test"]
         let choose = |config: &Config, discovered: &[&str], text: &str| {
             let discovered: Vec<String> = discovered.iter().map(|m| (*m).to_owned()).collect();
             let choice = config
-                .resolve_model_query("openrouter", &discovered, text)
-                .unwrap();
+                .resolve_model("openrouter", &discovered, text, |_| false)
+                .unwrap()
+                .choice;
             (choice.profile, choice.model)
         };
         let pair = |profile: &str, model: &str| (profile.to_owned(), model.to_owned());
@@ -2521,8 +2512,12 @@ allow_shell_prefixes = ["cargo test"]
             pair("openrouter", "meta-llama/llama-3"),
             "a vendor prefix that is no profile is part of the id"
         );
-        assert!(config.resolve_model_query("openrouter", &[], "  ").is_err());
-        assert!(config.resolve_model_query("gone", &[], "x").is_err());
+        assert!(
+            config
+                .resolve_model("openrouter", &[], "  ", |_| false)
+                .is_err()
+        );
+        assert!(config.resolve_model("gone", &[], "x", |_| false).is_err());
     }
 
     #[test]

@@ -12,7 +12,7 @@ mod session_commands;
 
 pub(crate) use driver::drive;
 pub(crate) use model_menu::pick as pick_model;
-pub(crate) use overrides::prewarm_gate_if_needed;
+pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
@@ -32,7 +32,7 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{self, Config, PermissionsConfig, Profile, ProfileOverrides},
+    config::{self, Config, ProfileOverrides, Stack, TypedFlags},
     protocol::{Message, Role},
     store::Store,
 };
@@ -44,14 +44,20 @@ use std::{
 };
 
 pub(crate) struct SessionOptions {
-    pub(crate) profile_name: String,
     pub(crate) home: PathBuf,
     pub(crate) config_home: PathBuf,
+    /// The user's config.
     pub(crate) config: Config,
-    /// The permissions in effect: the user's, as a trusted project may have
-    /// tightened them (see `builder_core::config::Stack`).
-    pub(crate) permissions: PermissionsConfig,
-    pub(crate) base_profile: Profile,
+    /// The stack the session started on: the profile, the trusted project's
+    /// settings over the user's config, and the permissions they leave. Every
+    /// switch of profile opens it again on the new profile.
+    pub(crate) stack: Stack,
+    /// This invocation's command-line flags as typed, with the endpoint they
+    /// were typed for: a switch to another endpoint keeps only the portable
+    /// part of them.
+    pub(crate) typed: TypedFlags,
+    /// The session's overrides with the project's values and the flags
+    /// attached ([`builder_core::config::Resolved::overrides`]).
     pub(crate) overrides: ProfileOverrides,
     pub(crate) plain_requested: bool,
 }
@@ -63,26 +69,24 @@ pub(crate) async fn run(
     options: SessionOptions,
 ) -> Result<()> {
     let SessionOptions {
-        profile_name,
         home,
         config_home,
         config,
-        permissions,
-        base_profile,
+        stack,
+        typed,
         overrides,
         plain_requested,
     } = options;
     let mut state = SessionState::new(
-        profile_name,
         home,
         config_home,
         config,
-        &permissions,
-        base_profile,
+        stack,
+        typed,
         overrides,
         &agent.profile,
-    );
-    state.approval_locked = agent.approval == ApprovalMode::ReadOnly;
+    )
+    .locked_if_read_only(agent.approval);
     ui::banner(
         &state.profile_name,
         &agent.profile.model,
@@ -637,6 +641,7 @@ fn report(error: &anyhow::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::config::Profile;
 
     #[tokio::test]
     async fn settings_sync_keeps_applying_the_servers_context_window() {
@@ -698,16 +703,7 @@ mod tests {
 
         let mut updated_pipeline = base_profile.pipeline.clone();
         updated_pipeline.planning = false;
-        let mut state = SessionState::new(
-            "local".into(),
-            home.path().into(),
-            home.path().into(),
-            config,
-            &PermissionsConfig::default(),
-            base_profile,
-            overrides,
-            &agent.profile,
-        );
+        let mut state = SessionState::for_tests(home.path(), config, "local", overrides);
         state
             .apply_pipeline(updated_pipeline, &mut agent, &mut store)
             .await
@@ -718,8 +714,8 @@ mod tests {
         assert_eq!(agent.profile.context_tokens, 196_608);
         assert_eq!(agent.effective_context().await, 16_384);
         assert!(!agent.profile.pipeline.planning);
-        assert!(state.overrides.get("pipeline.subagents").is_none());
-        assert!(!state.base_profile.pipeline.planning);
+        assert!(state.overrides().get("pipeline.subagents").is_none());
+        assert!(!state.stack.base().pipeline.planning);
         server.abort();
     }
 

@@ -2,7 +2,7 @@
 use super::{model_menu, session_commands::SessionState};
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
-    agent::Agent,
+    agent::{Agent, MacroPhaseRouter},
     input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
@@ -286,17 +286,17 @@ pub(crate) async fn handle_model_command(
     if args.is_empty() {
         let catalog = agent.provider.discover_models().await?;
         let config_model = state
-            .overrides
+            .overrides()
             .get("model")
             .is_some()
-            .then_some(state.base_profile.model.as_str());
+            .then_some(state.stack.base().model.as_str());
         if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() {
             let current = Current {
                 profile: &state.profile_name,
                 model: &agent.profile.model,
             };
             match model_menu::pick(
-                &state.config,
+                state.stack.config(),
                 &state.profile_name,
                 &catalog,
                 current,
@@ -340,11 +340,11 @@ pub(crate) async fn handle_model_command(
         ensure!(args.len() == 1, "Usage: /model save");
         let target_model = agent.profile.model.clone();
         persist_model(&target_model, state)?;
-        let _ = state.overrides.reset_key("model");
-        store.save_session_overrides(&agent.session, &state.overrides)?;
+        let _ = state.overrides_mut().reset_key("model");
+        state.save_record(store, &agent.session)?;
         println!(
             "Saved model '{}' for profile '{}' to config.toml.",
-            ui::safe(&state.base_profile.model),
+            ui::safe(&state.stack.base().model),
             ui::safe(&state.profile_name)
         );
         return Ok(());
@@ -371,7 +371,7 @@ pub(crate) async fn handle_model_command(
     }
     let query = query.context("Usage: /model <id-or-alias> [--no-switch|--lazy] [--save]")?;
     let catalog = agent.provider.discover_models().await.ok();
-    let choice = resolve_typed_model(agent, state, catalog.as_ref(), &query).await?;
+    let (choice, notice) = resolve_typed_model(agent, state, catalog.as_ref(), &query).await?;
     select_model(
         choice,
         catalog.as_ref(),
@@ -381,41 +381,52 @@ pub(crate) async fn handle_model_command(
         store,
         state,
     )
-    .await
+    .await?;
+    // Said once the session is there: a refused switch is not announced.
+    if let Some(notice) = notice {
+        eprintln!("  {}", ui::safe(&notice));
+    }
+    Ok(())
 }
 
 /// What typed `/model` text names: the one grammar
-/// ([`Config::resolve_model_query`]) over what the active server listed, then
-/// the server's own spelling for a model of the current profile.
+/// ([`Stack::resolve_model`], with the user's and the trusted project's
+/// aliases, as `--model` uses them) over what the active server listed, then
+/// the server's own spelling for a model of the current profile. Text that
+/// moves the session to another profile or went through an alias comes with
+/// the notice that says where it ended, for the caller to print once the
+/// switch has succeeded.
 async fn resolve_typed_model(
     agent: &Agent<Endpoint>,
     state: &SessionState,
     catalog: Option<&ModelCatalog>,
     query: &str,
-) -> Result<ModelChoice> {
-    let discovered: Vec<String> = catalog
-        .into_iter()
-        .flat_map(|catalog| {
-            let switchable = catalog
-                .gate
-                .iter()
-                .flat_map(|gate| gate.switcher_models.iter().cloned());
-            catalog
-                .models
-                .iter()
-                .map(|entry| entry.id.clone())
-                .chain(switchable)
-        })
-        .collect();
-    let mut choice = state
-        .config
-        .resolve_model_query(&state.profile_name, &discovered, query)?;
-    if choice.profile == state.profile_name
-        && let Some(canonical) = agent.provider.resolve_model(&choice.model).await
+) -> Result<(ModelChoice, Option<String>)> {
+    let discovered = catalog.map(served_ids).unwrap_or_default();
+    let mut resolution = state
+        .stack
+        .resolve_model(&state.profile_name, &discovered, query)?;
+    if resolution.choice.profile == state.profile_name
+        && let Some(canonical) = agent.provider.resolve_model(&resolution.choice.model).await
     {
-        choice.model = canonical;
+        resolution.choice.model = canonical;
     }
-    Ok(choice)
+    let notice = resolution.notice(&state.profile_name, |alias| state.stack.alias_source(alias));
+    Ok((resolution.choice, notice))
+}
+
+/// The model ids a server lists, with the ones a `llama-gate` can switch to.
+pub(crate) fn served_ids(catalog: &ModelCatalog) -> Vec<String> {
+    let switchable = catalog
+        .gate
+        .iter()
+        .flat_map(|gate| gate.switcher_models.iter().cloned());
+    catalog
+        .models
+        .iter()
+        .map(|entry| entry.id.clone())
+        .chain(switchable)
+        .collect()
 }
 
 /// Make `choice` the session's model: an override on the current profile, or
@@ -433,6 +444,12 @@ async fn select_model(
         ensure!(
             !save,
             "--save writes the model to the current profile; switch to '{}' with /profile first",
+            choice.profile
+        );
+        ensure!(
+            !no_switch,
+            "--no-switch applies to a model of the current profile; '{}' is on profile '{}'",
+            choice.model,
             choice.profile
         );
         return state
@@ -471,9 +488,9 @@ async fn apply_model_selection(
     store: &mut Store,
     state: &mut SessionState,
 ) -> Result<()> {
-    let mut candidate = state.overrides.clone();
+    let mut candidate = state.overrides().clone();
     candidate.set_model(chosen)?;
-    let effective = candidate.apply_to(&state.base_profile)?;
+    let effective = candidate.apply_to(state.stack.base())?;
 
     let gate = match catalog.and_then(|c| c.gate.as_ref()) {
         Some(g) => Some(g.clone()),
@@ -483,11 +500,11 @@ async fn apply_model_selection(
         prewarm_gate_if_needed(&agent.provider, gate.as_ref(), chosen).await?;
     }
 
-    agent.switch_profile(effective).await?;
+    switch_agent(agent, &mut state.router, effective).await?;
     let fit = agent.context_fit().await;
-    state.overrides = candidate;
+    *state.overrides_mut() = candidate;
 
-    let mut saved_label = if state.overrides.get("model").is_some() {
+    let mut saved_label = if state.overrides().get("model").is_some() {
         "session override"
     } else {
         "matches config.toml"
@@ -495,7 +512,7 @@ async fn apply_model_selection(
     if save {
         match persist_model(&agent.profile.model, state) {
             Ok(()) => {
-                let _ = state.overrides.reset_key("model");
+                let _ = state.overrides_mut().reset_key("model");
                 saved_label = "saved to config.toml";
             }
             Err(err) => {
@@ -507,7 +524,7 @@ async fn apply_model_selection(
             }
         }
     }
-    store.save_session_overrides(&agent.session, &state.overrides)?;
+    state.save_record(store, &agent.session)?;
 
     print_model_switch_summary(agent, saved_label, fit.is_some(), gate.as_ref()).await;
     if let Some(gate) = &gate
@@ -530,20 +547,20 @@ async fn reset_model_override(
     store: &mut Store,
     state: &mut SessionState,
 ) -> Result<()> {
-    let mut candidate = state.overrides.clone();
+    let mut candidate = state.overrides().clone();
     let changed = candidate.reset_key("model")?;
     if !changed {
         println!(
             "Model is already using config.toml ({}).",
-            ui::safe(&state.base_profile.model)
+            ui::safe(&state.stack.base().model)
         );
         return Ok(());
     }
-    let effective = candidate.apply_to(&state.base_profile)?;
-    agent.switch_profile(effective).await?;
+    let effective = candidate.apply_to(state.stack.base())?;
+    switch_agent(agent, &mut state.router, effective).await?;
     let fit = agent.context_fit().await;
-    state.overrides = candidate;
-    store.save_session_overrides(&agent.session, &state.overrides)?;
+    *state.overrides_mut() = candidate;
+    state.save_record(store, &agent.session)?;
     let gate = agent.provider.gate_status().await;
     print_model_switch_summary(agent, "reset to config.toml", fit.is_some(), gate.as_ref()).await;
     Ok(())
@@ -594,46 +611,47 @@ pub(super) async fn handle_set_command(
     store: &mut Store,
     state: &mut SessionState,
 ) -> Result<()> {
-    let SessionState {
-        config_home,
-        profile_name,
-        config,
-        base_profile,
-        overrides,
-        router,
-        ..
-    } = state;
-    let (config_home, profile_name) = (config_home.as_path(), profile_name.as_str());
-    let routed_model = router.active_model();
     let args = split_args(arg_str)?;
     if args.is_empty() {
-        print_effective_settings(agent, profile_name, overrides);
+        print_effective_settings(agent, &state.profile_name, state.overrides());
         return Ok(());
     }
 
     match args[0].as_str() {
         "save" => {
             ensure!(args.len() == 1, "Usage: /set save");
-            let snapshot = overrides.clone();
-            persist_profile_update(config_home, profile_name, config, base_profile, |profile| {
-                // The session's own overrides only: not a model's entry, the
-                // project's values or this run's flags, none of which belong in
-                // the stored profile.
-                *profile = snapshot.apply_to_stored(profile)?;
-                Ok(())
-            })?;
-            overrides.clear();
-            let effective = effective_profile(base_profile, overrides, routed_model)?;
-            agent.switch_profile(effective).await?;
-            store.save_session_overrides(&agent.session, overrides)?;
+            let snapshot = state.overrides().clone();
+            let mut base = state.stack.base().clone();
+            persist_profile_update(
+                &state.config_home,
+                &state.profile_name,
+                &mut state.config,
+                &mut base,
+                |profile| {
+                    // The session's own overrides only: not a model's entry, the
+                    // project's values or this run's flags, none of which belong in
+                    // the stored profile.
+                    *profile = snapshot.apply_to_stored(profile)?;
+                    Ok(())
+                },
+            )?;
+            state.stack = state.stack.clone().with_base(base);
+            state.overrides_mut().clear();
+            let effective = effective_profile(
+                state.stack.base(),
+                state.overrides(),
+                state.router.active_model(),
+            )?;
+            switch_agent(agent, &mut state.router, effective).await?;
+            state.save_record(store, &agent.session)?;
             println!(
                 "Saved the session overrides for '{}' to config.toml and cleared them.",
-                ui::safe(profile_name)
+                ui::safe(&state.profile_name)
             );
             return Ok(());
         }
         "reset" => {
-            let mut candidate = overrides.clone();
+            let mut candidate = state.overrides().clone();
             let summary = if args.len() == 1 {
                 if candidate.is_empty() {
                     println!("No active runtime overrides to reset.");
@@ -654,34 +672,22 @@ pub(super) async fn handle_set_command(
                 }
                 reset_keys.join(", ")
             };
-            apply_override_candidate(
-                candidate,
-                agent,
-                store,
-                base_profile,
-                overrides,
-                routed_model,
-            )
-            .await?;
+            state
+                .apply_override_candidate(candidate, agent, store)
+                .await?;
             println!("Reset {summary} to config.toml defaults.");
             return Ok(());
         }
         "unset" => {
             ensure!(args.len() >= 2, "Usage: /set unset <KEY> [KEY2 ...]");
-            let mut candidate = overrides.clone();
+            let mut candidate = state.overrides().clone();
             let mut affected = Vec::new();
             for key in &args[1..] {
                 affected.extend(candidate.unset_field(key)?);
             }
-            apply_override_candidate(
-                candidate,
-                agent,
-                store,
-                base_profile,
-                overrides,
-                routed_model,
-            )
-            .await?;
+            state
+                .apply_override_candidate(candidate, agent, store)
+                .await?;
             println!(
                 "Unset {} (server defaults now apply for this session).",
                 ui::safe(&affected.join(", "))
@@ -691,24 +697,22 @@ pub(super) async fn handle_set_command(
         _ => {}
     }
 
-    let mut candidate = overrides.clone();
+    let mut candidate = state.overrides().clone();
     candidate.apply_assignments(&args)?;
-    apply_override_candidate(
-        candidate,
-        agent,
-        store,
-        base_profile,
-        overrides,
-        routed_model,
-    )
-    .await?;
+    state
+        .apply_override_candidate(candidate, agent, store)
+        .await?;
     println!(
         "\n  Updated runtime settings for '{}' ({} active override{}):",
-        ui::safe(profile_name),
-        overrides.len(),
-        if overrides.len() == 1 { "" } else { "s" }
+        ui::safe(&state.profile_name),
+        state.overrides().len(),
+        if state.overrides().len() == 1 {
+            ""
+        } else {
+            "s"
+        }
     );
-    for (key, action) in overrides.iter() {
+    for (key, action) in state.overrides().iter() {
         println!("    {}", ui::safe(&describe_override(&key, &action)));
     }
     let window = agent.effective_context().await;
@@ -737,26 +741,55 @@ pub(crate) fn effective_profile(
     Ok(profile)
 }
 
-async fn apply_override_candidate(
-    candidate: ProfileOverrides,
+impl SessionState {
+    /// Run the agent on `candidate` as the session's overrides, then keep them
+    /// and save the record. The agent is rebuilt first, so a candidate that
+    /// cannot be applied changes nothing, and the router is told which server
+    /// the agent is on, since an override may have moved it.
+    pub(super) async fn apply_override_candidate(
+        &mut self,
+        candidate: ProfileOverrides,
+        agent: &mut Agent<Endpoint>,
+        store: &mut Store,
+    ) -> Result<()> {
+        // Removing the model override returns the session to the base's model,
+        // not to the one that override had chosen.
+        let routed_model =
+            if self.overrides().get("model").is_some() && candidate.get("model").is_none() {
+                self.stack.base().model.clone()
+            } else {
+                self.router.active_model().to_owned()
+            };
+        let effective = effective_profile(self.stack.base(), &candidate, &routed_model)?;
+        switch_agent(agent, &mut self.router, effective).await?;
+        *self.overrides_mut() = candidate;
+        self.save_record(store, &agent.session)
+    }
+}
+
+/// Switch the agent to `profile`, built from the session's own base and
+/// overrides, and tell the router which endpoint it is on now. Every rebuild
+/// of the agent from the session's settings goes through here, so a setting
+/// that moves the endpoint (`/set base_url=`, `/set api=`, or one added later)
+/// is seen by the router, which compares targets with it.
+pub(super) async fn switch_agent(
     agent: &mut Agent<Endpoint>,
-    store: &mut Store,
-    base_profile: &Profile,
-    overrides: &mut ProfileOverrides,
-    routed_model: &str,
+    router: &mut MacroPhaseRouter,
+    profile: Profile,
 ) -> Result<()> {
-    // Removing the model override returns the session to the base's model, not
-    // to the one that override had chosen.
-    let routed_model = if overrides.get("model").is_some() && candidate.get("model").is_none() {
-        base_profile.model.as_str()
-    } else {
-        routed_model
-    };
-    let effective = effective_profile(base_profile, &candidate, routed_model)?;
-    agent.switch_profile(effective).await?;
-    *overrides = candidate;
-    store.save_session_overrides(&agent.session, overrides)?;
+    agent.switch_profile(profile).await?;
+    router.sync_external_endpoint(&agent.profile.base_url, agent.profile.api);
     Ok(())
+}
+
+/// Write the session's record: its profile and its own overrides, together.
+pub(super) fn save_session_record(
+    store: &mut Store,
+    session: &str,
+    profile_name: &str,
+    overrides: &ProfileOverrides,
+) -> Result<()> {
+    store.save_session_profile(session, profile_name, overrides)
 }
 
 fn print_effective_settings(
@@ -840,16 +873,19 @@ fn print_effective_settings(
 
 /// Save `model` as the session profile's model in `config.toml`.
 fn persist_model(model: &str, state: &mut SessionState) -> Result<()> {
+    let mut base = state.stack.base().clone();
     persist_profile_update(
         &state.config_home,
         &state.profile_name,
         &mut state.config,
-        &mut state.base_profile,
+        &mut base,
         |profile| {
             profile.model = model.to_owned();
             Ok(())
         },
-    )
+    )?;
+    state.stack = state.stack.clone().with_base(base);
+    Ok(())
 }
 
 fn persist_profile_update<F>(
@@ -978,16 +1014,7 @@ mod tests {
         let mut overrides = ProfileOverrides::default();
         overrides.set_model("qwen4-35b-a3b-ud-q6_k_xl").unwrap();
         let effective = overrides.apply_to(&base_profile).unwrap();
-        let mut state = SessionState::new(
-            "local".into(),
-            home.path().into(),
-            home.path().into(),
-            config,
-            &builder_core::config::PermissionsConfig::default(),
-            base_profile.clone(),
-            overrides,
-            &effective,
-        );
+        let mut state = SessionState::for_tests(home.path(), config, "local", overrides);
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("test", "local", workspace.path(), "sys")
@@ -1013,8 +1040,8 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
             assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
-            assert_eq!(state.base_profile.model, base_profile.model);
-            assert!(state.overrides.get("model").is_some());
+            assert_eq!(state.stack.base().model, base_profile.model);
+            assert!(state.overrides().get("model").is_some());
         }
     }
 
@@ -1090,5 +1117,48 @@ mod tests {
                 .model,
             "mine"
         );
+    }
+
+    #[tokio::test]
+    async fn typed_text_comes_with_its_notice_for_the_caller_to_print_after_the_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.profiles.insert("other".into(), Profile::default());
+        config.aliases.insert("fast".into(), "other/quick".into());
+        let state = SessionState::for_tests(
+            home.path(),
+            config.clone(),
+            "local",
+            ProfileOverrides::default(),
+        );
+        let local = config.profiles["local"].clone();
+        let agent = Agent {
+            extensions: None,
+            provider: Endpoint::new(local.clone()).unwrap(),
+            memory: None,
+            profile: local,
+            workspace: builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session: "s".into(),
+            approval: builder::agent::ApprovalMode::ReadOnly,
+            max_rounds: None,
+            utility: None,
+        };
+        // Nothing is printed here: a switch that is then refused must not have
+        // been announced.
+        let (choice, notice) = resolve_typed_model(&agent, &state, None, "fast")
+            .await
+            .unwrap();
+        assert_eq!(
+            (choice.profile.as_str(), choice.model.as_str()),
+            ("other", "quick")
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some("Using other/quick (alias 'fast' from your config)")
+        );
+        let (_, notice) = resolve_typed_model(&agent, &state, None, "plain-id")
+            .await
+            .unwrap();
+        assert_eq!(notice, None);
     }
 }

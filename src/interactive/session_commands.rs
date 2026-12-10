@@ -7,7 +7,7 @@
 
 use super::{
     maintenance::{MemoryTask, configured_index_update_mode},
-    overrides::{await_gate_swap, effective_profile, split_args},
+    overrides::{await_gate_swap, effective_profile, split_args, switch_agent},
     permissions::PermissionPolicy,
 };
 use crate::{cli::Approval, commands};
@@ -20,41 +20,138 @@ use builder::{
     ui,
 };
 use builder_core::{
-    config::{Config, PermissionsConfig, PipelineSettings, Profile, ProfileOverrides},
+    config::{
+        Config, PipelineSettings, Profile, ProfileOverrides, SessionInputs, Stack, TypedFlags,
+        dropped_flags_notice,
+    },
     store::Store,
 };
 use builder_provider::Endpoint;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// Mutable interactive session control state shared across commands and turns.
 pub(super) struct SessionState {
     pub(super) profile_name: String,
     pub(super) home: PathBuf,
     pub(super) config_home: PathBuf,
+    /// The user's config, as last read from disk.
     pub(super) config: Config,
-    pub(super) base_profile: Profile,
-    pub(super) overrides: ProfileOverrides,
+    /// The config stack of the session's profile: the trusted project's
+    /// settings over `config`. Every switch of profile opens it again on the
+    /// new profile ([`Self::derive_switch`]), so the project's layer follows
+    /// the profile it was worked out for.
+    pub(super) stack: Stack,
+    /// This invocation's command-line flags. A switch to another profile keeps
+    /// only the portable ones ([`ProfileOverrides::retain_portable`]).
+    pub(super) flags: ProfileOverrides,
+    /// The flags as typed, with the endpoint they were typed for: every switch
+    /// filters these, so they apply again on returning to that endpoint.
+    typed: TypedFlags,
+    /// The session's overrides with the project's values and the flags
+    /// attached; only the session's own are ever saved.
+    ///
+    /// Read through [`Self::overrides`] and written through
+    /// [`Self::overrides_mut`], which hands the new value to the shared
+    /// `inputs` that router admission reads, so the two never differ.
+    overrides: ProfileOverrides,
     pub(super) router: MacroPhaseRouter,
     pub(super) permissions: PermissionPolicy,
     /// The session started `--approval read-only`, which `/approval` may not
     /// lift.
     pub(super) approval_locked: bool,
+    /// The session's overrides and flags as router admission reads them. Kept
+    /// equal to `overrides` and `typed` by every write to them.
+    inputs: Arc<Mutex<SessionInputs>>,
+}
+
+/// An edit of the session's overrides. Dropping it hands the result to the
+/// inputs router admission reads, so a change is never visible to one and not
+/// the other.
+pub(super) struct OverridesMut<'a> {
+    overrides: &'a mut ProfileOverrides,
+    inputs: &'a Mutex<SessionInputs>,
+}
+
+impl std::ops::Deref for OverridesMut<'_> {
+    type Target = ProfileOverrides;
+    fn deref(&self) -> &ProfileOverrides {
+        self.overrides
+    }
+}
+
+impl std::ops::DerefMut for OverridesMut<'_> {
+    fn deref_mut(&mut self) -> &mut ProfileOverrides {
+        self.overrides
+    }
+}
+
+impl Drop for OverridesMut<'_> {
+    fn drop(&mut self) {
+        self.inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overrides
+            .clone_from(self.overrides);
+    }
+}
+
+/// The session as it would be on another profile, worked out in one place
+/// ([`SessionState::derive_switch`]) before anything is written or switched.
+pub(super) struct Derived {
+    name: String,
+    stack: Stack,
+    flags: ProfileOverrides,
+    /// With the new profile's project values and the portable flags attached.
+    overrides: ProfileOverrides,
+    /// What the agent runs.
+    profile: Profile,
+    /// The flag keys that did not carry over to the new profile.
+    dropped: Vec<String>,
+    /// Session approvals end with the move. They stay only for a reload of the
+    /// session's own profile on the server it was on.
+    ends_grants: bool,
+}
+
+impl Derived {
+    /// What a session may start on: references resolve and a cost cap has a
+    /// price ([`Config::check_run`]).
+    fn check_run(&self) -> Result<()> {
+        self.stack.config().check_run(&self.name, &self.profile)
+    }
+
+    /// Utility calls follow the profile whose routing they are read from.
+    fn utility(&self) -> Result<Option<Profile>> {
+        self.profile
+            .resolve_small(&self.name, &self.stack.config().profiles)
+    }
+
+    /// Tell the user which flags stopped applying, once the move has happened.
+    fn say_dropped(&self) {
+        if let Some(notice) = dropped_flags_notice(&self.name, &self.dropped) {
+            eprintln!("  {}", ui::safe(&notice));
+        }
+    }
 }
 
 impl SessionState {
-    /// `effective_model` is the model the session's agent started on.
-    // TEMPORARY: removed when the session takes its config stack whole.
-    #[allow(clippy::too_many_arguments)]
+    /// `running` is the effective profile the session's agent starts on.
     pub(super) fn new(
-        profile_name: String,
         home: PathBuf,
         config_home: PathBuf,
         config: Config,
-        permissions: &PermissionsConfig,
-        base_profile: Profile,
+        stack: Stack,
+        typed: TypedFlags,
         overrides: ProfileOverrides,
         running: &Profile,
     ) -> Self {
+        let profile_name = stack.name().to_owned();
+        // What applies on the endpoint the session starts on.
+        let mut flags = typed.flags.clone();
+        if typed.on != stack.endpoint_id() {
+            let _ = flags.retain_portable();
+        }
+        let inputs = SessionInputs::shared(&overrides, typed.clone());
         // The router reads its roles from the profile the session runs (the
         // stack's project and flag values applied), so a trusted project's
         // `[routing]` reaches it.
@@ -63,76 +160,151 @@ impl SessionState {
             running.clone(),
             config.profiles.clone(),
         )
-        .starting_on_chosen_model(&overrides, &running.model);
-        let permissions = PermissionPolicy::from_config(permissions);
+        .starting_on_chosen_model(&overrides, &running.model)
+        .with_admission(stack.admission(config.clone(), inputs.clone()));
+        let permissions = PermissionPolicy::from_config(&stack.config().permissions);
         Self {
             profile_name,
             home,
             config_home,
             config,
-            base_profile,
+            stack,
+            flags,
+            typed,
             overrides,
             router,
             permissions,
             approval_locked: false,
+            inputs,
         }
     }
 
-    pub(super) fn refresh_config_from_disk(&mut self) {
-        if let Ok(latest) = Config::load(&self.config_home) {
-            self.router.refresh_profiles(latest.profiles.clone());
-            self.config = latest;
-        }
+    #[cfg(test)]
+    pub(super) fn for_tests(
+        home: &std::path::Path,
+        config: Config,
+        profile: &str,
+        overrides: ProfileOverrides,
+    ) -> Self {
+        let stack = Stack::open(&config, &[], Some(profile)).unwrap();
+        let running = overrides.apply_to(stack.base()).unwrap();
+        let typed = TypedFlags::for_stack(ProfileOverrides::default(), &stack);
+        Self::new(
+            home.into(),
+            home.into(),
+            config,
+            stack,
+            typed,
+            overrides,
+            &running,
+        )
     }
 
-    /// Make `name` the session's profile when that moves the session to
-    /// another endpoint ([`changes_trust_boundary`]), as when the user
-    /// switches profiles or a command's route transition moves to one: session
-    /// approvals, which were granted for the previous profile, end with it,
-    /// and so do the runtime overrides that described it (see
-    /// [`Self::adopt_profile_state`]).
-    pub(super) fn adopt_profile(
-        &mut self,
-        store: &mut Store,
-        session: &str,
-        name: String,
-        base_profile: Profile,
-    ) {
-        self.permissions.clear_session_grants();
-        self.adopt_profile_state(store, session, name, base_profile);
+    /// A session that started read-only stays read-only: `/approval` may not
+    /// lift it.
+    pub(super) fn locked_if_read_only(mut self, approval: ApprovalMode) -> Self {
+        self.approval_locked = approval == ApprovalMode::ReadOnly;
+        self
     }
 
-    /// The session's own record of a profile change: the config profile
-    /// becomes the base, and runtime overrides described the previous profile
-    /// and end. Approvals are not touched here. A route transition inside a
-    /// run ended them when it happened (`drive_with_options`), and approvals
-    /// granted since, for the new profile, must survive the run.
+    /// Read the user's config again, for the profiles, aliases and favorites
+    /// added since. Everything is worked out first and assigned together, so
+    /// a file that cannot be read, or that no longer fits the session's
+    /// profile (it was removed, or a project alias now points nowhere), is an
+    /// error and leaves the config, the stack and the router as they were.
     ///
-    /// In-memory state always moves, matching the already-reconfigured agent. A
-    /// failure to persist the cleared overrides is reported as a notice.
-    fn adopt_profile_state(
-        &mut self,
-        store: &mut Store,
-        session: &str,
-        name: String,
-        base_profile: Profile,
-    ) {
-        self.profile_name = name;
-        self.base_profile = base_profile;
-        if !self.overrides.is_empty() {
-            self.overrides.clear();
-            if let Err(error) = store.save_session_overrides(session, &self.overrides) {
-                super::report(&error.context("Session overrides could not be saved"));
-            }
+    /// The session's own base profile is kept (it is what `/set save` checks
+    /// the file against, and `/profile` reloads it), and so are its
+    /// permissions (read once, at start); the stack that reads aliases and
+    /// favorites follows the file.
+    pub(super) fn reload_config(&mut self) -> Result<()> {
+        let latest = Config::load(&self.config_home)?;
+        let stack = self
+            .stack
+            .moved_to(&latest, &self.profile_name)
+            .map(|stack| stack.with_base(self.stack.base().clone()))
+            .with_context(|| {
+                format!(
+                    "The reloaded config no longer fits profile '{}'; the session keeps the config it had",
+                    self.profile_name
+                )
+            })?;
+        let admission = stack.admission(latest.clone(), self.inputs.clone());
+        self.router.refresh_profiles(latest.profiles.clone());
+        self.router.set_admission(admission);
+        self.config = latest;
+        self.stack = stack;
+        Ok(())
+    }
+
+    /// [`Self::reload_config`] for a command about to read the config: a
+    /// failure is shown, and the command goes on with the last good copy.
+    pub(super) fn refresh_config_from_disk(&mut self) {
+        if let Err(error) = self.reload_config() {
+            super::report(&error.context("Config could not be reloaded"));
         }
     }
 
-    /// The session's profile was reloaded from `config.toml` while it stays on
-    /// the same endpoint: the base profile takes the file's contents, and the
-    /// runtime overrides and session approvals, which are for this endpoint,
-    /// stay.
-    fn reload_profile(&mut self, base_profile: Profile) {
-        self.base_profile = base_profile;
+    /// What the session would be on profile `name`, and on `model` when given
+    /// (else the profile's own), by [`Stack::switched_to`]: what every move to
+    /// another profile derives from, whether the user asked (`/profile`,
+    /// `/model p/m`) or routing did (a phase, an escalation, a fallback). The
+    /// project's values are worked out for that profile. Unless `reload`, the
+    /// move leaves the endpoint: only the portable flags carry over, and the
+    /// session's own overrides end, apart from the chosen model. Nothing is
+    /// changed, and nothing is checked against what a session may start on
+    /// ([`Derived::check_run`]): a run's routing has already moved the agent.
+    ///
+    /// `reload` is `/profile` naming the profile the session is on, which is
+    /// still on the same server ([`MacroPhaseRouter::on_active_endpoint`], asked
+    /// of what the session would run): the profile is read from the config
+    /// again, and the session's overrides, the flags and its approvals, which
+    /// are for this endpoint, stay.
+    pub(super) fn derive_switch(
+        &self,
+        name: &str,
+        model: Option<&str>,
+        reload: bool,
+    ) -> Result<Derived> {
+        let switched = self.stack.switched_to(
+            &self.config,
+            name,
+            model,
+            &self.typed,
+            reload.then_some(&self.overrides),
+        )?;
+        Ok(Derived {
+            name: name.to_owned(),
+            stack: switched.stack,
+            flags: switched.flags,
+            overrides: switched.resolved.overrides,
+            profile: switched.resolved.profile,
+            dropped: switched.dropped,
+            ends_grants: !reload,
+        })
+    }
+
+    /// Record `derived` as the session's own, in memory: session approvals,
+    /// which were granted for the previous profile, end with it (unless it is
+    /// a reload), and so do the overrides that described it. Persisting is the
+    /// caller's, and comes first (see [`Self::switch_profile_and_model`]).
+    pub(super) fn adopt(&mut self, derived: Derived) {
+        if derived.ends_grants {
+            self.permissions.clear_session_grants();
+        }
+        self.install(derived);
+    }
+
+    fn install(&mut self, derived: Derived) {
+        self.profile_name = derived.name;
+        self.router.set_admission(
+            derived
+                .stack
+                .admission(self.config.clone(), self.inputs.clone()),
+        );
+        self.stack = derived.stack;
+        self.flags = derived.flags;
+        *self.overrides_mut() = derived.overrides;
     }
 
     /// Make `settings` the pipeline of the session's profile after they were
@@ -152,16 +324,15 @@ impl SessionState {
         agent: &mut Agent<Endpoint>,
         store: &mut Store,
     ) -> Result<()> {
-        let mut base_profile = self.base_profile.clone();
-        base_profile.pipeline = settings;
+        let mut base = self.stack.base().clone();
+        base.pipeline = settings;
         let mut overrides = self.overrides.clone();
         overrides.reset_key("pipeline")?;
-        let effective = effective_profile(&base_profile, &overrides, self.router.active_model())?;
-        agent.switch_profile(effective).await?;
-        self.base_profile = base_profile;
-        self.overrides = overrides;
-        store
-            .save_session_overrides(&agent.session, &self.overrides)
+        let effective = effective_profile(&base, &overrides, self.router.active_model())?;
+        switch_agent(agent, &mut self.router, effective).await?;
+        self.stack = self.stack.clone().with_base(base);
+        *self.overrides_mut() = overrides;
+        self.save_record(store, &agent.session)
             .context("Session overrides could not be saved")
     }
 
@@ -181,44 +352,226 @@ impl SessionState {
         self.permissions.clear_session_grants();
     }
 
+    /// The session's overrides.
+    pub(super) fn overrides(&self) -> &ProfileOverrides {
+        &self.overrides
+    }
+
+    /// The session's overrides, to change; what admission reads is updated
+    /// when the edit ends.
+    pub(super) fn overrides_mut(&mut self) -> OverridesMut<'_> {
+        OverridesMut {
+            overrides: &mut self.overrides,
+            inputs: &self.inputs,
+        }
+    }
+
+    /// Replace the flags as typed (a test stands in for `main` here).
+    #[cfg(test)]
+    pub(super) fn set_typed(&mut self, typed: TypedFlags) {
+        self.inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flags
+            .clone_from(&typed);
+        self.typed = typed;
+    }
+
+    /// Write the session's profile, with the server it points at and the
+    /// session's own overrides, as one record.
+    pub(super) fn save_record(&self, store: &mut Store, session: &str) -> Result<()> {
+        super::overrides::save_session_record(store, session, &self.profile_name, &self.overrides)
+    }
+
+    /// Make `derived` the session's, in the one order every move to another
+    /// profile follows: the record is saved, the agent moves, utility calls
+    /// follow, the router is told, then the user is told which flags stopped
+    /// applying and the session takes the new state. What differs is how the
+    /// agent gets there ([`Moved`]). A move that fails leaves the agent, the
+    /// router, the session and the record as they were.
+    pub(super) async fn move_to(
+        &mut self,
+        derived: Derived,
+        how: Moved,
+        agent: &mut Agent<Endpoint>,
+        store: &mut Store,
+    ) -> Result<()> {
+        // A target whose utility calls cannot be resolved is refused before
+        // anything is written; for a move already made it is reported after.
+        let (switch_small, utility) = match how {
+            Moved::Switch => (Some(derived.utility()?), Ok(None)),
+            _ => (None, derived.utility()),
+        };
+        let record = store.save_session_profile(&agent.session, &derived.name, &derived.overrides);
+        if matches!(how, Moved::Followed) {
+            // The agent is already there; a record that could not be written
+            // is reported and the session follows anyway.
+            if let Err(error) = record {
+                super::report(&error.context("Session profile could not be saved"));
+            }
+        } else {
+            record?;
+        }
+        let moved = match &how {
+            Moved::Switch => {
+                let previous = agent.profile.clone();
+                match agent.switch_profile(derived.profile.clone()).await {
+                    Err(error) => Err((error, None)),
+                    Ok(()) => agent
+                        .route_utility_to(switch_small.flatten())
+                        .map_err(|error| (error, Some(previous))),
+                }
+            }
+            Moved::Routed(proposal) => match proposal.transition() {
+                Some(transition) => apply_with_progress(agent, transition)
+                    .await
+                    .map_err(|error| (error, None)),
+                None => Ok(()),
+            },
+            Moved::Followed => Ok(()),
+        };
+        if let Err((error, previous)) = moved {
+            if let Some(previous) = previous
+                && let Err(back) = agent.switch_profile(previous).await
+            {
+                super::report(&back.context("The agent could not be moved back"));
+            }
+            if !matches!(how, Moved::Followed)
+                && let Err(restore) = self.save_record(store, &agent.session)
+            {
+                super::report(&restore.context("The session's profile could not be restored"));
+            }
+            return Err(error);
+        }
+        match how {
+            Moved::Switch => {
+                derived.say_dropped();
+                self.adopt(derived);
+                self.router
+                    .sync_external_profile_switch(self.profile_name.clone(), agent.profile.clone());
+            }
+            Moved::Routed(proposal) => {
+                self.router.commit(*proposal)?;
+                derived.say_dropped();
+                self.adopt(derived);
+                self.rebuild_agent(agent).await;
+                self.route_utility(agent, utility);
+            }
+            Moved::Followed => {
+                // Approvals granted since the move, for the new profile, must
+                // survive the run: only the record moves here.
+                derived.say_dropped();
+                self.install(derived);
+                self.rebuild_agent(agent).await;
+                self.route_utility(agent, utility);
+            }
+        }
+        Ok(())
+    }
+
     /// Bring the session and the agent into line after a run whose routing
     /// may have moved the agent between profiles. A run that ended on another
     /// endpoint (another profile, or the session's profile moved to another
-    /// server) makes it the session's. A run that left the session's endpoint
-    /// and came back was put on the router's copy of it, which carries none of
-    /// the session's `/set` overrides: the agent is rebuilt from them again.
+    /// server) makes it the session's, derived like any other switch
+    /// ([`Self::move_to`]). If it cannot be derived, the agent and the router
+    /// are put back on the session's own profile, so they never disagree. A
+    /// run that left the session's endpoint and came back was put on the
+    /// router's copy of it, which carries none of the session's `/set`
+    /// overrides: the agent is rebuilt from them again.
     pub(super) async fn sync_after_run(
         &mut self,
         agent: &mut Agent<Endpoint>,
         store: &mut Store,
         switches_before: usize,
     ) {
-        let on_session_endpoint = self
-            .router
-            .on_active_endpoint(&self.profile_name, &self.base_profile);
+        // What the session runs, flags included: that is the endpoint the
+        // router was built on, not the config's copy of the profile.
+        let running = self
+            .overrides
+            .apply_to(self.stack.base())
+            .unwrap_or_else(|_| self.stack.base().clone());
+        let on_session_endpoint = self.router.on_active_endpoint(&self.profile_name, &running);
         if changes_trust_boundary(on_session_endpoint) {
+            // The agent is already where the run ended, so the session
+            // follows without a check that could refuse (the router only
+            // proposes targets a session may start on).
             let active_name = self.router.active_profile_name().to_owned();
-            let base = self
-                .config
-                .profiles
-                .get(&active_name)
-                .cloned()
-                .unwrap_or_else(|| self.base_profile.clone());
-            self.adopt_profile_state(store, &agent.session, active_name, base);
-        } else if self.router.profile_switches() != switches_before {
-            let restored = match effective_profile(
-                &self.base_profile,
-                &self.overrides,
-                self.router.active_model(),
-            ) {
-                Ok(profile) => agent.switch_profile(profile).await,
+            let followed = match self.derive_switch(&active_name, None, false) {
+                Ok(derived) => self.move_to(derived, Moved::Followed, agent, store).await,
                 Err(error) => Err(error),
             };
-            if let Err(error) = restored {
-                super::report(&error.context("Session settings could not be restored"));
+            if let Err(error) = followed {
+                super::report(
+                    &error.context(format!("Session could not adopt profile '{active_name}'")),
+                );
+                self.return_agent(agent).await;
             }
+        } else if self.router.profile_switches() != switches_before {
+            self.rebuild_agent(agent).await;
         }
     }
+
+    /// Put the agent, and the router with it, back on the session's own
+    /// profile, as it stands, after a run left them somewhere the session
+    /// could not follow.
+    async fn return_agent(&mut self, agent: &mut Agent<Endpoint>) {
+        let profile =
+            effective_profile(self.stack.base(), &self.overrides, &self.stack.base().model)
+                .and_then(|profile| {
+                    // The flags are part of what the session runs.
+                    self.flags.apply_to(&profile)
+                });
+        match profile {
+            Ok(profile) => {
+                if let Err(error) = agent.switch_profile(profile).await {
+                    super::report(&error.context("The agent could not be moved back"));
+                    return;
+                }
+                self.router
+                    .sync_external_profile_switch(self.profile_name.clone(), agent.profile.clone());
+            }
+            Err(error) => super::report(&error.context("The agent could not be moved back")),
+        }
+    }
+
+    /// Point the agent's utility calls at `utility` (what the session's
+    /// profile routes `routing.small` to), reporting a target that cannot be
+    /// built.
+    fn route_utility(&self, agent: &mut Agent<Endpoint>, utility: Result<Option<Profile>>) {
+        if let Err(error) = utility.and_then(|small| agent.route_utility_to(small)) {
+            super::report(&error.context("Utility calls could not be routed"));
+        }
+    }
+
+    /// Rebuild the agent's profile from the session's own (base, overrides and
+    /// the model routing has put it on), so the agent runs what the session
+    /// shows.
+    async fn rebuild_agent(&mut self, agent: &mut Agent<Endpoint>) {
+        let restored = match effective_profile(
+            self.stack.base(),
+            &self.overrides,
+            self.router.active_model(),
+        ) {
+            Ok(profile) => switch_agent(agent, &mut self.router, profile).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = restored {
+            super::report(&error.context("Session settings could not be restored"));
+        }
+    }
+}
+
+/// How the agent gets to the profile [`SessionState::move_to`] moves the
+/// session to.
+pub(super) enum Moved {
+    /// The user's choice (`/profile`, `/model`): the agent is switched here,
+    /// and the router treats it as a choice that stands.
+    Switch,
+    /// A router proposal for `/plan` or `/escalate`: its transition is applied
+    /// with the progress a gate swap shows, and committed once it succeeded.
+    Routed(Box<RouteProposal>),
+    /// A run already moved the agent; the session catches up.
+    Followed,
 }
 
 /// Handle `/profile [name]`: list profiles or switch active profile mid-session
@@ -248,11 +601,17 @@ impl SessionState {
     /// Move the session to profile `name`, on `model` when given and else on
     /// the profile's own model: what `/profile` and a `/model` choice of
     /// another profile both do. Another profile, or one that now names another
-    /// server, is taken whole, so the session's overrides and approvals end
-    /// with the old one and a chosen model is then the session's one override.
-    /// `/profile` naming the current profile on the same server reloads it and
-    /// keeps both. The router treats the move as the user's
+    /// server, is taken whole: its own endpoint, the project's values worked
+    /// out for it, only the portable flags, and no overrides of the old
+    /// profile, so the session's overrides and approvals end with the old one
+    /// and a chosen model is then the session's one override. `/profile`
+    /// naming the current profile on the same server reloads it and keeps both
+    /// ([`changes_trust_boundary`]). The router treats the move as the user's
     /// choice, which stands until the phase changes.
+    ///
+    /// The profile and its overrides are saved together before the agent
+    /// moves, so a failed write changes nothing; if the agent then cannot
+    /// move, the old record is written back.
     pub(super) async fn switch_profile_and_model(
         &mut self,
         agent: &mut Agent<Endpoint>,
@@ -260,43 +619,29 @@ impl SessionState {
         name: &str,
         model: Option<&str>,
     ) -> Result<()> {
-        let (_, target) = self.config.profile(Some(name))?;
-        ensure!(
-            target.supports_chat(),
-            "Profile '{name}' does not support chat (embedding/reranking only)"
-        );
-        // `/profile` naming the profile the session runs, on the same server,
-        // reloads it from config.toml and keeps the overrides and approvals;
-        // any other move takes the target whole.
-        let same_endpoint = model.is_none() && self.router.on_active_endpoint(name, &target);
-        let mut overrides = if same_endpoint {
-            self.overrides.clone()
+        // `/profile` naming the profile the session runs reloads it from
+        // config.toml and keeps the overrides, the flags and the approvals, but
+        // only while it is still on the server it was on; if config.toml moved
+        // it, or any other profile is named, the profile is taken whole.
+        let reload = if model.is_none() && name == self.profile_name {
+            // An error here is not reported: the same profile is derived again
+            // below as a move to another endpoint, which fails with the same
+            // error if the config really is unusable.
+            self.derive_switch(name, None, true)
+                .ok()
+                .filter(|kept| self.router.on_active_endpoint(name, &kept.profile))
         } else {
-            ProfileOverrides::default()
+            None
         };
-        if let Some(model) = model.filter(|model| *model != target.model) {
-            overrides.set_model(model)?;
-        }
-        let effective = overrides.apply_to(&target)?;
-        self.config.check_run(name, &effective)?;
+        let derived = match reload {
+            Some(kept) => kept,
+            None => self.derive_switch(name, model, false)?,
+        };
+        derived.check_run()?;
 
         let previous_name = self.profile_name.clone();
-        // Utility calls follow the profile whose routing they are read from.
-        let small = target.resolve_small(name, &self.config.profiles)?;
-        agent.switch_profile(effective).await?;
-        agent.route_utility_to(small)?;
+        self.move_to(derived, Moved::Switch, agent, store).await?;
         let fit = agent.context_fit().await;
-        if changes_trust_boundary(same_endpoint) {
-            self.adopt_profile(store, &agent.session, name.to_owned(), target);
-            if !overrides.is_empty() {
-                self.overrides = overrides;
-                store.save_session_overrides(&agent.session, &self.overrides)?;
-            }
-        } else {
-            self.reload_profile(target);
-        }
-        self.router
-            .sync_external_profile_switch(self.profile_name.clone(), agent.profile.clone());
 
         let window = agent.effective_context().await;
         let output = agent.fitted_output(window);
@@ -516,11 +861,12 @@ pub(super) async fn handle_escalate_command(
 
 /// Carry out a router proposal for `/plan` or `/escalate`: apply its
 /// transition through [`Agent::apply_transition`], the same applier a run
-/// uses, commit it, and, when the session moved to another profile, make that
-/// profile the session's (its overrides and approvals end with the old one). A
-/// model swap on the same endpoint keeps both. The proposal is committed only
-/// after the switch succeeded, so a refused one leaves router and session as
-/// they were.
+/// uses, commit it, and, when the session moved to another endpoint, make that
+/// profile the session's the way every switch does ([`SessionState::derive_switch`]:
+/// its approvals and overrides end with the old one, and its record is saved
+/// before the agent moves). A model swap on the same endpoint keeps both. The
+/// proposal is committed only after the switch succeeded, so a refused one
+/// leaves router, session and store as they were.
 ///
 /// When the switch asks a `llama-gate` to load another model, the user is told
 /// and may skip the wait with Ctrl+C ([`await_gate_swap`]): the command is then
@@ -532,20 +878,22 @@ async fn carry_out(
     proposal: RouteProposal,
 ) -> Result<Option<RouteTransition>> {
     let transition = proposal.transition().cloned();
-    if let Some(transition) = &transition {
-        apply_with_progress(agent, transition).await?;
+    if let Some(notice) = proposal.notice() {
+        eprintln!("  {}", ui::safe(notice));
     }
-    state.router.commit(proposal)?;
-    if let Some(transition) = &transition
-        && changes_trust_boundary(transition.same_endpoint)
-    {
-        let base = state
-            .config
-            .profiles
-            .get(&transition.to_profile)
-            .cloned()
-            .unwrap_or_else(|| transition.target_profile.clone());
-        state.adopt_profile(store, &agent.session, transition.to_profile.clone(), base);
+    match &transition {
+        Some(transition) if changes_trust_boundary(transition.same_endpoint) => {
+            let derived = state.derive_switch(&transition.to_profile, None, false)?;
+            derived.check_run()?;
+            state
+                .move_to(derived, Moved::Routed(Box::new(proposal)), agent, store)
+                .await?;
+        }
+        Some(transition) => {
+            apply_with_progress(agent, transition).await?;
+            state.router.commit(proposal)?;
+        }
+        None => state.router.commit(proposal)?,
     }
     Ok(transition)
 }
@@ -751,7 +1099,7 @@ pub(super) async fn print_status_panel(
                     "{} · {} (override; config: {})",
                     ui::safe(&state.profile_name),
                     ui::safe(&agent.profile.model),
-                    ui::safe(&state.base_profile.model),
+                    ui::safe(&state.stack.base().model),
                 )
             } else {
                 format!(
@@ -980,16 +1328,8 @@ mod tests {
         let mut config = Config::default();
         config.profiles.insert("local".into(), local.clone());
         config.profiles.insert("cloud".into(), cloud);
-        let state = SessionState::new(
-            "local".into(),
-            home.path().into(),
-            home.path().into(),
-            config,
-            &PermissionsConfig::default(),
-            local.clone(),
-            ProfileOverrides::default(),
-            &local,
-        );
+        let state =
+            SessionState::for_tests(home.path(), config, "local", ProfileOverrides::default());
         let agent = Agent {
             extensions: None,
             provider: Endpoint::new(local.clone()).unwrap(),
@@ -1032,16 +1372,7 @@ mod tests {
             .unwrap();
         let mut config = Config::default();
         config.profiles.insert("local".into(), stored.clone());
-        let state = SessionState::new(
-            "local".into(),
-            home.path().into(),
-            home.path().into(),
-            config,
-            &PermissionsConfig::default(),
-            stored.clone(),
-            overrides.clone(),
-            &overrides.apply_to(&stored).unwrap(),
-        );
+        let state = SessionState::for_tests(home.path(), config, "local", overrides);
         assert_eq!(
             state
                 .router
@@ -1076,7 +1407,7 @@ mod tests {
             .router
             .sync_external_profile_switch("local".into(), local.clone());
         session.state.router.reset_for_new_conversation();
-        session.state.base_profile = local.clone();
+        session.state.stack = session.state.stack.clone().with_base(local.clone());
         session.agent.switch_profile(local).await.unwrap();
         session
     }
@@ -1193,7 +1524,7 @@ mod tests {
         handle_profile_command("local", &mut agent, &mut store, &mut state)
             .await
             .unwrap();
-        assert_eq!(state.base_profile.model, "edited-model");
+        assert_eq!(state.stack.base().model, "edited-model");
         assert_eq!(agent.profile.model, "edited-model");
         assert_eq!(agent.profile.completion.temperature, Some(0.2));
         assert!(!state.overrides.is_empty());
@@ -1263,7 +1594,7 @@ mod tests {
         state.sync_after_run(&mut agent, &mut store, switches).await;
 
         assert_eq!(state.profile_name, "cloud");
-        assert_eq!(state.base_profile.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(state.stack.base().base_url, "http://127.0.0.1:9/v1");
         assert_eq!(agent.profile.base_url, "http://127.0.0.1:9/v1");
         assert!(state.overrides.is_empty());
     }
@@ -1280,12 +1611,12 @@ mod tests {
             .overrides
             .apply_pipeline_assignments(&["subagents=false".into()])
             .unwrap();
-        store
-            .save_session_overrides(&agent.session, &state.overrides)
-            .unwrap();
+        state.save_record(&mut store, &agent.session).unwrap();
         // A credential that no longer resolves: the profile cannot be applied.
-        state.base_profile.api_key_env = Some("BUILDER_TEST_UNSET_PIPELINE_KEY_55120".into());
-        let before = (state.base_profile.clone(), state.overrides.clone());
+        let mut broken = state.stack.base().clone();
+        broken.api_key_env = Some("BUILDER_TEST_UNSET_PIPELINE_KEY_55120".into());
+        state.stack = state.stack.clone().with_base(broken);
+        let before = (state.stack.base().clone(), state.overrides.clone());
         let agent_before = agent.profile.clone();
         let mut settings = before.0.pipeline.clone();
         settings.planning = !settings.planning;
@@ -1300,7 +1631,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(
-            serde_json::to_value(&state.base_profile).unwrap(),
+            serde_json::to_value(state.stack.base()).unwrap(),
             serde_json::to_value(&before.0).unwrap()
         );
         assert_eq!(state.overrides, before.1);
@@ -1309,7 +1640,7 @@ mod tests {
             serde_json::to_value(&agent_before).unwrap()
         );
         let stored = store
-            .session_overrides(&agent.session, &state.base_profile)
+            .session_overrides(&agent.session, state.stack.base())
             .unwrap()
             .0;
         assert_eq!(stored, before.1);
@@ -1359,7 +1690,7 @@ mod tests {
             .overrides
             .apply_assignments(&["temperature=0.2".to_owned()])
             .unwrap();
-        let effective = state.overrides.apply_to(&state.base_profile).unwrap();
+        let effective = state.overrides.apply_to(state.stack.base()).unwrap();
         agent.switch_profile(effective).await.unwrap();
         grant_edits(&mut state);
 
@@ -1422,16 +1753,8 @@ mod tests {
         } = session_with_planner();
         let mut overrides = ProfileOverrides::default();
         overrides.set_model("my-own-model").unwrap();
-        let state = SessionState::new(
-            "local".into(),
-            planned.home.clone(),
-            planned.config_home.clone(),
-            planned.config.clone(),
-            &planned.config.permissions,
-            planned.base_profile.clone(),
-            overrides.clone(),
-            &overrides.apply_to(&planned.base_profile).unwrap(),
-        );
+        let state =
+            SessionState::for_tests(&planned.home, planned.config.clone(), "local", overrides);
 
         assert_eq!(state.router.active_model(), "my-own-model");
         let proposal = state
@@ -1493,7 +1816,7 @@ mod tests {
             .overrides
             .apply_assignments(&["temperature=0.2".to_owned()])
             .unwrap();
-        let effective = state.overrides.apply_to(&state.base_profile).unwrap();
+        let effective = state.overrides.apply_to(state.stack.base()).unwrap();
         agent.switch_profile(effective).await.unwrap();
         let switches = state.router.profile_switches();
 
@@ -1537,7 +1860,7 @@ mod tests {
         assert_eq!(agent.profile.model, "cloud-model");
         assert_eq!(agent.profile.completion.temperature, None);
         assert_eq!(state.profile_name, "cloud");
-        assert_eq!(state.base_profile.model, "cloud-model");
+        assert_eq!(state.stack.base().model, "cloud-model");
         assert!(state.overrides.is_empty());
         assert_eq!(state.permissions.session_summary(), None);
     }
@@ -1576,7 +1899,7 @@ mod tests {
         // Same name, other endpoint: the trust boundary changed all the same.
         assert!(!transition.same_endpoint);
         assert_eq!(transition.to_profile, state.profile_name);
-        assert_eq!(state.base_profile.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(state.stack.base().base_url, "http://127.0.0.1:9/v1");
         assert!(state.overrides.is_empty());
         assert_eq!(state.permissions.session_summary(), None);
     }
@@ -1642,13 +1965,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.profile_name, "cloud");
-        assert_eq!(state.base_profile.model, "cloud-model");
+        assert_eq!(state.stack.base().model, "cloud-model");
         assert_eq!(agent.profile.model, "special");
         assert_eq!(state.overrides.len(), 1, "only the chosen model");
         assert_eq!(state.permissions.session_summary(), None);
         assert_eq!(state.router.active_profile_name(), "cloud");
         let (saved, _) = store
-            .session_overrides(&agent.session, &state.base_profile)
+            .session_overrides(&agent.session, state.stack.base())
             .unwrap();
         assert_eq!(saved, state.overrides);
 
@@ -1732,6 +2055,16 @@ mod tests {
     }
 
     #[test]
+    fn a_change_to_the_overrides_reaches_what_admission_reads_without_a_publish_step() {
+        let mut session = session_with_reviewer();
+        let state = &mut session.state;
+        state.overrides_mut().set_model("edited-model").unwrap();
+        let shared = state.inputs.lock().unwrap();
+        assert_eq!(shared.overrides, *state.overrides());
+        assert!(shared.overrides.get("model").is_some());
+    }
+
+    #[test]
     fn adopting_a_profile_replaces_base_overrides_and_session_grants() {
         let Session {
             agent,
@@ -1739,32 +2072,22 @@ mod tests {
             mut state,
             ..
         } = session_with_reviewer();
-        state.overrides.set_model("override-model").unwrap();
-        store
-            .save_session_overrides(&agent.session, &state.overrides)
-            .unwrap();
-        let edit = builder_tools::Action::EditFile {
-            path: "a.rs".into(),
-            old: "a".into(),
-            new: "b".into(),
-        };
-        state
-            .permissions
-            .authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
-        assert!(state.permissions.session_summary().is_some());
+        state.overrides_mut().set_model("override-model").unwrap();
+        state.save_record(&mut store, &agent.session).unwrap();
+        grant_edits(&mut state);
 
-        let cloud = Profile {
-            model: "cloud-model".into(),
-            ..Profile::default()
-        };
-        state.adopt_profile(&mut store, &agent.session, "cloud".into(), cloud);
+        let derived = state.derive_switch("cloud", None, false).unwrap();
+        store
+            .save_session_profile(&agent.session, "cloud", &derived.overrides)
+            .unwrap();
+        state.adopt(derived);
 
         assert_eq!(state.profile_name, "cloud");
-        assert_eq!(state.base_profile.model, "cloud-model");
+        assert_eq!(state.stack.base().model, "cloud-model");
         assert!(state.overrides.is_empty());
         assert!(
             store
-                .session_overrides(&agent.session, &state.base_profile)
+                .session_overrides(&agent.session, state.stack.base())
                 .unwrap()
                 .0
                 .is_empty()
@@ -1906,5 +2229,848 @@ mod tests {
             std::fs::read_to_string(workspace_dir.path().join("note.txt")).unwrap(),
             "original\n"
         );
+    }
+
+    const CLOUD_URL: &str = "http://127.0.0.1:9/v1";
+
+    /// A session on `local` with a trusted project's settings in the stack and
+    /// `flags` as this invocation's command line; `cloud` is another endpoint
+    /// with pricing, so a project's cost cap applies to it.
+    fn project_session(project: &str, flags: ProfileOverrides) -> Session {
+        project_session_with(project, flags, |_| {})
+    }
+
+    fn project_session_with(
+        project: &str,
+        flags: ProfileOverrides,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Session {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("s", "local", home.path(), "system").unwrap();
+        let mut config = Config::default();
+        config.profiles.insert(
+            "local".into(),
+            Profile {
+                model: "local-model".into(),
+                pricing: Some(Default::default()),
+                ..Profile::default()
+            },
+        );
+        config.profiles.insert(
+            "cloud".into(),
+            Profile {
+                base_url: CLOUD_URL.into(),
+                model: "cloud-model".into(),
+                pricing: Some(Default::default()),
+                ..Profile::default()
+            },
+        );
+        tweak(&mut config);
+        config.save(home.path()).unwrap();
+        let files = [builder_core::config::ProjectFile {
+            path: ".builder.toml".into(),
+            config: toml::from_str(project).unwrap(),
+        }];
+        let stack = Stack::open(&config, &files, Some("local")).unwrap();
+        let resolved = stack.resolve(ProfileOverrides::default(), &flags).unwrap();
+        let typed = TypedFlags::for_stack(flags.clone(), &stack);
+        let state = SessionState::new(
+            home.path().into(),
+            home.path().into(),
+            config,
+            stack,
+            typed,
+            resolved.overrides,
+            &resolved.profile,
+        );
+        let agent = Agent {
+            extensions: None,
+            provider: Endpoint::new(resolved.profile.clone()).unwrap(),
+            memory: None,
+            profile: resolved.profile,
+            workspace: Workspace::unenforced(home.path()).unwrap(),
+            session,
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            utility: None,
+        };
+        Session {
+            agent,
+            store,
+            state,
+            _home: home,
+        }
+    }
+
+    const PROJECT: &str = "max_cost_usd = 2.0\n[pipeline]\nsubagents = false";
+
+    #[tokio::test]
+    async fn flags_do_not_follow_a_profile_switch_but_the_projects_values_do() {
+        use super::super::overrides::handle_set_command;
+        let mut flags = ProfileOverrides::default();
+        flags.set_base_url("http://127.0.0.1:7/v1").unwrap();
+        flags.apply_assignments(&["stream=false".into()]).unwrap();
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, flags);
+        assert_eq!(agent.profile.base_url, "http://127.0.0.1:7/v1");
+
+        handle_profile_command("cloud", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        // The cloud profile keeps its own endpoint; the project's cap and
+        // pipeline, and the flag that is not about an endpoint, come along.
+        assert_eq!(agent.profile.base_url, CLOUD_URL);
+        assert_eq!(agent.profile.max_cost_usd, Some(2.0));
+        assert!(!agent.profile.pipeline.subagents);
+        assert!(!agent.profile.stream);
+
+        // The first /set afterwards re-derives from the state, which must agree.
+        handle_set_command("temperature=0.2", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.base_url, CLOUD_URL);
+        assert_eq!(agent.profile.completion.temperature, Some(0.2));
+        assert_eq!(agent.profile.max_cost_usd, Some(2.0));
+        assert!(!agent.profile.pipeline.subagents);
+        let rederived = state.overrides.apply_to(state.stack.base()).unwrap();
+        assert_eq!(rederived.base_url, CLOUD_URL);
+        assert_eq!(rederived.max_cost_usd, Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn a_model_flag_does_not_follow_a_cross_profile_model_choice() {
+        let mut flags = ProfileOverrides::default();
+        flags.set_model("flag-model").unwrap();
+        flags
+            .apply_assignments(&["reasoning_effort=high".into()])
+            .unwrap();
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, flags);
+        assert_eq!(agent.profile.model, "flag-model");
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", Some("special"))
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.model, "special");
+        assert_eq!(agent.profile.reasoning_effort, None);
+        assert!(state.flags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_switch_saves_the_profile_and_its_overrides_together() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, ProfileOverrides::default());
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", Some("special"))
+            .await
+            .unwrap();
+
+        // What `builder resume` reads from a fresh handle on the same store.
+        let reopened = Store::open(_home.path()).unwrap();
+        let saved = reopened.resolve(&agent.session).unwrap();
+        assert_eq!(saved.profile, "cloud");
+        let (overrides, dropped) = reopened
+            .session_overrides(&agent.session, state.stack.base())
+            .unwrap();
+        assert!(dropped.is_empty());
+        let keys: Vec<String> = overrides.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, ["model"], "the project's values are never saved");
+        assert_eq!(
+            overrides.apply_to(state.stack.base()).unwrap().model,
+            "special"
+        );
+    }
+
+    #[tokio::test]
+    async fn resuming_after_a_switch_reopens_the_new_profile_with_its_overrides() {
+        use super::super::overrides::handle_model_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, ProfileOverrides::default());
+        handle_profile_command("cloud", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        // A later /model on the new profile saves only overrides: the profile
+        // column must already say cloud, or they would be applied to local.
+        handle_model_command("later-model", true, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+
+        let mut reopened = Store::open(_home.path()).unwrap();
+        let saved = reopened.resolve(&agent.session).unwrap();
+        let config = Config::load(_home.path()).unwrap();
+        let stack = Stack::open(&config, &[], Some(&saved.profile)).unwrap();
+        assert_eq!(stack.name(), "cloud");
+        let (restored, dropped) = reopened
+            .restore_session_overrides(&saved.id, stack.base())
+            .unwrap();
+        assert!(dropped.is_empty());
+        let profile = restored.apply_to(stack.base()).unwrap();
+        assert_eq!(
+            (profile.model.as_str(), profile.base_url.as_str()),
+            ("later-model", CLOUD_URL)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_store_write_leaves_agent_state_store_and_router_as_they_were() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, ProfileOverrides::default());
+        let stale_ok = state.router.propose_escalation(Some("cloud")).unwrap();
+        let real_session = std::mem::replace(&mut agent.session, "no-such-session".into());
+
+        let error = state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Unknown session"),
+            "{error:#}"
+        );
+        assert_eq!(agent.profile.base_url, Profile::default().base_url);
+        assert_eq!(agent.profile.model, "local-model");
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(state.stack.base().model, "local-model");
+        assert_eq!(state.router.active_profile_name(), "local");
+        // The router did not move, so a proposal made before still commits.
+        state.router.commit(stale_ok).unwrap();
+        let reopened = Store::open(_home.path()).unwrap();
+        assert_eq!(reopened.resolve(&real_session).unwrap().profile, "local");
+    }
+
+    #[tokio::test]
+    async fn a_switch_tells_the_router_once_so_an_older_proposal_is_stale() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, ProfileOverrides::default());
+        let older = state.router.propose_escalation(Some("cloud")).unwrap();
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", None)
+            .await
+            .unwrap();
+        assert_eq!(state.router.active_profile_name(), "cloud");
+        assert!(
+            state.router.commit(older).is_err(),
+            "the move advanced the router"
+        );
+        // One notification: a proposal computed after it is current.
+        let newer = state.router.propose_escalation(Some("local")).unwrap();
+        state.router.commit(newer).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_router_move_to_another_endpoint_is_saved_with_its_profile_too() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        let proposal = state.router.propose_escalation(None).unwrap();
+        carry_out(&mut agent, &mut store, &mut state, proposal)
+            .await
+            .unwrap();
+        let reopened = Store::open(_home.path()).unwrap();
+        assert_eq!(reopened.resolve(&agent.session).unwrap().profile, "cloud");
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_reloaded_is_reported_and_changes_nothing() {
+        let Session {
+            mut state, _home, ..
+        } = project_session(PROJECT, ProfileOverrides::default());
+        let before = state.config.profiles.keys().cloned().collect::<Vec<_>>();
+        std::fs::write(_home.path().join("config.toml"), "this is = not [valid").unwrap();
+        let error = state.reload_config().unwrap_err();
+        assert!(!format!("{error:#}").is_empty());
+        assert_eq!(
+            state.config.profiles.keys().cloned().collect::<Vec<_>>(),
+            before
+        );
+        // The command-facing form shows it and goes on.
+        state.refresh_config_from_disk();
+        assert_eq!(state.profile_name, "local");
+    }
+
+    #[tokio::test]
+    async fn the_projects_alias_resolves_in_model_and_an_exact_id_beats_it() {
+        use super::super::overrides::handle_model_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(
+            "[aliases]\nfast = \"cloud/small\"\n\"local-model\" = \"cloud/redirected\"",
+            ProfileOverrides::default(),
+        );
+        // The profile's own model id is not redirected by the project.
+        handle_model_command("local-model", true, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.profile_name, "local");
+        // A project alias that names no id of the profile is followed, onto
+        // the other profile, as `--model` follows it.
+        handle_model_command("fast", true, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(
+            (state.profile_name.as_str(), agent.profile.model.as_str()),
+            ("cloud", "small")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_switch_is_refused_for_a_model_of_another_profile() {
+        use super::super::overrides::handle_model_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(PROJECT, ProfileOverrides::default());
+        let error = handle_model_command(
+            "cloud/x --no-switch",
+            true,
+            &mut agent,
+            &mut store,
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("--no-switch"), "{error}");
+        assert_eq!(state.profile_name, "local");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_start_cannot_be_lifted_by_approval_profile_or_escalate() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        state.config.save(&state.config_home).unwrap();
+        // Started `--approval read-only`, the way `interactive::run` records it.
+        agent.approval = ApprovalMode::ReadOnly;
+        state = state.locked_if_read_only(agent.approval);
+
+        for text in ["ask", "trust"] {
+            assert!(handle_approval_command(text, &mut agent, &state).is_err());
+            assert_eq!(agent.approval, ApprovalMode::ReadOnly);
+        }
+        handle_profile_command("cloud", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(agent.approval, ApprovalMode::ReadOnly);
+        handle_escalate_command("local", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(agent.approval, ApprovalMode::ReadOnly);
+        assert!(handle_approval_command("trust", &mut agent, &state).is_err());
+        assert_eq!(agent.approval, ApprovalMode::ReadOnly);
+    }
+
+    /// Rewrite the user's config.toml in `home`, as an editor would.
+    fn edit_config(home: &std::path::Path, edit: impl FnOnce(&mut Config)) {
+        let mut config = Config::load(home).unwrap();
+        edit(&mut config);
+        config.save(home).unwrap();
+    }
+
+    fn flags_for_another_server() -> ProfileOverrides {
+        let mut flags = ProfileOverrides::default();
+        flags
+            .apply_assignments(&[
+                "model=flag-model".into(),
+                "extra_body.k=1".into(),
+                "headers.X-Org=acme".into(),
+                "max_cost_usd=0.5".into(),
+                "max_attempts=2".into(),
+            ])
+            .unwrap();
+        flags
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_config_toml_moved_to_another_server_loses_the_flags_too() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session("", flags_for_another_server());
+        assert_eq!(agent.profile.model, "flag-model");
+        grant_edits(&mut state);
+        // Another editor re-points `local`.
+        edit_config(_home.path(), |config| {
+            config.profiles.get_mut("local").unwrap().base_url = "http://127.0.0.1:11/v1".into();
+        });
+        handle_profile_command("local", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.base_url, "http://127.0.0.1:11/v1");
+        // What was typed for the old server does not go to the new one with
+        // the profile's credentials; the portable flag stays.
+        assert_eq!(agent.profile.model, "local-model");
+        assert!(agent.profile.extra_body.is_empty());
+        assert!(agent.profile.headers.is_empty());
+        assert_eq!(agent.profile.max_cost_usd, None);
+        assert_eq!(agent.profile.max_attempts, 2);
+        assert_eq!(state.permissions.session_summary(), None);
+    }
+
+    #[tokio::test]
+    async fn naming_the_current_profile_on_the_same_server_keeps_flags_overrides_and_approvals() {
+        use super::super::overrides::handle_set_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session("", flags_for_another_server());
+        handle_set_command("temperature=0.2", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        grant_edits(&mut state);
+        handle_profile_command("local", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.model, "flag-model");
+        assert_eq!(agent.profile.completion.temperature, Some(0.2));
+        assert_eq!(agent.profile.max_cost_usd, Some(0.5));
+        assert!(state.permissions.session_summary().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_run_does_not_wipe_the_overrides_when_a_flag_moved_the_endpoint() {
+        use super::super::overrides::handle_set_command;
+        let mut flags = ProfileOverrides::default();
+        flags.set_base_url("http://127.0.0.1:7/v1").unwrap();
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session("", flags);
+        handle_set_command("temperature=0.2", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        state.sync_after_run(&mut agent, &mut store, 0).await;
+        assert!(state.overrides.get("temperature").is_some());
+        assert_eq!(agent.profile.completion.temperature, Some(0.2));
+        assert_eq!(agent.profile.base_url, "http://127.0.0.1:7/v1");
+    }
+
+    /// A project cap, a `bare` profile with no price, and `local` falling back to it.
+    fn capped_session_with_an_unpriced_fallback() -> Session {
+        project_session_with(PROJECT, ProfileOverrides::default(), |config| {
+            config.profiles.insert(
+                "bare".into(),
+                Profile {
+                    base_url: "http://127.0.0.1:10/v1".into(),
+                    model: "bare-model".into(),
+                    ..Profile::default()
+                },
+            );
+            config.profiles.get_mut("local").unwrap().fallback = vec![RoleTarget {
+                profile: Some("bare".into()),
+                model: None,
+            }];
+        })
+    }
+
+    #[tokio::test]
+    async fn a_fallback_the_session_could_not_adopt_is_never_proposed() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = capped_session_with_an_unpriced_fallback();
+        // The router's profiles carry the fallback; the project's cap needs a
+        // price `bare` does not have.
+        let refused = state
+            .router
+            .propose_fallback(&anyhow::anyhow!("HTTP 503"))
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("bare"), "{refused:#}");
+        // And the session follows a run that nonetheless ended there (an agent
+        // that is already on `bare`): state, store and agent agree.
+        let bare = state.config.profiles["bare"].clone();
+        agent.switch_profile(bare.clone()).await.unwrap();
+        state
+            .router
+            .sync_external_profile_switch("bare".into(), bare);
+        state.sync_after_run(&mut agent, &mut store, 0).await;
+        assert_eq!(state.profile_name, "bare");
+        assert_eq!(agent.profile.base_url, "http://127.0.0.1:10/v1");
+        let reopened = Store::open(_home.path()).unwrap();
+        assert_eq!(reopened.resolve(&agent.session).unwrap().profile, "bare");
+    }
+
+    #[test]
+    fn a_reload_that_cannot_be_applied_changes_nothing_and_later_switches_still_work() {
+        let Session {
+            mut state, _home, ..
+        } = project_session("[aliases]\nfast = \"local/x\"", ProfileOverrides::default());
+        // The session's profile is gone from the file.
+        edit_config(_home.path(), |config| {
+            config.profiles.remove("local");
+            config.default_profile = "cloud".into();
+        });
+        let before = state.config.profiles.keys().cloned().collect::<Vec<_>>();
+        assert!(state.reload_config().is_err());
+        assert_eq!(
+            state.config.profiles.keys().cloned().collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(state.stack.name(), "local");
+        // The old config still derives a switch.
+        state.derive_switch("cloud", None, false).unwrap();
+    }
+
+    #[test]
+    fn a_profile_added_with_the_name_of_a_project_alias_does_not_break_the_session() {
+        let Session {
+            state: mut session,
+            _home,
+            ..
+        } = project_session("[aliases]\nfast = \"local/x\"", ProfileOverrides::default());
+        edit_config(_home.path(), |config| {
+            config
+                .add_profile("fast", Profile::default(), false)
+                .unwrap();
+        });
+        session.reload_config().unwrap();
+        assert!(session.config.profiles.contains_key("fast"));
+        session.derive_switch("fast", None, false).unwrap();
+        session.derive_switch("cloud", None, false).unwrap();
+    }
+
+    #[test]
+    fn a_switch_names_the_flags_that_stopped_applying() {
+        let mut flags = ProfileOverrides::default();
+        flags.set_base_url("http://127.0.0.1:7/v1").unwrap();
+        flags.apply_assignments(&["max_attempts=2".into()]).unwrap();
+        let Session { state, _home, .. } = project_session("", flags);
+        let derived = state.derive_switch("cloud", None, false).unwrap();
+        assert_eq!(derived.dropped, ["base_url"]);
+        assert_eq!(
+            dropped_flags_notice("cloud", &derived.dropped).unwrap(),
+            "Flags set for another endpoint no longer apply on 'cloud': base_url"
+        );
+        let reload = state.derive_switch("local", None, true).unwrap();
+        assert!(reload.dropped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_escalation_to_another_profile_routes_utility_calls_to_its_small_target() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        state
+            .config
+            .profiles
+            .get_mut("cloud")
+            .unwrap()
+            .routing
+            .small = Some(RoleTarget {
+            profile: None,
+            model: Some("util-model".into()),
+        });
+        state.router.refresh_profiles(state.config.profiles.clone());
+        let proposal = state.router.propose_escalation(None).unwrap();
+        carry_out(&mut agent, &mut store, &mut state, proposal)
+            .await
+            .unwrap();
+        assert_eq!(state.profile_name, "cloud");
+        assert_eq!(agent.utility_profile().model, "util-model");
+    }
+
+    #[tokio::test]
+    async fn a_projects_pipeline_cap_and_aliases_survive_profile_switches_from_the_gates_bytes() {
+        use super::super::overrides::handle_model_command;
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = project_session(
+            "max_cost_usd = 2.0\n[pipeline]\ntool_calls_per_response = 3\n[aliases]\nfast = \"cloud/small\"",
+            ProfileOverrides::default(),
+        );
+        // The project's text lives only in the stack the gate produced: no
+        // such file exists on disk, so nothing below can re-read it.
+        assert!(!_home.path().join(".builder.toml").exists());
+        assert_eq!(agent.profile.pipeline.tool_calls_per_response, 3);
+
+        for target in ["cloud", "local", "cloud", "local"] {
+            handle_profile_command(target, &mut agent, &mut store, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(state.profile_name, target);
+            assert_eq!(
+                agent.profile.pipeline.tool_calls_per_response, 3,
+                "/profile {target}"
+            );
+            assert_eq!(agent.profile.max_cost_usd, Some(2.0), "/profile {target}");
+        }
+        // `/model <project alias>` resolves through the alias instead of
+        // becoming a model literally named `fast`.
+        handle_model_command("fast", true, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.profile_name, "cloud");
+        assert_eq!(agent.profile.model, "small");
+        assert_eq!(agent.profile.pipeline.tool_calls_per_response, 3);
+        assert_eq!(agent.profile.max_cost_usd, Some(2.0));
+        handle_profile_command("local", &mut agent, &mut store, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.pipeline.tool_calls_per_response, 3);
+    }
+
+    async fn set(session: &mut Session, text: &str) {
+        super::super::overrides::handle_set_command(
+            text,
+            &mut session.agent,
+            &mut session.store,
+            &mut session.state,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_endpoint_override_and_the_others_survive_a_run() {
+        for endpoint in ["base_url=http://127.0.0.1:7/v1", "api=openai-responses"] {
+            let mut session = session_with_reviewer();
+            set(&mut session, "temperature=0.2").await;
+            set(&mut session, endpoint).await;
+            let before = session.agent.profile.clone();
+            let Session {
+                mut agent,
+                mut store,
+                mut state,
+                _home,
+            } = session;
+            state.sync_after_run(&mut agent, &mut store, 0).await;
+            // The agent is where `/set` put it, with every override.
+            assert_eq!(agent.profile.base_url, before.base_url, "{endpoint}");
+            assert_eq!(agent.profile.api, before.api, "{endpoint}");
+            assert_eq!(agent.profile.completion.temperature, Some(0.2));
+            assert_eq!(state.overrides.len(), 2, "{endpoint}");
+            let saved = store
+                .session_overrides(&agent.session, state.stack.base())
+                .unwrap()
+                .0;
+            assert_eq!(saved, state.overrides, "{endpoint}");
+            // ...and the router sees it as the session's own endpoint.
+            assert!(
+                state
+                    .router
+                    .on_active_endpoint(&state.profile_name, &agent.profile)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_reads_the_caps_the_session_sets_with_set() {
+        let mut session = session_with_planner();
+        // Without a cap the planner's model is a fine target.
+        let proposal = session.state.router.propose_plan_mode(true).unwrap();
+        assert!(proposal.transition().is_some());
+        session.state.router.reset_for_new_conversation();
+        // `/set max_cost_usd` needs a price for it, and `planner-model` has none.
+        set(&mut session, "max_cost_usd=2").await;
+        let proposal = session.state.router.propose_plan_mode(true).unwrap();
+        assert!(proposal.transition().is_none());
+        assert!(
+            proposal
+                .notice()
+                .is_some_and(|said| said.contains("planner-model")),
+            "{:?}",
+            proposal.notice()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ended_where_the_session_cannot_follow_puts_the_agent_back() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        // The agent is left on a profile the config does not have.
+        let mut ghost = agent.profile.clone();
+        ghost.base_url = "http://127.0.0.1:9/v1".into();
+        ghost.model = "ghost-model".into();
+        agent.switch_profile(ghost.clone()).await.unwrap();
+        state
+            .router
+            .sync_external_profile_switch("ghost".into(), ghost);
+        state.sync_after_run(&mut agent, &mut store, 0).await;
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(agent.profile.model, "local-model");
+        assert_eq!(agent.profile.base_url, Profile::default().base_url);
+        assert_eq!(state.router.active_profile_name(), "local");
+        let reopened = Store::open(_home.path()).unwrap();
+        assert_eq!(reopened.resolve(&agent.session).unwrap().profile, "local");
+    }
+
+    #[tokio::test]
+    async fn overrides_saved_after_an_adopted_move_name_the_profile_that_runs() {
+        let mut session = session_with_reviewer();
+        let real = session.agent.session.clone();
+        // The record cannot be written when the run ends (reported, and the
+        // session follows the agent anyway).
+        session.agent.session = "no-such-session".into();
+        let cloud = session.state.config.profiles["cloud"].clone();
+        session.agent.switch_profile(cloud.clone()).await.unwrap();
+        session
+            .state
+            .router
+            .sync_external_profile_switch("cloud".into(), cloud);
+        {
+            let Session {
+                agent,
+                store,
+                state,
+                ..
+            } = &mut session;
+            state.sync_after_run(agent, store, 0).await;
+        }
+        assert_eq!(session.state.profile_name, "cloud");
+        session.agent.session = real.clone();
+        set(&mut session, "temperature=0.3").await;
+        let saved = session.store.resolve(&real).unwrap();
+        assert_eq!(saved.profile, "cloud");
+    }
+
+    #[tokio::test]
+    async fn flags_come_back_when_the_session_returns_to_the_endpoint_they_were_typed_for() {
+        let mut session = session_with_reviewer();
+        let mut flags = ProfileOverrides::default();
+        flags
+            .apply_assignments(&["model=flag-model".into(), "max_attempts=2".into()])
+            .unwrap();
+        // As `main` would have started: the flags typed for `local`, applied.
+        let typed = TypedFlags::for_stack(flags, &session.state.stack);
+        session.state.set_typed(typed);
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session;
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", None)
+            .await
+            .unwrap();
+        assert_eq!(agent.profile.model, "cloud-model");
+        assert_eq!(agent.profile.max_attempts, 2);
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "local", None)
+            .await
+            .unwrap();
+        // Only the portable flag followed the session away; both came back.
+        assert_eq!(agent.profile.model, "flag-model");
+        assert_eq!(agent.profile.max_attempts, 2);
+    }
+
+    fn unreadable_ca() -> builder_core::config::TransportOptions {
+        builder_core::config::TransportOptions {
+            ca_cert_path: Some("/no/such/ca.pem".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_cannot_switch_leaves_session_router_store_and_grants_alone() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        state.config.profiles.get_mut("cloud").unwrap().transport = unreadable_ca();
+        grant_edits(&mut state);
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", None)
+            .await
+            .unwrap_err();
+        assert_eq!(agent.profile.model, "local-model");
+        assert_eq!(state.profile_name, "local");
+        assert_eq!(state.router.active_profile_name(), "local");
+        assert!(state.permissions.session_summary().is_some());
+        let reopened = Store::open(_home.path()).unwrap();
+        assert_eq!(reopened.resolve(&agent.session).unwrap().profile, "local");
+    }
+
+    #[tokio::test]
+    async fn utility_calls_that_cannot_be_routed_move_the_agent_back_and_restore_the_record() {
+        let Session {
+            mut agent,
+            mut store,
+            mut state,
+            _home,
+        } = session_with_reviewer();
+        // `cloud` passes every check, but its small-model target cannot build
+        // an endpoint.
+        let broken = Profile {
+            model: "m".into(),
+            transport: unreadable_ca(),
+            ..Profile::default()
+        };
+        state.config.profiles.insert("broken".into(), broken);
+        state
+            .config
+            .profiles
+            .get_mut("cloud")
+            .unwrap()
+            .routing
+            .small = Some(RoleTarget {
+            profile: Some("broken".into()),
+            model: None,
+        });
+        grant_edits(&mut state);
+        state
+            .switch_profile_and_model(&mut agent, &mut store, "cloud", None)
+            .await
+            .unwrap_err();
+        assert_eq!(agent.profile.model, "local-model");
+        assert_eq!(state.profile_name, "local");
+        assert!(state.permissions.session_summary().is_some());
+        let reopened = Store::open(_home.path()).unwrap();
+        assert_eq!(reopened.resolve(&agent.session).unwrap().profile, "local");
     }
 }
