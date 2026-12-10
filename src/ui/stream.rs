@@ -1,7 +1,6 @@
-//! Stateful escape filtering and a bounded coalescing buffer. This is independent
+//! Stateful escape filtering and a coalescing buffer. This is independent
 //! of the terminal, so output integrity can be tested at arbitrary chunk splits.
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use super::ansi::{Ansi, Sgr, Step, pieces};
 #[derive(Default)]
 enum Escape {
     #[default]
@@ -25,6 +24,9 @@ impl Sanitizer {
                     '\u{009b}' => self.state = Escape::Csi,
                     '\u{009d}' => self.state = Escape::Osc,
                     '\n' | '\t' => output.push(c),
+                    // Bidirectional overrides and isolates reorder what follows
+                    // them (a URL printed as `(url)` could read backwards).
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
                     c if !c.is_control() => output.push(c),
                     _ => {}
                 },
@@ -51,14 +53,15 @@ impl Sanitizer {
     }
 }
 
+/// Text waiting to be shown. It is not filtered here: what shows it filters
+/// the text once, so an escape cut between two pushes is still read whole.
 #[derive(Default)]
 pub struct StreamBuffer {
     pending: String,
-    sanitizer: Sanitizer,
 }
 impl StreamBuffer {
     pub fn push(&mut self, text: &str) {
-        self.sanitizer.push(text, &mut self.pending);
+        self.pending.push_str(text);
     }
     pub fn len(&self) -> usize {
         self.pending.len()
@@ -71,7 +74,20 @@ impl StreamBuffer {
     }
     pub fn reset(&mut self) {
         self.pending.clear();
-        self.sanitizer = Sanitizer::default();
+    }
+}
+
+/// Display width in terminal cells, ignoring styling escapes.
+pub fn cells(text: &str) -> usize {
+    let mut ansi = Ansi::default();
+    pieces(text).map(|g| cells_of(&mut ansi, g)).sum()
+}
+
+/// The cells one grapheme takes, none for a part of an escape.
+fn cells_of(ansi: &mut Ansi, grapheme: &str) -> usize {
+    match ansi.feed(grapheme) {
+        Step::Cells(n) => n,
+        Step::Escape | Step::Sgr(_) => 0,
     }
 }
 
@@ -80,6 +96,17 @@ impl StreamBuffer {
 /// split it across display lines. Headless output remains byte-for-byte content.
 pub struct Reflow {
     word: String,
+    /// The width of `word`, kept as it grows: a long token is not measured again
+    /// for every character.
+    word_cells: usize,
+    word_ansi: Ansi,
+    /// Printed instead of the indent at the next line start, for list markers.
+    first_indent: Option<String>,
+    /// The styling in force at the end of the text emitted so far. A line ends
+    /// by closing it and the next begins, after its indent, by opening it
+    /// again, so no line leans on another's escapes and none lends its styles
+    /// to an indent or a gutter.
+    style: Sgr,
     separator: String,
     column: usize,
     line_start: bool,
@@ -90,6 +117,10 @@ impl Default for Reflow {
     fn default() -> Self {
         Self {
             word: String::new(),
+            word_cells: 0,
+            word_ansi: Ansi::default(),
+            first_indent: None,
+            style: Sgr::default(),
             separator: String::new(),
             column: 0,
             line_start: true,
@@ -102,13 +133,16 @@ impl Reflow {
     pub fn push(&mut self, input: &str, width: usize, indent: &str) -> String {
         let width = width.max(1);
         let mut out = String::new();
-        for grapheme in input.graphemes(true) {
+        for grapheme in pieces(input) {
             if matches!(grapheme, "\n" | "\r\n" | "\r") {
                 self.emit_word(&mut out, width, indent);
                 self.separator.clear();
-                out.push('\n');
-                self.column = 0;
-                self.line_start = true;
+                if self.line_start
+                    && let Some(first) = self.first_indent.take()
+                {
+                    out.push_str(first.trim_end());
+                }
+                self.end_line(&mut out);
             } else if grapheme.chars().all(char::is_whitespace) {
                 self.emit_word(&mut out, width, indent);
                 if grapheme == "\t" {
@@ -121,9 +155,10 @@ impl Reflow {
                     self.word_started = Some(std::time::Instant::now());
                 }
                 self.word.push_str(grapheme);
+                self.word_cells += cells_of(&mut self.word_ansi, grapheme);
                 // Bound an endpoint-controlled token even if it never emits a
                 // separator (a URL, minified source, or malformed response).
-                if self.word.width() >= width {
+                if self.word_cells >= width {
                     self.emit_word(&mut out, width, indent);
                 }
             }
@@ -158,38 +193,65 @@ impl Reflow {
         *self = Self::default();
     }
 
+    /// Print `indent` in place of the normal indent on the next line only.
+    pub fn set_first_indent(&mut self, indent: String) {
+        self.first_indent = Some(indent);
+    }
+
     fn emit_word(&mut self, out: &mut String, width: usize, indent: &str) {
         if self.word.is_empty() {
             return;
         }
         self.word_started = None;
-        if !self.line_start && self.column + self.separator.width() + self.word.width() > width {
-            out.push('\n');
-            self.column = 0;
-            self.line_start = true;
+        if !self.line_start && self.column + cells(&self.separator) + self.word_cells > width {
+            self.end_line(out);
             self.separator.clear();
         }
         let separator = std::mem::take(&mut self.separator);
         let word = std::mem::take(&mut self.word);
+        self.word_cells = 0;
+        self.word_ansi = Ansi::default();
         self.emit_text(out, &separator, width, indent);
         self.emit_text(out, &word, width, indent);
     }
 
     fn emit_text(&mut self, out: &mut String, text: &str, width: usize, indent: &str) {
-        for grapheme in text.graphemes(true) {
-            let cells = grapheme.width();
+        let mut escape = Ansi::default();
+        for grapheme in pieces(text) {
+            let step = escape.feed(grapheme);
+            let cells = match step {
+                Step::Cells(n) => n,
+                Step::Escape | Step::Sgr(_) => 0,
+            };
             if self.column + cells > width && self.column > 0 {
-                out.push('\n');
-                self.column = 0;
-                self.line_start = true;
+                self.end_line(out);
             }
             if self.line_start {
-                out.push_str(indent);
+                out.push_str(
+                    &self
+                        .first_indent
+                        .take()
+                        .unwrap_or_else(|| indent.to_owned()),
+                );
+                out.push_str(&self.style.reopen());
                 self.line_start = false;
             }
             out.push_str(grapheme);
             self.column += cells;
+            if let Step::Sgr(params) = step {
+                self.style.apply(params);
+            }
         }
+    }
+
+    /// End the line: close what it left open, which the next line opens again.
+    fn end_line(&mut self, out: &mut String) {
+        if !self.line_start && !self.style.is_plain() {
+            out.push_str("\x1b[0m");
+        }
+        out.push('\n');
+        self.column = 0;
+        self.line_start = true;
     }
 }
 

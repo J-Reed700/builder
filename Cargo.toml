@@ -56,6 +56,7 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 socket2 = { version = "0.6", features = ["all"] }
 tower = { version = "0.5", features = ["util"] }
 url = "2"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
 builder-tools = { path = "crates/builder-tools", features = ["test-support"] }
