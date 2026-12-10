@@ -7,7 +7,6 @@ use builder_core::{
     domain::markers::is_runtime_synthesized,
     domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
     domain::protocol::{Message, Role, ToolCall},
-    store::Store,
 };
 use builder_tools::{Action, Workspace, security::redact};
 use std::collections::HashMap;
@@ -34,7 +33,7 @@ pub(super) struct ShellResolutionEvidence {
 impl MemoryRuntime {
     pub(super) fn evidence(
         &self,
-        store: &Store,
+        store: &dyn MemoryRepository,
         session: &str,
         workspace: &Workspace,
         ids: &[String],
@@ -60,7 +59,7 @@ impl MemoryRuntime {
     /// channels (`read_file`, `user:<seq>` corrections, and resolved `shell` runs).
     pub(super) fn resolve_extraction_evidence(
         &self,
-        store: &Store,
+        store: &dyn MemoryRepository,
         session: &str,
         workspace: &Workspace,
         ids: &[String],
@@ -247,7 +246,7 @@ impl MemoryRuntime {
 
     /// Whether `memory`'s evidence still supports it. See [`EvidenceStatus`].
     pub(super) fn evidence_status(
-        store: &Store,
+        store: &dyn MemoryRepository,
         workspace: &Workspace,
         memory: &Memory,
         hashes: &mut HashMap<String, Option<String>>,
@@ -297,7 +296,7 @@ impl MemoryRuntime {
     }
 
     pub(super) fn fresh(
-        store: &Store,
+        store: &dyn MemoryRepository,
         workspace: &Workspace,
         memory: &Memory,
         hashes: &mut HashMap<String, Option<String>>,

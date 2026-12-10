@@ -15,8 +15,8 @@
 
 use super::{MemoryRuntime, evidence::EvidenceStatus};
 use anyhow::Result;
+use builder_core::domain::memory::Memory;
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::{domain::memory::Memory, store::Store};
 use builder_tools::Workspace;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -76,7 +76,7 @@ impl ConsolidationReport {
 
 /// Deterministic consolidation pass using the default policy at `Utc::now()`.
 pub fn consolidate_memories(
-    store: &mut Store,
+    store: &mut dyn MemoryRepository,
     workspace: &Workspace,
 ) -> Result<ConsolidationReport> {
     consolidate_memories_at(
@@ -100,7 +100,7 @@ pub fn consolidate_memories(
 ///    Verified notes are kept.
 /// 3. Enforces `policy.max_active_notes` well before the 10K store cap.
 pub fn consolidate_memories_at(
-    store: &mut Store,
+    store: &mut dyn MemoryRepository,
     workspace: &Workspace,
     now: DateTime<Utc>,
     policy: &ConsolidationPolicy,
@@ -330,7 +330,7 @@ fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
 /// and so the one to show a person. Pass the same `hashes` across a listing so
 /// each cited file is hashed once.
 pub fn current_confidence(
-    store: &Store,
+    store: &dyn MemoryRepository,
     workspace: &Workspace,
     memory: &Memory,
     hashes: &mut HashMap<String, Option<String>>,
@@ -373,7 +373,11 @@ fn decayed_confidence(memory: &Memory, age_days: i64, half_life_days: f32) -> f3
 /// the merged evidence cites is active, and the survivor's own are: it is the
 /// better or equal note, so it is verified or the duplicate lends nothing. A
 /// store error is returned, stopping the pass.
-fn absorb(store: &Store, survivor: &Memory, duplicate: &Memory) -> Result<Option<Memory>> {
+fn absorb(
+    store: &dyn MemoryRepository,
+    survivor: &Memory,
+    duplicate: &Memory,
+) -> Result<Option<Memory>> {
     let mut merged = survivor.clone();
     let mut changed = false;
     if let Some(other) = duplicate.confidence
@@ -516,6 +520,7 @@ mod tests {
     use super::*;
     use builder_core::domain::memory::MemoryRepository;
     use builder_core::domain::session::SessionRepository;
+    use builder_core::store::Store;
     use builder_core::{
         domain::memory::{Evidence, EvidenceKind, MemoryKind, digest},
         domain::protocol::{Message, Role},

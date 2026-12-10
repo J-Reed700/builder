@@ -4,11 +4,11 @@ use super::{MemoryRuntime, bounded, consolidation::normalized_tokens};
 use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
 use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::Profile,
     domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
     domain::protocol::{Message, Role},
-    store::Store,
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::{Workspace, security::redact};
@@ -34,7 +34,11 @@ impl MemoryRuntime {
     }
     /// Missing embeddings are the durable queue. Only current revisions are indexed;
     /// cancellation leaves the missing vector eligible for a later bounded pass.
-    pub async fn index_pending(&self, store: &mut Store, workspace: &Workspace) -> Result<()> {
+    pub async fn index_pending(
+        &self,
+        store: &mut dyn MemoryRepository,
+        workspace: &Workspace,
+    ) -> Result<()> {
         if !self.embeddings.is_available() {
             return Ok(());
         }
@@ -78,7 +82,7 @@ impl MemoryRuntime {
     pub async fn maintain<P: Provider>(
         &self,
         provider: &P,
-        store: &mut Store,
+        store: &mut (impl MemoryRepository + UsageRepository),
         session: &str,
         workspace: &Workspace,
         profile: &Profile,
@@ -110,7 +114,7 @@ impl MemoryRuntime {
     /// when the idle KV-cache / `llama-gate` guard defers LLM extraction so
     /// local indexing still proceeds safely. Notes are never merged or pruned
     /// here; that happens only when the user asks.
-    pub async fn maintain_index(&self, store: &mut Store, workspace: &Workspace) {
+    pub async fn maintain_index(&self, store: &mut dyn MemoryRepository, workspace: &Workspace) {
         let _ = tokio::time::timeout(
             Duration::from_secs(12),
             self.index_pending(store, workspace),
@@ -121,7 +125,7 @@ impl MemoryRuntime {
     pub async fn extract<P: Provider>(
         &self,
         provider: &P,
-        store: &mut Store,
+        store: &mut (impl MemoryRepository + UsageRepository),
         session: &str,
         workspace: &Workspace,
         _force: bool,
@@ -373,7 +377,7 @@ impl MemoryRuntime {
 }
 
 fn rank_existing_notes_for_batch(
-    store: &Store,
+    store: &dyn MemoryRepository,
     workspace: &Workspace,
     latest_user: Option<&str>,
     evidence: &[Evidence],

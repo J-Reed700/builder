@@ -10,7 +10,7 @@
 use anyhow::Result;
 use builder_core::domain::protocol::Message;
 use builder_core::domain::usage::UsageRepository;
-use builder_core::{config::Profile, domain::protocol::Usage, store::Store};
+use builder_core::{config::Profile, domain::protocol::Usage};
 use builder_provider::{Event, Provider};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -85,7 +85,7 @@ impl<P: Provider> Provider for Metered<'_, P> {
 /// Record what `tally` collected in `session`'s ledger, under the model
 /// `profile` runs.
 pub fn record_usage(
-    store: &mut Store,
+    store: &mut dyn UsageRepository,
     session: &str,
     profile: &Profile,
     tally: Tally,
