@@ -1,10 +1,8 @@
 //! Completion is derived from durable execution facts, never assistant prose.
 use anyhow::Result;
+use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    domain::protocol::Role,
-    store::{Store, ToolOutcome},
-};
+use builder_core::{domain::execution::ToolOutcome, domain::protocol::Role};
 use builder_tools::Workspace;
 use serde::Serialize;
 
@@ -25,7 +23,7 @@ impl Outcome {
 }
 
 pub fn assess(
-    store: &Store,
+    store: &(impl SessionRepository + ResearchRepository),
     session: &str,
     workspace: &Workspace,
     settings: &builder_core::config::PipelineSettings,

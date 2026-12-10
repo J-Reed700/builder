@@ -2,10 +2,11 @@
 use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens, usage};
 use anyhow::{Result, ensure};
 use builder_core::domain::session::SessionRepository;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::{
+    domain::execution::AttemptOutcome,
     domain::markers::MEMORY_SNAPSHOT_HEADER,
     domain::protocol::{Message, Role},
-    store::{AttemptOutcome, Store},
 };
 use builder_provider::Provider;
 use serde::{Deserialize, Serialize};
@@ -108,7 +109,7 @@ impl<P: Provider> Agent<P> {
     /// needed, durable pins are updated from new original user rows only.
     pub(crate) async fn user_memory(
         &self,
-        store: &mut Store,
+        store: &mut (impl SessionRepository + UsageRepository),
         tail_users: &[Message],
         context_tokens: usize,
         emit: &mut dyn FnMut(AgentEvent),

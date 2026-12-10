@@ -1,5 +1,5 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode,
+    Agent, AgentEvent, ApprovalMode, Repositories,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
@@ -10,8 +10,10 @@ use super::{
 use anyhow::{Result, bail, ensure};
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
+    domain::execution::ToolOutcome,
+    domain::execution::ToolRunState,
     domain::protocol::{Role, ToolCall},
-    store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
+    domain::session::TurnFileCheckpointInput,
 };
 use builder_provider::Provider;
 use builder_tools::{
@@ -22,7 +24,7 @@ use builder_tools::{
 impl<P: Provider> Agent<P> {
     pub(super) async fn recover_tools(
         &self,
-        store: &mut Store,
+        store: &mut impl Repositories,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         plan_mode: bool,
@@ -246,7 +248,7 @@ impl<P: Provider> Agent<P> {
     /// the model can adapt instead of the run ending.
     pub(super) fn refuse_call(
         &self,
-        store: &mut Store,
+        store: &mut dyn SessionRepository,
         call: &ToolCall,
         reason: String,
         emit: &mut dyn FnMut(AgentEvent),
@@ -310,7 +312,7 @@ impl<P: Provider> Agent<P> {
     /// whichever way the call arrived (a new response or a resumed batch).
     fn admit<'a>(
         &self,
-        store: &mut Store,
+        store: &mut dyn SessionRepository,
         calls: &[&'a ToolCall],
         plan_mode: bool,
         no_progress_since: usize,
@@ -479,7 +481,7 @@ impl<P: Provider> Agent<P> {
     /// threads; subagents share the model through a bounded number of slots.
     async fn execute_side_effect_free(
         &self,
-        store: &Store,
+        store: &impl Repositories,
         admitted: &[Admitted<'_>],
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Vec<(String, ToolOutcome)> {
@@ -540,7 +542,7 @@ impl<P: Provider> Agent<P> {
     /// session store, after the approval policy allows it.
     async fn execute(
         &self,
-        store: &mut Store,
+        store: &mut impl Repositories,
         entry: &Admitted<'_>,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
@@ -776,7 +778,7 @@ impl<P: Provider> Agent<P> {
     /// `/undo` will not cover, so a failure to record is never silent.
     fn record_checkpoints<'a>(
         &self,
-        store: &mut Store,
+        store: &mut dyn SessionRepository,
         edits: impl Iterator<Item = FileEdit<'a>>,
     ) -> Option<String> {
         let edits: Vec<_> = edits.collect();
@@ -820,7 +822,7 @@ impl<P: Provider> Agent<P> {
     /// Durably record one result, in call order, then report it.
     fn commit(
         &self,
-        store: &mut Store,
+        store: &mut dyn SessionRepository,
         entry: Admitted<'_>,
         result: String,
         outcome: ToolOutcome,
@@ -979,6 +981,7 @@ mod tests {
     use super::*;
     use crate::agent::{ApprovalMode, SYSTEM};
     use builder_core::domain::session::SessionRepository;
+    use builder_core::store::Store;
     use builder_core::{
         config::Profile,
         domain::protocol::{Function, Message},

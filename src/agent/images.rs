@@ -6,7 +6,6 @@ use builder_core::domain::image::ImageRepository;
 use builder_core::{
     domain::image::{MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, RequestBudget},
     domain::protocol::Message,
-    store::Store,
 };
 use std::{
     collections::HashSet,
@@ -70,7 +69,7 @@ impl<P> Agent<P> {
     /// server and model.
     pub(super) fn load_images(
         &self,
-        store: &Store,
+        store: &dyn ImageRepository,
         messages: &mut [Message],
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<()> {

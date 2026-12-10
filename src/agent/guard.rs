@@ -1,8 +1,8 @@
 //! Durable tool-state interpretation and replay/liveness guards.
 
 use builder_core::{
+    domain::execution::ToolOutcome,
     domain::protocol::{Message, Role, ToolCall},
-    store::ToolOutcome,
 };
 use builder_tools::{Action, Risk};
 

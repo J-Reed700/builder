@@ -10,18 +10,18 @@ use super::progress::{
 use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::usage;
 use super::{
-    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, RunOptions,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, RunOptions,
     allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig, ToolChoice},
+    domain::execution::AttemptOutcome,
+    domain::execution::ToolOutcome,
     domain::protocol::{Message, Role, ToolCall},
     domain::research::Phase,
     domain::todo::List as TodoList,
-    store::{AttemptOutcome, Store, ToolOutcome},
 };
 use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use builder_tools::Action;
@@ -202,7 +202,7 @@ struct FocusMeta {
 impl<P: Provider> Agent<P> {
     pub async fn run(
         &self,
-        store: &mut Store,
+        store: &mut impl Repositories,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     ) -> Result<()> {
@@ -215,7 +215,7 @@ impl<P: Provider> Agent<P> {
     /// is the router's: it has one source, which `/plan` changes.
     pub async fn run_with_options(
         &mut self,
-        store: &mut Store,
+        store: &mut impl Repositories,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         options: RunOptions<'_>,
@@ -248,7 +248,7 @@ impl<P: Provider> Agent<P> {
 
     pub(super) async fn run_until(
         &self,
-        store: &mut Store,
+        store: &mut impl Repositories,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         budget_end: BudgetEnd,
@@ -313,7 +313,7 @@ async fn route_round<P: Provider>(
 
 async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
-    store: &mut Store,
+    store: &mut impl Repositories,
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     budget_end: BudgetEnd,
@@ -885,7 +885,7 @@ struct Response<'a> {
 
 fn handle_model_response<P: Provider>(
     agent: &Agent<P>,
-    store: &mut Store,
+    store: &mut impl Repositories,
     response: Response,
     state: &mut LoopState,
     emit: &mut dyn FnMut(AgentEvent),
