@@ -3,7 +3,7 @@
 //! reference from attaching to the append of the message that carries them,
 //! and are stored in the same transaction as that message.
 use super::Store;
-use crate::domain::image::ImageRef;
+use crate::domain::image::{ImageRef, ImageRepository};
 use crate::domain::protocol::Message;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -70,12 +70,18 @@ pub(super) fn store_blobs(tx: &Transaction<'_>, message: &Message) -> Result<()>
 }
 
 impl Store {
-    /// The bytes behind a reference, checked against its length and SHA-256.
-    /// `None` when the blob is missing (expired, or never stored) or does not
-    /// match: the caller sends the image's text marker instead, so one lost
-    /// blob never fails a request. A blob that is sent and was last used over
-    /// a day ago is marked used now.
-    pub fn image_data(&self, image: &ImageRef) -> Result<Option<Vec<u8>>> {
+    /// Whether the blob for `hash` is still stored (its bytes are not read).
+    pub(super) fn image_stored(&self, hash: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM image_blobs WHERE hash=?1)",
+            [hash],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+impl ImageRepository for Store {
+    fn image_data(&self, image: &ImageRef) -> Result<Option<Vec<u8>>> {
         let row: Option<(Vec<u8>, i64)> = self
             .conn
             .query_row(
@@ -102,24 +108,13 @@ impl Store {
         Ok(Some(data))
     }
 
-    /// Whether the blob for `hash` is still stored (its bytes are not read).
-    pub fn image_stored(&self, hash: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM image_blobs WHERE hash=?1)",
-            [hash],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// How many distinct images the store holds.
-    pub fn image_count(&self) -> Result<usize> {
+    fn image_count(&self) -> Result<usize> {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM image_blobs", [], |r| r.get(0))?)
     }
 
-    /// The number of stored images and the bytes they take.
-    pub fn image_usage(&self) -> Result<(usize, u64)> {
+    fn image_usage(&self) -> Result<(usize, u64)> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(length(data)), 0) FROM image_blobs",
             [],
@@ -127,27 +122,22 @@ impl Store {
         )?)
     }
 
-    /// Delete the images not used for `days` days and return how many went;
-    /// 0 days keeps everything. Time since last use is the only rule: no
-    /// message is read. When anything went, the freed pages are given back to
-    /// the file and the WAL is truncated, so the bytes leave both (the
-    /// database also runs with `secure_delete`). Called once per process start
-    /// by the code that knows the user's setting.
-    pub fn expire_images(&self, days: u32) -> Result<usize> {
+    fn expire_images(&self, days: u32) -> Result<usize> {
         if days == 0 {
             return Ok(0);
         }
         self.expire_images_unused_since(now() - i64::from(days) * DAY)
     }
 
-    /// Delete the images last used before the Unix time `cutoff`, then give
-    /// their space back as [`Store::expire_images`] does.
-    pub fn expire_images_unused_since(&self, cutoff: i64) -> Result<usize> {
+    fn expire_images_unused_since(&self, cutoff: i64) -> Result<usize> {
         let gone = self
             .conn
             .execute("DELETE FROM image_blobs WHERE last_used < ?1", [cutoff])?;
         if gone > 0 {
-            // The pragma frees one page per step, so step it to the end.
+            // Give the freed pages back to the file and truncate the WAL, so
+            // the bytes leave both (the database also runs with
+            // `secure_delete`). The pragma frees one page per step, so step it
+            // to the end.
             let mut vacuum = self.conn.prepare("PRAGMA incremental_vacuum")?;
             let mut steps = vacuum.query([])?;
             while steps.next()?.is_some() {}

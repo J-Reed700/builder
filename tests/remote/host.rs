@@ -9,6 +9,7 @@ use builder::{
     agent::ApprovalMode,
     remote::{RemoteControl, RemoteOptions},
 };
+use builder_core::domain::image::ImageRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, Profile},

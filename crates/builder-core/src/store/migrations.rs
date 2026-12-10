@@ -1,5 +1,5 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{images, ledger, memory, schedules, sessions, usage};
+use super::{images, memory, schedules, sessions, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -145,10 +145,10 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch(sessions::CHECKPOINTS_SCHEMA)?;
         }
         if version < 18 {
-            tx.execute_batch(usage::SCHEMA)?;
+            tx.execute_batch(usage::SAMPLES_SCHEMA)?;
         }
         if version < 19 {
-            tx.execute_batch(ledger::SCHEMA)?;
+            tx.execute_batch(usage::LEDGER_SCHEMA)?;
         }
         if version < 20 {
             // The server a session's profile pointed at when it was saved, so a

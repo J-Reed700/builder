@@ -1,11 +1,15 @@
-//! The latest server-counted prompt size of a session for each endpoint and
-//! model, kept so context calibration survives rebuilding an agent, resuming a
-//! session or switching models back and forth.
+//! Usage over SQLite: the latest server-counted prompt size of a session for
+//! each endpoint and model, and the per-model ledger of calls and tokens. The
+//! session's subagents are part of its ledger.
 use super::Store;
+use crate::domain::{
+    protocol::Usage,
+    usage::{ModelUsage, UsageRepository, UsageSample},
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage_samples (
+pub(super) const SAMPLES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage_samples (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     source TEXT NOT NULL,
     conversation INTEGER NOT NULL,
@@ -14,19 +18,20 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage_samples (
     PRIMARY KEY(session_id, source));
 PRAGMA user_version=18;";
 
-/// How the server counted one request, against Builder's estimate of its parts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UsageSample {
-    /// Estimated tokens of the history as sent.
-    pub conversation: usize,
-    /// Estimated tokens of the rest of the request: tool definitions, runtime
-    /// packets and notices.
-    pub overhead: usize,
-    /// The prompt token count that calibration reproduces for
-    /// `conversation + overhead`: the server's report after the caller's
-    /// partial-report and over-report guards and its ratchet.
-    pub accepted: usize,
-}
+pub(super) const LEDGER_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS model_costs (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    model TEXT NOT NULL,
+    calls INTEGER NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    cached_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    PRIMARY KEY(session_id, model));
+PRAGMA user_version=19;";
+
+/// The session whose ledger `?1` belongs to: a subagent's own session answers
+/// with its parent's.
+const LEDGER_SESSION: &str =
+    "COALESCE((SELECT parent_id FROM subagent_sessions WHERE session_id=?1), ?1)";
 
 fn check_source(source: &str) -> Result<()> {
     ensure!(
@@ -36,15 +41,8 @@ fn check_source(source: &str) -> Result<()> {
     Ok(())
 }
 
-impl Store {
-    /// The session's latest sample counted by `source`, an opaque endpoint and
-    /// model identity. Samples of other sources, such as the model before a
-    /// switch, are kept apart and never read here.
-    ///
-    /// `None` also covers a row with a negative value. An `Err` means the row
-    /// could not be read at all (a busy database, a value of the wrong type),
-    /// so the stored sample may be intact.
-    pub fn usage_sample(&self, session: &str, source: &str) -> Result<Option<UsageSample>> {
+impl UsageRepository for Store {
+    fn usage_sample(&self, session: &str, source: &str) -> Result<Option<UsageSample>> {
         check_source(source)?;
         let row: Option<(i64, i64, i64)> = self
             .conn
@@ -66,9 +64,7 @@ impl Store {
         }))
     }
 
-    /// Replace the session's sample counted by `source`, leaving the samples of
-    /// its other sources alone.
-    pub fn save_usage_sample(
+    fn save_usage_sample(
         &mut self,
         session: &str,
         source: &str,
@@ -90,5 +86,47 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    fn record_usage(&mut self, session: &str, model: &str, usage: &Usage) -> Result<()> {
+        let tokens = |count: Option<u64>| {
+            i64::try_from(count.unwrap_or(0)).context("Token count exceeds storage bound")
+        };
+        self.conn.execute(
+            &format!(
+                "INSERT INTO model_costs(session_id,model,calls,prompt_tokens,
+                    cached_tokens,output_tokens)
+                 VALUES({LEDGER_SESSION},?2,1,?3,?4,?5)
+                 ON CONFLICT(session_id,model) DO UPDATE SET calls=calls+1,
+                    prompt_tokens=prompt_tokens+excluded.prompt_tokens,
+                    cached_tokens=cached_tokens+excluded.cached_tokens,
+                    output_tokens=output_tokens+excluded.output_tokens"
+            ),
+            params![
+                session,
+                model,
+                tokens(usage.effective_prompt_tokens())?,
+                tokens(usage.effective_cached_tokens())?,
+                tokens(usage.effective_completion_tokens())?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn session_usage(&self, session: &str) -> Result<Vec<ModelUsage>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT model,calls,prompt_tokens,cached_tokens,output_tokens
+             FROM model_costs WHERE session_id={LEDGER_SESSION} ORDER BY model"
+        ))?;
+        let rows = statement.query_map([session], |r| {
+            Ok(ModelUsage {
+                model: r.get(0)?,
+                calls: r.get(1)?,
+                prompt_tokens: r.get(2)?,
+                cached_tokens: r.get(3)?,
+                output_tokens: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

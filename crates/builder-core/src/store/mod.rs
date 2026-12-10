@@ -5,7 +5,6 @@
 mod code_index;
 mod database;
 mod images;
-mod ledger;
 mod memory;
 mod migrations;
 mod provider;
@@ -25,9 +24,8 @@ use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
 pub use crate::domain::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
 pub use crate::domain::session::{Session, TurnFileCheckpointInput};
-pub use ledger::ModelUsage;
+pub use crate::domain::usage::{ModelUsage, UsageSample};
 pub use schedules::{RequestedSchedule, SchedulerGuard};
-pub use usage::UsageSample;
 
 pub const INTERRUPTED_SIDE_EFFECT_FREE: &str = "ERROR: Interrupted before this result was saved. The call has no side effects; repeat it if the result is still needed.";
 pub struct Store {

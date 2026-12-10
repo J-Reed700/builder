@@ -1,5 +1,7 @@
 use builder_core::domain::image::ImageRef;
+use builder_core::domain::image::ImageRepository;
 use builder_core::domain::session::SessionRepository;
+use builder_core::domain::usage::UsageRepository;
 use builder_core::store::{Store, ToolRunState, UsageSample};
 
 /// The one per-checkout index database in a test home.

@@ -2,6 +2,7 @@
 //! marker once the model's server has refused them.
 use super::{Agent, AgentEvent};
 use anyhow::Result;
+use builder_core::domain::image::ImageRepository;
 use builder_core::{
     domain::image::{MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, RequestBudget},
     domain::protocol::Message,

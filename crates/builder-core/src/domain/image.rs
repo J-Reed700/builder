@@ -483,6 +483,31 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// The stored bytes of pictures, kept once each by content hash. The bytes
+/// are stored with the message that first carries them; the journal holds
+/// only the reference.
+pub trait ImageRepository {
+    /// The bytes behind a reference, checked against its length and SHA-256.
+    /// `None` when the blob is missing (expired, or never stored) or does not
+    /// match: the caller sends the image's text marker instead, so one lost
+    /// blob never fails a request. A blob that is sent and was last used over
+    /// a day ago is marked used now.
+    fn image_data(&self, image: &ImageRef) -> anyhow::Result<Option<Vec<u8>>>;
+    /// How many distinct images the store holds.
+    fn image_count(&self) -> anyhow::Result<usize>;
+    /// The number of stored images and the bytes they take.
+    fn image_usage(&self) -> anyhow::Result<(usize, u64)>;
+    /// Delete the images not used for `days` days and return how many went;
+    /// 0 days keeps everything. Time since last use is the only rule: no
+    /// message is read. When anything went, the freed space is given back so
+    /// the bytes leave the store's files. Called once per process start by the
+    /// code that knows the user's setting.
+    fn expire_images(&self, days: u32) -> anyhow::Result<usize>;
+    /// Delete the images last used before the Unix time `cutoff`, then give
+    /// their space back as [`Self::expire_images`] does.
+    fn expire_images_unused_since(&self, cutoff: i64) -> anyhow::Result<usize>;
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

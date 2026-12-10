@@ -4,6 +4,7 @@ use builder::{
     agent::mcp_bridge::ExtensionStatus,
     presentation, ui,
 };
+use builder_core::domain::image::ImageRepository;
 use builder_core::{
     config::{Gate, Profile, Resolved, Stack, TrustedWorkspace},
     store::Store,

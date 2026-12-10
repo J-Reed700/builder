@@ -1,6 +1,7 @@
 //! `/cost`: what the session has used of each model, from the store's ledger.
 use anyhow::Result;
 use builder::{agent::Agent, ui};
+use builder_core::domain::usage::UsageRepository;
 use builder_core::store::{ModelUsage, Store};
 use builder_provider::Endpoint;
 
