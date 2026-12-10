@@ -217,6 +217,7 @@ dialog input { width: 100%; }
 .count { background: var(--accent); color: var(--accent-ink); border-radius: 9px; padding: 1px 6px; font-size: 11px; }
 .cards { display: grid; gap: 10px; margin: 12px 0; }
 .card { border: 1px solid var(--line); border-radius: 10px; background: #191919; padding: 12px 14px; }
+.card.stale { border-style: dashed; border-color: #6a3340; }
 .card-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .card-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .card-title strong { overflow-wrap: anywhere; font-weight: 550; }

@@ -46,8 +46,10 @@ struct ListQuery {
     query: Option<String>,
 }
 
-/// The wire shape of one note.
-fn describe(entry: &Entry) -> Value {
+/// The wire shape of one note. `stale` marks a search lead whose cited files
+/// changed: the note is real and keeps its stored kind, but its text may no
+/// longer describe the code.
+fn describe(entry: &Entry, stale: bool) -> Value {
     let memory = &entry.memory;
     json!({
         "key": memory.key,
@@ -57,6 +59,7 @@ fn describe(entry: &Entry) -> Value {
         "evidence": entry.evidence_kind().map(ops::evidence_name),
         "confidence": entry.confidence,
         "created_at": memory.created_at,
+        "stale": stale,
     })
 }
 
@@ -137,7 +140,9 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
         let _search = search;
         let mut entries = notes.list(Scope::Project)?;
         let Some(query) = query.filter(|query| !query.trim().is_empty()) else {
-            return Ok(entries);
+            // A plain listing marks stale notes with the check a search uses.
+            let stale = notes.stale_keys(&entries);
+            return Ok((entries, stale));
         };
         let config = Config::load(&options.config_home)?;
         let memory = MemoryRuntime::from_config(&config)?.unwrap_or_else(MemoryRuntime::lexical);
@@ -151,14 +156,27 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
                 Found::Stale { key, .. } => key.as_str(),
             })
             .collect();
+        let stale: Vec<String> = found
+            .notes
+            .iter()
+            .filter_map(|note| match note {
+                Found::Stale { key, .. } => Some(key.clone()),
+                Found::Fresh(_) => None,
+            })
+            .collect();
         entries.retain(|entry| ranked.contains(&entry.memory.key.as_str()));
         entries.sort_by_key(|entry| ranked.iter().position(|key| *key == entry.memory.key));
-        Ok(entries)
+        Ok((entries, stale))
     })
     .await;
     match listed {
-        Ok(entries) => Json(json!({"memories": entries.iter().map(describe).collect::<Vec<_>>()}))
-            .into_response(),
+        Ok((entries, stale)) => {
+            let notes: Vec<Value> = entries
+                .iter()
+                .map(|entry| describe(entry, stale.contains(&entry.memory.key)))
+                .collect();
+            Json(json!({ "memories": notes })).into_response()
+        }
         Err(response) => *response,
     }
 }
@@ -221,6 +239,7 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
 mod tests {
     use super::*;
     use crate::agent::ApprovalMode;
+    use crate::memory::ops::Entry;
     use builder_tools::Action;
 
     /// A folder a client names so its notes can be listed is a view for
@@ -250,5 +269,24 @@ mod tests {
             .unwrap_err();
         assert!(format!("{refused:#}").contains("read-only"), "{refused:#}");
         assert!(!dir.path().join("note.txt").exists());
+    }
+
+    #[test]
+    fn a_stale_lead_keeps_its_stored_kind_and_is_marked() {
+        let memory = serde_json::from_value(json!({
+            "key": "k", "revision": 1, "kind": "preference", "text": "t", "evidence": [],
+            "origin_session": "s", "origin_seq": 1, "created_at": "2026-01-01T00:00:00+00:00"
+        }))
+        .unwrap();
+        let entry = Entry {
+            scope: Scope::Project,
+            memory,
+            confidence: 0.5,
+        };
+        let fresh = describe(&entry, false);
+        let stale = describe(&entry, true);
+        assert_eq!(fresh["stale"], false);
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["kind"], "preference");
     }
 }
