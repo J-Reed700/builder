@@ -15,7 +15,7 @@ use builder_core::{
     store::Store,
 };
 use builder_provider::Endpoint;
-use builder_tools::Workspace;
+use builder_tools::{Workspace, WorkspacePolicy};
 use std::{path::Path, time::Duration};
 
 pub fn now() -> i64 {
@@ -101,13 +101,15 @@ async fn execute(
         profile.supports_chat(),
         "Scheduled profile must support chat"
     );
+    let gate = builder_core::config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
     let workspace = Workspace::open(
         &definition.workspace,
-        &config.trusted_workspaces,
+        &gate,
         config_home,
-        &stack.config().sandbox,
-    )?
-    .with_permissions(&stack.config().permissions);
+        WorkspacePolicy::of(stack.config()),
+    )?;
+    // What an unattended run ignored or could not load, kept in its history.
+    let notices = workspace.notices();
     let system = crate::startup::system_prompt(
         &stack,
         workspace.root(),
@@ -177,13 +179,17 @@ async fn execute(
     Ok((
         status,
         format!(
-            "Task outcome: {outcome:?}. Session {}{}",
+            "Task outcome: {outcome:?}. Session {}{}{}",
             agent.session,
             if matches!(status, RunStatus::Succeeded | RunStatus::Unverified) {
                 ""
             } else {
                 ". Schedule paused; inspect the recorded evidence before resuming."
-            }
+            },
+            notices
+                .iter()
+                .map(|notice| format!(" Notice: {notice}"))
+                .collect::<String>()
         ),
     ))
 }

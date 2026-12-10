@@ -27,7 +27,7 @@ fn call(store: &mut Store, session: &str, id: &str, command: &str, outcome: Tool
 fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let session = store.create("test", "local", dir.path(), "system").unwrap();
     let settings = PipelineSettings::default();
     store
@@ -140,7 +140,7 @@ async fn a_real_timeout_blocks_identical_side_effects_under_a_new_call_id() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let session = store
         .create("timeout", "local", dir.path(), "system")
         .unwrap();
@@ -190,7 +190,7 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("source.txt"), "current").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
     let session = store.create("test", "local", dir.path(), "system").unwrap();
     store
         .append(&session, &Message::text(Role::User, "verify"))

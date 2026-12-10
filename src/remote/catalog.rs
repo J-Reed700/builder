@@ -136,7 +136,7 @@ fn folder_name(options: &RemoteOptions, workspace: &FilePath) -> String {
 pub(super) fn chat_folder(options: &RemoteOptions, folder: Option<&str>) -> Result<PathBuf> {
     let folder = folder.unwrap_or("").trim();
     ensure!(folder.len() <= 4096, "Folder path is too long");
-    let root = Workspace::new(&options.workspace)?;
+    let root = Workspace::read_only(&options.workspace)?;
     let resolved = root.resolve(folder)?;
     ensure!(
         resolved.is_dir(),

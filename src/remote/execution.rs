@@ -484,16 +484,21 @@ async fn drive(
         profile,
         workspace: Workspace::open(
             &workspace,
-            &config.trusted_workspaces,
+            &builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?,
             &shared.options.config_home,
-            &config.sandbox,
-        )?
-        .with_permissions(&config.permissions),
+            builder_tools::WorkspacePolicy::of(&config),
+        )?,
         session: session.clone(),
         approval,
         utility: None,
     };
     agent.route_utility_to(small)?;
+    // What this run ignored or could not load shows in its status.
+    run.snapshot
+        .lock()
+        .unwrap()
+        .notices
+        .extend(agent.workspace.notices());
     let mut router = crate::agent::MacroPhaseRouter::new(
         profile_name,
         agent.profile.clone(),

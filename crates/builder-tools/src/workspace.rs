@@ -7,7 +7,7 @@ use crate::{
     text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::config::{PermissionsConfig, SandboxConfig, TrustState, TrustedWorkspace, trust};
+use builder_core::config::{Config, Gate, PermissionsConfig, SandboxConfig};
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -66,61 +66,136 @@ pub struct Workspace {
     sandbox: SandboxPolicy,
     bg_shells: Arc<BgShellManager>,
     hooks: HookRunner,
-    trust: TrustState,
+    /// The notice for gated files an untrusted workspace has, from the gate.
+    trust_notice: Option<String>,
+    trusted: bool,
     permissions: PermissionRules,
+    /// A view that only reads: [`Self::execute`] refuses every action that is
+    /// not a read, shell commands included. See [`Self::read_only`].
+    read_only: bool,
     /// Builder's user configuration directory, as resolved by the caller (see
     /// [`builder_core::config::location::directory`]). File tools refuse it
     /// and the sandbox hides it.
     config_dir: PathBuf,
 }
 
+/// What every tool call in a workspace is held to besides the workspace's own
+/// files: the `[permissions]` deny and ask lists and the `[sandbox]` in effect.
+/// [`Workspace::open`] requires one, so a caller cannot open a workspace that
+/// enforces nothing by forgetting a builder call. Take it from the resolved
+/// stack's config ([`Self::of`]), so a trusted project's tightenings are in it.
+#[derive(Debug, Clone)]
+pub struct WorkspacePolicy {
+    pub permissions: PermissionsConfig,
+    pub sandbox: SandboxConfig,
+}
+
+impl WorkspacePolicy {
+    /// No deny or ask rules, the sandbox off unless `BUILDER_SANDBOX` turns it
+    /// on. Only for a view that cannot execute ([`Workspace::read_only`]) and
+    /// for a child that overwrites it with its parent's.
+    fn none() -> Self {
+        Self {
+            permissions: PermissionsConfig::default(),
+            sandbox: SandboxConfig::default(),
+        }
+    }
+
+    /// A policy that enforces nothing, for tests. It exists only under the
+    /// `test-support` feature (and in this crate's own tests), so no
+    /// production code can run tool calls without the stack's policy.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unenforced() -> Self {
+        Self::none()
+    }
+
+    /// The policy `config` sets.
+    pub fn of(config: &Config) -> Self {
+        Self {
+            permissions: config.permissions.clone(),
+            sandbox: config.sandbox.clone(),
+        }
+    }
+}
+
 impl Workspace {
-    /// Open an untrusted workspace against the default user configuration
-    /// directory: only user-global hooks apply, and the workspace's own
-    /// `.builder/hooks.toml` is ignored. A caller that was given `--home` has
-    /// a resolved directory and must use [`Self::open`] instead.
-    pub fn new(root: &Path) -> Result<Self> {
-        Self::open(
+    /// A view of `root` that can only read: [`Self::execute`] refuses every
+    /// mutating action and every shell command, so nothing that holds one can
+    /// change the workspace or run a command through it. It honors none of the
+    /// workspace's own `.builder` configuration and loads the user's own hooks
+    /// from the default configuration directory. For what only reads and
+    /// indexes (the memory commands and worker, folder resolution); anything
+    /// that runs tool calls opens with [`Self::open`] and the stack's policy.
+    pub fn read_only(root: &Path) -> Result<Self> {
+        let mut view = Self::build(
             root,
-            &[],
+            &Gate::unread(root)?,
             &builder_core::config::location::directory(None)?,
-            &SandboxConfig::default(),
+            WorkspacePolicy::none(),
+        )?;
+        view.read_only = true;
+        Ok(view)
+    }
+
+    /// A workspace that enforces nothing, honoring none of its own `.builder`
+    /// configuration, for tests. Only available under the `test-support`
+    /// feature, so a production caller has to choose [`Self::read_only`] or
+    /// [`Self::open`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unenforced(root: &Path) -> Result<Self> {
+        Self::build(
+            root,
+            &Gate::unread(root)?,
+            &builder_core::config::location::directory(None)?,
+            WorkspacePolicy::none(),
         )
     }
 
-    /// Open a workspace, honoring its `.builder/hooks.toml` only when
-    /// [`trust::trust_state`] finds its canonical root trusted by
-    /// `trusted_workspaces` (the user config's list). `config_dir` is Builder's user
+    /// Open a workspace. `gate` holds the workspace's gated files as read once
+    /// at the start (see [`Gate`]); the workspace's hooks and MCP
+    /// servers are honored only when it found the workspace trusted. `config_dir` is Builder's user
     /// configuration directory as resolved once by the application: user
     /// hooks load from it, file tools refuse to touch it, and the sandbox
-    /// hides it. `sandbox` is the `[sandbox]` config in effect; the
-    /// `BUILDER_SANDBOX*` variables still win over it.
+    /// hides it. `policy` is the `[permissions]` and `[sandbox]` config in
+    /// effect; the `BUILDER_SANDBOX*` variables still win over the sandbox.
     pub fn open(
         root: &Path,
-        trusted_workspaces: &[TrustedWorkspace],
+        gate: &Gate,
         config_dir: &Path,
-        sandbox: &SandboxConfig,
+        policy: WorkspacePolicy,
     ) -> Result<Self> {
+        Self::build(root, gate, config_dir, policy)
+    }
+
+    fn build(root: &Path, gate: &Gate, config_dir: &Path, policy: WorkspacePolicy) -> Result<Self> {
         let root = root.canonicalize().context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
+        ensure!(
+            gate.root() == root,
+            "The trust gate was read for {}, not for {}",
+            gate.root().display(),
+            root.display()
+        );
         let config_dir = config_dir
             .canonicalize()
             .unwrap_or_else(|_| config_dir.to_owned());
-        let trust = trust::trust_state(&root, trusted_workspaces);
-        let hooks = HookRunner::load_for_workspace(&root, trust.is_trusted(), &config_dir);
+        let hooks = HookRunner::load_for_workspace(&root, gate.is_trusted(), &config_dir);
+        let case_insensitive = filesystem_ignores_case(&root);
         Ok(Self {
-            root,
             observed: Arc::new(Mutex::new(HashMap::new())),
             recent_mutations: Arc::new(Mutex::new(Vec::new())),
             protected_backups: Arc::new(Mutex::new(HashSet::new())),
             backup_policy: BackupRetentionPolicy::default(),
-            sandbox: SandboxPolicy::from_config_and_env(sandbox)
+            sandbox: SandboxPolicy::from_config_and_env(&policy.sandbox)
                 .with_config_dir(config_dir.clone()),
             bg_shells: Arc::new(BgShellManager::new()),
             hooks,
-            trust,
-            permissions: PermissionRules::default(),
+            trust_notice: gate.notice(),
+            trusted: gate.is_trusted(),
+            permissions: PermissionRules::new(&policy.permissions, case_insensitive),
+            read_only: false,
             config_dir,
+            root,
         })
     }
 
@@ -130,12 +205,17 @@ impl Workspace {
     /// and its own `.builder` configuration is never honored, so only what
     /// this workspace already enforces applies.
     pub fn child_at(&self, root: &Path) -> Result<Self> {
-        Ok(
-            Self::open(root, &[], &self.config_dir, &SandboxConfig::default())?
-                .with_hooks(self.hooks.clone())
-                .with_permission_rules(self.permissions.clone())
-                .with_sandbox(self.sandbox.clone()),
-        )
+        let mut child = Self::build(
+            root,
+            &Gate::unread(root)?,
+            &self.config_dir,
+            WorkspacePolicy::none(),
+        )?
+        .with_hooks(self.hooks.clone())
+        .with_permission_rules(self.permissions.clone())
+        .with_sandbox(self.sandbox.clone());
+        child.read_only = self.read_only;
+        Ok(child)
     }
 
     /// Builder's user configuration directory.
@@ -146,15 +226,15 @@ impl Workspace {
     /// Whether this workspace's executable `.builder` configuration (hooks and
     /// MCP servers) may be honored.
     pub fn config_trusted(&self) -> bool {
-        self.trust.is_trusted()
+        self.trusted
     }
 
     /// Startup notices for the user: ignored untrusted configuration, and a
     /// hooks file that failed to load (which blocks every tool call).
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
-        if let Some(notice) = trust::untrusted_notice(&self.root, self.trust) {
-            notices.push(notice);
+        if let Some(notice) = &self.trust_notice {
+            notices.push(notice.clone());
         }
         if let Some(error) = self.hooks.load_error() {
             notices.push(format!(
@@ -372,14 +452,6 @@ impl Workspace {
 
     pub fn hooks(&self) -> &HookRunner {
         &self.hooks
-    }
-
-    /// Enforce the `[permissions]` deny and ask lists in `config`. Whether
-    /// program names compare without regard to case is asked of this
-    /// workspace's filesystem.
-    pub fn with_permissions(self, config: &PermissionsConfig) -> Self {
-        let case_insensitive = filesystem_ignores_case(&self.root);
-        self.with_permission_rules(PermissionRules::new(config, case_insensitive))
     }
 
     /// Enforce rules that were already built, as for a workspace that runs
@@ -1027,6 +1099,12 @@ impl Workspace {
     /// Run an action that already passed [`Self::gate`], appending
     /// `PostToolUse` hook feedback to its output.
     pub async fn execute_gated(&self, action: &Action) -> Result<String> {
+        if self.read_only && action.risk() != crate::Risk::Read {
+            bail!(
+                "This workspace view is read-only; {} was not run",
+                action.tool_name()
+            );
+        }
         let result = self.execute_inner(action).await.map_err(redact_error);
         if self.hooks.is_empty() {
             return result;
@@ -1386,7 +1464,10 @@ mod tests {
         for i in 0..total {
             std::fs::write(temp.path().join(format!("f{i:05}.txt")), "").unwrap();
         }
-        let files = Workspace::new(temp.path()).unwrap().files(None).unwrap();
+        let files = Workspace::unenforced(temp.path())
+            .unwrap()
+            .files(None)
+            .unwrap();
         let expected: Vec<PathBuf> = (0..MAX_WALKED_FILES)
             .map(|i| PathBuf::from(format!("f{i:05}.txt")))
             .collect();

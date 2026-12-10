@@ -103,7 +103,7 @@ fn fixture(profile: Profile, provider: Priced) -> Fixture {
         provider,
         memory: None,
         profile,
-        workspace: Workspace::new(dir.path()).unwrap(),
+        workspace: Workspace::unenforced(dir.path()).unwrap(),
         session,
         approval: ApprovalMode::Trust,
         max_rounds: None,

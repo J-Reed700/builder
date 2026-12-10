@@ -66,7 +66,7 @@ impl Fixture {
             .create(
                 "nudge",
                 "test",
-                Workspace::new(root.path()).unwrap().root(),
+                Workspace::unenforced(root.path()).unwrap().root(),
                 SYSTEM,
             )
             .unwrap();
@@ -146,7 +146,7 @@ impl Fixture {
             },
             memory: None,
             profile: Profile::default(),
-            workspace: Workspace::new(self.root.path()).unwrap(),
+            workspace: Workspace::unenforced(self.root.path()).unwrap(),
             session: self.session.clone(),
             approval,
             // Above the final-rounds budget notice, which varies per round.
@@ -435,7 +435,7 @@ async fn a_run_has_no_round_budget_unless_one_is_requested() {
             auto_compact: false,
             ..Profile::default()
         },
-        workspace: Workspace::new(f.root.path()).unwrap(),
+        workspace: Workspace::unenforced(f.root.path()).unwrap(),
         session: f.session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: None,

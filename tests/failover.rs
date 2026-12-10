@@ -143,7 +143,7 @@ fn fixture(fallback: Vec<RoleTarget>, steps: Vec<Step>) -> Fixture {
         provider: Script::new(steps),
         memory: None,
         profile: primary.clone(),
-        workspace: Workspace::new(dir.path()).unwrap(),
+        workspace: Workspace::unenforced(dir.path()).unwrap(),
         session,
         approval: ApprovalMode::Trust,
         max_rounds: None,

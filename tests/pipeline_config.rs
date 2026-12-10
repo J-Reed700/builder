@@ -220,7 +220,7 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("contract.json"), "{}").unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let session = store
             .create("pending", "test", workspace.root(), SYSTEM)
             .unwrap();
@@ -282,7 +282,7 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("plan", "test", workspace.root(), SYSTEM)
         .unwrap();
@@ -376,7 +376,7 @@ async fn every_feature_toggle_rejects_its_operations_before_work_starts() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("toggles", "test", workspace.root(), SYSTEM)
         .unwrap();
@@ -532,7 +532,7 @@ async fn configured_snapshot_history_and_analysis_bounds_are_enforced() {
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     std::fs::write(root.path().join("caller.rs"), "fn main() {}\n").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("limits", "test", workspace.root(), SYSTEM)
         .unwrap();
@@ -728,7 +728,7 @@ async fn analysis_and_command_budgets_reach_the_real_executors() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = Workspace::new(root.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
     let session = store
         .create("budgets", "test", workspace.root(), SYSTEM)
         .unwrap();

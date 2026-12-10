@@ -286,7 +286,7 @@ mod tests {
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
         let temp = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(temp.path()).unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
         (temp, workspace)
     }
 

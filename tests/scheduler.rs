@@ -455,3 +455,74 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
     assert_scheduler_idle(&store).await;
     server.abort();
 }
+
+#[tokio::test]
+async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
+    // `Access::Trust` asks nothing, so only the project's deny rule can stop
+    // `touch`; the runner must open its workspace from the stack that carries
+    // the project, not from the user's config alone.
+    let run = |project: Option<&'static str>| async move {
+        let call = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"t","type":"function","function":{"name":"shell","arguments":"{\"command\":\"touch marker\",\"timeout_secs\":5}"}}]},"finish_reason":"tool_calls"}]});
+        let done = json!({"choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]});
+        let (home, _, server) = fixture(vec![call, done]).await;
+        if let Some(project) = project {
+            std::fs::write(home.path().join(".builder.toml"), project).unwrap();
+            let mut config = Config::load(home.path()).unwrap();
+            config
+                .trusted_workspaces
+                .push(builder_core::config::TrustedWorkspace::Path(
+                    home.path().canonicalize().unwrap(),
+                ));
+            config.save(home.path()).unwrap();
+        }
+        let mut store = Store::open(home.path()).unwrap();
+        let mut definition = definition(home.path());
+        definition.access = Access::Trust;
+        let schedule = store
+            .schedule_create(&definition, builder::scheduler::now())
+            .unwrap();
+        store
+            .schedule_enqueue(&schedule.id, builder::scheduler::now())
+            .unwrap();
+        serve_once(home.path()).await.unwrap();
+        server.abort();
+        home.path().join("marker").exists()
+    };
+    assert!(
+        run(None).await,
+        "without the project's rule the command runs"
+    );
+    assert!(
+        !run(Some("[permissions]\ndeny_shell_prefixes = [\"touch\"]\n")).await,
+        "the trusted project's deny rule must refuse it"
+    );
+}
+
+#[tokio::test]
+async fn a_scheduled_run_records_what_it_ignored_in_an_untrusted_workspace() {
+    let done = json!({"choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]});
+    let (home, _, server) = fixture(vec![done]).await;
+    // Never trusted, so the project's file is ignored; the run must say so.
+    std::fs::write(
+        home.path().join(".builder.toml"),
+        "[permissions]\ndeny_shell_prefixes = [\"touch\"]\n",
+    )
+    .unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let schedule = store
+        .schedule_create(&definition(home.path()), builder::scheduler::now())
+        .unwrap();
+    store
+        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .unwrap();
+    serve_once(home.path()).await.unwrap();
+    server.abort();
+    let detail = store.schedule_runs(&schedule.id, 10).unwrap()[0]
+        .detail
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        detail.contains("Notice:") && detail.contains("untrusted workspace"),
+        "{detail}"
+    );
+}

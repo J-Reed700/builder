@@ -1255,7 +1255,7 @@ mod worktree_child_tests {
             extensions: None,
             max_rounds: None,
             profile: Profile::default(),
-            workspace: builder_tools::Workspace::new(repo.path())
+            workspace: builder_tools::Workspace::unenforced(repo.path())
                 .unwrap()
                 .with_sandbox(sandbox),
             session: String::new(),

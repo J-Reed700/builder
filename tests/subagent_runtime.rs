@@ -181,7 +181,7 @@ impl Fixture {
             .create(
                 "parent",
                 "test",
-                Workspace::new(root.path()).unwrap().root(),
+                Workspace::unenforced(root.path()).unwrap().root(),
                 SYSTEM,
             )
             .unwrap();
@@ -205,7 +205,7 @@ impl Fixture {
             provider,
             memory: None,
             profile,
-            workspace: Workspace::new(self.root.path()).unwrap(),
+            workspace: Workspace::unenforced(self.root.path()).unwrap(),
             session: self.session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(6),

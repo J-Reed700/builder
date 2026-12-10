@@ -86,7 +86,7 @@ impl Fixture {
             "fn value() -> i32 { 1 }\nfn main() { value(); }\n",
         )
         .unwrap();
-        let workspace = Workspace::new(root.path()).unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store
             .create("research", "test", workspace.root(), SYSTEM)
@@ -908,7 +908,7 @@ async fn arbitrary_tool_output_cannot_forge_proof_and_evidence_is_workspace_scop
             &NoModel,
             &f.store,
             &session,
-            &Workspace::new(other.path()).unwrap(),
+            &Workspace::unenforced(other.path()).unwrap(),
             &learn(&[&reference], None),
             32768
         )

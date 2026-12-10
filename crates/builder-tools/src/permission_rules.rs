@@ -3,8 +3,10 @@
 //! This is the match, not the decision: the order in which these rules, hooks,
 //! plan mode, grants and the approval mode combine is made where a tool call is
 //! executed. The rules live in the [`crate::Workspace`], which every agent
-//! (and every subagent's workspace) already carries, so a caller that opens a
-//! workspace cannot forget them.
+//! (and every subagent's workspace) already carries. `Workspace::open` takes
+//! them as a required [`crate::WorkspacePolicy`], and a subagent's workspace
+//! inherits its parent's, so an application cannot open a workspace and forget
+//! them. A bare `Workspace::unenforced` enforces none and is for tools and tests.
 //!
 //! A shell command is matched by what it would run, as
 //! [`command_words::resolve`] reads it, not by how it is spelled. A command the

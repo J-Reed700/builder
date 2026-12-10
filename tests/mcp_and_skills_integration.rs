@@ -372,7 +372,7 @@ for line in sys.stdin:
         memory: None,
         extensions: None,
         profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
+        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
         session: ro_session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(4),
@@ -466,7 +466,7 @@ for line in sys.stdin:
         memory: None,
         extensions: None,
         profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
+        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
         session: plan_session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
@@ -526,7 +526,7 @@ for line in sys.stdin:
         memory: None,
         extensions: None,
         profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
+        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
         session: ask_session.clone(),
         approval: ApprovalMode::Ask,
         max_rounds: Some(4),
@@ -571,7 +571,7 @@ for line in sys.stdin:
         memory: None,
         extensions: None,
         profile: Profile::default(),
-        workspace: Workspace::new(ws_dir.path()).unwrap(),
+        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
         session: trust_session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
@@ -713,11 +713,15 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         profile: Profile::default(),
         workspace: Workspace::open(
             ws_dir.path(),
-            &[builder_core::config::TrustedWorkspace::Path(
-                ws_dir.path().to_owned(),
-            )],
+            &builder_core::config::Gate::read(
+                ws_dir.path(),
+                &[builder_core::config::TrustedWorkspace::Path(
+                    ws_dir.path().to_owned(),
+                )],
+            )
+            .unwrap(),
             &home.path().join("config"),
-            &Default::default(),
+            builder_tools::WorkspacePolicy::unenforced(),
         )
         .unwrap(),
         session: session.clone(),
@@ -824,11 +828,15 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
         profile: Profile::default(),
         workspace: Workspace::open(
             ws_dir.path(),
-            &[builder_core::config::TrustedWorkspace::Path(
-                ws_dir.path().to_owned(),
-            )],
+            &builder_core::config::Gate::read(
+                ws_dir.path(),
+                &[builder_core::config::TrustedWorkspace::Path(
+                    ws_dir.path().to_owned(),
+                )],
+            )
+            .unwrap(),
             &home.path().join("config"),
-            &Default::default(),
+            builder_tools::WorkspacePolicy::unenforced(),
         )
         .unwrap(),
         session: session.clone(),

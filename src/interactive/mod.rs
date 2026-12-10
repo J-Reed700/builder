@@ -673,7 +673,7 @@ mod tests {
             provider: Endpoint::new(effective.clone()).unwrap(),
             memory: None,
             profile: effective,
-            workspace: builder_tools::Workspace::new(workspace.path()).unwrap(),
+            workspace: builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
             session,
             approval: ApprovalMode::ReadOnly,
             max_rounds: None,

@@ -887,7 +887,7 @@ mod tests {
             memory: None,
             extensions: None,
             profile: Profile::default(),
-            workspace: builder_tools::Workspace::new(home.path()).unwrap(),
+            workspace: builder_tools::Workspace::unenforced(home.path()).unwrap(),
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: None,

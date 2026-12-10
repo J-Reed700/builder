@@ -7,12 +7,12 @@
 
 use builder::agent::{Agent, ApprovalMode, SYSTEM};
 use builder_core::{
-    config::{PermissionsConfig, Profile},
+    config::{Gate, PermissionsConfig, Profile},
     protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
 use builder_provider::{Event, Provider};
-use builder_tools::{Action, HookRunner, Workspace};
+use builder_tools::{Action, HookRunner, Workspace, WorkspacePolicy};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Mutex};
 
@@ -75,9 +75,16 @@ async fn run(
     let session = store
         .create("permissions", "t", work.path(), SYSTEM)
         .unwrap();
-    let mut workspace = Workspace::new(work.path())
-        .unwrap()
-        .with_permissions(&rules);
+    let mut workspace = Workspace::open(
+        work.path(),
+        &Gate::unread(work.path()).unwrap(),
+        &home.path().join("config"),
+        WorkspacePolicy {
+            permissions: rules,
+            ..WorkspacePolicy::unenforced()
+        },
+    )
+    .unwrap();
     if let Some(hooks) = hooks {
         workspace = workspace.with_hooks(hooks);
     }

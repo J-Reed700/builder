@@ -1158,7 +1158,7 @@ mod tests {
     }
 
     fn parent_workspace(repo: &Path) -> builder_tools::Workspace {
-        builder_tools::Workspace::new(repo).unwrap()
+        builder_tools::Workspace::unenforced(repo).unwrap()
     }
 
     /// Apply, collecting the undo records in the order they were handed over.

@@ -14,7 +14,6 @@ use crate::agent::ApprovalMode;
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
 use builder_core::config::{Config, ProfileOverrides};
-use builder_tools::Workspace;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -158,7 +157,11 @@ pub struct RemoteControl {
 }
 impl RemoteControl {
     pub fn new(mut options: RemoteOptions) -> Result<Self> {
-        options.workspace = Workspace::new(&options.workspace)?.root().to_owned();
+        options.workspace = options
+            .workspace
+            .canonicalize()
+            .context("Workspace does not exist")?;
+        ensure!(options.workspace.is_dir(), "Workspace must be a directory");
         ensure!(
             options.origin.starts_with("http://") || options.origin.starts_with("https://"),
             "Origin must start with http:// or https://"
