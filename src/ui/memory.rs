@@ -13,7 +13,7 @@ use crate::memory::{
     ops::{self, Entry, Found, Scope, SearchResult},
 };
 use builder_core::config::{EmbeddingBackend, MemorySettings};
-use builder_core::memory::Memory;
+use builder_core::memory::{Memory, TaskState};
 
 /// How the settings read to a person.
 pub fn backend_label(settings: &MemorySettings) -> &'static str {
@@ -73,7 +73,14 @@ pub fn disabled(width: usize) -> String {
 pub fn status(settings: &MemorySettings, project: usize, user: usize, width: usize) -> String {
     let mut rows = vec![
         panel::section("Runtime"),
-        panel::field("State", if settings.enabled { "enabled" } else { "disabled" }),
+        panel::field(
+            "State",
+            if settings.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        ),
         panel::field("Backend", backend_label(settings)),
         panel::section("Records"),
         panel::field("Project notes", panel::count(project)),
@@ -156,6 +163,50 @@ pub fn get(entry: &Entry, width: usize) -> String {
     )
 }
 
+pub fn missing(scope: Scope, key: &str, width: usize) -> String {
+    let rows = [panel::note(format!(
+        "No active memory '{key}' in {} scope.",
+        scope.label()
+    ))];
+    panel::render("Memory", scope.label(), &rows, width)
+}
+
+pub fn task(task: Option<&TaskState>, width: usize) -> String {
+    let rows = match task {
+        None => vec![panel::note("No saved task state for this session.")],
+        Some(task) => {
+            let mut rows = vec![panel::field("Next action", &task.next_action)];
+            rows.extend(task.questions.iter().map(|q| panel::field("Question", q)));
+            rows.push(panel::field("Source seq", format!("#{}", task.source_seq)));
+            rows
+        }
+    };
+    panel::render("Task State", "", &rows, width)
+}
+
+pub fn refreshed(session: &str, extracted: bool, records: usize, width: usize) -> String {
+    let rows = [
+        panel::field("Session", session),
+        panel::field(
+            "Extracted",
+            if extracted {
+                "new findings"
+            } else {
+                "nothing new"
+            },
+        ),
+        panel::field("Project notes", panel::count(records)),
+    ];
+    panel::render("Memory Refreshed", "", &rows, width)
+}
+
+pub fn indexed(width: usize) -> String {
+    let rows = [panel::note(
+        "Indexed up to two missing vectors; repeat to drain the queue.",
+    )];
+    panel::render("Memory Indexed", "", &rows, width)
+}
+
 pub fn search(query: &str, result: &SearchResult, width: usize) -> String {
     let mut rows: Vec<Row> = result
         .notes
@@ -165,10 +216,9 @@ pub fn search(query: &str, result: &SearchResult, width: usize) -> String {
                 &memory.key,
                 format!("{} · fresh · {}", tags(memory), memory.text),
             ),
-            Found::Stale { key, paths, .. } => panel::field(
-                key,
-                format!("stale lead · re-read {}", paths.join(", ")),
-            ),
+            Found::Stale { key, paths, .. } => {
+                panel::field(key, format!("stale lead · re-read {}", paths.join(", ")))
+            }
         })
         .collect();
     if rows.is_empty() {
@@ -302,9 +352,15 @@ mod tests {
     #[test]
     fn enabled_and_disabled_panels_state_the_new_setting() {
         let on = plain(&enabled(&MemorySettings::default(), 80));
-        assert!(on.contains("Memory Enabled") && on.contains("Restart running"), "{on}");
+        assert!(
+            on.contains("Memory Enabled") && on.contains("Restart running"),
+            "{on}"
+        );
         let off = plain(&disabled(80));
-        assert!(off.contains("Memory Disabled") && off.contains("retained"), "{off}");
+        assert!(
+            off.contains("Memory Disabled") && off.contains("retained"),
+            "{off}"
+        );
     }
 
     #[test]
@@ -312,16 +368,25 @@ mod tests {
         let text = plain(&list(Scope::Project, &[entry("rates", "returns 0.5")], 80));
         assert!(text.contains("finding · pinned · command"), "{text}");
         assert!(text.contains("90% · rev #2"), "{text}");
-        assert!(text.contains("1 notes") || text.contains("1 note"), "{text}");
+        assert!(
+            text.contains("1 notes") || text.contains("1 note"),
+            "{text}"
+        );
         let empty = plain(&list(Scope::User, &[], 80));
-        assert!(empty.contains("No active memories stored in @user scope"), "{empty}");
+        assert!(
+            empty.contains("No active memories stored in @user scope"),
+            "{empty}"
+        );
     }
 
     #[test]
     fn get_panel_shows_metadata() {
         let text = plain(&get(&entry("rates", "returns 0.5"), 80));
         assert!(text.contains("Memory") && text.contains("rev #2"), "{text}");
-        assert!(text.contains("a1b2c3d4") && !text.contains("a1b2c3d4e5"), "{text}");
+        assert!(
+            text.contains("a1b2c3d4") && !text.contains("a1b2c3d4e5"),
+            "{text}"
+        );
         assert!(text.contains("src/a.rs"), "{text}");
         assert!(text.contains("90%"), "{text}");
     }
@@ -353,12 +418,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_task_refreshed_and_indexed_panels_report_plainly() {
+        let none = plain(&missing(Scope::Project, "nope", 80));
+        assert!(
+            none.contains("No active memory 'nope' in project scope"),
+            "{none}"
+        );
+        let state = TaskState {
+            next_action: "run the tests".into(),
+            questions: vec!["which crate?".into()],
+            source_seq: 7,
+        };
+        let shown = plain(&task(Some(&state), 80));
+        assert!(
+            shown.contains("run the tests") && shown.contains("which crate?"),
+            "{shown}"
+        );
+        assert!(plain(&task(None, 80)).contains("No saved task state"));
+        let refreshed = plain(&refreshed("abc123", true, 9, 80));
+        assert!(
+            refreshed.contains("Memory Refreshed") && refreshed.contains("Extracted"),
+            "{refreshed}"
+        );
+        assert!(plain(&indexed(80)).contains("Memory Indexed"));
+    }
+
+    #[test]
     fn remember_forget_pin_and_consolidate_panels_confirm_the_action() {
         let m = memory("rates", "returns 0.5");
         let saved = plain(&remembered(&m, 80));
-        assert!(saved.contains("Preference Saved") && saved.contains("#2"), "{saved}");
+        assert!(
+            saved.contains("Preference Saved") && saved.contains("#2"),
+            "{saved}"
+        );
         let gone = plain(&forgotten(Scope::User, &m, 80));
-        assert!(gone.contains("Memory Forgotten") && gone.contains("@user"), "{gone}");
+        assert!(
+            gone.contains("Memory Forgotten") && gone.contains("@user"),
+            "{gone}"
+        );
         let pin = plain(&pinned(Scope::Project, &m, 80));
         assert!(pin.contains("Memory Pinned"), "{pin}");
         let report = ConsolidationReport {
@@ -369,7 +466,10 @@ mod tests {
             preserved_pins: 1,
         };
         let done = plain(&consolidated(&report, 80));
-        assert!(done.contains("Memory Consolidated") && done.contains("Merged duplicates"), "{done}");
+        assert!(
+            done.contains("Memory Consolidated") && done.contains("Merged duplicates"),
+            "{done}"
+        );
         assert!(consolidation_summary(&report).contains("merged 1, pruned 2 stale"));
     }
 
@@ -392,7 +492,10 @@ mod tests {
         for panel in panels {
             // Styling the panel adds is allowed; stored bytes must not add any.
             let bare = console::strip_ansi_codes(&panel);
-            assert!(!bare.contains('\x1b') && !bare.contains('\x07'), "{panel:?}");
+            assert!(
+                !bare.contains('\x1b') && !bare.contains('\x07'),
+                "{panel:?}"
+            );
             assert!(!panel.contains("[2J"), "{panel:?}");
         }
     }

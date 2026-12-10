@@ -1,16 +1,160 @@
 use crate::cli::{Cli, MemoryCommand};
 use anyhow::{Context, Result};
-use builder::{memory::MemoryRuntime, ui};
+use builder::{
+    memory::{
+        MemoryRuntime,
+        ops::{Memories, MemoryError, Scope, StoreMemories},
+    },
+    ui::{self, memory as memory_ui, panel},
+};
 use builder_core::{
     config::{self, Config, ConfigBaseline},
-    memory::{Memory, MemoryKind},
     store::Store,
 };
 use builder_tools::Workspace;
-use std::path::Path;
+use std::{io::IsTerminal, path::Path};
+
+/// What a memory command produced: the JSON `--json` prints and the panel a
+/// terminal shows. Both are built from the same result.
+pub(crate) struct Output {
+    json: serde_json::Value,
+    panel: String,
+}
+
+impl Output {
+    fn new(json: serde_json::Value, panel: String) -> Self {
+        Self { json, panel }
+    }
+
+    pub(crate) fn print(&self, json: bool) -> Result<()> {
+        if json {
+            println!("{}", ui::safe(&serde_json::to_string_pretty(&self.json)?));
+        } else {
+            print!("\n{}", self.panel);
+        }
+        Ok(())
+    }
+}
+
+/// Commands that read or change stored notes. `builder memory` and `/memory`
+/// both run these, so they cannot disagree about scope or wording.
+pub(crate) async fn execute(
+    command: &MemoryCommand,
+    workspace: &Workspace,
+    config: &Config,
+    store: &mut Store,
+    plain: bool,
+) -> Result<Option<Output>> {
+    let width = panel::width();
+    let mut notes = StoreMemories::new(store, workspace);
+    let output = match command {
+        MemoryCommand::Status => {
+            let (project, user) = notes.counts()?;
+            Output::new(
+                serde_json::json!({"settings":config.memory,"checkout_records":project,"user_preferences":user,"storage":"SQLite; revisions retained; memory never grants permissions"}),
+                memory_ui::status(&config.memory, project, user, width),
+            )
+        }
+        MemoryCommand::List { user } => {
+            let scope = Scope::from_user_flag(*user);
+            let entries = notes.list(scope)?;
+            Output::new(
+                serde_json::json!(entries.iter().map(|e| &e.memory).collect::<Vec<_>>()),
+                memory_ui::list(scope, &entries, width),
+            )
+        }
+        MemoryCommand::Get {
+            key,
+            revision,
+            user,
+        } => {
+            let scope = Scope::from_user_flag(*user);
+            match notes.get(scope, key, *revision) {
+                Ok(entry) => Output::new(
+                    serde_json::json!(&entry.memory),
+                    memory_ui::get(&entry, width),
+                ),
+                Err(MemoryError::NotFound { .. }) => Output::new(
+                    serde_json::Value::Null,
+                    memory_ui::missing(scope, key, width),
+                ),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        MemoryCommand::Search { query } => {
+            let query = query.join(" ");
+            let runtime =
+                MemoryRuntime::from_config(config)?.unwrap_or_else(MemoryRuntime::lexical);
+            let result = notes.search(&runtime, &query).await?;
+            Output::new(
+                result.raw.clone(),
+                memory_ui::search(&query, &result, width),
+            )
+        }
+        MemoryCommand::Remember { key, text } => {
+            let saved = notes.remember(key, &text.join(" "))?;
+            Output::new(
+                serde_json::json!(&saved),
+                memory_ui::remembered(&saved, width),
+            )
+        }
+        MemoryCommand::Forget { key, user } => {
+            let scope = Scope::from_user_flag(*user);
+            let gone = notes.forget(scope, key)?;
+            Output::new(
+                serde_json::json!({"forgotten":key,"note":"Original transcript and revision audit remain"}),
+                memory_ui::forgotten(scope, &gone, width),
+            )
+        }
+        MemoryCommand::Pin { key, user } | MemoryCommand::Unpin { key, user } => {
+            let scope = Scope::from_user_flag(*user);
+            let pinned = matches!(command, MemoryCommand::Pin { .. });
+            let memory = notes.set_pinned(scope, key, pinned)?;
+            Output::new(
+                serde_json::json!(&memory),
+                memory_ui::pinned(scope, &memory, width),
+            )
+        }
+        MemoryCommand::Consolidate => {
+            let report = notes.consolidate()?;
+            Output::new(
+                serde_json::json!(&report),
+                memory_ui::consolidated(&report, width),
+            )
+        }
+        MemoryCommand::Browse => {
+            builder::input::memory::manage(&mut notes, &config.memory, plain)?;
+            return Ok(None);
+        }
+        MemoryCommand::Enable { .. }
+        | MemoryCommand::Disable
+        | MemoryCommand::Task { .. }
+        | MemoryCommand::Refresh { .. }
+        | MemoryCommand::Index => {
+            anyhow::bail!("This memory command runs from the command line: builder memory ...")
+        }
+    };
+    Ok(Some(output))
+}
+
+/// `/memory <words>` is parsed as `builder memory <words>`, so the two accept
+/// the same commands and flags.
+pub(crate) fn parse_repl(args: &str) -> Result<(MemoryCommand, bool), clap::Error> {
+    #[derive(clap::Parser)]
+    #[command(no_binary_name = true, name = "/memory")]
+    struct Repl {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: MemoryCommand,
+    }
+    let parsed = <Repl as clap::Parser>::try_parse_from(args.split_whitespace())?;
+    Ok((parsed.command, parsed.json))
+}
 
 pub(crate) async fn run(
     command: &MemoryCommand,
+    json: bool,
     cli: &Cli,
     config: &mut Config,
     baseline: &mut ConfigBaseline,
@@ -19,8 +163,9 @@ pub(crate) async fn run(
     store: &mut Store,
 ) -> Result<()> {
     let workspace = Workspace::read_only(&cli.workspace)?;
-    let scope = MemoryRuntime::scope(&workspace);
-    let result = match command {
+    let json = json || !std::io::stdout().is_terminal();
+    let width = panel::width();
+    let output = match command {
         MemoryCommand::Enable {
             local: _,
             lexical,
@@ -54,60 +199,27 @@ pub(crate) async fn run(
                 latest.memory = staged.memory;
                 Ok(())
             })?;
-            serde_json::json!({"enabled":true,"backend":config.memory.embedding_backend,"local_model_dir":config.memory.local_model_dir,"note":"Restart running sessions to load memory settings"})
+            Output::new(
+                serde_json::json!({"enabled":true,"backend":config.memory.embedding_backend,"local_model_dir":config.memory.local_model_dir,"note":"Restart running sessions to load memory settings"}),
+                memory_ui::enabled(&config.memory, width),
+            )
         }
         MemoryCommand::Disable => {
             config.update(config_home, Some(baseline), |latest| {
                 latest.memory.enabled = false;
                 Ok(())
             })?;
-            serde_json::json!({"enabled":false})
-        }
-        MemoryCommand::Status => {
-            serde_json::json!({"settings":config.memory,"checkout_records":store.memory_list(&scope)?.len(),"user_preferences":store.memory_list("@user")?.len(),"storage":"SQLite; revisions retained; memory never grants permissions"})
-        }
-        MemoryCommand::List { user } => {
-            serde_json::json!(store.memory_list(if *user { "@user" } else { &scope })?)
-        }
-        MemoryCommand::Get {
-            key,
-            revision,
-            user,
-        } => serde_json::json!(store.memory_get(
-            if *user { "@user" } else { &scope },
-            key,
-            *revision
-        )?),
-        MemoryCommand::Remember { key, text } => {
-            let previous = store.memory_get("@user", key, None)?;
-            serde_json::json!(store.memory_put(
-                "@user",
-                previous.map_or(0, |memory| memory.revision),
-                Memory {
-                    key: key.clone(),
-                    revision: 0,
-                    kind: MemoryKind::Preference,
-                    text: text.clone(),
-                    evidence: vec![],
-                    origin_session: String::new(),
-                    origin_seq: 0,
-                    created_at: String::new(),
-                    pinned: true,
-                    confidence: Some(1.0),
-                    last_verified_at: None,
-                }
-            )?)
-        }
-        MemoryCommand::Forget { key, user } => {
-            let scope = if *user { "@user" } else { &scope };
-            let memory = store
-                .memory_get(scope, key, None)?
-                .context("Memory not found")?;
-            store.memory_forget(scope, key, memory.revision)?;
-            serde_json::json!({"forgotten":key,"note":"Original transcript and revision audit remain"})
+            Output::new(
+                serde_json::json!({"enabled":false}),
+                memory_ui::disabled(width),
+            )
         }
         MemoryCommand::Task { session } => {
-            serde_json::json!(store.memory_task(&store.resolve(session)?.id)?)
+            let task = store.memory_task(&store.resolve(session)?.id)?;
+            Output::new(
+                serde_json::json!(task),
+                memory_ui::task(task.as_ref(), width),
+            )
         }
         MemoryCommand::Refresh { session } => {
             let saved = store.resolve(session)?;
@@ -131,22 +243,26 @@ pub(crate) async fn run(
                 )
                 .await?;
             runtime.index_pending(store, &workspace).await?;
-            serde_json::json!({"session":saved.id,"workspace":workspace.root(),"extracted":extracted,
-                "checkout_records":store.memory_list(&MemoryRuntime::scope(&workspace))?.len()})
-        }
-        MemoryCommand::Search { query } => {
-            let runtime =
-                MemoryRuntime::from_config(config)?.unwrap_or_else(MemoryRuntime::lexical);
-            runtime.search(store, &workspace, query).await?
+            let records = store.memory_list(&MemoryRuntime::scope(&workspace))?.len();
+            Output::new(
+                serde_json::json!({"session":saved.id,"workspace":workspace.root(),"extracted":extracted,"checkout_records":records}),
+                memory_ui::refreshed(&saved.id, extracted, records, width),
+            )
         }
         MemoryCommand::Index => {
             let runtime = MemoryRuntime::from_config(config)?.context("Enable memory first")?;
             runtime.index_pending(store, &workspace).await?;
-            serde_json::json!({"processed":"up to two missing vectors; repeat to drain queue"})
+            Output::new(
+                serde_json::json!({"processed":"up to two missing vectors; repeat to drain queue"}),
+                memory_ui::indexed(width),
+            )
         }
+        other => match execute(other, &workspace, config, store, cli.plain).await? {
+            Some(output) => output,
+            None => return Ok(()),
+        },
     };
-    println!("{}", ui::safe(&serde_json::to_string_pretty(&result)?));
-    Ok(())
+    output.print(json)
 }
 
 pub(crate) async fn setup_local_memory(config: &mut Config, home: &Path) -> Result<()> {
