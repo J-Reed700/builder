@@ -118,9 +118,11 @@ async fn app(cli: Cli) -> Result<()> {
             );
             return Ok(());
         }
+        builder::startup::expire_images_in(&home, &config);
         return builder::scheduler::serve(&home, &config_home, *once).await;
     }
     let mut store = Store::open(&home)?;
+    builder::startup::expire_images(&store, &config);
     if let Some(Command::Schedule(args)) = &cli.command {
         return builder::scheduler::commands::handle(
             args,

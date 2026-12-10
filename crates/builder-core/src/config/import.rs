@@ -98,6 +98,7 @@ fn finish(
             sandbox: Default::default(),
             trusted_workspaces: Default::default(),
             default_profile,
+            image_retention_days: Config::default().image_retention_days,
             profiles,
             aliases: Default::default(),
             favorites: Default::default(),
