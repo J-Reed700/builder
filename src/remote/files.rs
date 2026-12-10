@@ -280,12 +280,12 @@ impl Policy {
         }
     }
 
-    /// Open the visible file `relative` and read at most `limit` bytes of it
-    /// (never more than `limit + 1` bytes leave the disk).
-    pub(super) fn read(&self, relative: &str, limit: usize) -> Result<Contents, FileError> {
+    /// Open the visible regular file `relative`, checked against links
+    /// and swaps. The one place a file is opened.
+    fn open(&self, relative: &str) -> Result<(std::fs::File, PathBuf), FileError> {
         let (resolved, inside) = self.resolve(relative)?;
-        // The one place a file is opened: never a pipe, never a link.
-        let (mut file, metadata) = regular_file::open(&resolved)?;
+        // Never a pipe, never a link.
+        let (file, metadata) = regular_file::open(&resolved)?;
         if has_other_links(&metadata) {
             return Err(FileError::Forbidden(format!(
                 "'{}' has more than one hard link, so it may be a file from elsewhere",
@@ -296,8 +296,28 @@ impl Policy {
         // link. The handle is what gets read, so check it is the file that
         // `resolved` names now and that it still lies inside the folder.
         self.verify(&metadata, &resolved)?;
-        let mut bytes = Vec::new();
-        (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        Ok((file, inside))
+    }
+
+    /// Open the visible file `relative` and read at most `limit` bytes of it
+    /// (never more than `limit + 1` bytes leave the disk).
+    pub(super) fn read(&self, relative: &str, limit: usize) -> Result<Contents, FileError> {
+        let (file, inside) = self.open(relative)?;
+        Self::read_open(file, &inside, &[], limit)
+    }
+
+    /// [`Self::read`] of a file already open, with the `prefix` already read
+    /// from it put back in front.
+    fn read_open(
+        mut file: std::fs::File,
+        inside: &Path,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Contents, FileError> {
+        let mut bytes = prefix.to_vec();
+        (&mut file)
+            .take((limit as u64 + 1).saturating_sub(bytes.len() as u64))
+            .read_to_end(&mut bytes)?;
         let raw_len = bytes.len();
         let truncated = bytes.len() > limit;
         bytes.truncate(limit);
@@ -309,7 +329,7 @@ impl Policy {
                 if !(truncated && error.utf8_error().error_len().is_none()) {
                     return Err(FileError::TooLarge(format!(
                         "'{}' is not a text file",
-                        show(&inside)
+                        show(inside)
                     )));
                 }
                 String::from_utf8_lossy(&error.as_bytes()[..valid]).into_owned()
@@ -318,11 +338,11 @@ impl Policy {
         if text.contains('\0') {
             return Err(FileError::TooLarge(format!(
                 "'{}' is not a text file",
-                show(&inside)
+                show(inside)
             )));
         }
         Ok(Contents {
-            path: show(&inside),
+            path: show(inside),
             text: redact_secrets(&text).into_owned(),
             raw_len,
             truncated,
@@ -366,11 +386,34 @@ impl Policy {
             )));
         }
         let mut files: Vec<(String, String)> = Vec::new();
+        let mut images: Vec<(String, Vec<u8>)> = Vec::new();
         let (mut raw, mut sent) = (0usize, 0usize);
         for path in paths {
             // A file named twice is attached, and counted, once.
             let (_, inside) = self.resolve(path)?;
-            if files.iter().any(|(seen, _)| *seen == show(&inside)) {
+            let name = show(&inside);
+            if files.iter().any(|(seen, _)| *seen == name)
+                || images.iter().any(|(seen, _)| *seen == name)
+            {
+                continue;
+            }
+            // The file is opened once: its first bytes say whether it is a
+            // picture (by content, not name), and a text file goes on from
+            // there.
+            let (mut file, inside) = self.open(path)?;
+            let mut head = Vec::new();
+            (&mut file)
+                .take(builder_core::image::SNIFF_BYTES)
+                .read_to_end(&mut head)?;
+            if builder_core::image::media_type(&head).is_some() {
+                // A picture goes to the model as a picture, under its own caps.
+                builder_core::image::check_size(&name, file.metadata()?.len())
+                    .map_err(FileError::TooLarge)?;
+                let bytes = builder_core::image::read_image(&name, &head, file)
+                    .map_err(FileError::Invalid)?;
+                images.push((name, bytes));
+                builder_core::image::check_total(images.iter().map(|(_, b)| b.len() as u64))
+                    .map_err(FileError::TooLarge)?;
                 continue;
             }
             // `read` stops one byte past what is left of the allowance, so a
@@ -379,7 +422,7 @@ impl Policy {
                 .checked_sub(raw)
                 .filter(|left| *left > 0)
                 .ok_or_else(too_many_bytes)?;
-            let read = self.read(path, left)?;
+            let read = Self::read_open(file, &inside, &head, left)?;
             if read.truncated {
                 return Err(too_many_bytes());
             }
@@ -392,7 +435,7 @@ impl Policy {
             }
             files.push((read.path, read.text));
         }
-        Ok(Attachments { files })
+        Ok(Attachments { files, images })
     }
 }
 
@@ -479,9 +522,22 @@ enum EntryKind {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Attachments {
     files: Vec<(String, String)>,
+    /// Workspace files that are pictures: name and bytes.
+    images: Vec<(String, Vec<u8>)>,
 }
 
 impl Attachments {
+    /// Store each picture once and return its reference, for the user message.
+    pub(super) fn store_images(
+        &self,
+        store: &mut Store,
+    ) -> anyhow::Result<Vec<builder_core::image::ImageRef>> {
+        self.images
+            .iter()
+            .map(|(name, bytes)| store.put_image(name, bytes))
+            .collect()
+    }
+
     /// The text the model is sent with the turn, never stored as the prompt:
     /// every file under its path, in a code fence longer than any run of
     /// backticks inside it, so the content cannot close its own fence.
@@ -659,6 +715,7 @@ mod tests {
         ] {
             let attached = Attachments {
                 files: vec![("notes.md".into(), content.into())],
+                ..Attachments::default()
             };
             let context = attached.context().unwrap();
             assert!(
