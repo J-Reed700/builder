@@ -462,7 +462,7 @@ impl Workspace {
     /// call at dispatch, and [`Self::execute`] calls it for direct callers. It
     /// does not judge the `[permissions]` rules, because the application asks
     /// the user about an ask after the hooks: a shell command meets them where
-    /// it runs ([`Self::execute_gated`]).
+    /// it runs ([`Self::execute_recorded`]).
     pub async fn gate(&self, action: &Action) -> Result<()> {
         if self.hooks.is_empty() {
             return Ok(());
@@ -486,33 +486,17 @@ impl Workspace {
         self.run_gated(action).await.result
     }
 
-    /// Run an action that already passed [`Self::gate`].
+    /// Run an action that already passed [`Self::gate`], and return the file
+    /// mutations it made, including those made before it failed: a tool that
+    /// errors after writing still changed the file.
     ///
     /// The `[permissions]` rules are judged here, at the one place every
     /// action passes on its way to running, so no caller can skip them: not the
     /// agent, not `research` (verify, candidate_test and candidate_apply run
     /// their commands and edits through here), not a worktree child. A deny
     /// refuses the action. So does an ask, because this caller has not been
-    /// answered by anyone; a caller that asked the user and was told yes uses
-    /// [`Self::execute_approved`].
-    pub async fn execute_gated(&self, action: &Action) -> Result<String> {
-        self.execute_recorded(action, None).await.result
-    }
-
-    /// [`Self::execute_gated`] for a call the user was asked about and
-    /// approved ([`UserApproval`]). A deny still refuses it.
-    pub async fn execute_approved(
-        &self,
-        action: &Action,
-        approval: UserApproval,
-    ) -> Result<String> {
-        self.execute_recorded(action, Some(approval)).await.result
-    }
-
-    /// [`Self::execute_gated`], or [`Self::execute_approved`] when the user
-    /// approved the call, that also returns the file mutations the action
-    /// made, including those made before it failed: a tool that errors after
-    /// writing still changed the file.
+    /// answered by anyone; a caller that asked the user and was told yes
+    /// passes the [`UserApproval`] (a deny still refuses it).
     pub async fn execute_recorded(
         &self,
         action: &Action,
