@@ -569,8 +569,25 @@ struct RunInput {
     attachments: super::files::Attachments,
 }
 
+/// Run `input` to its end. A run that fails keeps the chat's grants, but a
+/// chat that has none keeps no policy entry for it either.
 async fn drive(
     shared: Arc<Shared>,
+    run: Arc<Run>,
+    input: RunInput,
+    cancel: watch::Receiver<bool>,
+    started: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+) -> Result<()> {
+    let session = run.snapshot.lock().unwrap().session.clone().unwrap();
+    let result = drive_run(&shared, run, input, cancel, started).await;
+    if result.is_err() {
+        shared.forget_ungranted(&session);
+    }
+    result
+}
+
+async fn drive_run(
+    shared: &Shared,
     run: Arc<Run>,
     input: RunInput,
     mut cancel: watch::Receiver<bool>,
@@ -772,7 +789,7 @@ async fn drive(
     if let Some(extensions) = &agent.extensions {
         extensions.shutdown().await;
     }
-    settle_grants(&shared, &policy, &store, &session);
+    settle_grants(shared, &store, &session);
     drop(store);
     drop(guard);
     run.done.store(true, Ordering::Release);
@@ -970,12 +987,12 @@ async fn enter_plan_mode(
 
 /// When a run ends, a chat that was deleted or archived keeps no grants, and a
 /// chat without any needs no policy kept for it.
-fn settle_grants(shared: &Shared, policy: &Mutex<PermissionPolicy>, store: &Store, session: &str) {
+fn settle_grants(shared: &Shared, store: &Store, session: &str) {
     let gone = store.session(session).is_err() || store.chat_archived(session).unwrap_or(false);
     if gone {
         shared.forget_grants(session);
-    } else if policy.lock().unwrap().session_summary().is_none() {
-        shared.policies.lock().unwrap().remove(session);
+    } else {
+        shared.forget_ungranted(session);
     }
 }
 
@@ -1178,6 +1195,63 @@ mod tests {
             json!({"prompt_tokens":120,"completion_tokens":30,"cached_tokens":100,"tok_per_sec":42.5})
         );
         assert_eq!(state.transcript_version, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_fails_to_start_leaves_no_policy_behind() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        Config::default().save(home.path()).unwrap();
+        let control = crate::remote::RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            ..options_with_approval(ApprovalMode::Ask)
+        })
+        .unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let id = store
+            .create("hi", "local", workspace.path(), "system")
+            .unwrap();
+        let guard = store.lock(&id).unwrap();
+        let config = Config::load(home.path()).unwrap();
+        let profile = config.profiles["local"].clone();
+        let run = Arc::new(Run {
+            snapshot: Mutex::new(Snapshot {
+                session: Some(id.clone()),
+                ..Default::default()
+            }),
+            done: AtomicBool::new(false),
+        });
+        let (_cancel, receiver) = watch::channel(false);
+        let (started, _ready) = tokio::sync::oneshot::channel();
+        // The gate was read for another folder, so the workspace will not open.
+        let input = RunInput {
+            store,
+            guard,
+            admission: builder_core::config::Admission::new(|_, _, _| Ok(())),
+            config,
+            profile_name: "local".into(),
+            profile,
+            small: None,
+            extraction: None,
+            request: serde_json::from_value(json!({
+                "request_id": Uuid::new_v4().to_string(),
+                "operation": {"action": "message", "prompt": "hi"}
+            }))
+            .unwrap(),
+            workspace: workspace.path().into(),
+            trust_gate: builder_core::config::Gate::read(elsewhere.path(), &[]).unwrap(),
+            approval: ApprovalMode::Ask,
+            attachments: Default::default(),
+        };
+        let shared = control.shared.clone();
+        let error = drive(shared.clone(), run, input, receiver, started)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("trust gate"), "{error:#}");
+        assert!(shared.policies.lock().unwrap().is_empty());
     }
 
     #[test]
