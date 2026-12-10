@@ -24,6 +24,7 @@ use crate::{
     workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use builder_core::config::{Gated, trust::MCP_FILE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -162,15 +163,15 @@ impl McpConfig {
         }
     }
 
-    /// Load and merge MCP configs from explicit optional `user_config_dir`
-    /// (`<dir>/mcp.json`) and `workspace_root` (`<root>/.builder/mcp.json`).
+    /// Load and merge MCP configs from the optional `user_config_dir`
+    /// (`<dir>/mcp.json`) and the workspace's `.builder/mcp.json` as the trust
+    /// gate read it: `workspace` is [`builder_core::config::Gate::honored`] for
+    /// [`MCP_FILE`], which is nothing for an untrusted workspace. A workspace
+    /// file that was refused (a link, too large) is an error.
     ///
     /// Missing files are ignored cleanly. Workspace entries override user-global
     /// entries with the same server name.
-    pub fn load_from_paths(
-        user_config_dir: Option<&Path>,
-        workspace_root: Option<&Path>,
-    ) -> Result<Self> {
+    pub fn load(user_config_dir: Option<&Path>, workspace: &Gated) -> Result<Self> {
         let mut combined = Self::default();
 
         if let Some(user_dir) = user_config_dir {
@@ -180,12 +181,10 @@ impl McpConfig {
             }
         }
 
-        if let Some(root) = workspace_root {
-            let ws_path = root.join(builder_core::config::trust::MCP_FILE);
-            let builder_dir = root.join(".builder");
-            if let Some(cfg) = read_config_file_if_present(&builder_dir, &ws_path)? {
-                combined.merge(cfg);
-            }
+        if let Some(raw) = workspace.text(format_args!("MCP config {MCP_FILE}"))? {
+            let cfg = Self::from_json(raw)
+                .with_context(|| format!("Failed to parse MCP config {MCP_FILE}"))?;
+            combined.merge(cfg);
         }
 
         combined.validate()?;
@@ -723,16 +722,16 @@ impl McpManager {
         }
     }
 
-    /// Discover MCP servers from explicit `user_config_dir` plus, for a trusted
-    /// workspace only, `workspace_root`'s own `.builder/mcp.json`. The root is
-    /// the servers' working directory either way.
+    /// Discover MCP servers from explicit `user_config_dir` plus the
+    /// workspace's own `.builder/mcp.json` as `workspace_mcp` (what the trust
+    /// gate honored, so nothing for an untrusted workspace). `workspace_root`
+    /// is the servers' working directory either way.
     pub fn from_paths(
         user_config_dir: Option<&Path>,
         workspace_root: &Path,
-        trust_workspace: bool,
+        workspace_mcp: &Gated,
     ) -> Result<Self> {
-        let config =
-            McpConfig::load_from_paths(user_config_dir, trust_workspace.then_some(workspace_root))?;
+        let config = McpConfig::load(user_config_dir, workspace_mcp)?;
         Ok(Self::new(workspace_root.to_path_buf(), config))
     }
 

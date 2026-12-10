@@ -90,9 +90,12 @@ async fn execute(
 ) -> Result<(RunStatus, String)> {
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
+    // The one read of the workspace's gated files for this run: the project
+    // settings, hooks and MCP servers all come from it.
+    let gate = builder_core::config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
     let (stack, resolved) = crate::startup::start_profile(
         &config,
-        &definition.workspace,
+        &gate,
         Some(&definition.profile),
         &ProfileOverrides::default(),
     )?;
@@ -101,7 +104,6 @@ async fn execute(
         profile.supports_chat(),
         "Scheduled profile must support chat"
     );
-    let gate = builder_core::config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
     let workspace = Workspace::open(
         &definition.workspace,
         &gate,

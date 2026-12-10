@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use builder::{presentation, ui};
 use builder_core::{
-    config::{Config, Profile, Resolved, Stack},
+    config::{Gate, Profile, Resolved, Stack},
     store::Store,
 };
 use builder_provider::{Endpoint, discover_profile_models, models::merge_model_catalog};
@@ -54,8 +54,7 @@ pub(crate) async fn run(
     references: Option<&anyhow::Error>,
     home: &Path,
     config_home: &Path,
-    workspace: &Path,
-    config: &Config,
+    gate: &Gate,
     (stack, resolved): (&Stack, &Resolved),
     provider: &Endpoint,
     store: &mut Store,
@@ -76,10 +75,9 @@ pub(crate) async fn run(
             profile.base_url
         );
         super::config::print_effective(stack, resolved)?;
-        let gate = builder_core::config::Gate::read(workspace, &config.trusted_workspaces)?;
         let workspace = Workspace::open(
-            workspace,
-            &gate,
+            gate.root(),
+            gate,
             config_home,
             WorkspacePolicy::of(stack.config()),
         )?;
@@ -89,7 +87,7 @@ pub(crate) async fn run(
         match builder::mcp_bridge::ExtensionRuntime::load(
             Some(config_home),
             workspace.root(),
-            workspace.config_trusted(),
+            workspace.honored_mcp(),
         ) {
             Ok(extensions) => {
                 let status = extensions.list_status().await;

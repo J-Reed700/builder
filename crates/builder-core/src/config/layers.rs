@@ -40,7 +40,7 @@
 //!
 //! Never: endpoints, credentials, headers, transport, request-body fields,
 //! pricing, fallbacks, per-model entries, new profiles or trust.
-use super::{Config, Profile, ProfileOverrides, RoleTarget, location, overrides::OverrideLayer};
+use super::{Config, Profile, ProfileOverrides, RoleTarget, overrides::OverrideLayer, trust::Gate};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -144,25 +144,27 @@ pub struct ProjectFile {
     pub config: ProjectConfig,
 }
 
-/// Read the project files of workspace `root`, in [`PROJECT_FILES`] order.
-/// Call this only for a workspace that is trusted; an untrusted one has no
-/// project layer, and passes none to [`Stack::open`].
+/// The project files of the workspace `gate` was read for, in
+/// [`PROJECT_FILES`] order, parsed from the bytes the gate holds. An untrusted
+/// workspace has no project layer: the result is empty, and what is passed to
+/// [`Stack::open`] is nothing.
 ///
 /// A file that is not valid, or says anything outside [`ProjectConfig`], is an
-/// error naming the file and what is wrong, never the text of the file.
-pub fn load_project(root: &Path) -> Result<Vec<ProjectFile>> {
+/// error naming the file and what is wrong. The message does not quote the
+/// file's lines, but a value of the wrong type is quoted as the TOML parser
+/// reports it (`invalid type: string "x", expected f64`), so an error can
+/// contain that one value.
+pub fn load_project(gate: &Gate) -> Result<Vec<ProjectFile>> {
     let mut files = Vec::new();
     for relative in PROJECT_FILES {
-        let path = root.join(relative);
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Cannot read {}", path.display()));
-            }
-        }
-        let source = location::read_source(&path)?;
-        let config: ProjectConfig = toml::from_str(&source).map_err(|error| {
+        let path = gate.root().join(relative);
+        let Some(source) = gate
+            .honored(relative)
+            .text(format_args!("Cannot read {}:", path.display()))?
+        else {
+            continue;
+        };
+        let config: ProjectConfig = toml::from_str(source).map_err(|error| {
             // The message names the field; the error's own text would quote the line.
             anyhow::anyhow!(
                 "Invalid project config {}: {}",
@@ -536,8 +538,15 @@ fn tighten_permissions(
 
 #[cfg(test)]
 mod tests {
+    use super::super::trust::TrustedWorkspace;
     use super::*;
     use crate::config::{ModelPricing, ModelSettings, OverrideAction};
+
+    /// [`load_project`] for a workspace trusted by path.
+    fn project(root: &Path) -> Result<Vec<ProjectFile>> {
+        let trusted = [TrustedWorkspace::Path(root.to_owned())];
+        load_project(&Gate::read(root, &trusted)?)
+    }
 
     /// A user config with two profiles, a cheap local one and a cloud one.
     fn user() -> Config {
@@ -635,7 +644,7 @@ mod tests {
         for relative in PROJECT_FILES {
             for (key, snippet) in FORBIDDEN {
                 std::fs::write(root.path().join(relative), snippet).unwrap();
-                let message = format!("{:#}", load_project(root.path()).unwrap_err());
+                let message = format!("{:#}", project(root.path()).unwrap_err());
                 assert!(
                     message.contains(&format!("`{key}`")) && message.contains(relative),
                     "{relative}: {snippet:?} gave {message}"
@@ -679,7 +688,7 @@ mod tests {
             ),
         ] {
             std::fs::write(root.path().join(".builder.toml"), bad).unwrap();
-            let message = format!("{:#}", load_project(root.path()).unwrap_err());
+            let message = format!("{:#}", project(root.path()).unwrap_err());
             assert!(message.contains("system_prompt"), "{message}");
         }
     }
@@ -688,7 +697,7 @@ mod tests {
     fn a_project_file_that_is_not_toml_is_refused_without_quoting_it() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(".builder.toml"), "token = \"sk-secret\n").unwrap();
-        let message = format!("{:#}", load_project(root.path()).unwrap_err());
+        let message = format!("{:#}", project(root.path()).unwrap_err());
         assert!(
             message.contains(".builder.toml") && !message.contains("sk-secret"),
             "{message}"
@@ -698,7 +707,7 @@ mod tests {
     #[test]
     fn project_files_load_in_precedence_order_and_missing_ones_are_skipped() {
         let root = tempfile::tempdir().unwrap();
-        assert!(load_project(root.path()).unwrap().is_empty());
+        assert!(project(root.path()).unwrap().is_empty());
         std::fs::create_dir_all(root.path().join(".builder")).unwrap();
         std::fs::write(
             root.path().join(".builder/config.local.toml"),
@@ -710,10 +719,15 @@ mod tests {
             "favorites = [\"cloud/big\"]",
         )
         .unwrap();
-        let loaded: Vec<_> = load_project(root.path())
+        let loaded: Vec<_> = project(root.path())
             .unwrap()
             .into_iter()
-            .map(|file| file.path.strip_prefix(root.path()).unwrap().to_owned())
+            .map(|file| {
+                file.path
+                    .strip_prefix(root.path().canonicalize().unwrap())
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
         assert_eq!(
             loaded,
@@ -732,7 +746,7 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             std::fs::write(root.path().join(".builder.toml"), snippet).unwrap();
-            let message = format!("{:#}", load_project(root.path()).unwrap_err());
+            let message = format!("{:#}", project(root.path()).unwrap_err());
             assert!(
                 message.contains(key) && message.contains(".builder.toml"),
                 "{message}"
@@ -1144,5 +1158,22 @@ fast = "local/small"
         assert_eq!(stack.config().default_profile, "cloud");
         assert_eq!(toml::to_string_pretty(&user).unwrap(), before);
         assert_eq!(stack.base().model, user.profiles["cloud"].model);
+    }
+    #[test]
+    fn an_invalid_project_file_names_the_file_and_quotes_at_most_the_bad_value() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".builder.toml"),
+            "system_prompt = \"LINE-TWO-TEXT\"\nmax_cost_usd = \"sk-BADVALUE\"\n",
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            project(&dir.path().canonicalize().unwrap()).unwrap_err()
+        );
+        assert!(error.contains(".builder.toml"), "{error}");
+        // The documented behavior: the offending value, not the other lines.
+        assert!(error.contains("sk-BADVALUE"), "{error}");
+        assert!(!error.contains("LINE-TWO-TEXT"), "{error}");
     }
 }

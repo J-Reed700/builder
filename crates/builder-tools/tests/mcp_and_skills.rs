@@ -286,13 +286,23 @@ while True:
 // MCP Configuration Discovery & Validation
 // ---------------------------------------------------------------------------
 
+/// `.builder/mcp.json` of `dir` as the trust gate honors it for a workspace
+/// trusted by path.
+fn trusted_mcp(dir: &Path) -> builder_core::config::Gated {
+    let trusted = [builder_core::config::TrustedWorkspace::Path(dir.to_owned())];
+    builder_core::config::Gate::read(dir, &trusted)
+        .unwrap()
+        .honored(builder_core::config::trust::MCP_FILE)
+        .clone()
+}
+
 #[test]
 fn mcp_config_noop_when_absent_and_merges_workspace_over_user() {
     let user_dir = tempfile::tempdir().unwrap();
     let ws_dir = tempfile::tempdir().unwrap();
 
     // No files -> empty config.
-    let empty = McpConfig::load_from_paths(Some(user_dir.path()), Some(ws_dir.path())).unwrap();
+    let empty = McpConfig::load(Some(user_dir.path()), &trusted_mcp(ws_dir.path())).unwrap();
     assert!(empty.is_empty());
     assert!(empty.mcp_servers.is_empty());
 
@@ -322,7 +332,7 @@ fn mcp_config_noop_when_absent_and_merges_workspace_over_user() {
     )
     .unwrap();
 
-    let merged = McpConfig::load_from_paths(Some(user_dir.path()), Some(ws_dir.path())).unwrap();
+    let merged = McpConfig::load(Some(user_dir.path()), &trusted_mcp(ws_dir.path())).unwrap();
     assert_eq!(merged.mcp_servers["alpha"].command, "ws-alpha");
     assert_eq!(merged.mcp_servers["alpha"].args, vec!["--w"]);
     assert!(!merged.mcp_servers["beta"].enabled);
@@ -381,8 +391,8 @@ fn mcp_config_rejects_symlink_config_file() {
     fs::create_dir_all(ws.path().join(".builder")).unwrap();
     symlink(&real, ws.path().join(".builder/mcp.json")).unwrap();
 
-    let err = McpConfig::load_from_paths(None, Some(ws.path())).unwrap_err();
-    assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+    let err = McpConfig::load(None, &trusted_mcp(ws.path())).unwrap_err();
+    assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
 }
 
 // ---------------------------------------------------------------------------

@@ -175,8 +175,9 @@ impl RemoteControl {
         );
         HeaderValue::from_str(&options.origin).context("Invalid origin")?;
         let config = Config::load(&options.config_home)?;
-        let (stack, _) =
-            crate::startup::open_stack(&config, &options.workspace, options.profile.as_deref())?;
+        let gate =
+            builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
+        let (stack, _) = crate::startup::open_stack(&config, &gate, options.profile.as_deref())?;
         let resolved = stack.resolve(
             ProfileOverrides::default(),
             &options.flags_for(&config, stack.name())?,

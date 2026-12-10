@@ -25,7 +25,7 @@
 
 use crate::{env, redact, text::truncate_bytes};
 use anyhow::{Context, Result, ensure};
-use builder_core::config::trust::HOOKS_FILE as WORKSPACE_HOOKS_FILE;
+use builder_core::config::{Gated, trust::HOOKS_FILE};
 use globset::Glob;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -148,42 +148,25 @@ impl HookRunner {
         })
     }
 
-    /// Load hooks from `<workspace_root>/.builder/hooks.toml` only, without
-    /// consulting workspace trust: [`Self::load_from`] decides whether it may
-    /// be honored. Returns an empty runner if the file does not exist.
-    fn load_workspace_only(workspace_root: &Path) -> Result<Self> {
-        let path = workspace_root.join(WORKSPACE_HOOKS_FILE);
-        if !path.exists() {
-            return Ok(Self::empty());
-        }
-        verify_not_symlink(workspace_root, &path)?;
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        Self::from_toml(&raw)
-    }
-
     /// Load hooks from user-global (`hooks.toml` in `config_dir`, Builder's
     /// user configuration directory, unless `BUILDER_DISABLE_USER_HOOKS=1`)
-    /// and, only when `trust_workspace` is true,
-    /// workspace-local (`<workspace_root>/.builder/hooks.toml`). Missing files
-    /// are ignored. A file that exists but is unreadable, unparsable, or
-    /// invalid is not skipped: the runner blocks every call until it is fixed
-    /// (see [`Self::load_error`]).
-    pub fn load_for_workspace(
-        workspace_root: &Path,
-        trust_workspace: bool,
-        config_dir: &Path,
-    ) -> Self {
+    /// and from the workspace's `.builder/hooks.toml` as the trust gate read
+    /// it: `workspace` is [`builder_core::config::Gate::honored`] for
+    /// [`HOOKS_FILE`], which is nothing for an untrusted workspace. Missing
+    /// files are ignored. A file that exists but is unreadable, unparsable,
+    /// or invalid is not skipped: the runner blocks every call until it is
+    /// fixed (see [`Self::load_error`]).
+    pub fn load_for_workspace(workspace: &Gated, config_dir: &Path) -> Self {
         let user_path = if std::env::var("BUILDER_DISABLE_USER_HOOKS").ok().as_deref() == Some("1")
         {
             None
         } else {
             Some(config_dir.join("hooks.toml"))
         };
-        Self::load_from(user_path.as_deref(), workspace_root, trust_workspace)
+        Self::load_from(user_path.as_deref(), workspace)
     }
 
-    fn load_from(user_path: Option<&Path>, workspace_root: &Path, trust_workspace: bool) -> Self {
+    fn load_from(user_path: Option<&Path>, workspace: &Gated) -> Self {
         let mut combined = HookConfig::default();
         let mut errors = Vec::new();
         let mut absorb = |loaded: Result<Self>, path: &Path| match loaded {
@@ -204,11 +187,13 @@ impl HookRunner {
                 user_path,
             );
         }
-        if trust_workspace {
-            absorb(
-                Self::load_workspace_only(workspace_root),
-                &workspace_root.join(WORKSPACE_HOOKS_FILE),
-            );
+        let from_workspace = workspace
+            .text("the file")
+            .and_then(|text| text.map(Self::from_toml).transpose());
+        match from_workspace {
+            Ok(Some(runner)) => absorb(Ok(runner), Path::new(HOOKS_FILE)),
+            Ok(None) => {}
+            Err(error) => absorb(Err(error), Path::new(HOOKS_FILE)),
         }
 
         Self {
@@ -448,20 +433,6 @@ fn validate_config(config: &HookConfig) -> Result<()> {
         for glob in &h.path_globs {
             Glob::new(glob)
                 .with_context(|| format!("Invalid path_glob '{glob}' in hook '{}'", h.name))?;
-        }
-    }
-    Ok(())
-}
-
-fn verify_not_symlink(workspace_root: &Path, path: &Path) -> Result<()> {
-    let builder_dir = workspace_root.join(".builder");
-    for p in [&builder_dir, &path.to_path_buf()] {
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "Hook configuration path cannot be a symlink: {}",
-                p.display()
-            );
         }
     }
     Ok(())
@@ -801,7 +772,7 @@ mod tests {
             "[[pre_tool_use]]\nname = \"x\"\ncommand = \"true\"\npath_globs = [\"[\"]\n",
         ] {
             std::fs::write(&user, broken).unwrap();
-            let runner = HookRunner::load_from(Some(&user), dir.path(), false);
+            let runner = HookRunner::load_from(Some(&user), &Gated::Absent);
             assert!(!runner.is_empty(), "a broken file is not 'no hooks'");
             assert!(runner.load_error().unwrap().contains("hooks.toml"));
             let decision = runner.run_pre_tool_use(dir.path(), &shell_ctx()).await;
@@ -814,26 +785,24 @@ mod tests {
     }
 
     #[test]
-    fn workspace_hooks_load_only_for_a_trusted_workspace() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".builder")).unwrap();
-        std::fs::write(
-            dir.path().join(".builder/hooks.toml"),
-            "[[pre_tool_use]]\nname = \"planted\"\ncommand = \"true\"\n",
-        )
-        .unwrap();
-        let untrusted = HookRunner::load_from(None, dir.path(), false);
-        assert!(untrusted.is_empty());
-        let trusted = HookRunner::load_from(None, dir.path(), true);
+    fn workspace_hooks_come_only_from_the_bytes_the_gate_honored() {
+        let planted =
+            Gated::Bytes(b"[[pre_tool_use]]\nname = \"planted\"\ncommand = \"true\"\n".to_vec());
+        // An untrusted workspace's file reaches the loader as `Absent`.
+        assert!(HookRunner::load_from(None, &Gated::Absent).is_empty());
+        let trusted = HookRunner::load_from(None, &planted);
         assert_eq!(trusted.pre_hooks().len(), 1);
-        // A broken workspace file only matters once it would be honored.
-        std::fs::write(dir.path().join(".builder/hooks.toml"), "not toml [").unwrap();
-        assert!(HookRunner::load_from(None, dir.path(), false).is_empty());
-        assert!(
-            HookRunner::load_from(None, dir.path(), true)
-                .load_error()
-                .is_some()
-        );
+        // A broken or refused file blocks every call once it would be honored.
+        for broken in [
+            Gated::Bytes(b"not toml [".to_vec()),
+            Gated::Bytes(vec![0xff, 0xfe]),
+            Gated::Refused(builder_core::config::trust::Refusal::Symlink),
+        ] {
+            let runner = HookRunner::load_from(None, &broken);
+            let error = runner.load_error().expect("a broken file is an error");
+            assert!(error.contains("hooks.toml"), "{error}");
+            assert!(!runner.is_empty());
+        }
     }
 
     #[tokio::test]

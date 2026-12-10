@@ -2,8 +2,8 @@ use crate::cli::{Cli, ConfigCommand, PipelineCommand};
 use anyhow::{Context, Result, ensure};
 use builder::{startup::open_stack, ui};
 use builder_core::config::{
-    self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Profile, ProfileOverrides,
-    Resolved, Stack,
+    self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Gate, Profile,
+    ProfileOverrides, Resolved, Stack,
 };
 use std::path::Path;
 
@@ -14,22 +14,19 @@ use std::path::Path;
 /// ([`Config::resolve_model_query`], with the project's aliases in force).
 pub(crate) fn open_selected_stack(
     config: &Config,
-    workspace: &Path,
+    gate: &Gate,
     cli: &Cli,
     fallback_profile: Option<&str>,
 ) -> Result<(Stack, Option<String>, ProfileOverrides)> {
-    let (mut stack, mut notice) = open_stack(
-        config,
-        workspace,
-        cli.profile.as_deref().or(fallback_profile),
-    )?;
+    let (mut stack, mut notice) =
+        open_stack(config, gate, cli.profile.as_deref().or(fallback_profile))?;
     let mut flags = cli.profile_overrides()?;
     if let Some(text) = &cli.model {
         let choice = stack
             .config()
             .resolve_model_query(stack.name(), &[], text)?;
         if choice.profile != stack.name() {
-            (stack, notice) = open_stack(config, workspace, Some(&choice.profile))?;
+            (stack, notice) = open_stack(config, gate, Some(&choice.profile))?;
         }
         flags.set_model(&choice.model)?;
     }
@@ -234,7 +231,8 @@ pub(crate) fn run(
             println!("{}", toml::to_string_pretty(&config.redacted())?)
         }
         ConfigCommand::Show { effective: true } => {
-            let (stack, notice, flags) = open_selected_stack(config, &cli.workspace, cli, None)?;
+            let gate = Gate::read(&cli.workspace, &config.trusted_workspaces)?;
+            let (stack, notice, flags) = open_selected_stack(config, &gate, cli, None)?;
             notice
                 .iter()
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
@@ -242,7 +240,8 @@ pub(crate) fn run(
             print_effective(&stack, &resolved)?;
         }
         ConfigCommand::Validate => {
-            let (stack, notice, flags) = open_selected_stack(config, &cli.workspace, cli, None)?;
+            let gate = Gate::read(&cli.workspace, &config.trusted_workspaces)?;
+            let (stack, notice, flags) = open_selected_stack(config, &gate, cli, None)?;
             notice
                 .iter()
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
