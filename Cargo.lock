@@ -257,6 +257,7 @@ dependencies = [
  "directories",
  "fs2",
  "json5",
+ "nix",
  "rusqlite",
  "serde",
  "serde_json",
