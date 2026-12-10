@@ -15,8 +15,7 @@
 
 use super::{MemoryRuntime, evidence::EvidenceStatus};
 use anyhow::Result;
-use builder_core::domain::memory::Memory;
-use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::memory::{Memory, MemoryRepository};
 use builder_tools::Workspace;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap, HashSet};

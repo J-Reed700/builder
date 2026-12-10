@@ -1,5 +1,6 @@
-use builder_core::domain::schedule::ScheduleRepository;
-use builder_core::domain::schedule::{Access, Cadence, Definition, RunStatus, ScheduleState};
+use builder_core::domain::schedule::{
+    Access, Cadence, Definition, RunStatus, ScheduleRepository, ScheduleState,
+};
 use builder_core::domain::session::SessionRepository;
 use builder_store::Store;
 use chrono::DateTime;

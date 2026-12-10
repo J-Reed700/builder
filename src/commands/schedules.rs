@@ -2,10 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use builder::terminal::ui::{self, panel};
 use builder_config::Config;
-use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::domain::schedule::{
-    Access, CadenceInput, Definition, Run, Schedule, ScheduleState, format_cadence,
-    format_timestamp, parse_cadence,
+    Access, CadenceInput, Definition, Run, Schedule, ScheduleRepository, ScheduleState,
+    format_cadence, format_timestamp, parse_cadence,
 };
 use builder_store::Store;
 use clap::{Args, Parser, Subcommand};

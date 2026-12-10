@@ -11,10 +11,10 @@ use builder::{
     },
 };
 use builder_app::agent::Agent;
-use builder_config::SessionProfileRepository;
-use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
-use builder_core::domain::session::SessionLocks;
-use builder_core::domain::session::SessionRepository;
+use builder_config::{
+    self as config, Config, ProfileOverrides, SessionInputs, SessionProfileRepository, TypedFlags,
+};
+use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};

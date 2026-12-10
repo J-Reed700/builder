@@ -9,8 +9,7 @@ use builder_config::{
     self as config, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs,
 };
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::session::SessionLocks;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_store::Store;
 use builder_tools::Workspace;
 use std::{io::IsTerminal, path::Path};

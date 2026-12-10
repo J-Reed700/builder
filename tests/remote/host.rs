@@ -7,14 +7,12 @@ use axum::{
 };
 use builder::remote::{RemoteControl, RemoteOptions};
 use builder_app::agent::ApprovalMode;
-use builder_config::SessionProfileRepository;
-use builder_config::{Config, Profile};
+use builder_config::{Config, Profile, SessionProfileRepository};
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::schedule::ScheduleRepository;
-use builder_core::domain::session::SessionLocks;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_store::{Store, ToolRunState};
 use serde_json::{Value, json};
 use std::{

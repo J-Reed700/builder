@@ -16,8 +16,7 @@ use axum::{
 use builder_app::agent::undo::UndoManager;
 use builder_app::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
 use builder_config::{Config, ProfileOverrides};
-use builder_core::domain::session::SessionLocks;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::Workspace;
