@@ -163,7 +163,7 @@ impl ProfileOverrides {
             vec![canonical]
         } else {
             bail!(
-                "Cannot unset '{canonical}'; only optional settings (sampling, spend cap, key variable, routing targets) and headers.*, env_headers.* and extra_body.* keys can be unset (use reset to revert an override to config.toml)"
+                "Cannot unset '{canonical}'; only optional settings (sampling, key variable, routing targets) and headers.*, env_headers.* and extra_body.* keys can be unset (use reset to revert an override to config.toml)"
             );
         };
         Ok(affected)
@@ -216,13 +216,6 @@ impl ProfileOverrides {
                         .insert(sub.to_owned(), FieldPatch::Set(parsed));
                 } else {
                     self.parse_and_apply(&format!("{canonical}={val}"))?;
-                    // Older stores may hold a literal header value; it is
-                    // dropped with a warning and never applied again.
-                    self.ensure_storable().map_err(|_| {
-                        anyhow::anyhow!(
-                            "held a literal value, kept in plain text in the session store and now removed; put it in config.toml or use env:NAME, and consider rotating it if it was a credential"
-                        )
-                    })?;
                 }
             }
         }

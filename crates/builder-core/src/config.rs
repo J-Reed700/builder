@@ -14,7 +14,7 @@ pub use layers::{
     Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
     Source, Stack, Switched, TypedFlags, dropped_flags_notice, load_project,
 };
-pub use model_settings::{ModelPricing, ModelSettings};
+pub use model_settings::ModelSettings;
 pub use overrides::{
     DisplayedKeys, OverrideAction, ProfileOverrides, ROUTING_KEYS, ROUTING_ROLES,
     describe_override, describe_profile_setting, displayed_keys, supported_keys,
@@ -72,14 +72,6 @@ pub struct Profile {
     /// whenever that model is selected. See [`Profile::effective_for_model`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelSettings>,
-    /// What this profile's model costs, per million tokens. Without it no
-    /// cost is known, so [`Profile::max_cost_usd`] cannot be enforced; see
-    /// [`Profile::check_cost_cap`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ModelPricing>,
-    /// A cap in USD on what one session may spend through this profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost_usd: Option<f64>,
     /// How much hidden reasoning the model may spend. `None` leaves the
     /// model's own default; each API translates a level its own way. See
     /// [`ReasoningEffort`].
@@ -127,8 +119,6 @@ impl Default for Profile {
             completion: CompletionOptions::default(),
             extra_body: BTreeMap::new(),
             models: BTreeMap::new(),
-            pricing: None,
-            max_cost_usd: None,
             reasoning_effort: None,
             transport: TransportOptions::default(),
             stream: true,
@@ -187,6 +177,15 @@ impl Api {
     /// local KV cache to protect.
     pub fn has_server_extensions(self) -> bool {
         matches!(self, Self::OpenAi)
+    }
+
+    /// The base URL a profile of this API gets when none is given, for the
+    /// APIs with one hosted endpoint everybody uses.
+    pub fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some(ANTHROPIC_BASE_URL),
+            Self::OpenAi | Self::OpenAiResponses | Self::Gemini => None,
+        }
     }
 
     /// Top-level request-body keys the protocol sets itself. `extra_body` is
@@ -1801,54 +1800,6 @@ allow_shell_prefixes = ["cargo test"]
         assert!(empty.resolve_alias("a").is_err());
     }
 
-    #[test]
-    fn a_cost_cap_needs_a_price_for_the_model_that_runs() {
-        let mut profile = Profile {
-            max_cost_usd: Some(5.0),
-            ..Profile::default()
-        };
-        profile.validate().unwrap();
-        let message = format!("{:#}", profile.check_cost_cap().unwrap_err());
-        assert!(
-            message.contains("max_cost_usd") && message.contains("pricing"),
-            "{message}"
-        );
-
-        // Pricing on the profile covers every model it serves...
-        profile.pricing = Some(ModelPricing {
-            input_per_million: 1.0,
-            output_per_million: 2.0,
-            ..ModelPricing::default()
-        });
-        profile.check_cost_cap().unwrap();
-        // ...and the per-model entry prices the model that is selected.
-        profile.pricing = None;
-        profile.models.insert(
-            "priced".into(),
-            ModelSettings {
-                pricing: Some(ModelPricing::default()),
-                ..ModelSettings::default()
-            },
-        );
-        assert!(
-            profile
-                .effective_for_model("priced")
-                .check_cost_cap()
-                .is_ok()
-        );
-        assert!(
-            profile
-                .effective_for_model("other")
-                .check_cost_cap()
-                .is_err()
-        );
-
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            profile.max_cost_usd = Some(bad);
-            assert!(profile.validate().is_err(), "{bad}");
-        }
-    }
-
     fn small_profiles() -> (Profile, BTreeMap<String, Profile>) {
         let mut local = Profile::default();
         local.routing.small = Some(RoleTarget {
@@ -1945,8 +1896,6 @@ allow_shell_prefixes = ["cargo test"]
             "favorites",
             "fallback",
             "models",
-            "pricing",
-            "max_cost_usd",
             "permissions",
             "sandbox",
         ] {

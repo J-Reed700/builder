@@ -798,11 +798,14 @@ mod tests {
     #[test]
     fn escalation_goes_through_the_admission_every_other_run_uses() {
         let mut f = fixture(false);
-        // A spend cap needs a price, and `cloud` has none: the session could
-        // not start on it, so the router must not propose it.
+        // `cloud` routes its planner to a profile that does not exist: the
+        // session could not start on it, so the router must not propose it.
         let home = f._home.path().to_owned();
         let mut config = Config::load(&home).unwrap();
-        config.profiles.get_mut("cloud").unwrap().max_cost_usd = Some(1.0);
+        config.profiles.get_mut("cloud").unwrap().routing.planner = Some(RoleTarget {
+            profile: Some("clod".into()),
+            model: None,
+        });
         config.save(&home).unwrap();
         let error = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();
         assert_eq!(f.store.session(&f.id).unwrap().profile, "local");

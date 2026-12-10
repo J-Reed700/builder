@@ -128,44 +128,31 @@ async fn a_run_on_a_profile_with_a_dangling_reference_never_reaches_the_model() 
 }
 
 #[tokio::test]
-async fn a_remote_run_never_moves_to_a_fallback_the_projects_cap_cannot_cover() {
-    // The default profile is priced; its fallback has no price. A project's
-    // cap that arrives after the host started needs one on every target.
+async fn a_remote_run_never_moves_to_a_fallback_a_session_could_not_start_on() {
+    // The fallback routes its planner to a profile that does not exist, so a
+    // chat could not start on it.
     let host = Host::new(vec![json!("unavailable")], ApprovalMode::Ask).await;
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
     let mut primary = config.profiles[&name].clone();
-    primary.pricing = Some(builder_core::config::ModelPricing {
-        input_per_million: 0.0,
-        output_per_million: 0.0,
-        cache_read_per_million: None,
-        cache_write_per_million: None,
-    });
     primary.fallback = vec![builder_core::config::RoleTarget {
         profile: Some("bare".into()),
         model: None,
     }];
     let mut bare = primary.clone();
-    bare.pricing = None;
     bare.fallback.clear();
     bare.model = "bare-model".into();
+    bare.routing.planner = Some(builder_core::config::RoleTarget {
+        profile: Some("clod".into()),
+        model: None,
+    });
     config.profiles.insert(name, primary);
     config.profiles.insert("bare".into(), bare);
-    config
-        .trusted_workspaces
-        .push(builder_core::config::TrustedWorkspace::Path(
-            host.workspace.path().canonicalize().unwrap(),
-        ));
     config.save(host.home.path()).unwrap();
-    std::fs::write(
-        host.workspace.path().join(".builder.toml"),
-        "max_cost_usd = 2.0\n",
-    )
-    .unwrap();
     host.start(None).await;
     let state = host.phase(&["failed", "complete"]).await;
     assert_eq!(state["phase"], "failed", "{state}");
-    // Only the primary was asked: the unpriced fallback was never adopted.
+    // Only the primary was asked: the fallback was never adopted.
     let requests = host.requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_ne!(requests[0]["model"], "bare-model");
@@ -2134,6 +2121,29 @@ async fn a_failure_of_the_store_is_not_blamed_on_the_schedule_request() {
 }
 
 #[tokio::test]
+async fn managing_a_schedule_tells_a_missing_one_from_a_failing_store() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (status, created) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let manage = json!({"action": "pause"});
+    let missing = format!("schedules/{}", uuid::Uuid::new_v4());
+    let (status, body) = host.post_schedule(&missing, manage.clone()).await;
+    assert_eq!(status, 404, "{body}");
+    rusqlite::Connection::open(host.home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute_batch("DROP TABLE schedule_requests; DROP TABLE schedules")
+        .unwrap();
+    let existing = format!("schedules/{}", created["id"].as_str().unwrap());
+    let (status, body) = host.post_schedule(&existing, manage).await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
 async fn schedule_requests_are_validated_before_anything_is_saved() {
     let host = Host::new(vec![], ApprovalMode::Ask).await;
     let id = || uuid::Uuid::new_v4().to_string();
@@ -2907,7 +2917,6 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
         "api_key_env",
         "headers.X-Exfil",
         "extra_body.exfil",
-        "max_cost_usd",
     ] {
         assert!(
             endpoint_keys
@@ -4250,18 +4259,23 @@ async fn a_plain_memory_listing_marks_stale_notes_as_a_search_does() {
 
 /// RISK-2, RISK-3, decision 8 and 9.
 #[tokio::test]
-async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_cost_cap_and_confirm_is_a_ui_guard()
- {
+async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_run_and_confirm_is_a_ui_guard()
+{
     let host = Host::new(vec![answer("Saved")], ApprovalMode::Ask).await;
     let (elsewhere, _hits, server) = counting_server().await;
-    add_profile(&host, "capped", &elsewhere);
+    add_profile(&host, "broken", &elsewhere);
     let mut config = Config::load(host.home.path()).unwrap();
-    // A cost cap needs a price to be enforced against.
-    config.profiles.get_mut("capped").unwrap().max_cost_usd = Some(1.0);
+    // A planner routed to a profile that does not exist: the session could
+    // not start on it.
+    config.profiles.get_mut("broken").unwrap().routing.planner =
+        Some(builder_core::config::RoleTarget {
+            profile: Some("clod".into()),
+            model: None,
+        });
     config.save(host.home.path()).unwrap();
     let id = host.finished_chat().await;
     let response = host
-        .chat(&id, json!({"action":"switch_profile","profile":"capped"}))
+        .chat(&id, json!({"action":"switch_profile","profile":"broken"}))
         .await;
     assert_eq!(response.status(), 400);
     assert!(
@@ -4270,7 +4284,7 @@ async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_cost_cap_and
             .session(&id)
             .unwrap()
             .profile
-            != "capped"
+            != "broken"
     );
     // Under a read-only host a switch to a configured, runnable profile works.
     let (other, _hits, other_server) = counting_server().await;
@@ -4456,10 +4470,15 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     let host = Host::new(vec![answer("Saved")], ApprovalMode::Ask).await;
     let (elsewhere, _hits, server) = counting_server().await;
     add_profile(&host, "cloud", &elsewhere);
-    add_profile(&host, "capped", &elsewhere);
+    add_profile(&host, "broken", &elsewhere);
     let mut config = Config::load(host.home.path()).unwrap();
-    // A cost cap with no price: admission refuses a move to it.
-    config.profiles.get_mut("capped").unwrap().max_cost_usd = Some(1.0);
+    // A planner routed to a profile that does not exist: admission refuses a
+    // move to it.
+    config.profiles.get_mut("broken").unwrap().routing.planner =
+        Some(builder_core::config::RoleTarget {
+            profile: Some("clod".into()),
+            model: None,
+        });
     config.save(host.home.path()).unwrap();
     let id = host.finished_chat().await;
 
@@ -4483,7 +4502,7 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     // adopted; so is every key that would move the endpoint.
     let before = host.stored_overrides(&id);
     for assignment in [
-        "routing.planner=capped/",
+        "routing.planner=broken/",
         "routing.planner=ghost/",
         "base_url=http://127.0.0.1:1/v1",
         "headers.X-Exfil=1",
@@ -4508,13 +4527,13 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
         let response = host
             .chat(
                 &id,
-                json!({"action":"set_overrides","set":[format!("{key}=capped/")]}),
+                json!({"action":"set_overrides","set":[format!("{key}=broken/")]}),
             )
             .await;
         assert_eq!(response.status(), 400, "{key:?}");
         let text = response.text().await.unwrap();
         assert!(
-            text.contains("routing.planner") && text.contains("max_cost_usd"),
+            text.contains("routing.planner") && text.contains("clod"),
             "{text}"
         );
         assert_eq!(host.stored_overrides(&id), before, "{key:?}");
@@ -4522,13 +4541,13 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     let refused = host
         .chat(
             &id,
-            json!({"action":"set_overrides","set":["routing.planner=capped/"]}),
+            json!({"action":"set_overrides","set":["routing.planner=broken/"]}),
         )
         .await
         .text()
         .await
         .unwrap();
-    assert!(refused.contains("max_cost_usd"), "{refused}");
+    assert!(refused.contains("clod"), "{refused}");
 
     // The role can be cleared again.
     host.chat_ok(

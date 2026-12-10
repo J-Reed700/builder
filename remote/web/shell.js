@@ -2,22 +2,16 @@
 import { api } from './api.js';
 import { openDoctor } from './doctor.js';
 import { $, el, empty, folderLabel, notice } from './dom.js';
+import { isDrawerOpen, setDrawer } from './drawer.js';
 import { browse } from './files.js';
 import { openMemory } from './memories.js';
 import { openSchedules } from './schedules.js';
 import { openSession } from './sessions.js';
 import { escalate, openSettings } from './settings.js';
 import { app } from './state.js';
-import { setInspector } from './transcript.js';
+import { setInspector } from './inspector.js';
 
-let drawerOpen = false, commands = [], paletteItems = [], paletteIndex = 0;
-// Keep keyboard focus in the phone drawer while the workspace is covered.
-export function setDrawer(open) {
-  const wasOpen = drawerOpen; drawerOpen = open;
-  $('side').setAttribute('data-open', String(open)); $('menu').setAttribute('aria-expanded', String(open));
-  for (const id of ['workspace-main', 'side-top', 'new']) $(id).inert = open;
-  if (open) $('search').focus(); else if (wasOpen) $('menu').focus();
-}
+let commands = [], paletteItems = [], paletteIndex = 0;
 function press(id) {
   const button = $(id);
   if (button.hidden || button.disabled) notice('That command is not available for this chat right now.');
@@ -86,10 +80,10 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.key === 'Escape') {
-    if (drawerOpen) setDrawer(false);
+    if (isDrawerOpen()) setDrawer(false);
     if ($('chat-tools').open) { $('chat-tools').open = false; $('chat-tools').querySelector('summary').focus(); }
   }
-  if (!drawerOpen || event.key !== 'Tab') return;
+  if (!isDrawerOpen() || event.key !== 'Tab') return;
   const focusable = [...$('drawer').querySelectorAll('button, input, select')].filter(item => !item.disabled && item.getClientRects().length);
   const first = focusable[0], last = focusable.at(-1);
   if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
@@ -108,7 +102,7 @@ document.addEventListener('close', event => {
   }
 }, true);
 if (typeof matchMedia === 'function') matchMedia('(min-width: 561px)').addEventListener('change', event => {
-  if (event.matches && drawerOpen) { setDrawer(false); $('search').focus(); }
+  if (event.matches && isDrawerOpen()) { setDrawer(false); $('search').focus(); }
 });
 $('menu').onclick = () => setDrawer(true); $('drawer-close').onclick = () => setDrawer(false);
 

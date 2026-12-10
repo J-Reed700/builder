@@ -1,6 +1,7 @@
 // Chat management: rename, rewind, undo (with confirmation), cancel and compact, then archive and transcript export.
 import { api } from './api.js';
-import { drafts, run } from './chat.js';
+import { run } from './chat.js';
+import { drafts } from './composer.js';
 import { $, el, error, guard, notice } from './dom.js';
 import { openSession, sessions } from './sessions.js';
 import { app } from './state.js';
@@ -17,6 +18,7 @@ $('rename').onclick = () => showDialog('rename', 'Name this chat', 'Choose a nam
 $('rewind').onclick = () => showDialog('rewind', 'Rewind the last turn?', 'The latest user turn and its replies will be archived. Its prompt returns to the composer, replacing any unsent draft in this chat. Files and commands already executed are not undone.', 'Rewind turn');
 $('undo').onclick = () => showDialog('undo', 'Undo the last turn and restore files?', 'The latest user turn is archived and the files it changed are restored from checkpoints. The host may ask you to confirm the list first.', 'Undo turn');
 $('cancel-turn').onclick = () => showDialog('cancel', 'Cancel the saved turn?', 'Close this unfinished turn without replaying tools. Completed effects remain; uncertain tool execution still requires inspection on the host.', 'Cancel turn');
+$('compact').onclick = () => showDialog('compact', 'Compact context?', 'Builder will summarize older context for this chat. The complete original transcript stays saved and exportable.', 'Compact');
 $('dialog-cancel').onclick = () => $('manage-dialog').close();
 // The host lists the files an undo would restore or delete and waits. The undo
 // is sent again with `confirm: true` only when the person confirms that list.

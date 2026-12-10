@@ -70,14 +70,7 @@ impl Workspace {
         // Judged by content, before the size limit, so a large screenshot is
         // told apart from a large text file.
         let mut file = std::fs::File::open(path).context("Cannot open source file")?;
-        // A single read may return fewer bytes than there are, so read to the
-        // end of what tells an image from text, or to the end of the file.
-        let mut head = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(&mut file, builder_core::image::SNIFF_BYTES),
-            &mut head,
-        )
-        .context("Cannot open source file")?;
+        let head = builder_core::image::sniff(&mut file).context("Cannot open source file")?;
         if let Some(media_type) = builder_core::image::media_type(&head) {
             let kind = media_type.trim_start_matches("image/").to_ascii_uppercase();
             anyhow::bail!(

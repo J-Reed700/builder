@@ -252,33 +252,6 @@ impl Secret {
         Ok(Self::Literal(value.to_owned()))
     }
 
-    /// A typed value that is exactly a reference to the environment: `env:NAME`,
-    /// `${NAME}`, or one scheme word before it (`Bearer ${NAME}`). The session
-    /// database stores `/set` values in plain text, so anything with a literal
-    /// part beyond that is refused there rather than kept: only a whole
-    /// reference is guaranteed to hold no credential. The error never repeats
-    /// the text.
-    pub fn reference(value: &str) -> Result<Self> {
-        let parts = spans(value)?;
-        let scheme_word = |text: &str| {
-            text.is_empty()
-                || text.strip_suffix(' ').is_some_and(|word| {
-                    word.starts_with(|c: char| c.is_ascii_alphabetic())
-                        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-        };
-        let exact = match parts.as_slice() {
-            [Span::Var(_)] => true,
-            [Span::Text(before), Span::Var(_), Span::Text("")] => scheme_word(before),
-            _ => false,
-        };
-        ensure!(
-            exact,
-            "Expected exactly an environment reference (env:NAME, ${{NAME}} or Bearer ${{NAME}}); a value with literal text is not stored in session overrides. Put it in the config file, or move the literal part into an environment variable"
-        );
-        Ok(Self::Literal(value.to_owned()))
-    }
-
     /// Support the local environment forms used by Continue and OpenCode. For
     /// importing only: typed values use the `env:` / `${}` grammar.
     pub fn imported(value: String) -> Result<Self> {
@@ -379,7 +352,6 @@ mod tests {
             for error in [
                 secret.validate().unwrap_err(),
                 secret.resolve().unwrap_err(),
-                Secret::reference(form).unwrap_err(),
                 Secret::typed(form).unwrap_err(),
             ] {
                 assert!(
@@ -474,43 +446,6 @@ mod tests {
         // Not a name at all: masked too.
         assert!(display_env_name("sk-live-SECRET123").starts_with("sk-l…"));
         assert!(!display_env_name("sk-live-SECRET123").contains("SECRET"));
-    }
-
-    /// A session-stored header is exactly a reference, or one scheme word then
-    /// one: any other literal part is refused.
-    #[test]
-    fn a_stored_reference_is_exact() {
-        for ok in [
-            "env:TOKEN",
-            "${TOKEN}",
-            "Bearer ${TOKEN}",
-            "token ${TOKEN}",
-            "X-Api-Key ${TOKEN}",
-        ] {
-            Secret::reference(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
-        }
-        for bad in [
-            "Bearer sk-live-REAL${SUFFIX}",
-            "sk-live-REAL${SUFFIX}",
-            "${A}${B}",
-            "${A} tail",
-            "Bearer  ${A}",
-            "two words ${A}",
-            "Bearer ${A}x",
-            "plain",
-        ] {
-            let error = Secret::reference(bad).unwrap_err();
-            assert!(!format!("{error:#}").contains("REAL"), "{bad}: {error:#}");
-            assert!(Secret::reference(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_reference_must_read_the_environment() {
-        Secret::reference("env:A_B").unwrap();
-        Secret::reference("Bearer ${A_B}").unwrap();
-        assert!(Secret::reference("plain-literal").is_err());
-        assert!(Secret::reference("cost$5").is_err());
     }
 
     #[test]

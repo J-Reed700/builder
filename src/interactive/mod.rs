@@ -745,7 +745,7 @@ pub(crate) fn prepare_images<P>(
         home: home.as_deref(),
     };
     match attach {
-        Attach::Composer => input::extract(text, &origin),
+        Attach::Composer => Ok(input::extract(text, &origin)),
         Attach::Command => input::extract_explicit(text, &origin),
         Attach::Flags([]) => Ok(input::Prepared::plain(text)),
         Attach::Flags(paths) => input::attach_paths(text, paths, &origin),

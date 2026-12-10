@@ -553,12 +553,13 @@ pub(super) async fn stream(
 }
 
 /// How Gemini carries a thinking level and which sampling fields it takes:
-/// no `min_p` or penalties exist on this wire, and nothing is rejected.
+/// no `min_p` or penalties exist on this wire, and nothing is rejected, so
+/// there is no reason to give for a rejection.
 pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     extra_body_replaces: None,
     unsupported_sampling: &["min_p", "presence_penalty", "frequency_penalty"],
     rejected_sampling: |_, _| &[],
-    rejection_why: |model| format!("{model} reasons and rejects them"),
+    rejection_why: |_| String::new(),
     reasoning_on: |_, _, _, _| false,
     effort_note: |model, level, _| {
         effort::gemini(model, level, usize::MAX / 2)

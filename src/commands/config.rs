@@ -566,10 +566,10 @@ pub(crate) fn run(
             max_output_tokens,
         } => {
             let api: config::Api = (*api).into();
-            let base_url = match (base_url, api) {
+            let base_url = match (base_url, api.default_base_url()) {
                 (Some(url), _) => url.clone(),
-                (None, config::Api::Anthropic) => config::ANTHROPIC_BASE_URL.into(),
-                (None, api) => anyhow::bail!("--base-url is required for api {api}"),
+                (None, Some(url)) => url.into(),
+                (None, None) => anyhow::bail!("--base-url is required for api {api}"),
             };
             let profile = Profile {
                 api,

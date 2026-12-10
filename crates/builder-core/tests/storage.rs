@@ -1256,7 +1256,7 @@ fn provider_state_survives_the_journal_and_a_checkpoint() {
     );
 }
 
-fn billed(prompt: u64, output: u64) -> builder_core::protocol::Usage {
+fn reported(prompt: u64, output: u64) -> builder_core::protocol::Usage {
     builder_core::protocol::Usage {
         prompt_tokens: Some(prompt),
         completion_tokens: Some(output),
@@ -1266,60 +1266,89 @@ fn billed(prompt: u64, output: u64) -> builder_core::protocol::Usage {
 }
 
 #[test]
-fn the_cost_ledger_adds_each_response_to_its_model() {
+fn the_usage_ledger_adds_each_response_to_its_model() {
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("t", "p", home.path(), "s").unwrap();
-    assert!(store.session_costs(&id).unwrap().is_empty());
-    assert_eq!(store.session_spend(&id).unwrap(), 0.0);
-    store
-        .record_cost(&id, "big", &billed(100, 5), Some(0.25))
-        .unwrap();
-    store
-        .record_cost(&id, "big", &billed(200, 7), Some(0.5))
-        .unwrap();
-    store
-        .record_cost(&id, "local", &billed(50, 1), None)
-        .unwrap();
-    let costs = store.session_costs(&id).unwrap();
-    let big = costs.iter().find(|c| c.model == "big").unwrap();
+    assert!(store.session_usage(&id).unwrap().is_empty());
+    store.record_usage(&id, "big", &reported(100, 5)).unwrap();
+    store.record_usage(&id, "big", &reported(200, 7)).unwrap();
+    store.record_usage(&id, "local", &reported(50, 1)).unwrap();
+    let usage = store.session_usage(&id).unwrap();
+    let big = usage.iter().find(|u| u.model == "big").unwrap();
     assert_eq!(
         (
             big.calls,
-            big.unpriced_calls,
             big.prompt_tokens,
             big.cached_tokens,
             big.output_tokens
         ),
-        (2, 0, 300, 20, 12)
+        (2, 300, 20, 12)
     );
-    assert!((big.usd - 0.75).abs() < 1e-12);
-    let local = costs.iter().find(|c| c.model == "local").unwrap();
-    assert_eq!((local.calls, local.unpriced_calls, local.usd), (1, 1, 0.0));
-    assert!((store.session_spend(&id).unwrap() - 0.75).abs() < 1e-12);
+    let local = usage.iter().find(|u| u.model == "local").unwrap();
+    assert_eq!((local.calls, local.prompt_tokens), (1, 50));
 }
 
 #[test]
-fn a_subagent_spends_from_its_parents_ledger_and_survives_reopening() {
+fn a_subagent_records_into_its_parents_ledger_and_survives_reopening() {
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let parent = store.create("t", "p", home.path(), "s").unwrap();
     let child = store
         .create_subagent(&parent, "call-1", "child", "s")
         .unwrap();
-    store
-        .record_cost(&parent, "m", &billed(1, 1), Some(1.0))
-        .unwrap();
+    store.record_usage(&parent, "m", &reported(1, 1)).unwrap();
     let mut other_connection = store.reopen().unwrap();
     other_connection
-        .record_cost(&child, "m", &billed(1, 1), Some(2.0))
+        .record_usage(&child, "m", &reported(1, 1))
         .unwrap();
     drop(other_connection);
     drop(store);
     let store = Store::open(home.path()).unwrap();
-    assert!((store.session_spend(&parent).unwrap() - 3.0).abs() < 1e-12);
-    assert!((store.session_spend(&child).unwrap() - 3.0).abs() < 1e-12);
-    assert_eq!(store.session_costs(&parent).unwrap()[0].calls, 2);
+    assert_eq!(store.session_usage(&parent).unwrap()[0].calls, 2);
+    assert_eq!(store.session_usage(&child).unwrap()[0].calls, 2);
+}
+
+/// A journal the build that still priced calls wrote has `usd` columns in its
+/// ledger. It opens, its sessions load and resume, and its token counts read.
+#[test]
+fn a_journal_from_the_build_that_priced_calls_still_opens_and_resumes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("keep me", "p", home.path(), "s").unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    db.execute_batch(
+        "DROP TABLE model_costs;
+         CREATE TABLE model_costs (
+            session_id TEXT NOT NULL REFERENCES sessions(id),
+            model TEXT NOT NULL,
+            calls INTEGER NOT NULL,
+            unpriced_calls INTEGER NOT NULL,
+            prompt_tokens INTEGER NOT NULL,
+            cached_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            usd REAL NOT NULL,
+            PRIMARY KEY(session_id, model));",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO model_costs VALUES (?1,'big',2,0,300,20,12,0.75)",
+        [&id],
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(home.path()).unwrap();
+    assert_eq!(store.session(&id).unwrap().title, "keep me");
+    let usage = store.session_usage(&id).unwrap();
+    assert_eq!(
+        (
+            usage[0].calls,
+            usage[0].prompt_tokens,
+            usage[0].output_tokens
+        ),
+        (2, 300, 12)
+    );
 }
 
 #[test]
@@ -1429,6 +1458,36 @@ fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
 }
 
 #[test]
+fn the_same_picture_under_two_names_keeps_a_marker_for_each() {
+    use builder_core::protocol::{Message, Role};
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("img", "local", home.path(), "system").unwrap();
+    let a = ImageRef::attach("a.png", &tiny_png()).unwrap();
+    let b = ImageRef::attach("b.png", &tiny_png()).unwrap();
+    assert_eq!(a.hash, b.hash);
+    store
+        .append(
+            &id,
+            &Message::text(Role::User, "two").with_images(vec![a, b]),
+        )
+        .unwrap();
+    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute("UPDATE image_blobs SET last_used=1", [])
+        .unwrap();
+    assert_eq!(store.expire_images(30).unwrap(), 1);
+    let page = serde_json::to_value(store.history_page(&id, i64::MAX, false).unwrap()).unwrap();
+    assert_eq!(
+        page["entries"].as_array().unwrap().last().unwrap()["image_markers"],
+        serde_json::json!({
+            "0": "[image no longer stored: a.png]",
+            "1": "[image no longer stored: b.png]",
+        })
+    );
+}
+
+#[test]
 fn the_transcript_names_each_picture_whose_bytes_expired() {
     use builder_core::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
@@ -1463,7 +1522,7 @@ fn the_transcript_names_each_picture_whose_bytes_expired() {
     let entry = all["entries"].as_array().unwrap().last().unwrap();
     assert_eq!(
         entry["image_markers"],
-        serde_json::json!({ gone.hash.clone(): "[image no longer stored: gone.png]" })
+        serde_json::json!({ "1": "[image no longer stored: gone.png]" })
     );
     // The reference stays on the message; only the bytes are gone.
     assert_eq!(entry["message"]["images"].as_array().unwrap().len(), 2);
