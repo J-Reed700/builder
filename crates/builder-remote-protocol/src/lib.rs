@@ -349,11 +349,7 @@ mod tests {
             .filter(|(path, ..)| path.ends_with(".js"))
             .map(|(path, _, body)| ((*path).to_owned(), imports(path, body)))
             .collect();
-        if let Some(found) = cycle(&graph) {
-            panic!(
-                "the web client's modules import each other in a cycle: {}",
-                found.join(" -> ")
-            );
-        }
+        // On failure the assertion shows the modules along the cycle.
+        assert_eq!(cycle(&graph), None);
     }
 }
