@@ -22,7 +22,7 @@ use builder_core::{
     store::{AttemptOutcome, Store, ToolOutcome},
     todo::List as TodoList,
 };
-use builder_provider::{Event, OutputLimit, Provider};
+use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use builder_tools::Action;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -545,6 +545,21 @@ async fn run_loop<P: Provider>(
                 {
                     emit(AgentEvent::OutputRecovery { budget });
                     continue;
+                }
+                // The endpoint kept failing after its own retries: another
+                // target the user configured may answer.
+                if error.is::<TransientFailure>()
+                    && let Access::Routed { router, .. } = &access
+                    && let Some(proposal) = router.propose_fallback(&error)?
+                {
+                    match route_round(&mut access, proposal, &mut setup, allowance, emit).await {
+                        Ok(_) => continue,
+                        Err(switch) => {
+                            return Err(
+                                error.context(format!("The fallback failed too: {switch:#}"))
+                            );
+                        }
+                    }
                 }
                 return Err(error);
             }

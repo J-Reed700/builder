@@ -289,11 +289,19 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         };
         let guard = store.lock(&session)?;
         Ok((
-            store, guard, config, profile, small, session, request, workspace, permit, gate,
+            store,
+            guard,
+            config,
+            (name, profile, small),
+            session,
+            request,
+            workspace,
+            permit,
+            gate,
         ))
     })
     .await;
-    let (store, guard, config, profile, small, session, request, workspace, permit, gate) =
+    let (store, guard, config, (name, profile, small), session, request, workspace, permit, gate) =
         match prepared {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) => return failure(error),
@@ -361,6 +369,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             store,
                             guard,
                             config,
+                            profile_name: name,
                             profile,
                             small,
                             request,
@@ -437,6 +446,7 @@ struct RunInput {
     /// Held for the whole run and released before its terminal phase is published.
     guard: SessionGuard,
     config: Config,
+    profile_name: String,
     profile: builder_core::config::Profile,
     /// Where the agent's utility calls go (`routing.small`).
     small: Option<builder_core::config::Profile>,
@@ -456,6 +466,7 @@ async fn drive(
         mut store,
         guard,
         config,
+        profile_name,
         profile,
         small,
         request,
@@ -484,6 +495,11 @@ async fn drive(
         utility: None,
     };
     agent.route_utility_to(small)?;
+    let mut router = crate::agent::MacroPhaseRouter::new(
+        profile_name,
+        agent.profile.clone(),
+        config.profiles.clone(),
+    );
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
     if let RunAction::Message { prompt } = &request.operation
@@ -502,7 +518,10 @@ async fn drive(
         _ = cancelled(&mut cancel) => None,
         result = tokio::time::timeout(Duration::from_secs(3600), async {
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
-            else { agent.run(&mut store, &mut emit, &mut approve).await }
+            else {
+                let router = router.is_active().then_some(&mut router);
+                agent.run_with_options(&mut store, &mut emit, &mut approve, crate::agent::RunOptions { router }).await
+            }
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
     store.interrupt_attempts(&session)?;
