@@ -13,10 +13,12 @@ pub struct HistoryEntry {
     pub active: bool,
     pub message: Message,
     /// For each picture of `message` whose bytes are no longer stored (they
-    /// expired), by hash, the text that stands for it: the same marker the
-    /// model is sent. Absent when every picture is stored.
+    /// expired), by its position in `message.images`, the text that stands
+    /// for it: the same marker the model is sent. Pictures with the same
+    /// bytes under different names each keep their own. Absent when every
+    /// picture is stored.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub image_markers: BTreeMap<String, String>,
+    pub image_markers: BTreeMap<usize, String>,
 }
 
 #[derive(Serialize)]
@@ -75,9 +77,9 @@ impl Store {
             bytes += body.len();
             let message: Message = serde_json::from_str(&body)?;
             let mut image_markers = BTreeMap::new();
-            for image in &message.images {
+            for (at, image) in message.images.iter().enumerate() {
                 if !self.image_stored(&image.hash)? {
-                    image_markers.insert(image.hash.clone(), image.unavailable_marker());
+                    image_markers.insert(at, image.unavailable_marker());
                 }
             }
             entries.push(HistoryEntry {
