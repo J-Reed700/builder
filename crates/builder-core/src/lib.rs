@@ -3,6 +3,7 @@ pub mod atomic_file;
 pub mod code_index;
 pub mod config;
 pub mod execution;
+pub mod image;
 mod lockfile;
 pub mod markers;
 pub mod protocol;

@@ -60,6 +60,7 @@ mod tests {
             .append(
                 &id,
                 &Message {
+                    images: vec![],
                     role: Role::Assistant,
                     content: Some("Running check".into()),
                     reasoning: None,
