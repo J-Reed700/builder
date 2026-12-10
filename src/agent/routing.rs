@@ -48,7 +48,7 @@
 
 use anyhow::{Result, bail, ensure};
 use builder_core::{
-    config::{Api, Profile, ProfileOverrides, RoleRouting, RoleTarget},
+    config::{Admission, Api, Profile, ProfileOverrides, RoleRouting, RoleTarget},
     research::Phase,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,6 +183,10 @@ struct Standing {
     /// The current phase's target has been resolved and applied, or the user
     /// chose one explicitly. Until then the next round resolves it.
     entered: bool,
+    /// A stall escalation was refused and the user has been told, so the
+    /// notice is not repeated while the same stall lasts. Cleared when a round
+    /// is no longer stalled.
+    refusal_told: bool,
 }
 
 /// A profile name and model: what failover calls one place to run, and the
@@ -205,8 +209,13 @@ pub struct RouteProposal {
 }
 
 impl RouteProposal {
+    /// Add `notice` to what the proposal already says (a refusal), never
+    /// replacing it.
     fn with_notice(mut self, notice: Option<String>) -> Self {
-        self.notice = notice;
+        self.notice = match (self.notice.take(), notice) {
+            (Some(said), Some(more)) => Some(format!("{said}\n{more}")),
+            (said, more) => said.or(more),
+        };
         self
     }
 
@@ -249,6 +258,9 @@ pub struct MacroPhaseRouter {
     /// not in a run, because the session stays on the reviewer when a run is
     /// interrupted and `/retry` starts another.
     stall_handoff: usize,
+    /// Whether a session may start on a target at all (see
+    /// [`Self::with_admission`]); every move the router proposes passes it.
+    admission: Option<Admission>,
 }
 
 impl MacroPhaseRouter {
@@ -268,6 +280,7 @@ impl MacroPhaseRouter {
                 plan_mode: false,
                 escalated: false,
                 entered: false,
+                refusal_told: false,
             },
             home_profile,
             available_profiles,
@@ -279,6 +292,36 @@ impl MacroPhaseRouter {
             profile_switches: 0,
             unavailable: BTreeSet::new(),
             stall_handoff: 0,
+            admission: None,
+        }
+    }
+
+    /// Never propose a move that `admission` refuses: a target the session
+    /// would refuse to start on (a project's cost cap with no price for the
+    /// target's model, a reference that does not resolve) is skipped, so the
+    /// agent is never moved where the session cannot follow. A fallback chain
+    /// goes on to its next target; a phase's role stays where it is and the
+    /// proposal's notice says why; an explicit `/escalate` is an error naming
+    /// the reason. Without it every resolvable target is admitted.
+    #[must_use]
+    pub fn with_admission(mut self, admission: Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Replace the admission, when the session's config or stack changed.
+    pub fn set_admission(&mut self, admission: Admission) {
+        self.admission = Some(admission);
+    }
+
+    fn admitted(&self, target: &ResolvedTarget) -> Result<()> {
+        match &self.admission {
+            Some(admit) => admit.check(
+                &target.profile_name,
+                &target.profile,
+                !target.is_cross_profile,
+            ),
+            None => Ok(()),
         }
     }
 
@@ -368,6 +411,18 @@ impl MacroPhaseRouter {
 
     pub fn refresh_profiles(&mut self, profiles: BTreeMap<String, Profile>) {
         self.available_profiles = profiles;
+    }
+
+    /// Tell the router which server the agent is on now, after the session
+    /// rebuilt the agent from its own overrides (`/set base_url=`, `/set api=`).
+    /// The router's transitions compare targets with this endpoint, so a copy
+    /// that lags would see the session as having left it.
+    pub fn sync_external_endpoint(&mut self, base_url: &str, api: Api) {
+        if self.active_base_url != base_url || self.active_api != api {
+            self.generation += 1;
+            base_url.clone_into(&mut self.active_base_url);
+            self.active_api = api;
+        }
     }
 
     /// Synchronize router state after an explicit user `/profile <name>`
@@ -462,6 +517,7 @@ impl MacroPhaseRouter {
                 plan_mode: true,
                 escalated: false,
                 entered: true,
+                refusal_told: false,
             };
             let target = self.resolve_role(MacroPhase::Plan)?;
             return Ok(self.proposal(next, target, TransitionReason::PlanModeEntered));
@@ -479,6 +535,7 @@ impl MacroPhaseRouter {
             plan_mode: false,
             escalated: false,
             entered: true,
+            refusal_told: false,
         };
         let target = self.resolve_role(MacroPhase::Implement)?;
         Ok(self.proposal(next, target, TransitionReason::PlanModeExited))
@@ -503,6 +560,9 @@ impl MacroPhaseRouter {
             };
             self.resolve_target(&reviewer)?
         };
+        self.admitted(&target).map_err(|error| {
+            error.context(format!("Cannot escalate to '{}'", target.profile_name))
+        })?;
         let next = Standing {
             phase: MacroPhase::Review,
             escalated: true,
@@ -520,9 +580,11 @@ impl MacroPhaseRouter {
     /// rest of the session, so a chain cannot ping-pong. The phase stands.
     ///
     /// # Errors
-    /// A fallback target that cannot be resolved.
+    /// A fallback target that cannot be resolved, or a chain whose targets the
+    /// session would all refuse (the error names each reason).
     pub fn propose_fallback(&self, failure: &anyhow::Error) -> Result<Option<RouteProposal>> {
         let failed = (self.active_profile_name.clone(), self.active_model.clone());
+        let mut refused = Vec::new();
         for target in &self.home_profile.fallback {
             let resolved = self.resolve_target(target)?;
             let key = (
@@ -530,6 +592,10 @@ impl MacroPhaseRouter {
                 resolved.profile.model.clone(),
             );
             if key == failed || self.unavailable.contains(&key) {
+                continue;
+            }
+            if let Err(error) = self.admitted(&resolved) {
+                refused.push(format!("{}/{}: {error:#}", key.0, key.1));
                 continue;
             }
             let Some(transition) =
@@ -549,6 +615,13 @@ impl MacroPhaseRouter {
                 generation: self.generation,
             }));
         }
+        // A chain that ended because every target it had was refused says
+        // so, rather than looking like a chain with nothing configured.
+        ensure!(
+            refused.is_empty(),
+            "no fallback could be used: {}",
+            refused.join("; ")
+        );
         Ok(None)
     }
 
@@ -564,10 +637,14 @@ impl MacroPhaseRouter {
         }
 
         // Optional automatic cloud escalation on repeated stall recovery.
+        let stalled = signal.stall_recoveries >= 2 || signal.failure_recoveries >= 2;
+        if !stalled {
+            standing.refusal_told = false;
+        }
         if self.home_profile.routing.escalate_on_stall
             && !standing.escalated
             && self.home_profile.routing.reviewer.is_some()
-            && (signal.stall_recoveries >= 2 || signal.failure_recoveries >= 2)
+            && stalled
         {
             match self.resolve_role(MacroPhase::Review) {
                 Ok(Some(target)) => {
@@ -577,11 +654,20 @@ impl MacroPhaseRouter {
                         entered: true,
                         ..standing
                     };
-                    return Ok(self.proposal(
-                        next,
-                        Some(target),
-                        TransitionReason::StallEscalation,
-                    ));
+                    let mut proposal =
+                        self.proposal(next, Some(target), TransitionReason::StallEscalation);
+                    // A refused escalation did not happen: the session is not
+                    // on the reviewer, and `/escalate` may still be asked.
+                    // The refusal is said once for a stall, not every round it
+                    // lasts.
+                    if proposal.notice.is_some() {
+                        proposal.next.escalated = standing.escalated;
+                        if standing.refusal_told {
+                            proposal.notice = None;
+                        }
+                        proposal.next.refusal_told = true;
+                    }
+                    return Ok(proposal);
                 }
                 Ok(None) => {}
                 // A stall is a bad moment to abort: report it, and do not ask
@@ -634,9 +720,20 @@ impl MacroPhaseRouter {
         target: Option<ResolvedTarget>,
         reason: TransitionReason,
     ) -> RouteProposal {
+        // A target the session could not start on is not proposed: the phase
+        // advances and the session stays where it is, with the reason.
+        let refused = target.as_ref().and_then(|target| {
+            self.admitted(target).err().map(|error| {
+                format!(
+                    "Not moving to {}/{}: {error:#}",
+                    target.profile_name, target.profile.model
+                )
+            })
+        });
         // A target that failed stays failed: the phase advances and the
         // session stays where it is.
         let transition = target
+            .filter(|_| refused.is_none())
             .filter(|target| {
                 !self
                     .unavailable
@@ -646,7 +743,7 @@ impl MacroPhaseRouter {
         RouteProposal {
             next,
             transition,
-            notice: None,
+            notice: refused,
             failed: None,
             generation: self.generation,
         }
@@ -1239,5 +1336,166 @@ mod tests {
         // Its roles take over at the next phase.
         let transition = observe(&mut router, implementing()).expect("implementer");
         assert_eq!(transition.to_model, "qwen4-35b-a3b");
+    }
+
+    /// An admission that refuses the profile `claude`, as a session with a cost
+    /// cap would for a target that has no price.
+    fn refusing_claude() -> Admission {
+        Admission::new(|name: &str, _: &Profile, _: bool| {
+            anyhow::ensure!(
+                name != "claude",
+                "max_cost_usd is set but 'claude' has no pricing"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_target_the_session_would_refuse_is_never_proposed() {
+        // Failover: the only fallback is refused, so the failure ends the run
+        // instead of moving the agent where the session cannot follow.
+        let router = failing_over_router().with_admission(refusing_claude());
+        let error = router
+            .propose_fallback(&anyhow::anyhow!("HTTP 503"))
+            .unwrap_err();
+        // ...and the error says why none was used, rather than nothing.
+        let said = format!("{error:#}");
+        assert!(
+            said.contains("claude") && said.contains("no pricing"),
+            "{said}"
+        );
+        // A chain goes on to the next admitted target.
+        let (mut local, mut profiles) = local_and_cloud_profiles();
+        local.fallback = vec![
+            RoleTarget {
+                profile: Some("claude".into()),
+                model: None,
+            },
+            RoleTarget {
+                profile: None,
+                model: Some("backup".into()),
+            },
+        ];
+        profiles.insert("local".into(), local.clone());
+        let router = MacroPhaseRouter::new("local".into(), local, profiles)
+            .with_admission(refusing_claude());
+        let proposal = router
+            .propose_fallback(&anyhow::anyhow!("HTTP 503"))
+            .unwrap()
+            .expect("the second target");
+        assert_eq!(proposal.transition().unwrap().to_model, "backup");
+    }
+
+    #[test]
+    fn a_role_that_is_refused_leaves_the_session_where_it_is_and_says_why() {
+        let (mut local, mut profiles) = local_and_cloud_profiles();
+        local.routing.planner = Some(RoleTarget {
+            profile: Some("claude".into()),
+            model: None,
+        });
+        profiles.insert("local".into(), local.clone());
+        let router = MacroPhaseRouter::new("local".into(), local, profiles)
+            .with_admission(refusing_claude());
+        // The planner is `claude`: no move, and the notice says why.
+        let proposal = router.propose_plan_mode(true).unwrap();
+        assert!(proposal.transition().is_none());
+        assert!(proposal.notice().unwrap().contains("no pricing"));
+        // The reviewer is `claude` too: `/escalate` is an error naming the reason.
+        let error = router.propose_escalation(None).unwrap_err();
+        assert!(format!("{error:#}").contains("no pricing"), "{error:#}");
+        let proposal = router.propose_escalation(Some("local")).unwrap();
+        assert!(proposal.transition().is_none());
+    }
+
+    #[test]
+    fn a_refused_phase_role_in_a_run_is_said_not_overwritten() {
+        let (mut local, mut profiles) = local_and_cloud_profiles();
+        local.routing.implementer = Some(RoleTarget {
+            profile: Some("claude".into()),
+            model: None,
+        });
+        profiles.insert("local".into(), local.clone());
+        let mut router = MacroPhaseRouter::new("local".into(), local, profiles)
+            .with_admission(refusing_claude());
+        let first = router.propose_round(planning(Phase::Diagnose)).unwrap();
+        router.commit(first).unwrap();
+        let proposal = router.propose_round(implementing()).unwrap();
+        assert!(proposal.transition().is_none());
+        assert!(
+            proposal
+                .notice()
+                .is_some_and(|said| said.contains("no pricing")),
+            "{:?}",
+            proposal.notice()
+        );
+    }
+
+    #[test]
+    fn a_notice_is_joined_to_a_refusal_never_replacing_it() {
+        let proposal = RouteProposal {
+            next: router().standing,
+            transition: None,
+            notice: Some("first".into()),
+            failed: None,
+            generation: 0,
+        };
+        let joined = proposal.with_notice(Some("second".into()));
+        assert_eq!(joined.notice(), Some("first\nsecond"));
+        assert_eq!(joined.with_notice(None).notice(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn a_refused_stall_escalation_does_not_latch_and_escalate_still_says_why() {
+        let mut router = router().with_admission(refusing_claude());
+        let stalled = RoundSignal {
+            tool_phase: Phase::Diagnose,
+            stall_recoveries: 2,
+            ..Default::default()
+        };
+        let proposal = router.propose_round(stalled).unwrap();
+        assert!(proposal.transition().is_none());
+        assert!(proposal.notice().unwrap().contains("no pricing"));
+        router.commit(proposal).unwrap();
+        assert!(!router.standing.escalated);
+        let error = router.propose_escalation(None).unwrap_err();
+        assert!(format!("{error:#}").contains("no pricing"), "{error:#}");
+    }
+
+    #[test]
+    fn a_refused_stall_escalation_is_said_once_per_stall() {
+        let mut router = router().with_admission(refusing_claude());
+        let round = |stall_recoveries| RoundSignal {
+            tool_phase: Phase::Diagnose,
+            stall_recoveries,
+            ..Default::default()
+        };
+        let said = |router: &mut MacroPhaseRouter, stall_recoveries| {
+            let proposal = router.propose_round(round(stall_recoveries)).unwrap();
+            let said = proposal.notice().is_some();
+            router.commit(proposal).unwrap();
+            said
+        };
+        assert!(said(&mut router, 2), "the first refusal is said");
+        assert!(!said(&mut router, 2), "the same stall is not said again");
+        assert!(!said(&mut router, 3));
+        assert!(
+            !said(&mut router, 0),
+            "a round that is not stalled says nothing"
+        );
+        assert!(said(&mut router, 2), "a new stall is said again");
+        assert!(!router.standing.escalated);
+    }
+
+    #[test]
+    fn the_router_follows_the_agent_to_an_endpoint_the_session_moved_it_to() {
+        let mut router = router();
+        let mut running = router.home_profile.clone();
+        assert!(router.on_active_endpoint("local", &running));
+        running.base_url = "http://127.0.0.1:7/v1".into();
+        assert!(!router.on_active_endpoint("local", &running));
+        router.sync_external_endpoint(&running.base_url, running.api);
+        assert!(router.on_active_endpoint("local", &running));
+        // The config's own copy is now the one that looks like a move.
+        assert!(!router.on_active_endpoint("local", &router.home_profile));
     }
 }

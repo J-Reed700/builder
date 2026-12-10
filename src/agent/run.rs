@@ -550,14 +550,24 @@ async fn run_loop<P: Provider>(
                 // target the user configured may answer.
                 if error.is::<TransientFailure>()
                     && let Access::Routed { router, .. } = &access
-                    && let Some(proposal) = router.propose_fallback(&error)?
                 {
-                    match route_round(&mut access, proposal, &mut setup, allowance, emit).await {
-                        Ok(_) => continue,
-                        Err(switch) => {
-                            return Err(
-                                error.context(format!("The fallback failed too: {switch:#}"))
-                            );
+                    match router.propose_fallback(&error) {
+                        Ok(Some(proposal)) => {
+                            match route_round(&mut access, proposal, &mut setup, allowance, emit)
+                                .await
+                            {
+                                Ok(_) => continue,
+                                Err(switch) => {
+                                    return Err(error
+                                        .context(format!("The fallback failed too: {switch:#}")));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        // The failure that ended the run stays the error; the
+                        // reason no fallback was used goes with it.
+                        Err(why) => {
+                            return Err(error.context(format!("No fallback was used: {why:#}")));
                         }
                     }
                 }
