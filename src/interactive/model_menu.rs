@@ -1,0 +1,232 @@
+//! The `/model` and `--pick-model` menu over every configured profile.
+//!
+//! Only the active profile's server is asked up front. The other profiles are
+//! listed from what is already known (the configured model, the `models`
+//! table and the preset), and a profile's server is asked only when the user
+//! selects its row, because asking sends that profile's credentials to its
+//! endpoint.
+use anyhow::Result;
+use builder::{
+    input::model::{Current, ModelOption, ModelPick, ModelPickerCatalog, choose},
+    presentation::format_gate_subtitle,
+    ui,
+};
+use builder_core::config::{Config, Profile};
+use builder_provider::{ModelCatalog, ProfileModel, discover_profile_models};
+use console::style;
+use std::collections::BTreeMap;
+
+/// The models of the profiles the user has asked the server of, by profile.
+type Probed = BTreeMap<String, Vec<ProfileModel>>;
+
+fn option(profile: &str, favorite: bool, model: &ProfileModel) -> ModelOption {
+    ModelOption {
+        id: model.model.clone(),
+        profile: profile.to_owned(),
+        favorite,
+        active: model.active,
+        switching: model.switching,
+        context_tokens: model.context_tokens,
+        max_output_tokens: model.max_output_tokens,
+        ..ModelOption::default()
+    }
+}
+
+/// What the menu lists: the active profile's server catalog, the models the
+/// user has asked other servers for, and the known models of every other
+/// chat profile that has not been asked.
+pub(crate) fn picker_catalog(
+    config: &Config,
+    active: &str,
+    active_catalog: &ModelCatalog,
+    probed: &Probed,
+) -> ModelPickerCatalog {
+    let is_favorite = |profile: &str, model: &str| {
+        config
+            .favorites
+            .iter()
+            .any(|favorite| favorite.eq_ignore_ascii_case(&format!("{profile}/{model}")))
+    };
+    let mut models: Vec<ModelOption> = active_catalog
+        .models
+        .iter()
+        .map(|entry| ModelOption {
+            id: entry.id.clone(),
+            profile: active.to_owned(),
+            favorite: is_favorite(active, &entry.id),
+            owned_by: entry.owned_by.clone(),
+            active: entry.active,
+            switching: entry.switching,
+            switchable: entry.switchable,
+            context_tokens: entry.context_tokens,
+            max_output_tokens: entry.max_output_tokens,
+        })
+        .collect();
+    let mut unprobed = Vec::new();
+    for (name, profile) in config
+        .profiles
+        .iter()
+        .filter(|(name, profile)| name.as_str() != active && profile.supports_chat())
+    {
+        match probed.get(name) {
+            Some(listed) => models.extend(
+                listed
+                    .iter()
+                    .map(|model| option(name, is_favorite(name, &model.model), model)),
+            ),
+            None => {
+                models.extend(profile.known_models().into_iter().map(|model| ModelOption {
+                    favorite: is_favorite(name, &model),
+                    id: model,
+                    profile: name.clone(),
+                    context_tokens: Some(profile.context_tokens),
+                    max_output_tokens: Some(profile.max_output_tokens),
+                    ..ModelOption::default()
+                }));
+                unprobed.push(name.clone());
+            }
+        }
+    }
+    // Favorites first; the sort is stable, so each group keeps its order.
+    models.sort_by_key(|entry| !entry.favorite);
+    ModelPickerCatalog {
+        subtitle: active_catalog.gate.as_ref().map(format_gate_subtitle),
+        models,
+        unprobed,
+    }
+}
+
+/// Show the menu until the user selects a model, resets or cancels, asking
+/// the server of a profile when its row is chosen.
+pub(crate) async fn pick(
+    config: &Config,
+    active: &str,
+    active_catalog: &ModelCatalog,
+    current: Current<'_>,
+    config_model: Option<&str>,
+) -> Result<ModelPick> {
+    let mut probed = Probed::new();
+    loop {
+        let catalog = picker_catalog(config, active, active_catalog, &probed);
+        match choose(&catalog, current, config_model)? {
+            ModelPick::Probe(name) => {
+                let Some(profile) = config.profiles.get(&name) else {
+                    continue;
+                };
+                probe(&name, profile, &mut probed).await;
+            }
+            pick => return Ok(pick),
+        }
+    }
+}
+
+async fn probe(name: &str, profile: &Profile, probed: &mut Probed) {
+    eprintln!("  Asking '{}' which models it serves...", ui::safe(name));
+    let catalog = discover_profile_models(&[(name, profile)]).await;
+    for warning in &catalog.warnings {
+        eprintln!("  {} {}", style("!").yellow(), ui::safe(warning));
+    }
+    probed.insert(name.to_owned(), catalog.models);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_provider::ModelEntry;
+
+    fn config() -> Config {
+        let chat = |base_url: &str, model: &str| Profile {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..Profile::default()
+        };
+        let mut embeddings = chat("http://127.0.0.1:2/v1", "embed");
+        embeddings.roles = vec![builder_core::config::ModelRole::Embed];
+        let mut cloud = chat("https://cloud.example/v1", "big");
+        cloud.models.insert("small".into(), Default::default());
+        Config {
+            default_profile: "local".into(),
+            profiles: BTreeMap::from([
+                ("cloud".into(), cloud),
+                ("embeddings".into(), embeddings),
+                ("local".into(), chat("http://127.0.0.1:1/v1", "qwen")),
+            ]),
+            favorites: vec!["cloud/small".into()],
+            ..Config::default()
+        }
+    }
+
+    fn served(id: &str) -> ModelEntry {
+        ModelEntry {
+            id: id.into(),
+            owned_by: None,
+            active: false,
+            switching: false,
+            switchable: false,
+            context_tokens: None,
+            max_output_tokens: None,
+        }
+    }
+
+    #[test]
+    fn only_the_active_profile_is_listed_from_its_server() {
+        let active = ModelCatalog {
+            models: vec![served("qwen"), served("qwen-large")],
+            gate: None,
+        };
+        let catalog = picker_catalog(&config(), "local", &active, &Probed::new());
+        let listed: Vec<(&str, &str)> = catalog
+            .models
+            .iter()
+            .map(|entry| (entry.profile.as_str(), entry.id.as_str()))
+            .collect();
+        // The favorite leads; the others keep server order, then config order.
+        assert_eq!(
+            listed,
+            [
+                ("cloud", "small"),
+                ("local", "qwen"),
+                ("local", "qwen-large"),
+                ("cloud", "big"),
+            ]
+        );
+        assert!(catalog.models[0].favorite && !catalog.models[1].favorite);
+        // An unasked profile is offered to be asked; an embedding-only one is not listed at all.
+        assert_eq!(catalog.unprobed, ["cloud"]);
+        assert!(
+            catalog
+                .models
+                .iter()
+                .all(|entry| entry.profile != "embeddings")
+        );
+    }
+
+    #[test]
+    fn a_profile_the_user_asked_is_listed_from_its_server_and_not_offered_again() {
+        let active = ModelCatalog {
+            models: vec![served("qwen")],
+            gate: None,
+        };
+        let probed = Probed::from([(
+            "cloud".to_owned(),
+            vec![ProfileModel {
+                profile: "cloud".into(),
+                model: "from-server".into(),
+                is_local: false,
+                active: false,
+                switching: false,
+                context_tokens: Some(200_000),
+                max_output_tokens: None,
+            }],
+        )]);
+        let catalog = picker_catalog(&config(), "local", &active, &probed);
+        assert!(catalog.unprobed.is_empty());
+        let cloud: Vec<&str> = catalog
+            .models
+            .iter()
+            .filter(|entry| entry.profile == "cloud")
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(cloud, ["from-server"]);
+    }
+}

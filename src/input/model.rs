@@ -1,4 +1,5 @@
-//! Interactive `/model` picker built on [`super::menu::Screen`].
+//! Interactive `/model` picker built on [`super::menu::Screen`], over the
+//! models of one or several profiles.
 //!
 //! Pure terminal UI view model: has no dependency on `builder-provider`,
 //! HTTP transport, or SQLite storage.
@@ -8,9 +9,13 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// Pure UI view of one selectable model entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelOption {
     pub id: String,
+    /// The profile that serves it.
+    pub profile: String,
+    /// Listed first, as the user's `favorites` ask.
+    pub favorite: bool,
     pub owned_by: Option<String>,
     pub active: bool,
     pub switching: bool,
@@ -24,12 +29,21 @@ pub struct ModelOption {
 pub struct ModelPickerCatalog {
     pub subtitle: Option<String>,
     pub models: Vec<ModelOption>,
+    /// Profiles whose server has not been asked, each offered as a row that
+    /// asks it. Asking sends the profile's credentials to its endpoint, so
+    /// only the user's choice does.
+    pub unprobed: Vec<String>,
 }
 
 /// Result of running the interactive model chooser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelPick {
-    Selected(String),
+    Selected {
+        profile: String,
+        model: String,
+    },
+    /// The user asked to list this profile's models from its server.
+    Probe(String),
     ResetToConfig,
     Cancelled,
 }
@@ -37,6 +51,7 @@ pub enum ModelPick {
 #[derive(Debug, Clone)]
 enum ChoiceTarget {
     Model(usize),
+    Probe(usize),
     Reset,
     EmptyNotice,
 }
@@ -49,21 +64,44 @@ struct PickerState {
     initial_selected: usize,
 }
 
-/// Format concise status badges for a [`ModelOption`].
-fn model_badges(entry: &ModelOption, current_model: &str) -> String {
-    format_model_badges(
-        entry.active,
-        entry.switching,
-        entry.id.eq_ignore_ascii_case(current_model),
-        entry.context_tokens,
-    )
+/// The profile and model the session is on, which the picker marks and
+/// opens on.
+#[derive(Debug, Clone, Copy)]
+pub struct Current<'a> {
+    pub profile: &'a str,
+    pub model: &'a str,
 }
 
-fn entry_note(entry: &ModelOption, current_model: &str) -> String {
+impl Current<'_> {
+    fn is(&self, entry: &ModelOption) -> bool {
+        entry.profile == self.profile && entry.id.eq_ignore_ascii_case(self.model)
+    }
+}
+
+/// Format concise status badges for a [`ModelOption`]; the profile leads when
+/// the list spans several.
+fn model_badges(entry: &ModelOption, current: Current, show_profile: bool) -> String {
+    let badges = format_model_badges(
+        entry.active,
+        entry.switching,
+        current.is(entry),
+        entry.context_tokens,
+    );
+    if show_profile {
+        format!("[{}] {badges}", entry.profile)
+            .trim_end()
+            .to_owned()
+    } else {
+        badges
+    }
+}
+
+fn entry_note(entry: &ModelOption, current: Current) -> String {
     let mut details = Vec::new();
-    if entry.id.eq_ignore_ascii_case(current_model) {
+    if current.is(entry) {
         details.push("Current session model".to_owned());
     }
+    details.push(format!("profile: {}", entry.profile));
     if entry.active {
         details.push("Loaded on server (instant)".to_owned());
     } else if entry.switching {
@@ -89,7 +127,7 @@ fn entry_note(entry: &ModelOption, current_model: &str) -> String {
 
 fn build_state(
     catalog: &ModelPickerCatalog,
-    current_model: &str,
+    current: Current,
     config_model: Option<&str>,
 ) -> PickerState {
     let subtitle = catalog.subtitle.clone().unwrap_or_else(|| {
@@ -100,13 +138,18 @@ fn build_state(
         )
     });
 
+    let show_profile = !catalog.unprobed.is_empty()
+        || catalog
+            .models
+            .iter()
+            .any(|entry| entry.profile != catalog.models[0].profile);
     let mut rows = Vec::new();
     let mut selectable = Vec::new();
     let mut notes = Vec::new();
     let mut current_choice = None;
     let mut active_choice = None;
 
-    if catalog.models.is_empty() {
+    if catalog.models.is_empty() && catalog.unprobed.is_empty() {
         rows.push(menu::heading("Models"));
         let row_index = rows.len();
         rows.push(menu::item(
@@ -119,21 +162,37 @@ fn build_state(
         rows.push(menu::heading("Available models"));
         for (idx, entry) in catalog.models.iter().enumerate() {
             let row_index = rows.len();
-            let badge = model_badges(entry, current_model);
+            let badge = model_badges(entry, current, show_profile);
             let value = if badge.is_empty() {
                 Value::Action
             } else {
                 Value::Text(badge)
             };
-            rows.push(menu::item(entry.id.clone(), value));
-            if current_choice.is_none() && entry.id.eq_ignore_ascii_case(current_model) {
+            let label = if entry.favorite {
+                format!("★ {}", entry.id)
+            } else {
+                entry.id.clone()
+            };
+            rows.push(menu::item(label, value));
+            if current_choice.is_none() && current.is(entry) {
                 current_choice = Some(selectable.len());
             }
             if active_choice.is_none() && entry.active {
                 active_choice = Some(selectable.len());
             }
             selectable.push((row_index, ChoiceTarget::Model(idx)));
-            notes.push(entry_note(entry, current_model));
+            notes.push(entry_note(entry, current));
+        }
+        for (idx, profile) in catalog.unprobed.iter().enumerate() {
+            let row_index = rows.len();
+            rows.push(menu::item(
+                format!("{profile}: list models from its server"),
+                Value::Action,
+            ));
+            selectable.push((row_index, ChoiceTarget::Probe(idx)));
+            notes.push(format!(
+                "Ask profile '{profile}' which models it serves (sends its credentials to its endpoint)"
+            ));
         }
     }
 
@@ -164,10 +223,10 @@ fn build_state(
 /// reset-to-config action when `model` is currently overridden).
 pub fn choose(
     catalog: &ModelPickerCatalog,
-    current_model: &str,
+    current: Current,
     config_model: Option<&str>,
 ) -> Result<ModelPick> {
-    let state = build_state(catalog, current_model, config_model);
+    let state = build_state(catalog, current, config_model);
     let _screen = Screen::enter()?;
     let mut selected = state.initial_selected;
     let mut scroll = 0;
@@ -201,9 +260,11 @@ pub fn choose(
             Action::Jump(index) => selected = index,
             Action::Accept => {
                 return Ok(match &state.selectable[selected].1 {
-                    ChoiceTarget::Model(idx) => {
-                        ModelPick::Selected(catalog.models[*idx].id.clone())
-                    }
+                    ChoiceTarget::Model(idx) => ModelPick::Selected {
+                        profile: catalog.models[*idx].profile.clone(),
+                        model: catalog.models[*idx].id.clone(),
+                    },
+                    ChoiceTarget::Probe(idx) => ModelPick::Probe(catalog.unprobed[*idx].clone()),
                     ChoiceTarget::Reset => ModelPick::ResetToConfig,
                     ChoiceTarget::EmptyNotice => ModelPick::Cancelled,
                 });
@@ -244,45 +305,84 @@ fn action(key: KeyEvent, len: usize) -> Action {
 mod tests {
     use super::*;
 
+    fn option(profile: &str, id: &str) -> ModelOption {
+        ModelOption {
+            id: id.into(),
+            profile: profile.into(),
+            ..ModelOption::default()
+        }
+    }
+
     #[test]
     fn builds_picker_state_with_preselection_badges_and_reset() {
         let catalog = ModelPickerCatalog {
             subtitle: Some("llama-gate · active: qwen3.8-flash-next · 3 slots · 254k ctx".into()),
             models: vec![
                 ModelOption {
-                    id: "qwen4-35b-a3b-ud-q6_k_xl".into(),
                     owned_by: Some("llama-gate".into()),
-                    active: false,
-                    switching: false,
                     switchable: true,
-                    context_tokens: None,
-                    max_output_tokens: None,
+                    ..option("local", "qwen4-35b-a3b-ud-q6_k_xl")
                 },
                 ModelOption {
-                    id: "qwen3.8-flash-next".into(),
                     owned_by: Some("llama-gate".into()),
                     active: true,
-                    switching: false,
                     switchable: true,
                     context_tokens: Some(260_096),
                     max_output_tokens: Some(262_136),
+                    ..option("local", "qwen3.8-flash-next")
                 },
             ],
+            unprobed: Vec::new(),
+        };
+        let current = Current {
+            profile: "local",
+            model: "qwen4-35b-a3b-ud-q6_k_xl",
         };
 
-        let state = build_state(
-            &catalog,
-            "qwen4-35b-a3b-ud-q6_k_xl",
-            Some("Qwen3.8-27B-Q5_K_S.gguf"),
-        );
+        let state = build_state(&catalog, current, Some("Qwen3.8-27B-Q5_K_S.gguf"));
         assert!(state.subtitle.contains("llama-gate"));
         assert!(state.subtitle.contains("active: qwen3.8-flash-next"));
         assert_eq!(state.initial_selected, 0);
         assert_eq!(state.selectable.len(), 3);
+        let loaded = Current {
+            profile: "local",
+            model: "qwen3.8-flash-next",
+        };
         assert_eq!(
-            model_badges(&catalog.models[1], "qwen3.8-flash-next"),
+            model_badges(&catalog.models[1], loaded, false),
             "[loaded] (current) 254k ctx"
         );
+    }
+
+    #[test]
+    fn several_profiles_name_the_profile_mark_the_current_pair_and_offer_to_ask_servers() {
+        let catalog = ModelPickerCatalog {
+            subtitle: None,
+            models: vec![
+                ModelOption {
+                    favorite: true,
+                    ..option("cloud", "gpt")
+                },
+                option("local", "gpt"),
+            ],
+            unprobed: vec!["cloud".into()],
+        };
+        // The same id on two profiles: only the session's own profile is current.
+        let current = Current {
+            profile: "local",
+            model: "gpt",
+        };
+        assert_eq!(model_badges(&catalog.models[0], current, true), "[cloud]");
+        assert_eq!(
+            model_badges(&catalog.models[1], current, true),
+            "[local] (current)"
+        );
+        let state = build_state(&catalog, current, None);
+        assert_eq!(state.initial_selected, 1);
+        // Two models, then the row that asks the unasked profile's server.
+        assert_eq!(state.selectable.len(), 3);
+        assert!(matches!(state.selectable[2].1, ChoiceTarget::Probe(0)));
+        assert!(state.notes[2].contains("credentials"));
     }
 
     #[test]
@@ -290,8 +390,13 @@ mod tests {
         let empty = ModelPickerCatalog {
             subtitle: None,
             models: vec![],
+            unprobed: vec![],
         };
-        let state = build_state(&empty, "qwen3:8b", None);
+        let current = Current {
+            profile: "local",
+            model: "qwen3:8b",
+        };
+        let state = build_state(&empty, current, None);
         assert_eq!(state.selectable.len(), 1);
         assert!(matches!(state.selectable[0].1, ChoiceTarget::EmptyNotice));
         assert_eq!(state.initial_selected, 0);

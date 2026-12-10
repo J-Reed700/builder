@@ -724,7 +724,7 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
     assert!(status.success(), "output:\n{output}");
     assert!(!output.contains("pty-header-secret"), "output:\n{output}");
     assert!(
-        output.contains("headers.x-org=<redacted>"),
+        output.contains("headers.x-org=[redacted]"),
         "output:\n{output}"
     );
 
@@ -915,17 +915,16 @@ async fn session_overrides_persist_and_flags_do_not() {
     let first_request = &guard.chat_requests[0];
     assert_eq!(first_request["model"], "qwen4-35b-a3b-ud-q6_k_xl");
     assert_eq!(first_request["temperature"], 0.25);
-    for (idx, expected_temperature) in [(1, 0.25), (2, 0.9)] {
+    for idx in [1, 2] {
         let req = &guard.chat_requests[idx];
         assert_eq!(
             req["model"], "qwen4-35b-a3b-ud-q6_k_xl",
             "turn {idx} reverted to config default: {req}"
         );
-        assert_eq!(
-            req["temperature"], expected_temperature,
-            "turn {idx}: {req}"
-        );
         assert_eq!(req["reasoning_effort"], "high", "turn {idx}: {req}");
+        // A reasoning request takes no sampling parameters, whichever
+        // temperature the session or a flag asks for.
+        assert!(req.get("temperature").is_none(), "turn {idx}: {req}");
     }
     drop(guard);
     let (saved, _) = builder_core::store::Store::open(home.path())

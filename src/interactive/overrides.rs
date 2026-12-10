@@ -1,21 +1,21 @@
 //! Interactive `/model` and `/set` runtime handlers and `llama-gate` pre-warm helpers.
-use super::session_commands::SessionState;
+use super::{model_menu, session_commands::SessionState};
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::Agent,
-    input::model::{ModelOption, ModelPick, ModelPickerCatalog, choose},
+    input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
 use builder_core::{
     config::{
-        Config, OverrideAction, Profile, ProfileOverrides, ReasoningEffort, describe_override,
-        describe_profile_setting, displayed_keys, supported_keys,
+        Config, ModelChoice, OverrideAction, Profile, ProfileOverrides, ReasoningEffort,
+        describe_override, describe_profile_setting, displayed_keys, supported_keys,
     },
     store::Store,
 };
 use builder_provider::{
-    Endpoint, ModelCatalog, ModelEntry, Provider, describe_effort,
+    Endpoint, ModelCatalog, Provider, describe_effort,
     gate::{GateStatus, GateSwitchError},
 };
 use console::style;
@@ -23,28 +23,6 @@ use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::time::Instant;
-
-fn picker_option(entry: &ModelEntry) -> ModelOption {
-    ModelOption {
-        id: entry.id.clone(),
-        owned_by: entry.owned_by.clone(),
-        active: entry.active,
-        switching: entry.switching,
-        switchable: entry.switchable,
-        context_tokens: entry.context_tokens,
-        max_output_tokens: entry.max_output_tokens,
-    }
-}
-
-pub(crate) fn picker_catalog(catalog: &ModelCatalog) -> ModelPickerCatalog {
-    ModelPickerCatalog {
-        subtitle: catalog
-            .gate
-            .as_ref()
-            .map(builder::presentation::format_gate_subtitle),
-        models: catalog.models.iter().map(picker_option).collect(),
-    }
-}
 
 /// Split a slash-command argument tail into tokens, respecting single/double
 /// quotes, backslash escapes, and unquoted JSON `{...}` / `[...]` values.
@@ -304,6 +282,7 @@ pub(crate) async fn handle_model_command(
     state: &mut SessionState,
 ) -> Result<()> {
     let args = split_args(arg_str)?;
+    state.refresh_config_from_disk();
     if args.is_empty() {
         let catalog = agent.provider.discover_models().await?;
         let config_model = state
@@ -312,11 +291,22 @@ pub(crate) async fn handle_model_command(
             .is_some()
             .then_some(state.base_profile.model.as_str());
         if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() {
-            let picker = picker_catalog(&catalog);
-            match choose(&picker, &agent.profile.model, config_model)? {
-                ModelPick::Selected(chosen) => {
-                    apply_model_selection(
-                        &chosen,
+            let current = Current {
+                profile: &state.profile_name,
+                model: &agent.profile.model,
+            };
+            match model_menu::pick(
+                &state.config,
+                &state.profile_name,
+                &catalog,
+                current,
+                config_model,
+            )
+            .await?
+            {
+                ModelPick::Selected { profile, model } => {
+                    select_model(
+                        ModelChoice { profile, model },
                         Some(&catalog),
                         false,
                         false,
@@ -329,12 +319,14 @@ pub(crate) async fn handle_model_command(
                 ModelPick::ResetToConfig => {
                     reset_model_override(agent, store, state).await?;
                 }
+                ModelPick::Probe(_) => unreachable!("the menu asks servers itself"),
                 ModelPick::Cancelled => {
                     println!("Model unchanged ({}).", ui::safe(&agent.profile.model));
                 }
             }
         } else {
             print_model_catalog(&catalog, &agent.profile.model);
+            print_other_profile_models(state);
         }
         return Ok(());
     }
@@ -379,9 +371,9 @@ pub(crate) async fn handle_model_command(
     }
     let query = query.context("Usage: /model <id-or-alias> [--no-switch|--lazy] [--save]")?;
     let catalog = agent.provider.discover_models().await.ok();
-    let resolved = resolve_candidate_model(agent, catalog.as_ref(), &query).await;
-    apply_model_selection(
-        &resolved,
+    let choice = resolve_typed_model(agent, state, catalog.as_ref(), &query).await?;
+    select_model(
+        choice,
         catalog.as_ref(),
         no_switch,
         save,
@@ -392,28 +384,82 @@ pub(crate) async fn handle_model_command(
     .await
 }
 
-async fn resolve_candidate_model(
+/// What typed `/model` text names: the one grammar
+/// ([`Config::resolve_model_query`]) over what the active server listed, then
+/// the server's own spelling for a model of the current profile.
+async fn resolve_typed_model(
     agent: &Agent<Endpoint>,
+    state: &SessionState,
     catalog: Option<&ModelCatalog>,
     query: &str,
-) -> String {
-    if let Some(canonical) = agent.provider.resolve_model(query).await {
-        return canonical;
-    }
-    if let Some(cat) = catalog {
-        if let Some(entry) = cat.models.iter().find(|m| m.id.eq_ignore_ascii_case(query)) {
-            return entry.id.clone();
-        }
-        if let Some(gate) = &cat.gate
-            && let Some(id) = gate
-                .switcher_models
+) -> Result<ModelChoice> {
+    let discovered: Vec<String> = catalog
+        .into_iter()
+        .flat_map(|catalog| {
+            let switchable = catalog
+                .gate
                 .iter()
-                .find(|m| m.eq_ignore_ascii_case(query))
-        {
-            return id.clone();
-        }
+                .flat_map(|gate| gate.switcher_models.iter().cloned());
+            catalog
+                .models
+                .iter()
+                .map(|entry| entry.id.clone())
+                .chain(switchable)
+        })
+        .collect();
+    let mut choice = state
+        .config
+        .resolve_model_query(&state.profile_name, &discovered, query)?;
+    if choice.profile == state.profile_name
+        && let Some(canonical) = agent.provider.resolve_model(&choice.model).await
+    {
+        choice.model = canonical;
     }
-    query.to_owned()
+    Ok(choice)
+}
+
+/// Make `choice` the session's model: an override on the current profile, or
+/// a move to the profile it names.
+async fn select_model(
+    choice: ModelChoice,
+    catalog: Option<&ModelCatalog>,
+    no_switch: bool,
+    save: bool,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut SessionState,
+) -> Result<()> {
+    if choice.profile != state.profile_name {
+        ensure!(
+            !save,
+            "--save writes the model to the current profile; switch to '{}' with /profile first",
+            choice.profile
+        );
+        return state
+            .switch_profile_and_model(agent, store, &choice.profile, Some(&choice.model))
+            .await;
+    }
+    apply_model_selection(&choice.model, catalog, no_switch, save, agent, store, state).await
+}
+
+/// The models of the other chat profiles that are known without asking their
+/// servers, as `/model <profile>/<model>` takes them.
+fn print_other_profile_models(state: &SessionState) {
+    let others: Vec<String> = state
+        .config
+        .profiles
+        .iter()
+        .filter(|(name, profile)| **name != state.profile_name && profile.supports_chat())
+        .flat_map(|(name, profile)| {
+            profile
+                .known_models()
+                .into_iter()
+                .map(move |model| format!("  {}/{}", ui::safe(name), ui::safe(&model)))
+        })
+        .collect();
+    if !others.is_empty() {
+        println!("  Other profiles:\n{}\n", others.join("\n"));
+    }
 }
 
 async fn apply_model_selection(
@@ -973,7 +1019,7 @@ mod tests {
 
     #[test]
     fn the_model_listing_uses_the_shared_presenters() {
-        let entry = |id: &str, active: bool| ModelEntry {
+        let entry = |id: &str, active: bool| builder_provider::ModelEntry {
             id: id.into(),
             owned_by: None,
             active,

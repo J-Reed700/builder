@@ -1,12 +1,52 @@
 use anyhow::{Context, Result, ensure};
 use builder::{presentation, ui};
 use builder_core::{
-    config::{Config, Resolved, Stack},
+    config::{Config, Profile, Resolved, Stack},
     store::Store,
 };
-use builder_provider::{Endpoint, models::merge_model_catalog};
+use builder_provider::{Endpoint, discover_profile_models, models::merge_model_catalog};
 use builder_tools::Workspace;
 use std::path::Path;
+
+/// `builder models --all`: what every chat profile's server serves, one line
+/// per `profile/model`. The active profile is asked as the session would run
+/// it, with the flags and project settings in force.
+pub(crate) async fn list_all(stack: &Stack, resolved: &Resolved) -> Result<()> {
+    let profiles: Vec<(&str, &Profile)> = stack
+        .config()
+        .profiles
+        .iter()
+        .map(|(name, profile)| {
+            let profile = if name == stack.name() {
+                &resolved.profile
+            } else {
+                profile
+            };
+            (name.as_str(), profile)
+        })
+        .filter(|(_, profile)| profile.supports_chat())
+        .collect();
+    let catalog = discover_profile_models(&profiles).await;
+    for warning in &catalog.warnings {
+        eprintln!("! {}", ui::safe(warning));
+    }
+    for entry in &catalog.models {
+        let current = entry.profile == stack.name() && entry.model == resolved.profile.model;
+        let badges = presentation::format_model_badges(
+            entry.active,
+            entry.switching,
+            current,
+            entry.context_tokens,
+        );
+        let line = format!(
+            "{}/{}  {badges}",
+            ui::safe(&entry.profile),
+            ui::safe(&entry.model)
+        );
+        println!("{}", line.trim_end());
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(

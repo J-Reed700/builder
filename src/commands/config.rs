@@ -149,7 +149,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                         | crate::cli::Command::Resume { .. }
                         | crate::cli::Command::Remote { .. }
                         | crate::cli::Command::Doctor
-                        | crate::cli::Command::Models
+                        | crate::cli::Command::Models { .. }
                         | crate::cli::Command::Config {
                             command: ConfigCommand::Show { effective: true }
                                 | ConfigCommand::Validate
@@ -171,7 +171,7 @@ pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
                     | crate::cli::Command::Resume { .. }
                     | crate::cli::Command::Remote { .. }
                     | crate::cli::Command::Doctor
-                    | crate::cli::Command::Models
+                    | crate::cli::Command::Models { .. }
                     | crate::cli::Command::Config {
                         command: ConfigCommand::Pipeline {
                             command: PipelineCommand::Show

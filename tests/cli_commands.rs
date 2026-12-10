@@ -373,6 +373,84 @@ async fn model_flag_follows_the_grammar_across_profiles_aliases_and_slashed_ids(
 }
 
 #[tokio::test]
+async fn models_asks_the_active_profile_and_only_models_all_asks_the_rest() {
+    let active = serve(
+        Tools::Faithful,
+        json!({"data":[{"id":"local-a"},{"id":"local-b"}]}),
+        131_072,
+    )
+    .await;
+    // The other profile's server counts every request it gets.
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = asked.clone();
+    let app = Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Json(json!({"data":[{"id":"cloud-listed"}]}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let _cloud = Server {
+        url: cloud_url.clone(),
+        task: tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    save_config(home.path(), &active.url, false);
+    let mut config = Config::load(home.path()).unwrap();
+    config.profiles.insert(
+        "cloud".into(),
+        Profile {
+            base_url: cloud_url,
+            model: "cloud-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.profiles.insert(
+        "offline".into(),
+        Profile {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "offline-home".into(),
+            ..Profile::default()
+        },
+    );
+    config.save(home.path()).unwrap();
+
+    let text = ok(&builder(home.path(), workspace.path(), &["models"]).await);
+    assert!(
+        text.contains("local-a") && !text.contains("cloud"),
+        "{text}"
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "`models` must not send another profile's credentials anywhere"
+    );
+
+    let output = builder(home.path(), workspace.path(), &["models", "--all"]).await;
+    let text = ok(&output);
+    for line in [
+        "local/local-a",
+        "local/test-model",
+        "cloud/cloud-listed",
+        "cloud/cloud-home",
+        // A profile that cannot be asked still lists the model it names.
+        "offline/offline-home",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in {text}");
+    }
+    assert!(
+        stderr(&output).contains("profile 'offline'"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
 async fn doctor_fails_on_required_tool_probes_and_warns_about_an_unadvertised_model() {
     let server = serve(
         Tools::Prose,

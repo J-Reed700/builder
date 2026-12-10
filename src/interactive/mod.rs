@@ -4,12 +4,14 @@ mod driver;
 #[path = "../../tests/support/mod.rs"]
 mod gate_support;
 mod maintenance;
+mod model_menu;
 mod overrides;
 mod permissions;
 mod session_commands;
 
 pub(crate) use driver::drive;
-pub(crate) use overrides::{picker_catalog, prewarm_gate_if_needed};
+pub(crate) use model_menu::pick as pick_model;
+pub(crate) use overrides::prewarm_gate_if_needed;
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},

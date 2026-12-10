@@ -128,7 +128,12 @@ pub enum Command {
     /// Check configuration, storage, and endpoint model discovery.
     Doctor,
     /// List models advertised by the active endpoint.
-    Models,
+    Models {
+        /// Ask every chat profile's server, not only the active one. Each
+        /// profile's credentials are sent to its own endpoint.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
