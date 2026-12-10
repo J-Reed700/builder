@@ -2413,6 +2413,13 @@ async fn an_attachment_belongs_to_its_turn_alone() {
 #[tokio::test]
 async fn attachments_over_256_kib_in_total_are_413_and_nothing_is_created() {
     let host = Host::new(vec![answer("never")], ApprovalMode::Ask).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    config
+        .profiles
+        .get_mut(&config.default_profile.clone())
+        .unwrap()
+        .context_tokens = 131_072;
+    config.save(host.home.path()).unwrap();
     let root = host.workspace.path();
     std::fs::write(root.join("a.txt"), "a".repeat(150 * 1024)).unwrap();
     std::fs::write(root.join("b.txt"), "b".repeat(150 * 1024)).unwrap();
