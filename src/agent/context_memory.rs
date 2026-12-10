@@ -1,5 +1,5 @@
 //! Bounded, extractive user memory. Selection is fallible; provenance is checked.
-use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, cost, estimate_tokens};
+use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens, usage};
 use anyhow::{Result, ensure};
 use builder_core::{
     markers::MEMORY_SNAPSHOT_HEADER,
@@ -183,7 +183,7 @@ impl<P: Provider> Agent<P> {
             );
             let request = request_for(&batch);
             let attempt = store.begin_attempt(&self.session)?;
-            let mut tally = cost::Tally::default();
+            let mut tally = usage::Tally::default();
             let reply = self
                 .provider
                 .complete_with_budget(&request, &[], budget, &mut |event| {
@@ -194,7 +194,7 @@ impl<P: Provider> Agent<P> {
                     }
                 })
                 .await;
-            cost::charge(store, &self.session, &self.profile, tally)?;
+            usage::record_usage(store, &self.session, &self.profile, tally)?;
             let result: Result<Memory> = async {
                 let message = reply?;
                 ensure!(

@@ -431,15 +431,19 @@ fn a_cost_setting_from_an_older_build_is_refused() {
     let env = Env::new();
     let config = env.config_text();
     assert!(config.contains("[profiles.local]\n"), "{config}");
-    let text = config.replacen(
-        "[profiles.local]\n",
-        "[profiles.local]\nmax_cost_usd = 1.0\n",
-        1,
-    );
-    std::fs::write(env.home.path().join("config.toml"), text).unwrap();
-    // The user's config is never quoted, so the message does not name the key.
-    let said = env.fails(&["config", "validate"]);
-    assert!(said.contains("Invalid config"), "{said}");
+    for text in [
+        config.replacen(
+            "[profiles.local]\n",
+            "[profiles.local]\nmax_cost_usd = 1.0\n",
+            1,
+        ),
+        format!("{config}\n[profiles.local.pricing]\ninput_per_million = 1.0\n"),
+    ] {
+        std::fs::write(env.home.path().join("config.toml"), text).unwrap();
+        // The user's config is never quoted, so the message does not name the key.
+        let said = env.fails(&["config", "validate"]);
+        assert!(said.contains("Invalid config"), "{said}");
+    }
     std::fs::write(env.home.path().join("config.toml"), config).unwrap();
     // A key in a trusted project's file.
     env.project_file(".builder.toml", "max_cost_usd = 1.0");
