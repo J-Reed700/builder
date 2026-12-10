@@ -1,5 +1,8 @@
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+
+// Contract fixtures: the JSON a route returns, written by the Rust tests (see docs/TESTING.md).
+const fixture = name => JSON.parse(readFileSync(join(__dirname, 'fixtures', `${name}.json`), 'utf8'));
 const html = readFileSync(join(__dirname, '../../remote/web/index.html'), 'utf8');
 
 function response(value, status = 200) {
@@ -54,7 +57,7 @@ async function boot(options = {}) {
   };
   const chats = options.chats || [chat()];
   const details = new Map(chats.map(s => [s.id, {
-    session: s, archived: false, pending: false, tip: 2, folder: s.folder,
+    ...fixture('session'), id: s.id, title: s.title, profile: s.profile, folder: s.folder, tip: 2, overrides: [],
   }]));
   const messages = new Map(chats.map(s => [s.id, [entry(1), entry(2, 'assistant', 'Saved answer')]]));
   const calls = [], overrides = options.overrides ? [...options.overrides] : [];
@@ -75,6 +78,7 @@ async function boot(options = {}) {
     if (history) return response({ entries: messages.get(history[1]) || [], next_before: null });
     const detail = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (detail && method === 'GET') return response(details.get(detail[1]));
+    if (url.pathname === '/api/commands') return response(fixture('commands'));
     if (url.pathname === '/api/folders') return response({ path: '', parent: null, folders: ['src', 'docs'], limited: false });
     throw new Error(`Unexpected ${method} ${url.pathname}`);
   });
@@ -100,4 +104,4 @@ async function boot(options = {}) {
   return app;
 }
 
-module.exports = { boot, response, deferred, chat, entry };
+module.exports = { boot, response, deferred, chat, entry, fixture };
