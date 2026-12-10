@@ -2039,3 +2039,265 @@ async fn a_folder_scopes_the_file_policy_to_that_chat() {
     assert_eq!(host.get_raw("files?workspace=missing").await.status(), 400);
     assert_eq!(host.get_raw("files?unknown=1").await.status(), 400);
 }
+
+impl Host {
+    async fn post_schedule(&self, path: &str, body: Value) -> (u16, Value) {
+        let response = self.post(path, body).await;
+        (response.status().as_u16(), response.json().await.unwrap())
+    }
+}
+
+fn schedule_request(request_id: &str, cadence: &str) -> Value {
+    json!({"request_id": request_id, "cadence": cadence, "prompt": "Review recent changes"})
+}
+
+#[tokio::test]
+async fn a_repeated_schedule_request_returns_the_same_schedule_and_creates_one_row() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, first) = host
+        .post_schedule("schedules", schedule_request(&id, "every 1h"))
+        .await;
+    assert_eq!(status, 201, "{first}");
+    assert_eq!(first["cadence"], "Every 1h");
+    assert_eq!(first["state"], "active");
+    assert_eq!(first["workspace"], "");
+    assert_eq!(first["last_status"], Value::Null);
+    let (status, again) = host
+        .post_schedule("schedules", schedule_request(&id, "every 1h"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(again["id"], first["id"]);
+    let listed = host.get("schedules").await;
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        Store::open(host.home.path())
+            .unwrap()
+            .schedules()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn schedule_requests_are_validated_before_anything_is_saved() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let id = || uuid::Uuid::new_v4().to_string();
+    for cadence in ["30m", "0 9 * * *", "every 30s", "daily"] {
+        let (status, _) = host
+            .post_schedule("schedules", schedule_request(&id(), cadence))
+            .await;
+        assert_eq!(status, 400, "{cadence}");
+    }
+    let mut cases = vec![];
+    let mut body = schedule_request("not-a-uuid", "every 1h");
+    cases.push(body.clone());
+    body = schedule_request(&id(), "every 1h");
+    body["profile"] = json!("missing");
+    cases.push(body.clone());
+    body = schedule_request(&id(), "every 1h");
+    body["workspace"] = json!("missing-folder");
+    cases.push(body.clone());
+    body = schedule_request(&id(), "every 1h");
+    body["prompt"] = json!("  ");
+    cases.push(body);
+    for body in cases {
+        let (status, _) = host.post_schedule("schedules", body.clone()).await;
+        assert_eq!(status, 400, "{body}");
+    }
+    // A profile whose references dangle fails check_run, as a run would.
+    let mut config = Config::load(host.home.path()).unwrap();
+    let name = config.default_profile.clone();
+    config.profiles.get_mut(&name).unwrap().routing.reviewer =
+        Some(builder_core::config::RoleTarget {
+            profile: Some("gone".into()),
+            model: None,
+        });
+    config.save(host.home.path()).unwrap();
+    let (status, body) = host
+        .post_schedule("schedules", schedule_request(&id(), "every 1h"))
+        .await;
+    assert_eq!(status, 400);
+    assert!(body["error"].as_str().unwrap().contains("'gone'"));
+    let mut unknown = schedule_request(&id(), "every 1h");
+    unknown["access"] = json!("trust");
+    assert_eq!(host.post("schedules", unknown).await.status(), 422);
+    assert!(
+        Store::open(host.home.path())
+            .unwrap()
+            .schedules()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_folder_holds_at_most_fifty_remote_schedules() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    for _ in 0..50 {
+        let (status, body) = host
+            .post_schedule(
+                "schedules",
+                schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let (status, body) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        host.get("schedules").await["schedules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
+}
+
+#[tokio::test]
+async fn schedules_pause_resume_and_delete_and_a_read_only_host_refuses_every_change() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (_, created) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "in 2h"),
+        )
+        .await;
+    let path = format!("schedules/{}", created["id"].as_str().unwrap());
+    let (status, paused) = host.post_schedule(&path, json!({"action":"pause"})).await;
+    assert_eq!((status, paused["state"].clone()), (200, json!("paused")));
+    let (status, resumed) = host.post_schedule(&path, json!({"action":"resume"})).await;
+    assert_eq!((status, resumed["state"].clone()), (200, json!("active")));
+    let (status, deleted) = host.post_schedule(&path, json!({"action":"delete"})).await;
+    assert_eq!((status, deleted), (200, json!({"deleted": true})));
+    assert!(
+        host.get("schedules").await["schedules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (status, _) = host.post_schedule(&path, json!({"action":"pause"})).await;
+    assert_eq!(status, 404);
+    let (status, _) = host
+        .post_schedule("schedules/missing", json!({"action":"pause"}))
+        .await;
+    assert_eq!(status, 404);
+
+    let read_only = Host::new(vec![], ApprovalMode::ReadOnly).await;
+    let (status, body) = read_only
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    // An existing schedule is just as unreachable, and listing stays open.
+    let mut store = Store::open(read_only.home.path()).unwrap();
+    let schedule = store
+        .schedule_create(
+            &builder_core::schedule::Definition {
+                name: "n".into(),
+                prompt: "p".into(),
+                workspace: read_only.workspace.path().canonicalize().unwrap(),
+                profile: "local".into(),
+                cadence: builder_core::schedule::Cadence::Every { seconds: 3600 },
+                access: builder_core::schedule::Access::ReadOnly,
+                timeout_seconds: 60,
+            },
+            1,
+        )
+        .unwrap();
+    drop(store);
+    for action in ["pause", "resume", "delete"] {
+        let (status, _) = read_only
+            .post_schedule(
+                &format!("schedules/{}", schedule.id),
+                json!({"action": action}),
+            )
+            .await;
+        assert_eq!(status, 403, "{action}");
+    }
+    assert_eq!(
+        read_only.get("schedules").await["schedules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        Store::open(read_only.home.path())
+            .unwrap()
+            .schedules()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn schedules_in_other_folders_are_listed_by_folder_and_outside_the_root_are_unreachable() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    std::fs::create_dir(host.workspace.path().join("app")).unwrap();
+    let mut body = schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h");
+    body["workspace"] = json!("app");
+    let (status, created) = host.post_schedule("schedules", body).await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["workspace"], "app");
+    host.post_schedule(
+        "schedules",
+        schedule_request(&uuid::Uuid::new_v4().to_string(), "every 2h"),
+    )
+    .await;
+    assert_eq!(
+        host.get("schedules").await["schedules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        host.get("schedules?workspace=app").await["schedules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // A schedule for a workspace outside the host root is not this host's to manage.
+    let outside = tempfile::tempdir().unwrap();
+    let mut store = Store::open(host.home.path()).unwrap();
+    let foreign = store
+        .schedule_create(
+            &builder_core::schedule::Definition {
+                name: "n".into(),
+                prompt: "p".into(),
+                workspace: outside.path().canonicalize().unwrap(),
+                profile: "local".into(),
+                cadence: builder_core::schedule::Cadence::Every { seconds: 3600 },
+                access: builder_core::schedule::Access::ReadOnly,
+                timeout_seconds: 60,
+            },
+            1,
+        )
+        .unwrap();
+    drop(store);
+    assert_eq!(
+        host.get("schedules").await["schedules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (status, _) = host
+        .post_schedule(
+            &format!("schedules/{}", foreign.id),
+            json!({"action":"delete"}),
+        )
+        .await;
+    assert_eq!(status, 404);
+}

@@ -115,7 +115,7 @@ pub(super) fn scoped_session(
 }
 
 /// Path of a chat folder relative to the host root; empty for the root itself.
-fn folder_name(options: &RemoteOptions, workspace: &FilePath) -> String {
+pub(super) fn folder_name(options: &RemoteOptions, workspace: &FilePath) -> String {
     // Always `/`-separated: the browser sends these names back as folder
     // paths, and `Path` accepts that form on every platform.
     workspace
