@@ -175,6 +175,14 @@ fn opencode_custom_provider_jsonc_maps_auth_limits_and_selected_model() {
 }
 
 #[test]
+fn a_profile_can_turn_off_stream_usage_in_toml() {
+    assert!(toml::from_str::<Profile>("").unwrap().stream_usage);
+    let profile: Profile = toml::from_str("stream_usage = false").unwrap();
+    assert!(!profile.stream_usage);
+    profile.validate().unwrap();
+}
+
+#[test]
 fn incompatible_protocols_templates_and_request_overrides_fail_explicitly() {
     assert!(
         import::parse(

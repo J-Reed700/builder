@@ -105,6 +105,8 @@ the saved checkout directly. Use a dedicated checkout if interactive work could
 conflict with scheduled edits. Scheduled jobs are serialized with each other,
 but do not lock other terminal or browser conversations out of the checkout.
 
+Scheduled runs have no extensions: they do not start MCP servers or load skills, and do not use the `[permissions]` allowlists. Their tools are the built-in ones, authorized only by `--allow-writes`.
+
 A scheduled run has no round budget; its deadline defaults to 30 minutes. An unauthorized tool request
 marks the run **blocked** and pauses its schedule. Failures, deadlines, and
 interruptions also pause it. Inspect the saved conversation before using

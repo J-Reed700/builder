@@ -1,5 +1,6 @@
 //! Concrete SQLite repository. Connections and transaction boundaries are private
 //! to this module; domain models never issue SQL. Public methods remain on Store.
+mod checkpoints;
 mod code_index;
 mod database;
 mod execution;
@@ -14,8 +15,12 @@ mod schedules;
 mod sessions;
 mod subagents;
 mod todos;
+mod usage;
 
-use crate::protocol::Message;
+use crate::{
+    lockfile::{lock_contended, private_lock_options},
+    protocol::Message,
+};
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -23,9 +28,12 @@ use serde::Serialize;
 use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
 pub use crate::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
+pub use checkpoints::{TurnFileCheckpoint, TurnFileCheckpointInput};
 pub use pages::{ChatSession, HistoryEntry, HistoryPage};
+pub use recovery::RewindOutcome;
 pub use schedules::SchedulerGuard;
 use sessions::insert_session;
+pub use usage::UsageSample;
 
 pub const INTERRUPTED_SIDE_EFFECT_FREE: &str = "ERROR: Interrupted before this result was saved. The call has no side effects; repeat it if the result is still needed.";
 pub struct Store {
@@ -77,25 +85,6 @@ impl Drop for CodeIndexGuard {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.file);
     }
-}
-
-/// Whether a nonblocking lock attempt failed only because another process
-/// holds the lock. Unix reports `WouldBlock`; Windows reports
-/// `ERROR_LOCK_VIOLATION`, which `fs2` exposes as the contended error.
-fn lock_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-}
-
-fn private_lock_options() -> std::fs::OpenOptions {
-    let mut options = File::options();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
 }
 
 impl Store {

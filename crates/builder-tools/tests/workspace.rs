@@ -226,6 +226,9 @@ async fn search_respects_ignore_files() {
         .execute(&Action::Search {
             query: "needle".into(),
             glob: None,
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
         })
         .await
         .unwrap();
@@ -416,6 +419,9 @@ async fn long_unicode_lines_are_rejected_and_search_remains_bounded() {
         .execute(&Action::Search {
             query: "needle".into(),
             glob: Some("matches.ts".into()),
+            regex: false,
+            case_insensitive: false,
+            context_lines: 0,
         })
         .await
         .unwrap();
@@ -757,5 +763,48 @@ async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
     assert_eq!(
         edit(vec![("a", "b", false)]).risk(),
         builder_tools::Risk::Write
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old").unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    workspace
+        .execute(&Action::ReadFile {
+            path: "a.txt".into(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .unwrap();
+    let Some(unflushable) = builder_core::atomic_file::unflushable_directory(dir.path()) else {
+        return;
+    };
+
+    let result = workspace
+        .execute(&Action::WriteFile {
+            path: "a.txt".into(),
+            content: "new".into(),
+        })
+        .await;
+
+    drop(unflushable);
+    let result = result.expect("the file was replaced, so the write did not fail");
+    assert!(result.starts_with("Wrote 3 bytes"), "{result}");
+    assert!(result.contains("could not be flushed"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "new"
+    );
+    let mutations = workspace.take_mutations();
+    assert_eq!(mutations.len(), 1, "the write must be recorded");
+    let record = &mutations[0];
+    let backup = record.backup_path.clone().expect("the backup must be kept");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(backup)).unwrap(),
+        "old"
     );
 }

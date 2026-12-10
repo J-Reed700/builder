@@ -5,14 +5,21 @@
 //! profile's `api` and implemented in `protocol`.
 mod endpoint;
 mod failure;
+pub mod gate;
 pub mod models;
 mod protocol;
 mod reply;
 mod sse;
+
 use anyhow::Result;
-use builder_core::protocol::Message;
+use builder_core::{
+    config::{Profile, SessionRuntimeConfig},
+    protocol::{Message, Usage},
+};
 pub use endpoint::Endpoint;
-pub use models::{GateStatus, GateSwitchResult, ModelCatalog, ModelEntry};
+pub use gate::{GateStatus, GateSwitchError, GateSwitchResult};
+pub use models::{ModelCatalog, ModelEntry};
+pub use reply::Reply;
 use serde_json::Value;
 pub use sse::SseDecoder;
 use std::{future::Future, pin::Pin};
@@ -26,6 +33,9 @@ pub enum Activity {
 
 #[derive(Debug)]
 pub enum Event {
+    /// The serialized size of the request just sent, for measurement (evals
+    /// and tests read it). The UI does not show it: the prompt size on display
+    /// is the agent's calibrated `AgentEvent::PromptSize`.
     Prompt {
         bytes: usize,
     },
@@ -47,11 +57,6 @@ pub enum Event {
         processed: u64,
         total: u64,
     },
-    /// The prompt size the server counted for this request, cached prefix
-    /// included, when it reports usage. Never conversation content.
-    Usage {
-        prompt_tokens: u64,
-    },
     /// Tool-call arguments streamed so far in this response. A large edit can
     /// take minutes to generate; this is the only sign of life meanwhile.
     /// Never conversation content.
@@ -61,10 +66,35 @@ pub enum Event {
         calls: usize,
         bytes: usize,
     },
+    /// Real token usage and optional llama.cpp/Strata inference timings reported
+    /// by the model server for one response, emitted once per response even when
+    /// that response is then rejected (for example at the output limit). Never
+    /// conversation content.
+    Usage(Usage),
 }
 
 /// A successful response is complete and validated, never a partial generation.
 pub trait Provider {
+    /// Synchronize request-scoped runtime settings (e.g. after `fit_context` or
+    /// `/settings`) so provider probes and defaults never diverge from the agent.
+    fn sync_runtime(&self, _runtime: &SessionRuntimeConfig) {}
+
+    /// Request an explicit model swap on a dynamic switcher backend (such as
+    /// `llama-gate`'s `POST /gate/switch`) when supported. Returns `Ok(true)` if
+    /// an active backend model swap was executed, or `Ok(false)` when no host
+    /// swap was needed or the backend does not expose a switcher.
+    fn switch_model(&self, _model: &str) -> impl Future<Output = Result<bool>> {
+        async { Ok(false) }
+    }
+
+    /// Replace this provider's transport and runtime settings from another
+    /// configured [`Profile`] (e.g. mid-session `/profile claude` or zero-VRAM
+    /// cloud stall escalation). Default implementation updates runtime settings only.
+    fn switch_profile(&mut self, profile: &Profile) -> impl Future<Output = Result<()>> {
+        self.sync_runtime(&SessionRuntimeConfig::from_profile(profile));
+        async { Ok(()) }
+    }
+
     /// Advertised simultaneous inference requests, if the server exposes them.
     /// Unknown capacity must never prevent normal generation.
     fn parallel_capacity(&self) -> impl Future<Output = Option<usize>> {
@@ -85,6 +115,20 @@ pub trait Provider {
     ) -> impl Future<Output = Result<Message>> {
         self.complete(messages, tools, emit)
     }
+
+    /// Complete using an explicit request-scoped [`SessionRuntimeConfig`] as the
+    /// single source of truth for model, sampling, extra_body, and retry limits.
+    fn complete_with_runtime(
+        &self,
+        _runtime: &SessionRuntimeConfig,
+        messages: &[Message],
+        tools: &[Value],
+        max_output_tokens: usize,
+        emit: &mut dyn FnMut(Event),
+    ) -> impl Future<Output = Result<Message>> {
+        self.complete_with_budget(messages, tools, max_output_tokens, emit)
+    }
+
     /// A tool-free response constrained to one JSON object when the endpoint
     /// supports response_format; otherwise an ordinary completion.
     fn complete_json(
@@ -109,6 +153,14 @@ pub type BoxedResponse<'a> = Pin<Box<dyn Future<Output = Result<Message>> + 'a>>
 /// across nested agents (subagents) uses this to keep a single concrete agent
 /// type instead of an unbounded tower of generic wrappers.
 pub trait DynProvider {
+    fn complete_with_runtime_boxed<'a>(
+        &'a self,
+        runtime: &'a SessionRuntimeConfig,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        max_output_tokens: usize,
+        emit: &'a mut dyn FnMut(Event),
+    ) -> BoxedResponse<'a>;
     fn complete_boxed<'a>(
         &'a self,
         messages: &'a [Message],
@@ -122,9 +174,20 @@ pub trait DynProvider {
         max_output_tokens: usize,
         emit: &'a mut dyn FnMut(Event),
     ) -> BoxedResponse<'a>;
+    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>>;
 }
 
 impl<P: Provider> DynProvider for P {
+    fn complete_with_runtime_boxed<'a>(
+        &'a self,
+        runtime: &'a SessionRuntimeConfig,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        max_output_tokens: usize,
+        emit: &'a mut dyn FnMut(Event),
+    ) -> BoxedResponse<'a> {
+        Box::pin(self.complete_with_runtime(runtime, messages, tools, max_output_tokens, emit))
+    }
     fn complete_boxed<'a>(
         &'a self,
         messages: &'a [Message],
@@ -141,6 +204,9 @@ impl<P: Provider> DynProvider for P {
         emit: &'a mut dyn FnMut(Event),
     ) -> BoxedResponse<'a> {
         Box::pin(self.complete_json(messages, max_output_tokens, emit))
+    }
+    fn context_capacity_boxed(&self) -> Pin<Box<dyn Future<Output = Option<usize>> + '_>> {
+        Box::pin(self.context_capacity())
     }
 }
 

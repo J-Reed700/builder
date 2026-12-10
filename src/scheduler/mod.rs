@@ -10,6 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Config,
+    markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
 };
@@ -89,28 +90,22 @@ async fn execute(
 ) -> Result<(RunStatus, String)> {
     let definition = &schedule.definition;
     let config = Config::load(config_home)?;
-    let (_, profile) = config.profile(Some(&definition.profile))?;
+    let (_, profile) = config.profile_for_run(Some(&definition.profile))?;
     ensure!(
         profile.supports_chat(),
         "Scheduled profile must support chat"
     );
-    let workspace = Workspace::new(&definition.workspace)?;
+    let workspace = Workspace::open(
+        &definition.workspace,
+        &config.trusted_workspaces,
+        config_home,
+    )?;
     let mut system = format!(
         "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
         workspace.root().display()
     );
-    let instructions = workspace.root().join("AGENTS.md");
-    if instructions.is_file() {
-        ensure!(
-            std::fs::metadata(&instructions)?.len() <= 65536,
-            "Workspace AGENTS.md exceeds 64 KiB"
-        );
-        let content = std::fs::read_to_string(instructions)?;
-        ensure!(content.len() <= 65536, "Workspace AGENTS.md exceeds 64 KiB");
-        system.push_str(&format!(
-            "\n\nWorkspace instructions (AGENTS.md):\n{content}"
-        ));
-    }
+    crate::instructions::InstructionLoader::new(workspace.root(), Some(config_home))
+        .append_static_instructions(&mut system);
     let session = store.create(
         &definition.name,
         &definition.profile,
@@ -119,9 +114,10 @@ async fn execute(
     )?;
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
-    let mut agent = Agent {
+    let agent = Agent {
         provider: Endpoint::new(profile.clone())?,
         memory: MemoryRuntime::from_config(&config)?,
+        extensions: None,
         profile,
         workspace,
         session,
@@ -130,10 +126,11 @@ async fn execute(
             Access::Trust => ApprovalMode::Trust,
         },
         max_rounds: None,
-        calibration: Default::default(),
     };
-    agent.fit_context().await;
-    agent.submit(store, &definition.prompt)?;
+    agent.submit(
+        store,
+        &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
+    )?;
     agent.run(store, &mut |_| {}, &mut |_| false).await?;
     ensure!(
         !pending(&store.messages(&agent.session)?),

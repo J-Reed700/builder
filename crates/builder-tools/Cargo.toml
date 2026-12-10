@@ -18,11 +18,13 @@ syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 globset = "0.4"
 ignore = "0.4"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 # Grammar-constrained tool calling needs the operation discriminator before its
 # variant's arguments; alphabetical map serialization makes branches unreachable.
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["process", "io-util", "time", "macros"] }
+tokio = { version = "1", features = ["process", "io-util", "time", "macros", "sync", "rt"] }
+toml = "0.9"
 uuid = { version = "1", features = ["v4"] }
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"
@@ -36,6 +38,7 @@ tree-sitter-java = "0.23"
 nix = { version = "0.30", features = ["signal", "process"] }
 
 [dev-dependencies]
+builder-core = { path = "../builder-core", features = ["test-support"] }
 tempfile = "3"
 # The crate's own tests must build without relying on feature unification
 # with the application crate.

@@ -1,19 +1,6 @@
-//! Model catalog parsing and `llama-gate` status integration.
-//!
-//! Keeps standard `/v1/models` endpoints unchanged while enriching discovery
-//! when a `llama-gate` proxy exposes `/gate/status`.
+//! Model catalog parsing and merging of `/v1/models` with optional [`GateStatus`].
+use crate::gate::{GateStatus, contains_ci, non_empty_str, positive_usize};
 use serde_json::Value;
-
-/// Snapshot of `llama-gate` capacity and switcher state from `GET /gate/status`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GateStatus {
-    pub active_model: Option<String>,
-    pub switching_to: Option<String>,
-    pub switcher_models: Vec<String>,
-    pub per_slot_context: Option<usize>,
-    pub total_slots: Option<usize>,
-    pub backend_aliases: Vec<String>,
-}
 
 /// One advertised or switchable model entry returned by discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,187 +21,10 @@ pub struct ModelCatalog {
     pub gate: Option<GateStatus>,
 }
 
-/// Result of `POST /gate/switch` on `llama-gate`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GateSwitchResult {
-    pub status: String,
-    pub model: String,
-    pub live_id: Option<String>,
-    pub elapsed_s: f64,
-}
-
-fn non_empty_str(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn positive_usize(value: &Value) -> Option<usize> {
-    value
-        .as_u64()
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&n| n > 0)
-}
-
 fn first_positive_usize(value: &Value, pointers: &[&str]) -> Option<usize> {
     pointers
         .iter()
         .find_map(|ptr| value.pointer(ptr).and_then(positive_usize))
-}
-
-fn contains_ci(items: &[String], target: &str) -> bool {
-    items.iter().any(|item| item.eq_ignore_ascii_case(target))
-}
-
-fn push_unique_ci(items: &mut Vec<String>, candidate: String) {
-    if !candidate.is_empty() && !contains_ci(items, &candidate) {
-        items.push(candidate);
-    }
-}
-
-/// Parses `GET /gate/status` JSON into [`GateStatus`].
-///
-/// Requires a `backends` array or `switcher` object so unrelated JSON objects
-/// do not falsely match.
-pub fn parse_gate_status(value: &Value) -> Option<GateStatus> {
-    let backends = value.get("backends").and_then(Value::as_array);
-    let switcher = value.get("switcher").and_then(Value::as_object);
-    if backends.is_none() && switcher.is_none() {
-        return None;
-    }
-
-    let active_model = switcher
-        .and_then(|s| s.get("active_model"))
-        .and_then(non_empty_str);
-    let switching_to = switcher
-        .and_then(|s| s.get("switching_to"))
-        .and_then(non_empty_str);
-
-    let mut switcher_models = Vec::new();
-    if let Some(items) = switcher
-        .and_then(|s| s.get("models"))
-        .and_then(Value::as_array)
-    {
-        for item in items {
-            if let Some(id) = non_empty_str(item) {
-                push_unique_ci(&mut switcher_models, id);
-            }
-        }
-    }
-
-    let has_switcher = !switcher_models.is_empty() || active_model.is_some();
-    let mut per_slot_context: Option<usize> = None;
-    let mut slot_sum = 0usize;
-    let mut backend_aliases = Vec::new();
-    let mut switcher_backend_ids: Vec<u64> = Vec::new();
-
-    if has_switcher && let Some(models) = value.get("models").and_then(Value::as_array) {
-        for model in models {
-            let aliases: Vec<String> = model
-                .get("aliases")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(non_empty_str).collect())
-                .unwrap_or_default();
-            let matches_switcher = aliases.iter().any(|alias| {
-                contains_ci(&switcher_models, alias)
-                    || active_model
-                        .as_deref()
-                        .is_some_and(|active| active.eq_ignore_ascii_case(alias))
-            });
-            if matches_switcher {
-                for alias in aliases {
-                    push_unique_ci(&mut backend_aliases, alias);
-                }
-                if let Some(bids) = model.get("backends").and_then(Value::as_array) {
-                    for bid in bids.iter().filter_map(Value::as_u64) {
-                        if !switcher_backend_ids.contains(&bid) {
-                            switcher_backend_ids.push(bid);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(backends) = backends {
-        let single_backend = backends.len() == 1;
-        for backend in backends {
-            if let Some(reported) = backend.get("reported_model").and_then(non_empty_str) {
-                let backend_serves_switcher = !has_switcher
-                    || single_backend
-                    || backend
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|id| switcher_backend_ids.contains(&id))
-                    || contains_ci(&switcher_models, &reported)
-                    || active_model
-                        .as_deref()
-                        .is_some_and(|active| active.eq_ignore_ascii_case(&reported))
-                    || contains_ci(&backend_aliases, &reported);
-                if backend_serves_switcher {
-                    push_unique_ci(&mut backend_aliases, reported);
-                }
-            }
-
-            let is_up = backend.get("up").and_then(Value::as_bool) != Some(false);
-            if !is_up {
-                continue;
-            }
-
-            let slots_len = backend
-                .get("slots")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            slot_sum = slot_sum.saturating_add(slots_len);
-
-            let backend_per_slot = backend
-                .pointer("/layout/per_slot")
-                .and_then(positive_usize)
-                .or_else(|| {
-                    (slots_len == 1)
-                        .then(|| backend.get("capacity").and_then(positive_usize))
-                        .flatten()
-                });
-            if let Some(ctx) = backend_per_slot {
-                per_slot_context = Some(per_slot_context.map_or(ctx, |min_ctx| min_ctx.min(ctx)));
-            }
-        }
-    }
-
-    if let Some(models) = value.get("models").and_then(Value::as_array) {
-        for model in models {
-            let Some(aliases) = model.get("aliases").and_then(Value::as_array) else {
-                continue;
-            };
-            let collected: Vec<String> = aliases.iter().filter_map(non_empty_str).collect();
-            let relevant = !has_switcher
-                || collected.iter().any(|alias| {
-                    contains_ci(&switcher_models, alias)
-                        || active_model
-                            .as_deref()
-                            .is_some_and(|active| active.eq_ignore_ascii_case(alias))
-                        || contains_ci(&backend_aliases, alias)
-                });
-            if relevant {
-                for alias in collected {
-                    push_unique_ci(&mut backend_aliases, alias);
-                }
-            }
-        }
-    }
-
-    let total_slots = (slot_sum > 0).then_some(slot_sum);
-
-    Some(GateStatus {
-        active_model,
-        switching_to,
-        switcher_models,
-        per_slot_context,
-        total_slots,
-        backend_aliases,
-    })
 }
 
 fn parse_raw_models(models_json: &Value) -> Vec<ModelEntry> {
@@ -392,86 +202,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parse_gate_status_rejects_unrelated_json() {
-        assert_eq!(parse_gate_status(&json!({})), None);
-        assert_eq!(parse_gate_status(&json!({"status": "ok"})), None);
-    }
-
-    #[test]
-    fn parse_gate_status_reads_live_llama_gate_payload() {
-        let payload = json!({
-            "backends": [{
-                "build": "Strata 0.1.73",
-                "capacity": 780288,
-                "id": 0,
-                "layout": {"kind": "split", "per_slot": 260096},
-                "model": "default",
-                "name": "default",
-                "reported_model": "/mnt/nvme/strata-data/models/abliterated-UD-IQ3_XXS/Qwen3.8-Flash-Next-abliterated-UD-IQ3_XXS-00001-of-00004.gguf",
-                "slots": [{"index": 0}, {"index": 1}, {"index": 2}],
-                "up": true
-            }],
-            "models": [{
-                "id": 0,
-                "name": "default",
-                "aliases": [
-                    "qwen4-35b-a3b-ud-q6_k_xl",
-                    "qwen3.8-flash-next-unsloth-custom-qwen3-8-flash-next-abliterated-ud-iq3-xx"
-                ]
-            }],
-            "switcher": {
-                "active_model": "qwen3.8-flash-next",
-                "models": ["qwen4-35b-a3b-ud-q6_k_xl", "qwen3.8-flash-next"],
-                "switching_to": null
-            }
-        });
-
-        let parsed = parse_gate_status(&payload).expect("valid gate status");
-        assert_eq!(parsed.active_model.as_deref(), Some("qwen3.8-flash-next"));
-        assert_eq!(parsed.switching_to, None);
-        assert_eq!(
-            parsed.switcher_models,
-            vec!["qwen4-35b-a3b-ud-q6_k_xl", "qwen3.8-flash-next"]
-        );
-        assert_eq!(parsed.per_slot_context, Some(260096));
-        assert_eq!(parsed.total_slots, Some(3));
-        assert!(
-            parsed.backend_aliases.iter().any(|a| a
-                == "qwen3.8-flash-next-unsloth-custom-qwen3-8-flash-next-abliterated-ud-iq3-xx")
-        );
-    }
-
-    #[test]
-    fn parse_gate_status_uses_minimum_per_slot_across_up_backends_and_single_slot_capacity_fallback()
-     {
-        let payload = json!({
-            "backends": [
-                {
-                    "up": false,
-                    "layout": {"per_slot": 1024},
-                    "slots": [{"index": 0}]
-                },
-                {
-                    "up": true,
-                    "capacity": 65536,
-                    "slots": [{"index": 0}],
-                    "reported_model": "model-a"
-                },
-                {
-                    "up": true,
-                    "layout": {"per_slot": 131072},
-                    "slots": [{"index": 0}, {"index": 1}],
-                    "reported_model": "model-b"
-                }
-            ]
-        });
-        let parsed = parse_gate_status(&payload).unwrap();
-        assert_eq!(parsed.per_slot_context, Some(65536));
-        assert_eq!(parsed.total_slots, Some(3));
-        assert_eq!(parsed.backend_aliases, vec!["model-a", "model-b"]);
-    }
-
-    #[test]
     fn merge_model_catalog_deduplicates_live_strata_id_and_clamps_to_per_slot() {
         let models_json = json!({
             "object": "list",
@@ -622,7 +352,7 @@ mod tests {
                 "switching_to": null
             }
         });
-        let gate = parse_gate_status(&gate_json).unwrap();
+        let gate = crate::gate::parse_gate_status(&gate_json).unwrap();
         assert!(
             !gate
                 .backend_aliases

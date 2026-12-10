@@ -30,6 +30,9 @@ jobs:
         run: node tests/remote_web.cjs
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Without dev-dependencies, so a production use of a test-only API
+      # (`Config::save`, behind `test-support`) fails here and not only at release.
+      - run: cargo check --workspace --locked
       - run: cargo test --workspace --locked
       - name: Retrieval quality gates (offline)
         run: cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json

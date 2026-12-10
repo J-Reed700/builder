@@ -27,6 +27,9 @@ async fn gateway() -> GatewayServer {
     let gateway = Gateway::new(GatewayOptions {
         origin: origin.clone(),
         identity_header: Some("Remote-User".into()),
+        proxy_secret: None,
+        proxy_secret_header: None,
+        trusted_proxies: Vec::new(),
         data: data.path().into(),
     })
     .unwrap();
@@ -79,6 +82,7 @@ fn host(home: &Path, workspace: &Path, origin: &str) -> RemoteControl {
         config_home: home.to_owned(),
         workspace: workspace.to_owned(),
         profile: None,
+        overrides: Default::default(),
         approval: ApprovalMode::Ask,
         max_rounds: None,
         origin: origin.into(),
@@ -319,6 +323,155 @@ async fn a_connected_host_answers_relayed_requests_for_its_owner_only() {
             panic!("the host connection ended early: {result:?}");
         }
         () = relay => {}
+    }
+    control.shutdown().await;
+}
+
+/// A stand-in for the reverse proxy and tunnel in front of a real gateway
+/// (Pangolin and Newt in the deployment this was written for). It forwards
+/// raw TCP, or answers the WebSocket upgrade with 504 the way the proxy does
+/// while its tunnel reconnects, and it can drop every tunnelled connection at
+/// once without a close frame.
+struct Tunnel {
+    origin: String,
+    state: std::sync::Arc<std::sync::Mutex<TunnelState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct TunnelState {
+    forwarding: bool,
+    links: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Tunnel {
+    async fn start(upstream: &str) -> Self {
+        let upstream = upstream.trim_start_matches("http://").to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let state = std::sync::Arc::new(std::sync::Mutex::new(TunnelState {
+            forwarding: true,
+            links: Vec::new(),
+        }));
+        let shared = state.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let upstream = upstream.clone();
+                let mut state = shared.lock().unwrap();
+                let forwarding = state.forwarding;
+                state.links.push(tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    if forwarding {
+                        let mut server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    } else {
+                        let mut head = [0u8; 4096];
+                        let _ = client.read(&mut head).await;
+                        let _ = client
+                            .write_all(b"HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .await;
+                    }
+                }));
+            }
+        });
+        Self {
+            origin,
+            state,
+            task,
+        }
+    }
+
+    /// Answers new connections with 504 and severs every open one, as when
+    /// the tunnel client restarts.
+    fn outage(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.forwarding = false;
+        for link in state.links.drain(..) {
+            link.abort();
+        }
+    }
+
+    fn restore(&self) {
+        self.state.lock().unwrap().forwarding = true;
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+        for link in self.state.lock().unwrap().links.drain(..) {
+            link.abort();
+        }
+    }
+}
+
+async fn wait_for_connected(
+    client: &reqwest::Client,
+    origin: &str,
+    expected: bool,
+    within: Duration,
+) {
+    let started = std::time::Instant::now();
+    loop {
+        if (gateway_status(client, origin, "owner").await["connected"] == true) == expected {
+            return;
+        }
+        assert!(
+            started.elapsed() < within,
+            "gateway did not report connected={expected} within {within:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The incident this guards against: the proxy answered the upgrade with 504
+/// while its tunnel reconnected, the connector treated that as fatal, and the
+/// host stayed offline until someone noticed. A connected host must survive a
+/// tunnel restart and a stretch of 504s, then come back on its own.
+#[tokio::test]
+async fn a_host_rides_out_a_tunnel_outage_and_reconnects_by_itself() {
+    let gateway = gateway().await;
+    let tunnel = Tunnel::start(&gateway.origin).await;
+    let client = reqwest::Client::new();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let control = host(home.path(), workspace.path(), &tunnel.origin);
+    let credentials = credential_home(&control);
+    let code = invitation(&client, &gateway.origin).await;
+    serve(
+        &control,
+        options(&tunnel.origin, Some(&code), &credentials, true),
+    )
+    .await
+    .unwrap();
+
+    let scenario = async {
+        wait_for_connected(&client, &gateway.origin, true, Duration::from_secs(5)).await;
+
+        tunnel.outage();
+        wait_for_connected(&client, &gateway.origin, false, Duration::from_secs(5)).await;
+        // Long enough for several reconnect attempts to meet the 504s.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            gateway_status(&client, &gateway.origin, "owner").await["connected"],
+            false
+        );
+
+        tunnel.restore();
+        wait_for_connected(&client, &gateway.origin, true, Duration::from_secs(15)).await;
+        let response = client
+            .get(format!("{}/api/status", gateway.origin))
+            .header("Remote-User", "owner")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    };
+    tokio::select! {
+        result = serve(&control, options(&tunnel.origin, None, &credentials, false)) => {
+            panic!("the connector gave up instead of retrying: {result:?}");
+        }
+        () = scenario => {}
     }
     control.shutdown().await;
 }

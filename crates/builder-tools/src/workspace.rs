@@ -1,27 +1,54 @@
-use crate::Action;
+use crate::{
+    Action,
+    hooks::{HookContext, HookRunner, PreToolDecision},
+    redact,
+    sandbox::SandboxPolicy,
+    text::truncate_bytes,
+};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use globset::Glob;
 use ignore::WalkBuilder;
+use regex::RegexBuilder;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
+mod backups;
+mod bg_shell;
+mod patch;
+mod policy;
 mod shell;
+mod spill;
 
+pub use backups::{
+    BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, DEFAULT_MAX_BACKUP_BYTES,
+    DEFAULT_MAX_BACKUP_COUNT, FileMutationRecord, validate_backup_path,
+};
+pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
+pub use patch::{LineEdit, MAX_PATCH_EDITS};
+pub use policy::is_sensitive_path;
 #[cfg(unix)]
 pub(crate) use shell::ProcessGroup;
 pub use shell::{ShellFailure, ShellFailureKind};
+pub(crate) use spill::maybe_spill;
+pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 
-const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// Largest file the file tools read, write, back up or restore.
+pub const MAX_FILE: u64 = 2 * 1024 * 1024;
+/// Most files [`Workspace::files`] visits.
+const MAX_WALKED_FILES: usize = 20_000;
 const MAX_OUTPUT: usize = 32 * 1024;
 const WHOLE_FILE_LINES: usize = 200;
 const MAX_READ_LINES: usize = 500;
 const MAX_READ_OUTPUT: usize = 12 * 1024;
 const MAX_SEARCH_OUTPUT: usize = 8 * 1024;
+const MAX_SEARCH_MATCHES: usize = 30;
+const MAX_SEARCH_SPILL_MATCHES: usize = 500;
+const MAX_SEARCH_CONTEXT_LINES: usize = 10;
 /// Room kept for range notes after the numbered lines.
 const READ_NOTE_RESERVE: usize = 640;
 const OUTLINE_ENTRIES: usize = 80;
@@ -31,19 +58,318 @@ const OUTLINE_BYTES: usize = 3 * 1024;
 pub struct Workspace {
     root: PathBuf,
     observed: Arc<Mutex<HashMap<PathBuf, String>>>,
+    recent_mutations: Arc<Mutex<Vec<FileMutationRecord>>>,
+    protected_backups: Arc<Mutex<HashSet<String>>>,
+    backup_policy: BackupRetentionPolicy,
+    sandbox: SandboxPolicy,
+    bg_shells: Arc<BgShellManager>,
+    hooks: HookRunner,
+    config_trusted: bool,
+    /// Builder's user configuration directory, as resolved by the caller (see
+    /// [`builder_core::config::location::directory`]). File tools refuse it
+    /// and the sandbox hides it.
+    config_dir: PathBuf,
 }
+
 impl Workspace {
+    /// Open an untrusted workspace against the default user configuration
+    /// directory: only user-global hooks apply, and the workspace's own
+    /// `.builder/hooks.toml` is ignored. A caller that was given `--home` has
+    /// a resolved directory and must use [`Self::open`] instead.
     pub fn new(root: &Path) -> Result<Self> {
+        Self::open(root, &[], &builder_core::config::location::directory(None)?)
+    }
+
+    /// Open a workspace, honoring its `.builder/hooks.toml` only when its
+    /// canonical root is listed in `trusted_workspaces` (the user config's
+    /// list; see [`crate::trust`]). `config_dir` is Builder's user
+    /// configuration directory as resolved once by the application: user
+    /// hooks load from it, file tools refuse to touch it, and the sandbox
+    /// hides it.
+    pub fn open(root: &Path, trusted_workspaces: &[PathBuf], config_dir: &Path) -> Result<Self> {
         let root = root.canonicalize().context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
+        let config_dir = config_dir
+            .canonicalize()
+            .unwrap_or_else(|_| config_dir.to_owned());
+        let config_trusted = crate::trust::is_trusted(&root, trusted_workspaces);
+        let hooks = HookRunner::load_for_workspace(&root, config_trusted, &config_dir);
         Ok(Self {
             root,
             observed: Arc::new(Mutex::new(HashMap::new())),
+            recent_mutations: Arc::new(Mutex::new(Vec::new())),
+            protected_backups: Arc::new(Mutex::new(HashSet::new())),
+            backup_policy: BackupRetentionPolicy::default(),
+            sandbox: SandboxPolicy::from_env().with_config_dir(config_dir.clone()),
+            bg_shells: Arc::new(BgShellManager::new()),
+            hooks,
+            config_trusted,
+            config_dir,
         })
     }
+
+    /// A workspace rooted at `root` (a worktree or scratch copy) that runs
+    /// under this workspace's rules: the same hooks, sandbox policy and user
+    /// configuration directory. Its observed-file and undo state is its own,
+    /// and its own `.builder` configuration is never honored, so only what
+    /// this workspace already enforces applies.
+    pub fn child_at(&self, root: &Path) -> Result<Self> {
+        Ok(Self::open(root, &[], &self.config_dir)?
+            .with_hooks(self.hooks.clone())
+            .with_sandbox(self.sandbox.clone()))
+    }
+
+    /// Builder's user configuration directory.
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    /// Whether this workspace's executable `.builder` configuration (hooks and
+    /// MCP servers) may be honored.
+    pub fn config_trusted(&self) -> bool {
+        self.config_trusted
+    }
+
+    /// Startup notices for the user: ignored untrusted configuration, and a
+    /// hooks file that failed to load (which blocks every tool call).
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if !self.config_trusted
+            && let Some(notice) = crate::trust::untrusted_notice(&self.root)
+        {
+            notices.push(notice);
+        }
+        if let Some(error) = self.hooks.load_error() {
+            notices.push(format!(
+                "Hooks configuration is invalid, so every tool call is refused until it is fixed: {error}"
+            ));
+        }
+        notices
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// Configure the bounded retention policy for `.builder/backups/`.
+    pub fn with_backup_policy(mut self, policy: BackupRetentionPolicy) -> Self {
+        self.backup_policy = policy;
+        self
+    }
+
+    /// Drain and return file mutations captured since the previous call.
+    pub fn take_mutations(&self) -> Vec<FileMutationRecord> {
+        let mut guard = self
+            .recent_mutations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    /// Update the set of backup paths currently referenced by durable turn
+    /// checkpoints so automatic pruning never evicts them.
+    pub fn set_protected_backups(&self, protected: HashSet<String>) {
+        *self
+            .protected_backups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = protected;
+    }
+
+    /// Prune oldest unreferenced backups under `.builder/backups/` using the
+    /// workspace's configured retention policy.
+    pub fn prune_backups(&self, protected: &HashSet<String>) -> Result<BackupPruneStats> {
+        self.prune_backups_with_policy(self.backup_policy, protected)
+    }
+
+    /// Prune oldest unreferenced backups under `.builder/backups/` using an
+    /// explicit retention policy.
+    pub fn prune_backups_with_policy(
+        &self,
+        policy: BackupRetentionPolicy,
+        protected: &HashSet<String>,
+    ) -> Result<BackupPruneStats> {
+        backups::prune_backups_with_policy(&self.root, policy, protected)
+    }
+
+    /// Remove a path from the in-memory observed SHA-256 cache (e.g. after undo).
+    pub fn forget_observed(&self, path: &Path) {
+        self.observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+    }
+
+    /// Create a pre-change backup snapshot of an existing workspace-relative file
+    /// under `.builder/backups/` and return `(relative_backup_path, before_sha256)`.
+    /// Enforces workspace containment, symlink safety, sensitive-path policy, and
+    /// the 2 MiB file size bound.
+    pub fn create_file_backup(&self, relative_path: &str) -> Result<(String, String)> {
+        let resolved = self.validate_restore_target(relative_path)?;
+        let _lock = self.write_lock()?;
+        let meta = std::fs::symlink_metadata(&resolved)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "Refusing to back up a symlink: {relative_path}"
+        );
+        ensure!(meta.is_file(), "Not a regular file: {relative_path}");
+        ensure!(
+            meta.len() <= MAX_FILE,
+            "Existing file exceeds 2 MiB; refusing an unbounded backup"
+        );
+        let bytes = std::fs::read(&resolved)?;
+        let before_sha256 = builder_core::memory::digest(&bytes);
+        let (_, backup_rel) = backups::create_backup(&self.root, &resolved)?;
+        Ok((backup_rel, before_sha256))
+    }
+
+    /// Validate that a workspace-relative path for restoration/deletion stays
+    /// strictly within `self.root` with no traversal, protected metadata,
+    /// sensitive path, or symlink escape anywhere in the path or its target.
+    pub fn validate_restore_target(&self, relative_path: &str) -> Result<PathBuf> {
+        ensure!(
+            !relative_path.is_empty(),
+            "Restore target path cannot be empty"
+        );
+        let rel_path = Path::new(relative_path);
+        ensure!(
+            !rel_path.is_absolute(),
+            "Restore target path must be relative to the workspace: {relative_path}"
+        );
+        for component in rel_path.components() {
+            match component {
+                Component::Normal(_) | Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    bail!("Restore target path escapes the workspace: {relative_path}");
+                }
+            }
+        }
+        let joined = self.root.join(rel_path);
+        verify_no_symlink_ancestors(&self.root, &joined)?;
+        let resolved = self.resolve(relative_path)?;
+        ensure!(
+            resolved.starts_with(&self.root),
+            "Restore target escapes the workspace: {relative_path}"
+        );
+        Ok(resolved)
+    }
+
+    /// Atomically restore `relative_path` to exact `bytes` under the workspace
+    /// write lock without creating a new backup or recording a forward mutation.
+    ///
+    /// Returns a warning when the file was replaced but the directory entry
+    /// could not be flushed to disk: the content is applied, so it is not an
+    /// error, which would leave a changed file the caller never recorded.
+    pub fn restore_file_bytes(&self, relative_path: &str, bytes: &[u8]) -> Result<Option<String>> {
+        ensure!(bytes.len() as u64 <= MAX_FILE, "Restore exceeds 2 MiB");
+        let resolved = self.validate_restore_target(relative_path)?;
+        let _lock = self.write_lock()?;
+        if let Some(parent) = resolved.parent()
+            && !parent.exists()
+        {
+            ensure!(
+                parent.starts_with(&self.root),
+                "Parent directory escapes the workspace"
+            );
+            verify_no_symlink_ancestors(&self.root, parent)?;
+            std::fs::create_dir_all(parent)?;
+            let canonical_parent = parent.canonicalize()?;
+            ensure!(
+                canonical_parent.starts_with(&self.root),
+                "Created parent directory escapes the workspace"
+            );
+        }
+        let tmp = resolved.with_file_name(format!(".builder-undo-{}.tmp", uuid::Uuid::new_v4()));
+        let write_res =
+            (|| -> Result<Option<String>> {
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                if resolved.exists() {
+                    let meta = std::fs::symlink_metadata(&resolved)?;
+                    ensure!(
+                        !meta.file_type().is_symlink(),
+                        "Refusing to restore over a symlink"
+                    );
+                    file.set_permissions(meta.permissions())?;
+                }
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                Ok(builder_core::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
+                format!(
+                    "`{}` was restored but its directory could not be flushed to disk: {error}",
+                    resolved.display()
+                )
+            }))
+            })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let warning = write_res?;
+        self.remember(&resolved, builder_core::memory::digest(bytes));
+        Ok(warning)
+    }
+
+    /// Delete a file that was newly created during an undone turn. Returns
+    /// `Ok(true)` if the file was deleted, or `Ok(false)` if it was already absent.
+    pub fn remove_created_file(&self, relative_path: &str) -> Result<bool> {
+        let resolved = self.validate_restore_target(relative_path)?;
+        let _lock = self.write_lock()?;
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "Refusing to delete a symlink during undo"
+                );
+                ensure!(
+                    meta.is_file(),
+                    "Refusing to delete non-file path during undo: {relative_path}"
+                );
+                std::fs::remove_file(&resolved)?;
+                self.forget_observed(&resolved);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget_observed(&resolved);
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Configure the optional OS sandbox policy used for `shell` and `shell_bg`.
+    pub fn with_sandbox(mut self, policy: SandboxPolicy) -> Self {
+        self.sandbox = policy;
+        self
+    }
+
+    pub fn sandbox(&self) -> &SandboxPolicy {
+        &self.sandbox
+    }
+
+    /// Configure the `PreToolUse` / `PostToolUse` hook runner for this workspace.
+    pub fn with_hooks(mut self, hooks: HookRunner) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn hooks(&self) -> &HookRunner {
+        &self.hooks
+    }
+
+    /// Access the workspace's bounded background shell manager.
+    pub fn bg_shells(&self) -> &BgShellManager {
+        &self.bg_shells
+    }
+
+    /// Resolve a workspace-relative path for normal workspace read/write access.
+    ///
+    /// Supports non-existent intermediate parent directories (for `write_file`
+    /// auto-`mkdir`) while enforcing:
+    /// - no symlink escape or dangling symlinks anywhere in the chain,
+    /// - no escape outside `self.root`,
+    /// - no access to `.git` or `.builder` internals,
+    /// - no access to sensitive secret/credential files (`.env`, private keys, etc.).
     pub fn resolve(&self, relative: &str) -> Result<PathBuf> {
         let path = self.root.join(relative);
         let resolved = if path.exists() {
@@ -54,29 +380,55 @@ impl Workspace {
                 std::fs::symlink_metadata(&path).is_err(),
                 "Dangling symlink is not allowed"
             );
-            path.parent()
-                .context("Missing parent")?
-                .canonicalize()?
-                .join(path.file_name().context("Missing filename")?)
+            resolve_nonexistent_path(&self.root, &path)?
         };
         ensure!(
             resolved.starts_with(&self.root),
             "Path escapes the workspace"
         );
-        let relative = resolved.strip_prefix(&self.root)?;
+        let rel = resolved.strip_prefix(&self.root)?;
         ensure!(
-            !relative
-                .components()
+            !rel.components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".builder"))),
             "Builder metadata and .git internals are protected"
         );
+        ensure!(
+            !policy::is_sensitive_path(rel),
+            "Access denied: '{}' is a protected secret/credential file and cannot be accessed under normal workspace permissions",
+            rel.display()
+        );
+        ensure!(
+            !policy::is_user_config_path(&resolved, &self.config_dir),
+            "Access denied: '{}' is inside Builder's configuration directory, which holds credentials and the trusted-workspace list",
+            rel.display()
+        );
         Ok(resolved)
     }
+
+    /// Whether the workspace-relative `relative` is a secret or credential
+    /// file, or inside Builder's configuration directory, so that whole-tree
+    /// walks (search, listing, indexing, snapshots) skip it as [`Self::resolve`]
+    /// refuses it.
+    pub(crate) fn is_protected(&self, relative: &Path) -> bool {
+        policy::is_sensitive_path(relative)
+            || policy::is_user_config_path(&self.root.join(relative), &self.config_dir)
+    }
+
+    /// Like [`Self::resolve`], but additionally permits read-only access to
+    /// spilled tool output artifacts under `.builder/tool-outputs/<id>.log`.
+    fn resolve_for_read(&self, relative: &str) -> Result<PathBuf> {
+        if let Some(spill_path) = spill::resolve_spill_read(&self.root, relative)? {
+            return Ok(spill_path);
+        }
+        self.resolve(relative)
+    }
+
     pub fn source_hash(&self, path: &str) -> Result<String> {
         Ok(builder_core::memory::digest(
             self.read(&self.resolve(path)?)?.as_bytes(),
         ))
     }
+
     pub(crate) fn files(&self, glob: Option<&str>) -> Result<Vec<PathBuf>> {
         let matcher = glob
             .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
@@ -86,6 +438,8 @@ impl Workspace {
             .hidden(true)
             .require_git(false)
             .follow_links(false)
+            // Sorted entries make the file cap below keep the same files every run.
+            .sort_by_file_path(|a, b| a.cmp(b))
             .build()
         {
             let entry = entry?;
@@ -93,16 +447,20 @@ impl Workspace {
                 continue;
             }
             let relative = entry.path().strip_prefix(&self.root)?;
+            if self.is_protected(relative) {
+                continue;
+            }
             if matcher.as_ref().is_none_or(|m| m.is_match(relative)) {
                 files.push(relative.to_path_buf());
             }
-            if files.len() >= 20_000 {
+            if files.len() >= MAX_WALKED_FILES {
                 break;
             }
         }
         files.sort();
         Ok(files)
     }
+
     pub(crate) fn read(&self, path: &Path) -> Result<String> {
         ensure!(path.is_file(), "Not a regular file");
         ensure!(
@@ -116,6 +474,7 @@ impl Workspace {
         ensure!(content.len() as u64 <= MAX_FILE, "File exceeds 2 MiB");
         Ok(content)
     }
+
     pub(crate) fn write(
         &self,
         path: &Path,
@@ -130,6 +489,8 @@ impl Workspace {
                 "Existing file exceeds 2 MiB; refusing an unbounded read or backup"
             );
         }
+        // Lock-free fast path: identical content needs neither the write lock
+        // (which creates `.builder/`) nor a prior read of the file.
         if path.exists() && std::fs::read(path)? == content.as_bytes() {
             self.remember(path, builder_core::memory::digest(content.as_bytes()));
             return Ok(format!(
@@ -142,8 +503,10 @@ impl Workspace {
             "Existing file has not been read in this workspace; refusing to overwrite it. Read the current file and retry."
         );
         let _lock = self.write_lock()?;
-        let mut backup = None;
-        if path.exists() {
+        let mut backup: Option<(PathBuf, String)> = None;
+        let mut before_sha256: Option<String> = None;
+        let existed = path.exists();
+        if existed {
             ensure!(path.is_file(), "Not a regular file");
             ensure!(
                 std::fs::metadata(path)?.len() <= MAX_FILE,
@@ -151,46 +514,37 @@ impl Workspace {
             );
             let current = std::fs::read(path)?;
             let current_hash = builder_core::memory::digest(&current);
-            if current == content.as_bytes() {
-                self.remember(path, current_hash);
-                return Ok(format!(
-                    "UNCHANGED: {} already has the requested contents; no file was written",
-                    path.display()
-                ));
-            }
             ensure!(
                 expected.is_some_and(|hash| hash == current_hash),
                 "File changed since it was read (or has not been read in this workspace); refusing to overwrite newer contents. Read the current file and retry."
             );
-            let dir = self.root.join(".builder/backups");
-            // Local metadata must not be redirected outside the workspace.
-            for p in [self.root.join(".builder"), dir.clone()] {
-                if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                    ensure!(
-                        !meta.file_type().is_symlink(),
-                        "Backup directory cannot be a symlink"
-                    );
-                }
-            }
-            std::fs::create_dir_all(&dir)?;
-            let dest = dir.join(uuid::Uuid::new_v4().to_string());
-            let mut source = std::fs::File::open(path)?;
-            let mut copy = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(&dest)?;
-            std::io::copy(&mut source, &mut copy)?;
-            copy.sync_all()?;
-            backup = Some(dest);
+            before_sha256 = Some(current_hash);
+            backup = Some(backups::create_backup(&self.root, path)?);
         }
-        if !path.exists() {
+        if !existed {
             ensure!(
                 expected.is_none(),
                 "File was removed since it was read; refusing to recreate it"
             );
+            // Auto-create missing parent directories strictly inside workspace root.
+            if let Some(parent) = path.parent()
+                && !parent.exists()
+            {
+                ensure!(
+                    parent.starts_with(&self.root),
+                    "Parent directory escapes the workspace"
+                );
+                verify_no_symlink_ancestors(&self.root, parent)?;
+                std::fs::create_dir_all(parent)?;
+                let canonical_parent = parent.canonicalize()?;
+                ensure!(
+                    canonical_parent.starts_with(&self.root),
+                    "Created parent directory escapes the workspace"
+                );
+            }
         }
         let tmp = path.with_file_name(format!(".builder-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Option<std::io::Error>> {
             let mut file = std::fs::File::options()
                 .write(true)
                 .create_new(true)
@@ -212,31 +566,64 @@ impl Workspace {
                     "File was removed during write; refusing to recreate it"
                 );
             }
-            std::fs::rename(&tmp, path)?;
-            #[cfg(unix)]
-            std::fs::File::open(path.parent().unwrap())?.sync_all()?;
-            Ok(())
+            Ok(builder_core::atomic_file::replace_file(&tmp, path)?)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            if let Some((backup_abs, _)) = &backup {
+                let _ = std::fs::remove_file(backup_abs);
+            }
         }
-        result?;
-        self.remember(path, builder_core::memory::digest(content.as_bytes()));
+        let flush_warning = result?;
+        let after_sha256 = builder_core::memory::digest(content.as_bytes());
+        self.remember(path, after_sha256.clone());
+        let backup_rel = backup.as_ref().map(|(_, rel)| rel.clone());
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            let relative_path = rel.to_string_lossy().replace('\\', "/");
+            self.recent_mutations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(FileMutationRecord {
+                    relative_path,
+                    existed,
+                    backup_path: backup_rel.clone(),
+                    before_sha256,
+                    after_sha256,
+                });
+        }
+        if backup_rel.is_some() {
+            let mut protected = self
+                .protected_backups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(rel) = &backup_rel {
+                protected.insert(rel.clone());
+            }
+            let _ = backups::prune_backups_with_policy(&self.root, self.backup_policy, &protected);
+        }
         Ok(format!(
-            "Wrote {} bytes to {}.{}",
+            "Wrote {} bytes to {}.{}{}",
             content.len(),
             path.display(),
             backup
-                .map(|p| format!(" Backup: {}", p.display()))
+                .map(|(p, _)| format!(" Backup: {}", p.display()))
+                .unwrap_or_default(),
+            flush_warning
+                .map(|error| format!(
+                    " Warning: the directory entry could not be flushed to disk, so the write may not survive a crash: {error}"
+                ))
                 .unwrap_or_default()
         ))
     }
+
     fn remember(&self, path: &Path, hash: String) {
         self.observed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(path.to_path_buf(), hash);
     }
+
     fn observed_hash(&self, path: &Path) -> Option<String> {
         self.observed
             .lock()
@@ -244,6 +631,7 @@ impl Workspace {
             .get(path)
             .cloned()
     }
+
     fn write_lock(&self) -> Result<std::fs::File> {
         let metadata = self.root.join(".builder");
         if let Ok(meta) = std::fs::symlink_metadata(&metadata) {
@@ -271,6 +659,7 @@ impl Workspace {
         file.lock_exclusive()?;
         Ok(file)
     }
+
     /// A bounded, numbered range. Limits shape the result instead of
     /// rejecting it: a model that asks for too much still gets the part that
     /// fits and the exact next range, never an empty retry round.
@@ -280,9 +669,13 @@ impl Workspace {
         start_line: Option<usize>,
         end_line: Option<usize>,
     ) -> Result<String> {
-        let resolved = self.resolve(path)?;
+        let resolved = self.resolve_for_read(path)?;
         let content = self.read(&resolved)?;
         self.remember(&resolved, builder_core::memory::digest(content.as_bytes()));
+        // Redact the whole text before splitting it into lines, so a secret
+        // spanning lines (a PEM block) cannot slip through. Redaction keeps
+        // the line count, so numbers stay truthful for later edits.
+        let shown_content = redact::redact_secrets(&content);
         let total_lines = content.lines().count();
         // One approximate location is enough to begin: a lone start_line
         // reads forward from it, a lone end_line reads the chunk ending at
@@ -320,7 +713,7 @@ impl Workspace {
         let mut notes: Vec<String> = Vec::new();
         let whole_request = start_line.is_none() && end_line.is_none();
         if whole_request && (total_lines > WHOLE_FILE_LINES || content.len() > MAX_READ_OUTPUT) {
-            header.push_str(&outline(path, &content));
+            header.push_str(&outline(path, &shown_content));
             end = end.min(WHOLE_FILE_LINES);
             notes.push(
                 "large file: this whole-file request returns only its opening lines; choose the next range from the outline, code_search, or search instead of paging through the file"
@@ -340,7 +733,7 @@ impl Workspace {
         let budget = MAX_READ_OUTPUT.saturating_sub(header.len() + READ_NOTE_RESERVE);
         let mut body = String::new();
         let mut shown = start - 1;
-        for (index, line) in content
+        for (index, line) in shown_content
             .lines()
             .enumerate()
             .skip(start - 1)
@@ -351,12 +744,7 @@ impl Workspace {
             if body.len() + cost > budget {
                 if shown < start {
                     // A single minified or generated line: show its head.
-                    let mut cut = budget.saturating_sub(1);
-                    while !numbered.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    body.push_str(&numbered[..cut]);
-                    body.push('…');
+                    body.push_str(&truncate_bytes(&numbered, budget.saturating_sub(1)));
                     shown = index + 1;
                     notes.push(format!(
                         "line {shown} exceeds the {MAX_READ_OUTPUT}-byte output budget and was cut at …; that line is not exact source, so use search to locate the needed part"
@@ -389,6 +777,152 @@ impl Workspace {
         }
         Ok(output)
     }
+
+    fn search_files(
+        &self,
+        query: &str,
+        glob: Option<&str>,
+        is_regex: bool,
+        case_insensitive: bool,
+        context_lines: usize,
+    ) -> Result<String> {
+        ensure!(!query.is_empty(), "Search query cannot be empty");
+        ensure!(
+            context_lines <= MAX_SEARCH_CONTEXT_LINES,
+            "context_lines must be at most {MAX_SEARCH_CONTEXT_LINES}"
+        );
+
+        let matcher = if is_regex {
+            Some(
+                RegexBuilder::new(query)
+                    .case_insensitive(case_insensitive)
+                    .size_limit(1 << 20)
+                    .build()
+                    .context("Invalid search regex")?,
+            )
+        } else if case_insensitive {
+            Some(
+                RegexBuilder::new(&regex::escape(query))
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .context("Invalid search query")?,
+            )
+        } else {
+            None
+        };
+
+        let mut all_rows: Vec<String> = Vec::new();
+        let mut inline_rows: Vec<String> = Vec::new();
+        let mut match_count = 0usize;
+        let mut hit_spill_cap = false;
+
+        'files: for relative in self.files(glob)? {
+            let Ok(content) = self.read(&self.root.join(&relative)) else {
+                continue;
+            };
+            // Match against what the model may see: a pattern can neither find
+            // text inside a redacted secret nor reveal that it exists.
+            let content = redact::redact_secrets(&content);
+            let lines: Vec<&str> = content.lines().collect();
+            let mut matched_indices: Vec<usize> = Vec::new();
+            for (idx, line) in lines.iter().enumerate() {
+                let is_match = match &matcher {
+                    Some(re) => re.is_match(line),
+                    None => line.contains(query),
+                };
+                if is_match {
+                    matched_indices.push(idx);
+                    match_count += 1;
+                    if match_count >= MAX_SEARCH_SPILL_MATCHES {
+                        hit_spill_cap = true;
+                        break;
+                    }
+                }
+            }
+            if matched_indices.is_empty() {
+                continue;
+            }
+
+            let rel_disp = relative.display();
+            if context_lines == 0 {
+                for idx in matched_indices {
+                    let row = format!(
+                        "{rel_disp}:{}: {}",
+                        idx + 1,
+                        truncate(lines[idx].to_owned(), 1000)
+                    );
+                    if inline_rows.len() < MAX_SEARCH_MATCHES {
+                        inline_rows.push(row.clone());
+                    }
+                    all_rows.push(row);
+                }
+            } else {
+                let match_set: BTreeSet<usize> = matched_indices.iter().copied().collect();
+                let mut included: BTreeSet<usize> = BTreeSet::new();
+                for &m in &matched_indices {
+                    let lo = m.saturating_sub(context_lines);
+                    let hi = (m + context_lines).min(lines.len().saturating_sub(1));
+                    for i in lo..=hi {
+                        included.insert(i);
+                    }
+                }
+                let mut prev: Option<usize> = None;
+                let mut matches_in_inline =
+                    inline_rows.iter().filter(|r| !r.starts_with("--")).count();
+                for idx in included {
+                    if let Some(p) = prev
+                        && idx > p + 1
+                    {
+                        all_rows.push("--".to_owned());
+                        if matches_in_inline < MAX_SEARCH_MATCHES * (2 * context_lines + 1) {
+                            inline_rows.push("--".to_owned());
+                        }
+                    }
+                    let sep = if match_set.contains(&idx) { ':' } else { '-' };
+                    let row = format!(
+                        "{rel_disp}{sep}{}{sep} {}",
+                        idx + 1,
+                        truncate(lines[idx].to_owned(), 1000)
+                    );
+                    all_rows.push(row.clone());
+                    if matches_in_inline < MAX_SEARCH_MATCHES * (2 * context_lines + 1) {
+                        inline_rows.push(row);
+                        matches_in_inline += 1;
+                    }
+                    prev = Some(idx);
+                }
+            }
+
+            if hit_spill_cap {
+                all_rows.push(format!(
+                    "[capped at {MAX_SEARCH_SPILL_MATCHES} matches; narrow the query or glob]"
+                ));
+                break 'files;
+            }
+        }
+
+        let full_joined = all_rows.join("\n");
+        if full_joined.len() > SPILL_THRESHOLD_BYTES
+            && let Ok(Some(spilled)) = spill::maybe_spill(
+                &self.root,
+                "search",
+                &full_joined,
+                SPILL_THRESHOLD_BYTES,
+                MAX_SEARCH_OUTPUT,
+            )
+        {
+            return Ok(spilled.excerpt);
+        }
+
+        if match_count > MAX_SEARCH_MATCHES {
+            inline_rows.push(format!(
+                "[limited to {MAX_SEARCH_MATCHES} matches ({match_count} found); narrow the query or glob]"
+            ));
+        }
+        Ok(truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT))
+    }
+
     /// Side-effect-free inspection. Synchronous and self-contained, so
     /// several may run at once on blocking threads.
     pub fn inspect(&self, action: &Action) -> Result<String> {
@@ -411,36 +945,122 @@ impl Workspace {
                 start_line,
                 end_line,
             } => self.read_range(path, *start_line, *end_line)?,
-            Action::Search { query, glob } => {
-                ensure!(!query.is_empty(), "Search query cannot be empty");
-                let mut results = vec![];
-                'files: for relative in self.files(glob.as_deref())? {
-                    let Ok(content) = self.read(&self.root.join(&relative)) else {
-                        continue;
-                    };
-                    for (n, line) in content.lines().enumerate() {
-                        if line.contains(query) {
-                            results.push(format!(
-                                "{}:{}: {}",
-                                relative.display(),
-                                n + 1,
-                                truncate(line.to_owned(), 1000)
-                            ));
-                        }
-                        if results.len() == 30 {
-                            results
-                                .push("[limited to 30 matches; narrow the query or glob]".into());
-                            break 'files;
-                        }
-                    }
-                }
-                truncate(results.join("\n"), MAX_SEARCH_OUTPUT)
-            }
+            Action::Search {
+                query,
+                glob,
+                regex,
+                case_insensitive,
+                context_lines,
+            } => self.search_files(
+                query,
+                glob.as_deref(),
+                *regex,
+                *case_insensitive,
+                *context_lines,
+            )?,
             _ => bail!("Not a workspace inspection"),
         };
         Ok(truncate(output, MAX_OUTPUT))
     }
+
+    /// Run the `PreToolUse` hooks for `action`, failing with the blocking
+    /// hook's reason. This is the single gate every tool call passes before it
+    /// runs, whatever the tool: the application calls it once per call at
+    /// dispatch, and [`Self::execute`] calls it for direct callers.
+    pub async fn gate(&self, action: &Action) -> Result<()> {
+        if self.hooks.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.hook_context(action);
+        if let PreToolDecision::Block { hook, reason } =
+            self.hooks.run_pre_tool_use(&self.root, &ctx).await
+        {
+            bail!("Blocked by PreToolUse hook '{hook}': {reason}");
+        }
+        Ok(())
+    }
+
+    /// Gate `action`, then run it with its `PostToolUse` feedback.
     pub async fn execute(&self, action: &Action) -> Result<String> {
+        self.gate(action).await?;
+        self.execute_gated(action).await
+    }
+
+    /// Run an action that already passed [`Self::gate`], appending
+    /// `PostToolUse` hook feedback to its output.
+    pub async fn execute_gated(&self, action: &Action) -> Result<String> {
+        let result = self.execute_inner(action).await.map_err(redact_error);
+        if self.hooks.is_empty() {
+            return result;
+        }
+        let ctx = self.hook_context(action);
+        match result {
+            Ok(output) => {
+                let post = self
+                    .hooks
+                    .run_post_tool_use(&self.root, &ctx, true, &output)
+                    .await;
+                let Some(feedback) = HookRunner::format_post_feedback(&post) else {
+                    return Ok(output);
+                };
+                // The output is already within MAX_OUTPUT; shorten it to make
+                // room, so the feedback the model must act on is never cut.
+                let feedback = truncate(feedback, MAX_OUTPUT / 2);
+                let room = MAX_OUTPUT.saturating_sub(feedback.len() + 2);
+                Ok(format!("{}\n\n{feedback}", truncate(output, room)))
+            }
+            Err(error) => {
+                // Run `run_on_error` hooks if configured, preserving the
+                // typed error (e.g. `ShellFailure`) untouched.
+                let _ = self
+                    .hooks
+                    .run_post_tool_use(&self.root, &ctx, false, &format!("{error:#}"))
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Hook metadata for `action`, with its target path in the normalized
+    /// workspace-relative form that `path_globs` match.
+    fn hook_context(&self, action: &Action) -> HookContext {
+        let arguments = serde_json::to_value(action)
+            .ok()
+            .and_then(|v| v.get("arguments").cloned())
+            .unwrap_or(serde_json::Value::Null);
+        HookContext {
+            tool_name: action.tool_name().to_owned(),
+            path: action.target_path().map(|path| self.hook_path(path)),
+            arguments,
+        }
+    }
+
+    /// `path` as [`Self::resolve`] sees it (symlinks followed, `.` and `..`
+    /// folded), relative to the root. A path `resolve` refuses (the call will
+    /// fail anyway, or it is a spill artifact) is folded lexically instead.
+    fn hook_path(&self, path: &str) -> String {
+        let relative = match self.resolve(path) {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                // An absolute `path` replaces the root in `join`.
+                let mut folded = PathBuf::new();
+                for component in self.root.join(path).components() {
+                    match component {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            folded.pop();
+                        }
+                        other => folded.push(other.as_os_str()),
+                    }
+                }
+                folded
+            }
+        };
+        let relative = relative.strip_prefix(&self.root).unwrap_or(&relative);
+        relative.to_string_lossy().replace('\\', "/")
+    }
+
+    async fn execute_inner(&self, action: &Action) -> Result<String> {
         let output = match action {
             Action::ListFiles { .. } | Action::ReadFile { .. } | Action::Search { .. } => {
                 return self.inspect(action);
@@ -495,14 +1115,136 @@ impl Workspace {
                 }
                 self.write(&path, &content, expected.as_deref())?
             }
+            Action::ApplyPatch { path, patch, edits } => match (patch.as_deref(), edits.as_deref())
+            {
+                (Some(diff), None) => {
+                    let resolved = self.resolve(path)?;
+                    let content = self.read(&resolved)?;
+                    let outcome = patch::apply_unified_diff(&content, diff)?;
+                    let expected = self.observed_hash(&resolved);
+                    let receipt = self.write(&resolved, &outcome.content, expected.as_deref())?;
+                    format_patch_receipt(receipt, &outcome)
+                }
+                (None, Some(line_edits)) => {
+                    let resolved = self.resolve(path)?;
+                    let content = self.read(&resolved)?;
+                    let outcome = patch::apply_line_edits(&content, line_edits)?;
+                    let expected = self.observed_hash(&resolved);
+                    let receipt = self.write(&resolved, &outcome.content, expected.as_deref())?;
+                    format_patch_receipt(receipt, &outcome)
+                }
+                (Some(_), Some(_)) => {
+                    bail!("apply_patch accepts either `patch` or `edits`, not both")
+                }
+                (None, None) => {
+                    bail!(
+                        "apply_patch requires either `patch` (unified diff) or `edits` (line-anchored edits)"
+                    )
+                }
+            },
             Action::Shell {
                 command,
                 timeout_secs,
-            } => shell::run(&self.root, command, *timeout_secs).await?,
+            } => shell::run(&self.root, command, *timeout_secs, &self.sandbox).await?,
+            Action::ShellBg { command } => {
+                let info = self.bg_shells.start(&self.root, command, &self.sandbox)?;
+                format!(
+                    "Started background job {} (pid: {}, command: {}). Use shell_logs(id=\"{}\") to inspect output and shell_stop(id=\"{}\") to terminate it.",
+                    info.id,
+                    info.pid.map_or_else(|| "unknown".into(), |p| p.to_string()),
+                    redact::redact_secrets(&info.command),
+                    info.id,
+                    info.id,
+                )
+            }
+            Action::ShellLogs { id, tail_lines } => self.bg_shells.logs(id, *tail_lines)?,
+            Action::ShellStop { id } => self.bg_shells.stop(id).await?,
+            Action::ReadSkill { .. } | Action::McpTool { .. } => {
+                bail!("Extension tools require the application runtime")
+            }
         };
         Ok(truncate(output, MAX_OUTPUT))
     }
 }
+
+/// Error text can quote file content (an edit hint, a patch mismatch preview,
+/// line-edit verification), so it is redacted like any other output. Typed
+/// shell failures already carry redacted output and keep their type.
+fn redact_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<ShellFailure>().is_some() {
+        return error;
+    }
+    match redact::redact_secrets(&format!("{error:#}")) {
+        std::borrow::Cow::Borrowed(_) => error,
+        std::borrow::Cow::Owned(text) => anyhow::anyhow!(text),
+    }
+}
+
+fn format_patch_receipt(receipt: String, outcome: &patch::PatchOutcome) -> String {
+    if outcome.fuzzy_hunks > 0 {
+        format!(
+            "{receipt} (applied {} hunk(s), {} with fuzzy offset)",
+            outcome.hunks_applied, outcome.fuzzy_hunks
+        )
+    } else {
+        format!("{receipt} (applied {} hunk(s))", outcome.hunks_applied)
+    }
+}
+
+/// Resolve a non-existent path inside `root` by walking up to the deepest
+/// existing ancestor (rejecting any dangling symlink along the way),
+/// canonicalizing that ancestor, and re-attaching the remaining normal
+/// components (rejecting `..` or absolute/prefix components in the tail).
+fn resolve_nonexistent_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    while !cursor.exists() {
+        ensure!(
+            std::fs::symlink_metadata(&cursor).is_err(),
+            "Dangling symlink is not allowed"
+        );
+        let name = cursor
+            .file_name()
+            .context("Missing filename or invalid path")?
+            .to_os_string();
+        missing_tail.push(name);
+        cursor = cursor
+            .parent()
+            .context("Path escapes the workspace")?
+            .to_path_buf();
+    }
+
+    let mut canonical = cursor.canonicalize()?;
+    ensure!(canonical.starts_with(root), "Path escapes the workspace");
+
+    for part in missing_tail.into_iter().rev() {
+        let p = Path::new(&part);
+        let mut comps = p.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(normal)), None) => canonical.push(normal),
+            _ => bail!("Invalid path component"),
+        }
+    }
+    Ok(canonical)
+}
+
+fn verify_no_symlink_ancestors(root: &Path, dir: &Path) -> Result<()> {
+    let mut cursor = dir.to_path_buf();
+    while cursor != root {
+        if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Symlink ancestor is not allowed when creating directories"
+            );
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent.to_path_buf();
+    }
+    Ok(())
+}
+
 /// Replace exact text: once and uniquely, or every occurrence when `all`.
 /// A failed match returns a diagnostic anchor, never a fuzzy replacement.
 fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<String> {
@@ -557,6 +1299,7 @@ fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<String> {
         "{expectation}; found {matches} matches. File unchanged. Preserve source indentation and actual newlines in old/new; do not copy line-number prefixes. Use a unique exact block.{uniqueness}{hint}"
     )
 }
+
 /// Declarations with line numbers for a file too large to read whole. Rows
 /// use `L<line> <name>` so they are never mistaken for numbered source.
 fn outline(path: &str, content: &str) -> String {
@@ -582,15 +1325,33 @@ fn outline(path: &str, content: &str) -> String {
     }
     text
 }
+
 fn truncate(mut text: String, limit: usize) -> String {
     if text.len() > limit {
         let marker = "\n[output truncated]";
-        let mut at = limit.saturating_sub(marker.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        text.truncate(at);
+        text.truncate(text.floor_char_boundary(limit.saturating_sub(marker.len())));
         text.push_str(marker);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_cap_keeps_the_first_files_in_path_order() {
+        let temp = tempfile::tempdir().unwrap();
+        // Directory order is arbitrary on most filesystems, so a walk that is not
+        // sorted keeps an arbitrary subset of these.
+        let total = MAX_WALKED_FILES + 50;
+        for i in 0..total {
+            std::fs::write(temp.path().join(format!("f{i:05}.txt")), "").unwrap();
+        }
+        let files = Workspace::new(temp.path()).unwrap().files(None).unwrap();
+        let expected: Vec<PathBuf> = (0..MAX_WALKED_FILES)
+            .map(|i| PathBuf::from(format!("f{i:05}.txt")))
+            .collect();
+        assert_eq!(files, expected);
+    }
 }

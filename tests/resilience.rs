@@ -178,6 +178,7 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
     let mut profile = server.profile.clone();
     profile.context_tokens = 163_840;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -185,7 +186,6 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
-        calibration: Default::default(),
     };
     let mut notices = 0;
     agent
@@ -299,6 +299,7 @@ async fn twelve_distinct_successful_reads_keep_discovery_tools_available() {
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -306,7 +307,6 @@ async fn twelve_distinct_successful_reads_keep_discovery_tools_available() {
         session,
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
-        calibration: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -372,6 +372,7 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -379,7 +380,6 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let mut recoveries = 0;
     agent
@@ -441,6 +441,7 @@ async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit()
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -448,7 +449,6 @@ async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit()
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -537,6 +537,7 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -544,7 +545,6 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(20),
-        calibration: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -553,23 +553,23 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
     assert!(!pending(&store.messages(&session).unwrap()));
     assert_eq!(server.mock.requests.lock().unwrap().len(), 8);
     let requests = server.mock.requests.lock().unwrap();
-    assert!(requests[7]["tools"].as_array().is_none_or(Vec::is_empty));
+    // Tool schemas stay 100% static across every round (including recovery and
+    // enforced conclusion) to preserve server KV prefix caches.
+    for request in requests.iter() {
+        assert_eq!(request["tools"], requests[0]["tools"]);
+    }
     assert!(
         requests[7]["messages"]
             .to_string()
             .contains("enforced conclusion round")
     );
-    for request in &requests[..7] {
-        let names = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str())
-            .collect::<Vec<_>>();
-        assert!(!names.contains(&"list_files"), "{names:?}");
-        assert!(!names.contains(&"search"), "{names:?}");
-        assert!(names.contains(&"write_file"), "{names:?}");
-    }
+    let names = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"write_file"), "{names:?}");
 }
 
 #[tokio::test]
@@ -605,6 +605,7 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -612,7 +613,6 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
-        calibration: Default::default(),
     };
     let mut visible = String::new();
     agent
@@ -631,8 +631,9 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
     assert_eq!(visible, r#"{"status":"blocked"}"#);
     assert!(!visible.contains("<tool_call>"));
     assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
-    for request in server.mock.requests.lock().unwrap().iter() {
-        assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+    let requests = server.mock.requests.lock().unwrap();
+    for request in requests.iter() {
+        assert_eq!(request["tools"], requests[0]["tools"]);
         let prompt = request["messages"].to_string();
         assert!(prompt.contains("JSON-only"));
         assert!(!prompt.contains("prose only"));
@@ -679,6 +680,7 @@ async fn repeated_shell_loop_is_answered_not_run_at_the_fourth_request_after_res
         .create("repeated shell", "local", home.path(), "system")
         .unwrap();
     let mut agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -686,7 +688,6 @@ async fn repeated_shell_loop_is_answered_not_run_at_the_fourth_request_after_res
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Answer without looping").unwrap();
     assert!(
@@ -769,6 +770,7 @@ async fn repeated_calls_inside_one_batch_run_to_the_limit_and_the_rest_are_answe
         .create("repeated batch", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -776,7 +778,6 @@ async fn repeated_calls_inside_one_batch_run_to_the_limit_and_the_rest_are_answe
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Do bounded work").unwrap();
     agent
@@ -831,6 +832,7 @@ async fn oversized_tool_batch_is_rejected_as_a_whole_before_dispatch() {
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -838,7 +840,6 @@ async fn oversized_tool_batch_is_rejected_as_a_whole_before_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Do bounded work").unwrap();
     let error = agent
@@ -892,6 +893,7 @@ async fn saved_repeated_shell_is_answered_not_run_on_resume() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -899,7 +901,6 @@ async fn saved_repeated_shell_is_answered_not_run_on_resume() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -958,6 +959,7 @@ async fn saved_oversized_batch_is_rejected_before_resume_dispatch() {
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -965,7 +967,6 @@ async fn saved_oversized_batch_is_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1011,6 +1012,7 @@ async fn saved_duplicate_call_ids_are_rejected_before_resume_dispatch() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1018,7 +1020,6 @@ async fn saved_duplicate_call_ids_are_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1060,6 +1061,7 @@ async fn saved_empty_call_id_is_rejected_before_resume_dispatch() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1067,7 +1069,6 @@ async fn saved_empty_call_id_is_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1109,6 +1110,7 @@ async fn saved_non_function_call_is_rejected_before_resume_dispatch() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1116,7 +1118,6 @@ async fn saved_non_function_call_is_rejected_before_resume_dispatch() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1156,6 +1157,7 @@ async fn interrupted_claim_takes_precedence_over_saved_structure_validation() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1163,7 +1165,6 @@ async fn interrupted_claim_takes_precedence_over_saved_structure_validation() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1223,6 +1224,7 @@ async fn saved_call_cannot_reuse_an_earlier_generation_id_or_result() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1230,7 +1232,6 @@ async fn saved_call_cannot_reuse_an_earlier_generation_id_or_result() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1267,6 +1268,7 @@ async fn fresh_duplicate_call_ids_are_rejected_as_a_whole() {
         .create("fresh duplicate IDs", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1274,7 +1276,6 @@ async fn fresh_duplicate_call_ids_are_rejected_as_a_whole() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Run bounded work").unwrap();
     let error = agent
@@ -1333,6 +1334,7 @@ async fn finished_tool_missing_from_legacy_projection_is_restored_without_reexec
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1340,7 +1342,6 @@ async fn finished_tool_missing_from_legacy_projection_is_restored_without_reexec
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let mut tool_starts = 0;
     agent
@@ -1413,6 +1414,7 @@ async fn uncertain_finished_projection_is_restored_then_pauses_without_dispatch(
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1420,7 +1422,6 @@ async fn uncertain_finished_projection_is_restored_then_pauses_without_dispatch(
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1493,6 +1494,7 @@ async fn completed_legacy_oversized_batch_can_resume_to_final_without_reexecutio
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -1500,7 +1502,6 @@ async fn completed_legacy_oversized_batch_can_resume_to_final_without_reexecutio
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let mut tool_starts = 0;
     agent
@@ -1558,6 +1559,7 @@ async fn interrupted_claim_takes_precedence_over_saved_repetition_guard() {
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1565,7 +1567,6 @@ async fn interrupted_claim_takes_precedence_over_saved_repetition_guard() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1627,6 +1628,7 @@ async fn uncertain_shell_cannot_be_replayed_with_a_new_id_or_timeout_on_retry() 
 
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1634,7 +1636,6 @@ async fn uncertain_shell_cannot_be_replayed_with_a_new_id_or_timeout_on_retry() 
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let first_error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1697,6 +1698,7 @@ async fn denied_shell_cannot_be_replayed_under_a_new_call_id() {
         .create("denied replay", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1704,7 +1706,6 @@ async fn denied_shell_cannot_be_replayed_under_a_new_call_id() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Run the command").unwrap();
     agent
@@ -1769,6 +1770,7 @@ async fn giant_read_returns_a_bounded_opening_then_a_targeted_read() {
         .create("bounded reads", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1776,7 +1778,6 @@ async fn giant_read_returns_a_bounded_opening_then_a_targeted_read() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
-        calibration: Default::default(),
     };
     agent
         .submit(&mut store, "Inspect the relevant function")
@@ -1813,6 +1814,7 @@ async fn read_inventory_survives_repeated_compaction_and_restart_even_if_model_f
         .create("read inventory", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -1820,11 +1822,11 @@ async fn read_inventory_survives_repeated_compaction_and_restart_even_if_model_f
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Implement the change").unwrap();
     for (id, path, result) in [
-        ("legacy", "old.ts", "  480  old source\n  481  next source"),
+        // A result from before reads carried a metadata header.
+        ("legacy", "old.ts", "  480|old source\n  481|next source"),
         (
             "new",
             "new.ts",
@@ -2062,6 +2064,7 @@ async fn interrupted_tool_is_not_reexecuted_on_resume() {
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2069,7 +2072,6 @@ async fn interrupted_tool_is_not_reexecuted_on_resume() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -2111,6 +2113,7 @@ async fn completed_tool_is_not_repeated_when_next_generation_fails() {
         .create("retry", "local", workspace.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2120,7 +2123,6 @@ async fn completed_tool_is_not_repeated_when_next_generation_fails() {
         // Stay outside the last-five-round notice: a new run refreshes that
         // ephemeral budget, while the conversation and retry body stay intact.
         max_rounds: Some(10),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "write the file").unwrap();
     assert!(
@@ -2164,6 +2166,7 @@ async fn context_overflow_preserves_every_message_without_contacting_endpoint() 
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -2171,7 +2174,6 @@ async fn context_overflow_preserves_every_message_without_contacting_endpoint() 
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, &"x".repeat(10_000)).unwrap();
     assert!(
@@ -2207,6 +2209,7 @@ async fn read_only_denies_model_mutations_and_records_denial() {
         .create("denial", "local", workspace.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2214,7 +2217,6 @@ async fn read_only_denies_model_mutations_and_records_denial() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "write").unwrap();
     agent
@@ -2252,6 +2254,7 @@ async fn cancelled_generation_leaves_durable_pending_turn() {
         .create("cancel", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: SlowProvider,
         profile: Profile::default(),
@@ -2259,7 +2262,6 @@ async fn cancelled_generation_leaves_durable_pending_turn() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "keep this request").unwrap();
     assert!(
@@ -2406,6 +2408,8 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         let workspace = tempfile::tempdir().unwrap();
         builder_core::config::Config {
             memory: Default::default(),
+            permissions: Default::default(),
+            trusted_workspaces: Default::default(),
             default_profile: "local".into(),
             profiles: std::collections::BTreeMap::from([("local".into(), server.profile.clone())]),
         }
@@ -2511,6 +2515,7 @@ async fn follow_up_after_interruption_cancels_queued_tools_and_uses_new_instruct
         .create("redirect", "local", workspace.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2518,7 +2523,6 @@ async fn follow_up_after_interruption_cancels_queued_tools_and_uses_new_instruct
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Implement the change").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -2559,6 +2563,7 @@ async fn steering_persists_new_prompt_but_halts_for_uncertain_execution_even_in_
         .create("uncertain redirect", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2566,7 +2571,6 @@ async fn steering_persists_new_prompt_but_halts_for_uncertain_execution_even_in_
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "write").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -2620,6 +2624,7 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
         .create("rewind", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2627,7 +2632,6 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "abandoned task").unwrap();
     store.append(&session, &tool_message()).unwrap();
@@ -2680,6 +2684,7 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
     profile.context_tokens = 20000;
     profile.max_output_tokens = 1024;
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -2687,7 +2692,6 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent
         .submit(&mut store, "Implement only Arena changes; do not commit.")
@@ -2779,6 +2783,7 @@ async fn compaction_preserves_exact_user_contract_and_corrections_despite_bad_su
         .create("contract", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2786,7 +2791,6 @@ async fn compaction_preserves_exact_user_contract_and_corrections_despite_bad_su
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     let request =
         r#"Set chance to 0.00625. Preserve current damage. Return only JSON: {"damage":number}."#;
@@ -2855,6 +2859,7 @@ async fn failed_compaction_never_changes_context_or_dispatches_summary_tools() {
         .create("compact failure", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -2862,7 +2867,6 @@ async fn failed_compaction_never_changes_context_or_dispatches_summary_tools() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "old goal").unwrap();
     store
@@ -2913,6 +2917,7 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
         .create("large compact", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Summarizer {
             requests: Default::default(),
@@ -2926,7 +2931,6 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "original goal").unwrap();
     let evidence = Message::text(Role::Assistant, "source 🦀\n".repeat(9000));
@@ -2991,6 +2995,7 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
             .create("output retry", "local", home.path(), "system")
             .unwrap();
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -2998,7 +3003,6 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(8),
-            calibration: Default::default(),
         };
         agent.submit(&mut store, "write").unwrap();
         let result = agent
@@ -3041,6 +3045,7 @@ async fn cancelled_compaction_keeps_active_context_unchanged() {
         .create("cancel summary", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: SlowSummary,
         profile: Profile::default(),
@@ -3048,7 +3053,6 @@ async fn cancelled_compaction_keeps_active_context_unchanged() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "task").unwrap();
     store
@@ -3082,6 +3086,7 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
         .create("denial summary", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -3089,13 +3094,14 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "task").unwrap();
     store.append(&session, &tool_message()).unwrap();
     store.claim_tool(&session, "write_1").unwrap();
     let denied = "DENIED: The user did not authorize this tool. Do not repeat it.";
-    store.complete_tool(&session, "write_1", denied).unwrap();
+    store
+        .complete_tool_with_outcome(&session, "write_1", denied, ToolOutcome::Denied)
+        .unwrap();
     store
         .append(
             &session,
@@ -3152,6 +3158,7 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             ..server.profile.clone()
         };
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(profile.clone()).unwrap(),
             profile,
@@ -3159,7 +3166,6 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(5),
-            calibration: Default::default(),
         };
         agent.submit(&mut store, "Inspect source").unwrap();
         store
@@ -3249,6 +3255,7 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -3256,7 +3263,6 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Old request").unwrap();
     store
@@ -3305,6 +3311,7 @@ async fn larger_compaction_generation_budget_does_not_allow_an_oversized_handoff
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -3312,7 +3319,6 @@ async fn larger_compaction_generation_budget_does_not_allow_an_oversized_handoff
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Old request").unwrap();
     store
@@ -3355,6 +3361,7 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         ..server.profile.clone()
     };
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -3362,7 +3369,6 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Original goal").unwrap();
     store
@@ -3453,6 +3459,7 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
                 .create("retry", "local", home.path(), "system")
                 .unwrap();
             let agent = Agent {
+                extensions: None,
                 memory: None,
                 provider: Endpoint::new(server.profile.clone()).unwrap(),
                 profile: server.profile.clone(),
@@ -3460,7 +3467,6 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
                 session: session.clone(),
                 approval: ApprovalMode::Trust,
                 max_rounds: Some(4),
-                calibration: Default::default(),
             };
             agent.submit(&mut store, "answer this").unwrap();
             let before = store.messages(&session).unwrap().len();
@@ -3524,6 +3530,7 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
                 .create("empty", "local", home.path(), "system")
                 .unwrap();
             let agent = Agent {
+                extensions: None,
                 memory: None,
                 provider: Endpoint::new(server.profile.clone()).unwrap(),
                 profile: server.profile.clone(),
@@ -3531,7 +3538,6 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
                 session: session.clone(),
                 approval: ApprovalMode::Trust,
                 max_rounds: Some(4),
-                calibration: Default::default(),
             };
             agent.submit(&mut store, "make a change").unwrap();
             let before = serde_json::to_value(store.messages(&session).unwrap()).unwrap();
@@ -3587,6 +3593,7 @@ async fn failed_model_request_during_progress_recovery_preserves_full_context() 
         seed_investigation(&mut store, &session);
         let original = store.messages(&session).unwrap();
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3594,7 +3601,6 @@ async fn failed_model_request_during_progress_recovery_preserves_full_context() 
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(4),
-            calibration: Default::default(),
         };
         assert!(
             agent
@@ -3634,6 +3640,7 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
     // This queued mutation must resolve before recovery guidance is generated.
     store.append(&session, &tool_message()).unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -3641,7 +3648,6 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
-        calibration: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read-only policy"))
@@ -3723,6 +3729,7 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             .unwrap();
         seed_investigation(&mut store, &session);
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3730,29 +3737,11 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(16),
-            calibration: Default::default(),
         };
         let result = agent.run(&mut store, &mut |_| {}, &mut |_| true).await;
         let requests = server.mock.requests.lock().unwrap();
-        let decision_tools: Vec<_> = requests[13]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["function"]["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            decision_tools,
-            [
-                "read_file",
-                "write_file",
-                "edit_file",
-                "multi_edit",
-                "shell",
-                "research",
-                "todo_write",
-                "code_search",
-            ]
-        );
+        // Tool declarations remain 100% static across all rounds to preserve KV prefix caches.
+        assert_eq!(requests[13]["tools"], requests[0]["tools"]);
         // A call to a tool the step does not offer is answered with the
         // reason; the rest of its batch runs and the run goes on.
         result.unwrap();
@@ -3775,11 +3764,7 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             }
         );
         if outcome == "edit" {
-            assert_eq!(
-                requests[5]["tools"].as_array().unwrap().len(),
-                11,
-                "inspection must return after a successful edit"
-            );
+            assert_eq!(requests[5]["tools"], requests[0]["tools"]);
         }
     }
 }
@@ -3842,6 +3827,7 @@ async fn invalid_research_loop_keeps_recovery_guidance_until_the_model_recovers(
         drop(store);
         let mut store = Store::open(home.path()).unwrap();
         let agent = Agent {
+            extensions: None,
             memory: None,
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -3849,7 +3835,6 @@ async fn invalid_research_loop_keeps_recovery_guidance_until_the_model_recovers(
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(12),
-            calibration: Default::default(),
         };
         let result = agent
             .run(&mut store, &mut |_| {}, &mut |_| {
@@ -3891,6 +3876,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
         .create("evidence ids", "local", workspace.root(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         memory: None,
         profile: server.profile.clone(),
@@ -3898,7 +3884,6 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(3),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Inspect the contract").unwrap();
     agent
@@ -4011,6 +3996,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
         drop(store);
         let mut store = Store::open(home.path()).unwrap();
         let agent = Agent {
+            extensions: None,
             memory: Some(builder::memory::MemoryRuntime::lexical()),
             provider: Endpoint::new(server.profile.clone()).unwrap(),
             profile: server.profile.clone(),
@@ -4018,7 +4004,6 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(20),
-            calibration: Default::default(),
         };
         agent
             .run(&mut store, &mut |_| {}, &mut |_| {
@@ -4049,11 +4034,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
                     .to_string()
                     .contains("enforced conclusion round")
             );
-            assert!(
-                requests.last().unwrap()["tools"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty)
-            );
+            assert_eq!(requests.last().unwrap()["tools"], requests[0]["tools"]);
         }
         if recovers {
             assert!(
@@ -4100,6 +4081,7 @@ async fn recorded_outcomes_distinguish_real_edits_noops_and_execution_errors() {
         .create("outcomes", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -4107,7 +4089,6 @@ async fn recorded_outcomes_distinguish_real_edits_noops_and_execution_errors() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(4),
-        calibration: Default::default(),
     };
     agent.submit(&mut store, "Write the file").unwrap();
     agent
@@ -4140,6 +4121,7 @@ async fn productive_work_passes_twenty_rounds_and_budget_pause_resumes_pending_c
         .create("budget", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
@@ -4147,7 +4129,6 @@ async fn productive_work_passes_twenty_rounds_and_budget_pause_resumes_pending_c
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(21),
-        calibration: Default::default(),
     };
     agent
         .submit(&mut store, "Perform the requested writes and verify.")
@@ -4288,6 +4269,7 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
             .unwrap();
     }
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider,
         profile: server.profile.clone(),
@@ -4295,7 +4277,6 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(1),
-        calibration: Default::default(),
     };
     let mut fractions = Vec::new();
     let mut compacted = false;
@@ -4325,9 +4306,240 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
     );
 }
 
+#[tokio::test]
+async fn malformed_tool_json_retries_and_succeeds_within_max_attempts() {
+    let malformed = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"bad_json","type":"function",
+            "function":{"name":"read_file","arguments":"{\"path\": \"broken"}}]})
+        ),
+        finish("tool_calls")
+    );
+    let server = server(vec![(StatusCode::OK, malformed), text_reply("Recovered.")]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("malformed retry", "local", home.path(), "system")
+        .unwrap();
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(server.profile.clone()).unwrap(),
+        profile: server.profile.clone(),
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(2),
+    };
+    agent.submit(&mut store, "inspect").unwrap();
+    let mut retries = 0usize;
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if matches!(
+                    event,
+                    builder::agent::AgentEvent::Model(Event::Retry { .. })
+                ) {
+                    retries += 1;
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        store
+            .messages(&session)
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("Recovered.")
+    );
+}
+
+#[tokio::test]
+async fn sse_eof_without_trailing_blank_line_still_commits_reply() {
+    let no_trailing_blank = format!(
+        "data: {}\n\ndata: {}",
+        json!({"choices":[{"index":0,"delta":{"content":"Complete without trailing blank"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+    );
+    let server = server(vec![(StatusCode::OK, no_trailing_blank)]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("eof flush", "local", home.path(), "system")
+        .unwrap();
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(server.profile.clone()).unwrap(),
+        profile: server.profile.clone(),
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(2),
+    };
+    agent.submit(&mut store, "hello").unwrap();
+    agent
+        .run(&mut store, &mut |_| {}, &mut |_| false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .messages(&session)
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("Complete without trailing blank")
+    );
+}
+
+#[tokio::test]
+async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_the_cap() {
+    let truncated_round1 = format!(
+        "{}{}",
+        delta(json!({"content":"partial round 1"})),
+        finish("length")
+    );
+    let tool_round1 = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"r1_read","type":"function",
+            "function":{"name":"read_file","arguments":json!({"path":"a.txt"}).to_string()}}]})
+        ),
+        finish("tool_calls")
+    );
+    let truncated_round2 = format!(
+        "{}{}",
+        delta(json!({"content":"partial round 2"})),
+        finish("length")
+    );
+    let server = server(vec![
+        (StatusCode::OK, truncated_round1),
+        (StatusCode::OK, tool_round1),
+        (StatusCode::OK, truncated_round2),
+        text_reply("Recovered on round 2 too."),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "hello\n").unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("sticky output recovery", "local", home.path(), "system")
+        .unwrap();
+    let mut profile = server.profile.clone();
+    profile.context_tokens = 131_072;
+    profile.max_output_tokens = 16_384;
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(8),
+    };
+    agent.submit(&mut store, "read a.txt and answer").unwrap();
+    let mut recoveries = Vec::new();
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::OutputRecovery { budget } = event {
+                    recoveries.push(budget);
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recoveries, vec![32_768, 65_536]);
+    let requests = server.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["max_tokens"], 16_384);
+    assert_eq!(requests[1]["max_tokens"], 32_768);
+    // Each cut-off response doubles the allowance once, and the larger
+    // allowance stays: round 2 starts at it instead of paying for another
+    // discarded draft, and its own cut-off doubles it again, up to the cap.
+    assert_eq!(requests[2]["max_tokens"], 32_768);
+    assert_eq!(requests[3]["max_tokens"], 65_536);
+}
+
+#[tokio::test]
+async fn a_rejected_response_still_ends_the_response_so_the_next_one_may_grow() {
+    let plan = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"plan","type":"function",
+            "function":{"name":"research","arguments":json!({"request":{"operation":"plan","criteria":["done"]}}).to_string()}}]})
+        ),
+        finish("tool_calls")
+    );
+    let truncated = |text: &str| {
+        (
+            StatusCode::OK,
+            format!("{}{}", delta(json!({ "content": text })), finish("length")),
+        )
+    };
+    // With a plan active, a final answer without a finish record is rejected
+    // after it completed. Each rejection is a finished response.
+    let server = server(vec![
+        (StatusCode::OK, plan),
+        truncated("cut off 1"),
+        text_reply("unverified one"),
+        truncated("cut off 2"),
+        text_reply("unverified two"),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("rejected response", "local", home.path(), "system")
+        .unwrap();
+    let mut profile = server.profile.clone();
+    profile.context_tokens = 131_072;
+    profile.max_output_tokens = 4_096;
+    profile.pipeline.completion_retries = 1;
+    let agent = Agent {
+        extensions: None,
+        memory: None,
+        provider: Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(10),
+    };
+    agent.submit(&mut store, "answer").unwrap();
+    let error = agent
+        .run(&mut store, &mut |_| {}, &mut |_| false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("corrective rounds"),
+        "the second cut-off must be retried, not fail: {error:#}"
+    );
+    let requests = server.mock.requests.lock().unwrap();
+    let budgets: Vec<_> = requests
+        .iter()
+        .map(|request| request["max_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(budgets, [4_096, 4_096, 8_192, 8_192, 16_384]);
+}
+
 /// A streamed text reply followed by the usage chunk servers send last when
 /// asked with `stream_options.include_usage`.
-fn text_reply_with_usage(text: &str, prompt_tokens: u64) -> (StatusCode, String) {
+fn text_reply_with_usage(text: &str, prompt_tokens: usize) -> (StatusCode, String) {
     let finished = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
     let usage = json!({"choices":[],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":1}});
     (
@@ -4342,7 +4554,7 @@ fn text_reply_with_usage(text: &str, prompt_tokens: u64) -> (StatusCode, String)
 #[tokio::test]
 async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
     let server = server(vec![
-        text_reply_with_usage("noted", 7_000),
+        text_reply_with_usage("noted", FIRST_REPORT),
         text_reply("done"),
     ])
     .await;
@@ -4359,6 +4571,7 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
         .create("calibrated", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(profile.clone()).unwrap(),
         profile,
@@ -4366,7 +4579,6 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
         session: session.clone(),
         approval: ApprovalMode::Trust,
         max_rounds: Some(2),
-        calibration: Default::default(),
     };
     let background = "a".repeat(26_000);
     agent.submit(&mut store, &background).unwrap();
@@ -4403,57 +4615,851 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
     );
 }
 
+// Sizes of the calibration fixtures. The estimator counts a message as
+// `bytes / 2 + 8` tokens, so the first turn is about 13,008 tokens and its
+// follow-up about 2,008. The server reports `FIRST_REPORT` for the first
+// request, a little over half the estimate. With a 20,000 token window that
+// compacts at 75% (15,000) and reserves 1,000 for output, the estimate alone
+// crosses the threshold on the follow-up (13,008 + 2,008 + 1,000), while the
+// calibrated count (7,000 + 2,008 + 1,000) stays well below it.
+// `calibrated_session` asserts both halves, so a change to the estimator fails
+// there, naming the premise, rather than inside the test using it.
+const FIRST_BYTES: usize = 26_000;
+const FOLLOW_UP_BYTES: usize = 4_000;
+const FIRST_REPORT: usize = 7_000;
+
+/// A small window where a calibrated session and an uncalibrated one differ
+/// on whether the next request needs compaction (threshold 15,000 tokens).
+fn calibration_profile(server: &Server) -> Profile {
+    let mut profile = server.profile.clone();
+    profile.tools = false;
+    profile.pipeline.code_index = false;
+    profile.context_tokens = 20_000;
+    profile.max_output_tokens = 1_000;
+    profile.compact_at_percent = 75;
+    profile
+}
+
+fn session_agent(
+    profile: &Profile,
+    home: &std::path::Path,
+    session: &str,
+    max_rounds: usize,
+) -> Agent<Endpoint> {
+    Agent {
+        memory: None,
+        extensions: None,
+        provider: Endpoint::new(profile.clone()).unwrap(),
+        profile: profile.clone(),
+        workspace: Workspace::new(home).unwrap(),
+        session: session.to_owned(),
+        approval: ApprovalMode::Trust,
+        max_rounds: Some(max_rounds),
+    }
+}
+
+/// Builder's raw estimate of the saved conversation.
+fn raw_tokens(store: &Store, session: &str) -> usize {
+    builder::agent::estimate_tokens(&store.messages(session).unwrap())
+}
+
+/// Run one turn in which the server counts the prompt at about half its
+/// estimate, then add a follow-up the raw estimate alone would compact for.
+/// Returns the session and the raw estimate of the request the server counted.
+async fn calibrated_session(
+    profile: &Profile,
+    store: &mut Store,
+    home: &std::path::Path,
+) -> (String, usize) {
+    let follow_up = "b".repeat(FOLLOW_UP_BYTES);
+    calibrated_session_with(profile, store, home, &follow_up).await
+}
+
+async fn calibrated_session_with(
+    profile: &Profile,
+    store: &mut Store,
+    home: &std::path::Path,
+    follow_up: &str,
+) -> (String, usize) {
+    let session = store.create("calibrated", "local", home, "system").unwrap();
+    let agent = session_agent(profile, home, &session, 2);
+    agent.submit(store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let counted = raw_tokens(store, &session);
+    agent.run(store, &mut |_| {}, &mut |_| true).await.unwrap();
+    agent.submit(store, follow_up).unwrap();
+    let raw = raw_tokens(store, &session);
+    let threshold = profile.context_tokens * usize::from(profile.compact_at_percent) / 100;
+    let reserved = profile.max_output_tokens;
+    assert!(
+        raw + reserved >= threshold,
+        "premise: the raw estimate ({raw} + {reserved}) must cross the threshold {threshold}"
+    );
+    let calibrated = FIRST_REPORT + (raw - counted);
+    assert!(
+        calibrated + reserved < threshold,
+        "premise: the calibrated count ({calibrated} + {reserved}) must stay below {threshold}"
+    );
+    (session, counted)
+}
+
 #[tokio::test]
-async fn a_larger_output_allowance_sticks_and_can_grow_once_per_response() {
-    let cut_off = format!(
-        "{}{}",
-        delta(json!({"content":"partial"})),
-        finish("length")
-    );
-    let read = format!(
-        "{}{}",
-        delta(
-            json!({"tool_calls":[{"index":0,"id":"look","type":"function",
-            "function":{"name":"read_file","arguments":"{\"path\":\"notes.txt\"}"}}]})
-        ),
-        finish("tool_calls")
-    );
+async fn calibration_survives_a_fresh_agent_on_the_same_session() {
+    // A remote turn builds a new agent per request, and a resumed session
+    // starts a new process; neither may fall back to the raw estimate.
     let server = server(vec![
-        (StatusCode::OK, cut_off.clone()),
-        (StatusCode::OK, read),
-        (StatusCode::OK, cut_off),
-        text_reply("Done"),
+        text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply("done"),
     ])
     .await;
+    let profile = calibration_profile(&server);
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("notes.txt"), "a note").unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let (session, _) = calibrated_session(&profile, &mut store, home.path()).await;
+    let fresh = session_agent(&profile, home.path(), &session, 2);
+    let mut compactions = 0;
+    fresh
+        .run(
+            &mut store,
+            &mut |event| {
+                if matches!(event, builder::agent::AgentEvent::AutoCompact { .. }) {
+                    compactions += 1;
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(compactions, 0);
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_calibration_that_cannot_be_saved_does_not_lose_the_response() {
+    let server = server(vec![text_reply_with_usage("noted", FIRST_REPORT)]).await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
-        .create("reserve", "local", home.path(), "system")
+        .create("unsaved", "local", home.path(), "system")
+        .unwrap();
+    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_samples BEFORE INSERT ON usage_samples
+             BEGIN SELECT RAISE(ABORT, 'read-only'); END;",
+        )
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let mut notices = Vec::new();
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::MemoryNotice(text) = event {
+                    notices.push(text);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.starts_with("Prompt-size calibration not saved")),
+        "{notices:?}"
+    );
+    assert!(!pending(&store.messages(&session).unwrap()));
+    assert_eq!(
+        store
+            .messages(&session)
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("noted")
+    );
+}
+
+#[tokio::test]
+async fn a_model_switch_ignores_the_previous_models_count() {
+    let server = server(vec![text_reply_with_usage("noted", FIRST_REPORT)]).await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let (session, _) = calibrated_session(&profile, &mut store, home.path()).await;
+    let mut switched = profile.clone();
+    switched.model = "another-model".into();
+    let agent = session_agent(&switched, home.path(), &session, 2);
+    let mut triggered = None;
+    let error = agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::AutoCompact { conversation, .. } = event {
+                    triggered = Some(conversation);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .expect_err("the first message alone is too large to summarize");
+    assert!(format!("{error:#}").contains("cannot fit"), "{error:#}");
+    assert_eq!(
+        triggered,
+        Some(raw_tokens(&store, &session)),
+        "uncalibrated, the compaction trigger counts the raw estimate"
+    );
+}
+
+#[tokio::test]
+async fn compaction_notices_quote_the_calibrated_conversation_size() {
+    // Each "older evidence " is 15 bytes, so a 550-fold reply is 8,250 bytes,
+    // about 4,133 tokens. Two turns of it plus the tool definitions are the
+    // first request the server counts (5,000); three more turns of
+    // "newer evidence " then push the history past the 15,000 threshold even
+    // calibrated (5,000 plus about 12,400 of growth).
+    const REPORT: usize = 5_000;
+    let server = server(vec![
+        text_reply_with_usage("noted", REPORT),
+        text_reply("Handoff of the earlier evidence."),
+        text_reply("Handoff of the earlier evidence."),
+        text_reply("done"),
+    ])
+    .await;
+    let mut profile = calibration_profile(&server);
+    // Tool definitions give the request an overhead worth calibrating.
+    profile.tools = true;
+    profile.pipeline.enabled = false;
+    profile.pipeline.todos = false;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("notices", "local", home.path(), "system")
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    for turn in 0..2 {
+        store
+            .append(
+                &session,
+                &Message::text(Role::User, format!("question {turn}")),
+            )
+            .unwrap();
+        store
+            .append(
+                &session,
+                &Message::text(Role::Assistant, "older evidence ".repeat(550)),
+            )
+            .unwrap();
+    }
+    agent.submit(&mut store, "start").unwrap();
+    let counted_conversation = raw_tokens(&store, &session);
+    let mut first_request = None;
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::PromptSize { tokens } = event {
+                    first_request.get_or_insert(tokens);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    // No report yet: the first request is the raw estimate, the anchor.
+    let counted_total = first_request.unwrap();
+    let counted_overhead = counted_total - counted_conversation;
+    assert!(
+        counted_overhead > 500 && REPORT * 4 >= counted_total && REPORT < counted_total,
+        "premise: tool overhead {counted_overhead}, request {counted_total}, report {REPORT}"
+    );
+    for turn in 2..5 {
+        store
+            .append(
+                &session,
+                &Message::text(Role::User, format!("question {turn}")),
+            )
+            .unwrap();
+        store
+            .append(
+                &session,
+                &Message::text(Role::Assistant, "newer evidence ".repeat(550)),
+            )
+            .unwrap();
+    }
+    agent.submit(&mut store, "continue").unwrap();
+    let growth = raw_tokens(&store, &session) - counted_conversation;
+    let (mut triggered, mut summarizing, mut compacted) = (None, None, None);
+    agent
+        .run(
+            &mut store,
+            &mut |event| match event {
+                builder::agent::AgentEvent::AutoCompact {
+                    conversation,
+                    overhead,
+                    ..
+                } => triggered = Some((conversation, overhead)),
+                builder::agent::AgentEvent::Compacting { before, .. } => summarizing = Some(before),
+                builder::agent::AgentEvent::Compacted { before, after, .. } => {
+                    compacted = Some((before, after))
+                }
+                _ => {}
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    // A part's anchored share is scaled by reported / estimated, rounded up;
+    // its growth beyond the anchor stays raw.
+    let scaled = |part: usize| (REPORT * part).div_ceil(counted_total);
+    let (conversation, overhead) = triggered.expect("the history crosses the threshold");
+    assert_eq!(conversation, scaled(counted_conversation) + growth);
+    assert_eq!(overhead, scaled(counted_overhead));
+    assert!(overhead > 0 && overhead < counted_overhead, "{overhead}");
+    assert_eq!(summarizing, Some(conversation));
+    let (before, after) = compacted.expect("compacted");
+    assert_eq!(before, conversation);
+    // The retained history is everything saved but the final reply; it is
+    // smaller than the anchor, so it scales by the measured density alone.
+    let mut retained = store.messages(&session).unwrap();
+    assert_eq!(
+        retained.pop().unwrap().content.as_deref(),
+        Some("done"),
+        "the last saved message is the final reply"
+    );
+    let retained = builder::agent::estimate_tokens(&retained);
+    assert!(retained < counted_conversation, "{retained}");
+    assert_eq!(after, scaled(retained));
+    assert!(after < retained, "calibrated {after} vs raw {retained}");
+}
+
+#[tokio::test]
+async fn real_usage_and_timings_surface_through_agent_events() {
+    let stream_with_usage = format!(
+        "{}data: {}\n\ndata: [DONE]\n\n",
+        delta(json!({"content":"Measured."})),
+        json!({
+            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":4200,"completion_tokens":18,"prompt_tokens_details":{"cached_tokens":3800}},
+            "timings":{"cache_n":3800,"prompt_n":400,"predicted_n":18,"prompt_per_second":1200.0,"predicted_per_second":55.0}
+        })
+    );
+    let server = server(vec![(StatusCode::OK, stream_with_usage)]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("usage telemetry", "local", home.path(), "system")
         .unwrap();
     let agent = Agent {
+        extensions: None,
         memory: None,
         provider: Endpoint::new(server.profile.clone()).unwrap(),
         profile: server.profile.clone(),
         workspace: Workspace::new(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(8),
-        calibration: Default::default(),
+        session,
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(2),
     };
-    agent.submit(&mut store, "read the notes").unwrap();
+    agent.submit(&mut store, "ping").unwrap();
+    let mut usages = Vec::new();
     agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::Model(Event::Usage(u)) = event {
+                    usages.push(u);
+                }
+            },
+            &mut |_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0].effective_prompt_tokens(), Some(4200));
+    assert_eq!(usages[0].effective_cached_tokens(), Some(3800));
+    assert_eq!(usages[0].effective_completion_tokens(), Some(18));
+    let req = &server.mock.requests.lock().unwrap()[0];
+    assert_eq!(req["stream_options"], json!({"include_usage": true}));
+}
+
+/// A reply cut off at the output limit that still reports its prompt, as
+/// servers do: the usage chunk follows the final choice.
+fn cut_off_with_usage(prompt_tokens: usize) -> (StatusCode, String) {
+    let finished = json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]});
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":1}});
+    (
+        StatusCode::OK,
+        format!(
+            "{}data: {finished}\n\ndata: {usage}\n\ndata: [DONE]\n\n",
+            delta(json!({ "content": "partial" }))
+        ),
+    )
+}
+
+/// Run `agent` and collect the sizes it announces for each request.
+async fn prompt_sizes(agent: &Agent<Endpoint>, store: &mut Store) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    agent
+        .run(
+            store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::PromptSize { tokens } = event {
+                    sizes.push(tokens);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    sizes
+}
+
+#[tokio::test]
+async fn a_request_that_fits_when_calibrated_is_not_refused_for_its_raw_size() {
+    let server = server(vec![
+        text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply("done"),
+    ])
+    .await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let (session, _) = calibrated_session(&profile, &mut store, home.path()).await;
+    // One token short of the raw estimate: only the server's count fits it.
+    let mut tight = profile.clone();
+    tight.auto_compact = false;
+    tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens - 1;
+    let fresh = session_agent(&tight, home.path(), &session, 2);
+    fresh
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await
         .unwrap();
-    let budget = server.profile.max_output_tokens as u64;
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn the_announced_prompt_size_is_the_calibrated_one() {
+    let server = server(vec![
+        text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply("done"),
+    ])
+    .await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let (session, counted) = calibrated_session(&profile, &mut store, home.path()).await;
+    let raw = raw_tokens(&store, &session);
+    let fresh = session_agent(&profile, home.path(), &session, 2);
+    let sizes = prompt_sizes(&fresh, &mut store).await;
+    // The anchored request counts as reported (plus a rounding token for the
+    // one-token tool list), and the follow-up is added at the raw rate.
+    let expected = FIRST_REPORT + (raw - counted);
+    assert_eq!(sizes.len(), 1);
+    assert!(
+        (expected..=expected + 2).contains(&sizes[0]),
+        "announced {} vs calibrated {expected}",
+        sizes[0]
+    );
+    assert!(
+        sizes[0] + 2_000 < raw,
+        "announced {} vs raw {raw}",
+        sizes[0]
+    );
+}
+
+#[tokio::test]
+async fn a_later_usage_report_without_prompt_tokens_keeps_the_earlier_count() {
+    /// A provider whose usage reports arrive in two parts, the second one
+    /// carrying output tokens only.
+    struct SplitUsage;
+    impl Provider for SplitUsage {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            emit: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            emit(Event::Usage(builder_core::protocol::Usage {
+                prompt_tokens: Some(FIRST_REPORT as u64),
+                ..Default::default()
+            }));
+            emit(Event::Usage(builder_core::protocol::Usage {
+                completion_tokens: Some(2),
+                ..Default::default()
+            }));
+            Ok(Message::text(Role::Assistant, "noted"))
+        }
+    }
+    let server = server(vec![text_reply("done")]).await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("split usage", "local", home.path(), "system")
+        .unwrap();
+    let first = Agent {
+        extensions: None,
+        memory: None,
+        provider: SplitUsage,
+        profile: profile.clone(),
+        workspace: Workspace::new(home.path()).unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::Trust,
+        max_rounds: Some(2),
+    };
+    first.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let counted = raw_tokens(&store, &session);
+    first
+        .run(&mut store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+    first
+        .submit(&mut store, &"b".repeat(FOLLOW_UP_BYTES))
+        .unwrap();
+    let raw = raw_tokens(&store, &session);
+    let fresh = session_agent(&profile, home.path(), &session, 2);
+    let sizes = prompt_sizes(&fresh, &mut store).await;
+    let expected = FIRST_REPORT + (raw - counted);
+    assert_eq!(sizes.len(), 1);
+    assert!(
+        (expected..=expected + 2).contains(&sizes[0]),
+        "announced {} vs calibrated {expected}",
+        sizes[0]
+    );
+}
+
+#[tokio::test]
+async fn the_recorded_estimate_describes_the_request_that_was_sent() {
+    let server = server(vec![text_reply("done")]).await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("sent", "local", home.path(), "system")
+        .unwrap();
+    // A run with few rounds left carries a runtime block after the history.
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, "hello").unwrap();
+    let sizes = prompt_sizes(&agent, &mut store).await;
     let requests = server.mock.requests.lock().unwrap();
+    let sent: Vec<Message> = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            let role = match message["role"].as_str().unwrap() {
+                "system" => Role::System,
+                _ => Role::User,
+            };
+            Message::text(role, message["content"].as_str().unwrap())
+        })
+        .collect();
+    assert!(
+        sent.last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Run budget"),
+        "premise: the request ends with the runtime block"
+    );
+    // Without a report the announced size is the raw estimate: the messages
+    // sent, header and joins included, plus the one token of an empty tool list.
+    assert_eq!(sizes, [builder::agent::estimate_tokens(&sent) + 1]);
+}
+
+#[tokio::test]
+async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allowance() {
+    use builder::agent::{AgentEvent, MacroPhaseRouter, RunOptions};
+    use builder_core::config::{RoleRouting, RoleTarget};
+    let todo = format!(
+        "{}{}",
+        delta(
+            json!({"tool_calls":[{"index":0,"id":"plan","type":"function","function":{
+                "name":"todo_write",
+                "arguments":json!({"todos":[{"content":"Do it","status":"in_progress"}]}).to_string()
+            }}]})
+        ),
+        finish("tool_calls")
+    );
+    let server = server(vec![
+        // The planner's first answer is cut off but reports its prompt, so the
+        // planner is calibrated and its allowance grows for the retry.
+        cut_off_with_usage(FIRST_REPORT),
+        (StatusCode::OK, todo),
+        text_reply("done"),
+    ])
+    .await;
+    let mut profile = calibration_profile(&server);
+    profile.tools = true;
+    profile.pipeline.enabled = false;
+    profile.model = "planner-model".into();
+    profile.routing = RoleRouting {
+        planner: Some(RoleTarget {
+            profile: None,
+            model: Some("planner-model".into()),
+        }),
+        implementer: Some(RoleTarget {
+            profile: None,
+            model: Some("implementer-model".into()),
+        }),
+        reviewer: None,
+        escalate_on_stall: false,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("transition", "local", home.path(), "system")
+        .unwrap();
+    let mut agent = session_agent(&profile, home.path(), &session, 6);
+    agent.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let mut router = MacroPhaseRouter::new(
+        "local".into(),
+        profile.clone(),
+        [("local".to_owned(), profile.clone())].into(),
+    );
+    let mut sizes = Vec::new();
+    agent
+        .run_with_options(
+            &mut store,
+            &mut |event| {
+                if let AgentEvent::PromptSize { tokens } = event {
+                    sizes.push(tokens);
+                }
+            },
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(router.active_model(), "implementer-model");
+    let requests = server.mock.requests.lock().unwrap();
+    let models: Vec<_> = requests
+        .iter()
+        .map(|request| request["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        models,
+        ["planner-model", "planner-model", "implementer-model"]
+    );
+    // (b) The planner's allowance doubled for its retry; the implementer
+    // starts from its own profile's.
     let budgets: Vec<_> = requests
         .iter()
-        .map(|r| r["max_tokens"].as_u64().unwrap())
+        .map(|request| request["max_tokens"].as_u64().unwrap())
         .collect();
-    // Each cut-off response gets one larger retry, and the larger allowance
-    // stays: the next round starts there instead of paying for another
-    // discarded draft, and a further cut-off can double it again.
-    assert_eq!(budgets, [budget, budget * 2, budget * 2, budget * 4]);
+    assert_eq!(budgets, [1_000, 2_000, 1_000]);
+    // (a) The planner's retry is sized by its own report; the implementer has
+    // reported nothing, so its request is the raw estimate of what was saved
+    // (before the final reply), not the planner's lighter count.
+    let mut saved = store.messages(&session).unwrap();
+    saved.pop();
+    let raw = builder::agent::estimate_tokens(&saved);
+    assert_eq!(sizes.len(), 3);
+    assert!(
+        sizes[1] < raw,
+        "premise: calibrated {} vs raw {raw}",
+        sizes[1]
+    );
+    assert!(sizes[2] >= raw, "uncalibrated {} vs raw {raw}", sizes[2]);
+}
+
+#[tokio::test]
+async fn a_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
+    let server = server(vec![
+        text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply("done"),
+    ])
+    .await;
+    let mut profile = calibration_profile(&server);
+    profile.pipeline.code_index = true;
+    profile.pipeline.code_index_semantic = false;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("shield.rs"),
+        "pub fn shield_drop_rate() -> f32 { 0.025 }\n",
+    )
+    .unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    builder::code_index::refresh(
+        &mut store,
+        &Workspace::new(home.path()).unwrap(),
+        &profile.pipeline,
+    )
+    .unwrap();
+    let follow_up = format!("Explain shield_drop_rate {}", "b".repeat(FOLLOW_UP_BYTES));
+    let (session, _) = calibrated_session_with(&profile, &mut store, home.path(), &follow_up).await;
+    // Room for the history by the raw estimate but not for the reference
+    // packet (hundreds of tokens) on top; the server's count leaves plenty.
+    let mut tight = profile.clone();
+    tight.auto_compact = false;
+    tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens + 20;
+    let fresh = session_agent(&tight, home.path(), &session, 2);
+    let mut notices = Vec::new();
+    fresh
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::MemoryNotice(text) = event {
+                    notices.push(text);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let requests = server.mock.requests.lock().unwrap();
+    assert!(
+        requests[1].to_string().contains("code-index reference"),
+        "the packet is sent"
+    );
+}
+
+#[tokio::test]
+async fn a_memory_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
+    let server = server(vec![
+        text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply("done"),
+    ])
+    .await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let (session, _) = calibrated_session(&profile, &mut store, home.path()).await;
+    let mut tight = profile.clone();
+    tight.auto_compact = false;
+    tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens + 20;
+    let mut fresh = session_agent(&tight, home.path(), &session, 2);
+    fresh.memory = Some(builder::memory::MemoryRuntime::lexical());
+    let mut notices = Vec::new();
+    fresh
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::MemoryNotice(text) = event {
+                    notices.push(text);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let requests = server.mock.requests.lock().unwrap();
+    assert!(
+        requests[1].to_string().contains("Bounded memory selection"),
+        "the packet is sent"
+    );
+}
+
+#[tokio::test]
+async fn a_response_cut_off_at_the_output_limit_still_calibrates_the_retry() {
+    let server = server(vec![cut_off_with_usage(FIRST_REPORT), text_reply("done")]).await;
+    let profile = calibration_profile(&server);
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("cut off", "local", home.path(), "system")
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let raw = raw_tokens(&store, &session);
+    let sizes = prompt_sizes(&agent, &mut store).await;
+    // The first request has no count to use; the retry of the same request
+    // has the one the cut-off response reported.
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes[0] >= raw, "{sizes:?}");
+    let reported = FIRST_REPORT;
+    assert!(
+        (reported..=reported + 2).contains(&sizes[1]),
+        "{sizes:?} vs reported {reported}"
+    );
+}
+
+#[tokio::test]
+async fn the_stored_count_covers_tool_definitions_as_well_as_the_conversation() {
+    // The server counted a request carrying tool definitions. A fresh agent
+    // must scale the definitions with the conversation: if the sample kept
+    // no overhead, the whole report would be credited to the conversation and
+    // the definitions would be counted again at the raw rate.
+    const REPORT: usize = 8_000;
+    let server = server(vec![
+        text_reply_with_usage("noted", REPORT),
+        text_reply("done"),
+    ])
+    .await;
+    let mut profile = calibration_profile(&server);
+    profile.tools = true;
+    profile.pipeline.enabled = false;
+    profile.pipeline.todos = false;
+    profile.auto_compact = false;
+    profile.context_tokens = 40_000;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("overhead", "local", home.path(), "system")
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, &"a".repeat(20_000)).unwrap();
+    let counted_conversation = raw_tokens(&store, &session);
+    let first = prompt_sizes(&agent, &mut store).await[0];
+    let definitions = first - counted_conversation;
+    assert!(
+        definitions > 1_000 && REPORT < first && REPORT * 4 >= first,
+        "premise: definitions {definitions}, request {first}, report {REPORT}"
+    );
+    agent.submit(&mut store, &"b".repeat(2_000)).unwrap();
+    let growth = raw_tokens(&store, &session) - counted_conversation;
+    let fresh = session_agent(&profile, home.path(), &session, 2);
+    let second = prompt_sizes(&fresh, &mut store).await[0];
+    let expected = REPORT + growth;
+    assert!(
+        (expected..=expected + 2).contains(&second),
+        "announced {second} vs calibrated {expected} (definitions {definitions})"
+    );
+}
+
+#[tokio::test]
+async fn the_retry_is_sized_by_the_calibrated_prompt() {
+    let server = server(vec![cut_off_with_usage(FIRST_REPORT), text_reply("done")]).await;
+    let mut profile = calibration_profile(&server);
+    profile.auto_compact = false;
+    profile.max_output_tokens = 4_000;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("retry", "local", home.path(), "system")
+        .unwrap();
+    let agent = session_agent(&profile, home.path(), &session, 2);
+    agent.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
+    let budget = profile.max_output_tokens;
+    // Room for the prompt, the allowance, and half as much again: by the raw
+    // estimate the doubled allowance (and the headroom) does not fit, by the
+    // server's count (about 7,000 tokens lighter) it does.
+    let mut tight = profile.clone();
+    tight.context_tokens = raw_tokens(&store, &session) + budget + budget / 2 + 1_024;
+    let agent = session_agent(&tight, home.path(), &session, 2);
+    let mut recoveries = Vec::new();
+    agent
+        .run(
+            &mut store,
+            &mut |event| {
+                if let builder::agent::AgentEvent::OutputRecovery { budget } = event {
+                    recoveries.push(budget);
+                }
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recoveries, [budget * 2]);
+    let requests = server.mock.requests.lock().unwrap();
+    assert_eq!(requests[1]["max_tokens"].as_u64(), Some(budget as u64 * 2));
 }

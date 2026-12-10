@@ -25,7 +25,6 @@ use builder_tools::{Action, Workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::Read,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -57,7 +56,17 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         .last()
         .cloned()
         .unwrap_or_else(|| json!(Snapshot::default()));
-    Json(json!({"workspace":shared.options.workspace, "root":shared.options.workspace, "approval_mode":approval_name(shared.options.approval), "approval_locked":shared.options.approval==ApprovalMode::ReadOnly, "state":latest,"states":states,"max_concurrent_runs":MAX_RUNS})).into_response()
+    Json(json!({
+        "workspace": shared.options.workspace,
+        "root": shared.options.workspace,
+        "approval_mode": approval_name(shared.options.approval),
+        "approval_ceiling": approval_name(shared.options.approval),
+        "approval_locked": shared.options.approval == ApprovalMode::ReadOnly,
+        "state": latest,
+        "states": states,
+        "max_concurrent_runs": MAX_RUNS
+    }))
+    .into_response()
 }
 fn approval_name(mode: ApprovalMode) -> &'static str {
     match mode {
@@ -66,22 +75,59 @@ fn approval_name(mode: ApprovalMode) -> &'static str {
         ApprovalMode::Trust => "trust",
     }
 }
-/// The browser may pick the approval mode for each run. A host started with
-/// `--approval read-only` is a hard ceiling: remote inspection stays read-only.
-fn run_approval(options: &RemoteOptions, requested: Option<&str>) -> Result<ApprovalMode> {
+fn approval_rank(mode: ApprovalMode) -> u8 {
+    match mode {
+        ApprovalMode::ReadOnly => 0,
+        ApprovalMode::Ask => 1,
+        ApprovalMode::Trust => 2,
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum ApprovalError {
+    Unknown(String),
+    Escalation {
+        requested: ApprovalMode,
+        ceiling: ApprovalMode,
+    },
+}
+impl ApprovalError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unknown(other) => problem(
+                StatusCode::BAD_REQUEST,
+                &format!("Unknown approval mode {other:?}; use ask, read-only, or trust"),
+            ),
+            Self::Escalation { requested, ceiling } => problem(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "Requested approval mode '{}' exceeds the host's configured '--approval {}' ceiling",
+                    approval_name(requested),
+                    approval_name(ceiling)
+                ),
+            ),
+        }
+    }
+}
+/// The host's configured `--approval` mode is a hard ceiling: a request may
+/// keep or tighten permissions (e.g. `trust -> ask -> read-only`), never
+/// escalate above the host's configured mode.
+fn run_approval(
+    options: &RemoteOptions,
+    requested: Option<&str>,
+) -> std::result::Result<ApprovalMode, ApprovalError> {
     let mode = match requested {
         None => options.approval,
         Some("ask") => ApprovalMode::Ask,
         Some("read-only") => ApprovalMode::ReadOnly,
         Some("trust" | "auto") => ApprovalMode::Trust,
-        Some(other) => {
-            anyhow::bail!("Unknown approval mode {other:?}; use ask, read-only, or trust")
-        }
+        Some(other) => return Err(ApprovalError::Unknown(other.to_owned())),
     };
-    ensure!(
-        options.approval != ApprovalMode::ReadOnly || mode == ApprovalMode::ReadOnly,
-        "This host was started read-only; changes and shell commands stay disabled"
-    );
+    if approval_rank(mode) > approval_rank(options.approval) {
+        return Err(ApprovalError::Escalation {
+            requested: mode,
+            ceiling: options.approval,
+        });
+    }
     Ok(mode)
 }
 #[derive(Deserialize)]
@@ -164,6 +210,10 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             }
         }
     }
+    let approval = match run_approval(&shared.options, request.approval.as_deref()) {
+        Ok(approval) => approval,
+        Err(error) => return error.into_response(),
+    };
     let permit = match shared.worker.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -192,15 +242,15 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile) {
             ensure!(fixed == selected, "The host fixes the endpoint profile");
         }
-        let (name, profile) = config.profile(
+        let (name, base_profile) = config.profile_for_run(
             options
                 .profile
                 .as_deref()
                 .or(request.profile.as_deref())
                 .or_else(|| existing.as_ref().map(|s| s.profile.as_str())),
         )?;
+        let profile = options.effective_profile(&config, &name, &base_profile)?;
         ensure!(profile.supports_chat(), "Select a chat profile");
-        let approval = run_approval(options, request.approval.as_deref())?;
         // A saved chat is pinned to the folder it was created in; a new chat
         // resolves its folder from the request (the host root when omitted).
         let workspace = match &existing {
@@ -222,38 +272,27 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 anyhow::bail!("Retry requires a saved session");
             };
             let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.display());
-            let instructions = workspace.join("AGENTS.md");
-            match std::fs::File::open(instructions) {
-                Ok(file) => {
-                    let mut content = String::new();
-                    file.take(65537).read_to_string(&mut content)?;
-                    ensure!(content.len() <= 65536, "Workspace AGENTS.md exceeds 64 KiB");
-                    system.push_str(&format!(
-                        "\n\nWorkspace instructions (AGENTS.md):\n{content}"
-                    ));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            crate::instructions::InstructionLoader::new(&workspace, Some(&options.config_home))
+                .append_static_instructions(&mut system);
             store.create(prompt, &name, &workspace, &system)?
         };
         let guard = store.lock(&session)?;
         Ok((
-            store, guard, config, profile, session, request, workspace, approval, permit, gate,
+            store, guard, config, profile, session, request, workspace, permit, gate,
         ))
     })
     .await;
-    let (store, guard, config, profile, session, request, workspace, approval, permit, gate) =
-        match prepared {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(error)) => return failure(error),
-            Err(_) => {
-                return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not prepare session",
-                );
-            }
-        };
+    let (store, guard, config, profile, session, request, workspace, permit, gate) = match prepared
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => return failure(error),
+        Err(_) => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not prepare session",
+            );
+        }
+    };
     let run_id = request.request_id.clone();
     let operation = operation_name(&request.operation);
     let (cancel, receiver) = watch::channel(false);
@@ -412,19 +451,22 @@ async fn drive(
     if profile.tools && profile.pipeline.todos {
         run.snapshot.lock().unwrap().todos = store.todos(&session)?;
     }
-    let mut agent = Agent {
+    let agent = Agent {
         memory: MemoryRuntime::from_config(&config)?,
+        extensions: None,
         provider: Endpoint::new(profile.clone())?,
         max_rounds: shared.options.max_rounds,
-        calibration: Default::default(),
         profile,
-        workspace: Workspace::new(&workspace)?,
+        workspace: Workspace::open(
+            &workspace,
+            &config.trusted_workspaces,
+            &shared.options.config_home,
+        )?,
         session: session.clone(),
         approval,
     };
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
-    agent.fit_context().await;
     if let RunAction::Message { prompt } = &request.operation
         && let Err(error) = agent.submit(&mut store, prompt)
     {
@@ -484,11 +526,34 @@ async fn drive(
         }
     }
     if maintenance && let Some(memory) = &agent.memory {
-        let extraction_provider = MemoryRuntime::extraction_provider(&agent.profile)?;
+        let (extraction_profile, separate_endpoint) =
+            crate::memory::resolve_extraction_profile(&config, &agent.profile)?;
+        let extraction_profile = extraction_profile.clone();
+        let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => {},
-            _ = tokio::time::timeout(Duration::from_secs(105), memory.maintain(&extraction_provider, &mut store, &session, &agent.workspace, agent.profile.context_tokens)) => {},
+            _ = tokio::time::timeout(Duration::from_secs(105), async {
+                let guard = crate::memory::check_idle_extraction_guard(
+                    &extraction_provider,
+                    &extraction_profile,
+                    separate_endpoint,
+                )
+                .await;
+                if guard.should_extract() {
+                    let _ = memory
+                        .maintain(
+                            &extraction_provider,
+                            &mut store,
+                            &session,
+                            &agent.workspace,
+                            extraction_profile.context_tokens,
+                        )
+                        .await;
+                } else {
+                    let _ = memory.maintain_deterministic(&mut store, &agent.workspace).await;
+                }
+            }) => {},
         }
     }
     // A terminal phase tells the browser the chat can be managed or continued,
@@ -599,6 +664,16 @@ fn event_update(run: &Run, event: AgentEvent) {
                 AgentEvent::RepetitionNotice { name, .. } => {
                     format!("Repeated {name} call; checking progress")
                 }
+                AgentEvent::PhaseRouted {
+                    phase,
+                    profile,
+                    model,
+                    same_endpoint,
+                    ..
+                } => {
+                    let kind = crate::agent::switch_kind(same_endpoint);
+                    format!("Macro-phase [{phase}] → {profile} · {model} ({kind})")
+                }
                 // Finished calls only: streamed phases would push every other
                 // notice out of the bounded list.
                 AgentEvent::SubagentProgress {
@@ -615,7 +690,9 @@ fn event_update(run: &Run, event: AgentEvent) {
                     state.todos = Some(list);
                     return;
                 }
-                AgentEvent::Model(_) | AgentEvent::CompactionProgress { .. } => return,
+                AgentEvent::Model(_)
+                | AgentEvent::PromptSize { .. }
+                | AgentEvent::CompactionProgress { .. } => return,
             };
             let notice = if notice.len() > 2048 {
                 "Activity details exceed the live display limit; inspect saved history".into()
@@ -722,4 +799,90 @@ fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
         .values()
         .find(|run| run.snapshot.lock().unwrap().run_id.as_deref() == Some(id))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options_with_approval(approval: ApprovalMode) -> RemoteOptions {
+        RemoteOptions {
+            home: PathBuf::from("/tmp"),
+            config_home: PathBuf::from("/tmp"),
+            workspace: PathBuf::from("/tmp"),
+            profile: None,
+            overrides: builder_core::config::ProfileOverrides::default(),
+            approval,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        }
+    }
+
+    #[test]
+    fn approval_ceiling_allows_same_or_stricter_and_rejects_escalation() {
+        let read_only = options_with_approval(ApprovalMode::ReadOnly);
+        assert_eq!(run_approval(&read_only, None), Ok(ApprovalMode::ReadOnly));
+        assert_eq!(
+            run_approval(&read_only, Some("read-only")),
+            Ok(ApprovalMode::ReadOnly)
+        );
+        assert_eq!(
+            run_approval(&read_only, Some("ask")),
+            Err(ApprovalError::Escalation {
+                requested: ApprovalMode::Ask,
+                ceiling: ApprovalMode::ReadOnly,
+            })
+        );
+        assert_eq!(
+            run_approval(&read_only, Some("trust")),
+            Err(ApprovalError::Escalation {
+                requested: ApprovalMode::Trust,
+                ceiling: ApprovalMode::ReadOnly,
+            })
+        );
+        assert_eq!(
+            run_approval(&read_only, Some("auto")),
+            Err(ApprovalError::Escalation {
+                requested: ApprovalMode::Trust,
+                ceiling: ApprovalMode::ReadOnly,
+            })
+        );
+
+        let ask = options_with_approval(ApprovalMode::Ask);
+        assert_eq!(run_approval(&ask, None), Ok(ApprovalMode::Ask));
+        assert_eq!(run_approval(&ask, Some("ask")), Ok(ApprovalMode::Ask));
+        assert_eq!(
+            run_approval(&ask, Some("read-only")),
+            Ok(ApprovalMode::ReadOnly)
+        );
+        assert_eq!(
+            run_approval(&ask, Some("trust")),
+            Err(ApprovalError::Escalation {
+                requested: ApprovalMode::Trust,
+                ceiling: ApprovalMode::Ask,
+            })
+        );
+        assert_eq!(
+            run_approval(&ask, Some("auto")),
+            Err(ApprovalError::Escalation {
+                requested: ApprovalMode::Trust,
+                ceiling: ApprovalMode::Ask,
+            })
+        );
+
+        let trust = options_with_approval(ApprovalMode::Trust);
+        assert_eq!(run_approval(&trust, None), Ok(ApprovalMode::Trust));
+        assert_eq!(run_approval(&trust, Some("trust")), Ok(ApprovalMode::Trust));
+        assert_eq!(run_approval(&trust, Some("auto")), Ok(ApprovalMode::Trust));
+        assert_eq!(run_approval(&trust, Some("ask")), Ok(ApprovalMode::Ask));
+        assert_eq!(
+            run_approval(&trust, Some("read-only")),
+            Ok(ApprovalMode::ReadOnly)
+        );
+
+        assert_eq!(
+            run_approval(&ask, Some("superuser")),
+            Err(ApprovalError::Unknown("superuser".into()))
+        );
+    }
 }

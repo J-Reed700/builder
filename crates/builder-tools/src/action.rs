@@ -1,3 +1,4 @@
+use crate::workspace::LineEdit;
 use anyhow::Result;
 use builder_core::protocol::ToolCall;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,12 @@ pub enum Action {
         query: String,
         #[serde(default)]
         glob: Option<String>,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default)]
+        case_insensitive: bool,
+        #[serde(default)]
+        context_lines: usize,
     },
     CodeSearch {
         query: String,
@@ -42,6 +49,13 @@ pub enum Action {
     MultiEdit {
         path: String,
         edits: Vec<Replacement>,
+    },
+    ApplyPatch {
+        path: String,
+        #[serde(default)]
+        patch: Option<String>,
+        #[serde(default)]
+        edits: Option<Vec<LineEdit>>,
     },
     MemorySearch {
         query: String,
@@ -67,11 +81,37 @@ pub enum Action {
     Subagent {
         description: String,
         prompt: String,
+        #[serde(default, deserialize_with = "deserialize_subagent_isolation")]
+        isolation: Option<String>,
+        #[serde(default)]
+        apply_patch: bool,
+        #[serde(default)]
+        model: Option<String>,
     },
     Shell {
         command: String,
         #[serde(default)]
         timeout_secs: Option<u64>,
+    },
+    ShellBg {
+        command: String,
+    },
+    ShellLogs {
+        id: String,
+        #[serde(default)]
+        tail_lines: Option<usize>,
+    },
+    ShellStop {
+        id: String,
+    },
+    ReadSkill {
+        name: String,
+        #[serde(default)]
+        file: Option<String>,
+    },
+    McpTool {
+        name: String,
+        arguments: Value,
     },
 }
 
@@ -102,22 +142,104 @@ pub enum Risk {
 
 impl Action {
     pub fn from_call(call: &ToolCall) -> Result<Self> {
+        if crate::mcp::is_mcp_tool_name(&call.function.name) {
+            let arguments: Value = serde_json::from_str(&call.function.arguments)?;
+            anyhow::ensure!(
+                arguments.is_object(),
+                "MCP tool arguments must be a JSON object"
+            );
+            return Ok(Self::McpTool {
+                name: call.function.name.clone(),
+                arguments,
+            });
+        }
+        anyhow::ensure!(call.function.name != "mcp_tool", "Unknown tool: mcp_tool");
         Ok(serde_json::from_value(json!({
             "name": call.function.name,
             "arguments": serde_json::from_str::<Value>(&call.function.arguments)?
         }))?)
     }
 
-    /// Reads the workspace without changing it: safe to run beside other
-    /// inspections and to close as retryable if interrupted.
+    /// Canonical tool name for this action (snake_case built-in or `mcp__<server>__<tool>`).
+    pub fn tool_name(&self) -> &str {
+        match self {
+            Self::Research { .. } => "research",
+            Self::ListFiles { .. } => "list_files",
+            Self::ReadFile { .. } => "read_file",
+            Self::Search { .. } => "search",
+            Self::CodeSearch { .. } => "code_search",
+            Self::WriteFile { .. } => "write_file",
+            Self::EditFile { .. } => "edit_file",
+            Self::MultiEdit { .. } => "multi_edit",
+            Self::ApplyPatch { .. } => "apply_patch",
+            Self::MemorySearch { .. } => "memory_search",
+            Self::MemoryGet { .. } => "memory_get",
+            Self::MemoryUpsert { .. } => "memory_upsert",
+            Self::MemoryForget { .. } => "memory_forget",
+            Self::TodoWrite { .. } => builder_core::todo::TOOL,
+            Self::Subagent { .. } => SUBAGENT_TOOL,
+            Self::Shell { .. } => "shell",
+            Self::ShellBg { .. } => "shell_bg",
+            Self::ShellLogs { .. } => "shell_logs",
+            Self::ShellStop { .. } => "shell_stop",
+            Self::ReadSkill { .. } => "read_skill",
+            Self::McpTool { name, .. } => name.as_str(),
+        }
+    }
+
+    /// Workspace-relative file path targeted by this action, if any.
+    pub fn target_path(&self) -> Option<&str> {
+        match self {
+            Self::ReadFile { path, .. }
+            | Self::WriteFile { path, .. }
+            | Self::EditFile { path, .. }
+            | Self::MultiEdit { path, .. }
+            | Self::ApplyPatch { path, .. } => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Reads the workspace or the installed skills without changing anything:
+    /// safe to run beside other inspections and to close as retryable if
+    /// interrupted.
     pub fn is_inspection(&self) -> bool {
         matches!(
             self,
-            Self::ListFiles { .. } | Self::ReadFile { .. } | Self::Search { .. }
+            Self::ListFiles { .. }
+                | Self::ReadFile { .. }
+                | Self::Search { .. }
+                | Self::ReadSkill { .. }
+        )
+    }
+
+    /// Whether this action rewrites a workspace file. Every edit tool is
+    /// listed here, so a new one cannot be forgotten by a caller that
+    /// matches on tool names.
+    pub fn is_file_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteFile { .. }
+                | Self::EditFile { .. }
+                | Self::MultiEdit { .. }
+                | Self::ApplyPatch { .. }
+        )
+    }
+
+    /// Whether this action is a `subagent` call requesting git worktree isolation.
+    pub fn is_worktree_subagent(&self) -> bool {
+        matches!(
+            self,
+            Self::Subagent {
+                isolation: Some(mode),
+                ..
+            } if mode == "worktree"
         )
     }
 
     pub fn risk(&self) -> Risk {
+        if self.is_file_mutation() {
+            return Risk::Write;
+        }
         match self {
             Self::Research { request } => match request {
                 builder_core::research::Request::Semantic { .. }
@@ -127,11 +249,25 @@ impl Action {
                 | builder_core::research::Request::Retire { .. } => Risk::Write,
                 _ => Risk::Read,
             },
-            Self::WriteFile { .. }
-            | Self::EditFile { .. }
-            | Self::MultiEdit { .. }
-            | Self::MemoryForget { .. } => Risk::Write,
-            Self::Shell { .. } => Risk::Execute,
+            Self::Subagent {
+                isolation,
+                apply_patch,
+                ..
+            } => {
+                if isolation.as_deref() == Some("worktree") {
+                    Risk::Execute
+                } else if *apply_patch {
+                    Risk::Write
+                } else {
+                    Risk::Read
+                }
+            }
+            Self::MemoryForget { .. } => Risk::Write,
+            Self::Shell { .. }
+            | Self::ShellBg { .. }
+            | Self::ShellStop { .. }
+            | Self::McpTool { .. } => Risk::Execute,
+            Self::ReadSkill { .. } => Risk::Read,
             _ => Risk::Read,
         }
     }
@@ -150,7 +286,26 @@ impl Action {
             Self::Subagent {
                 description,
                 prompt,
-            } => format!("subagent · {description}\n{prompt}"),
+                isolation,
+                apply_patch,
+                model,
+            } => {
+                let mut tags = Vec::new();
+                if isolation.as_deref() == Some("worktree") {
+                    tags.push("worktree".to_owned());
+                }
+                if *apply_patch {
+                    tags.push("apply_patch".to_owned());
+                }
+                if let Some(model) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    tags.push(format!("model={model}"));
+                }
+                if tags.is_empty() {
+                    format!("subagent · {description}\n{prompt}")
+                } else {
+                    format!("subagent [{}] · {description}\n{prompt}", tags.join(", "))
+                }
+            }
             Self::ListFiles { glob } => {
                 format!("list files · {}", glob.as_deref().unwrap_or("**/*"))
             }
@@ -180,7 +335,52 @@ impl Action {
                 }
                 text
             }
+            Self::ApplyPatch { path, patch, edits } => {
+                if let Some(diff) = patch {
+                    format!("patch · {path}\n{diff}")
+                } else if let Some(edits) = edits {
+                    let mut text = format!("patch · {path} ({} line edits)", edits.len());
+                    for (index, edit) in edits.iter().enumerate() {
+                        text.push_str(&format!(
+                            "\n[{}] lines {}–{}\n+++ new\n{}",
+                            index + 1,
+                            edit.start_line,
+                            edit.end_line,
+                            edit.new_text
+                        ));
+                    }
+                    text
+                } else {
+                    format!("patch · {path}")
+                }
+            }
             Self::Shell { command, .. } => format!("shell · {command}"),
+            Self::ShellBg { command } => format!("shell background · {command}"),
+            Self::ShellLogs { id, tail_lines } => match tail_lines {
+                Some(n) => format!("shell logs · {id} (tail {n})"),
+                None => format!("shell logs · {id}"),
+            },
+            Self::ShellStop { id } => format!("shell stop · {id}"),
+            Self::ReadSkill { name, file } => match file {
+                Some(file) => format!("skill · {name} · {file}"),
+                None => format!("skill · {name}"),
+            },
+            Self::McpTool { name, arguments } => format!("mcp · {name}\n{arguments}"),
         }
+    }
+}
+
+fn deserialize_subagent_isolation<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<String> = Option::deserialize(deserializer)?;
+    match value.as_deref() {
+        None | Some("readonly") | Some("worktree") => Ok(value),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid subagent isolation {other:?}; expected \"readonly\" or \"worktree\""
+        ))),
     }
 }

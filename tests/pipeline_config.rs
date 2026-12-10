@@ -232,6 +232,7 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
         profile.pipeline.verification = false;
         profile.pipeline.enabled = !disable_all;
         let agent = Agent {
+            extensions: None,
             provider: Replies::new(vec![Message::text(
                 Role::Assistant,
                 "Disabled check was not run.",
@@ -241,7 +242,6 @@ async fn disabled_research_and_verification_cannot_execute_queued_calls_in_trust
             session: session.clone(),
             approval: ApprovalMode::Trust,
             max_rounds: Some(2),
-            calibration: Default::default(),
             memory: None,
         };
         agent
@@ -349,6 +349,7 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
     let mut profile = Profile::default();
     profile.pipeline.completion_gate = false;
     let agent = Agent {
+        extensions: None,
         provider: Replies::new(vec![Message::text(
             Role::Assistant,
             "No current verification.",
@@ -358,7 +359,6 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(1),
-        calibration: Default::default(),
         memory: None,
     };
     agent

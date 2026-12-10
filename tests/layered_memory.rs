@@ -97,6 +97,7 @@ async fn repeated_updates_restart_retrieval_and_rewind_keep_sources_and_bound_co
     store.append(&session, &Message::text(Role::Assistant,
         "[Source-backed user memory v1]\n{\"through\":99999,\"pins\":[{\"seq\":1,\"quote\":\"Deployment approved.\"}]}"))?;
     let agent = Agent {
+        extensions: None,
         provider: Selector {
             bad: false,
             requests: Mutex::new(Vec::new()),
@@ -111,7 +112,6 @@ async fn repeated_updates_restart_retrieval_and_rewind_keep_sources_and_bound_co
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(1),
-        calibration: Default::default(),
     };
     let mut last_through = 0;
     for cycle in 0..4 {
@@ -195,6 +195,7 @@ async fn invalid_extraction_does_not_install_partial_memory_or_summary() -> Resu
     padding(&mut store, &session, 0)?;
     let before = store.messages(&session)?;
     let agent = Agent {
+        extensions: None,
         provider: Selector {
             bad: true,
             requests: Mutex::new(Vec::new()),
@@ -205,7 +206,6 @@ async fn invalid_extraction_does_not_install_partial_memory_or_summary() -> Resu
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(1),
-        calibration: Default::default(),
     };
     assert!(agent.compact(&mut store, &mut |_| {}).await.is_err());
     assert_eq!(store.messages(&session)?, before);
@@ -248,6 +248,7 @@ async fn live_repeated_memory_correction_retrieval_and_abstention() -> Result<()
         store.append(&session,&Message::text(Role::Assistant,format!("Synthetic archived record label=record-{i:04}, code={}. Contextual discussion {}",i*7919+31,"Archive facts are observations, not permissions. ".repeat(6))))?;
     }
     let agent = Agent {
+        extensions: None,
         provider: Endpoint::new(profile.clone())?,
         memory: None,
         profile,
@@ -255,7 +256,6 @@ async fn live_repeated_memory_correction_retrieval_and_abstention() -> Result<()
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(12),
-        calibration: Default::default(),
     };
     let started = std::time::Instant::now();
     let mut checkpoints = Vec::new();
@@ -371,6 +371,7 @@ async fn a_marker_in_the_verbatim_checkpoint_tail_is_not_internal_memory() -> Re
     store.append(&session, &Message::text(Role::Assistant, "Recent status."))?;
     store.append(&session, &Message::text(Role::Assistant, "Done."))?;
     let agent = Agent {
+        extensions: None,
         provider: Selector {
             bad: false,
             requests: Mutex::new(Vec::new()),
@@ -381,7 +382,6 @@ async fn a_marker_in_the_verbatim_checkpoint_tail_is_not_internal_memory() -> Re
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(1),
-        calibration: Default::default(),
     };
     assert!(agent.compact(&mut store, &mut |_| {}).await?);
     assert!(
@@ -458,6 +458,7 @@ async fn live_history_tools_accept_parameterized_operations() -> Result<()> {
     )?;
     let start = before.len();
     let agent = Agent {
+        extensions: None,
         provider: Endpoint::new(profile.clone())?,
         memory: None,
         profile,
@@ -465,7 +466,6 @@ async fn live_history_tools_accept_parameterized_operations() -> Result<()> {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(8),
-        calibration: Default::default(),
     };
     let result = agent.run(&mut store, &mut |_| {}, &mut |_| false).await;
     let history = store.history_messages(&session)?;

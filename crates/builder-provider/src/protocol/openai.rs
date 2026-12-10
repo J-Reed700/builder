@@ -1,13 +1,19 @@
-//! OpenAI-compatible `/chat/completions` (llama.cpp, Ollama, vLLM, gateways).
-use super::{Options, RESPONSE_LIMIT, Request, sensitive};
-use crate::{Activity, Event, OutputLimit, SseDecoder, failure::Failure, reply::validate};
+//! OpenAI-compatible `/chat/completions` (llama.cpp, Strata, Ollama, vLLM, gateways).
+use super::{Options, Progress, Request, in_stream_error, read_events, sensitive};
+use crate::{
+    Activity, Event, OutputLimit,
+    failure::Failure,
+    reply::{Reply, validate},
+};
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Profile, Secret};
-use builder_core::protocol::{Function, Message, Role, ToolCall};
-use futures_util::StreamExt;
+use builder_core::config::{Profile, Secret, SessionRuntimeConfig, ToolChoice};
+use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+const OPEN_THINK: &str = "<think>";
+const CLOSE_THINK: &str = "</think>";
 
 /// Bearer auth from `api_key` or `api_key_env`. Explicit proxy auth wins, and
 /// a shadowed API-key env var need not exist.
@@ -30,7 +36,7 @@ pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()
 }
 
 pub(super) fn encode(
-    profile: &Profile,
+    runtime: &SessionRuntimeConfig,
     messages: &[Message],
     tools: &[Value],
     options: &Options,
@@ -62,7 +68,7 @@ pub(super) fn encode(
     }
     // Earlier-turn reasoning stays transcript-only unless the profile asks
     // for it; see `builder_core::config::ReasoningHistory`.
-    let send_reasoning = profile.sends_reasoning();
+    let send_reasoning = runtime.sends_reasoning();
     let mut wire = Vec::with_capacity(outbound.len());
     for message in &outbound {
         let mut value = serde_json::to_value(message)?;
@@ -82,28 +88,37 @@ pub(super) fn encode(
         wire.push(value);
     }
     let prompt_bytes = serde_json::to_vec(&wire)?.len();
-    let mut body = json!({"model": profile.model, "messages": wire, "stream": profile.stream, "max_tokens": options.max_output_tokens});
-    if profile.stream {
+    let mut body = json!({
+        "model": runtime.model,
+        "messages": wire,
+        "stream": runtime.stream,
+        "max_tokens": options.max_output_tokens,
+    });
+    if runtime.stream && runtime.stream_usage {
         // Streams carry usage only on request; it calibrates the context budget.
         body["stream_options"] = json!({"include_usage": true});
     }
-    if profile.tools && !tools.is_empty() {
+    if runtime.tools && !tools.is_empty() {
         body["tools"] = json!(tools);
+        // Only with tools: a server rejects a choice among none.
+        if runtime.tool_choice == ToolChoice::None {
+            body["tool_choice"] = json!("none");
+        }
     }
     if options.json_mode {
         body["response_format"] = json!({"type": "json_object"});
     }
-    let completion = serde_json::to_value(&profile.completion)?;
+    let completion = serde_json::to_value(&runtime.completion)?;
     for (key, value) in completion.as_object().expect("completion is a struct") {
         if !value.is_null() {
             body[key] = value.clone();
         }
     }
-    for (key, value) in &profile.extra_body {
+    for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
     if options.suppress_thinking
-        && (profile.extra_body.contains_key("chat_template_kwargs") || options.llama_cpp)
+        && (runtime.extra_body.contains_key("chat_template_kwargs") || options.llama_cpp)
     {
         // Only where the switch is understood: an explicit extra_body entry
         // or a server that answered the llama.cpp probe.
@@ -115,145 +130,475 @@ pub(super) fn encode(
     Ok(Request { body, prompt_bytes })
 }
 
+/// Extract OpenAI `usage` and llama.cpp/Strata `timings` from a response or SSE chunk.
+fn parse_usage_and_timings(value: &Value) -> Option<Usage> {
+    let mut usage = Usage::default();
+    if let Some(u) = value.get("usage").filter(|v| v.is_object()) {
+        usage.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64);
+        usage.completion_tokens = u.get("completion_tokens").and_then(Value::as_u64);
+        usage.cached_tokens = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64));
+        usage.cache_creation_tokens = u.get("cache_creation_input_tokens").and_then(Value::as_u64);
+    }
+    if let Some(t) = value.get("timings").filter(|v| v.is_object()) {
+        let timings = Timings {
+            cache_n: t.get("cache_n").and_then(Value::as_u64),
+            prompt_n: t.get("prompt_n").and_then(Value::as_u64),
+            predicted_n: t.get("predicted_n").and_then(Value::as_u64),
+            prompt_per_second: t.get("prompt_per_second").and_then(Value::as_f64),
+            predicted_per_second: t.get("predicted_per_second").and_then(Value::as_f64),
+        };
+        if !timings.is_empty() {
+            usage.timings = Some(timings);
+        }
+    }
+    (!usage.is_empty()).then_some(usage)
+}
+
+/// One classified span of assistant content.
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Visible(String),
+    Think(String),
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Mode {
+    /// Only whitespace so far: the next text decides whether `<think>` opens.
+    #[default]
+    Start,
+    /// Inside an opened `<think>` block.
+    Thinking,
+    /// Content began without `<think>` and no visible text has gone out yet,
+    /// so a `</think>` still means the chat template opened the thinking.
+    Answer,
+    /// Everything from here on is answer text, `<think>` and `</think>` included.
+    Passthrough,
+}
+
+/// Incremental splitter of inline `<think>` reasoning from answer text, for
+/// servers that leave it in `content`. It is correct at arbitrary chunk
+/// boundaries, and it is used two ways:
+///
+/// - Fed the whole content at once ([`split_content`]) it is exact. That is
+///   how a buffered reply is split and how a streamed reply's persisted
+///   message is split, so both agree.
+/// - Fed chunk by chunk it classifies what a stream shows as it arrives. Text
+///   already shown cannot be retracted, so this *display* can differ from the
+///   persisted result. See the template-opened case below.
+///
+/// - `<think>` opens reasoning only at the very start of the content (after
+///   optional whitespace), and only when the response carries no structured
+///   reasoning field. A literal `<think>` later in an answer stays visible.
+/// - A `</think>` with no opening tag means the template opened the thinking:
+///   the text before it is reasoning, provided no visible text has been
+///   emitted yet. Chunk by chunk, "plan" has already been emitted as visible
+///   text when `</think>` arrives, so a stream's display shows that reasoning
+///   as answer text (and the later `</think>` with it); only the persisted
+///   message is split correctly. Text that itself contains a `<think>` before
+///   the `</think>` is discussing the tags, not reasoning, and stays visible.
+/// - Newlines directly after the closing tag are dropped; other leading
+///   whitespace of real content is kept.
+#[derive(Default)]
+struct ThinkSplitter {
+    mode: Mode,
+    pending: String,
+    trim_newlines: bool,
+}
+
+impl ThinkSplitter {
+    /// Classify `chunk`. `reasoning_field` is whether the response has a
+    /// structured reasoning field (`reasoning_content`, `reasoning`), in which
+    /// case inline tags are never interpreted.
+    fn push(&mut self, chunk: &str, reasoning_field: bool) -> Vec<Piece> {
+        let mut out = vec![];
+        self.pending.push_str(chunk);
+        if reasoning_field && matches!(self.mode, Mode::Start | Mode::Answer) {
+            self.mode = Mode::Passthrough;
+        }
+        loop {
+            match self.mode {
+                Mode::Passthrough => {
+                    let text = std::mem::take(&mut self.pending);
+                    self.visible(&text, &mut out);
+                    return out;
+                }
+                Mode::Start => {
+                    let body = self.pending.trim_start();
+                    if let Some(rest) = body.strip_prefix(OPEN_THINK) {
+                        self.pending = rest.to_owned();
+                        self.mode = Mode::Thinking;
+                    } else if body.is_empty() || OPEN_THINK.starts_with(body) {
+                        return out;
+                    } else {
+                        self.mode = Mode::Answer;
+                    }
+                }
+                Mode::Thinking | Mode::Answer => {
+                    if let Some(pos) = self.pending.find(CLOSE_THINK) {
+                        if self.mode == Mode::Answer && self.pending[..pos].contains(OPEN_THINK) {
+                            // The text discusses the tag pair; it is not reasoning.
+                            self.mode = Mode::Passthrough;
+                            continue;
+                        }
+                        let before: String = self.pending.drain(..pos).collect();
+                        self.pending.drain(..CLOSE_THINK.len());
+                        push_think(before, &mut out);
+                        self.mode = Mode::Passthrough;
+                        self.trim_newlines = true;
+                        continue;
+                    }
+                    // Hold back only a suffix that may become the closing tag.
+                    let keep = partial_tag_suffix_len(&self.pending, CLOSE_THINK);
+                    let flush: String = self.pending.drain(..self.pending.len() - keep).collect();
+                    if self.mode == Mode::Thinking {
+                        push_think(flush, &mut out);
+                        return out;
+                    }
+                    self.visible(&flush, &mut out);
+                    if self.mode == Mode::Answer {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flush whatever is held back when the content ends.
+    fn finish(&mut self) -> Vec<Piece> {
+        let mut out = vec![];
+        let rest = std::mem::take(&mut self.pending);
+        if self.mode == Mode::Thinking {
+            push_think(rest, &mut out);
+        } else {
+            self.visible(&rest, &mut out);
+        }
+        out
+    }
+
+    fn visible(&mut self, text: &str, out: &mut Vec<Piece>) {
+        let text = if self.trim_newlines {
+            text.trim_start_matches(['\r', '\n'])
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.trim_newlines = false;
+        if self.mode == Mode::Answer && !text.trim().is_empty() {
+            // Visible text is out: a later `</think>` is no longer a template tag.
+            self.mode = Mode::Passthrough;
+        }
+        out.push(Piece::Visible(text.to_owned()));
+    }
+}
+
+/// Split complete `content` into its answer and reasoning, the way a buffered
+/// reply is and the way a streamed reply is persisted. `structured` is the
+/// reasoning the response carried in its own field, if any; inline reasoning
+/// is appended to it. Reasoning is `None` when there is none.
+fn split_content(content: &str, structured: Option<String>) -> (String, Option<String>) {
+    let mut splitter = ThinkSplitter::default();
+    let mut pieces = splitter.push(content, structured.is_some());
+    pieces.extend(splitter.finish());
+    let mut visible = String::new();
+    let mut reasoning = structured;
+    for piece in pieces {
+        match piece {
+            Piece::Visible(text) => visible.push_str(&text),
+            Piece::Think(text) => reasoning.get_or_insert_with(String::new).push_str(&text),
+        }
+    }
+    (visible, reasoning)
+}
+
+fn push_think(text: String, out: &mut Vec<Piece>) {
+    if !text.is_empty() {
+        out.push(Piece::Think(text));
+    }
+}
+
+fn partial_tag_suffix_len(haystack: &str, needle: &str) -> usize {
+    let max_check = haystack.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        let start = haystack.len() - len;
+        if haystack.is_char_boundary(start) && needle.starts_with(&haystack[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
+/// Merge a streaming tool-call `id` or `function.name` delta.
+///
+/// The OpenAI format sends both whole in the first delta that carries them,
+/// but servers differ in what they send afterwards, and the wire gives no way
+/// to tell the cases apart, so this picks the reading that is right for each
+/// shape that can occur:
+/// - the first value is taken as is, and a later identical value is a resend;
+/// - a later value that extends the current one (`"e"` then `"edit"`) is a
+///   cumulative resend and replaces it;
+/// - anything else is an incremental fragment and is appended.
+///
+/// The rule is ambiguous exactly when a fragment equals the text so far or
+/// begins with all of it, because that reads as a resend or a cumulative
+/// value and the overlap is dropped instead of appended:
+/// - `"a"`, `"a"` for a true name `aa` gives `a`;
+/// - `"x"`, `"x_y"` for `xx_y` gives `x_y`;
+/// - `"ab"`, `"abc"` for `ababc` gives `abc`.
+///
+/// Servers that fragment identifiers split real tool names at token
+/// boundaries, and a name whose second fragment starts with its whole first
+/// fragment is not a name any tool has, so the rule stays as is.
+fn merge_stream_identifier(target: &mut String, incoming: &str) {
+    if target.is_empty() {
+        target.push_str(incoming);
+    } else if incoming == target || incoming.is_empty() {
+        // A resend of what is already known.
+    } else if incoming.starts_with(target.as_str()) {
+        incoming.clone_into(target);
+    } else {
+        target.push_str(incoming);
+    }
+}
+
+/// Normalize empty OpenAI tool-call arguments (`""` -> `"{}"`) so zero-arg
+/// tools validate identically across OpenAI-compatible and Anthropic servers.
+fn normalize_tool_calls(calls: &mut [ToolCall]) {
+    for call in calls {
+        if call.function.arguments.trim().is_empty() {
+            call.function.arguments = "{}".into();
+        }
+    }
+}
+
 /// Decode a buffered (non-streaming) completion.
 pub(super) fn parse(
     value: &Value,
     emit: &mut dyn FnMut(Event),
-) -> std::result::Result<Message, Failure> {
-    if let Some(prompt_tokens) = prompt_tokens(value) {
-        emit(Event::Usage { prompt_tokens });
+) -> std::result::Result<Reply, Failure> {
+    // Reported even when the reply is then rejected: the agent sizes the retry
+    // of a response cut off at the output limit from this prompt size.
+    let usage = parse_usage_and_timings(value);
+    if let Some(u) = &usage {
+        emit(Event::Usage(u.clone()));
     }
     let choice = &value["choices"][0];
     check_finish(choice["finish_reason"].as_str()).map_err(Failure::finish)?;
     let mut message: Message = serde_json::from_value(choice["message"].clone())
         .map_err(|e| Failure::permanent(e.to_string()))?;
-    validate(&message, reasoning_text(&choice["message"]).is_some())
-        .map_err(Failure::validation)?;
-    if let Some(text) = reasoning_text(&choice["message"]) {
-        emit(Event::Reasoning(text.to_owned()));
-        message.reasoning = Some(text.to_owned());
+    normalize_tool_calls(&mut message.tool_calls);
+
+    let mut reasoning = reasoning_text(&choice["message"]).map(str::to_owned);
+    if let Some(raw_content) = message.content.take() {
+        let (content, split) = split_content(&raw_content, reasoning.take());
+        message.content = Some(content);
+        reasoning = split;
     }
-    if let Some(content) = &message.content {
+
+    let has_reasoning = reasoning.as_deref().is_some_and(|s| !s.trim().is_empty());
+    validate(&message, has_reasoning).map_err(Failure::validation)?;
+    if let Some(text) = reasoning {
+        emit(Event::Reasoning(text.clone()));
+        message.reasoning = Some(text);
+    }
+    if let Some(content) = &message.content
+        && !content.is_empty()
+    {
         emit(Event::Delta(content.clone()));
     }
-    Ok(message)
+    Ok(Reply { message, usage })
+}
+
+/// Accumulates a streamed completion. What it emits is a live display of the
+/// chunks as they arrive; the message it finally returns is built from the
+/// complete content, so it equals what [`parse`] makes of the same reply.
+struct StreamAccumulator {
+    /// Carries the structured reasoning field; content and tool calls are
+    /// filled in by [`Self::finalize`].
+    message: Message,
+    /// Every `content` delta, unsplit.
+    content: String,
+    calls: BTreeMap<u64, ToolCall>,
+    finish: Option<String>,
+    thinking_shown: bool,
+    preparing_tools: bool,
+    /// Classifies content chunks for display only.
+    display: ThinkSplitter,
+    /// A structured reasoning field was seen, so inline tags are plain text.
+    reasoning_field: bool,
+    usage: Usage,
+}
+
+impl StreamAccumulator {
+    fn new() -> Self {
+        Self {
+            message: Message::text(Role::Assistant, ""),
+            content: String::new(),
+            calls: BTreeMap::new(),
+            finish: None,
+            thinking_shown: false,
+            preparing_tools: false,
+            display: ThinkSplitter::default(),
+            reasoning_field: false,
+            usage: Usage::default(),
+        }
+    }
+
+    fn show_reasoning(&mut self, text: &str, emit: &mut dyn FnMut(Event)) {
+        if !self.thinking_shown {
+            self.thinking_shown = true;
+            emit(Event::Activity(Activity::Thinking));
+        }
+        emit(Event::Reasoning(text.to_owned()));
+    }
+
+    fn show_pieces(&mut self, pieces: Vec<Piece>, emit: &mut dyn FnMut(Event)) {
+        for piece in pieces {
+            match piece {
+                Piece::Think(text) => self.show_reasoning(&text, emit),
+                Piece::Visible(text) => emit(Event::Delta(text)),
+            }
+        }
+    }
+
+    /// Process one decoded SSE event string and report how far the reply got.
+    fn process_event(
+        &mut self,
+        event: &str,
+        emit: &mut dyn FnMut(Event),
+    ) -> std::result::Result<Progress, Failure> {
+        if event == "[DONE]" {
+            return if self.finish.is_some() {
+                Ok(Progress::Terminal)
+            } else {
+                Err(Failure::transient("Stream ended without a finish reason"))
+            };
+        }
+        let value: Value = serde_json::from_str(event)
+            .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
+        if let Some(error) = value.get("error") {
+            return Err(in_stream_error("Endpoint", error));
+        }
+        if let Some(u) = parse_usage_and_timings(&value) {
+            self.usage.merge(u);
+        }
+        let progress = &value["prompt_progress"];
+        if let (Some(processed), Some(total)) =
+            (progress["processed"].as_u64(), progress["total"].as_u64())
+            && total > 0
+        {
+            emit(Event::PromptProgress {
+                processed: processed.min(total),
+                total,
+            });
+        }
+        let choice = &value["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.finish = Some(reason.to_owned());
+        }
+        let delta = &choice["delta"];
+        if let Some(text) = reasoning_text(delta) {
+            self.reasoning_field = true;
+            self.message
+                .reasoning
+                .get_or_insert_with(String::new)
+                .push_str(text);
+            self.show_reasoning(text, emit);
+        }
+        if let Some(content) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+            self.content.push_str(content);
+            let pieces = self.display.push(content, self.reasoning_field);
+            self.show_pieces(pieces, emit);
+        }
+        if let Some(parts) = delta["tool_calls"].as_array() {
+            if !self.preparing_tools && !parts.is_empty() {
+                self.preparing_tools = true;
+                emit(Event::Activity(Activity::PreparingTools));
+            }
+            for part in parts {
+                let index = part["index"]
+                    .as_u64()
+                    .ok_or_else(|| Failure::permanent("Tool delta has no index"))?;
+                if index >= 128 {
+                    return Err(Failure::permanent("Too many tool calls"));
+                }
+                let call = self.calls.entry(index).or_insert_with(|| ToolCall {
+                    id: String::new(),
+                    kind: "function".into(),
+                    function: Function::default(),
+                });
+                if let Some(id) = part["id"].as_str() {
+                    merge_stream_identifier(&mut call.id, id);
+                }
+                if let Some(name) = part["function"]["name"].as_str() {
+                    merge_stream_identifier(&mut call.function.name, name);
+                }
+                if let Some(args) = part["function"]["arguments"].as_str() {
+                    call.function.arguments.push_str(args);
+                }
+            }
+            if let Some(latest) = self.calls.values().next_back() {
+                emit(Event::ToolProgress {
+                    name: latest.function.name.clone(),
+                    calls: self.calls.len(),
+                    bytes: self
+                        .calls
+                        .values()
+                        .map(|call| call.function.arguments.len())
+                        .sum(),
+                });
+            }
+        }
+        Ok(if self.finish.is_some() {
+            Progress::Finished
+        } else {
+            Progress::Streaming
+        })
+    }
+
+    fn finalize(mut self, emit: &mut dyn FnMut(Event)) -> std::result::Result<Reply, Failure> {
+        let pieces = self.display.finish();
+        self.show_pieces(pieces, emit);
+
+        let (content, reasoning) = split_content(&self.content, self.message.reasoning.take());
+        self.message.content = Some(content);
+        self.message.reasoning = reasoning;
+        let has_reasoning = self
+            .message
+            .reasoning
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        // Reported even when the reply is then rejected: the agent sizes the
+        // retry of a response cut off at the output limit from this prompt size.
+        let usage = (!self.usage.is_empty()).then_some(self.usage);
+        if let Some(u) = &usage {
+            emit(Event::Usage(u.clone()));
+        }
+        assemble(
+            self.message,
+            self.calls,
+            self.finish.as_deref(),
+            has_reasoning,
+            usage,
+        )
+    }
 }
 
 /// Decode a streamed completion.
 pub(super) async fn stream(
     response: reqwest::Response,
     emit: &mut dyn FnMut(Event),
-) -> std::result::Result<Message, Failure> {
-    let mut stream = response.bytes_stream();
-    let mut decoder = SseDecoder::default();
-    let mut message = Message::text(Role::Assistant, "");
-    let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
-    let mut finish = None;
-    let mut received = 0usize;
-    let mut thinking = false;
-    let mut preparing_tools = false;
-    let mut usage = None;
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| Failure::transient(e.without_url().to_string()))?;
-        received += bytes.len();
-        if received > RESPONSE_LIMIT {
-            return Err(Failure::permanent("Response exceeds 16 MiB"));
-        }
-        for event in decoder
-            .push(&bytes)
-            .map_err(|e| Failure::permanent(e.to_string()))?
-        {
-            if event == "[DONE]" {
-                if finish.is_none() {
-                    return Err(Failure::transient("Stream ended without a finish reason"));
-                }
-                return assemble(message, calls, finish.as_deref(), thinking);
-            }
-            let value: Value = serde_json::from_str(&event)
-                .map_err(|e| Failure::permanent(format!("Invalid SSE JSON: {e}")))?;
-            if value.get("error").is_some() {
-                return Err(Failure::transient("Endpoint returned an in-stream error"));
-            }
-            // Usually a final chunk with no choices; some servers repeat it.
-            if let Some(prompt_tokens) = prompt_tokens(&value)
-                && usage != Some(prompt_tokens)
-            {
-                usage = Some(prompt_tokens);
-                emit(Event::Usage { prompt_tokens });
-            }
-            let progress = &value["prompt_progress"];
-            if let (Some(processed), Some(total)) =
-                (progress["processed"].as_u64(), progress["total"].as_u64())
-                && total > 0
-            {
-                emit(Event::PromptProgress {
-                    processed: processed.min(total),
-                    total,
-                });
-            }
-            let choice = &value["choices"][0];
-            if let Some(reason) = choice["finish_reason"].as_str() {
-                finish = Some(reason.to_owned());
-            }
-            let delta = &choice["delta"];
-            if let Some(text) = reasoning_text(delta) {
-                if !thinking {
-                    thinking = true;
-                    emit(Event::Activity(Activity::Thinking));
-                }
-                message
-                    .reasoning
-                    .get_or_insert_with(String::new)
-                    .push_str(text);
-                emit(Event::Reasoning(text.to_owned()));
-            }
-            if let Some(content) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-                message.content.as_mut().unwrap().push_str(content);
-                emit(Event::Delta(content.into()));
-            }
-            if let Some(parts) = delta["tool_calls"].as_array() {
-                if !preparing_tools && !parts.is_empty() {
-                    preparing_tools = true;
-                    emit(Event::Activity(Activity::PreparingTools));
-                }
-                for part in parts {
-                    let index = part["index"]
-                        .as_u64()
-                        .ok_or_else(|| Failure::permanent("Tool delta has no index"))?;
-                    if index >= 128 {
-                        return Err(Failure::permanent("Too many tool calls"));
-                    }
-                    let call = calls.entry(index).or_insert_with(|| ToolCall {
-                        id: String::new(),
-                        kind: "function".into(),
-                        function: Function::default(),
-                    });
-                    if let Some(id) = part["id"].as_str() {
-                        call.id.push_str(id);
-                    }
-                    if let Some(name) = part["function"]["name"].as_str() {
-                        call.function.name.push_str(name);
-                    }
-                    if let Some(args) = part["function"]["arguments"].as_str() {
-                        call.function.arguments.push_str(args);
-                    }
-                }
-                if let Some(latest) = calls.values().next_back() {
-                    emit(Event::ToolProgress {
-                        name: latest.function.name.clone(),
-                        calls: calls.len(),
-                        bytes: calls
-                            .values()
-                            .map(|call| call.function.arguments.len())
-                            .sum(),
-                    });
-                }
-            }
-        }
-    }
-    // Some compatible servers use a finish_reason plus EOF instead of [DONE].
-    if finish.is_some() {
-        assemble(message, calls, finish.as_deref(), thinking)
+) -> std::result::Result<Reply, Failure> {
+    let mut acc = StreamAccumulator::new();
+    let progress = read_events(response, |event| acc.process_event(event, emit)).await?;
+    // Some compatible servers use a finish_reason plus EOF instead of [DONE],
+    // and a cut inside the trailing usage chunk loses only the usage.
+    if progress >= Progress::Finished {
+        acc.finalize(emit)
     } else {
         Err(Failure::transient(
             "Connection ended before the generation completed",
@@ -269,67 +614,463 @@ fn check_finish(reason: Option<&str>) -> Result<()> {
         None => bail!("Missing finish reason"),
     }
 }
+
 fn assemble(
     mut message: Message,
     calls: BTreeMap<u64, ToolCall>,
     reason: Option<&str>,
     thinking: bool,
-) -> std::result::Result<Message, Failure> {
+    usage: Option<Usage>,
+) -> std::result::Result<Reply, Failure> {
     check_finish(reason).map_err(Failure::finish)?;
-    message.tool_calls = calls.into_values().collect();
+    let mut tool_calls: Vec<ToolCall> = calls.into_values().collect();
+    normalize_tool_calls(&mut tool_calls);
+    message.tool_calls = tool_calls;
     validate(&message, thinking).map_err(Failure::validation)?;
-    Ok(message)
+    Ok(Reply { message, usage })
 }
-/// `usage.prompt_tokens`, which includes any cached prefix.
-fn prompt_tokens(value: &Value) -> Option<u64> {
-    value["usage"]["prompt_tokens"]
-        .as_u64()
-        .filter(|&tokens| tokens > 0)
-}
+
+/// Preserve all non-empty reasoning deltas, including whitespace (`" "`, `"\n"`).
 fn reasoning_text(value: &Value) -> Option<&str> {
     ["reasoning_content", "reasoning"]
         .iter()
-        .find_map(|key| value[*key].as_str().filter(|s| !s.trim().is_empty()))
+        .find_map(|key| value[*key].as_str().filter(|s| !s.is_empty()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn options() -> Options {
-        Options {
-            max_output_tokens: 64,
+    #[test]
+    fn encode_asks_for_usage_only_on_streams_unless_the_profile_declines() {
+        let mut profile = Profile {
+            stream: true,
+            ..Default::default()
+        };
+        let runtime = SessionRuntimeConfig::from(&profile);
+        let options = Options {
+            max_output_tokens: 1024,
             json_mode: false,
             suppress_thinking: false,
             llama_cpp: false,
+        };
+        let req = encode(&runtime, &[Message::text(Role::User, "hi")], &[], &options).unwrap();
+        assert_eq!(req.body["stream_options"], json!({"include_usage": true}));
+
+        profile.stream = false;
+        let runtime_non_stream = SessionRuntimeConfig::from(&profile);
+        let req_non_stream = encode(
+            &runtime_non_stream,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(req_non_stream.body.get("stream_options").is_none());
+
+        profile.stream = true;
+        profile.stream_usage = false;
+        let runtime_declined = SessionRuntimeConfig::from(&profile);
+        let req_declined = encode(
+            &runtime_declined,
+            &[Message::text(Role::User, "hi")],
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert_eq!(req_declined.body["stream"], true);
+        assert!(req_declined.body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn tool_choice_none_keeps_the_definitions_and_declines_their_use() {
+        let tools = vec![
+            json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}}),
+        ];
+        let options = Options {
+            max_output_tokens: 1024,
+            json_mode: false,
+            suppress_thinking: false,
+            llama_cpp: false,
+        };
+        let messages = [Message::text(Role::User, "hi")];
+        let mut runtime = SessionRuntimeConfig::from(&Profile::default());
+        let auto = encode(&runtime, &messages, &tools, &options).unwrap().body;
+        assert!(auto.get("tool_choice").is_none());
+        runtime.tool_choice = ToolChoice::None;
+        let none = encode(&runtime, &messages, &tools, &options).unwrap().body;
+        assert_eq!(none["tool_choice"], "none");
+        assert_eq!(none["tools"], auto["tools"], "the cached prefix is kept");
+        // A choice among no tools is a request error on strict servers.
+        let bare = encode(&runtime, &messages, &[], &options).unwrap().body;
+        assert!(bare.get("tool_choice").is_none() && bare.get("tools").is_none());
+    }
+
+    #[test]
+    fn preserves_reasoning_whitespace_and_parses_usage_and_timings() {
+        let mut acc = StreamAccumulator::new();
+        let mut reasoning_events = Vec::new();
+        let mut usage_events = Vec::new();
+        let mut emit = |event: Event| match event {
+            Event::Reasoning(r) => reasoning_events.push(r),
+            Event::Usage(u) => usage_events.push(u),
+            _ => {}
+        };
+        for chunk in [
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"hello"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":" "},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"world"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"\n"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"line2"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"final answer"},"finish_reason":"stop"}]}),
+            json!({
+                "choices":[],
+                "usage":{"prompt_tokens":1200,"completion_tokens":45,"prompt_tokens_details":{"cached_tokens":900}},
+                "timings":{"cache_n":900,"prompt_n":300,"predicted_n":45,"prompt_per_second":1500.5,"predicted_per_second":42.25}
+            }),
+        ] {
+            assert_ne!(
+                acc.process_event(&chunk.to_string(), &mut emit).unwrap(),
+                Progress::Terminal
+            );
+        }
+        let reply = acc.finalize(&mut emit).unwrap();
+        assert_eq!(
+            reply.message.reasoning.as_deref(),
+            Some("hello world\nline2")
+        );
+        assert_eq!(reasoning_events.join(""), "hello world\nline2");
+        assert_eq!(reply.message.content.as_deref(), Some("final answer"));
+        let usage = reply.usage.expect("usage parsed");
+        assert_eq!(usage.prompt_tokens, Some(1200));
+        assert_eq!(usage.completion_tokens, Some(45));
+        assert_eq!(usage.cached_tokens, Some(900));
+        let timings = usage.timings.as_ref().expect("timings parsed");
+        assert_eq!(timings.cache_n, Some(900));
+        assert_eq!(timings.prompt_n, Some(300));
+        assert_eq!(timings.predicted_n, Some(45));
+        assert_eq!(timings.prompt_per_second, Some(1500.5));
+        assert_eq!(timings.predicted_per_second, Some(42.25));
+        assert_eq!(usage_events.len(), 1);
+    }
+
+    #[test]
+    fn extracts_inline_think_tags_across_split_stream_chunks_and_buffered() {
+        let mut acc = StreamAccumulator::new();
+        let mut deltas = Vec::new();
+        let mut reasoning = Vec::new();
+        let mut emit = |event: Event| match event {
+            Event::Delta(d) => deltas.push(d),
+            Event::Reasoning(r) => reasoning.push(r),
+            _ => {}
+        };
+        for part in [
+            "<thi",
+            "nk>step 1\n",
+            "step 2</th",
+            "ink>\n\nVisible ",
+            "answer.",
+        ] {
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"content":part},"finish_reason":null}]});
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        acc.process_event(&fin.to_string(), &mut emit).unwrap();
+        let reply = acc.finalize(&mut emit).unwrap();
+        assert_eq!(reply.message.reasoning.as_deref(), Some("step 1\nstep 2"));
+        assert_eq!(reply.message.content.as_deref(), Some("Visible answer."));
+        assert_eq!(reasoning.join(""), "step 1\nstep 2");
+        assert_eq!(deltas.join(""), "Visible answer.");
+
+        // Non-streaming parse also extracts <think>...</think> and normalizes empty tool args.
+        let buffered = json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "<think>checking files</think>\n",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": ""}
+                    }]
+                }
+            }]
+        });
+        let parsed = parse(&buffered, &mut |_| {}).unwrap();
+        assert_eq!(parsed.message.reasoning.as_deref(), Some("checking files"));
+        assert_eq!(parsed.message.tool_calls[0].function.arguments, "{}");
+    }
+
+    #[test]
+    fn deduplicates_repeated_tool_id_and_name_and_normalizes_empty_args() {
+        let mut acc = StreamAccumulator::new();
+        let mut emit = |_| {};
+        for chunk in [
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"list_files","arguments":""}}]},"finish_reason":null}]}),
+            // Server resends full id and name on subsequent delta.
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"list_files","arguments":""}}]},"finish_reason":"tool_calls"}]}),
+        ] {
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let reply = acc.finalize(&mut emit).unwrap();
+        assert_eq!(reply.message.tool_calls.len(), 1);
+        assert_eq!(reply.message.tool_calls[0].id, "call_abc");
+        assert_eq!(reply.message.tool_calls[0].function.name, "list_files");
+        assert_eq!(reply.message.tool_calls[0].function.arguments, "{}");
+    }
+
+    #[test]
+    fn merge_stream_identifier_reads_resends_cumulative_values_and_fragments_correctly() {
+        for (chunks, expected) in [
+            (vec!["edit", "_fil", "e"], "edit_file"),
+            (vec!["read", "_", "r", "ange"], "read_range"),
+            (vec!["list", "_fi", "l", "es"], "list_files"),
+            (vec!["call_1", "call_1"], "call_1"),
+            (vec!["list_files", "list_files"], "list_files"),
+            (vec!["list", "list_files"], "list_files"),
+            (vec!["e", "edit"], "edit"),
+            // A resend of the whole value after fragments.
+            (vec!["edit", "_file", "edit_file"], "edit_file"),
+            (vec!["te", "test_x"], "test_x"),
+            (vec!["a", "a"], "a"),
+        ] {
+            let mut merged = String::new();
+            for chunk in &chunks {
+                merge_stream_identifier(&mut merged, chunk);
+            }
+            assert_eq!(merged, expected, "chunks={chunks:?}");
+        }
+
+        // End-to-end streaming tool call assembly with single-char prefix-matching suffix tokens.
+        let mut acc = StreamAccumulator::new();
+        let mut emit = |_| {};
+        for (idx, (id_part, name_part, args_part, finish)) in [
+            ("call_", "edit", "{\"path\":", None),
+            ("1", "_fil", "\"a.rs\",", None),
+            ("", "e", "\"old\":\"a\",\"new\":\"b\"}", Some("tool_calls")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut fn_obj = serde_json::Map::new();
+            if !name_part.is_empty() {
+                fn_obj.insert("name".into(), json!(name_part));
+            }
+            fn_obj.insert("arguments".into(), json!(args_part));
+            let mut tc = serde_json::Map::new();
+            tc.insert("index".into(), json!(0));
+            if !id_part.is_empty() {
+                tc.insert("id".into(), json!(id_part));
+            }
+            if idx == 0 {
+                tc.insert("type".into(), json!("function"));
+            }
+            tc.insert("function".into(), Value::Object(fn_obj));
+            let chunk = json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [Value::Object(tc)]},
+                    "finish_reason": finish
+                }]
+            });
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let reply = acc.finalize(&mut emit).unwrap();
+        assert_eq!(reply.message.tool_calls.len(), 1);
+        assert_eq!(reply.message.tool_calls[0].id, "call_1");
+        assert_eq!(reply.message.tool_calls[0].function.name, "edit_file");
+    }
+
+    #[test]
+    fn single_chunk_think_tag_trims_leading_newlines_before_answer() {
+        for (chunks, expected_think, expected_answer) in [
+            (vec!["<think>plan</think>\nanswer"], "plan", "answer"),
+            (vec!["<think>plan</think>\n\nanswer"], "plan", "answer"),
+            (vec!["<think>plan</think>", "\n\nanswer"], "plan", "answer"),
+        ] {
+            let mut acc = StreamAccumulator::new();
+            let mut deltas = Vec::new();
+            let mut reasoning = Vec::new();
+            let mut emit = |event: Event| match event {
+                Event::Delta(d) => deltas.push(d),
+                Event::Reasoning(r) => reasoning.push(r),
+                _ => {}
+            };
+            for part in &chunks {
+                let chunk = json!({
+                    "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": null}]
+                });
+                acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+            }
+            let fin = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+            acc.process_event(&fin.to_string(), &mut emit).unwrap();
+            let reply = acc.finalize(&mut emit).unwrap();
+            assert_eq!(
+                reply.message.reasoning.as_deref(),
+                Some(expected_think),
+                "chunks={chunks:?}"
+            );
+            assert_eq!(
+                reply.message.content.as_deref(),
+                Some(expected_answer),
+                "chunks={chunks:?}"
+            );
+            assert_eq!(reasoning.join(""), expected_think, "chunks={chunks:?}");
+            assert_eq!(deltas.join(""), expected_answer, "chunks={chunks:?}");
+        }
+    }
+
+    /// (content, reasoning) of a stream of `content` deltas, after an optional
+    /// structured reasoning delta.
+    fn streamed(chunks: &[&str], reasoning_field: Option<&str>) -> (String, String) {
+        let mut acc = StreamAccumulator::new();
+        let mut emit = |_| {};
+        let mut deltas = vec![];
+        if let Some(r) = reasoning_field {
+            deltas.push(json!({"reasoning_content": r}));
+        }
+        deltas.extend(chunks.iter().map(|c| json!({"content": c})));
+        for delta in deltas {
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        acc.process_event(&fin.to_string(), &mut emit).unwrap();
+        let reply = acc.finalize(&mut emit).unwrap();
+        (
+            reply.message.content.unwrap_or_default(),
+            reply.message.reasoning.unwrap_or_default(),
+        )
+    }
+
+    fn buffered(content: &str, reasoning_field: Option<&str>) -> (String, String) {
+        let mut message = json!({"role": "assistant", "content": content});
+        if let Some(r) = reasoning_field {
+            message["reasoning_content"] = json!(r);
+        }
+        let value = json!({"choices":[{"finish_reason":"stop","message":message}]});
+        let reply = parse(&value, &mut |_| {}).unwrap();
+        (
+            reply.message.content.unwrap_or_default(),
+            reply.message.reasoning.unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn think_tags_are_honored_only_where_they_can_mean_reasoning() {
+        // (chunks, structured reasoning, expected content, expected reasoning)
+        let cases: [(&[&str], Option<&str>, &str, &str); 9] = [
+            // A literal tag in the middle of an answer stays visible.
+            (
+                &["Wrap it in ", "<think>", "x</think> tags."],
+                None,
+                "Wrap it in <think>x</think> tags.",
+                "",
+            ),
+            // Whitespace before the opening tag is not content.
+            (
+                &["\n <thi", "nk>plan</think>\nanswer"],
+                None,
+                "answer",
+                "plan",
+            ),
+            // Real content keeps its own leading newlines.
+            (&["\n\nanswer"], None, "\n\nanswer", ""),
+            // The template opened the thinking: only `</think>` appears.
+            (&["plan</think>\n\nanswer"], None, "answer", "plan"),
+            (&["  plan</think>answer"], None, "answer", "  plan"),
+            // ... also when the reasoning arrives in several chunks.
+            (&["plan", " more", "</th", "ink>x"], None, "x", "plan more"),
+            // An inline block with the tags themselves split across chunks.
+            (
+                &["<thi", "nk>step", "</th", "ink>done"],
+                None,
+                "done",
+                "step",
+            ),
+            (
+                &["<think>plan</think>done ", "</think> <think>x</think>"],
+                None,
+                "done </think> <think>x</think>",
+                "plan",
+            ),
+            // A structured reasoning field means inline tags are plain text.
+            (
+                &["<think>x</think>y"],
+                Some("because"),
+                "<think>x</think>y",
+                "because",
+            ),
+        ];
+        for (chunks, field, content, reasoning) in cases {
+            let expected = (content.to_owned(), reasoning.to_owned());
+            assert_eq!(streamed(chunks, field), expected, "stream {chunks:?}");
+            assert_eq!(
+                buffered(&chunks.concat(), field),
+                expected,
+                "buffered {chunks:?}"
+            );
         }
     }
 
     #[test]
-    fn only_streamed_requests_ask_for_usage() {
-        let messages = [Message::text(Role::User, "hi")];
-        let streamed = encode(&Profile::default(), &messages, &[], &options()).unwrap();
-        assert_eq!(streamed.body["stream_options"]["include_usage"], true);
-        let buffered = Profile {
-            stream: false,
-            ..Profile::default()
+    fn template_opened_thinking_may_be_displayed_as_text_but_is_persisted_split() {
+        let mut acc = StreamAccumulator::new();
+        let mut shown = vec![];
+        let mut emit = |event: Event| {
+            if let Event::Delta(text) = event {
+                shown.push(text);
+            }
         };
-        let buffered = encode(&buffered, &messages, &[], &options()).unwrap();
-        assert!(buffered.body.get("stream_options").is_none());
+        for delta in ["plan", "</think>answer"] {
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":delta}}]});
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        let fin = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        acc.process_event(&fin.to_string(), &mut emit).unwrap();
+        let reply = acc.finalize(&mut emit).unwrap();
+        // "plan" was already on screen when `</think>` arrived, and a stream
+        // cannot take it back.
+        assert_eq!(shown.concat(), "plan</think>answer");
+        // The message that is persisted and replayed is split as buffered.
+        assert_eq!(reply.message.content.as_deref(), Some("answer"));
+        assert_eq!(reply.message.reasoning.as_deref(), Some("plan"));
+        assert_eq!(
+            buffered("plan</think>answer", None),
+            ("answer".into(), "plan".into())
+        );
     }
 
     #[test]
-    fn buffered_usage_is_reported_even_when_the_reply_is_cut_off() {
+    fn usage_is_reported_even_when_the_reply_is_cut_off() {
         let value = json!({"choices":[{"message":{"role":"assistant","content":"x"},
             "finish_reason":"length"}],"usage":{"prompt_tokens":51234,"completion_tokens":64}});
         let mut usage = vec![];
         let result = parse(&value, &mut |event| {
-            if let Event::Usage { prompt_tokens } = event {
-                usage.push(prompt_tokens);
+            if let Event::Usage(u) = event {
+                usage.push(u.effective_prompt_tokens());
             }
         });
         assert!(result.unwrap_err().output_limit);
-        assert_eq!(usage, [51_234]);
-        assert_eq!(prompt_tokens(&json!({"usage":{"prompt_tokens":0}})), None);
+        assert_eq!(usage, [Some(51_234)]);
+
+        let mut acc = StreamAccumulator::new();
+        let mut usage = vec![];
+        let mut emit = |event: Event| {
+            if let Event::Usage(u) = event {
+                usage.push(u.effective_prompt_tokens());
+            }
+        };
+        for chunk in [
+            json!({"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"length"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":51234}}),
+            json!({"choices":[],"usage":{"prompt_tokens":51234}}),
+        ] {
+            acc.process_event(&chunk.to_string(), &mut emit).unwrap();
+        }
+        assert!(acc.finalize(&mut emit).unwrap_err().output_limit);
+        assert_eq!(usage, [Some(51_234)]);
     }
 }

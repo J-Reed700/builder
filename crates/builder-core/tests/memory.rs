@@ -23,6 +23,9 @@ fn fixture() -> (tempfile::TempDir, Store, String, Memory) {
         origin_session: session.clone(),
         origin_seq: seq,
         created_at: String::new(),
+        pinned: false,
+        confidence: None,
+        last_verified_at: None,
     };
     (home, store, session, memory)
 }
@@ -224,4 +227,100 @@ fn latest_user_survives_long_tool_runs_without_reloading_all_history() {
             .as_deref(),
         Some("Investigate rates")
     );
+}
+
+fn request(calls: &[(&str, &str)]) -> Message {
+    let mut message = Message::text(Role::Assistant, "");
+    for (id, name) in calls {
+        message.tool_calls.push(builder_core::protocol::ToolCall {
+            id: (*id).into(),
+            kind: "function".into(),
+            function: builder_core::protocol::Function {
+                name: (*name).into(),
+                arguments: "{}".into(),
+            },
+        });
+    }
+    message
+}
+
+#[test]
+fn tool_exchange_queries_filter_by_tool_cursor_call_and_limit() {
+    let (_home, mut store, session, _) = fixture();
+    store
+        .append(&session, &request(&[("r1", "read_file"), ("s1", "shell")]))
+        .unwrap();
+    for call in ["r1", "s1"] {
+        assert!(store.claim_tool(&session, call).unwrap());
+        store.complete_tool(&session, call, "out").unwrap();
+    }
+    let first_shell_seq = store.memory_latest_seq(&session).unwrap();
+    store
+        .append(&session, &request(&[("s2", "shell")]))
+        .unwrap();
+    assert!(store.claim_tool(&session, "s2").unwrap());
+    store.complete_tool(&session, "s2", "out").unwrap();
+    // Requested and claimed, but never finished: not an exchange yet.
+    store
+        .append(&session, &request(&[("s3", "shell")]))
+        .unwrap();
+    assert!(store.claim_tool(&session, "s3").unwrap());
+
+    let ids = |runs: Vec<(i64, Message, builder_core::protocol::ToolCall)>| {
+        runs.into_iter()
+            .map(|(_, _, call)| call.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(store.memory_shell_runs(&session, 0, None, 10).unwrap()),
+        ["s1", "s2"],
+        "oldest first"
+    );
+    assert_eq!(
+        ids(store.memory_source_reads(&session, 0, None, 10).unwrap()),
+        ["r1"]
+    );
+    assert_eq!(
+        ids(store
+            .memory_shell_runs(&session, first_shell_seq, None, 10)
+            .unwrap()),
+        ["s2"],
+        "only results after the cursor"
+    );
+    assert_eq!(
+        ids(store
+            .memory_shell_runs(&session, 0, Some("s2"), 10)
+            .unwrap()),
+        ["s2"]
+    );
+    assert_eq!(
+        ids(store.memory_shell_runs(&session, 0, None, 1).unwrap()),
+        ["s2"],
+        "the newest rows win the limit"
+    );
+
+    // Rewinding archives the exchanges.
+    store.rewind(&session).unwrap();
+    assert!(
+        store
+            .memory_shell_runs(&session, 0, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn tool_exchange_queries_never_return_more_than_the_row_ceiling() {
+    let (_home, mut store, session, _) = fixture();
+    for n in 0..70 {
+        let id = format!("s{n}");
+        store
+            .append(&session, &request(&[(id.as_str(), "shell")]))
+            .unwrap();
+        assert!(store.claim_tool(&session, &id).unwrap());
+        store.complete_tool(&session, &id, "out").unwrap();
+    }
+    let runs = store.memory_shell_runs(&session, 0, None, 1000).unwrap();
+    assert_eq!(runs.len(), 64);
+    assert_eq!(runs.last().unwrap().2.id, "s69");
 }

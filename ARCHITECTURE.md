@@ -26,35 +26,48 @@ The workspace follows an inward dependency rule: adapters and orchestration may 
 builder (application + adapters)
 ├── main.rs                 composition root only
 ├── commands/               one-shot CLI command handlers
-├── interactive/            session loop, compaction, maintenance, driver
-├── agent/                  public contract, rounds, request context, tools, compaction, delegation
-├── memory/                 evidence validation, retrieval, extraction, memory tool policy
+├── cli.rs                  command-line grammar and global flags
+├── interactive/            session loop, session commands (/profile, /plan, /escalate, /undo, /rewind, /status),
+│                           permission policy, compaction worker, maintenance, runtime overrides, driver
+├── agent/                  public contract, rounds, request context, tools, compaction, delegation,
+│                           macro-phase routing, turn file undo, worktree subagents, calibration
+├── memory/                 evidence validation, retrieval, extraction, consolidation, idle guard, memory tool policy
 ├── embedding.rs            shared embedding backend, fingerprints, deadlines, query cache
 ├── research/               evidence freshness, workflow projections, operation policy
 ├── code_index/             query policy, index maintenance, filesystem watcher
+├── scheduler/              durable local daemon, slash/CLI commands, OS service templates
 ├── remote/                 host API, authentication, catalog, run execution
-│   └── connection/         outbound gateway connection and private credential storage
-├── presentation.rs         plain activity descriptions shared by adapters
+│   └── connection/         resilient outbound gateway connection and private credential storage
+├── instructions.rs         InstructionLoader: AGENTS.md / CLAUDE.md hierarchy and .builder/rules
+├── mcp_bridge.rs           MCP server and skill runtime that supplies agent extensions
+├── completion.rs, doctor.rs, retrieval_eval.rs
+│                           completion assessment, endpoint conformance probes, retrieval evaluation harness
+├── presentation.rs         plain activity, model/gate, and session formatters shared by adapters
+├── input/                  editable buffer, layout, screen, pure interactive model picker
 └── ui/                     terminal prompts, help, renderer, panels, streams, theme
 
 builder-core                durable domain types and SQLite repositories
 ├── protocol.rs, execution.rs, memory.rs, code_index.rs, research.rs, schedule.rs, todo.rs
 │                           domain values and pure interpretation; no SQL
-├── config/                 configuration parsing, validation, import, and persistence
+├── config/                 configuration parsing, validation, import, persistence, typed ProfilePatch/ProfileOverrides
 └── store/                  private SQLite connections, migrations, and repositories
     ├── database.rs         journal/index connection lifecycle and index locks
     ├── migrations.rs       transactional journal schema upgrades
-    ├── sessions.rs         session creation, lookup, and session locks
+    ├── sessions.rs         session creation, lookup, session locks, persisted session_overrides
     ├── messages.rs         active/original history and checkpoints
     ├── execution.rs        attempts and atomic tool claims/results
     ├── recovery.rs         cancellation, rewind, and composer recovery
     └── ...                 memory, research, indexes, pages, schedules, todos, subagents
-builder-provider            chat/embedding transport (Endpoint) and wire protocols (OpenAI-compatible, Anthropic)
+builder-provider            chat/embedding transport (Endpoint), llama-gate client (gate.rs),
+                            model catalog merging (models.rs), wire protocols (OpenAI-compatible, Anthropic)
 builder-embedding           optional local embedding model runtime
-builder-tools               typed actions, schemas, display metadata, safe execution
+builder-tools               typed actions, schemas, display metadata, safe execution,
+                            secret redaction (redact.rs), optional Linux bwrap sandbox (sandbox.rs),
+                            Pre/PostToolUse hooks (hooks.rs), persistent LSP pool (semantic.rs),
+                            apply_patch, spill-to-disk, and background shell daemons
 builder-remote-protocol     transport-neutral relay messages
 builder-gateway             router facade, pairing, host connection, request proxy,
-                            security policy, credential persistence
+                            trusted-proxy security policy, credential persistence
 ```
 
 Directory modules expose narrow facades and keep implementation modules private. For example, `code_index` re-exports query and maintenance operations without exposing ranking internals; `builder-tools` re-exports typed actions while keeping schema/display assembly internal; and the remote and gateway adapters keep authentication and credential persistence out of request orchestration.
@@ -74,8 +87,10 @@ depending on the memory runtime. Memory schemas live with other schemas in
 
 Agent context assembly lives in `agent/request.rs`, separate from the round loop.
 Compaction, instruction memory, and child-agent execution live beneath the agent
-that owns them. The earlier `subagent` and `remote_connect` public module paths
-remain compatibility re-exports.
+that owns them. `remote_connect` remains a compatibility re-export of
+`remote::connection`; the earlier `subagent` path is gone (use `agent::subagent`).
+Agents started by `builder remote` and by the scheduler have no extensions
+(`extensions: None`): they start no MCP servers and load no skills.
 
 The organization applies SOLID principles pragmatically:
 
@@ -87,7 +102,7 @@ The organization applies SOLID principles pragmatically:
 Avoid cross-layer convenience imports that reverse this direction. New CLI commands belong in `commands/`; interactive lifecycle work belongs in `interactive/`; provider-specific serialization stays in `builder-provider`; durable facts and migrations stay in `builder-core`; and filesystem/process behavior stays in `builder-tools`.
 
 `tests/architecture.rs` checks internal crate dependency edges, domain/SQL
-separation, runtime/adapter separation, remote/terminal separation, and the
+separation, runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
 code-index/embedding boundary. It parses Rust paths and imports, including
 grouped and renamed imports; it is a regression guard, not a proof about macro
 expansion or every possible re-export. All packages inherit their version,
@@ -145,23 +160,25 @@ SQLite WAL and full synchronization protect committed writes within the guarante
 | Failure | Behavior |
 | --- | --- |
 | Disconnect before completion | Discard partial assembly; retry identical committed input |
-| HTTP 408, 429, 500, 502, 503, 504 | Bounded exponential backoff with jitter / numeric Retry-After |
-| HTTP 400, 401, 403, other nonretryable status | Stop immediately; keep pending turn |
-| Invalid SSE or invalid tool arguments | Stop without dispatching the response |
-| Successful finish with empty or reasoning-only output | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
-| `length` or unsupported finish reason | Stop; do not commit incomplete output |
-| Normal finish reason then EOF | Accept for compatible servers that omit `[DONE]` |
+| HTTP 408, 429, 500, 502, 503, 504, 529 | Bounded exponential backoff with jitter / delta-seconds or HTTP-date `Retry-After` |
+| HTTP 400, 401, 403, other nonretryable status | Stop immediately; keep pending turn (preserving sanitized JSON error details) |
+| Invalid SSE framing | Stop without dispatching the response |
+| Malformed tool-call JSON (`MalformedToolCall`) | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
+| Successful finish with empty, whitespace-only, or reasoning-only output (`MissingResponse`) | Discard attempt output; retry identical committed input within configured `max_attempts`; pause on exhaustion |
+| `length` (`OutputLimit`) finish reason | Discard provisional output; retry up to once per round with doubled output allowance (bounded by 65,536 and available context) |
+| Other unsupported finish reason | Stop; do not commit incomplete output |
+| Normal finish reason then EOF | Accept for compatible servers that omit `[DONE]` (flushing final SSE frames lacking trailing blank lines) |
 | Exhausted retry budget | Return actionable error; session remains resumable |
 | Tool error or denial | Commit an error/denial tool result for the model |
 | Crash after tool side effects, before result | Mark uncertain; halt recovery for inspection |
-| Context threshold reached | Summarize older context into an atomic checkpoint; keep original rows |
+| Context threshold reached | Run deterministic micro-compaction first; if still over budget, summarize older context into an atomic checkpoint while keeping original rows |
 | Uncompactable context | Keep original history and stop with an actionable error |
 
 This is not exactly-once execution. No local journal can atomically commit an arbitrary external command's side effects with a SQLite transaction. The guarantee is **no automatic replay of an ambiguous existing call**. A model could propose a semantically equivalent new call; uncertainty halts recovery before the next generation, and the user must inspect before continuing.
 
 ## Ownership and cancellation
 
-The interactive input adapter is split into `input/buffer.rs` (editable atoms and shared paste blocks), `input/layout.rs` (cell-width-aware layout), `input/screen.rs` (RAII terminal ownership and bounded painting), and `input/mod.rs` (events, commands, and history). These modules have no dependency on HTTP or SQLite. The rendering adapter keeps theme and streaming escape filtering separate. The application coalesces model output on a 16 ms timer; persistence still commits complete messages at the same durability boundaries.
+The interactive input adapter is split into `input/buffer.rs` (editable atoms and shared paste blocks), `input/layout.rs` (cell-width-aware layout), `input/screen.rs` (RAII terminal ownership and bounded painting), `input/model.rs` (pure interactive model picker view model), and `input/mod.rs` (events, commands, and history). These modules have no dependency on `builder-provider`, HTTP, or SQLite (enforced by `tests/architecture.rs`). The rendering adapter keeps theme and streaming escape filtering separate. The application coalesces model output on a 16 ms timer; persistence still commits complete messages at the same durability boundaries.
 
 The application owns the store, session lock, provider, and workspace. Manual interactive compaction uses a short-lived worker connection so the composer can accept one queued message while the checkpoint is being built; the message is committed only after the worker finishes. A generation owns its parser and partial response; dropping its future drops its HTTP stream. The CLI selects between an agent future and Ctrl-C. RAII releases the session lock and progress indicators.
 
@@ -174,14 +191,15 @@ Tools bound file sizes and returned output. A shell command has no deadline unle
 
 ## Protocol and configuration
 
-`Endpoint` is the single transport for every profile: it owns the HTTP client, resolved credential headers, capability probes, the retry loop, and failure classification (`failure.rs`). The wire format is a closed `Protocol` enum chosen by the profile's `api` field. Each protocol module owns exactly three things for its API: turning a credential into headers, encoding the conversation into a request body, and decoding a streamed or buffered response into a `Message`. Every protocol's output passes the same `reply::validate` before it can enter the conversation or dispatch a tool, so retry, cancellation, output-limit, and tool-call guarantees are identical across APIs.
+`Endpoint` is the single transport for every profile: it separates immutable `TransportConfig` (HTTP client, resolved credential headers, base URL, wire protocol, and client timeouts) from request-scoped `SessionRuntimeConfig` (active model, streaming/tools flags, token budgets, retry count, reasoning history mode, completion sampling options, and `extra_body`). Passing `SessionRuntimeConfig` into `Provider::complete_with_runtime` and syncing via `Provider::sync_runtime` / `Endpoint::reconfigure_in_place` gives `Agent` and `Endpoint` a single source of truth without rebuilding `reqwest::Client` on `/model`, `/set`, or `/settings`. The wire format is a closed `Protocol` enum chosen by the profile's `api` field. Each protocol module owns exactly three things for its API: turning a credential into headers, encoding the conversation into a request body, and decoding a streamed or buffered response into a `Reply` (`Message` plus optional server-reported `Usage` / `timings`). Every protocol's output passes the same `reply::validate` before it can enter the conversation or dispatch a tool, so retry, cancellation, output-limit, and tool-call guarantees are identical across APIs.
 
-- `protocol/openai.rs`: OpenAI-compatible Chat Completions (llama.cpp, Ollama, vLLM, gateways), bearer API keys, llama.cpp `/props` and `/embeddings` extensions.
-- `protocol/anthropic.rs`: Anthropic Messages. API keys go in `x-api-key`. Claude Pro/Max OAuth tokens (`sk-ant-oat…`) go in `Authorization: Bearer` with the OAuth beta and Claude Code identity the subscription endpoint requires. The leading system messages become the top-level `system` field; later system messages travel as tagged user content. Tool results merge into the following user turn. The system prompt and tool definitions are marked for prompt caching.
+- `protocol/openai.rs`: OpenAI-compatible Chat Completions (llama.cpp, Ollama, vLLM, Strata, gateways), bearer API keys, llama.cpp `/props` and `/embeddings` extensions, `stream_options.include_usage`, and `usage`/`timings` (`cache_n`, prompt/predicted token rates) extraction. Preserves whitespace chunks in `reasoning_content`, extracts inline `<think>...</think>` blocks in both streaming and buffered responses, deduplicates repeated streamed tool `id`/`function.name` chunks, and normalizes empty tool `arguments` (`""` → `"{}"`).
+- `protocol/anthropic.rs`: Anthropic Messages. API keys go in `x-api-key`. Claude Pro/Max OAuth tokens (`sk-ant-oat…`) go in `Authorization: Bearer` with the OAuth beta and Claude Code identity the subscription endpoint requires. The leading system messages become the top-level `system` field; later system messages travel as tagged user content. Tool results merge into the following user turn. The system prompt, tool definitions, and a rolling history breakpoint on the latest stable conversation block are marked with `cache_control: {"type": "ephemeral"}` for prompt caching.
+- `gate.rs` (`builder-provider::gate`) & dynamic model switching: encapsulates `llama-gate` integration (`GET /gate/status` into `GateStatus`, `POST /gate/switch` with bounded retry on `429`/`502`/`503`/`504` honoring delta-seconds and HTTP-date `Retry-After`, and typed `GateSwitchError`). Server capability discovery uses a model-keyed, invalidatable `RwLock` props cache (never `OnceCell`): when `profile.model != gate.active_model` or a probe hits a transient timeout/503, `discover_props` returns `None` without poisoning the cache and re-probes once a lazy switch completes. Session-local runtime overrides (`--model`, `--base-url`, `--set`, `--pick-model`, `/model`, `/set`) are stored in strongly-typed `ProfilePatch` / `ProfileOverrides` (validated via `Profile::validate`), persisted per session in SQLite schema v16 `session_overrides`, restored on `builder resume`, and supported in `builder remote`.
 
-The OpenAI-compatible protocol accepts Chat Completions with text content and function calls. It handles LF/CRLF SSE framing, comments, multi-line event data, arbitrary network byte boundaries, interleaved tool-call indices, and streamed function arguments. It requires an explicit successful finish reason, rejects empty/invalid responses, and bounds assembly memory.
+The OpenAI-compatible protocol accepts Chat Completions with text content and function calls. It handles LF/CRLF SSE framing, comments, multi-line event data, arbitrary network byte boundaries, interleaved tool-call indices, streamed function arguments, and final SSE frames arriving at EOF without trailing blank lines. It requires an explicit successful finish reason, rejects empty/invalid responses, and bounds assembly memory.
 
-Configuration uses named profiles and environment-variable references for keys. Unknown TOML fields fail loudly. HTTP redirects are disabled so credentials cannot follow a provider redirect. HTTP error bodies are excluded from persisted transport errors because proxies can echo secrets. This is not general transcript secret redaction: files and tool output may contain sensitive data and are persisted locally and sent to the selected endpoint.
+Configuration uses named profiles and environment-variable references for keys. Unknown TOML fields fail loudly. HTTP redirects are disabled so credentials cannot follow a provider redirect. HTTP error bodies are scrubbed before surfacing sanitized JSON error details so proxies cannot leak credentials into transcripts. Child shell and LSP subprocesses run with a scrubbed environment allowlist (clearing host API keys, tokens, and secrets); `Workspace::resolve` blocks unapproved `Risk::Read` access to sensitive secret files (`.env`, private keys, credentials); and `builder-tools::redact` mechanically redacts common credential patterns from tool outputs before returning them to the model or journal. Optional Linux `bwrap` sandboxing (`builder-tools::sandbox`, enabled by a strictly parsed `BUILDER_SANDBOX`) isolates shell execution with a read-only root, writable workspace, private `/tmp`, private PID/IPC/UTS namespaces, dropped capabilities and optional network unsharing. Mounts are ordered so credential hiding comes last: credential directories (tmpfs) and files (`/dev/null`) under `$HOME`, plus the resolved Builder config directory, stay hidden even when the workspace is `$HOME` or contains it, and a workspace inside a hidden path is refused. The workspace's `.builder`, `.git/hooks`, `.git/config` and every submodule's `hooks` and `config` are read-only. A requested sandbox that cannot run, or a `BUILDER_SANDBOX` value that is not understood, refuses the command instead of running it unsandboxed. Builder's user config directory is resolved once by `config::location::directory` and passed to `Workspace::open`, which hands it to user hooks, the file-tool policy and the sandbox.
 
 ## Extension rules
 
@@ -210,34 +228,43 @@ The provider resolves credentials once per process and builds one sensitive HTTP
 
 Ctrl+C drops the active future and marks running attempt audit rows interrupted without altering the retry context. Interactive resume opens the composer instead of automatically driving unfinished work. `/retry` explicitly continues; a new instruction transactionally closes pending calls, records cancellation, and appends the new user message. Completed tool results remain intact. Calls without claims receive cancelled results; calls with claims but no results receive uncertain results. Discovering uncertainty returns an error after saving the follow-up, so the UI stops before generation and asks for inspection and explicit `/retry`. `/cancel` closes the pending turn without a new user message or provider request.
 
-`/rewind` transactionally archives the last active user turn using `messages.active=0` and stores the original prompt in `composer_drafts`. No transcript rows or tool claims are deleted. Active context excludes archived rows; `/history archived` reads them explicitly. A runtime note tells the model to inspect current workspace state when a rewound turn contained tools. Rewind does not roll back side effects. The next submitted user message clears the durable draft in its persistence transaction. Ordinary edits to an unsent draft remain in memory as before; the original rewound prompt stays durable until submission. Tool IDs are checked against active and archived history to prevent reuse.
+`/rewind` transactionally archives the last active user turn using `messages.active=0` and stores the original prompt in `composer_drafts`. No transcript rows or tool claims are deleted. Active context excludes archived rows; `/history archived` reads them explicitly. A runtime note tells the model to inspect current workspace state when a rewound turn contained tools. By default `/rewind` (and `/undo [n]`) also restores the workspace files the archived turns changed, from `turn_file_checkpoints` recorded when Builder's file tools write them: edited files return to their pre-turn content, created files are deleted, and a warning names files changed externally since. `/rewind --keep-files` skips the restore. Undo restores file content, not file mode: checkpoints do not record permissions, so a restored file keeps the mode it has now and a recreated one gets the default. A file that already holds its pre-turn state (an undo retried after its journal rewind failed) is skipped without a backup or a warning, and content found where the turn deleted a file is treated as an external edit and saved first. Shell commands and other side effects are never rolled back. The next submitted user message clears the durable draft in its persistence transaction. Ordinary edits to an unsent draft remain in memory as before; the original rewound prompt stays durable until submission. Tool IDs are checked against active and archived history to prevent reuse.
 
+
+## Instructions, rules and permissions
+
+`instructions::InstructionLoader` is the one reader of project instructions. The static layer (user-global `AGENTS.md`, then workspace-root `AGENTS.md`, `CLAUDE.md` and `.builder/AGENTS.md`) is appended to the system message when a session is created, so the cached prompt prefix stays identical for the life of the session. The dynamic layer is recomputed for each request from the files the session has touched and returned as one trailing system message: `AGENTS.md`/`CLAUDE.md` in the ancestors of touched files (shallowest first, never inside vendor or build directories) and matching `.builder/rules/*.md`. Loading never fails: an oversized, unreadable, malformed or over-budget file is skipped with a warning, surfaced on stderr at session start and as an `AgentEvent::MemoryNotice`, once per run (each run holds its own set of reported warnings, so concurrent remote and scheduled runs do not share it), and over the dynamic budget the shallowest sections are shortened first. Remote and scheduler agents use the same loader and have no other extensions (`extensions: None`). The user-facing format is in [docs/CLI_GUIDE.md](docs/CLI_GUIDE.md#instructions-and-rules).
+
+Interactive approval is a `PermissionPolicy` in `interactive/permissions.rs`. `--approval read-only` is an absolute ceiling and `--approval trust` allows everything; under `ask`, the config `[permissions]` allowlists (`allow_tools`, `allow_shell_prefixes`) and session grants decide before prompting. `[a]lways` grants are keyed on tool and risk level and are never offered for shell commands; a shell command offers `[p]`, whose prefix grant is refused for shells, interpreters, wrappers, privilege tools, exec-capable editors, run-style subcommands and destructive binaries (an exact-command grant, compared as written, is offered instead, and none at all when the program name is an expansion), and every grant is cleared when `SessionState::adopt_profile` or a new conversation resets the session.
+
+Memory maintenance has two deterministic parts beside LLM extraction (see [docs/MEMORY.md](docs/MEMORY.md#maintenance)): `memory::consolidation` merges, prunes and caps notes, and `memory::guard` decides whether idle extraction may run without evicting the foreground KV cache or triggering a `llama-gate` swap.
 
 ## Automatic context compaction (schema v3)
 
-Profiles default to `auto_compact=true` and `compact_at_percent=75`. Before a normal model request, after committed tool batches are resolved, the agent checks estimated input plus schemas and reserved output. The input estimate is anchored to the prompt size the server reported for the previous request (`Event::Usage`, held in `TokenCalibration`), so only growth since then is estimated by bytes. Manual `/compact` refuses unresolved tool batches and never executes them. The summarizer receives only data fragments, a handoff instruction, and the latest user request; tools are omitted. Every fragment fits the configured input/output budget; at most 32 fragments are allowed. Invalid, oversized, incomplete, tool-bearing, or cancelled summaries never activate a checkpoint.
+Profiles default to `auto_compact=true` and `compact_at_percent=75`. Before a normal model request, after committed tool batches are resolved, the agent checks estimated input plus schemas and reserved output. The byte estimate is calibrated by the prompt size the server reported (`Event::Usage`). The latest report for each endpoint and model is a `usage_samples` row of the session (schema v18), keyed by the session and a hash of the endpoint and model that counted it, so remote turns (a new agent per request), resumed sessions and subagents (which start from the parent's sample for their own endpoint and model) stay calibrated, a model switch is uncalibrated until that model's first report, and switching back finds the earlier model's sample. Only main-loop requests take a sample; subagent reports and compaction-fragment summaries do not. The estimate has two parts, conversation and overhead (tool schemas, runtime packets), and both share one measured density: each part is scaled by it up to its own measured share, and growth beyond that share counts at the conservative raw rate, so a part's count never depends on the other part. Every size shown or compared (trigger, budget check, notices) is derived this way, so they agree. Calibration is advisory: a store failure reads as uncalibrated (the raw estimate) and never fails a request, and a report is never saved over a sample that could not be read, since it would skip the guards below. Three guards protect the sample: a report below a quarter of the estimate (over eight bytes per token) is ignored as partial, a report above twice the estimate (over one token per byte, as when a proxy counts the prompt twice) is ignored as bogus, and the measured density may fall by at most one eighth per report, so one short report, such as a server counting only the uncached suffix of a prompt, cannot shrink the budget in one step. A server that persistently undercounts above that floor cannot be told from a denser tokenizer and is believed after a few reports. Per-part sizes round up, so a request at the anchor counts the reported size or one token more. Manual `/compact` refuses unresolved tool batches and never executes them. The summarizer receives only data fragments, a handoff instruction, and the latest user request; tools are omitted. Every fragment fits the configured input/output budget; at most 32 fragments are allowed. Invalid, oversized, incomplete, tool-bearing, or cancelled summaries never activate a checkpoint.
 
 `context_checkpoints` stores the projected context, the last original message sequence it covers, creation time, and an active flag. One transaction checks/activates a completed projection, deactivating prior checkpoints without deleting them. Original `messages` rows remain unchanged. `Store::messages` returns the checkpoint plus later active rows, while `history_messages` returns the full unretracted transcript. Archived history includes original rows covered by checkpoints. Tool IDs stay reserved against all original rows. Rewind invalidates checkpoints and restores the preceding original conversation, allowing a fresh compacted projection on continuation.
 
-System messages and the latest user request remain exact. Recent tool requests/results stay grouped; oversized older exchanges become summary data. Denied/uncertain execution details are copied verbatim into explicit runtime constraints so they do not depend on summary quality. Other summary details are lossy and labelled as such. Compaction preserves whether a turn is pending or complete. It neither undoes nor replays workspace actions.
+System messages and the latest user request remain exact. Recent tool requests/results stay grouped; oversized older exchanges become summary data. Results whose stored outcome is denied or uncertain are copied verbatim into explicit runtime constraints so they do not depend on summary quality; the outcome decides, never the result's text. Other summary details are lossy and labelled as such. Compaction preserves whether a turn is pending or complete. It neither undoes nor replays workspace actions.
 
-Provider `OutputLimit` is a typed terminal generation failure. The agent may retry it once per response with a doubled output allowance, bounded by 32,768 and available context; the larger allowance then stays for the rest of the run, because each cut-off discards a whole draft and a model that needed the room once usually needs it again. Network retries keep identical request bodies; this distinct generation recovery intentionally changes the output allowance while discarding all provisional output. Each checkpoint fragment has its own single output-limit retry, with headroom reserved before splitting input. Its initial generation allowance follows the profile up to 16,384 tokens; the retry doubles it up to 32,768. The stored handoff remains separately bounded to at most 4,096 estimated tokens, independent of hidden reasoning. A complete but oversized handoff gets one separate shortening retry using the exact original evidence with a tighter instruction, never a truncated or rejected draft. Length recovery and shortening can each occur at most once per fragment (three logical generations maximum). Empty, wrong-role, tool-bearing, and repeatedly oversized results fail with specific diagnostics. A failed retry leaves the entire previous context active.
+Provider `OutputLimit` is a typed generation failure. `OutputAllowance` (`agent/allowance.rs`) owns the retry policy. The agent may retry it once per response with a doubled output allowance, bounded by one ceiling (65,536 tokens) and by the context left after the calibrated prompt size and a fixed headroom (`CONTEXT_HEADROOM`, 1,024 tokens); the larger allowance then stays for the rest of the run, because each cut-off discards a whole draft and a model that needed the room once usually needs it again. A reporting run reserves the allowance's largest possible output, its unspent retry included, before each round. The allowance returns to the profile's value only when a route transition changes the profile, and a server whose probed window leaves no room for it lowers it to a quarter of that window. A subagent's final report shares its run's allowance: it starts from whatever the run grew to and may double once more. The provider reports a response's usage even when that response is rejected at the output limit, so the retry is sized from the real prompt. Network retries keep identical request bodies; this distinct generation recovery intentionally changes the output allowance while discarding all provisional output. Before invoking full LLM summarization on context pressure, a cheap deterministic micro-compaction pass changes only results older than the last four assistant rounds in the outbound prompt projection: it collapses a file read when a later read returned all of its lines or a later successful edit changed the file, and folds aged bulky tool results into a head and tail. Only a result whose stored outcome says it succeeded or changed a file is ever changed: a failure, a denial, an uncertain outcome, and a result with no recorded outcome (an old journal's, a cancelled request's) stay as they are, since nothing says they are safe to lose. Protection follows the stored outcome, never the result's text. The SQLite journal stays 100% lossless, and a collapsed or folded result names the exact `research` `history_read` call that returns the original only when the profile offers that operation. The context window is configuration plus a derived fit: the profile's `context_tokens` is a ceiling that is never rewritten, and `Agent::effective_context` is the only source of the window (the ceiling, lowered to what the server reports for the model now loaded), with `fitted_output` the output budget a window can carry. Rounds, compaction, user-memory extraction, research and a subagent's report all size their requests from it, so a model swapped in later is measured afresh. When full checkpoint summarization runs, each fragment has its own single output-limit retry, with headroom reserved before splitting input. Its initial generation allowance scales with the profile and context window; the retry doubles it through the same allowance, ceiling and headroom. The stored handoff budget scales proportionally with the replaced transcript and context window — `older_tokens / 4` clamped to `4,096..=min(context_tokens / 10, 16,384)` (4,096 to 16,384 estimated tokens), independent of hidden reasoning. A complete but oversized handoff gets one separate shortening retry using the exact original evidence with a tighter instruction, never a truncated or rejected draft. Length recovery and shortening can each occur at most once per fragment (three logical generations maximum). Empty, wrong-role, tool-bearing, and repeatedly oversized results fail with specific diagnostics. A failed retry leaves the entire previous context active.
 
 
-### Bounded source inspection
+### Bounded source inspection and frontier tools
 
-Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. Search returns at most 30 matches and 8 KiB with explicit truncation notices. Shell retains its separate 32 KiB cap; prompts discourage using it to bypass source-read limits, but command contents are not mechanically classified.
+Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is listed in `trusted_workspaces` (`builder-tools::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch) and `PostToolUse` (appending compact verification feedback) with scrubbed environments and bounded timeouts (`builder-tools::hooks`). A hooks file that fails to load blocks every call.
 
 Failed exact-text edits report the match count and keep the file unchanged. When the first nonblank old line has one whitespace-trimmed candidate, the error includes up to eight current source lines (2 KiB) as a diagnostic anchor. This is not fuzzy replacement: only a subsequent unique exact-text request can change the file. Line-number prefixes are omitted from this excerpt to avoid confusing them with source indentation. Edits with identical old/new text are rejected; writes of identical existing contents return UNCHANGED without a backup or write. Neither resets the investigation streak.
 
 Each compaction rebuilds a deterministic inventory from successful read_file calls in unretracted original history. It stores the newest 32 distinct path/range entries within 4 KiB and labels omissions. Source reads use `number|source`, with exact indentation after the first `|`, to keep display padding out of exact-text edits. The inventory parser also accepts legacy space-separated numbered results without migration. The inventory is historical evidence, not a content cache or permission to assume unchanged files. Denials/errors are excluded. The handoff prompt asks for per-file findings, remaining questions, and the next action; findings remain model-generated and lossy. Inventory cost participates in budget checks, and it activates only with the atomic checkpoint. Targeted re-reads remain available for exact edits and freshness.
 
-Empty successful finishes (including whitespace-only content) remain terminal
-provider failures with the turn pending. The adapter distinguishes reasoning-only
-responses in both streaming and JSON modes without retaining reasoning text.
-Neither case triggers blind transport retries or substitutes reasoning for an
-assistant answer. Provider-specific thinking controls remain explicit profile
-`extra_body` settings.
+Empty/whitespace-only or reasoning-only successful finishes (`MissingResponse`) and
+malformed tool-call JSON (`MalformedToolCall`) are classified as retryable transient
+validation failures in `builder-provider::failure`: the adapter discards the attempt
+output (never substituting hidden reasoning for an assistant answer) and retries the
+identical committed input within the configured `max_attempts`, pausing with the turn
+pending if retries are exhausted. Provider-specific thinking controls remain explicit
+profile `extra_body` settings.
 
 The transport combines consecutive leading system messages into one outbound
 system message for Jinja templates that require exactly one. Their text and order
@@ -258,11 +285,15 @@ Request-only progress guidance and a clearly labelled runtime continuation messa
 are reserved in the context budget. The leading guidance text is identical for every
 guided round; the call count and read history change every round, so they are carried
 only in the trailing continuation, which keeps an endpoint's prompt-prefix cache valid. They are not saved as new user instructions.
-After the configured progress threshold, broad `list_files` and `search` discovery is
-removed from recovery requests until a successful typed file change or new user
-instruction resets the streak. Targeted reads, edits, and verification remain
-available; progress checks never force mutations, and shell must not be used to
-bypass the discovery restriction. The per-response tool limit is profile-configured.
+Tool JSON schemas (`definitions`) are built once per run and stay static across
+every round so llama.cpp/Strata and Anthropic prompt-prefix KV caches are never
+invalidated mid-session. After the configured progress threshold, broad `list_files`,
+`search`, and `subagent` discovery is paused via trailing continuation guidance and
+the runtime call guard (`NOT RUN:` / `refuse_call`) until a successful typed file
+change or new user instruction resets the streak. Targeted reads, edits, and
+verification remain available; progress checks never force mutations, and shell must
+not be used to bypass the discovery restriction. The per-response tool limit is
+profile-configured.
 Oversized, malformed, duplicate-ID, and reused-ID batches are rejected before
 persistence or dispatch. Guards otherwise steer rather than stop: a call the guards
 will not run is answered with a `NOT RUN:` result giving the reason, never executed,
@@ -336,21 +367,46 @@ reaches an edit. A separate step-focus count, also from original history, counts
 the plan last moved: a `Changed` outcome, a todo write that completes an item, or one that changes
 the current item. Reads do not reset it and neither do user messages, because "continue" asks for
 the same work and a new direction shows up as a rewritten plan. At `edit_focus_calls` with a list
-active in an editable session, the request offers only `read_file`, the edit tools and
-`todo_write`; at twice that, `read_file` goes too, except for the round after a failed edit. The
-trailing continuation names the item and offers the honest exits: make a real change, complete or
-rewrite the plan, or answer with the blocker. The first file change restores every tool.
+active in an editable session, the runtime guard pauses tools outside `read_file`,
+the edit tools, `shell`, and `todo_write` (while keeping the outbound tool JSON
+schemas static for KV-cache reuse); at twice that, `read_file` is paused too, except
+for the round after a failed edit. The trailing continuation names the item and
+offers the honest exits: make a real change, complete or rewrite the plan, or answer
+with the blocker. The first file change lifts the pause.
 
 Inspection evidence already seen stays seen across user messages until a file changes, so re-reading
 a file after "continue" consumes the no-progress budget instead of resetting it.
 `ProgressNudge` is emitted at each multiple of the check within a run, so the user sees a
 stalling run and its repeated-read count.
 
+## Routing, plan mode and forced conclusions
+
+`MacroPhaseRouter` (`agent/routing.rs`) decides which profile and model answer a round. Its decisions are pure proposals; `Agent::apply_transition` is the single applier (validate first, then ask the host to swap, then switch the provider), used by a run and by `/plan` and `/escalate` alike, and the proposal is committed only after the switch succeeded. A stale proposal (the router changed since it was computed) is refused. A swap on the endpoint already in use changes only the model, so session `/set` overrides and approvals stay; a switch to another profile takes it whole and ends both, at the moment it happens. A phase's target is resolved once, when the phase starts or on an explicit command, so an explicit `/model`, `/profile`, `/escalate` or stall escalation stands until the phase changes; the policy is stated in the module documentation.
+
+Plan mode has one source (the router) and is enforced at one point: a tool call that is a write or an execute is admitted already refused, so no hook runs for it and the model is told to wait for `/plan off`. Tool schemas never change within a profile, to keep prompt caches valid; a forced conclusion keeps them and sends `tool_choice: none`; a server that rejects the field with 400 or 422 is sent the request again without it, as a request of its own, and not sent it again.
+
 ## Parallel execution and subagents
 
 A tool batch is processed as consecutive groups. Admission, claiming and committing stay sequential and durable; only execution is concurrent. A group is either one call, or a run of side-effect-free calls (list, read, search, subagent) up to `parallel_tools`. The first call of a group keeps the original stop-and-explain checks. A later call that would cross the no-progress limit, or any call that is not side-effect free, ends the group and waits to lead the next one. Inspections run on blocking threads with a cloned `Workspace`. Results are committed and reported in call order, so the journal is identical to sequential execution. Such calls are claimed with `side_effect_free=1` (schema v13). An interrupted side-effect-free claim closes as a retryable failure, both when the agent resumes and inside `interrupt_turn`/`rewind`, instead of pausing for inspection. Legacy and mutating claims keep the uncertain path.
 
 `subagent` runs a complete `Agent` in a child session, created atomically with a `subagent_sessions` link to the parent session and call ID; one call starts at most one child. The child uses its own `Store` connection to the same journal. It gets the parent's profile with the research workflow, todos, subagents and automatic compaction disabled, a later focus guard, no round budget, no memory runtime, and `ApprovalMode::ReadOnly`. Its provider is `subagent::Delegated`, a view over the parent's model through the object-safe `builder_provider::DynProvider`. That view exposes only inspection tool schemas, and every nested agent has the same concrete type, so the recursive run is boxed once instead of instantiating an unbounded generic tower. Read-only approval independently denies anything a model requests outside that view. A semaphore bounds concurrent subagents. Children forward `SubagentProgress` events through a `RefCell` borrowed only for synchronous callbacks. The parent journal receives only the bounded report. It runs with `BudgetEnd::Report`: when its context reaches the compaction point (less room for the report and one larger retry), the run returns instead of compacting. When the child has not answered on its own, because its context filled or its run failed, its pending calls are closed and one tool-free request asks for a report. That request is retried once with a larger output allowance. If it still fails, the parent receives the child's evidence instead of an error: the paths it read, and each search or listing with what it found. Child sessions are excluded from session and chat listings, but `resolve` finds them for export.
+
+A worktree subagent applies its changes to the parent in two phases. Validation
+covers every changed file before anything is written: drift, path confinement,
+the workspace's policy and size cap, and the `PreToolUse` hooks, which see each
+file as the `write_file` call it amounts to (a deletion as a write that empties
+the file). Any refusal leaves the parent untouched and lists every refused file.
+Writing then takes one file at a time: backup, temp-and-rename, and the file's
+undo checkpoint saved to the store before the next file starts, so a crash
+leaves a record for every file already changed. A child that never produced a
+report is not applied. A subagent that names another model switches the host to
+it and switches back when it finishes or fails. If it is cancelled instead, the
+endpoint, which stays marked as possibly off its own model from the start of
+the child's swap until a swap back has finished, makes the host serve the
+parent's model again before the parent's next request. A `llama-gate` probe
+that fails transiently fails a swap only on a server that has answered
+`/gate/status` before; elsewhere it means there is no gate.
+
 
 Compaction emits `CompactionProgress` with an estimated fraction of the older transcript: completed fragments plus the current fragment's progress. Within a fragment, reported prompt processing counts for 60%, and output is measured against the handoff byte ceiling. The estimate never reaches 100% before the checkpoint is validated. The OpenAI-compatible transport turns llama.cpp `prompt_progress` stream chunks into `Event::PromptProgress`; other servers never send them. Each streamed tool-call delta also emits `Event::ToolProgress` (latest call name, call count, cumulative argument bytes), so the terminal can restore a live status after streamed prose cleared it; the enforced conclusion suppresses it with the other streamed output.
 
@@ -359,7 +415,12 @@ Compaction emits `CompactionProgress` with an estimated fraction of the older tr
 `builder-core::research` defines closed research request states and bounded queries
 against original journal rows. `builder-tools::research` owns artifact selection,
 source fingerprints, AST navigation, disposable candidate copies and checks;
-`builder-tools::semantic` owns short-lived stdio language-server sessions.
+`builder-tools::semantic` owns a persistent workspace LSP pool (`LspPool`) keyed by
+`(workspace_root, server, args)` that auto-detects `rust-analyzer`,
+`basedpyright-langserver`/`pyright-langserver`, `typescript-language-server`, and
+`gopls` from workspace markers, reuses warm initialized servers with
+`didOpen`/`didChange` document synchronization, runs with scrubbed child
+environments, restarts on crash, and cleanly evicts idle servers via `shutdown`/`exit`.
 `builder::research` owns evidence policy, procedural retrieval, independent model
 analysis/review and completion criteria. The crate graph remains acyclic.
 
@@ -407,14 +468,18 @@ window cannot hide the acceptance plan; unavailable proof fails closed.
 
 ### Repeated tool failures
 
-Three consecutive error results trigger one explicit checkpoint recovery with original
-rows retained, followed by at most three corrective model rounds. This uses original
-unrewound history and survives restart. An already active investigation recovery keeps
-its existing bound instead of starting a second recovery. Successful tool results or
-new user instructions reset the failure streak. Exhaustion pauses with unfinished work;
-it never invents successful completion or replays an uncertain claim. Research requests
-and artifact selectors advertise disjoint schemas with operation-specific required fields
-and no extra properties; runtime decoding and permissions remain independently enforced.
+Consecutive error results reaching `pipeline.failure_check_calls` (default 3)
+trigger request-only tool-failure recovery guidance (emitting `ExplorationRecovery`
+once) for as long as the failure streak lasts, using original unrewound history and
+surviving restart. Failure recovery never summarizes, checkpoints, or archives
+context; it has no separate retired 3-round cap and remains bounded by the normal
+no-progress execution ceiling (`progress_check_calls + progress_recovery_rounds`). An
+already active investigation recovery keeps its existing bound instead of starting a
+second recovery. Successful tool results or new user instructions reset the failure
+streak. Exhaustion moves to the tool-free conclusion and never invents successful
+completion or replays an uncertain claim. Research requests and artifact selectors
+advertise disjoint schemas with operation-specific required fields and no extra
+properties; runtime decoding and permissions remain independently enforced.
 Committed research results include their session-qualified record_id for follow-up
 references. This label does not bypass evidence lookup or source freshness.
 
@@ -503,10 +568,10 @@ subjects and changed paths occupy their own FTS table and are always returned as
 historical leads. Current chunks introduced through history still pass the same
 live source-digest check.
 
-The agent selects phase-specific research schemas from typed completed actions and
-durable `ToolOutcome` values after the latest user message. It does not inspect
-prompt phrases, model names or assistant prose. A new instruction resets the phase.
-The `/settings` switch can restore the full configured research schema.
+The agent derives phase guidance from typed completed actions and durable
+`ToolOutcome` values after the latest user message without inspecting prompt phrases,
+model names, or assistant prose, while keeping outbound tool JSON schemas static across
+rounds to preserve KV prefix caches. A new instruction resets the phase.
 
 `builder doctor` performs ordinary generation, JSON-object, native tool and
 parallel tool-call probes through the provider interface. Results are stored by a
@@ -515,8 +580,10 @@ conformance for those calls, not model intelligence or task completion.
 
 A run has no generation budget by default: it ends when the work is done, the
 user stops it, or an investigation or failure guard ends a run that has stalled.
-An explicit `--max-rounds`, or a remote request's `max_rounds`, caps one
-invocation. Under a cap, the last five rounds carry an ephemeral, token-accounted
+An explicit CLI `--max-rounds` flag (including `builder remote --max-rounds`, which
+applies host-wide) caps one invocation; per-request `POST /api/run` JSON
+(`RunRequest` with `deny_unknown_fields`) does not accept a `max_rounds` field.
+Under a cap, the last five rounds carry an ephemeral, token-accounted
 budget notice, and exhaustion pauses with durable work pending, without
 synthesizing a completion or dispatching the last generation's unclaimed calls.
 Explicit continuation recovers those calls under normal claim and approval rules.
@@ -526,10 +593,15 @@ settings; they load, are ignored, and are not written back.
 ## Remote browser adapter
 
 `builder remote` exposes one canonical workspace through an application-layer
-Axum adapter. The Docker distribution is static assets plus an nginx reverse
+Axum adapter (supporting `--model`, `--base-url`, `--set`, and `--pipeline` runtime
+overrides). The Docker distribution is static assets plus an nginx reverse
 proxy; it has no workspace mounts, provider keys, database, or tool executor.
 The host uses the same `Agent`, `Store`, `MemoryRuntime`, and session OS lock as
 the terminal. The dependency direction remains application → provider/tools → core.
+The outbound WebSocket connector (`src/remote/connection/`) enforces dial, handshake,
+and link deadlines, TCP keepalive, non-fatal `502`/`503`/`504` reconnect backoff with
+jitter and `Retry-After`, concurrent request dispatch (cap 32), systemd readiness /
+watchdog notifications, and exit code `78` on explicit rejection.
 
 A four-permit semaphore bounds concurrent chats; a separate admission gate serializes
 preparation and request-ID registration. Each chat has independent run, cancellation,
@@ -541,11 +613,23 @@ releases resources through RAII. Browser disconnects do not imply cancellation;
 explicit Pause and host shutdown signal it. A synchronous approval callback waits
 on a bounded channel on the worker, never on an HTTP executor thread, and denies
 on cancellation or a two-minute timeout. Replies are tied to one run and approval
-ID. No UI path can change the host's approval mode.
+ID. The host's configured `--approval` mode (`read-only < ask < trust`) is a hard
+ceiling: `POST /api/run` may keep or tighten permissions for a run (e.g.
+`trust → ask → read-only`), never escalate above the host's configured mode.
+Escalation requests are rejected with HTTP `403 Forbidden` before creating a session
+or contacting the model (unknown modes return HTTP `409 Conflict`), and
+`GET /api/status` reports `approval_ceiling` and `approval_locked` so the browser UI
+disables modes above the ceiling.
 
 All API reads/writes authenticate with an owner-private random token. Mutations
 also require the configured exact browser Origin; there is no cookie auth, CORS,
-or credential-bearing URL. Static content applies a restrictive CSP and renders
+or credential-bearing URL. When fronted by `builder-gateway` with header-based
+reverse-proxy auth, `BUILDER_GATEWAY_PROXY_SECRET` (at least 16 bytes with no edge whitespace, else
+the gateway refuses to start; constant-time checked against
+`X-Builder-Proxy-Secret` or `BUILDER_GATEWAY_PROXY_SECRET_HEADER`) and
+`BUILDER_GATEWAY_TRUSTED_PROXIES` (peer IP/CIDR allowlist) fail closed with HTTP 403
+when configured, and the gateway emits a startup warning if header auth is enabled
+without either restriction. Static content applies a restrictive CSP and renders
 transcript text without HTML interpretation. This is single-user remote access,
 not a sandbox or a multi-tenant authorization system. The operator owns HTTPS,
 proxy access control, and the private container-to-host transport.
@@ -579,6 +663,23 @@ adapter, so later runs reload the same file used by the CLI. Startup migrates on
 legacy config text, using a synced owner-private temporary file and atomic
 no-overwrite publication. Legacy config and all durable data remain untouched.
 Invalid or oversized legacy config fails before publication without quoting secrets.
+
+Every write of `config.toml` goes through `Config::update`: it takes an advisory
+lock held from the read to the atomic replace, reloads the file, applies the
+caller's change to that fresh copy, and writes nothing when the change was a
+no-op. A caller that loaded the config earlier passes the `ConfigBaseline` from
+that load, the digest of the exact bytes it parsed, and the update refuses any
+byte-level difference (a comment edit counts), reloading the caller so a retry
+works. Whenever an update fails (a conflict, the caller's own refusal, the
+write), the caller is reloaded with the file as it is, so reopening a menu
+starts from current settings. `Config::load` does not check that profile references resolve, so the
+`builder config` commands can repair a dangling one. `Config::profile_for_run`
+resolves the profile an agent starts on and runs `Config::check_references`; it
+is used at every start (interactive and `run`, the remote host and each remote
+run, each scheduled run, `/profile`), before the server is asked anything.
+`doctor` reports the check's result instead, and checks only what that run follows: the
+selected profile's routing, and the memory extraction and embedding profiles
+when memory is enabled (embedding only for the remote backend).
 
 
 ## Durable scheduling

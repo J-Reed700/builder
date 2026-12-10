@@ -42,9 +42,11 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
-/// Exclusive process lifetime ownership. Never unlink this file: doing so would
-/// allow a second owner to lock a new inode while the first is still running.
+/// Exclusive process lifetime ownership, released when the guard drops and
+/// closes the file. Never unlink this file: doing so would allow a second owner
+/// to lock a new inode while the first is still running.
 pub struct SchedulerGuard {
+    /// Held only to keep the lock; never read.
     _file: File,
 }
 impl Store {

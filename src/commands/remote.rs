@@ -1,5 +1,7 @@
 use crate::cli::{Cli, RemoteCommand};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use builder_core::config::Config;
+use builder_provider::Endpoint;
 use std::{net::SocketAddr, path::PathBuf};
 
 pub(crate) async fn run(
@@ -10,14 +12,19 @@ pub(crate) async fn run(
     home: PathBuf,
     config_home: PathBuf,
 ) -> Result<()> {
-    ensure!(
-        cli.pipeline.is_empty(),
-        "Save pipeline settings with config pipeline set before starting remote control"
-    );
-    ensure!(
-        cli.set.is_empty() && cli.model.is_none() && cli.base_url.is_none() && !cli.pick_model,
-        "Transient --model, --base-url, --set, and --pick-model overrides do not apply to remote control."
-    );
+    crate::commands::config::validate_transient_override_scope(cli)?;
+    let mut overrides = cli.profile_overrides()?;
+    let config = Config::load(&config_home)?;
+    let (_, base_profile) = config.profile_for_run(cli.profile.as_deref())?;
+    if cli.model.is_some() {
+        let effective = overrides.apply_to(&base_profile)?;
+        if let Ok(provider) = Endpoint::new(effective.clone())
+            && let Some(canonical) = provider.resolve_model(&effective.model).await
+            && canonical != effective.model
+        {
+            overrides.set_model(&canonical)?;
+        }
+    }
     let public_origin = match command {
         Some(RemoteCommand::Connect { gateway, .. }) => gateway.clone(),
         None => origin
@@ -29,6 +36,7 @@ pub(crate) async fn run(
         config_home,
         workspace: cli.workspace.clone(),
         profile: cli.profile.clone(),
+        overrides,
         approval: cli.approval_mode(),
         max_rounds: cli.max_rounds.map(usize::from),
         origin: public_origin,

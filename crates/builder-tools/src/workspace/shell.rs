@@ -1,10 +1,19 @@
-//! Bounded subprocess execution and process-tree ownership.
+//! Bounded subprocess execution, env scrubbing, optional OS sandboxing, secret
+//! redaction, spill-to-disk for large outputs, and process-tree ownership.
 
+use crate::{
+    redact,
+    sandbox::{self, SandboxPolicy},
+    text::head_tail_excerpt,
+    workspace::spill::{self, MAX_SPILL_FILE_BYTES, SPILL_THRESHOLD_BYTES},
+};
 use anyhow::{Context, Result};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const MAX_STREAM_OUTPUT: usize = 12 * 1024;
+/// Per-stream raw buffer cap used for spilling full output to disk (2 MiB each).
+const MAX_FULL_STREAM_BYTES: usize = MAX_SPILL_FILE_BYTES / 2;
 
 /// Why a shell command failed, and the bounded output captured before it did.
 /// Callers can downcast the `anyhow::Error` from `Workspace::execute` to this
@@ -71,31 +80,21 @@ impl Drop for ProcessGroup {
 
 /// Run until the command exits, or until `timeout_secs` when one is given.
 /// Cancelling the future kills the process group.
-pub(super) async fn run(root: &Path, command: &str, timeout_secs: Option<u64>) -> Result<String> {
-    #[cfg(windows)]
-    let mut process = {
-        // `cmd /C` parses the rest of its own command line, so hand the
-        // command over verbatim: argv quoting would wrap it in quotes and
-        // escape every inner quote as `\"`, which cmd does not understand.
-        // `/S` makes cmd strip exactly the outer quotes added here, however
-        // many quotes the command itself contains.
-        let mut process = tokio::process::Command::new("cmd");
-        process
-            .arg("/S")
-            .arg("/C")
-            .raw_arg(format!("\"{command}\""));
-        process
-    };
-    #[cfg(not(windows))]
-    let mut process = {
-        let mut process = tokio::process::Command::new("sh");
-        process.arg("-c").arg(command);
-        process
-    };
+///
+/// Child processes run with a scrubbed environment (never inheriting host
+/// secrets), optionally inside a `bwrap` sandbox when `sandbox` is enabled,
+/// with secret redaction applied to all outputs and automatic spill-to-disk
+/// when output exceeds 12 KiB.
+pub(super) async fn run(
+    root: &Path,
+    command: &str,
+    timeout_secs: Option<u64>,
+    sandbox: &SandboxPolicy,
+) -> Result<String> {
+    let (mut process, _sandboxed) = sandbox::wrap_shell_command(root, command, sandbox)?;
     #[cfg(unix)]
     process.process_group(0);
     let mut child = process
-        .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -149,26 +148,58 @@ pub(super) async fn run(root: &Path, command: &str, timeout_secs: Option<u64>) -
             }
         }
     };
-    let output = format!(
+
+    let raw_full = format!(
+        "stdout:\n{}\nstderr:\n{}{diagnostic}",
+        out.full_text(),
+        err.full_text()
+    );
+    let mut inline_output = redact::redact_secrets(&format!(
         "stdout:\n{}\nstderr:\n{}{diagnostic}",
         out.text(),
         err.text()
-    );
+    ))
+    .into_owned();
+
+    // If full output exceeded 12 KiB, spill the complete redacted transcript to
+    // `.builder/tool-outputs/` and attach its artifact path + line count so
+    // the model can inspect specific ranges with `read_file`. Note that we
+    // keep per-stream bounded head/tail (`out.text()` + `err.text()`) so noisy
+    // stdout can never hide stderr tails!
+    if raw_full.len() > SPILL_THRESHOLD_BYTES
+        && let Ok(Some(spilled)) = spill::maybe_spill(
+            root,
+            "shell",
+            &redact::redact_secrets(&raw_full),
+            SPILL_THRESHOLD_BYTES,
+            SPILL_THRESHOLD_BYTES,
+        )
+    {
+        if !inline_output.contains("middle truncated") {
+            inline_output = spilled.excerpt;
+        } else {
+            inline_output.push_str(&format!(
+                "\n[full output ({} lines, {} bytes) saved to {}; use read_file with start_line/end_line to inspect]",
+                spilled.total_lines, spilled.total_bytes, spilled.relative_path
+            ));
+        }
+    }
+
     if let Some(status) = status {
         if !status.success() {
             return Err(ShellFailure {
                 kind: ShellFailureKind::NonZeroExit,
                 exit_code: status.code(),
-                output,
+                output: inline_output,
             }
             .into());
         }
-        Ok(format!("exit: {status}\n{output}"))
+        Ok(format!("exit: {status}\n{inline_output}"))
     } else {
         Err(ShellFailure {
             kind: failure.unwrap_or(ShellFailureKind::Incomplete),
             exit_code: None,
-            output,
+            output: inline_output,
         }
         .into())
     }
@@ -179,6 +210,8 @@ struct Capture {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     truncated: bool,
+    full: Vec<u8>,
+    full_truncated: bool,
 }
 
 impl Capture {
@@ -196,6 +229,24 @@ impl Capture {
                 self.tail.push_back(*byte);
             }
         }
+        if self.full.len() < MAX_FULL_STREAM_BYTES {
+            let room = MAX_FULL_STREAM_BYTES - self.full.len();
+            let take = room.min(bytes.len());
+            self.full.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                self.full_truncated = true;
+            }
+        } else if !bytes.is_empty() {
+            self.full_truncated = true;
+        }
+    }
+
+    fn full_text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.full).into_owned();
+        if self.full_truncated {
+            text.push_str("\n[... stream exceeded 2 MiB spill cap ...]");
+        }
+        text
     }
 
     fn text(&self) -> String {
@@ -204,23 +255,13 @@ impl Capture {
             saved.extend_from_slice(b"\n[... middle truncated ...]\n");
         }
         saved.extend(&self.tail);
-        let text = String::from_utf8_lossy(&saved).into_owned();
-        if text.len() <= MAX_STREAM_OUTPUT {
-            return text;
-        }
         // Invalid UTF-8 expands to replacement characters. Bound the rendered
         // text too, so one binary stream cannot consume the other's budget.
-        let marker = "\n[... middle truncated ...]\n";
-        let half = (MAX_STREAM_OUTPUT - marker.len()) / 2;
-        let mut head_end = half;
-        while !text.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let mut tail_start = text.len() - half;
-        while !text.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
+        head_tail_excerpt(
+            &String::from_utf8_lossy(&saved),
+            MAX_STREAM_OUTPUT,
+            "\n[... middle truncated ...]\n",
+        )
     }
 }
 

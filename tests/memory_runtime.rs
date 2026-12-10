@@ -333,13 +333,13 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
         requests: Mutex::new(vec![]),
     };
     let agent = Agent {
+        extensions: None,
         provider,
         profile: Profile::default(),
         workspace,
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
-        calibration: Default::default(),
         memory: Some(memory),
     };
     agent
@@ -379,6 +379,7 @@ async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
         requests: Mutex::new(vec![]),
     };
     let agent = Agent {
+        extensions: None,
         provider,
         memory: Some(MemoryRuntime::lexical()),
         profile: Profile::default(),
@@ -386,7 +387,6 @@ async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(1),
-        calibration: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -438,6 +438,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
             store.claim_tool(&session, "forget1").unwrap();
         }
         let agent = Agent {
+            extensions: None,
             provider: Replies {
                 replies: Mutex::new(vec![]),
                 requests: Mutex::new(vec![]),
@@ -448,7 +449,6 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
             session: session.clone(),
             approval: ApprovalMode::ReadOnly,
             max_rounds: Some(1),
-            calibration: Default::default(),
         };
         assert!(
             agent
@@ -493,6 +493,9 @@ async fn automatic_packet_is_bounded_even_with_large_preferences_and_task() {
                     origin_session: String::new(),
                     origin_seq: 0,
                     created_at: String::new(),
+                    pinned: true,
+                    confidence: None,
+                    last_verified_at: None,
                 },
             )
             .unwrap();
@@ -717,6 +720,7 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
     assert!(provider.requests.lock().unwrap().is_empty());
     read(&mut store, &session, &workspace, "fresh").await;
     let agent = Agent {
+        extensions: None,
         provider,
         memory: Some(memory),
         profile: Profile::default(),
@@ -724,7 +728,6 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
-        calibration: Default::default(),
     };
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1064,6 +1067,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
     profile.pipeline.code_index_semantic = false;
     builder::code_index::refresh(&mut store, &workspace, &profile.pipeline).unwrap();
     let agent = Agent {
+        extensions: None,
         provider: Replies {
             replies: Mutex::new(vec![Message::text(
                 Role::Assistant,
@@ -1076,7 +1080,6 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         session: session.clone(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(2),
-        calibration: Default::default(),
         memory: None,
     };
     agent

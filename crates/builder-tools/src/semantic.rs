@@ -1,11 +1,734 @@
-//! Short-lived stdio LSP sessions. The server process has the user's permissions;
-//! starting one is an Execute action and never an implicit read-only subprocess.
-use crate::{Workspace, research::Snapshot};
-use anyhow::{Context, Result, ensure};
+//! Persistent workspace LSP pool.
+//!
+//! Keeps initialized stdio language servers warm across calls, keyed by
+//! `(workspace_root, server, args)`, with `didOpen`/`didChange` document
+//! synchronization, auto-detection of installed language servers from workspace
+//! markers, scrubbed child environments, request deadlines, idle eviction with
+//! graceful `shutdown`+`exit` (idle timeout enforced on every access, with the
+//! shutdowns running detached so they never delay an unrelated request, and
+//! [`shutdown_global_pool`] at application exit awaiting any still running),
+//! automatic restart on crash, and immediate process-group cleanup if a request
+//! is cancelled mid-flight.
+//!
+//! The pool never holds more than its session cap. When every slot is held by a
+//! running query, a query for a further server fails with an error (reported to
+//! the model like any other failed tool call) instead of growing the pool.
+//!
+//! Starting a language server remains an `Execute` action and never runs as an
+//! implicit read-only subprocess.
+
+use crate::{Workspace, env, redact, research::Snapshot};
+use anyhow::{Context, Result, bail, ensure};
 use builder_core::research::SymbolFeature;
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    process::{Child, ChildStdin, ChildStdout},
+    sync::Mutex,
+    task::JoinSet,
+};
+
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_MAX_SESSIONS: usize = 8;
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(350);
+
+/// Auto-detected language server invocation for a workspace or file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedServer {
+    pub server: String,
+    pub args: Vec<String>,
+    pub language: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LspKey {
+    workspace_root: PathBuf,
+    server: String,
+    args: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DocumentState {
+    version: i64,
+    hash: String,
+}
+
+struct LspSession {
+    child: Child,
+    #[cfg(unix)]
+    _group: crate::workspace::ProcessGroup,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    next_id: u64,
+    documents: HashMap<String, DocumentState>,
+    last_used: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct QueryParams<'a> {
+    uri: &'a str,
+    language: &'a str,
+    source: &'a str,
+    line: usize,
+    character: usize,
+    feature: &'a SymbolFeature,
+    diagnostic_wait_secs: u64,
+}
+
+impl LspSession {
+    async fn spawn(workspace_root: &Path, server: &str, args: &[String]) -> Result<Self> {
+        let root_uri = url::Url::from_directory_path(workspace_root)
+            .map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?
+            .to_string();
+
+        let mut command = tokio::process::Command::new(server);
+        env::apply_scrubbed_env(&mut command);
+        command
+            .args(args)
+            .current_dir(workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+
+        let mut child = command
+            .spawn()
+            .context("Cannot start language server; provide an installed stdio server")?;
+        #[cfg(unix)]
+        let group = crate::workspace::ProcessGroup(child.id().context("Missing server PID")?);
+        let mut stdin = child.stdin.take().context("Missing server stdin")?;
+        let mut stdout = child.stdout.take().context("Missing server stdout")?;
+
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
+                    "capabilities": {
+                        "general": {"positionEncodings": ["utf-16"]},
+                        "textDocument": {
+                            "publishDiagnostics": {"versionSupport": true},
+                            "synchronization": {"didSave": false}
+                        }
+                    }
+                }
+            }),
+        )
+        .await?;
+        let initialized = response(&mut stdin, &mut stdout, 1, None).await?;
+        ensure!(
+            initialized.get("error").is_none(),
+            "Language server rejected initialization"
+        );
+        let encoding = initialized["result"]["capabilities"]["positionEncoding"]
+            .as_str()
+            .unwrap_or("utf-16");
+        ensure!(
+            encoding == "utf-16",
+            "Server selected unsupported position encoding"
+        );
+        send(
+            &mut stdin,
+            json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        )
+        .await?;
+
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            _group: group,
+            stdin,
+            stdout,
+            next_id: 2,
+            documents: HashMap::new(),
+            last_used: Instant::now(),
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn sync_document(&mut self, uri: &str, language: &str, source: &str) -> Result<()> {
+        let hash = builder_core::memory::digest(source.as_bytes());
+        match self.documents.get_mut(uri) {
+            None => {
+                send(
+                    &mut self.stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didOpen",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": language,
+                                "version": 1,
+                                "text": source
+                            }
+                        }
+                    }),
+                )
+                .await?;
+                self.documents
+                    .insert(uri.to_owned(), DocumentState { version: 1, hash });
+            }
+            Some(state) if state.hash != hash => {
+                state.version += 1;
+                let version = state.version;
+                state.hash = hash;
+                send(
+                    &mut self.stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didChange",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "version": version
+                            },
+                            "contentChanges": [{"text": source}]
+                        }
+                    }),
+                )
+                .await?;
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    async fn run_feature(&mut self, params: QueryParams<'_>) -> Result<Value> {
+        self.sync_document(params.uri, params.language, params.source)
+            .await?;
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let result = match params.feature {
+            SymbolFeature::Diagnostics => {
+                match tokio::time::timeout(
+                    Duration::from_secs(params.diagnostic_wait_secs),
+                    response(&mut self.stdin, &mut self.stdout, id, Some(params.uri)),
+                )
+                .await
+                {
+                    Ok(result) => json!({"received": true, "payload": result?}),
+                    Err(_) => {
+                        json!({"received": false, "reason": "No diagnostics published within deadline; this does not mean the file is clean"})
+                    }
+                }
+            }
+            SymbolFeature::Definition | SymbolFeature::References => {
+                let method = if matches!(params.feature, SymbolFeature::Definition) {
+                    "textDocument/definition"
+                } else {
+                    "textDocument/references"
+                };
+                send(
+                    &mut self.stdin,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": method,
+                        "params": {
+                            "textDocument": {"uri": params.uri},
+                            "position": {"line": params.line, "character": params.character},
+                            "context": {"includeDeclaration": true}
+                        }
+                    }),
+                )
+                .await?;
+                response(&mut self.stdin, &mut self.stdout, id, None).await?
+            }
+        };
+        self.last_used = Instant::now();
+        Ok(result)
+    }
+
+    async fn graceful_shutdown(mut self) {
+        let id = self.next_id;
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+            let _ = send(
+                &mut self.stdin,
+                json!({"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": Value::Null}),
+            )
+            .await;
+            let _ = response(&mut self.stdin, &mut self.stdout, id, None).await;
+            let _ = send(
+                &mut self.stdin,
+                json!({"jsonrpc": "2.0", "method": "exit", "params": Value::Null}),
+            )
+            .await;
+            let _ = self.child.wait().await;
+        })
+        .await;
+        let _ = self.child.start_kill();
+    }
+}
+
+type SessionSlot = Arc<Mutex<Option<LspSession>>>;
+
+/// Pool of warm, initialized LSP sessions keyed by `(workspace_root, server, args)`.
+pub struct LspPool {
+    slots: Mutex<HashMap<LspKey, SessionSlot>>,
+    /// Graceful shutdowns of evicted sessions, running detached from the
+    /// request that evicted them. [`LspPool::shutdown_all`] awaits them.
+    shutdowns: std::sync::Mutex<JoinSet<()>>,
+    idle_timeout: Duration,
+    max_sessions: usize,
+}
+
+impl Default for LspPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_SESSIONS)
+    }
+}
+
+impl LspPool {
+    /// Construct a pool with custom idle eviction timeout and max warm sessions.
+    pub fn new(idle_timeout: Duration, max_sessions: usize) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            shutdowns: std::sync::Mutex::new(JoinSet::new()),
+            idle_timeout,
+            max_sessions: max_sessions.max(1),
+        }
+    }
+
+    /// Number of currently live warm sessions in this pool.
+    pub async fn active_count(&self) -> usize {
+        let slots: Vec<SessionSlot> = self.slots.lock().await.values().cloned().collect();
+        let mut count = 0;
+        for slot in slots {
+            if let Ok(mut guard) = slot.try_lock()
+                && guard.as_mut().is_some_and(LspSession::is_alive)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Evict any dead or idle (older than `idle_timeout`) sessions, forget empty
+    /// slots, and shut the evicted sessions down in the background. Returns how
+    /// many sessions were evicted.
+    pub async fn evict_idle(&self) -> usize {
+        let evicted = self.retire_idle(&mut *self.slots.lock().await);
+        let count = evicted.len();
+        self.shut_down_detached(evicted);
+        count
+    }
+
+    /// Remove from `map` every slot that is empty, or whose session is dead or
+    /// idle, and return the sessions to shut down.
+    ///
+    /// Slots a task currently holds are never touched: the map owns one `Arc` per
+    /// slot and a task clones another while it works, so `strong_count > 1`
+    /// means in use. Tasks clone under the map lock, which the caller holds, so
+    /// a slot cannot become held between the check and its removal.
+    fn retire_idle(&self, map: &mut HashMap<LspKey, SessionSlot>) -> Vec<LspSession> {
+        let now = Instant::now();
+        let mut retired = Vec::new();
+        map.retain(|_, slot| {
+            if Arc::strong_count(slot) > 1 {
+                return true;
+            }
+            let Ok(mut guard) = slot.try_lock() else {
+                return true;
+            };
+            let Some(session) = guard.as_mut() else {
+                return false;
+            };
+            if session.is_alive() && now.duration_since(session.last_used) < self.idle_timeout {
+                return true;
+            }
+            retired.extend(guard.take());
+            false
+        });
+        retired
+    }
+
+    /// Gracefully shut `sessions` down on their own tasks, so the request that
+    /// evicted them does not wait up to [`SHUTDOWN_GRACE`] per session.
+    fn shut_down_detached(&self, sessions: Vec<LspSession>) {
+        if sessions.is_empty() {
+            return;
+        }
+        let mut shutdowns = self.shutdowns.lock().unwrap_or_else(|e| e.into_inner());
+        // Collect finished shutdowns so the set does not grow with every eviction.
+        while shutdowns.try_join_next().is_some() {}
+        for session in sessions {
+            shutdowns.spawn(session.graceful_shutdown());
+        }
+    }
+
+    /// Gracefully shut down every session currently in the pool, and wait for
+    /// the background shutdowns of sessions evicted earlier.
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<SessionSlot> = {
+            let mut map = self.slots.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for slot in drained {
+            let session = slot.lock().await.take();
+            if let Some(session) = session {
+                session.graceful_shutdown().await;
+            }
+        }
+        let mut outstanding =
+            std::mem::take(&mut *self.shutdowns.lock().unwrap_or_else(|e| e.into_inner()));
+        while outstanding.join_next().await.is_some() {}
+    }
+
+    /// Execute a semantic query using a warm pooled server (spawning or
+    /// auto-restarting if needed).
+    pub async fn query_with_settings(
+        &self,
+        workspace: &Workspace,
+        request: &builder_core::research::Request,
+        settings: &builder_core::config::PipelineSettings,
+    ) -> Result<Value> {
+        settings.validate()?;
+        let builder_core::research::Request::Semantic {
+            server,
+            args,
+            path,
+            line,
+            character,
+            feature,
+        } = request
+        else {
+            bail!("Expected semantic request");
+        };
+        let (line, character) = (*line, *character);
+
+        let (resolved_server, resolved_args): (String, Vec<String>) = if server == "auto" {
+            let detected = detect_server(workspace.root(), Some(Path::new(path)))
+                .context("No supported language server detected for this workspace/file")?;
+            (detected.server, detected.args)
+        } else {
+            (server.clone(), args.clone())
+        };
+
+        ensure!(
+            !resolved_server.is_empty()
+                && resolved_server.len() <= 1024
+                && resolved_args.len() <= 8
+                && resolved_args.iter().all(|a| a.len() <= 1000),
+            "Language server invocation exceeds bounds"
+        );
+
+        let resolved_path = workspace.resolve(path)?;
+        let source = workspace.read(&resolved_path)?;
+        ensure!(
+            source
+                .lines()
+                .nth(line)
+                .is_some_and(|l| character <= l.encode_utf16().count()),
+            "Position must be a valid zero-based UTF-16 source position"
+        );
+
+        let baseline = Snapshot::capture_with_settings(workspace, settings)?;
+        let uri = url::Url::from_file_path(&resolved_path)
+            .map_err(|_| anyhow::anyhow!("Invalid source URI"))?
+            .to_string();
+        let language = language_id_for_path(Path::new(path));
+        let key = LspKey {
+            workspace_root: workspace.root().to_path_buf(),
+            server: resolved_server,
+            args: resolved_args,
+        };
+
+        let slot = self.get_or_create_slot(&key).await?;
+        let deadline = Duration::from_secs(settings.semantic_timeout_secs);
+        let diag_wait = settings
+            .diagnostic_wait_secs
+            .min(settings.semantic_timeout_secs);
+
+        let params = QueryParams {
+            uri: &uri,
+            language,
+            source: &source,
+            line,
+            character,
+            feature,
+            diagnostic_wait_secs: diag_wait,
+        };
+
+        // Lock this server's slot for the duration of the query. Taking the
+        // session out into a local variable ensures that if this future is
+        // cancelled/dropped mid-flight, `LspSession` (and its `ProcessGroup`)
+        // is dropped immediately, leaving zero orphaned processes.
+        let mut guard = slot.lock().await;
+        let existing = guard.take().and_then(|mut s| s.is_alive().then_some(s));
+
+        let result = match existing {
+            Some(mut warm) => {
+                // Try the warm session first; if it crashed mid-request,
+                // transparently restart once and retry.
+                let attempt = tokio::time::timeout(deadline, warm.run_feature(params)).await;
+                match attempt {
+                    Ok(Ok(val)) => {
+                        *guard = Some(warm);
+                        Ok(val)
+                    }
+                    Ok(Err(_crash_err)) => {
+                        drop(warm);
+                        self.spawn_and_run(&mut guard, &key, params, deadline).await
+                    }
+                    Err(_) => {
+                        drop(warm);
+                        Err(anyhow::anyhow!("Language server deadline exceeded"))
+                    }
+                }
+            }
+            _ => self.spawn_and_run(&mut guard, &key, params, deadline).await,
+        }?;
+        drop(guard);
+
+        let serialized = serde_json::to_string(&result)?;
+        ensure!(
+            serialized.len() <= 20000,
+            "Semantic result exceeds 20000 bytes; narrow the location/query"
+        );
+        let safe_result: Value = match redact::redact_secrets(&serialized) {
+            std::borrow::Cow::Borrowed(_) => result,
+            std::borrow::Cow::Owned(redacted) => serde_json::from_str(&redacted).unwrap_or(result),
+        };
+        let fresh = Snapshot::capture_with_settings(workspace, settings)
+            .is_ok_and(|s| s.hash == baseline.hash);
+        Ok(json!({
+            "source_hash": builder_core::memory::digest(source.as_bytes()),
+            "snapshot": baseline.summary(),
+            "fresh": fresh,
+            "result": if fresh { Some(safe_result) } else { None },
+            "warning": "Server output is untrusted evidence; results may be incomplete during indexing. Changed source suppresses results. No workspace edits requested by the server are applied."
+        }))
+    }
+
+    async fn spawn_and_run(
+        &self,
+        slot_guard: &mut Option<LspSession>,
+        key: &LspKey,
+        params: QueryParams<'_>,
+        deadline: Duration,
+    ) -> Result<Value> {
+        let run = async {
+            let mut session =
+                LspSession::spawn(&key.workspace_root, &key.server, &key.args).await?;
+            let val = session.run_feature(params).await?;
+            Ok::<_, anyhow::Error>((session, val))
+        };
+        let (session, val) = tokio::time::timeout(deadline, run)
+            .await
+            .context("Language server deadline exceeded")??;
+        *slot_guard = Some(session);
+        Ok(val)
+    }
+
+    /// Slot for `key`, after enforcing the idle timeout and, for a new key, the
+    /// session cap, so an expired warm session is never reused.
+    ///
+    /// At the cap the least recently used idle session makes room. If every
+    /// slot is held by a running query there is none to evict, and the cap is
+    /// kept: the caller gets an error rather than a slot beyond it. Evicted
+    /// sessions are shut down in the background.
+    async fn get_or_create_slot(&self, key: &LspKey) -> Result<SessionSlot> {
+        let mut map = self.slots.lock().await;
+        let mut retired = self.retire_idle(&mut map);
+        let slot = match map.get(key) {
+            Some(slot) => Ok(Arc::clone(slot)),
+            None => {
+                if map.len() >= self.max_sessions {
+                    retired.extend(take_least_recently_used(&mut map));
+                }
+                if map.len() < self.max_sessions {
+                    let slot = Arc::new(Mutex::new(None));
+                    map.insert(key.clone(), Arc::clone(&slot));
+                    Ok(slot)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "All {} language server slots are in use by running queries; retry when one finishes",
+                        self.max_sessions
+                    ))
+                }
+            }
+        };
+        drop(map);
+        self.shut_down_detached(retired);
+        slot
+    }
+}
+
+/// Remove the unheld slot with the least recently used live session and return
+/// that session. Held slots are skipped (see [`LspPool::evict_idle`]).
+fn take_least_recently_used(map: &mut HashMap<LspKey, SessionSlot>) -> Option<LspSession> {
+    let oldest = map
+        .iter()
+        .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+        .filter_map(|(key, slot)| {
+            let guard = slot.try_lock().ok()?;
+            Some((key.clone(), guard.as_ref()?.last_used))
+        })
+        .min_by_key(|(_, last_used)| *last_used)?
+        .0;
+    map.remove(&oldest)?.try_lock().ok()?.take()
+}
+
+/// Process-wide persistent workspace LSP pool used by [`query`] and [`query_with_settings`].
+pub fn global_pool() -> &'static LspPool {
+    static POOL: OnceLock<LspPool> = OnceLock::new();
+    POOL.get_or_init(LspPool::default)
+}
+
+/// Gracefully shut down every session in [`global_pool`]. Statics are never
+/// dropped, so the application must call this before it exits or the warm
+/// servers outlive it.
+pub async fn shutdown_global_pool() {
+    global_pool().shutdown_all().await;
+}
+
+/// Auto-detect an installed language server for `workspace_root` and optional target `path`.
+pub fn detect_server(workspace_root: &Path, path: Option<&Path>) -> Option<DetectedServer> {
+    detect_server_with(workspace_root, path, command_on_path)
+}
+
+/// Deterministic auto-detection helper accepting a custom binary-availability predicate.
+pub fn detect_server_with<F>(
+    workspace_root: &Path,
+    path: Option<&Path>,
+    is_available: F,
+) -> Option<DetectedServer>
+where
+    F: Fn(&str) -> bool,
+{
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    // Prefer target file extension first, then fall back to workspace markers.
+    let mut candidates: Vec<&str> = Vec::new();
+    match ext.as_deref() {
+        Some("rs") => candidates.push("rust"),
+        Some("py") => candidates.push("python"),
+        Some("ts" | "tsx" | "js" | "jsx") => candidates.push("typescript"),
+        Some("go") => candidates.push("go"),
+        _ => {}
+    }
+
+    if workspace_root.join("Cargo.toml").is_file() {
+        candidates.push("rust");
+    }
+    if workspace_root.join("pyproject.toml").is_file()
+        || workspace_root.join("setup.py").is_file()
+        || workspace_root.join("pyrightconfig.json").is_file()
+    {
+        candidates.push("python");
+    }
+    if workspace_root.join("package.json").is_file()
+        || workspace_root.join("tsconfig.json").is_file()
+    {
+        candidates.push("typescript");
+    }
+    if workspace_root.join("go.mod").is_file() {
+        candidates.push("go");
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for lang in candidates {
+        if !seen.insert(lang) {
+            continue;
+        }
+        match lang {
+            "rust" if is_available("rust-analyzer") => {
+                return Some(DetectedServer {
+                    server: "rust-analyzer".into(),
+                    args: Vec::new(),
+                    language: "rust",
+                });
+            }
+            "python" => {
+                if is_available("basedpyright-langserver") {
+                    return Some(DetectedServer {
+                        server: "basedpyright-langserver".into(),
+                        args: vec!["--stdio".into()],
+                        language: "python",
+                    });
+                }
+                if is_available("pyright-langserver") {
+                    return Some(DetectedServer {
+                        server: "pyright-langserver".into(),
+                        args: vec!["--stdio".into()],
+                        language: "python",
+                    });
+                }
+            }
+            "typescript" if is_available("typescript-language-server") => {
+                return Some(DetectedServer {
+                    server: "typescript-language-server".into(),
+                    args: vec!["--stdio".into()],
+                    language: "typescript",
+                });
+            }
+            "go" if is_available("gopls") => {
+                return Some(DetectedServer {
+                    server: "gopls".into(),
+                    args: Vec::new(),
+                    language: "go",
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn command_on_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn language_id_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("rs") => "rust",
+        Some("py") => "python",
+        Some("ts" | "tsx") => "typescript",
+        Some("js" | "jsx") => "javascript",
+        Some("go") => "go",
+        Some("c" | "h") => "c",
+        Some("cpp" | "hpp") => "cpp",
+        _ => "plaintext",
+    }
+}
 
 pub async fn query(
     workspace: &Workspace,
@@ -31,143 +754,17 @@ pub async fn query(
     )
     .await
 }
+
 pub async fn query_with_settings(
     workspace: &Workspace,
     request: &builder_core::research::Request,
     settings: &builder_core::config::PipelineSettings,
 ) -> Result<Value> {
-    settings.validate()?;
-    let builder_core::research::Request::Semantic {
-        server,
-        args,
-        path,
-        line,
-        character,
-        feature,
-    } = request
-    else {
-        anyhow::bail!("Expected semantic request");
-    };
-    let (line, character) = (*line, *character);
-
-    ensure!(
-        !server.is_empty()
-            && server.len() <= 1024
-            && args.len() <= 8
-            && args.iter().all(|a| a.len() <= 1000),
-        "Language server invocation exceeds bounds"
-    );
-    let source = workspace.read(&workspace.resolve(path)?)?;
-    ensure!(
-        source
-            .lines()
-            .nth(line)
-            .is_some_and(|l| character <= l.encode_utf16().count()),
-        "Position must be a valid zero-based UTF-16 source position"
-    );
-    let baseline = Snapshot::capture_with_settings(workspace, settings)?;
-    let uri = url::Url::from_file_path(workspace.resolve(path)?)
-        .map_err(|_| anyhow::anyhow!("Invalid source URI"))?
-        .to_string();
-    let root = url::Url::from_directory_path(workspace.root())
-        .map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?
-        .to_string();
-    let language = match std::path::Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str())
-    {
-        Some("rs") => "rust",
-        Some("py") => "python",
-        Some("ts" | "tsx") => "typescript",
-        Some("js" | "jsx") => "javascript",
-        Some("go") => "go",
-        Some("c" | "h") => "c",
-        Some("cpp" | "hpp") => "cpp",
-        _ => "plaintext",
-    };
-    let mut command = tokio::process::Command::new(server);
-    command
-        .args(args)
-        .current_dir(workspace.root())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .spawn()
-        .context("Cannot start language server; provide an installed stdio server")?;
-    #[cfg(unix)]
-    let _group = crate::workspace::ProcessGroup(child.id().context("Missing server PID")?);
-    let mut input = child.stdin.take().context("Missing server stdin")?;
-    let mut output = child.stdout.take().context("Missing server stdout")?;
-    let run = async {
-        send(&mut input,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":std::process::id(),"rootUri":root,"workspaceFolders":[{"uri":root,"name":"workspace"}],"capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true}}}}})).await?;
-        let initialized = response(&mut input, &mut output, 1, None).await?;
-        ensure!(
-            initialized.get("error").is_none(),
-            "Language server rejected initialization"
-        );
-        let encoding = initialized["result"]["capabilities"]["positionEncoding"]
-            .as_str()
-            .unwrap_or("utf-16");
-        ensure!(
-            encoding == "utf-16",
-            "Server selected unsupported position encoding"
-        );
-        send(
-            &mut input,
-            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
-        )
-        .await?;
-        send(&mut input,json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":language,"version":1,"text":source}}})).await?;
-        let result = match feature {
-            SymbolFeature::Diagnostics => {
-                match tokio::time::timeout(
-                    Duration::from_secs(
-                        settings
-                            .diagnostic_wait_secs
-                            .min(settings.semantic_timeout_secs),
-                    ),
-                    response(&mut input, &mut output, 2, Some(&uri)),
-                )
-                .await
-                {
-                    Ok(result) => json!({"received":true,"payload":result?}),
-                    Err(_) => {
-                        json!({"received":false,"reason":"No diagnostics published within deadline; this does not mean the file is clean"})
-                    }
-                }
-            }
-            SymbolFeature::Definition | SymbolFeature::References => {
-                let method = if matches!(feature, SymbolFeature::Definition) {
-                    "textDocument/definition"
-                } else {
-                    "textDocument/references"
-                };
-                send(&mut input,json!({"jsonrpc":"2.0","id":2,"method":method,"params":{"textDocument":{"uri":uri},"position":{"line":line,"character":character},"context":{"includeDeclaration":true}}})).await?;
-                response(&mut input, &mut output, 2, None).await?
-            }
-        };
-        Ok::<_, anyhow::Error>(result)
-    };
-    let result =
-        tokio::time::timeout(Duration::from_secs(settings.semantic_timeout_secs), run).await;
-    // Terminate even servers that do not implement shutdown; the group guard also
-    // owns descendants on cancellation. No server-requested workspace edits run.
-    let _ = child.kill().await;
-    let result = result.context("Language server deadline exceeded")??;
-    ensure!(
-        serde_json::to_vec(&result)?.len() <= 20000,
-        "Semantic result exceeds 20000 bytes; narrow the location/query"
-    );
-    let fresh =
-        Snapshot::capture_with_settings(workspace, settings).is_ok_and(|s| s.hash == baseline.hash);
-    Ok(
-        json!({"source_hash":builder_core::memory::digest(source.as_bytes()),"snapshot":baseline.summary(),"fresh":fresh,"result":if fresh{Some(result)}else{None},"warning":"Server output is untrusted evidence; results may be incomplete during indexing. Changed source suppresses results. No workspace edits requested by the server are applied."}),
-    )
+    global_pool()
+        .query_with_settings(workspace, request, settings)
+        .await
 }
+
 async fn send(input: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()> {
     let bytes = serde_json::to_vec(&value)?;
     input
@@ -177,6 +774,7 @@ async fn send(input: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()>
     input.flush().await?;
     Ok(())
 }
+
 async fn receive(output: &mut (impl AsyncRead + Unpin)) -> Result<Value> {
     let mut header = Vec::new();
     while !header.ends_with(b"\r\n\r\n") {
@@ -198,6 +796,7 @@ async fn receive(output: &mut (impl AsyncRead + Unpin)) -> Result<Value> {
     output.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
 }
+
 async fn response(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncRead + Unpin),
@@ -224,5 +823,314 @@ async fn response(
             send(input, result).await?;
         }
     }
-    anyhow::bail!("LSP notification budget exceeded")
+    bail!("LSP notification budget exceeded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_detects_servers_from_workspace_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        let rust = detect_server_with(dir.path(), Some(Path::new("src/main.rs")), |bin| {
+            bin == "rust-analyzer"
+        })
+        .unwrap();
+        assert_eq!(rust.server, "rust-analyzer");
+        assert_eq!(rust.language, "rust");
+
+        let py_dir = tempfile::tempdir().unwrap();
+        std::fs::write(py_dir.path().join("pyproject.toml"), "").unwrap();
+        let py =
+            detect_server_with(py_dir.path(), None, |bin| bin == "pyright-langserver").unwrap();
+        assert_eq!(py.server, "pyright-langserver");
+        assert_eq!(py.args, vec!["--stdio"]);
+
+        let ts_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ts_dir.path().join("package.json"), "{}").unwrap();
+        let ts = detect_server_with(ts_dir.path(), None, |bin| {
+            bin == "typescript-language-server"
+        })
+        .unwrap();
+        assert_eq!(ts.server, "typescript-language-server");
+
+        let go_dir = tempfile::tempdir().unwrap();
+        std::fs::write(go_dir.path().join("go.mod"), "module example").unwrap();
+        let go = detect_server_with(go_dir.path(), None, |bin| bin == "gopls").unwrap();
+        assert_eq!(go.server, "gopls");
+    }
+
+    /// A scripted stdio language server plus the logs it writes.
+    struct MockLsp {
+        _dir: tempfile::TempDir,
+        script: PathBuf,
+        spawn_log: PathBuf,
+        events_log: PathBuf,
+        crash_flag: PathBuf,
+        /// While this file exists the server stalls instead of answering `shutdown`.
+        stall_shutdown: PathBuf,
+    }
+
+    fn write_mock_lsp() -> MockLsp {
+        let dir = tempfile::tempdir().unwrap();
+        let spawn_log = dir.path().join("spawns.log");
+        let events_log = dir.path().join("events.log");
+        let crash_flag = dir.path().join("crash_next");
+        let stall_shutdown = dir.path().join("stall_shutdown");
+        let script = dir.path().join("mock_lsp.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, sys, time
+
+with open({spawn_log:?}, "a") as f:
+    f.write("spawn\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode().split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers["content-length"])
+    return json.loads(sys.stdin.buffer.read(length).decode())
+
+def send_msg(obj):
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    with open({events_log:?}, "a") as f:
+        f.write(f"{{method}}\n")
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{"positionEncoding": "utf-16"}}}}}})
+    elif method == "textDocument/definition":
+        if os.path.exists({crash_flag:?}):
+            os.remove({crash_flag:?})
+            sys.exit(1)
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [{{"range": {{"start": {{"line": 0, "character": 0}}}}}}]}})
+    elif method == "shutdown":
+        if os.path.exists({stall_shutdown:?}):
+            time.sleep(30)
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": None}})
+    elif method == "exit":
+        break
+"#
+            ),
+        )
+        .unwrap();
+        MockLsp {
+            _dir: dir,
+            script,
+            spawn_log,
+            events_log,
+            crash_flag,
+            stall_shutdown,
+        }
+    }
+
+    fn spawn_count(mock: &MockLsp) -> usize {
+        std::fs::read_to_string(&mock.spawn_log).map_or(0, |log| log.lines().count())
+    }
+
+    fn definition_request(mock: &MockLsp) -> builder_core::research::Request {
+        builder_core::research::Request::Semantic {
+            server: "python3".into(),
+            args: vec![mock.script.to_string_lossy().into_owned()],
+            path: "lib.rs".into(),
+            line: 0,
+            character: 3,
+            feature: SymbolFeature::Definition,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_reuses_warm_server_syncs_did_change_and_restarts_on_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let (spawn_log, events_log, crash_flag) =
+            (&mock.spawn_log, &mock.events_log, &mock.crash_flag);
+
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_secs(60), 4);
+        let settings = builder_core::config::PipelineSettings::default();
+        let req = definition_request(&mock);
+
+        // Call 1: spawns server, sends initialize + didOpen + definition.
+        let r1 = pool
+            .query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(r1["fresh"], true);
+        assert_eq!(pool.active_count().await, 1);
+
+        // Call 2 (file unchanged): reuses warm server, no second spawn!
+        let r2 = pool
+            .query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(r2["fresh"], true);
+        let spawns = std::fs::read_to_string(spawn_log).unwrap();
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "expected 1 warm spawn, got {spawns:?}"
+        );
+
+        // Call 3 (file modified): reuses warm server and sends didChange!
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() { 1 }\n").unwrap();
+        let r3 = pool
+            .query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(r3["fresh"], true);
+        let events = std::fs::read_to_string(events_log).unwrap();
+        assert!(events.contains("textDocument/didOpen"), "{events}");
+        assert!(events.contains("textDocument/didChange"), "{events}");
+        assert_eq!(
+            std::fs::read_to_string(spawn_log).unwrap().lines().count(),
+            1
+        );
+
+        // Call 4 (simulated server crash): automatically restarts and succeeds!
+        std::fs::write(crash_flag, "1").unwrap();
+        let r4 = pool
+            .query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(r4["fresh"], true);
+        assert_eq!(
+            std::fs::read_to_string(spawn_log).unwrap().lines().count(),
+            2
+        );
+
+        // Graceful shutdown drains pool and sends shutdown + exit.
+        pool.shutdown_all().await;
+        assert_eq!(pool.active_count().await, 0);
+        let events_after = std::fs::read_to_string(events_log).unwrap();
+        assert!(events_after.contains("shutdown"), "{events_after}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_timeout_is_enforced_when_a_session_is_accessed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_millis(100), 4);
+        let settings = builder_core::config::PipelineSettings::default();
+        let req = definition_request(&mock);
+
+        pool.query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        pool.query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&mock), 1, "fresh session must be reused");
+
+        // The same key is accessed again after the idle timeout: the stale
+        // session is replaced rather than reused.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        pool.query_with_settings(&workspace, &req, &settings)
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&mock), 2, "idle session was reused");
+        pool.shutdown_all().await;
+    }
+
+    fn key(name: &str) -> LspKey {
+        LspKey {
+            workspace_root: PathBuf::from("/ws"),
+            server: name.into(),
+            args: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn eviction_never_removes_a_slot_a_task_holds_and_the_cap_is_never_exceeded() {
+        let pool = LspPool::new(Duration::from_secs(60), 1);
+
+        let held = pool.get_or_create_slot(&key("a")).await.unwrap();
+        pool.evict_idle().await;
+        assert_eq!(pool.slots.lock().await.len(), 1, "held slot was evicted");
+
+        // At capacity with every slot held, a new key is refused rather than
+        // given a slot beyond the cap, and the held slot is untouched.
+        let err = pool
+            .get_or_create_slot(&key("b"))
+            .await
+            .err()
+            .expect("a slot beyond the cap");
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert_eq!(pool.slots.lock().await.len(), 1);
+        assert!(Arc::ptr_eq(
+            &held,
+            pool.slots.lock().await.get(&key("a")).unwrap()
+        ));
+        // The held key itself is still served.
+        let again = pool.get_or_create_slot(&key("a")).await.unwrap();
+        assert!(Arc::ptr_eq(&held, &again));
+
+        drop((held, again));
+        pool.evict_idle().await;
+        assert!(pool.slots.lock().await.is_empty(), "empty slots linger");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_sessions_shut_down_in_the_background_and_exit_waits_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_millis(50), 4);
+        let settings = builder_core::config::PipelineSettings::default();
+
+        pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
+            .await
+            .unwrap();
+        // The idle session will not answer `shutdown`, so shutting it down takes
+        // the whole grace period.
+        std::fs::write(&mock.stall_shutdown, "1").unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // A request for an unrelated server evicts it without waiting for that.
+        let unrelated = LspKey {
+            workspace_root: dir.path().to_path_buf(),
+            server: "python3".into(),
+            args: vec!["unrelated".into()],
+        };
+        let started = Instant::now();
+        tokio::time::timeout(SHUTDOWN_GRACE / 2, pool.get_or_create_slot(&unrelated))
+            .await
+            .expect("an unrelated request waited on an idle session's shutdown")
+            .unwrap();
+        assert!(started.elapsed() < SHUTDOWN_GRACE / 2);
+        assert_eq!(
+            pool.slots.lock().await.len(),
+            1,
+            "idle slot was not evicted"
+        );
+
+        // Exit still waits for the shutdown that was running in the background.
+        pool.shutdown_all().await;
+        let events = std::fs::read_to_string(&mock.events_log).unwrap();
+        assert!(events.contains("shutdown"), "{events}");
+        assert!(pool.shutdowns.lock().unwrap().is_empty());
+    }
 }
