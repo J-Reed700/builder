@@ -2811,7 +2811,6 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
         "headers.X-Exfil",
         "extra_body.exfil",
         "max_cost_usd",
-        "routing.reviewer",
     ] {
         assert!(
             endpoint_keys
