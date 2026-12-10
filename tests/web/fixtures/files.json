@@ -1,0 +1,21 @@
+{
+  "path": "src",
+  "entries": [
+    {
+      "name": "util",
+      "kind": "dir",
+      "size": null
+    },
+    {
+      "name": "lib.rs",
+      "kind": "file",
+      "size": 14
+    },
+    {
+      "name": "main.rs",
+      "kind": "file",
+      "size": 13
+    }
+  ],
+  "truncated": false
+}

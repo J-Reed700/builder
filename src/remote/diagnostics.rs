@@ -37,11 +37,11 @@ async fn checks(shared: &Shared) -> Vec<Check> {
         Ok(config) => config,
         Err(error) => return vec![failed("configuration", &error)],
     };
-    let gate = match builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)
-    {
-        Ok(gate) => gate,
-        Err(error) => return vec![failed("workspace", &error)],
-    };
+    let gate =
+        match builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces) {
+            Ok(gate) => gate,
+            Err(error) => return vec![failed("workspace", &error)],
+        };
     let (stack, _) = match crate::startup::open_stack(&config, &gate, options.profile.as_deref()) {
         Ok(opened) => opened,
         Err(error) => return vec![failed("configuration", &error)],
