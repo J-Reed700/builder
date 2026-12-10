@@ -1429,6 +1429,36 @@ fn an_image_is_stored_once_and_the_journal_holds_only_the_reference() {
 }
 
 #[test]
+fn the_same_picture_under_two_names_keeps_a_marker_for_each() {
+    use builder_core::protocol::{Message, Role};
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("img", "local", home.path(), "system").unwrap();
+    let a = ImageRef::attach("a.png", &tiny_png()).unwrap();
+    let b = ImageRef::attach("b.png", &tiny_png()).unwrap();
+    assert_eq!(a.hash, b.hash);
+    store
+        .append(
+            &id,
+            &Message::text(Role::User, "two").with_images(vec![a, b]),
+        )
+        .unwrap();
+    rusqlite::Connection::open(home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute("UPDATE image_blobs SET last_used=1", [])
+        .unwrap();
+    assert_eq!(store.expire_images(30).unwrap(), 1);
+    let page = serde_json::to_value(store.history_page(&id, i64::MAX, false).unwrap()).unwrap();
+    assert_eq!(
+        page["entries"].as_array().unwrap().last().unwrap()["image_markers"],
+        serde_json::json!({
+            "0": "[image no longer stored: a.png]",
+            "1": "[image no longer stored: b.png]",
+        })
+    );
+}
+
+#[test]
 fn the_transcript_names_each_picture_whose_bytes_expired() {
     use builder_core::protocol::{Message, Role};
     let home = tempfile::tempdir().unwrap();
@@ -1463,7 +1493,7 @@ fn the_transcript_names_each_picture_whose_bytes_expired() {
     let entry = all["entries"].as_array().unwrap().last().unwrap();
     assert_eq!(
         entry["image_markers"],
-        serde_json::json!({ gone.hash.clone(): "[image no longer stored: gone.png]" })
+        serde_json::json!({ "1": "[image no longer stored: gone.png]" })
     );
     // The reference stays on the message; only the bytes are gone.
     assert_eq!(entry["message"]["images"].as_array().unwrap().len(), 2);
