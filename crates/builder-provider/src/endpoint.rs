@@ -1093,6 +1093,12 @@ impl Provider for Endpoint {
         self.props().await.and_then(|props| props.context)
     }
 
+    async fn context_capacity_for(&self, model: &str) -> Option<usize> {
+        self.props_for_model(model)
+            .await
+            .and_then(|props| props.context)
+    }
+
     async fn complete(
         &self,
         messages: &[Message],

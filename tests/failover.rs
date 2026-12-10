@@ -138,18 +138,14 @@ fn fixture(fallback: Vec<RoleTarget>, steps: Vec<Step>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store.create("t", "primary", dir.path(), "system").unwrap();
-    let agent = Agent {
-        extensions: None,
-        provider: Script::new(steps),
-        memory: None,
-        profile: primary.clone(),
-        workspace: Workspace::unenforced(dir.path()).unwrap(),
+    let agent = Agent::new(
+        Script::new(steps),
+        primary.clone(),
+        Workspace::unenforced(dir.path()).unwrap(),
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        None,
+    );
     agent.submit(&mut store, "go").unwrap();
     Fixture {
         _dir: dir,

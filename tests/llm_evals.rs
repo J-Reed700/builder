@@ -536,18 +536,15 @@ async fn live_behavior_suite() -> Result<()> {
             // Exercise actual durable resume rather than only an in-memory run.
             drop(store);
             let mut store = Store::open(temp.path())?;
-            let agent = Agent {
-                extensions: None,
-                memory: builder::memory::MemoryRuntime::from_config(&config)?,
-                provider: Endpoint::new(profile.clone())?,
-                profile: profile.clone(),
+            let agent = Agent::new(
+                Endpoint::new(profile.clone())?,
+                profile.clone(),
                 workspace,
-                session: session.clone(),
-                approval: ApprovalMode::Ask,
-                max_rounds: Some(20),
-                utility: None,
-                notes_shown: Default::default(),
-            };
+                session.clone(),
+                ApprovalMode::Ask,
+                Some(20),
+            )
+            .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
             let started = Instant::now();
             let mut prompts = 0;
             let mut prompt_bytes = 0;

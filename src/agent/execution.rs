@@ -1004,18 +1004,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
         let session = store.create("skill", "t", home.path(), SYSTEM).unwrap();
-        let agent = Agent {
-            provider: NoModel,
-            memory: None,
-            extensions: None,
-            profile: Profile::default(),
-            workspace: builder_tools::Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            NoModel,
+            Profile::default(),
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            None,
+        );
         let calls = [
             call("a", "read_file", json!({"path": "x"})),
             call("b", "read_skill", json!({"name": "deploy"})),

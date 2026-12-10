@@ -129,21 +129,18 @@ async fn execute(
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
     let small = profile.resolve_small(&definition.profile, &config.profiles)?;
-    let mut agent = Agent {
-        provider: Endpoint::new(profile.clone())?,
-        memory: MemoryRuntime::from_config(&config)?,
-        extensions: None,
+    let mut agent = Agent::new(
+        Endpoint::new(profile.clone())?,
         profile,
         workspace,
         session,
-        approval: match definition.access {
+        match definition.access {
             Access::ReadOnly => ApprovalMode::ReadOnly,
             Access::Trust => ApprovalMode::Trust,
         },
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        None,
+    )
+    .with_memory(MemoryRuntime::from_config(&config)?);
     agent.route_utility_to(small)?;
     agent.submit(
         store,

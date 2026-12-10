@@ -119,6 +119,39 @@ pub struct Agent<P> {
 }
 
 impl<P> Agent<P> {
+    /// The one way to build an agent: what a caller must choose, with the
+    /// state of a run that always starts empty (no memory, no extensions, no
+    /// utility agent, no request notes shown) set here. A caller that wants
+    /// memory or extensions adds them with [`Self::with_memory`] and
+    /// [`Self::with_extensions`].
+    pub fn new(
+        provider: P,
+        profile: Profile,
+        workspace: Workspace,
+        session: String,
+        approval: ApprovalMode,
+        max_rounds: Option<usize>,
+    ) -> Self {
+        Self {
+            provider,
+            memory: None,
+            extensions: None,
+            profile,
+            workspace,
+            session,
+            approval,
+            max_rounds,
+            utility: None,
+            notes_shown: Default::default(),
+        }
+    }
+
+    /// Give the agent a memory runtime (or none).
+    pub fn with_memory(mut self, memory: Option<crate::memory::MemoryRuntime>) -> Self {
+        self.memory = memory;
+        self
+    }
+
     /// Attach an [`ExtensionRuntime`] (MCP servers + `SKILL.md` skills) to this
     /// agent. Passing an empty runtime is a zero-overhead no-op.
     pub fn with_extensions(mut self, extensions: crate::mcp_bridge::ExtensionRuntime) -> Self {
@@ -277,18 +310,14 @@ impl Agent<Endpoint> {
         self.utility = small
             .map(|profile| {
                 profile.validate()?;
-                Ok::<_, anyhow::Error>(Box::new(Agent {
-                    provider: Endpoint::new(profile.clone())?,
-                    memory: None,
-                    extensions: None,
+                Ok::<_, anyhow::Error>(Box::new(Agent::new(
+                    Endpoint::new(profile.clone())?,
                     profile,
-                    workspace: self.workspace.clone(),
-                    session: self.session.clone(),
-                    approval: self.approval,
-                    max_rounds: None,
-                    utility: None,
-                    notes_shown: Default::default(),
-                }))
+                    self.workspace.clone(),
+                    self.session.clone(),
+                    self.approval,
+                    None,
+                )))
             })
             .transpose()?;
         Ok(())

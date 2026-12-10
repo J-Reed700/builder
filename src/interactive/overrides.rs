@@ -1076,18 +1076,14 @@ mod tests {
         let session = store
             .create("test", "local", workspace.path(), "sys")
             .unwrap();
-        let mut agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(effective.clone()).unwrap(),
-            memory: None,
-            profile: effective,
-            workspace: builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
+        let mut agent = Agent::new(
+            Endpoint::new(effective.clone()).unwrap(),
+            effective,
+            builder_tools::Workspace::unenforced(workspace.path()).unwrap(),
             session,
-            approval: builder::agent::ApprovalMode::ReadOnly,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            builder::agent::ApprovalMode::ReadOnly,
+            None,
+        );
 
         for (bad_args, expected) in [
             ("reset --save", "Usage: /model reset"),
@@ -1190,18 +1186,14 @@ mod tests {
             ProfileOverrides::default(),
         );
         let local = config.profiles["local"].clone();
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(local.clone()).unwrap(),
-            memory: None,
-            profile: local,
-            workspace: builder_tools::Workspace::unenforced(home.path()).unwrap(),
-            session: "s".into(),
-            approval: builder::agent::ApprovalMode::ReadOnly,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            Endpoint::new(local.clone()).unwrap(),
+            local,
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            "s".into(),
+            builder::agent::ApprovalMode::ReadOnly,
+            None,
+        );
         // Nothing is printed here: a switch that is then refused must not have
         // been announced.
         let (choice, notice) = resolve_typed_model(&agent, &state, None, "fast")

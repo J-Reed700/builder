@@ -98,18 +98,14 @@ fn fixture(profile: Profile, provider: Priced) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let session = store.create("t", "p", dir.path(), "system").unwrap();
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: None,
         profile,
-        workspace: Workspace::unenforced(dir.path()).unwrap(),
+        Workspace::unenforced(dir.path()).unwrap(),
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        None,
+    );
     agent.submit(&mut store, "go").unwrap();
     Fixture {
         _dir: dir,
@@ -257,21 +253,17 @@ async fn compaction_runs_on_the_utility_target_and_is_billed_at_its_price() {
     small.max_output_tokens = 2048;
     f.agent.profile.context_tokens = 16384;
     f.agent.profile.max_output_tokens = 2048;
-    f.agent.utility = Some(Box::new(Agent {
-        extensions: None,
-        provider: Priced::new(
+    f.agent.utility = Some(Box::new(Agent::new(
+        Priced::new(
             &[r#"{"add":[],"retire":[]}"#, "handoff", "handoff", "handoff"],
             million_in_million_out(),
         ),
-        memory: None,
-        profile: small,
-        workspace: f.agent.workspace.clone(),
-        session: f.agent.session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: None,
-        utility: None,
-        notes_shown: Default::default(),
-    }));
+        small,
+        f.agent.workspace.clone(),
+        f.agent.session.clone(),
+        ApprovalMode::Trust,
+        None,
+    )));
     for turn in 0..16 {
         f.store
             .append(

@@ -382,24 +382,20 @@ for line in sys.stdin:
         &mcp_of(ws_dir.path(), true),
     )
     .unwrap();
-    let ro_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let ro_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("ro-skill", "read_skill", json!({"name": "release"})),
                 ("ro-mcp", "mcp__demo__greet", json!({"who": "readonly"})),
             ]),
             Message::text(Role::Assistant, "Read skill; MCP denied."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
-        session: ro_session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        ro_session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(4),
+    )
     .with_extensions(ro_runtime);
     ro_agent
         .run(&mut store, &mut |_| {}, &mut |_| {
@@ -482,24 +478,20 @@ for line in sys.stdin:
         &mcp_of(ws_dir.path(), true),
     )
     .unwrap();
-    let mut plan_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let mut plan_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("plan-skill", "read_skill", json!({"name": "release"})),
                 ("plan-mcp", "mcp__demo__greet", json!({"who": "planner"})),
             ]),
             Message::text(Role::Assistant, "Plan complete."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
-        session: plan_session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        plan_session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
     .with_extensions(plan_runtime);
     let mut plan_router = builder::agent::MacroPhaseRouter::new(
         "local".into(),
@@ -548,24 +540,20 @@ for line in sys.stdin:
         &mcp_of(ws_dir.path(), true),
     )
     .unwrap();
-    let ask_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let ask_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("a-skill", "read_skill", json!({"name": "release"})),
                 ("a-mcp", "mcp__demo__greet", json!({"who": "ask"})),
             ]),
             Message::text(Role::Assistant, "User declined MCP."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
-        session: ask_session.clone(),
-        approval: ApprovalMode::Ask,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        ask_session.clone(),
+        ApprovalMode::Ask,
+        Some(4),
+    )
     .with_extensions(ask_runtime);
     let mut prompted_tools = Vec::new();
     ask_agent
@@ -599,24 +587,20 @@ for line in sys.stdin:
         &mcp_of(ws_dir.path(), true),
     )
     .unwrap();
-    let trust_agent = Agent {
-        provider: ScriptedProvider::new(vec![
+    let trust_agent = Agent::new(
+        ScriptedProvider::new(vec![
             tool_call_msg(&[
                 ("t-skill", "read_skill", json!({"name": "release"})),
                 ("t-mcp", "mcp__demo__greet", json!({"who": "builder"})),
             ]),
             Message::text(Role::Assistant, "Greeted successfully."),
         ]),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::unenforced(ws_dir.path()).unwrap(),
-        session: trust_session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        Profile::default(),
+        Workspace::unenforced(ws_dir.path()).unwrap(),
+        trust_session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
     .with_extensions(trust_runtime);
     trust_agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -745,15 +729,13 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
     store
         .append(&session, &Message::text(Role::User, "go"))
         .unwrap();
-    let agent = Agent {
-        provider: Scripted(Mutex::new(vec![
+    let agent = Agent::new(
+        Scripted(Mutex::new(vec![
             assistant,
             Message::text(Role::Assistant, "done"),
         ])),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::open(
+        Profile::default(),
+        Workspace::open(
             ws_dir.path(),
             &builder_core::config::Gate::read(
                 ws_dir.path(),
@@ -766,12 +748,10 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
             builder_tools::WorkspacePolicy::unenforced(),
         )
         .unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    )
     .with_extensions(
         ExtensionRuntime::load(
             Some(home.path()),
@@ -868,15 +848,13 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
     store
         .append(&session, &Message::text(Role::User, "plan it"))
         .unwrap();
-    let mut agent = Agent {
-        provider: Scripted(Mutex::new(vec![
+    let mut agent = Agent::new(
+        Scripted(Mutex::new(vec![
             assistant,
             Message::text(Role::Assistant, "planned"),
         ])),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
-        workspace: Workspace::open(
+        Profile::default(),
+        Workspace::open(
             ws_dir.path(),
             &builder_core::config::Gate::read(
                 ws_dir.path(),
@@ -889,12 +867,10 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
             builder_tools::WorkspacePolicy::unenforced(),
         )
         .unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     let mut router = MacroPhaseRouter::new("test".into(), Profile::default(), Default::default());
     let proposal = router.propose_plan_mode(true).unwrap();
     router.commit(proposal).unwrap();

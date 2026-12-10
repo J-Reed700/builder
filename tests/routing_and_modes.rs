@@ -225,18 +225,14 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         answer_msg("Updated hello.txt cleanly."),
     ]);
 
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local,
+        local,
         workspace,
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        Some(10),
+    );
     agent.submit(&mut store, "Update hello.txt").unwrap();
 
     let mut routed_events = Vec::new();
@@ -377,18 +373,14 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
         answer_msg("Fixed after escalating to cloud reviewer."),
     ]);
 
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local,
+        local,
         workspace,
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        Some(10),
+    );
     agent.submit(&mut store, "Fix data.txt").unwrap();
 
     let mut routed_events = Vec::new();
@@ -530,18 +522,14 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         answer_msg("Executed the plan."),
     ]);
 
-    let mut agent = Agent {
-        extensions: None,
+    let mut agent = Agent::new(
         provider,
-        memory: None,
-        profile: local,
+        local,
         workspace,
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(10),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        Some(10),
+    );
 
     // Turn 1: /plan on
     agent
@@ -838,18 +826,14 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
         ..Profile::default()
     };
 
-    let mut agent = Agent {
-        extensions: None,
-        provider: Endpoint::new(local_profile.clone()).unwrap(),
-        memory: None,
-        profile: local_profile,
+    let mut agent = Agent::new(
+        Endpoint::new(local_profile.clone()).unwrap(),
+        local_profile,
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(4),
+    );
 
     let mut emit = |_: AgentEvent| {};
     let mut approve = |_: &builder::agent::Approval<'_>| false;
@@ -1451,18 +1435,14 @@ fn routed_fixture(profile: Profile, replies: Vec<Message>) -> RoutedFixture {
     let mut store = Store::open(dir.path()).unwrap();
     let session = store.create("routed", "local", &ws_dir, "system").unwrap();
     let (provider, state) = RecordingProvider::new(replies);
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: None,
         profile,
-        workspace: Workspace::unenforced(&ws_dir).unwrap(),
+        Workspace::unenforced(&ws_dir).unwrap(),
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(12),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        Some(12),
+    );
     agent.submit(&mut store, "work").unwrap();
     RoutedFixture {
         _dir: dir,

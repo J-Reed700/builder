@@ -177,18 +177,14 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
     let mut store = Store::open(home.path()).unwrap();
     let mut profile = server.profile.clone();
     profile.context_tokens = 163_840;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     let mut notices = 0;
     agent
         .run(
@@ -300,18 +296,14 @@ async fn twelve_distinct_successful_reads_keep_discovery_tools_available() {
             )
             .unwrap();
     }
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
         session,
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::Trust,
+        Some(2),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -375,18 +367,14 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let mut recoveries = 0;
     agent
         .run(
@@ -446,18 +434,14 @@ async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit()
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -544,18 +528,14 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
             )
             .unwrap();
     }
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(20),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(20),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await
@@ -614,18 +594,14 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
             .complete_tool(&session, &id, "    1  export const arena = true;")
             .unwrap();
     }
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     let mut visible = String::new();
     agent
         .run(
@@ -691,18 +667,14 @@ async fn repeated_shell_loop_is_answered_not_run_at_the_fourth_request_after_res
     let session = store
         .create("repeated shell", "local", home.path(), "system")
         .unwrap();
-    let mut agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let mut agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     agent.submit(&mut store, "Answer without looping").unwrap();
     assert!(
         agent
@@ -783,18 +755,14 @@ async fn repeated_calls_inside_one_batch_run_to_the_limit_and_the_rest_are_answe
     let session = store
         .create("repeated batch", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(2),
+    );
     agent.submit(&mut store, "Do bounded work").unwrap();
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -847,18 +815,14 @@ async fn oversized_tool_batch_is_rejected_as_a_whole_before_dispatch() {
         .unwrap();
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(2),
+    );
     agent.submit(&mut store, "Do bounded work").unwrap();
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -910,18 +874,14 @@ async fn saved_repeated_shell_is_answered_not_run_on_resume() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -978,18 +938,14 @@ async fn saved_oversized_batch_is_rejected_before_resume_dispatch() {
     let mut store = Store::open(home.path()).unwrap();
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1033,18 +989,14 @@ async fn saved_duplicate_call_ids_are_rejected_before_resume_dispatch() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1084,18 +1036,14 @@ async fn saved_empty_call_id_is_rejected_before_resume_dispatch() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1135,18 +1083,14 @@ async fn saved_non_function_call_is_rejected_before_resume_dispatch() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1184,18 +1128,14 @@ async fn interrupted_claim_takes_precedence_over_saved_structure_validation() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1253,18 +1193,14 @@ async fn saved_call_cannot_reuse_an_earlier_generation_id_or_result() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1299,18 +1235,14 @@ async fn fresh_duplicate_call_ids_are_rejected_as_a_whole() {
     let session = store
         .create("fresh duplicate IDs", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     agent.submit(&mut store, "Run bounded work").unwrap();
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -1367,18 +1299,14 @@ async fn finished_tool_missing_from_legacy_projection_is_restored_without_reexec
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let mut tool_starts = 0;
     agent
         .run(
@@ -1449,18 +1377,14 @@ async fn uncertain_finished_projection_is_restored_then_pauses_without_dispatch(
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1531,18 +1455,14 @@ async fn completed_legacy_oversized_batch_can_resume_to_final_without_reexecutio
     let mut store = Store::open(home.path()).unwrap();
     let mut profile = server.profile.clone();
     profile.pipeline.tool_calls_per_response = 16;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let mut tool_starts = 0;
     agent
         .run(
@@ -1598,18 +1518,14 @@ async fn interrupted_claim_takes_precedence_over_saved_repetition_guard() {
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1669,18 +1585,14 @@ async fn uncertain_shell_cannot_be_replayed_with_a_new_id_or_timeout_on_retry() 
     drop(store);
 
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let first_error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1741,18 +1653,14 @@ async fn denied_shell_cannot_be_replayed_under_a_new_call_id() {
     let session = store
         .create("denied replay", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(3),
+    );
     agent.submit(&mut store, "Run the command").unwrap();
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read-only mode"))
@@ -1815,18 +1723,14 @@ async fn giant_read_returns_a_bounded_opening_then_a_targeted_read() {
     let session = store
         .create("bounded reads", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     agent
         .submit(&mut store, "Inspect the relevant function")
         .unwrap();
@@ -1861,18 +1765,14 @@ async fn read_inventory_survives_repeated_compaction_and_restart_even_if_model_f
     let session = store
         .create("read inventory", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     agent.submit(&mut store, "Implement the change").unwrap();
     for (id, path, result) in [
         // A result from before reads carried a metadata header.
@@ -2113,18 +2013,14 @@ async fn interrupted_tool_is_not_reexecuted_on_resume() {
     // Simulate a process crash after claiming execution but before committing result.
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(workspace.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(workspace.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await
@@ -2164,20 +2060,16 @@ async fn completed_tool_is_not_repeated_when_next_generation_fails() {
     let session = store
         .create("retry", "local", workspace.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(workspace.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(workspace.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
         // Stay outside the last-five-round notice: a new run refreshes that
         // ephemeral budget, while the conversation and retry body stay intact.
-        max_rounds: Some(10),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Some(10),
+    );
     agent.submit(&mut store, "write the file").unwrap();
     assert!(
         agent
@@ -2219,18 +2111,14 @@ async fn context_overflow_preserves_every_message_without_contacting_endpoint() 
         max_output_tokens: 512,
         ..server.profile.clone()
     };
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     agent.submit(&mut store, &"x".repeat(10_000)).unwrap();
     assert!(
         agent
@@ -2264,18 +2152,14 @@ async fn read_only_denies_model_mutations_and_records_denial() {
     let session = store
         .create("denial", "local", workspace.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(workspace.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(workspace.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(3),
+    );
     agent.submit(&mut store, "write").unwrap();
     agent
         .run(&mut store, &mut |_| {}, &mut |_| {
@@ -2311,18 +2195,14 @@ async fn cancelled_generation_leaves_durable_pending_turn() {
     let session = store
         .create("cancel", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: SlowProvider,
-        profile: Profile::default(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        SlowProvider,
+        Profile::default(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(3),
+    );
     agent.submit(&mut store, "keep this request").unwrap();
     assert!(
         tokio::time::timeout(
@@ -2572,18 +2452,14 @@ async fn follow_up_after_interruption_cancels_queued_tools_and_uses_new_instruct
     let session = store
         .create("redirect", "local", workspace.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(workspace.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(workspace.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "Implement the change").unwrap();
     store.append(&session, &tool_message()).unwrap();
     // Interrupt after a complete tool batch is saved but before dispatch.
@@ -2622,18 +2498,14 @@ async fn steering_persists_new_prompt_but_halts_for_uncertain_execution_even_in_
     let session = store
         .create("uncertain redirect", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "write").unwrap();
     store.append(&session, &tool_message()).unwrap();
     store.claim_tool(&session, "write_1").unwrap();
@@ -2685,18 +2557,14 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
     let session = store
         .create("rewind", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "abandoned task").unwrap();
     store.append(&session, &tool_message()).unwrap();
     store.claim_tool(&session, "write_1").unwrap();
@@ -2747,18 +2615,14 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
     let mut profile = server.profile.clone();
     profile.context_tokens = 20000;
     profile.max_output_tokens = 1024;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent
         .submit(&mut store, "Implement only Arena changes; do not commit.")
         .unwrap();
@@ -2848,18 +2712,14 @@ async fn compaction_preserves_exact_user_contract_and_corrections_despite_bad_su
     let session = store
         .create("contract", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
     let request =
         r#"Set chance to 0.00625. Preserve current damage. Return only JSON: {"damage":number}."#;
     agent.submit(&mut store, request).unwrap();
@@ -2926,18 +2786,14 @@ async fn failed_compaction_never_changes_context_or_dispatches_summary_tools() {
     let session = store
         .create("compact failure", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "old goal").unwrap();
     store
         .append(
@@ -2986,24 +2842,20 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
     let session = store
         .create("large compact", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Summarizer {
+    let agent = Agent::new(
+        Summarizer {
             requests: Default::default(),
         },
-        profile: Profile {
+        Profile {
             context_tokens: 10000,
             max_output_tokens: 1024,
             ..Profile::default()
         },
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(3),
+    );
     agent.submit(&mut store, "original goal").unwrap();
     let evidence = Message::text(Role::Assistant, "source 🦀\n".repeat(9000));
     store.append(&session, &evidence).unwrap();
@@ -3066,18 +2918,14 @@ async fn output_limit_recovery_is_bounded_and_never_executes_partial_tool_calls(
         let session = store
             .create("output retry", "local", home.path(), "system")
             .unwrap();
-        let agent = Agent {
-            extensions: None,
-            memory: None,
-            provider: Endpoint::new(server.profile.clone()).unwrap(),
-            profile: server.profile.clone(),
-            workspace: Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(8),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(8),
+        );
         agent.submit(&mut store, "write").unwrap();
         let result = agent
             .run(&mut store, &mut |_| {}, &mut |_| {
@@ -3118,18 +2966,14 @@ async fn cancelled_compaction_keeps_active_context_unchanged() {
     let session = store
         .create("cancel summary", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: SlowSummary,
-        profile: Profile::default(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        SlowSummary,
+        Profile::default(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "task").unwrap();
     store
         .append(
@@ -3161,18 +3005,14 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
     let session = store
         .create("denial summary", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "task").unwrap();
     store.append(&session, &tool_message()).unwrap();
     store.claim_tool(&session, "write_1").unwrap();
@@ -3235,18 +3075,14 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             max_output_tokens: 8192,
             ..server.profile.clone()
         };
-        let agent = Agent {
-            extensions: None,
-            memory: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
+        let agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
-            workspace: Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(5),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(5),
+        );
         agent.submit(&mut store, "Inspect source").unwrap();
         store
             .append(
@@ -3334,18 +3170,14 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
         max_output_tokens: 8192,
         ..server.profile.clone()
     };
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "Old request").unwrap();
     store
         .append(
@@ -3392,18 +3224,14 @@ async fn larger_compaction_generation_budget_does_not_allow_an_oversized_handoff
         max_output_tokens: 8192,
         ..server.profile.clone()
     };
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "Old request").unwrap();
     store
         .append(
@@ -3444,18 +3272,14 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         max_output_tokens: 8192,
         ..server.profile.clone()
     };
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(5),
+    );
     agent.submit(&mut store, "Original goal").unwrap();
     store
         .append(
@@ -3544,18 +3368,14 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
             let session = store
                 .create("retry", "local", home.path(), "system")
                 .unwrap();
-            let agent = Agent {
-                extensions: None,
-                memory: None,
-                provider: Endpoint::new(server.profile.clone()).unwrap(),
-                profile: server.profile.clone(),
-                workspace: Workspace::unenforced(home.path()).unwrap(),
-                session: session.clone(),
-                approval: ApprovalMode::Trust,
-                max_rounds: Some(4),
-                utility: None,
-                notes_shown: Default::default(),
-            };
+            let agent = Agent::new(
+                Endpoint::new(server.profile.clone()).unwrap(),
+                server.profile.clone(),
+                Workspace::unenforced(home.path()).unwrap(),
+                session.clone(),
+                ApprovalMode::Trust,
+                Some(4),
+            );
             agent.submit(&mut store, "answer this").unwrap();
             let before = store.messages(&session).unwrap().len();
             let mut retries = 0;
@@ -3617,18 +3437,14 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
             let session = store
                 .create("empty", "local", home.path(), "system")
                 .unwrap();
-            let agent = Agent {
-                extensions: None,
-                memory: None,
-                provider: Endpoint::new(server.profile.clone()).unwrap(),
-                profile: server.profile.clone(),
-                workspace: Workspace::unenforced(home.path()).unwrap(),
-                session: session.clone(),
-                approval: ApprovalMode::Trust,
-                max_rounds: Some(4),
-                utility: None,
-                notes_shown: Default::default(),
-            };
+            let agent = Agent::new(
+                Endpoint::new(server.profile.clone()).unwrap(),
+                server.profile.clone(),
+                Workspace::unenforced(home.path()).unwrap(),
+                session.clone(),
+                ApprovalMode::Trust,
+                Some(4),
+            );
             agent.submit(&mut store, "make a change").unwrap();
             let before = serde_json::to_value(store.messages(&session).unwrap()).unwrap();
             let mut visible = String::new();
@@ -3682,18 +3498,14 @@ async fn failed_model_request_during_progress_recovery_preserves_full_context() 
             .unwrap();
         seed_investigation(&mut store, &session);
         let original = store.messages(&session).unwrap();
-        let agent = Agent {
-            extensions: None,
-            memory: None,
-            provider: Endpoint::new(server.profile.clone()).unwrap(),
-            profile: server.profile.clone(),
-            workspace: Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(4),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(4),
+        );
         assert!(
             agent
                 .run(&mut store, &mut |_| {}, &mut |_| panic!(
@@ -3731,18 +3543,14 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
     seed_investigation(&mut store, &session);
     // This queued mutation must resolve before recovery guidance is generated.
     store.append(&session, &tool_message()).unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(5),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(5),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read-only policy"))
         .await
@@ -3822,18 +3630,14 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             .create("decision", "local", home.path(), "system")
             .unwrap();
         seed_investigation(&mut store, &session);
-        let agent = Agent {
-            extensions: None,
-            memory: None,
-            provider: Endpoint::new(server.profile.clone()).unwrap(),
-            profile: server.profile.clone(),
-            workspace: Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::Trust,
-            max_rounds: Some(16),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(16),
+        );
         let result = agent.run(&mut store, &mut |_| {}, &mut |_| true).await;
         let requests = server.mock.requests.lock().unwrap();
         // Tool declarations remain 100% static across all rounds to preserve KV prefix caches.
@@ -3922,18 +3726,14 @@ async fn invalid_research_loop_keeps_recovery_guidance_until_the_model_recovers(
         let original = store.history_messages(&session).unwrap();
         drop(store);
         let mut store = Store::open(home.path()).unwrap();
-        let agent = Agent {
-            extensions: None,
-            memory: None,
-            provider: Endpoint::new(server.profile.clone()).unwrap(),
-            profile: server.profile.clone(),
-            workspace: Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(12),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::ReadOnly,
+            Some(12),
+        );
         let result = agent
             .run(&mut store, &mut |_| {}, &mut |_| {
                 panic!("invalid requests cannot execute")
@@ -3973,18 +3773,14 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
     let session = store
         .create("evidence ids", "local", workspace.root(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        memory: None,
-        profile: server.profile.clone(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(3),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(3),
+    );
     agent.submit(&mut store, "Inspect the contract").unwrap();
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -4095,18 +3891,15 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
         let original = store.history_messages(&session).unwrap();
         drop(store);
         let mut store = Store::open(home.path()).unwrap();
-        let agent = Agent {
-            extensions: None,
-            memory: Some(builder::memory::MemoryRuntime::lexical()),
-            provider: Endpoint::new(server.profile.clone()).unwrap(),
-            profile: server.profile.clone(),
-            workspace: Workspace::unenforced(home.path()).unwrap(),
-            session: session.clone(),
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(20),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::ReadOnly,
+            Some(20),
+        )
+        .with_memory(Some(builder::memory::MemoryRuntime::lexical()));
         agent
             .run(&mut store, &mut |_| {}, &mut |_| {
                 panic!("read-only question")
@@ -4182,18 +3975,14 @@ async fn recorded_outcomes_distinguish_real_edits_noops_and_execution_errors() {
     let session = store
         .create("outcomes", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(4),
+    );
     agent.submit(&mut store, "Write the file").unwrap();
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -4224,18 +4013,14 @@ async fn productive_work_passes_twenty_rounds_and_budget_pause_resumes_pending_c
     let session = store
         .create("budget", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(21),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(21),
+    );
     agent
         .submit(&mut store, "Perform the requested writes and verify.")
         .unwrap();
@@ -4374,18 +4159,14 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
             )
             .unwrap();
     }
-    let agent = Agent {
-        extensions: None,
-        memory: None,
+    let agent = Agent::new(
         provider,
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(1),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(1),
+    );
     let mut fractions = Vec::new();
     let mut compacted = false;
     assert!(
@@ -4430,18 +4211,14 @@ async fn malformed_tool_json_retries_and_succeeds_within_max_attempts() {
     let session = store
         .create("malformed retry", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     agent.submit(&mut store, "inspect").unwrap();
     let mut retries = 0usize;
     agent
@@ -4486,18 +4263,14 @@ async fn sse_eof_without_trailing_blank_line_still_commits_reply() {
     let session = store
         .create("eof flush", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     agent.submit(&mut store, "hello").unwrap();
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -4551,18 +4324,14 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
     let mut profile = server.profile.clone();
     profile.context_tokens = 131_072;
     profile.max_output_tokens = 16_384;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(8),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(8),
+    );
     agent.submit(&mut store, "read a.txt and answer").unwrap();
     let mut recoveries = Vec::new();
     agent
@@ -4624,18 +4393,14 @@ async fn a_rejected_response_still_ends_the_response_so_the_next_one_may_grow() 
     profile.context_tokens = 131_072;
     profile.max_output_tokens = 4_096;
     profile.pipeline.completion_retries = 1;
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(10),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(10),
+    );
     agent.submit(&mut store, "answer").unwrap();
     let error = agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -4686,18 +4451,14 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
     let session = store
         .create("calibrated", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
         profile,
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(2),
+    );
     let background = "a".repeat(26_000);
     agent.submit(&mut store, &background).unwrap();
     let mut compactions = 0;
@@ -4764,18 +4525,14 @@ fn session_agent(
     session: &str,
     max_rounds: usize,
 ) -> Agent<Endpoint> {
-    Agent {
-        memory: None,
-        extensions: None,
-        provider: Endpoint::new(profile.clone()).unwrap(),
-        profile: profile.clone(),
-        workspace: Workspace::unenforced(home).unwrap(),
-        session: session.to_owned(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(max_rounds),
-        utility: None,
-        notes_shown: Default::default(),
-    }
+    Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
+        profile.clone(),
+        Workspace::unenforced(home).unwrap(),
+        session.to_owned(),
+        ApprovalMode::Trust,
+        Some(max_rounds),
+    )
 }
 
 /// Builder's raw estimate of the saved conversation.
@@ -5073,18 +4830,14 @@ async fn real_usage_and_timings_surface_through_agent_events() {
     let session = store
         .create("usage telemetry", "local", home.path(), "system")
         .unwrap();
-    let agent = Agent {
-        extensions: None,
-        memory: None,
-        provider: Endpoint::new(server.profile.clone()).unwrap(),
-        profile: server.profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
+    let agent = Agent::new(
+        Endpoint::new(server.profile.clone()).unwrap(),
+        server.profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
         session,
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     agent.submit(&mut store, "ping").unwrap();
     let mut usages = Vec::new();
     agent
@@ -5222,18 +4975,14 @@ async fn a_later_usage_report_without_prompt_tokens_keeps_the_earlier_count() {
     let session = store
         .create("split usage", "local", home.path(), "system")
         .unwrap();
-    let first = Agent {
-        extensions: None,
-        memory: None,
-        provider: SplitUsage,
-        profile: profile.clone(),
-        workspace: Workspace::unenforced(home.path()).unwrap(),
-        session: session.clone(),
-        approval: ApprovalMode::Trust,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+    let first = Agent::new(
+        SplitUsage,
+        profile.clone(),
+        Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(2),
+    );
     first.submit(&mut store, &"a".repeat(FIRST_BYTES)).unwrap();
     let counted = raw_tokens(&store, &session);
     first

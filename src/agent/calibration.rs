@@ -253,18 +253,14 @@ mod tests {
     use builder_tools::Workspace;
 
     fn agent_for(profile: &Profile, home: &std::path::Path, session: &str) -> Agent<Endpoint> {
-        Agent {
-            provider: Endpoint::new(profile.clone()).unwrap(),
-            memory: None,
-            extensions: None,
-            profile: profile.clone(),
-            workspace: Workspace::unenforced(home).unwrap(),
-            session: session.to_owned(),
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        }
+        Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
+            profile.clone(),
+            Workspace::unenforced(home).unwrap(),
+            session.to_owned(),
+            ApprovalMode::Trust,
+            None,
+        )
     }
 
     fn size(conversation: usize, overhead: usize) -> RequestSize {

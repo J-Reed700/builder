@@ -89,18 +89,9 @@ pub(super) fn start_compaction(
                 let mut store = Store::open(&home)?;
                 let memory = builder::memory::MemoryRuntime::from_config(&config)?;
                 let provider = Endpoint::new(profile.clone())?;
-                let mut compact_agent = Agent {
-                    extensions: None,
-                    provider,
-                    memory,
-                    profile,
-                    workspace,
-                    session,
-                    approval,
-                    max_rounds,
-                    utility: None,
-                    notes_shown: Default::default(),
-                };
+                let mut compact_agent =
+                    Agent::new(provider, profile, workspace, session, approval, max_rounds)
+                        .with_memory(memory);
                 compact_agent.route_utility_to(utility)?;
                 let event_state = worker_state.clone();
                 let session_for_interrupt = compact_agent.session.clone();
@@ -263,18 +254,14 @@ mod tests {
             stream: false,
             ..Profile::default()
         };
-        Agent {
-            extensions: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
-            memory: None,
+        Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
             workspace,
             session,
-            approval: ApprovalMode::Trust,
-            max_rounds: None,
-            utility: None,
-            notes_shown: Default::default(),
-        }
+            ApprovalMode::Trust,
+            None,
+        )
     }
 
     async fn settled(task: &CompactionTask) {

@@ -171,26 +171,23 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                 let workspace = Workspace::unenforced(root.path())?;
                 let mut store = Store::open(home.path())?;
                 let session = store.create(case.name, "eval", workspace.root(), SYSTEM)?;
-                let agent = Agent {
-                    extensions: None,
-                    provider: Ablation {
+                let agent = Agent::new(
+                    Ablation {
                         inner: Endpoint::new(profile.clone())?,
                         research: mode == "research",
                         calls: AtomicUsize::new(0),
                     },
-                    profile: profile.clone(),
+                    profile.clone(),
                     workspace,
-                    session: session.clone(),
-                    approval: ApprovalMode::Ask,
-                    max_rounds: Some(30),
-                    memory: if mode == "baseline" {
-                        None
-                    } else {
-                        Some(MemoryRuntime::lexical())
-                    },
-                    utility: None,
-                    notes_shown: Default::default(),
-                };
+                    session.clone(),
+                    ApprovalMode::Ask,
+                    Some(30),
+                )
+                .with_memory(if mode == "baseline" {
+                    None
+                } else {
+                    Some(MemoryRuntime::lexical())
+                });
                 agent.submit(&mut store,&format!("{} Only src/lib.rs and tests/regression.rs may be changed. The only allowed executable check is exactly cargo test --offline --quiet. No external services or commits. Finish by reporting checked and unverified behavior.",case.request))?;
                 if mode == "research" {
                     let plan = Request::Plan {

@@ -118,20 +118,16 @@ async fn run_call(
     if let Some(hooks) = hooks {
         workspace = workspace.with_hooks(hooks);
     }
-    let agent = Agent {
-        provider: Scripted(Mutex::new(
+    let agent = Agent::new(
+        Scripted(Mutex::new(
             [call(&command), Message::text(Role::Assistant, "done")].into(),
         )),
-        memory: None,
-        extensions: None,
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
+        session.clone(),
         approval,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        Some(4),
+    );
     agent.submit(&mut store, "go").unwrap();
     let mut approvals = 0;
     agent

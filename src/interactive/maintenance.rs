@@ -393,18 +393,15 @@ mod tests {
         config.memory.embedding_backend = EmbeddingBackend::Remote;
         config.memory.embedding_profile = Some("test".into());
         config.profiles.insert("test".into(), profile.clone());
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
+        let agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
-            memory: builder::memory::MemoryRuntime::from_config(&config).unwrap(),
             workspace,
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(2),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::ReadOnly,
+            Some(2),
+        )
+        .with_memory(builder::memory::MemoryRuntime::from_config(&config).unwrap());
         let mut task = start_memory_task(&agent, home.path(), &config);
         assert_eq!(
             agent.profile.extra_body["chat_template_kwargs"]["enable_thinking"],
@@ -588,18 +585,15 @@ mod tests {
         config.memory.enabled = true;
         config.memory.embedding_backend = EmbeddingBackend::Lexical;
         config.profiles.insert("local".into(), profile.clone());
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
+        let agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
-            memory: builder::memory::MemoryRuntime::from_config(&config).unwrap(),
             workspace,
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(2),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::ReadOnly,
+            Some(2),
+        )
+        .with_memory(builder::memory::MemoryRuntime::from_config(&config).unwrap());
 
         let mut task = start_memory_task(&agent, home.path(), &config);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -742,18 +736,15 @@ mod tests {
         config.memory.enabled = true;
         config.memory.embedding_backend = EmbeddingBackend::Lexical;
         config.profiles.insert("local".into(), profile.clone());
-        let agent = Agent {
-            extensions: None,
-            provider: Endpoint::new(profile.clone()).unwrap(),
+        let agent = Agent::new(
+            Endpoint::new(profile.clone()).unwrap(),
             profile,
-            memory: builder::memory::MemoryRuntime::from_config(&config).unwrap(),
             workspace,
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(2),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::ReadOnly,
+            Some(2),
+        )
+        .with_memory(builder::memory::MemoryRuntime::from_config(&config).unwrap());
 
         let mut task = start_memory_task(&agent, home.path(), &config);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {

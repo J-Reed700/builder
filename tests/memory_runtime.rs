@@ -336,18 +336,15 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
         ]),
         requests: Mutex::new(vec![]),
     };
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        memory: Some(memory),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    )
+    .with_memory(Some(memory));
     agent
         .run(&mut store, &mut |_| {}, &mut |_| panic!("read only"))
         .await
@@ -384,18 +381,15 @@ async fn eligible_memory_maintenance_never_delays_the_foreground_answer() {
         )]),
         requests: Mutex::new(vec![]),
     };
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: Some(MemoryRuntime::lexical()),
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(1),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(1),
+    )
+    .with_memory(Some(MemoryRuntime::lexical()));
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -445,21 +439,18 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
         if uncertain {
             store.claim_tool(&session, "forget1").unwrap();
         }
-        let agent = Agent {
-            extensions: None,
-            provider: Replies {
+        let agent = Agent::new(
+            Replies {
                 replies: Mutex::new(vec![]),
                 requests: Mutex::new(vec![]),
             },
-            memory: Some(memory),
-            profile: Profile::default(),
+            Profile::default(),
             workspace,
-            session: session.clone(),
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(1),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            session.clone(),
+            ApprovalMode::ReadOnly,
+            Some(1),
+        )
+        .with_memory(Some(memory));
         assert!(
             agent
                 .run(&mut store, &mut |_| {}, &mut |_| panic!(
@@ -729,18 +720,15 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
     );
     assert!(provider.requests.lock().unwrap().is_empty());
     read(&mut store, &session, &workspace, "fresh").await;
-    let agent = Agent {
-        extensions: None,
+    let agent = Agent::new(
         provider,
-        memory: Some(memory),
-        profile: Profile::default(),
+        Profile::default(),
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    )
+    .with_memory(Some(memory));
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
@@ -1078,9 +1066,8 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
     let mut profile = Profile::default();
     profile.pipeline.code_index_semantic = false;
     builder::code_index::refresh(&mut store, &workspace, &profile.pipeline).unwrap();
-    let agent = Agent {
-        extensions: None,
-        provider: Replies {
+    let agent = Agent::new(
+        Replies {
             replies: Mutex::new(vec![Message::text(
                 Role::Assistant,
                 "The indexed location is shield.rs.",
@@ -1089,13 +1076,10 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         },
         profile,
         workspace,
-        session: session.clone(),
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(2),
-        memory: None,
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        Some(2),
+    );
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await

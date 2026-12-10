@@ -182,18 +182,14 @@ async fn instruction_hierarchy_preserves_static_kv_prefix_and_injects_dynamic_ru
     });
     let round2_reply = Message::text(Role::Assistant, "tick returns 42.");
 
-    let agent = Agent {
-        extensions: None,
-        provider: ScriptedProvider::new(vec![round1_reply, round2_reply]),
-        memory: None,
-        profile: Profile::default(),
+    let agent = Agent::new(
+        ScriptedProvider::new(vec![round1_reply, round2_reply]),
+        Profile::default(),
         workspace,
         session,
-        approval: ApprovalMode::ReadOnly,
-        max_rounds: Some(4),
-        utility: None,
-        notes_shown: Default::default(),
-    };
+        ApprovalMode::ReadOnly,
+        Some(4),
+    );
 
     agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
@@ -432,18 +428,14 @@ async fn instruction_warnings_are_reported_once_per_run_in_every_workspace() {
                 arguments: json!({"path": "a.txt"}).to_string(),
             },
         });
-        let agent = Agent {
-            extensions: None,
-            provider: ScriptedProvider::new(vec![read, Message::text(Role::Assistant, "Done.")]),
-            memory: None,
-            profile: Profile::default(),
+        let agent = Agent::new(
+            ScriptedProvider::new(vec![read, Message::text(Role::Assistant, "Done.")]),
+            Profile::default(),
             workspace,
             session,
-            approval: ApprovalMode::ReadOnly,
-            max_rounds: Some(4),
-            utility: None,
-            notes_shown: Default::default(),
-        };
+            ApprovalMode::ReadOnly,
+            Some(4),
+        );
         let mut notices = Vec::new();
         agent
             .run(
