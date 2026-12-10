@@ -48,7 +48,7 @@ npm run test:browser:ui
 | Layer | Scope | Main cases |
 | --- | --- | --- |
 | Rust unit and integration | `src/`, `crates/`, `tests/*.rs` | Persistence, tool claims, crash recovery, stale observations, permissions, provider retries, streaming, budgets, research, memory, code retrieval, scheduling, concurrency, compaction, protocol boundaries, CLI commands driven through the real binary (`tests/cli_commands.rs`), endpoint conformance probes, and gateway pairing with the real gateway in-process (`tests/gateway_pairing.rs`) |
-| Jest + jsdom | `tests/web/` | Production HTML and JavaScript; authentication, gateway setup, drafts, busy/archive states, approval decisions, pagination, bounded exports, queued sends, stale responses, clipboard failures, focus, and error recovery |
+| Jest + jsdom | `tests/web/` | Production HTML and JavaScript; authentication, gateway setup, drafts, busy/archive states, approval decisions and grants, the command palette built from `GET /api/commands`, undo confirmation, plan mode and attachments, the memory/schedule/doctor/settings dialogs, markdown link safety, polling back-off, pagination, bounded exports, queued sends, stale responses, clipboard failures, focus, and error recovery |
 | Playwright + actual Builder process | `tests/browser/` | Login/reload/disconnect, durable Unicode history, actual approved/denied writes, read-only policy, lost acknowledgements, duplicate input, pause/retry/cancel, provider failure, compaction queues, chat management, exports, scoped folders, hostile HTML, and viewport/focus behavior |
 | Unix PTY | `tests/terminal_*.py` | Large paste, resize, interruption, rewind, compaction, pipeline settings, and memory menus in raw and plain terminals |
 | Retrieval gates | `eval/retrieval/`, `tests/retrieval_eval_cli.py` | Held-out query quality, manifest validity, and nonzero exit status when quality falls below the gate |
@@ -73,6 +73,45 @@ Unicode SSE fixture and compare 32,768 deterministic composer operations against
 an independent reference model. Boundary tests check UTF-8 byte limits, full
 rejection without partial mutation, bounded undo, malformed API requests, and
 multiline SSE size accounting.
+
+## Contract fixtures: Rust and the browser tests share the real JSON
+
+The web client is tested against the JSON the host really sends. Each remote
+route has a fixture in `tests/web/fixtures/<name>.json`. A Rust test in
+`tests/remote.rs` calls the real route and compares the response with that file
+through `assert_fixture(name, &value)`; the Jest suite loads the same file with
+`fixture(name)` from `tests/web/harness.cjs`. A change to a response therefore
+fails the Rust test until the fixture is regenerated, and the regenerated file
+then fails any Jest test whose expectations no longer match. Neither side can
+drift on its own.
+
+```bash
+cargo test --test remote                      # fails with a message when a fixture differs
+UPDATE_FIXTURES=1 cargo test --test remote    # rewrites the fixtures; review and commit the diff
+npm test
+```
+
+To give a new route a fixture:
+
+1. In `tests/remote.rs`, drive the route through the `Host` harness and finish
+   with `assert_fixture("<name>", &value)`. Use a deterministic setup (fixed
+   keys and text); if a response carries ids, times or paths, replace them with
+   constants in the test before comparing, so the file is stable.
+2. Run once with `UPDATE_FIXTURES=1` and commit the new file.
+3. Use `fixture('<name>')` in `tests/web/*.test.cjs`, either as the harness's
+   default answer or through `app.override(...)`. Do not hand-write the JSON a
+   server would send.
+
+Current names: `commands`, `status`, `status_no_grant`, `session`, `models`,
+`files`, `memories`, `memories_consolidate`, `schedules`, `diagnostics`, `undo`,
+`undo_confirmation`, `escalate`. Only `commands` is written by a Rust test so far; the
+others follow `pr19-api.md` until their routes' tests take them over.
+
+`tests/browser` journeys for the schedules, memory, doctor, file and model
+dialogs skip themselves when the host answers 404 for the route, and run as
+soon as it exists. Playwright 1.64 needs its own browser build
+(`npx playwright install chromium`); without it the whole browser suite fails
+at launch.
 
 ## Coverage and reports
 
