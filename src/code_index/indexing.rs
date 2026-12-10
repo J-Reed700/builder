@@ -5,12 +5,11 @@ use builder_core::domain::code_index::CodeIndexRepository;
 use builder_core::{
     config::PipelineSettings,
     domain::code_index::{CodeChunk, CodeIndexStatus},
-    store::{CodeIndexGuard, Store},
 };
 use builder_tools::Workspace;
 
 pub fn refresh(
-    store: &mut Store,
+    store: &mut impl CodeIndexRepository,
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
@@ -23,9 +22,9 @@ pub fn refresh(
     refresh_locked(store, &writer, workspace, settings)
 }
 
-pub(super) fn refresh_locked(
-    store: &mut Store,
-    writer: &CodeIndexGuard,
+pub(super) fn refresh_locked<S: CodeIndexRepository>(
+    store: &mut S,
+    writer: &S::Writer,
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
@@ -39,7 +38,7 @@ pub(super) fn refresh_locked(
 }
 
 pub async fn maintain(
-    store: &mut Store,
+    store: &mut impl CodeIndexRepository,
     workspace: &Workspace,
     embeddings: Option<&EmbeddingRuntime>,
     settings: &PipelineSettings,
@@ -102,13 +101,16 @@ pub async fn maintain(
     Ok(())
 }
 
-pub fn status(store: &Store, workspace: &Workspace) -> Result<Option<CodeIndexStatus>> {
+pub fn status(
+    store: &impl CodeIndexRepository,
+    workspace: &Workspace,
+) -> Result<Option<CodeIndexStatus>> {
     store.code_index_status(&scope(workspace))
 }
 
-pub(super) async fn refresh_history_locked(
-    store: &mut Store,
-    writer: &CodeIndexGuard,
+pub(super) async fn refresh_history_locked<S: CodeIndexRepository>(
+    store: &mut S,
+    writer: &S::Writer,
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
@@ -126,7 +128,7 @@ pub(super) async fn refresh_history_locked(
 }
 
 pub fn coverage(
-    store: &Store,
+    store: &impl CodeIndexRepository,
     workspace: &Workspace,
     embeddings: Option<&EmbeddingRuntime>,
 ) -> Result<Option<(usize, usize)>> {
@@ -137,7 +139,7 @@ pub fn coverage(
 }
 
 pub fn query_summary(
-    store: &Store,
+    store: &impl CodeIndexRepository,
     workspace: &Workspace,
 ) -> Result<builder_core::domain::code_index::CodeQuerySummary> {
     store.code_index_query_summary(&scope(workspace))

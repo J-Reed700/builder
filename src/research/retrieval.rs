@@ -10,7 +10,6 @@ use builder_core::{
     config::PipelineSettings,
     domain::protocol::{Message, Role},
     domain::research::{Record, Request},
-    store::Store,
 };
 use builder_tools::{
     Workspace,
@@ -19,11 +18,15 @@ use builder_tools::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub fn status(store: &Store, session: &str, workspace: &Workspace) -> Result<Value> {
+pub fn status(
+    store: &(impl ResearchRepository + SessionRepository),
+    session: &str,
+    workspace: &Workspace,
+) -> Result<Value> {
     status_with_settings(store, session, workspace, &PipelineSettings::default())
 }
 pub fn status_with_settings(
-    store: &Store,
+    store: &(impl ResearchRepository + SessionRepository),
     session: &str,
     workspace: &Workspace,
     settings: &PipelineSettings,
@@ -89,7 +92,7 @@ pub fn status_with_settings(
 }
 
 pub fn packet(
-    store: &Store,
+    store: &(impl ResearchRepository + SessionRepository),
     session: &str,
     workspace: &Workspace,
     procedures_enabled: bool,
@@ -103,7 +106,7 @@ pub fn packet(
     )
 }
 pub fn packet_with_settings(
-    store: &Store,
+    store: &(impl ResearchRepository + SessionRepository),
     session: &str,
     workspace: &Workspace,
     procedures_enabled: bool,
@@ -137,7 +140,7 @@ pub fn packet_with_settings(
 }
 
 pub fn packet_with_settings_for_phase(
-    store: &Store,
+    store: &(impl ResearchRepository + SessionRepository),
     session: &str,
     workspace: &Workspace,
     procedures_enabled: bool,
