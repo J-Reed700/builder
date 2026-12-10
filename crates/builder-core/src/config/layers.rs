@@ -44,8 +44,8 @@
 //! Never: endpoints, credentials, headers, transport, request-body fields,
 //! pricing, fallbacks, per-model entries, new profiles or trust.
 use super::{
-    Config, ModelResolution, Profile, ProfileOverrides, RoleTarget, overrides::OverrideLayer,
-    trust::Gate,
+    Config, ModelResolution, PermissionsConfig, Profile, ProfileOverrides, RoleTarget,
+    overrides::OverrideLayer, trust::Gate,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -93,6 +93,22 @@ pub struct ProjectPermissions {
     pub allow_shell_prefixes: Option<Vec<String>>,
 }
 
+impl ProjectPermissions {
+    /// The same check the user's own `[permissions]` gets: a blank entry would
+    /// match every command, and one with a line break can never match.
+    fn validate(&self) -> Result<()> {
+        PermissionsConfig {
+            deny_tools: self.deny_tools.clone(),
+            deny_shell_prefixes: self.deny_shell_prefixes.clone(),
+            ask_tools: self.ask_tools.clone(),
+            ask_shell_prefixes: self.ask_shell_prefixes.clone(),
+            allow_tools: self.allow_tools.clone().unwrap_or_default(),
+            allow_shell_prefixes: self.allow_shell_prefixes.clone().unwrap_or_default(),
+        }
+        .validate()
+    }
+}
+
 /// `[sandbox]` in a project file: it may only ask for more isolation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -132,6 +148,7 @@ impl ProjectConfig {
                 "system_prompt must be text of at most {MAX_SYSTEM_PROMPT_BYTES} bytes"
             );
         }
+        self.permissions.validate()?;
         ensure!(
             self.sandbox.enabled != Some(false),
             "sandbox.enabled = false would loosen the sandbox; a project can only turn it on"
@@ -990,6 +1007,43 @@ mod tests {
             let message = format!("{:#}", project(root.path()).unwrap_err());
             assert!(message.contains("system_prompt"), "{message}");
         }
+    }
+
+    /// A project's `[permissions]` entries get the check the user's own get: an
+    /// entry that can never match is an error naming the field and the file.
+    #[test]
+    fn a_project_permission_entry_that_can_never_match_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        for (field, entry) in [
+            ("deny_shell_prefixes", ""),
+            ("ask_shell_prefixes", "  "),
+            ("deny_tools", "\t"),
+            ("ask_tools", "a\nb"),
+            ("deny_shell_prefixes", "rm *"),
+            ("ask_shell_prefixes", "git push; ls"),
+            ("deny_tools", "*"),
+        ] {
+            for relative in PROJECT_FILES {
+                std::fs::create_dir_all(root.path().join(relative).parent().unwrap()).unwrap();
+                std::fs::write(
+                    root.path().join(relative),
+                    format!("[permissions]\n{field} = [{entry:?}]\n"),
+                )
+                .unwrap();
+                let message = format!("{:#}", project(root.path()).unwrap_err());
+                assert!(
+                    message.contains(&format!("permissions.{field}")) && message.contains(relative),
+                    "{relative} {field}: {message}"
+                );
+                std::fs::remove_file(root.path().join(relative)).unwrap();
+            }
+        }
+        std::fs::write(
+            root.path().join(".builder.toml"),
+            "[permissions]\ndeny_shell_prefixes = [\"rm -rf\"]\nallow_tools = [\"\"]\n",
+        )
+        .unwrap();
+        assert!(project(root.path()).is_err(), "allow lists are checked too");
     }
 
     #[test]
