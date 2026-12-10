@@ -1,6 +1,7 @@
 use super::{clip, scope, watcher::CodeIndexWatch};
 use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
+use builder_core::domain::code_index::CodeIndexRepository;
 use builder_core::{
     config::PipelineSettings,
     domain::code_index::{CodeChunk, CodeIndexStatus},

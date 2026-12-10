@@ -1,5 +1,6 @@
 use super::*;
 use crate::memory::MemoryRuntime;
+use builder_core::domain::code_index::CodeIndexRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::PipelineSettings,

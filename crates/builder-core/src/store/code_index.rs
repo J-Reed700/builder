@@ -1,13 +1,14 @@
 //! Atomic generations, vectors, graph lookups, and retrieval telemetry.
-use super::{CodeIndexGuard, Store};
+use super::{CodeIndexGuard, Store, lock_contended, private_lock_options};
 use crate::{
     domain::code_index::{
-        CodeChunk, CodeHistoryEntry, CodeHistorySnapshot, CodeIndexSnapshot, CodeIndexStatus,
-        CodeQuerySummary, CodeQueryTelemetry,
+        CodeChunk, CodeHistoryEntry, CodeHistorySnapshot, CodeIndexRepository, CodeIndexSnapshot,
+        CodeIndexStatus, CodeQuerySummary, CodeQueryTelemetry,
     },
     domain::memory::validate_vector,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
 use rusqlite::{OptionalExtension, params};
 
 pub(super) const SCHEMA: &str = "
@@ -63,8 +64,26 @@ CREATE INDEX IF NOT EXISTS code_index_symbols_path
  ON code_index_symbols(scope,path);
 UPDATE code_index_state SET status='stale';";
 
-impl Store {
-    pub fn code_index_status(&self, scope: &str) -> Result<Option<CodeIndexStatus>> {
+impl CodeIndexRepository for Store {
+    type Writer = CodeIndexGuard;
+
+    fn try_code_index_lock(&self, scope: &str) -> Result<Option<CodeIndexGuard>> {
+        let path = self.index_path(scope, "lock")?;
+        if let Some(parent) = path.parent() {
+            crate::config::ensure_home(parent)?;
+        }
+        let file = private_lock_options().open(path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(CodeIndexGuard {
+                file,
+                scope: scope.to_owned(),
+            })),
+            Err(error) if lock_contended(&error) => Ok(None),
+            Err(error) => Err(error).context("Could not acquire code index maintenance lock"),
+        }
+    }
+
+    fn code_index_status(&self, scope: &str) -> Result<Option<CodeIndexStatus>> {
         Ok(self.index(scope)?.query_row(
             "SELECT generation,snapshot_hash,status,completed_at,files,chunks,source_bytes,skipped
              FROM code_index_state WHERE scope=?1",
@@ -77,9 +96,7 @@ impl Store {
         ).optional()?)
     }
 
-    /// Atomically publish a complete generation. The prior generation remains
-    /// visible if validation, serialization, or any SQLite write fails.
-    pub fn code_index_replace(
+    fn code_index_replace(
         &mut self,
         writer: &CodeIndexGuard,
         snapshot: &CodeIndexSnapshot,
@@ -206,7 +223,7 @@ impl Store {
         Ok(true)
     }
 
-    pub fn code_index_lexical(
+    fn code_index_lexical(
         &self,
         scope: &str,
         expression: &str,
@@ -232,7 +249,7 @@ impl Store {
         .collect()
     }
 
-    pub fn code_index_pending_vectors(
+    fn code_index_pending_vectors(
         &self,
         scope: &str,
         fingerprint: &str,
@@ -251,7 +268,7 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    pub fn code_index_set_vectors(
+    fn code_index_set_vectors(
         &mut self,
         writer: &CodeIndexGuard,
         fingerprint: &str,
@@ -289,7 +306,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn code_index_dense(
+    fn code_index_dense(
         &self,
         scope: &str,
         fingerprint: &str,
@@ -322,11 +339,7 @@ impl Store {
         .collect()
     }
 
-    pub fn code_index_vector_coverage(
-        &self,
-        scope: &str,
-        fingerprint: &str,
-    ) -> Result<(usize, usize)> {
+    fn code_index_vector_coverage(&self, scope: &str, fingerprint: &str) -> Result<(usize, usize)> {
         Ok(self.index(scope)?.query_row(
             "SELECT COUNT(DISTINCT CASE WHEN v.content_hash IS NOT NULL THEN c.content_hash END),
                     COUNT(DISTINCT c.content_hash)
@@ -337,7 +350,7 @@ impl Store {
         )?)
     }
 
-    pub fn code_index_remove_path(&mut self, writer: &CodeIndexGuard, path: &str) -> Result<()> {
+    fn code_index_remove_path(&mut self, writer: &CodeIndexGuard, path: &str) -> Result<()> {
         let scope = writer.scope();
         let mut index = self.index(scope)?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -366,13 +379,7 @@ impl Store {
         Ok(())
     }
 
-    /// Record a failed complete scan without deleting or replacing the last
-    /// queryable generation.
-    pub fn code_index_record_failure(
-        &mut self,
-        writer: &CodeIndexGuard,
-        detail: &str,
-    ) -> Result<()> {
+    fn code_index_record_failure(&mut self, writer: &CodeIndexGuard, detail: &str) -> Result<()> {
         let scope = writer.scope();
         let mut detail = detail.replace(['\r', '\n'], " ");
         if detail.len() > 500 {
@@ -388,9 +395,7 @@ impl Store {
         Ok(())
     }
 
-    /// Persist bounded retrieval diagnostics. This records navigation metadata,
-    /// not source excerpts, prompts, model output, or credentials.
-    pub fn code_index_record_query(
+    fn code_index_record_query(
         &mut self,
         writer: &CodeIndexGuard,
         telemetry: &CodeQueryTelemetry,
@@ -440,7 +445,7 @@ impl Store {
         Ok(id)
     }
 
-    pub fn code_index_query_summary(&self, scope: &str) -> Result<CodeQuerySummary> {
+    fn code_index_query_summary(&self, scope: &str) -> Result<CodeQuerySummary> {
         self.index(scope)?
             .query_row(
                 "SELECT COUNT(*),COALESCE(SUM(returned=0),0),COALESCE(SUM(stale_suppressed),0),
@@ -460,7 +465,7 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn code_history_replace(
+    fn code_history_replace(
         &mut self,
         writer: &CodeIndexGuard,
         snapshot: &CodeHistorySnapshot,
@@ -530,7 +535,7 @@ impl Store {
         Ok(true)
     }
 
-    pub fn code_history_available(&self, scope: &str) -> Result<bool> {
+    fn code_history_available(&self, scope: &str) -> Result<bool> {
         Ok(self.index(scope)?.query_row(
             "SELECT EXISTS(SELECT 1 FROM code_history_state WHERE scope=?1)",
             [scope],
@@ -538,7 +543,7 @@ impl Store {
         )?)
     }
 
-    pub fn code_history_lexical(
+    fn code_history_lexical(
         &self,
         scope: &str,
         expression: &str,
@@ -563,7 +568,7 @@ impl Store {
         .collect()
     }
 
-    pub fn code_index_chunks_for_paths(
+    fn code_index_chunks_for_paths(
         &self,
         scope: &str,
         paths: &[String],
@@ -588,7 +593,7 @@ impl Store {
         Ok(chunks)
     }
 
-    pub fn code_index_symbol_chunks(
+    fn code_index_symbol_chunks(
         &self,
         scope: &str,
         symbols: &[String],

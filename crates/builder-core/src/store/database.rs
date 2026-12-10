@@ -1,7 +1,7 @@
-//! Private database creation, connection lifetimes, and per-checkout index locks.
-use super::{CodeIndexGuard, Store, private_lock_options};
+//! Private database creation, connection lifetimes, and the per-checkout index
+//! databases and their lock files.
+use super::Store;
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use rusqlite::{Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
@@ -144,7 +144,7 @@ impl Store {
         Ok(())
     }
 
-    fn index_path(&self, scope: &str, extension: &str) -> Result<PathBuf> {
+    pub(super) fn index_path(&self, scope: &str, extension: &str) -> Result<PathBuf> {
         Ok(self
             .home
             .join(INDEX_DIR)
@@ -169,24 +169,6 @@ impl Store {
                 .get_mut(scope)
                 .expect("index connection opened above")
         }))
-    }
-
-    /// Nonblocking: `None` means another holder is writing this checkout's
-    /// index, and callers continue on the last published generation.
-    pub fn try_code_index_lock(&self, scope: &str) -> Result<Option<CodeIndexGuard>> {
-        let path = self.index_path(scope, "lock")?;
-        if let Some(parent) = path.parent() {
-            crate::config::ensure_home(parent)?;
-        }
-        let file = private_lock_options().open(path)?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(Some(CodeIndexGuard {
-                file,
-                scope: scope.to_owned(),
-            })),
-            Err(error) if super::lock_contended(&error) => Ok(None),
-            Err(error) => Err(error).context("Could not acquire code index maintenance lock"),
-        }
     }
 }
 
