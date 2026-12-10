@@ -503,14 +503,12 @@ async fn discovery_lists_what_each_chosen_profile_serves_and_falls_back_to_its_c
             .unwrap_or_else(|| panic!("{profile}/{model} listed: {:?}", catalog.models))
     };
     assert_eq!(entry("local", "qwen-live").context_tokens, Some(65_536));
-    assert!(entry("local", "qwen-live").is_local);
     // The profile's own model is always offered, listed or not.
     assert_eq!(entry("local", "qwen-cold").context_tokens, Some(32_768));
     assert_eq!(
         entry("cloud", "gemini-2.5-pro").max_output_tokens,
         Some(500)
     );
-    assert!(!entry("cloud", "gemini-2.5-pro").is_local || cloud.is_local());
     assert_eq!(entry("offline", "o3").context_tokens, Some(200_000));
     assert_eq!(catalog.warnings.len(), 1);
     assert!(

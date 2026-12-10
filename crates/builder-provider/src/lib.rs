@@ -92,6 +92,9 @@ pub trait Provider {
     /// Replace this provider's transport and runtime settings from another
     /// configured [`Profile`] (e.g. mid-session `/profile claude` or zero-VRAM
     /// cloud stall escalation). Default implementation updates runtime settings only.
+    /// Called by `Agent::switch_profile`, the one way a running session
+    /// changes profile; code that has no agent yet uses
+    /// [`Endpoint::reconfigure_in_place`] directly.
     fn switch_profile(&mut self, profile: &Profile) -> impl Future<Output = Result<()>> {
         self.sync_runtime(&SessionRuntimeConfig::from_profile(profile));
         async { Ok(()) }

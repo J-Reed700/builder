@@ -384,6 +384,12 @@ impl Endpoint {
     /// client whenever transport fields (URL, API, headers, credentials, timeouts)
     /// are unchanged. Returns `Ok(true)` if transport was reused, `Ok(false)` if
     /// rebuilt.
+    ///
+    /// For code that holds the endpoint and no agent yet: start-up, resolving
+    /// a typed `--model` or `--pick-model` before the session is built. Once
+    /// an `Agent` owns the endpoint, every change goes through
+    /// `Agent::switch_profile`, which reaches this through
+    /// [`Provider::switch_profile`] and also updates the agent's profile.
     pub async fn reconfigure_in_place(&mut self, profile: &Profile) -> Result<bool> {
         profile.validate()?;
         let next_runtime = SessionRuntimeConfig::from_profile(profile);
@@ -1059,7 +1065,6 @@ async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Opti
     let configured = || ProfileModel {
         profile: name.to_owned(),
         model: profile.model.clone(),
-        is_local: profile.is_local(),
         active: false,
         switching: false,
         context_tokens: Some(profile.context_tokens),
@@ -1076,7 +1081,6 @@ async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Opti
                 .into_iter()
                 .map(|entry| ProfileModel {
                     profile: name.to_owned(),
-                    is_local: profile.is_local(),
                     model: entry.id,
                     active: entry.active,
                     switching: entry.switching,

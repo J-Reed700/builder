@@ -26,7 +26,6 @@ pub struct ModelCatalog {
 pub struct ProfileModel {
     pub profile: String,
     pub model: String,
-    pub is_local: bool,
     pub active: bool,
     pub switching: bool,
     pub context_tokens: Option<usize>,
