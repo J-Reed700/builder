@@ -2443,6 +2443,103 @@ async fn an_attachment_reaches_the_model_but_the_saved_message_is_the_prompt_alo
     );
 }
 
+/// A PNG header for a 4x3 picture, padded to `len` bytes.
+fn png_of(len: usize) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    data.extend(4u32.to_be_bytes());
+    data.extend(3u32.to_be_bytes());
+    data.extend([8, 6, 0, 0, 0]);
+    data.resize(len, 0);
+    data
+}
+
+#[tokio::test]
+async fn an_attached_workspace_picture_reaches_the_model_as_an_image_and_shows_by_name() {
+    let host = Host::new(vec![answer("I see it")], ApprovalMode::Ask).await;
+    std::fs::create_dir(host.workspace.path().join("shots")).unwrap();
+    std::fs::write(host.workspace.path().join("shots/ui.png"), png_of(64)).unwrap();
+    let response = host
+        .run_message(None, "What is this?", json!(["shots/ui.png"]))
+        .await;
+    assert_eq!(response.status(), 202);
+    let id = response.json::<Value>().await.unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.chat_phase(&id, &["complete"]).await;
+
+    // The model was sent the picture, not its bytes as text.
+    let request = host.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(request.contains("data:image/png;base64,"), "{request}");
+    assert!(!request.contains("Attached file: shots/ui.png"));
+
+    // The saved message names it: file, size and dimensions, never the bytes.
+    let history = host.get(&format!("sessions/{id}/messages")).await;
+    let user = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["message"]["role"] == "user")
+        .unwrap();
+    assert_eq!(user["message"]["content"], "What is this?");
+    let image = &user["message"]["images"][0];
+    assert_eq!(image["name"], "shots/ui.png");
+    assert_eq!(image["bytes"], 64);
+    assert_eq!(
+        (image["width"].clone(), image["height"].clone()),
+        (json!(4), json!(3))
+    );
+    assert!(!user.to_string().contains("base64"));
+    let store = Store::open(host.home.path()).unwrap();
+    assert_eq!(store.image_count().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn attached_pictures_obey_the_per_image_and_per_message_caps_and_the_workspace() {
+    let host = Host::new(vec![answer("never")], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    let mib = 1024 * 1024;
+    std::fs::write(root.join("big.png"), png_of(5 * mib + 1)).unwrap();
+    for name in ["a.png", "b.png", "c.png", "d.png", "e.png"] {
+        std::fs::write(root.join(name), png_of(4 * mib + 1)).unwrap();
+    }
+    std::fs::write(root.join("ok.png"), png_of(64)).unwrap();
+    // The name is not what decides: these bytes are not a picture.
+    std::fs::write(root.join("fake.png"), b"\0\0not a picture at all").unwrap();
+    for (attachments, expected) in [
+        (json!(["big.png"]), 413),
+        (json!(["a.png", "b.png", "c.png", "d.png", "e.png"]), 413),
+        (json!(["fake.png"]), 413),
+        (json!(["../outside.png"]), 400),
+        (json!(["ok.png", "ok.png"]), 202),
+    ] {
+        let response = host.run_message(None, "look", attachments.clone()).await;
+        assert_eq!(response.status(), expected, "{attachments}");
+    }
+}
+
+#[tokio::test]
+async fn a_text_file_that_begins_like_a_gif_is_attached_as_text() {
+    let host = Host::new(vec![answer("read it")], ApprovalMode::Ask).await;
+    std::fs::write(
+        host.workspace.path().join("gif.txt"),
+        "GIF89a is a format\n",
+    )
+    .unwrap();
+    let response = host
+        .run_message(None, "what is this", json!(["gif.txt"]))
+        .await;
+    assert_eq!(response.status(), 202);
+    let id = response.json::<Value>().await.unwrap()["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.chat_phase(&id, &["complete"]).await;
+    let requests = host.requests.lock().unwrap();
+    assert!(sent_text(&requests[0]).contains("GIF89a is a format"));
+    assert!(!requests[0].to_string().contains("image_url"));
+}
+
 #[tokio::test]
 async fn an_attachment_belongs_to_its_turn_alone() {
     let host = Host::new(vec![answer("one"), answer("two")], ApprovalMode::Ask).await;
