@@ -1,7 +1,7 @@
 //! Image bytes, kept once each by content hash. A message carries only the
 //! reference; the journal never holds the bytes.
 use super::Store;
-use crate::image::ImageRef;
+use crate::image::{ImageRef, fit_for_models};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -15,11 +15,16 @@ impl Store {
     /// Validate `data` as an image, keep its bytes (once, however many times
     /// the same picture is sent) and return the reference for a message.
     pub fn put_image(&mut self, name: &str, data: &[u8]) -> Result<ImageRef> {
-        let image = ImageRef::describe(name, data).map_err(anyhow::Error::msg)?;
+        ImageRef::validate(name, data).map_err(anyhow::Error::msg)?;
+        // Every attached picture comes through here, so this is the one place
+        // that shrinks them: the hash, size and dimensions are the stored bytes',
+        // and the one hash is taken of them.
+        let data = fit_for_models(data).map_err(anyhow::Error::msg)?;
+        let image = ImageRef::describe(name, &data).map_err(anyhow::Error::msg)?;
         let tx = self.journal_transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO image_blobs(hash,media_type,data) VALUES (?1,?2,?3)",
-            params![image.hash, image.media_type, data],
+            params![image.hash, image.media_type, &*data],
         )?;
         tx.commit()?;
         Ok(image)
@@ -75,5 +80,25 @@ mod tests {
         assert_eq!(store.image_data(&image).unwrap(), None);
         store.conn.execute("DELETE FROM image_blobs", []).unwrap();
         assert_eq!(store.image_data(&image).unwrap(), None);
+    }
+
+    #[test]
+    fn an_oversized_picture_is_stored_shrunk_and_once() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let original = crate::image::tests::encode(
+            &crate::image::tests::screenshot(2400, 1600),
+            image::ImageFormat::Png,
+        );
+        let first = store.put_image("big.png", &original).unwrap();
+        let second = store.put_image("again.png", &original).unwrap();
+        assert_eq!(first.hash, second.hash);
+        assert_eq!(store.image_count().unwrap(), 1);
+        assert!(first.bytes < original.len() as u64);
+        let (w, h) = (first.width.unwrap(), first.height.unwrap());
+        assert!(w.max(h) <= 1568 && u64::from(w) * u64::from(h) <= 1_150_000);
+        let stored = store.image_data(&first).unwrap().unwrap();
+        assert_eq!(stored.len() as u64, first.bytes);
+        assert_eq!(first.hash, format!("{:x}", Sha256::digest(&stored)));
     }
 }
