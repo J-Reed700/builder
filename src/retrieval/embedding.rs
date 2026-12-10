@@ -191,3 +191,43 @@ impl EmbeddingRuntime {
         self.embedding_failed.get()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use builder_core::config::Profile;
+
+    /// Stored vectors are keyed by the fingerprint, so a changed digest would
+    /// leave every stored vector unreachable.
+    #[test]
+    fn fingerprints_match_stored_vectors() {
+        let mut config = Config::default();
+        config.memory.embedding_backend = EmbeddingBackend::Local;
+        assert_eq!(
+            EmbeddingRuntime::from_config(&config)
+                .unwrap()
+                .fingerprint(),
+            Some("aba6e4547c290c825cc5fc168230b8979301b4af29c748b74414ca4490bf9a60")
+        );
+        config.profiles.insert(
+            "embed".into(),
+            Profile {
+                base_url: "http://127.0.0.1:8081/v1".into(),
+                model: "nomic-embed-text".into(),
+                roles: vec![ModelRole::Embed],
+                ..Default::default()
+            },
+        );
+        config.memory.embedding_backend = EmbeddingBackend::Remote;
+        config.memory.embedding_profile = Some("embed".into());
+        config.memory.query_prefix = "search_query: ".into();
+        config.memory.document_prefix = "search_document: ".into();
+        config.memory.embedding_revision = "2".into();
+        assert_eq!(
+            EmbeddingRuntime::from_config(&config)
+                .unwrap()
+                .fingerprint(),
+            Some("db49d4df2418c5e7920970e5cff4f61a24dc51c334b08b22b8da9a8d7e66d596")
+        );
+    }
+}
