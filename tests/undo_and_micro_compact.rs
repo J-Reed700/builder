@@ -7,7 +7,7 @@ use builder::agent::{Agent, AgentEvent, ApprovalMode, undo::UndoManager};
 use builder_core::{
     config::Profile,
     protocol::{Function, Message, Role, ToolCall},
-    store::Store,
+    store::{Store, ToolOutcome},
 };
 use builder_provider::Endpoint;
 use builder_tools::{BackupRetentionPolicy, Workspace};
@@ -327,7 +327,9 @@ async fn micro_compaction_scenario(research: bool) {
             )
             .unwrap();
         store.claim_tool(&session, id).unwrap();
-        store.complete_tool(&session, id, body).unwrap();
+        store
+            .complete_tool_with_outcome(&session, id, body, ToolOutcome::Succeeded)
+            .unwrap();
     }
 
     for i in 1..=4 {
