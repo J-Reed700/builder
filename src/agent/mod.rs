@@ -264,7 +264,7 @@ impl<P: Provider> Agent<P> {
     }
 
     /// [`Self::submit`] with pictures, with their bytes attached
-    /// ([`Store::put_image`]); they are stored with the message.
+    /// ([`ImageRef::attach`](builder_core::image::ImageRef::attach)); they are stored with the message.
     pub fn submit_with_images(
         &self,
         store: &mut Store,

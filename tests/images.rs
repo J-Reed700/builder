@@ -3,7 +3,7 @@
 //! lost or oversized picture never fails the request.
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use builder::agent::{Agent, AgentEvent, ApprovalMode};
-use builder_core::{config::Profile, store::Store};
+use builder_core::{config::Profile, image::ImageRef, store::Store};
 use builder_provider::Endpoint;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
@@ -115,8 +115,8 @@ impl Session {
             .map(|_| ())
     }
 
-    fn picture(&mut self, name: &str) -> builder_core::image::ImageRef {
-        self.store.put_image(name, &png()).unwrap()
+    fn picture(&mut self, name: &str) -> ImageRef {
+        ImageRef::attach(name, &png()).unwrap()
     }
 }
 
@@ -272,11 +272,7 @@ async fn a_request_carries_the_newest_twenty_images_and_the_rest_as_markers() {
             // Distinct bytes, so each is its own blob.
             let mut data = png();
             data.push((turn * 9 + n) as u8);
-            images.push(
-                s.store
-                    .put_image(&format!("p{}.png", turn * 9 + n), &data)
-                    .unwrap(),
-            );
+            images.push(ImageRef::attach(&format!("p{}.png", turn * 9 + n), &data).unwrap());
         }
         s.send("here", images).await.unwrap();
     }
@@ -307,7 +303,7 @@ async fn a_lost_picture_does_not_use_up_the_budget_of_an_older_one() {
     for n in 0..20 {
         let mut data = png();
         data.push(n as u8);
-        images.push(s.store.put_image(&format!("p{n}.png"), &data).unwrap());
+        images.push(ImageRef::attach(&format!("p{n}.png"), &data).unwrap());
     }
     s.send("here", images).await.unwrap();
     let mut gone = s.picture("gone.png");
@@ -332,7 +328,7 @@ async fn the_size_estimate_counts_only_the_pictures_that_are_sent() {
             for n in 0..count {
                 let mut data = png();
                 data.push(n as u8);
-                images.push(s.store.put_image(&format!("p{n:02}.png"), &data).unwrap());
+                images.push(ImageRef::attach(&format!("p{n:02}.png"), &data).unwrap());
             }
             // A turn takes at most 20 attachments; split the rest.
             let rest = images.split_off(images.len().min(20));

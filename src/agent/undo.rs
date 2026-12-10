@@ -498,7 +498,7 @@ mod tests {
                 .map(|(n, name)| {
                     let mut data = png.clone();
                     data.push(n as u8);
-                    store.put_image(name, &data).unwrap()
+                    builder_core::image::ImageRef::attach(name, &data).unwrap()
                 })
                 .collect();
             store
@@ -538,7 +538,7 @@ mod tests {
         let session = store.create("undo", "local", dir.path(), "system").unwrap();
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
-        let picture = store.put_image("gone.png", &png).unwrap();
+        let picture = builder_core::image::ImageRef::attach("gone.png", &png).unwrap();
         store
             .append(
                 &session,

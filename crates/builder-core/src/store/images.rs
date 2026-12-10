@@ -3,12 +3,11 @@
 //! reference from attaching to the append of the message that carries them,
 //! and are stored in the same transaction as that message.
 use super::Store;
-use crate::image::{ImageRef, fit_for_models};
+use crate::image::ImageRef;
 use crate::protocol::Message;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS image_blobs (
@@ -71,27 +70,6 @@ pub(super) fn store_blobs(tx: &Transaction<'_>, message: &Message) -> Result<()>
 }
 
 impl Store {
-    /// Validate `data` as an image and return the reference for a message,
-    /// carrying its bytes. A picture the models would shrink anyway is
-    /// shrunk ([`fit_for_models`]), so the hash, size and dimensions are the
-    /// kept bytes'. A bad picture is refused here, when it is attached.
-    ///
-    /// Nothing is stored yet: the bytes are stored, once however many times
-    /// the same picture is sent, in the transaction that appends the message
-    /// carrying the reference, so a picture that is attached and never sent
-    /// leaves nothing behind. Appending counts as using a picture that is
-    /// already stored.
-    pub fn put_image(&self, name: &str, data: &[u8]) -> Result<ImageRef> {
-        ImageRef::validate(name, data).map_err(anyhow::Error::msg)?;
-        // Every attached picture comes through here, so this is the one place
-        // that shrinks them: the hash, size and dimensions are the stored bytes',
-        // and the one hash is taken of them.
-        let data = fit_for_models(data).map_err(anyhow::Error::msg)?;
-        let mut image = ImageRef::describe(name, &data).map_err(anyhow::Error::msg)?;
-        image.data = Some(Arc::new(data.into_owned()));
-        Ok(image)
-    }
-
     /// The bytes behind a reference, checked against its length and SHA-256.
     /// `None` when the blob is missing (expired, or never stored) or does not
     /// match: the caller sends the image's text marker instead, so one lost
@@ -189,7 +167,7 @@ mod tests {
     /// Attach `data` and send it: the picture is stored by the append of the
     /// message that carries it, as in a session.
     fn put(store: &mut Store, name: &str, data: &[u8]) -> ImageRef {
-        let image = store.put_image(name, data).unwrap();
+        let image = ImageRef::attach(name, data).unwrap();
         let id = store
             .create("t", "local", std::path::Path::new("."), "system")
             .unwrap();
@@ -231,7 +209,7 @@ mod tests {
         let data = blob(b"unsent");
         let image = {
             let store = Store::open(home.path()).unwrap();
-            let image = store.put_image("a.png", &data).unwrap();
+            let image = ImageRef::attach("a.png", &data).unwrap();
             // The bytes travel with the reference, and nothing is stored.
             assert_eq!(image.data.as_deref(), Some(&data));
             assert_eq!(store.image_count().unwrap(), 0);
@@ -242,7 +220,7 @@ mod tests {
         assert_eq!(store.image_count().unwrap(), 0);
         assert!(!store.image_stored(&image.hash).unwrap());
         // A bad picture is still refused when it is attached.
-        assert!(store.put_image("x.png", b"not an image").is_err());
+        assert!(ImageRef::attach("x.png", b"not an image").is_err());
     }
 
     #[test]
@@ -254,12 +232,12 @@ mod tests {
             .unwrap();
         let before = store.messages(&id).unwrap().len();
         // A message whose bytes do not match its reference is refused whole.
-        let mut forged = store.put_image("a.png", &blob(b"forged")).unwrap();
-        forged.data = Some(Arc::new(blob(b"other")));
+        let mut forged = ImageRef::attach("a.png", &blob(b"forged")).unwrap();
+        forged.data = Some(std::sync::Arc::new(blob(b"other")));
         let refused = Message::text(Role::User, "x").with_images(vec![forged]);
         assert!(store.append(&id, &refused).is_err());
         // So is one whose message cannot be written: no such session.
-        let image = store.put_image("b.png", &blob(b"b")).unwrap();
+        let image = ImageRef::attach("b.png", &blob(b"b")).unwrap();
         let orphan = Message::text(Role::User, "y").with_images(vec![image.clone()]);
         assert!(store.append("no-such-session", &orphan).is_err());
         assert_eq!(store.image_count().unwrap(), 0);
