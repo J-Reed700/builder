@@ -890,3 +890,30 @@ async fn a_read_only_view_refuses_a_write_and_a_shell_command_and_still_reads() 
     let child = view.child_at(child_dir.path()).unwrap();
     assert!(child.execute(&write).await.is_err());
 }
+
+#[tokio::test]
+async fn reading_an_image_says_what_it_is_and_how_to_send_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // Larger than the text limit: it is still named as an image.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(4u32.to_be_bytes());
+    png.extend(3u32.to_be_bytes());
+    png.resize(3 * 1024 * 1024, 0);
+    std::fs::write(dir.path().join("shot.png"), png).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let error = workspace
+        .execute(&Action::ReadFile {
+            path: "shot.png".into(),
+            start_line: None,
+            end_line: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("PNG image"), "{error}");
+    assert!(error.contains("The user can attach it"), "{error}");
+    assert!(
+        !error.contains("/image"),
+        "web users have no /image: {error}"
+    );
+}
