@@ -42,6 +42,7 @@ pub(super) fn router() -> Router<Arc<Shared>> {
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}/messages", get(history))
         .route("/api/sessions/{id}", get(chat_info).post(manage_chat))
+        .route("/api/sessions/{id}/routing", get(routing))
         .route("/api/profiles", get(profiles))
         .route("/api/models", get(models))
         .route("/api/folders", get(folders))
@@ -208,6 +209,20 @@ async fn chat_info(State(shared): State<Arc<Shared>>, Path(id): Path<String>) ->
     .await
 }
 
+/// The chat's role routing: what each role resolves to and the targets a
+/// client may offer ([`session::routing_view`]).
+async fn routing(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    read(shared, move |store, options| {
+        let session = scoped_session(store, options, &id)?;
+        let config = Config::load(&options.config_home)?;
+        let gate =
+            builder_core::config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
+        let chat = ChatProfile::resolve(options, &config, store, &id, &gate, &session.profile)?;
+        session::routing_view(options, &config, &chat.stack, &chat.overrides)
+    })
+    .await
+}
+
 async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
     read(shared, move |_store, options| {
         let config = Config::load(&options.config_home)?;
@@ -216,9 +231,7 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
         let profiles: Vec<_> = config
             .profiles
             .iter()
-            .filter(|(name, p)| {
-                p.supports_chat() && options.profile.as_ref().is_none_or(|fixed| fixed == *name)
-            })
+            .filter(|(name, p)| p.supports_chat() && !options.fixes_another_than(name))
             .map(|(name, p)| {
                 let model = gate
                     .as_ref()
@@ -454,7 +467,7 @@ fn apply(
                 builder_core::config::Gate::read(&stored.workspace, &config.trusted_workspaces)?;
             let mut chat =
                 ChatProfile::resolve(options, &config, store, id, &gate, &stored.profile)?;
-            session::edit_overrides(options, &chat.stack, &mut chat.overrides, &edit)?;
+            session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
             store.save_session_profile(
                 id,
                 chat.name(),
@@ -473,11 +486,7 @@ fn apply(
                     "Profile '{profile}' is not a chat profile"
                 )));
             }
-            if options
-                .profile
-                .as_deref()
-                .is_some_and(|fixed| fixed != profile)
-            {
+            if options.fixes_another_than(&profile) {
                 return Err(ApiError::forbidden("The host fixes the endpoint profile"));
             }
             let gate = builder_core::config::Gate::read(

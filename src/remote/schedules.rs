@@ -228,9 +228,7 @@ fn profile_for(
     workspace: &std::path::Path,
     requested: Option<&str>,
 ) -> Result<String, ApiError> {
-    if let (Some(fixed), Some(selected)) = (&options.profile, requested)
-        && fixed != selected
-    {
+    if requested.is_some_and(|selected| options.fixes_another_than(selected)) {
         return Err(bad("The host fixes the endpoint profile"));
     }
     let config = Config::load(&options.config_home)?;

@@ -3,7 +3,7 @@ use super::{model_menu, session_commands::SessionState};
 use crate::commands;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
-    agent::{Agent, MacroPhaseRouter},
+    agent::Agent,
     input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
@@ -552,7 +552,7 @@ async fn apply_model_selection(
         prewarm_gate_if_needed(&agent.provider, gate.as_ref(), chosen).await?;
     }
 
-    switch_agent(agent, &mut state.router, effective).await?;
+    state.switch_agent(agent, effective).await?;
     let fit = agent.context_fit().await;
     *state.overrides_mut() = candidate;
 
@@ -609,7 +609,7 @@ async fn reset_model_override(
         return Ok(());
     }
     let effective = candidate.apply_to(state.stack.base())?;
-    switch_agent(agent, &mut state.router, effective).await?;
+    state.switch_agent(agent, effective).await?;
     let fit = agent.context_fit().await;
     *state.overrides_mut() = candidate;
     state.save_record(store, &agent.session)?;
@@ -673,29 +673,7 @@ pub(super) async fn handle_set_command(
         "save" => {
             ensure!(args.len() == 1, "Usage: /set save");
             let snapshot = state.overrides().clone();
-            let mut base = state.stack.base().clone();
-            persist_profile_update(
-                &state.config_home,
-                &state.profile_name,
-                &mut state.config,
-                &mut base,
-                |profile| {
-                    // The session's own overrides only: not a model's entry, the
-                    // project's values or this run's flags, none of which belong in
-                    // the stored profile.
-                    *profile = snapshot.apply_to_stored(profile)?;
-                    Ok(())
-                },
-            )?;
-            state.stack = state.stack.clone().with_base(base);
-            state.overrides_mut().clear();
-            let effective = effective_profile(
-                state.stack.base(),
-                state.overrides(),
-                state.router.active_model(),
-            )?;
-            switch_agent(agent, &mut state.router, effective).await?;
-            state.save_record(store, &agent.session)?;
+            state.save_to_config(agent, store, snapshot).await?;
             println!(
                 "Saved the session overrides for '{}' to config.toml and cleared them.",
                 ui::safe(&state.profile_name)
@@ -813,28 +791,120 @@ impl SessionState {
             if self.overrides().get("model").is_some() && candidate.get("model").is_none() {
                 self.stack.base().model.clone()
             } else {
-                self.router.active_model().to_owned()
+                self.session_model().to_owned()
             };
         let effective = effective_profile(self.stack.base(), &candidate, &routed_model)?;
-        switch_agent(agent, &mut self.router, effective).await?;
+        self.refresh_agent(agent, effective).await?;
         *self.overrides_mut() = candidate;
         self.save_record(store, &agent.session)
     }
 }
 
-/// Switch the agent to `profile`, built from the session's own base and
-/// overrides, and tell the router which endpoint it is on now. Every rebuild
-/// of the agent from the session's settings goes through here, so a setting
-/// that moves the endpoint (`/set base_url=`, `/set api=`, or one added later)
-/// is seen by the router, which compares targets with it.
-pub(super) async fn switch_agent(
-    agent: &mut Agent<Endpoint>,
-    router: &mut MacroPhaseRouter,
-    profile: Profile,
-) -> Result<()> {
-    agent.switch_profile(profile).await?;
-    router.sync_external_endpoint(&agent.profile.base_url, agent.profile.api);
-    Ok(())
+impl SessionState {
+    /// Write `snapshot`, some or all of the session's own overrides, to the
+    /// session profile in config.toml and end them in the session: the stored
+    /// profile takes them, the agent is rebuilt without them as one that
+    /// `/set` changed ([`Self::refresh_agent`]), and the session's record is
+    /// written. The one transaction `/set save` and `/routing save` share.
+    pub(super) async fn save_to_config(
+        &mut self,
+        agent: &mut Agent<Endpoint>,
+        store: &mut Store,
+        snapshot: ProfileOverrides,
+    ) -> Result<()> {
+        let mut base = self.stack.base().clone();
+        // The session's own overrides only: not a model's entry, the
+        // project's values or this run's flags, none of which belong in the
+        // stored profile.
+        persist_profile_update(
+            &self.config_home,
+            &self.profile_name,
+            &mut self.config,
+            &mut base,
+            |profile| {
+                *profile = snapshot.apply_to_stored(profile)?;
+                Ok(())
+            },
+        )?;
+        self.stack = self.stack.clone().with_base(base);
+        for (key, _) in snapshot.iter() {
+            self.overrides_mut().reset_key(&key)?;
+        }
+        let effective = self.home_profile()?;
+        self.refresh_agent(agent, effective).await?;
+        self.save_record(store, &agent.session)
+    }
+
+    /// The model the session's own profile runs: the one routing has put the
+    /// agent on, or while a role has the agent on another profile, the model
+    /// of the profile it left.
+    pub(super) fn session_model(&self) -> &str {
+        if self.router.is_away_from_home() {
+            self.router.home_model()
+        } else {
+            self.router.active_model()
+        }
+    }
+
+    /// The session's own profile as it runs, or would run on returning to it
+    /// while a role has the agent on another profile.
+    pub(super) fn home_profile(&self) -> Result<Profile> {
+        effective_profile(self.stack.base(), self.overrides(), self.session_model())
+    }
+
+    /// [`Self::switch_agent`] for a change of the session's settings (`/set`,
+    /// `/routing`). While a role's target has the agent on another profile, the
+    /// agent stays on the profile it is on: rebuilding it from the session's
+    /// own base would put that profile's model name on this profile's server.
+    /// The router takes the settings for the session's own profile, and the
+    /// agent takes them where it returns to it.
+    pub(super) async fn refresh_agent(
+        &mut self,
+        agent: &mut Agent<Endpoint>,
+        profile: Profile,
+    ) -> Result<()> {
+        if !self.router.is_away_from_home() {
+            return self.switch_agent(agent, profile).await;
+        }
+        profile.validate()?;
+        self.route_utility_for(agent, &profile)?;
+        self.router.sync_external_home(&profile);
+        Ok(())
+    }
+
+    /// Switch the agent to `profile`, built from the session's own base and
+    /// overrides, and tell the router which endpoint it is on now. Every
+    /// rebuild of the agent from the session's settings goes through here or
+    /// [`Self::refresh_agent`], so a setting that moves the endpoint (`/set
+    /// base_url=`, `/set api=`, or one added later) is seen by the router,
+    /// which compares targets with it, and utility calls follow the
+    /// `routing.small` the profile now has.
+    pub(super) async fn switch_agent(
+        &mut self,
+        agent: &mut Agent<Endpoint>,
+        profile: Profile,
+    ) -> Result<()> {
+        let previous = agent
+            .utility
+            .as_ref()
+            .map(|utility| utility.profile.clone());
+        self.route_utility_for(agent, &profile)?;
+        if let Err(error) = agent.switch_profile(profile).await {
+            let _ = agent.route_utility_to(previous);
+            return Err(error);
+        }
+        self.router
+            .sync_external_endpoint(&agent.profile.base_url, agent.profile.api);
+        self.router.sync_external_routing(&agent.profile.routing);
+        Ok(())
+    }
+
+    /// Point the agent's utility calls where `profile`, the session's own as
+    /// it will run, routes `routing.small`. Nothing changes when the target
+    /// cannot be derived or built.
+    fn route_utility_for(&self, agent: &mut Agent<Endpoint>, profile: &Profile) -> Result<()> {
+        agent.route_utility_to(self.utility_for(profile)?)
+    }
 }
 
 /// Write the session's record: its profile, the server that profile points at
@@ -949,7 +1019,7 @@ fn persist_model(model: &str, state: &mut SessionState) -> Result<()> {
     Ok(())
 }
 
-fn persist_profile_update<F>(
+pub(super) fn persist_profile_update<F>(
     config_home: &Path,
     profile_name: &str,
     config: &mut Config,

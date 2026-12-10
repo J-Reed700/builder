@@ -1,0 +1,58 @@
+{
+  "profile": "local",
+  "roles": [
+    {
+      "role": "planner",
+      "key": "routing.planner",
+      "target": null,
+      "profile": null,
+      "model": null,
+      "refusal": null
+    },
+    {
+      "role": "implementer",
+      "key": "routing.implementer",
+      "target": null,
+      "profile": null,
+      "model": null,
+      "refusal": null
+    },
+    {
+      "role": "reviewer",
+      "key": "routing.reviewer",
+      "target": "cloud/",
+      "profile": "cloud",
+      "model": "qwen3:8b",
+      "refusal": null
+    },
+    {
+      "role": "small",
+      "key": "routing.small",
+      "target": null,
+      "profile": null,
+      "model": null,
+      "refusal": null
+    }
+  ],
+  "escalate_on_stall": true,
+  "targets": [
+    {
+      "profile": "capped",
+      "models": [
+        "qwen3:8b"
+      ]
+    },
+    {
+      "profile": "cloud",
+      "models": [
+        "qwen3:8b"
+      ]
+    },
+    {
+      "profile": "local",
+      "models": [
+        "qwen3:8b"
+      ]
+    }
+  ]
+}
