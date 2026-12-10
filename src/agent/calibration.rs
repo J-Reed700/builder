@@ -17,7 +17,7 @@
 //! report carries no tool definitions or runtime packets, a fragment is a slice
 //! of the history under a summarizer prompt), so the server's count for them
 //! would not be a measurement of that request's conversation and overhead.
-use super::{Agent, AgentEvent, estimate_history_tokens};
+use super::{Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens};
 use anyhow::Result;
 use builder_core::{
     config::Profile,
@@ -51,10 +51,19 @@ pub(super) struct RequestSize {
     /// Everything else in the request: tool definitions, runtime packets and
     /// notices.
     pub(super) overhead: usize,
+    /// The pictures in the history, by the protocol's own formula. Counted as
+    /// estimated: a server's total is not scaled by, and never teaches, the
+    /// text density, which images would skew.
+    pub(super) images: usize,
 }
 
 impl RequestSize {
     pub(super) fn total(self) -> usize {
+        self.text().saturating_add(self.images)
+    }
+
+    /// The part a density is measured on.
+    fn text(self) -> usize {
         self.conversation.saturating_add(self.overhead)
     }
 }
@@ -96,6 +105,7 @@ impl Calibration {
         let Some(sample) = self.0 else {
             return raw;
         };
+        // Pictures count as estimated, outside the density.
         let part = |raw: usize, anchored: usize| {
             let measured =
                 (sample.accepted as u128 * raw.min(anchored) as u128).div_ceil(estimate(sample));
@@ -106,6 +116,7 @@ impl Calibration {
         RequestSize {
             conversation: part(raw.conversation, sample.conversation),
             overhead: part(raw.overhead, sample.overhead),
+            images: raw.images,
         }
     }
 
@@ -114,6 +125,7 @@ impl Calibration {
         self.count(RequestSize {
             conversation: tokens,
             overhead: 0,
+            images: 0,
         })
         .conversation
     }
@@ -132,7 +144,10 @@ impl Calibration {
     /// above the floor from a denser tokenizer: such a server is believed
     /// after a few reports. Rises are taken as reported.
     pub(super) fn next_sample(&self, raw: RequestSize, counted: usize) -> Option<UsageSample> {
-        let total = raw.total();
+        // The density is measured on the text alone: what the server counted
+        // less the estimate for the pictures it was sent.
+        let counted = counted.saturating_sub(raw.images);
+        let total = raw.text();
         if total == 0
             || counted.saturating_mul(PARTIAL_REPORT_DIVISOR) < total
             || counted > total.saturating_mul(OVER_REPORT_FACTOR)
@@ -185,7 +200,8 @@ impl<P: Provider> Agent<P> {
     /// tool definitions or runtime packets.
     pub(super) fn tool_free_tokens(&self, store: &Store, messages: &[Message]) -> usize {
         self.load_calibration(store)
-            .conversation(estimate_history_tokens(messages, &self.profile))
+            .conversation(estimate_history_text_tokens(messages, &self.profile))
+            + estimate_image_tokens(messages, self.profile.api)
     }
 
     /// Record that the server counted `reported` prompt tokens for a request
@@ -267,6 +283,7 @@ mod tests {
         RequestSize {
             conversation,
             overhead,
+            images: 0,
         }
     }
 
@@ -280,6 +297,28 @@ mod tests {
             overhead,
             accepted: reported,
         }))
+    }
+
+    #[test]
+    fn calibration_learns_from_the_text_and_counts_pictures_as_estimated() {
+        let with_pictures = RequestSize {
+            images: 1_600,
+            ..size(9_000, 1_000)
+        };
+        // The server counted the 10_000 tokens of text and the pictures.
+        let sample = Calibration(None)
+            .next_sample(with_pictures, 11_600)
+            .unwrap();
+        assert_eq!(
+            (sample.conversation, sample.overhead, sample.accepted),
+            (9_000, 1_000, 10_000),
+            "density is 1.0 on the text, not 1.16"
+        );
+        // A text-only request afterwards is not inflated by the pictures.
+        let calibration = Calibration(Some(sample));
+        assert_eq!(parts(calibration.count(size(9_000, 1_000))), (9_000, 1_000));
+        // A request with pictures adds them as estimated, unscaled.
+        assert_eq!(calibration.count(with_pictures).total(), 11_600);
     }
 
     #[test]

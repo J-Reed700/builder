@@ -388,9 +388,20 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
         })
         .sum()
 }
+
+/// What the pictures on `messages` cost under `api`, by its own formula.
+pub fn estimate_image_tokens(messages: &[Message], api: builder_core::config::Api) -> usize {
+    messages
+        .iter()
+        .flat_map(|m| &m.images)
+        .map(|image| image.estimated_tokens(api))
+        .sum()
+}
+
 /// [`estimate_tokens`] for history as the provider sends it: assistant
 /// reasoning counts too when the profile sends it back, as the request does.
-pub fn estimate_history_tokens(messages: &[Message], profile: &Profile) -> usize {
+/// Pictures are not text and are counted by [`estimate_image_tokens`].
+pub fn estimate_history_text_tokens(messages: &[Message], profile: &Profile) -> usize {
     let reasoning = if profile.sends_reasoning() {
         messages
             .iter()
@@ -403,6 +414,11 @@ pub fn estimate_history_tokens(messages: &[Message], profile: &Profile) -> usize
         0
     };
     estimate_tokens(messages) + reasoning
+}
+
+/// The whole history: its text and reasoning, and its pictures.
+pub fn estimate_history_tokens(messages: &[Message], profile: &Profile) -> usize {
+    estimate_history_text_tokens(messages, profile) + estimate_image_tokens(messages, profile.api)
 }
 
 #[cfg(test)]
