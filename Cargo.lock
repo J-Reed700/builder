@@ -230,6 +230,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "ignore",
+ "image",
  "indicatif",
  "notify",
  "pulldown-cmark",
