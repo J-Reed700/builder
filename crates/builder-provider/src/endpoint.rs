@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::sync::{
-    RwLock as StdRwLock,
+    Mutex as StdMutex, MutexGuard as StdMutexGuard, RwLock as StdRwLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -73,6 +73,9 @@ struct TransportConfig {
     connect_timeout_secs: u64,
     idle_timeout_secs: u64,
     request_timeout_secs: u64,
+    /// A `llama-gate` has answered `/gate/status` on this transport. Until it
+    /// has, a probe that fails transiently does not show a gate exists.
+    gate_seen: AtomicBool,
 }
 
 impl TransportConfig {
@@ -115,6 +118,7 @@ impl TransportConfig {
             connect_timeout_secs: profile.connect_timeout_secs,
             idle_timeout_secs: profile.idle_timeout_secs,
             request_timeout_secs: profile.request_timeout_secs,
+            gate_seen: AtomicBool::new(false),
         })
     }
 
@@ -160,12 +164,53 @@ pub struct Endpoint {
     props: AsyncRwLock<Option<CachedProps>>,
     /// Serializes concurrent cache-miss probes so parallel callers fire one HTTP probe.
     probe_lock: AsyncMutex<()>,
+    /// Serializes model swaps: each reads which model the host served before
+    /// it and leaves what it found for the next.
+    swap_lock: AsyncMutex<()>,
     /// Derived requests (memory extraction) that must not spend their small
     /// output budget on hidden reasoning.
     suppress_thinking: bool,
     /// The server rejected `tool_choice`, so requests stop sending it. Reset
     /// when the endpoint is reconfigured to another server or model.
     tool_choice_declined: AtomicBool,
+    /// Which model the host serves, as far as swaps through this endpoint
+    /// know. Compared with each request's model, so a swap that was dropped or
+    /// failed, or a child's model that was never swapped back, makes the next
+    /// request check which model the host serves before it runs.
+    host: StdMutex<HostModel>,
+}
+
+/// What this endpoint knows of the model its host serves.
+enum HostModel {
+    /// No swap has moved the host: it serves what it was started with.
+    Unmoved,
+    /// A swap began and has not been seen to finish: the model is unknown.
+    Unknown,
+    /// The last swap that finished left the host serving this model, which the
+    /// endpoint was not (or is no longer) configured to serve. Ends when the
+    /// endpoint is given another model.
+    Serving(String),
+}
+
+impl HostModel {
+    /// Whether a request for `model` must first make sure the host serves it.
+    fn needs_swap_for(&self, model: &str) -> bool {
+        match self {
+            Self::Unmoved => false,
+            Self::Unknown => true,
+            Self::Serving(served) => !served.eq_ignore_ascii_case(model),
+        }
+    }
+}
+
+/// What asking the host to serve a model found.
+enum Swap {
+    /// The host loaded the model.
+    Moved,
+    /// The host was already serving it.
+    AlreadyServing,
+    /// There is no switcher, or it does not offer the model: nothing can move.
+    Unavailable,
 }
 
 /// The server rejected the optional `tool_choice` field; the request is sent
@@ -199,8 +244,10 @@ impl Endpoint {
             runtime: StdRwLock::new(runtime),
             props: AsyncRwLock::new(None),
             probe_lock: AsyncMutex::new(()),
+            swap_lock: AsyncMutex::new(()),
             suppress_thinking: false,
             tool_choice_declined: AtomicBool::new(false),
+            host: StdMutex::new(HostModel::Unmoved),
         })
     }
 
@@ -210,6 +257,10 @@ impl Endpoint {
             .read()
             .expect("endpoint runtime lock poisoned")
             .clone()
+    }
+
+    fn host_lock(&self) -> StdMutexGuard<'_, HostModel> {
+        self.host.lock().expect("endpoint host lock poisoned")
     }
 
     /// Whether `profile` can reuse this endpoint's existing HTTP transport
@@ -226,7 +277,17 @@ impl Endpoint {
             .runtime
             .write()
             .expect("endpoint runtime lock poisoned");
+        let model_changed = !guard.model.eq_ignore_ascii_case(&next.model);
         *guard = next;
+        // Giving the endpoint another model is choosing it: the host is not
+        // swapped to it here, so whatever the last swap left is no longer a
+        // swap this endpoint has to undo. An unfinished swap still is.
+        if model_changed {
+            let mut host = self.host_lock();
+            if matches!(*host, HostModel::Serving(_)) {
+                *host = HostModel::Unmoved;
+            }
+        }
     }
 
     /// Reconfigure this endpoint from `profile`, reusing the existing HTTP
@@ -242,6 +303,8 @@ impl Endpoint {
             true
         } else {
             self.transport = TransportConfig::from_profile(profile)?;
+            // A different server: nothing is known of the model it serves.
+            *self.host.get_mut().expect("endpoint host lock poisoned") = HostModel::Unmoved;
             self.update_runtime(next_runtime);
             false
         };
@@ -356,7 +419,10 @@ impl Endpoint {
         };
         match self.probe_json_status(url).await {
             HttpProbe::Ok(value) => match parse_gate_status(&value) {
-                Some(status) => HttpProbe::Ok(status),
+                Some(status) => {
+                    self.transport.gate_seen.store(true, Ordering::Relaxed);
+                    HttpProbe::Ok(status)
+                }
                 None => HttpProbe::Unsupported,
             },
             HttpProbe::Unsupported => HttpProbe::Unsupported,
@@ -644,6 +710,19 @@ impl Endpoint {
         json_mode: bool,
         emit: &mut dyn FnMut(Event),
     ) -> Result<Reply> {
+        // A swap that never finished or was never swapped back (a cancelled
+        // subagent's) may have left the host on another model. Asking for this
+        // request's model is a no-op when it is already loaded.
+        if self.host_lock().needs_swap_for(&runtime.model) {
+            Provider::switch_model(self, &runtime.model)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Could not confirm the host is serving model '{}' after an interrupted model swap",
+                        runtime.model
+                    )
+                })?;
+        }
         let mut runtime = runtime.clone();
         if self.tool_choice_declined.load(Ordering::Relaxed) {
             runtime.tool_choice = ToolChoice::Auto;
@@ -738,6 +817,32 @@ impl Endpoint {
         unreachable!("profile validates a nonzero attempt count")
     }
 
+    /// Ask `llama-gate` to serve `model`. A status the gate could not answer is
+    /// an error, not "nothing to do": the host's model is then unknown.
+    async fn swap_host_model(&self, model: &str) -> Result<Swap> {
+        let gate = match self.probe_gate_status().await {
+            HttpProbe::Ok(gate) => gate,
+            HttpProbe::Unsupported => return Ok(Swap::Unavailable),
+            // A server that never answered `/gate/status` may have no gate at
+            // all, and a flaky probe must not fail a run it does not concern.
+            HttpProbe::Transient if !self.transport.gate_seen.load(Ordering::Relaxed) => {
+                return Ok(Swap::Unavailable);
+            }
+            HttpProbe::Transient => bail!("llama-gate did not report which model it is serving"),
+        };
+        if gate.serves(model) {
+            return Ok(Swap::AlreadyServing);
+        }
+        if !gate.would_load(model) {
+            return Ok(Swap::Unavailable);
+        }
+        Ok(match self.switch_gate_model(model).await? {
+            Some(result) if result.status != "already_active" => Swap::Moved,
+            Some(_) => Swap::AlreadyServing,
+            None => Swap::Unavailable,
+        })
+    }
+
     /// Execute a completion and return both the validated [`Message`] and
     /// optional server [`builder_core::protocol::Usage`] / timings.
     pub async fn complete_reply(
@@ -759,27 +864,19 @@ impl Provider for Endpoint {
     }
 
     async fn switch_model(&self, model: &str) -> Result<bool> {
-        let Some(gate) = self.gate_status().await else {
-            return Ok(false);
+        let _one_swap_at_a_time = self.swap_lock.lock().await;
+        // Unknown until the swap has finished: a swap that is dropped or fails
+        // leaves it so.
+        let before = std::mem::replace(&mut *self.host_lock(), HostModel::Unknown);
+        let swap = self.swap_host_model(model).await?;
+        *self.host_lock() = match swap {
+            Swap::Moved | Swap::AlreadyServing => HostModel::Serving(model.to_owned()),
+            // Nothing can move, so the host is where it was. If that was
+            // unknown, no later request can learn more by asking again.
+            Swap::Unavailable if matches!(before, HostModel::Unknown) => HostModel::Unmoved,
+            Swap::Unavailable => before,
         };
-        if gate
-            .active_model
-            .as_deref()
-            .is_some_and(|active| active.eq_ignore_ascii_case(model))
-        {
-            return Ok(false);
-        }
-        let is_switchable = gate
-            .switcher_models
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(model));
-        if !is_switchable {
-            return Ok(false);
-        }
-        match self.switch_gate_model(model).await? {
-            Some(result) => Ok(result.status != "already_active"),
-            None => Ok(false),
-        }
+        Ok(matches!(swap, Swap::Moved))
     }
 
     async fn switch_profile(&mut self, profile: &Profile) -> Result<()> {

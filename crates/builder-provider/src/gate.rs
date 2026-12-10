@@ -23,6 +23,23 @@ pub struct GateStatus {
     pub backend_aliases: Vec<String>,
 }
 
+impl GateStatus {
+    /// Whether a swap to `model` would load it: the switcher offers it and it
+    /// is not already the active model. The one decision behind a swap, so a
+    /// caller that announces a swap and the swap itself cannot disagree.
+    pub fn would_load(&self, model: &str) -> bool {
+        let is = |candidate: &str| candidate.eq_ignore_ascii_case(model);
+        !self.serves(model) && self.switcher_models.iter().any(|candidate| is(candidate))
+    }
+
+    /// Whether `model` is the one the switcher is serving now.
+    pub fn serves(&self, model: &str) -> bool {
+        self.active_model
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(model))
+    }
+}
+
 /// Result of `POST /gate/switch` on `llama-gate`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateSwitchResult {
@@ -423,6 +440,21 @@ async fn read_bounded_bytes(response: reqwest::Response, max_bytes: usize) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swap_would_load_only_an_offered_model_that_is_not_already_active() {
+        let gate = GateStatus {
+            active_model: Some("Parent".into()),
+            switching_to: None,
+            switcher_models: vec!["parent".into(), "child".into()],
+            per_slot_context: None,
+            total_slots: None,
+            backend_aliases: vec![],
+        };
+        assert!(gate.would_load("CHILD"));
+        assert!(!gate.would_load("parent"), "already active");
+        assert!(!gate.would_load("other"), "not offered");
+    }
 
     #[test]
     fn parse_gate_status_rejects_unrelated_json() {
