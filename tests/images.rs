@@ -3,7 +3,7 @@
 //! lost or oversized picture never fails the request.
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use builder::agent::{Agent, AgentEvent, ApprovalMode};
-use builder_core::{config::Profile, image::ImageRef, store::Store};
+use builder_core::{config::Profile, domain::image::ImageRef, store::Store};
 use builder_provider::Endpoint;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
@@ -95,7 +95,7 @@ impl Session {
     async fn send(
         &mut self,
         text: &str,
-        images: Vec<builder_core::image::ImageRef>,
+        images: Vec<builder_core::domain::image::ImageRef>,
     ) -> anyhow::Result<()> {
         self.agent
             .submit_with_images(&mut self.store, text, images)?;

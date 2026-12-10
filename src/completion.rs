@@ -1,7 +1,7 @@
 //! Completion is derived from durable execution facts, never assistant prose.
 use anyhow::Result;
 use builder_core::{
-    protocol::Role,
+    domain::protocol::Role,
     store::{Store, ToolOutcome},
 };
 use builder_tools::Workspace;
@@ -74,7 +74,10 @@ pub fn assess(
                     builder_tools::Action::from_call(call)
                     && outcome == ToolOutcome::Succeeded
                 {
-                    if matches!(request, builder_core::research::Request::Finish { .. }) {
+                    if matches!(
+                        request,
+                        builder_core::domain::research::Request::Finish { .. }
+                    ) {
                         last_finish = Some(position);
                     }
                     if let Some(result) = results

@@ -1183,7 +1183,7 @@ mod tests {
 
     #[test]
     fn a_usage_report_reaches_the_snapshot_without_moving_the_transcript() {
-        use builder_core::protocol::{Timings, Usage};
+        use builder_core::domain::protocol::{Timings, Usage};
         let run = Run {
             snapshot: Mutex::new(Snapshot::default()),
             done: AtomicBool::new(false),

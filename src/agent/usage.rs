@@ -8,8 +8,8 @@
 //! rounds and report, compaction, user-memory handoffs, memory extraction and
 //! research analysis.
 use anyhow::Result;
-use builder_core::protocol::Message;
-use builder_core::{config::Profile, protocol::Usage, store::Store};
+use builder_core::domain::protocol::Message;
+use builder_core::{config::Profile, domain::protocol::Usage, store::Store};
 use builder_provider::{Event, Provider};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -98,7 +98,7 @@ pub fn record_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::protocol::Role;
+    use builder_core::domain::protocol::Role;
 
     struct Reports;
 

@@ -68,7 +68,7 @@ pub struct Message {
     /// in the session store. `content` stays plain text, so every text-only
     /// path is unchanged. Only user messages carry them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<crate::image::ImageRef>,
+    pub images: Vec<crate::domain::image::ImageRef>,
 }
 
 impl Message {
@@ -84,7 +84,7 @@ impl Message {
         }
     }
     /// A user message with pictures attached.
-    pub fn with_images(mut self, images: Vec<crate::image::ImageRef>) -> Self {
+    pub fn with_images(mut self, images: Vec<crate::domain::image::ImageRef>) -> Self {
         self.images = images;
         self
     }

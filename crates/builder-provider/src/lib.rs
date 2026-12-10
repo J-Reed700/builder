@@ -15,7 +15,7 @@ mod sse;
 use anyhow::Result;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Usage},
+    domain::protocol::{Message, Usage},
 };
 pub use effort::{describe as describe_effort, request_notes};
 pub use endpoint::{Endpoint, discover_profile_models};

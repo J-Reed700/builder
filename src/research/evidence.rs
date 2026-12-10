@@ -1,6 +1,6 @@
 //! Identity and freshness of durable research evidence.
 use anyhow::{Context, Result};
-use builder_core::research::{Observation, Record, Request};
+use builder_core::domain::research::{Observation, Record, Request};
 use builder_tools::{Workspace, research as execution};
 use std::collections::HashSet;
 

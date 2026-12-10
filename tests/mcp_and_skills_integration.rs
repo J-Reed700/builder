@@ -220,7 +220,7 @@ async fn agent_end_to_end_read_skill_and_mcp_gating_with_static_schemas_and_trai
     };
     use builder_core::{
         config::Profile,
-        protocol::{Function, Message, Role, ToolCall},
+        domain::protocol::{Function, Message, Role, ToolCall},
         store::{Store, ToolOutcome},
     };
     use builder_provider::{Event, Provider};
@@ -661,7 +661,7 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
     use builder::agent::{Agent, ApprovalMode, SYSTEM};
     use builder_core::{
         config::Profile,
-        protocol::{Function, Message, Role, ToolCall},
+        domain::protocol::{Function, Message, Role, ToolCall},
         store::{Store, ToolOutcome},
     };
     use builder_provider::{Event, Provider};
@@ -784,7 +784,7 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
     };
     use builder_core::{
         config::Profile,
-        protocol::{Function, Message, Role, ToolCall},
+        domain::protocol::{Function, Message, Role, ToolCall},
         store::{Store, ToolOutcome},
     };
     use builder_provider::{Event, Provider};

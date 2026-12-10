@@ -3,7 +3,7 @@
 use builder::agent::{Agent, ApprovalMode};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Role, Usage},
+    domain::protocol::{Message, Role, Usage},
     store::Store,
 };
 use builder_provider::{Event, Provider};

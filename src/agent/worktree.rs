@@ -659,7 +659,7 @@ impl IsolatedWorktree {
                         file.path
                     ));
                 }
-                Some(builder_core::memory::digest(&bytes))
+                Some(builder_core::domain::memory::digest(&bytes))
             }
             FileChangeKind::Deleted => {
                 workspace.remove_created_file(workspace_path)?;
@@ -1508,7 +1508,8 @@ mod tests {
         let workspace = parent_workspace(repo.path());
         let wt = IsolatedWorktree::create(repo.path()).unwrap();
         fs::write(wt.path().join("a.txt"), "a\n").unwrap();
-        let Some(_unflushable) = builder_core::atomic_file::unflushable_directory(repo.path())
+        let Some(_unflushable) =
+            builder_core::files::atomic_file::unflushable_directory(repo.path())
         else {
             return;
         };

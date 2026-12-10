@@ -244,7 +244,7 @@ pub(crate) async fn run(
         &profile.completion,
     ))?;
     store.save_provider_conformance(
-        &builder_core::memory::digest(&conformance_identity),
+        &builder_core::domain::memory::digest(&conformance_identity),
         profile_name,
         &profile.base_url,
         &profile.model,

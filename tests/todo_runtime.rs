@@ -3,9 +3,9 @@
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_core::{
     config::Profile,
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
+    domain::todo::Status,
     store::Store,
-    todo::Status,
 };
 use builder_provider::{Event, Provider};
 use builder_tools::{Action, Workspace};
@@ -311,7 +311,7 @@ async fn disabling_todos_hides_the_tool_and_rejects_queued_writes() {
 #[tokio::test]
 async fn an_unfinished_list_supersedes_extracted_next_actions() {
     use builder::memory::MemoryRuntime;
-    use builder_core::memory::TaskState;
+    use builder_core::domain::memory::TaskState;
     let mut f = Fixture::new();
     let agent = f.agent(
         Profile::default(),

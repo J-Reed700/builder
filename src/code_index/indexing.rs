@@ -2,8 +2,8 @@ use super::{clip, scope, watcher::CodeIndexWatch};
 use crate::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
 use builder_core::{
-    code_index::{CodeChunk, CodeIndexStatus},
     config::PipelineSettings,
+    domain::code_index::{CodeChunk, CodeIndexStatus},
     store::{CodeIndexGuard, Store},
 };
 use builder_tools::Workspace;
@@ -138,7 +138,7 @@ pub fn coverage(
 pub fn query_summary(
     store: &Store,
     workspace: &Workspace,
-) -> Result<builder_core::code_index::CodeQuerySummary> {
+) -> Result<builder_core::domain::code_index::CodeQuerySummary> {
     store.code_index_query_summary(&scope(workspace))
 }
 

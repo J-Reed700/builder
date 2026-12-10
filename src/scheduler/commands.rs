@@ -3,7 +3,7 @@ use crate::ui::{self, panel};
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::Config,
-    schedule::{
+    domain::schedule::{
         Access, CadenceInput, Definition, Run, Schedule, ScheduleState, format_cadence,
         format_timestamp, parse_cadence,
     },

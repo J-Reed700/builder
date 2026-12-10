@@ -1,7 +1,7 @@
 //! What a session has used of each model: one row per model, added to as
 //! each response is reported. The session's subagents are part of it.
 use super::Store;
-use crate::protocol::Usage;
+use crate::domain::protocol::Usage;
 use anyhow::{Context, Result};
 use rusqlite::params;
 

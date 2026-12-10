@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use builder_core::config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
-use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
+use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

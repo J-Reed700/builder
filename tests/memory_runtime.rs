@@ -4,7 +4,7 @@ use builder::{
 };
 use builder_core::{
     config::Profile,
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
 use builder_provider::{Event, Provider};
@@ -316,7 +316,7 @@ async fn memory_is_loaded_automatically_and_new_user_correction_supersedes_old_t
     store
         .memory_save_task(
             &session,
-            &builder_core::memory::TaskState {
+            &builder_core::domain::memory::TaskState {
                 next_action: "old task".into(),
                 questions: vec![],
                 source_seq,
@@ -472,7 +472,7 @@ async fn memory_forgetting_requires_approval_and_uncertain_calls_are_not_replaye
 
 #[tokio::test]
 async fn automatic_packet_is_bounded_even_with_large_preferences_and_task() {
-    use builder_core::memory::{Memory, MemoryKind, TaskState};
+    use builder_core::domain::memory::{Memory, MemoryKind, TaskState};
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -1007,7 +1007,7 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
 /// happens only when the user asks (`memory consolidate`).
 #[tokio::test]
 async fn an_idle_pass_leaves_near_duplicate_and_old_notes_until_consolidation_is_asked_for() {
-    use builder_core::memory::{Memory, MemoryKind};
+    use builder_core::domain::memory::{Memory, MemoryKind};
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::unenforced(home.path()).unwrap();
     let mut store = Store::open(home.path()).unwrap();

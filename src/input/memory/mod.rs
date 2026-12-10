@@ -152,7 +152,7 @@ mod tests {
     use super::*;
     use crate::memory::ConsolidationReport;
     use crate::memory::ops::{Entry, KEY_LIMIT, MemoryError, Scope, TEXT_LIMIT};
-    use builder_core::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest};
+    use builder_core::domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest};
     use console::measure_text_width;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::cell::Cell;

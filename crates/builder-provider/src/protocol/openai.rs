@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
-use builder_core::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
+use builder_core::domain::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

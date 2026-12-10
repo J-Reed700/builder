@@ -1,7 +1,7 @@
 //! Active provider conformance probes. These exercise the configured endpoint
 //! through the provider contract without touching the workspace or journal.
 use crate::mcp_bridge::{ExtensionRuntime, ExtensionStatus};
-use builder_core::protocol::{Message, Role};
+use builder_core::domain::protocol::{Message, Role};
 use builder_provider::Provider;
 use builder_tools::Workspace;
 use serde::Serialize;
@@ -375,7 +375,7 @@ fn failed(error: anyhow::Error) -> ProbeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::protocol::{Function, ToolCall};
+    use builder_core::domain::protocol::{Function, ToolCall};
 
     #[test]
     fn tool_probe_requires_typed_names_nonce_and_exact_slot_coverage() {

@@ -19,8 +19,8 @@ use builder::{
 };
 use builder_core::{
     config::{Api, Profile},
-    memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
-    protocol::{Function, Message, Role, ToolCall},
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::Store,
 };
 use builder_provider::{Endpoint, Event, Provider};

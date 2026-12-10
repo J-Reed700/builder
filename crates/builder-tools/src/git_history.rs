@@ -2,8 +2,8 @@
 //! are never current-source evidence and callers must label them accordingly.
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    code_index::{CodeHistoryEntry, CodeHistorySnapshot},
-    memory::digest,
+    domain::code_index::{CodeHistoryEntry, CodeHistorySnapshot},
+    domain::memory::digest,
 };
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;

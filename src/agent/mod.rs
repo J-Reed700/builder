@@ -23,7 +23,7 @@ use allowance::fit_output;
 use anyhow::{Result, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::Store,
 };
 use builder_provider::{Endpoint, Provider};
@@ -264,12 +264,12 @@ impl<P: Provider> Agent<P> {
     }
 
     /// [`Self::submit`] with pictures, with their bytes attached
-    /// ([`ImageRef::attach`](builder_core::image::ImageRef::attach)); they are stored with the message.
+    /// ([`ImageRef::attach`](builder_core::domain::image::ImageRef::attach)); they are stored with the message.
     pub fn submit_with_images(
         &self,
         store: &mut Store,
         prompt: &str,
-        images: Vec<builder_core::image::ImageRef>,
+        images: Vec<builder_core::domain::image::ImageRef>,
     ) -> Result<()> {
         self.submit_with_images_and_context(store, prompt, images, None)
     }
@@ -279,11 +279,11 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut Store,
         prompt: &str,
-        images: Vec<builder_core::image::ImageRef>,
+        images: Vec<builder_core::domain::image::ImageRef>,
         context: Option<&str>,
     ) -> Result<()> {
         ensure!(!prompt.trim().is_empty(), "Prompt is empty");
-        builder_core::image::check_total(images.iter().map(|image| image.bytes))
+        builder_core::domain::image::check_total(images.iter().map(|image| image.bytes))
             .map_err(anyhow::Error::msg)?;
         let message = Message::text(Role::User, prompt).with_images(images);
         let uncertain = store.interrupt_with(&self.session, Some(message), context)?;

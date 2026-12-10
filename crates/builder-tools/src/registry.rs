@@ -14,7 +14,7 @@ pub fn definitions_with_pipeline(settings: &PipelineSettings) -> Vec<Value> {
 
 pub fn definitions_with_pipeline_and_phase(
     settings: &PipelineSettings,
-    phase: Option<&builder_core::research::Phase>,
+    phase: Option<&builder_core::domain::research::Phase>,
 ) -> Vec<Value> {
     let mut tools = vec![
         schema(
@@ -120,9 +120,9 @@ pub fn definitions_with_pipeline_and_phase(
     }
     if settings.todos {
         tools.push(schema(
-            builder_core::todo::TOOL,
+            builder_core::domain::todo::TOOL,
             "Replace your ordered todo list; the user sees it as a board. For multi-step work, write the concrete steps in order as soon as you know which files to change, usually after a few reads; a detail still to confirm can be its own step. Then follow them instead of re-exploring. Keep exactly one item in_progress. When an item is done, mark it completed and set the next one in_progress in the same response as your next action. Rewrite the list when the user changes direction; an empty list clears it. Not needed for single-step or question-only requests. Writing the list is not progress by itself.",
-            json!({"todos":{"type":"array","maxItems":builder_core::todo::MAX_ITEMS,"items":{"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":builder_core::todo::MAX_ITEM_BYTES},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"],"additionalProperties":false}}}),
+            json!({"todos":{"type":"array","maxItems":builder_core::domain::todo::MAX_ITEMS,"items":{"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":builder_core::domain::todo::MAX_ITEM_BYTES},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"],"additionalProperties":false}}}),
             &["todos"],
         ));
     }

@@ -19,7 +19,7 @@
 
 use crate::{Workspace, env, redact, research::Snapshot};
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::research::SymbolFeature;
+use builder_core::domain::research::SymbolFeature;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -164,7 +164,7 @@ impl LspSession {
     }
 
     async fn sync_document(&mut self, uri: &str, language: &str, source: &str) -> Result<()> {
-        let hash = builder_core::memory::digest(source.as_bytes());
+        let hash = builder_core::domain::memory::digest(source.as_bytes());
         match self.documents.get_mut(uri) {
             None => {
                 send(
@@ -398,11 +398,11 @@ impl LspPool {
     pub async fn query_with_settings(
         &self,
         workspace: &Workspace,
-        request: &builder_core::research::Request,
+        request: &builder_core::domain::research::Request,
         settings: &builder_core::config::PipelineSettings,
     ) -> Result<Value> {
         settings.validate()?;
-        let builder_core::research::Request::Semantic {
+        let builder_core::domain::research::Request::Semantic {
             server,
             args,
             path,
@@ -511,7 +511,7 @@ impl LspPool {
         let fresh = Snapshot::capture_with_settings(workspace, settings)
             .is_ok_and(|s| s.hash == baseline.hash);
         Ok(json!({
-            "source_hash": builder_core::memory::digest(source.as_bytes()),
+            "source_hash": builder_core::domain::memory::digest(source.as_bytes()),
             "snapshot": baseline.summary(),
             "fresh": fresh,
             "result": if fresh { Some(safe_result) } else { None },
@@ -739,7 +739,7 @@ pub async fn query(
     character: usize,
     feature: &SymbolFeature,
 ) -> Result<Value> {
-    let request = builder_core::research::Request::Semantic {
+    let request = builder_core::domain::research::Request::Semantic {
         server: server.into(),
         args: args.to_vec(),
         path: path.into(),
@@ -757,7 +757,7 @@ pub async fn query(
 
 pub async fn query_with_settings(
     workspace: &Workspace,
-    request: &builder_core::research::Request,
+    request: &builder_core::domain::research::Request,
     settings: &builder_core::config::PipelineSettings,
 ) -> Result<Value> {
     global_pool()
@@ -944,8 +944,8 @@ while True:
         std::fs::read_to_string(&mock.spawn_log).map_or(0, |log| log.lines().count())
     }
 
-    fn definition_request(mock: &MockLsp) -> builder_core::research::Request {
-        builder_core::research::Request::Semantic {
+    fn definition_request(mock: &MockLsp) -> builder_core::domain::research::Request {
+        builder_core::domain::research::Request::Semantic {
             server: "python3".into(),
             args: vec![mock.script.to_string_lossy().into_owned()],
             path: "lib.rs".into(),

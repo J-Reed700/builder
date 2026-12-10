@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
-use builder_core::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
+use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -100,7 +100,7 @@ fn text_block(text: &str) -> Value {
 fn is_ephemeral_runtime_block(block: &Value) -> bool {
     block["type"] == "text"
         && block["text"].as_str().is_some_and(|text| {
-            text.starts_with(builder_core::markers::RUNTIME_PREFIX)
+            text.starts_with(builder_core::domain::markers::RUNTIME_PREFIX)
                 || text.starts_with("<system>\n")
         })
 }

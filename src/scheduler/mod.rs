@@ -10,8 +10,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::{Config, ProfileOverrides, SessionInputs},
-    markers::SCHEDULED_PROMPT_HEADER,
-    schedule::{Access, Run, RunStatus, Schedule},
+    domain::markers::SCHEDULED_PROMPT_HEADER,
+    domain::schedule::{Access, Run, RunStatus, Schedule},
     store::Store,
 };
 use builder_provider::Endpoint;

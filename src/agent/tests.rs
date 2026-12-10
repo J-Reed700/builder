@@ -1,7 +1,7 @@
 use super::guard::*;
 use super::*;
 use builder_core::{
-    protocol::{Function, ToolCall},
+    domain::protocol::{Function, ToolCall},
     store::ToolOutcome,
 };
 
@@ -62,7 +62,7 @@ fn tool_phase_uses_typed_actions_and_outcomes_and_resets_on_user_input() {
     let mut outcomes = std::collections::HashMap::from([("search".into(), ToolOutcome::Succeeded)]);
     assert_eq!(
         tool_phase(&history, &outcomes),
-        builder_core::research::Phase::Diagnose
+        builder_core::domain::research::Phase::Diagnose
     );
 
     let mut edit = Message::text(Role::Assistant, "");
@@ -78,12 +78,12 @@ fn tool_phase_uses_typed_actions_and_outcomes_and_resets_on_user_input() {
     outcomes.insert("edit".into(), ToolOutcome::Changed);
     assert_eq!(
         tool_phase(&history, &outcomes),
-        builder_core::research::Phase::Verify
+        builder_core::domain::research::Phase::Verify
     );
     history.push(Message::text(Role::User, "new request"));
     assert_eq!(
         tool_phase(&history, &outcomes),
-        builder_core::research::Phase::Locate
+        builder_core::domain::research::Phase::Locate
     );
 }
 
@@ -389,8 +389,8 @@ use super::progress::{
     Focus, FocusStage, Nudge, ReadLog, edit_focus, planning_reminder, progress_guidance,
     progress_nudge, todo_continuation, todo_packet,
 };
-use builder_core::research::Phase;
-use builder_core::todo::{Item, List, Status};
+use builder_core::domain::research::Phase;
+use builder_core::domain::todo::{Item, List, Status};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -1533,10 +1533,10 @@ impl builder_provider::Provider for MockCapProvider {
     }
     async fn complete(
         &self,
-        _messages: &[builder_core::protocol::Message],
+        _messages: &[builder_core::domain::protocol::Message],
         _tools: &[serde_json::Value],
         _emit: &mut dyn FnMut(builder_provider::Event),
-    ) -> anyhow::Result<builder_core::protocol::Message> {
+    ) -> anyhow::Result<builder_core::domain::protocol::Message> {
         unreachable!()
     }
 }
@@ -1593,7 +1593,7 @@ fn an_image_counts_by_its_pixels_and_its_protocol_in_the_size_estimate() {
     png.extend(1000u32.to_be_bytes());
     png.extend(1000u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0]);
-    let image = builder_core::image::ImageRef::describe("a.png", &png).unwrap();
+    let image = builder_core::domain::image::ImageRef::describe("a.png", &png).unwrap();
     let with = Message::text(Role::User, "look").with_images(vec![image]);
     // The bytes themselves are not counted, and text is text alone.
     assert_eq!(

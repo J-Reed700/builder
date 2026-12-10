@@ -803,7 +803,7 @@ tools = ["shell"]
 command = 'echo "shell is forbidden" >&2; exit 1'
 "#,
     );
-    let patch = builder_core::research::Patch {
+    let patch = builder_core::domain::research::Patch {
         path: "a.txt".into(),
         source_hash: workspace.source_hash("a.txt").unwrap(),
         old: "x".into(),

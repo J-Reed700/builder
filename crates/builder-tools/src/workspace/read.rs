@@ -28,7 +28,7 @@ const OUTLINE_BYTES: usize = 3 * 1024;
 
 impl Workspace {
     pub fn source_hash(&self, path: &str) -> Result<String> {
-        Ok(builder_core::memory::digest(
+        Ok(builder_core::domain::memory::digest(
             self.read(&self.resolve(path)?)?.as_bytes(),
         ))
     }
@@ -70,8 +70,9 @@ impl Workspace {
         // Judged by content, before the size limit, so a large screenshot is
         // told apart from a large text file.
         let mut file = std::fs::File::open(path).context("Cannot open source file")?;
-        let head = builder_core::image::sniff(&mut file).context("Cannot open source file")?;
-        if let Some(media_type) = builder_core::image::media_type(&head) {
+        let head =
+            builder_core::domain::image::sniff(&mut file).context("Cannot open source file")?;
+        if let Some(media_type) = builder_core::domain::image::media_type(&head) {
             let kind = media_type.trim_start_matches("image/").to_ascii_uppercase();
             anyhow::bail!(
                 "This file is a {kind} image (a PNG, JPEG, GIF or WebP image), which cannot be read as text. The user can attach it to their message so you can see it."
@@ -98,7 +99,10 @@ impl Workspace {
     ) -> Result<String> {
         let resolved = self.resolve_for_read(path)?;
         let content = self.read(&resolved)?;
-        self.remember(&resolved, builder_core::memory::digest(content.as_bytes()));
+        self.remember(
+            &resolved,
+            builder_core::domain::memory::digest(content.as_bytes()),
+        );
         // Redact the whole text before splitting it into lines, so a secret
         // spanning lines (a PEM block) cannot slip through. Redaction keeps
         // the line count, so numbers stay truthful for later edits.
@@ -126,7 +130,7 @@ impl Workspace {
             "File: {} · {total_lines} total lines · {} bytes\nSource-SHA256: {}\nLine format: number|source. Everything after the first | is exact source indentation; omit the number and | when editing.",
             serde_json::to_string(path)?,
             content.len(),
-            builder_core::memory::digest(content.as_bytes())
+            builder_core::domain::memory::digest(content.as_bytes())
         );
         if total_lines == 0 {
             return Ok(format!("{header}\n[empty file]"));

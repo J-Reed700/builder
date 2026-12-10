@@ -6,8 +6,8 @@ use super::{
 use crate::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
 use builder_core::{
-    protocol::{Message, Role},
-    research::Phase,
+    domain::protocol::{Message, Role},
+    domain::research::Phase,
     store::{Store, ToolOutcome},
 };
 use builder_provider::Provider;

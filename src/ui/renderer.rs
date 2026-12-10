@@ -331,7 +331,7 @@ impl Renderer {
                         self.subagents.clear();
                     }
                     // A recorded todo list is shown as its board instead.
-                    if failed || name != builder_core::todo::TOOL {
+                    if failed || name != builder_core::domain::todo::TOOL {
                         self.print_tool_result(&name, &detail, note.as_deref(), failed, elapsed);
                         self.after_tool = true;
                     }
@@ -832,7 +832,7 @@ fn tool_label(name: &str) -> String {
         "list_files" => "List files".into(),
         "search" => "Search".into(),
         "shell" => "Run command".into(),
-        builder_core::todo::TOOL => "Todo".into(),
+        builder_core::domain::todo::TOOL => "Todo".into(),
         _ => safe(name).replace('_', " "),
     }
 }
@@ -891,8 +891,8 @@ mod timing_tests {
 mod event_tests {
     use super::*;
     use builder_core::{
-        protocol::Usage,
-        todo::{Item, List, Status},
+        domain::protocol::Usage,
+        domain::todo::{Item, List, Status},
     };
 
     fn hide(renderer: &Renderer) {

@@ -7,7 +7,7 @@ use builder::agent::{
 };
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::{Store, ToolOutcome},
 };
 use builder_provider::{Event, Provider};

@@ -3,9 +3,9 @@
 use super::{MemoryRuntime, bounded};
 use anyhow::{Context, Result, ensure};
 use builder_core::{
-    markers::is_runtime_synthesized,
-    memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
-    protocol::{Message, Role, ToolCall},
+    domain::markers::is_runtime_synthesized,
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
+    domain::protocol::{Message, Role, ToolCall},
     store::Store,
 };
 use builder_tools::{Action, Workspace, redact};
@@ -425,10 +425,10 @@ fn command_primary_token(command: &str) -> String {
 mod tests {
     use super::*;
     use builder_core::{
-        markers::{
+        domain::markers::{
             ATTACHMENT_HEADER, MEMORY_SNAPSHOT_HEADER, RUNTIME_PREFIX, SCHEDULED_PROMPT_HEADER,
         },
-        protocol::Function,
+        domain::protocol::Function,
     };
     use serde_json::json;
 

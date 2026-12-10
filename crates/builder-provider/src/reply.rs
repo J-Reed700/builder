@@ -3,7 +3,7 @@
 //! and must pass [`validate`] before the reply can enter the durable
 //! conversation or dispatch a tool.
 use anyhow::{Result, ensure};
-use builder_core::protocol::{Message, Role, Usage};
+use builder_core::domain::protocol::{Message, Role, Usage};
 use serde_json::Value;
 
 /// A validated assistant message paired with optional real token usage / timings.

@@ -1,7 +1,7 @@
 use builder::completion::{Outcome, assess};
 use builder_core::{
     config::PipelineSettings,
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::{Store, ToolOutcome},
 };
 use builder_tools::Workspace;
@@ -182,7 +182,7 @@ async fn a_real_timeout_blocks_identical_side_effects_under_a_new_call_id() {
 
 #[tokio::test]
 async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() {
-    use builder_core::research::{Artifact, Completion, Request, Selector};
+    use builder_core::domain::research::{Artifact, Completion, Request, Selector};
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("source.txt"), "current").unwrap();

@@ -6,7 +6,7 @@ use axum::{Json, Router, routing::post};
 use builder::agent::{Agent, AgentEvent, ApprovalMode, undo::UndoManager};
 use builder_core::{
     config::Profile,
-    protocol::{Function, Message, Role, ToolCall},
+    domain::protocol::{Function, Message, Role, ToolCall},
     store::{Store, ToolOutcome},
 };
 use builder_provider::Endpoint;

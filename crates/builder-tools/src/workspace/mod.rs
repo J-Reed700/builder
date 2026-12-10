@@ -299,7 +299,7 @@ impl Workspace {
             "Existing file exceeds 2 MiB; refusing an unbounded backup"
         );
         let bytes = std::fs::read(&resolved)?;
-        let before_sha256 = builder_core::memory::digest(&bytes);
+        let before_sha256 = builder_core::domain::memory::digest(&bytes);
         let (_, backup_rel) = backups::create_backup(&self.root, &resolved)?;
         Ok((backup_rel, before_sha256))
     }
@@ -377,7 +377,7 @@ impl Workspace {
                 }
                 file.write_all(bytes)?;
                 file.sync_all()?;
-                Ok(builder_core::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
+                Ok(builder_core::files::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
                 format!(
                     "`{}` was restored but its directory could not be flushed to disk: {error}",
                     resolved.display()
@@ -388,7 +388,7 @@ impl Workspace {
             let _ = std::fs::remove_file(&tmp);
         }
         let warning = write_res?;
-        self.remember(&resolved, builder_core::memory::digest(bytes));
+        self.remember(&resolved, builder_core::domain::memory::digest(bytes));
         Ok(warning)
     }
 

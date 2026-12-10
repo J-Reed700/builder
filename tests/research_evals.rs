@@ -5,7 +5,9 @@ use builder::{
     agent::{Agent, AgentEvent, ApprovalMode, SYSTEM},
     memory::MemoryRuntime,
 };
-use builder_core::{config::Config, protocol::Message, research::Request, store::Store};
+use builder_core::{
+    config::Config, domain::protocol::Message, domain::research::Request, store::Store,
+};
 use builder_provider::{Endpoint, Event, Provider};
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
@@ -193,17 +195,17 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                     let plan = Request::Plan {
                         criteria: vec![case.request.into()],
                     };
-                    let call = builder_core::protocol::ToolCall {
+                    let call = builder_core::domain::protocol::ToolCall {
                         id: "eval_plan".into(),
                         kind: "function".into(),
-                        function: builder_core::protocol::Function {
+                        function: builder_core::domain::protocol::Function {
                             name: "research".into(),
                             arguments: json!({"request":plan}).to_string(),
                         },
                     };
                     let message = Message {
                         images: vec![],
-                        role: builder_core::protocol::Role::Assistant,
+                        role: builder_core::domain::protocol::Role::Assistant,
                         content: None,
                         reasoning: None,
                         tool_calls: vec![call],

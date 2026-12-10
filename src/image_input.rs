@@ -14,7 +14,9 @@
 //! own file tools stay workspace-bound. Relative paths resolve against the
 //! session's workspace, not the process's directory.
 use anyhow::{Result, ensure};
-use builder_core::image::{ImageRef, check_size, check_total, has_image_extension, read_image};
+use builder_core::domain::image::{
+    ImageRef, check_size, check_total, has_image_extension, read_image,
+};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -361,8 +363,11 @@ mod tests {
         f.store
             .append(
                 &id,
-                &builder_core::protocol::Message::text(builder_core::protocol::Role::User, "look")
-                    .with_images(images),
+                &builder_core::domain::protocol::Message::text(
+                    builder_core::domain::protocol::Role::User,
+                    "look",
+                )
+                .with_images(images),
             )
             .unwrap();
         assert_eq!(f.store.image_count().unwrap(), 1);
@@ -467,7 +472,7 @@ mod tests {
         let missing = f.outside.path().join("gone.png");
         let big = f.outside.path().join("big.png");
         let mut data = png();
-        data.resize(builder_core::image::MAX_IMAGE_BYTES as usize + 1, 0);
+        data.resize(builder_core::domain::image::MAX_IMAGE_BYTES as usize + 1, 0);
         std::fs::write(&big, data).unwrap();
         let dir = f.outside.path().join("dir.png");
         std::fs::create_dir(&dir).unwrap();
@@ -532,7 +537,7 @@ mod tests {
     fn pictures_beyond_the_message_cap_stay_plain_text() {
         let mut f = fixture();
         let mut big = png();
-        big.resize(builder_core::image::MAX_IMAGE_BYTES as usize - 1, 7);
+        big.resize(builder_core::domain::image::MAX_IMAGE_BYTES as usize - 1, 7);
         let mut text = String::new();
         for n in 0..5 {
             let mut data = big.clone();

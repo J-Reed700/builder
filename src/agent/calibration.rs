@@ -21,8 +21,8 @@ use super::{Agent, AgentEvent, estimate_history_text_tokens, estimate_image_toke
 use anyhow::Result;
 use builder_core::{
     config::Profile,
-    memory::digest,
-    protocol::Message,
+    domain::memory::digest,
+    domain::protocol::Message,
     store::{Store, UsageSample},
 };
 use builder_provider::Provider;
@@ -262,7 +262,7 @@ mod tests {
     use crate::agent::{Agent, AgentEvent, ApprovalMode};
     use builder_core::{
         config::{Api, Profile},
-        memory::digest,
+        domain::memory::digest,
         store::{Store, UsageSample},
     };
     use builder_provider::Endpoint;

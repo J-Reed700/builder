@@ -3,7 +3,7 @@
 mod support;
 
 use builder_core::config::{Api, Profile, ReasoningEffort, Secret, ToolChoice, TransportOptions};
-use builder_core::protocol::{Message, Role};
+use builder_core::domain::protocol::{Message, Role};
 use builder_provider::{Endpoint, Event, Provider, TransientFailure, discover_profile_models};
 use serde_json::{Value, json};
 use support::{CERT_A, CERT_B, Reply, Server};
@@ -243,7 +243,7 @@ async fn a_rejected_signature_is_recovered_by_resending_without_provider_state()
     .await;
     let endpoint = Endpoint::new(profile(Api::OpenAiResponses, &other, "/v1", "o3", "k")).unwrap();
     let mut with_state = history.clone();
-    with_state[1].provider_state = Some(builder_core::protocol::ProviderState {
+    with_state[1].provider_state = Some(builder_core::domain::protocol::ProviderState {
         api: Api::OpenAiResponses,
         model: Some("o3".into()),
         endpoint: Some(profile(Api::OpenAiResponses, &other, "/v1", "o3", "k").endpoint_key()),
@@ -707,7 +707,7 @@ async fn only_a_failure_another_attempt_could_cure_is_transient_once_attempts_ru
 fn with_picture() -> Message {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     png.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
-    let mut image = builder_core::image::ImageRef::describe("shot.png", &png).unwrap();
+    let mut image = builder_core::domain::image::ImageRef::describe("shot.png", &png).unwrap();
     image.data = Some(std::sync::Arc::new(png));
     user("what is this?").with_images(vec![image])
 }

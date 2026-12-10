@@ -201,7 +201,7 @@ mod tests {
     use builder::agent::{ApprovalMode, SummaryStage};
     use builder_core::{
         config::Profile,
-        protocol::{Message, Role},
+        domain::protocol::{Message, Role},
     };
     use builder_tools::Workspace;
     use serde_json::{Value, json};

@@ -12,7 +12,7 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Role, ToolCall},
+    domain::protocol::{Message, Role, ToolCall},
     store::{Store, ToolOutcome, TurnFileCheckpointInput},
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
@@ -1072,7 +1072,7 @@ mod progress_tests {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
-    use builder_core::protocol::{Function, ToolCall};
+    use builder_core::domain::protocol::{Function, ToolCall};
     use serde_json::json;
 
     fn call(id: &str, name: &str, arguments: serde_json::Value) -> Message {
@@ -1274,7 +1274,7 @@ mod worktree_child_tests {
 #[cfg(test)]
 mod child_model_tests {
     use super::*;
-    use builder_core::{config::ModelSettings, protocol::Function};
+    use builder_core::{config::ModelSettings, domain::protocol::Function};
     use std::sync::Mutex;
 
     /// Serves any model, reports each model's own window, and notes what each

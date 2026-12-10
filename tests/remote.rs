@@ -11,7 +11,7 @@ use builder::{
 };
 use builder_core::{
     config::{Config, Profile},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
     store::{Store, ToolRunState},
 };
 use serde_json::{Value, json};
@@ -1660,7 +1660,7 @@ fn assert_fixture(name: &str, actual: &Value) {
 mod memory_routes {
     use super::*;
     use builder::memory::MemoryRuntime;
-    use builder_core::memory::{Memory, MemoryKind};
+    use builder_core::domain::memory::{Memory, MemoryKind};
     use builder_tools::Workspace;
 
     fn scope(host: &Host) -> String {
@@ -2264,13 +2264,13 @@ async fn schedules_pause_resume_and_delete_and_a_read_only_host_refuses_every_ch
     let mut store = Store::open(read_only.home.path()).unwrap();
     let schedule = store
         .schedule_create(
-            &builder_core::schedule::Definition {
+            &builder_core::domain::schedule::Definition {
                 name: "n".into(),
                 prompt: "p".into(),
                 workspace: read_only.workspace.path().canonicalize().unwrap(),
                 profile: "local".into(),
-                cadence: builder_core::schedule::Cadence::Every { seconds: 3600 },
-                access: builder_core::schedule::Access::ReadOnly,
+                cadence: builder_core::domain::schedule::Cadence::Every { seconds: 3600 },
+                access: builder_core::domain::schedule::Access::ReadOnly,
                 timeout_seconds: 60,
             },
             1,
@@ -2336,13 +2336,13 @@ async fn schedules_in_other_folders_are_listed_by_folder_and_outside_the_root_ar
     let mut store = Store::open(host.home.path()).unwrap();
     let foreign = store
         .schedule_create(
-            &builder_core::schedule::Definition {
+            &builder_core::domain::schedule::Definition {
                 name: "n".into(),
                 prompt: "p".into(),
                 workspace: outside.path().canonicalize().unwrap(),
                 profile: "local".into(),
-                cadence: builder_core::schedule::Cadence::Every { seconds: 3600 },
-                access: builder_core::schedule::Access::ReadOnly,
+                cadence: builder_core::domain::schedule::Cadence::Every { seconds: 3600 },
+                access: builder_core::domain::schedule::Access::ReadOnly,
                 timeout_seconds: 60,
             },
             1,
@@ -3723,8 +3723,8 @@ async fn the_command_list_is_the_remote_subset_of_the_table_and_matches_its_fixt
 
 // ---- review: the merged port's security review ----
 
-fn local_schedule(host: &Host, access: builder_core::schedule::Access) -> String {
-    use builder_core::schedule::{Cadence, Definition};
+fn local_schedule(host: &Host, access: builder_core::domain::schedule::Access) -> String {
+    use builder_core::domain::schedule::{Cadence, Definition};
     let mut store = Store::open(host.home.path()).unwrap();
     let schedule = store
         .schedule_create(
@@ -3749,7 +3749,7 @@ fn local_schedule(host: &Host, access: builder_core::schedule::Access) -> String
 /// host's ceiling allows.
 #[tokio::test]
 async fn a_remote_resume_never_runs_a_schedule_with_more_access_than_the_ceiling() {
-    use builder_core::schedule::Access;
+    use builder_core::domain::schedule::Access;
     let ask = Host::new(vec![], ApprovalMode::Ask).await;
     let trust_schedule = local_schedule(&ask, Access::Trust);
     let read_only_schedule = local_schedule(&ask, Access::ReadOnly);
@@ -3775,7 +3775,7 @@ async fn a_remote_resume_never_runs_a_schedule_with_more_access_than_the_ceiling
         .state;
     assert!(matches!(
         state,
-        builder_core::schedule::ScheduleState::Paused
+        builder_core::domain::schedule::ScheduleState::Paused
     ));
     // A read-only schedule is within the ceiling, and pausing is always open.
     let (status, _) = ask
@@ -3802,7 +3802,7 @@ async fn a_remote_resume_never_runs_a_schedule_with_more_access_than_the_ceiling
 
 #[tokio::test]
 async fn schedules_have_a_total_cap_beside_the_per_folder_one_and_a_request_id_names_one_body() {
-    use builder_core::schedule::{Access, Cadence, Definition};
+    use builder_core::domain::schedule::{Access, Cadence, Definition};
     let host = Host::new(vec![], ApprovalMode::Ask).await;
     let id = uuid::Uuid::new_v4().to_string();
     let (status, first) = host
@@ -4204,19 +4204,19 @@ async fn a_plain_memory_listing_marks_stale_notes_as_a_search_does() {
         .unwrap();
     let seq = store.memory_latest_seq(&session).unwrap();
     std::fs::write(host.workspace.path().join("a.rs"), "one").unwrap();
-    let hash = builder_core::memory::digest(b"one");
-    let note = |key: &str, hash: &str| builder_core::memory::Memory {
+    let hash = builder_core::domain::memory::digest(b"one");
+    let note = |key: &str, hash: &str| builder_core::domain::memory::Memory {
         key: key.into(),
         revision: 0,
-        kind: builder_core::memory::MemoryKind::Finding,
+        kind: builder_core::domain::memory::MemoryKind::Finding,
         text: format!("note {key}"),
-        evidence: vec![builder_core::memory::Evidence {
+        evidence: vec![builder_core::domain::memory::Evidence {
             session: session.clone(),
             seq,
             call_id: "c".into(),
             path: "a.rs".into(),
             hash: hash.into(),
-            kind: builder_core::memory::EvidenceKind::FileRead,
+            kind: builder_core::domain::memory::EvidenceKind::FileRead,
         }],
         origin_session: session.clone(),
         origin_seq: seq,

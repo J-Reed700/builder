@@ -5,7 +5,7 @@ mod support;
 
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
-    protocol::{Message, Role},
+    domain::protocol::{Message, Role},
 };
 use builder_provider::{Endpoint, Provider};
 use std::{sync::atomic::Ordering, time::Duration};

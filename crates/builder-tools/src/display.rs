@@ -50,8 +50,9 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
         },
         "memory_search" => field("query").to_owned(),
         "memory_get" | "memory_upsert" | "memory_forget" => field("key").to_owned(),
-        builder_core::todo::TOOL => {
-            match serde_json::from_value::<builder_core::todo::List>(args["todos"].clone()) {
+        builder_core::domain::todo::TOOL => {
+            match serde_json::from_value::<builder_core::domain::todo::List>(args["todos"].clone())
+            {
                 Ok(list) if list.items.is_empty() => "clear".to_owned(),
                 Ok(list) => match list.current() {
                     Some((_, item)) => format!(

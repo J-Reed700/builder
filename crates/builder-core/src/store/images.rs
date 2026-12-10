@@ -3,8 +3,8 @@
 //! reference from attaching to the append of the message that carries them,
 //! and are stored in the same transaction as that message.
 use super::Store;
-use crate::image::ImageRef;
-use crate::protocol::Message;
+use crate::domain::image::ImageRef;
+use crate::domain::protocol::Message;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -162,7 +162,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Role;
+    use crate::domain::protocol::Role;
 
     /// Attach `data` and send it: the picture is stored by the append of the
     /// message that carries it, as in a session.
@@ -252,8 +252,8 @@ mod tests {
     fn an_oversized_picture_is_stored_shrunk_and_once() {
         let home = tempfile::tempdir().unwrap();
         let mut store = Store::open(home.path()).unwrap();
-        let original = crate::image::tests::encode(
-            &crate::image::tests::screenshot(2400, 1600),
+        let original = crate::domain::image::tests::encode(
+            &crate::domain::image::tests::screenshot(2400, 1600),
             image::ImageFormat::Png,
         );
         let first = put(&mut store, "big.png", &original);

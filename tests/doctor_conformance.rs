@@ -1,7 +1,7 @@
 //! `builder doctor` probes an endpoint through the provider contract. These
 //! script every answer an endpoint can give and check how each is judged.
 use builder::doctor::{ConformanceReport, ProbeStatus, conformance};
-use builder_core::protocol::{Function, Message, Role, ToolCall};
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_provider::{Event, Provider};
 use serde_json::{Value, json};
 use std::sync::Mutex;

@@ -17,7 +17,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use builder_core::schedule::Access;
+use builder_core::domain::schedule::Access;
 use std::fmt;
 
 /// A remote action that changes state beyond the session's own model use.

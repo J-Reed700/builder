@@ -31,7 +31,10 @@ impl Workspace {
         // Lock-free fast path: identical content needs neither the write lock
         // (which creates `.builder/`) nor a prior read of the file.
         if path.exists() && std::fs::read(path)? == content.as_bytes() {
-            self.remember(path, builder_core::memory::digest(content.as_bytes()));
+            self.remember(
+                path,
+                builder_core::domain::memory::digest(content.as_bytes()),
+            );
             return Ok((
                 format!(
                     "UNCHANGED: {} already has the requested contents; no file was written",
@@ -55,7 +58,7 @@ impl Workspace {
                 "Existing file exceeds 2 MiB; refusing an unbounded backup"
             );
             let current = std::fs::read(path)?;
-            let current_hash = builder_core::memory::digest(&current);
+            let current_hash = builder_core::domain::memory::digest(&current);
             ensure!(
                 expected.is_some_and(|hash| hash == current_hash),
                 "File changed since it was read (or has not been read in this workspace); refusing to overwrite newer contents. Read the current file and retry."
@@ -99,7 +102,7 @@ impl Workspace {
             if path.exists() {
                 let now = std::fs::read(path)?;
                 ensure!(
-                    expected.is_some_and(|hash| hash == builder_core::memory::digest(&now)),
+                    expected.is_some_and(|hash| hash == builder_core::domain::memory::digest(&now)),
                     "File changed during write; refusing to overwrite newer contents"
                 );
             } else {
@@ -108,7 +111,7 @@ impl Workspace {
                     "File was removed during write; refusing to recreate it"
                 );
             }
-            Ok(builder_core::atomic_file::replace_file(&tmp, path)?)
+            Ok(builder_core::files::atomic_file::replace_file(&tmp, path)?)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -117,7 +120,7 @@ impl Workspace {
             }
         }
         let flush_warning = result?;
-        let after_sha256 = builder_core::memory::digest(content.as_bytes());
+        let after_sha256 = builder_core::domain::memory::digest(content.as_bytes());
         self.remember(path, after_sha256.clone());
         let backup_rel = backup.as_ref().map(|(_, rel)| rel.clone());
         let mutation = path

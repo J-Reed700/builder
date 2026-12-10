@@ -1,5 +1,5 @@
 use builder_core::{
-    schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},
+    domain::schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},
     store::Store,
 };
 use chrono::DateTime;
@@ -27,7 +27,7 @@ fn interval_is_exact_and_coalesces_sleep_without_drift() {
     );
     assert!(Cadence::Every { seconds: 59 }.validate().is_err());
     for bad in ["", "💥", "0m", "-1h", "18446744073709551615d"] {
-        assert!(builder_core::schedule::duration(bad).is_err());
+        assert!(builder_core::domain::schedule::duration(bad).is_err());
     }
 }
 #[test]

@@ -13,12 +13,12 @@ impl Config {
     pub(super) fn lock(home: &Path) -> Result<std::fs::File> {
         use fs2::FileExt;
         ensure_home(home)?;
-        let file = crate::lockfile::private_lock_options().open(home.join("config.lock"))?;
+        let file = crate::files::lockfile::private_lock_options().open(home.join("config.lock"))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => return Ok(file),
-                Err(error) if crate::lockfile::lock_contended(&error) => {
+                Err(error) if crate::files::lockfile::lock_contended(&error) => {
                     ensure!(
                         std::time::Instant::now() < deadline,
                         "Another Builder process is updating config.toml; retry the command"
@@ -63,7 +63,7 @@ impl Config {
             // write: the new config is in place, only its survival of a crash
             // is in doubt, so the caller is told rather than refused.
             let path = home.join("config.toml");
-            let unflushed = crate::atomic_file::replace_file(&tmp, &path)?;
+            let unflushed = crate::files::atomic_file::replace_file(&tmp, &path)?;
             Ok(unflushed.map(|error| {
                 format!(
                     "`{}` was saved but its directory could not be flushed to disk: {error}",
