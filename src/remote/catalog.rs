@@ -635,22 +635,6 @@ fn undo(
     } else {
         Admission::Allowed
     };
-    if admission == Admission::NeedsApproval && !confirmed {
-        let cutoff = store
-            .rewind_cutoff_seq(id, turns)
-            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-        let files: std::collections::BTreeSet<String> = store
-            .turn_file_checkpoints_from(id, cutoff)?
-            .into_iter()
-            .map(|checkpoint| checkpoint.path)
-            .collect();
-        if !files.is_empty() {
-            return Err(ApiError::conflict(
-                "Undo would restore or delete these files; repeat the request with confirm: true to continue",
-            )
-            .with_body(json!({"needs_confirmation": true, "files": files})));
-        }
-    }
     let config = Config::load(&options.config_home)?;
     let session = store.session(id)?;
     let gate = builder_core::config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
@@ -660,6 +644,18 @@ fn undo(
         &options.config_home,
         builder_tools::WorkspacePolicy::of(&config),
     )?;
+    if admission == Admission::NeedsApproval && !confirmed {
+        // Only what a restore would really change is worth a confirmation.
+        let files = UndoManager::new(&workspace)
+            .files_to_restore(store, id, turns)
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+        if !files.is_empty() {
+            return Err(ApiError::conflict(
+                "Undo would restore or delete these files; repeat the request with confirm: true to continue",
+            )
+            .with_body(json!({"needs_confirmation": true, "files": files})));
+        }
+    }
     let outcome = UndoManager::new(&workspace)
         .undo_turns(store, id, turns, restore_files, false)
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;

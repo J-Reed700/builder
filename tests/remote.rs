@@ -3394,3 +3394,24 @@ async fn plan_mode_is_a_field_of_the_run_and_blocks_writes_for_it() {
 // ---- core: session state, in-process ----
 #[cfg(test)]
 mod _placeholder {}
+
+#[tokio::test]
+async fn undo_asks_for_confirmation_only_for_files_a_restore_would_change() {
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    host.answer(&run, &state, true, None).await;
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    // The checkpointed file is already gone, which is its pre-turn state.
+    std::fs::remove_file(host.workspace.path().join("result.txt")).unwrap();
+    let tip = host.tip(&id).await;
+    let done = host
+        .chat_ok(
+            &id,
+            json!({"action":"undo","expected_tip":tip,"restore_files":true}),
+        )
+        .await;
+    assert_eq!(done["undone"], 1);
+    assert_eq!(done["restored"], json!([]));
+}
