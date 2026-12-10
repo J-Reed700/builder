@@ -1,0 +1,13 @@
+{
+  "memories": [
+    {
+      "key": "build_tool",
+      "kind": "finding",
+      "text": "The project builds with cargo",
+      "pinned": false,
+      "evidence": null,
+      "confidence": 0.4000000059604645,
+      "created_at": "2026-01-01T00:00:00+00:00"
+    }
+  ]
+}

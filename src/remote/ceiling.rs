@@ -14,8 +14,12 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mutation {
     /// An undo that restores or deletes workspace files from checkpoints.
+    // Constructed by the undo route (core); drop the allow with it.
+    #[allow(dead_code)]
     RestoreFiles,
     /// Creating, changing or deleting a schedule, which later runs on its own.
+    // Constructed by the schedule routes (extras); drop the allow with them.
+    #[allow(dead_code)]
     Schedule,
     /// Pinning, unpinning, forgetting or consolidating stored memories.
     Memory,
