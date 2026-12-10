@@ -151,9 +151,7 @@ pub(crate) async fn run(
         )?;
         let report = builder::doctor::static_checks(builder::doctor::StaticChecks {
             references,
-            home,
             profile_name,
-            endpoint: &profile.base_url,
             workspace: &workspace,
             config_home,
         })

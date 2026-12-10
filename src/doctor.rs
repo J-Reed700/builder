@@ -48,9 +48,7 @@ pub struct StaticReport {
 pub struct StaticChecks<'a> {
     /// The outcome of `Config::check_references` for the running profile.
     pub references: Option<&'a anyhow::Error>,
-    pub home: &'a Path,
     pub profile_name: &'a str,
-    pub endpoint: &'a str,
     pub workspace: &'a Workspace,
     pub config_home: &'a Path,
 }
