@@ -306,11 +306,10 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         };
         // Read once here; the run's workspace is opened from the same bytes.
         let trust_gate = builder_config::Gate::read(&workspace, &config.trusted_workspaces)?;
-        let requested = options
-            .profile
-            .as_deref()
-            .or(existing.as_ref().map(|s| s.profile.as_str()))
-            .or(request.profile.as_deref());
+        let requested = match &existing {
+            Some(chat) => Some(options.chat_profile(chat)),
+            None => options.profile.as_deref().or(request.profile.as_deref()),
+        };
         let stack = ChatProfile::open(&config, &trust_gate, requested)?;
         let name = stack.name().to_owned();
         let edit = request.edit();
@@ -323,6 +322,11 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 builder_app::bootstrap::startup::saved_overrides(&store, &session.id, &stack)?;
             if changes {
                 session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
+            }
+            // A chat saved on another profile than the host fixes moves to it,
+            // as a resumed terminal session does, so its record and the
+            // routes that read it agree on what it runs.
+            if changes || session.profile != name {
                 builder_app::session::save_record(
                     &mut store,
                     &session.id,
@@ -339,7 +343,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             if changes {
                 session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
             }
-            let profile = ChatProfile::effective(options, &stack, &overrides)?;
+            let profile = ChatProfile::resolved(options, &stack, &overrides)?.profile;
             stack.config().check_run(&name, &profile)?;
             let RunAction::Message { prompt } = &request.operation else {
                 return Err(ApiError::conflict("Retry requires a saved session"));
@@ -363,17 +367,21 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             }
             (id, guard, overrides)
         };
-        let profile = ChatProfile::effective(options, &stack, &overrides)?;
+        let builder_config::Resolved {
+            profile,
+            overrides: running,
+            ..
+        } = ChatProfile::resolved(options, &stack, &overrides)?;
         stack.config().check_run(&name, &profile)?;
         if !profile.supports_chat() {
             return Err(ApiError::conflict("Select a chat profile"));
         }
         // The router proposes only moves the session could start on, as every
         // other run does (the user's config, with the chat's overrides and the
-        // flags this chat has), and utility and extraction calls run under the
-        // same derivation.
+        // flags as the host was given them), and utility and extraction calls
+        // run under the same derivation.
         let inputs =
-            builder_config::SessionInputs::fixed(&overrides, &options.flags_for(&config, &name)?);
+            builder_config::SessionInputs::shared(&overrides, options.typed_flags(&config));
         let snapshot = builder_config::SessionInputs::read(&inputs);
         let fixed = options.profile.as_deref();
         let small = builder_app::session::targets::utility_target(
@@ -388,7 +396,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             store,
             guard,
             config,
-            (name, profile, overrides, small, extraction, admission),
+            (name, profile, running, small, extraction, admission),
             session,
             request,
             workspace,
@@ -560,8 +568,10 @@ struct RunInput {
     config: Config,
     profile_name: String,
     profile: builder_config::Profile,
-    /// The chat's stored overrides: a model chosen there stands against the
-    /// router's first move.
+    /// What the chat runs on top of its profile: its stored overrides with the
+    /// project's values and the host's flags attached. A model chosen in any
+    /// of them (the host's `--model` too) stands against the router's first
+    /// move, as in the terminal.
     overrides: ProfileOverrides,
     /// Where the agent's utility calls go (`routing.small`).
     small: Option<builder_config::Profile>,
@@ -1165,11 +1175,10 @@ mod tests {
             config_home: PathBuf::from("/tmp"),
             workspace: PathBuf::from("/tmp"),
             profile: None,
-            overrides: builder_config::ProfileOverrides::default(),
+            flags: Default::default(),
             approval,
             max_rounds: None,
             origin: "http://127.0.0.1:7432".into(),
-            started_on: None,
         }
     }
 

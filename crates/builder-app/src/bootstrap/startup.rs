@@ -79,13 +79,15 @@ pub fn system_prompt(
 }
 
 /// The overrides a session saved, for the profile `stack` selects, read
-/// without writing, and what to tell the user about them: one that no longer
-/// validates is dropped, and so are the endpoint-bound ones when `config.toml`
-/// has pointed the profile at another server since they were saved. They were
-/// typed for the old server; applied to the new one they would reach it with
-/// its own credentials, as on any other move to another endpoint
-/// ([`ProfileOverrides::retain_portable`]). A remote chat reads its overrides
-/// here for every request.
+/// without writing, and what to tell the user about them. A session saved on
+/// another profile has none there: its overrides were made for that profile,
+/// so it starts on this one from the profile alone, as after a `/profile`
+/// move. Of the rest, one that no longer validates is dropped, and so are the
+/// endpoint-bound ones when `config.toml` has pointed the profile at another
+/// server since they were saved. They were typed for the old server; applied
+/// to the new one they would reach it with its own credentials, as on any
+/// other move to another endpoint ([`ProfileOverrides::retain_portable`]). A
+/// remote chat reads its overrides here for every request.
 ///
 /// # Errors
 /// The session record cannot be read.
@@ -94,6 +96,9 @@ pub fn saved_overrides(
     session: &str,
     stack: &Stack,
 ) -> Result<(ProfileOverrides, Vec<String>)> {
+    if store.session(session)?.profile != stack.name() {
+        return Ok((ProfileOverrides::default(), Vec::new()));
+    }
     // Read before anything is rewritten, which would record the new server.
     let saved_endpoint = store.session_endpoint(session)?;
     let (mut restored, dropped) = store.session_overrides(session, stack.base())?;
@@ -127,12 +132,7 @@ pub fn resumed_overrides(
 ) -> Result<(ProfileOverrides, Vec<String>)> {
     let (restored, warnings) = saved_overrides(store, session, stack)?;
     if !warnings.is_empty() {
-        store.save_session_profile(
-            session,
-            stack.name(),
-            &stack.base().endpoint_key(),
-            &restored,
-        )?;
+        crate::session::save_record(store, session, stack.name(), stack.base(), &restored)?;
     }
     Ok((restored, warnings))
 }

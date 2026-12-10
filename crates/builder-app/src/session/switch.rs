@@ -47,17 +47,17 @@ impl Switch {
     }
 
     /// Utility calls follow the profile whose routing they are read from.
-    fn utility(&self, config: &Config) -> Result<Option<Profile>> {
+    /// `typed` are the session's flags as typed, so a target on the endpoint
+    /// they were typed for gets them all, as the session's own utility calls
+    /// do.
+    fn utility(&self, config: &Config, typed: &TypedFlags) -> Result<Option<Profile>> {
         super::targets::utility_target(
             &self.stack,
             config,
             &self.profile,
             &SessionInputs {
                 overrides: self.overrides.clone(),
-                flags: TypedFlags {
-                    flags: self.flags.clone(),
-                    on: String::new(),
-                },
+                flags: typed.clone(),
             },
             None,
         )
@@ -201,7 +201,7 @@ impl Session {
         // A target whose utility calls cannot be resolved is refused before
         // anything is written; for a move already made it is reported after.
         let switch_small = match how {
-            Moved::Switch => Some(derived.utility(&self.config)?),
+            Moved::Switch => Some(derived.utility(&self.config, &self.typed)?),
             _ => None,
         };
         let record = super::save_record(

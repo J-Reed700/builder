@@ -254,11 +254,10 @@ mod tests {
             config_home: dir.path().into(),
             workspace: dir.path().into(),
             profile: None,
-            overrides: Default::default(),
+            flags: Default::default(),
             approval: ApprovalMode::Trust,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         };
         let workspace = folder(&options, None).ok().unwrap();
         let refused = workspace

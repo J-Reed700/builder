@@ -11,9 +11,7 @@ use builder::{
     },
 };
 use builder_app::agent::Agent;
-use builder_config::{
-    self as config, Config, ProfileOverrides, SessionInputs, SessionProfileRepository, TypedFlags,
-};
+use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
 use builder_core::domain::session::{SessionLocks, SessionRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
@@ -237,7 +235,7 @@ async fn app(cli: Cli) -> Result<()> {
     // Only the session's own overrides are saved; the project's values and
     // this run's flags are layered over them by `stack.resolve`.
     let mut session_overrides = match &resume {
-        Some(saved) if stack.name() == saved.profile => {
+        Some(saved) => {
             let (restored, warnings) =
                 builder_app::bootstrap::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
             for warning in warnings {
@@ -438,10 +436,11 @@ async fn app(cli: Cli) -> Result<()> {
     // server it points at and its own overrides, together. That also moves a
     // resumed session that `--profile`, `--model p/m` or `--pick-model` took
     // to another profile.
-    store.save_session_profile(
+    builder_app::session::save_record(
+        &mut store,
         &session,
         &profile_name,
-        &stack.base().endpoint_key(),
+        stack.base(),
         &session_overrides,
     )?;
     let max_rounds = cli.max_rounds.map(usize::from);
@@ -472,7 +471,7 @@ async fn app(cli: Cli) -> Result<()> {
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
-    let inputs = SessionInputs::fixed(&session_overrides, &flags);
+    let inputs = SessionInputs::shared(&session_overrides, typed.clone());
     agent.route_utility_to(stack.utility_target(
         &config,
         &agent.profile,
@@ -490,13 +489,13 @@ async fn app(cli: Cli) -> Result<()> {
             interactive::Attach::Flags(&initial_images),
         )?;
         interactive::submit_prepared(&agent, &mut store, prepared)?;
-        let mut router = builder_app::agent::MacroPhaseRouter::new(
-            profile_name.clone(),
-            agent.profile.clone(),
-            config.profiles.clone(),
-        )
-        .starting_on_chosen_model(&resolved.overrides, &agent.profile.model)
-        .with_admission(stack.admission(config.clone(), inputs));
+        let mut router = builder_app::session::router_for(
+            &profile_name,
+            &agent.profile,
+            &config,
+            &resolved.overrides,
+            builder_app::session::targets::admission(&stack, &config, inputs, None),
+        );
         let router_opt = router.is_active().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,

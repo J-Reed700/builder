@@ -20,7 +20,7 @@ use builder_app::agent::{
     ApprovalMode,
     permissions::{ApprovalChoice, PermissionPolicy},
 };
-use builder_config::{Config, PermissionsConfig, ProfileOverrides};
+use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
 use builder_remote_protocol::WEB_CLIENT;
 use serde::Serialize;
 use std::{
@@ -41,23 +41,15 @@ pub struct RemoteOptions {
     pub workspace: PathBuf,
     pub profile: Option<String>,
     /// Command-line `--model`, `--base-url`, `--set` and `--pipeline`
-    /// overrides; see [`RemoteOptions::effective_profile`] for where they apply.
-    pub overrides: ProfileOverrides,
+    /// overrides, with the profile and server they were typed for; see
+    /// [`RemoteOptions::flags_for`] for where they apply. The host pins what
+    /// they were typed for when it starts ([`RemoteControl::new`]); until then,
+    /// and for a host built without that, it is `profile`, else the config's
+    /// default.
+    pub flags: TypedFlags,
     pub approval: ApprovalMode,
     pub max_rounds: Option<usize>,
     pub origin: String,
-    /// The profile the host started on, which `overrides` were typed for. Set
-    /// once when the host starts ([`RemoteControl::new`]); until then, and for
-    /// a host built without one, it is `profile`, else the config's default.
-    pub started_on: Option<StartedOn>,
-}
-
-/// The profile a host started on and the server it pointed at then
-/// ([`Profile::endpoint_key`](builder_config::Profile::endpoint_key)).
-/// The command line's endpoint-bound overrides were typed for that server.
-pub struct StartedOn {
-    pub profile: String,
-    pub endpoint: String,
 }
 
 impl RemoteOptions {
@@ -65,6 +57,17 @@ impl RemoteOptions {
     /// than `name` ([`builder_app::session::targets`]).
     pub(crate) fn fixes_another_than(&self, name: &str) -> bool {
         builder_app::session::targets::fixes_another(self.profile.as_deref(), name)
+    }
+
+    /// The profile the saved chat `chat` runs on at this host: the one the
+    /// host fixes, else the chat's own. A chat saved on another profile has
+    /// none of its overrides there ([`saved_overrides`]), and moves to it when
+    /// the host next writes its record, as a resumed terminal session moves
+    /// to the profile `--profile` names.
+    ///
+    /// [`saved_overrides`]: builder_app::bootstrap::startup::saved_overrides
+    pub(crate) fn chat_profile<'a>(&'a self, chat: &'a builder_store::Session) -> &'a str {
+        self.profile.as_deref().unwrap_or(&chat.profile)
     }
 
     /// The command-line overrides that apply to a chat on the configured
@@ -77,27 +80,38 @@ impl RemoteOptions {
     /// (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) apply
     /// to every profile. They stop applying to that profile too while
     /// `config.toml` points it at another server than the one the host started
-    /// on, as a session's flags do ([`builder_config::TypedFlags`]), and
-    /// apply again once it points back.
+    /// on, and apply again once it points back: the rule a session's flags
+    /// follow ([`TypedFlags::applied_on`]).
     pub(crate) fn flags_for(&self, config: &Config, name: &str) -> Result<ProfileOverrides> {
-        let (started_on, endpoint) = match &self.started_on {
-            Some(started) => (started.profile.as_str(), Some(started.endpoint.as_str())),
-            None => (
-                self.profile.as_deref().unwrap_or(&config.default_profile),
-                None,
-            ),
-        };
-        let moved = endpoint.is_some_and(|endpoint| {
-            config
-                .profiles
-                .get(name)
-                .is_some_and(|profile| profile.endpoint_key() != endpoint)
-        });
-        let mut flags = self.overrides.clone();
-        if name != started_on || moved {
-            let _ = flags.retain_portable()?;
+        let typed = self.typed_flags(config);
+        match Self::endpoint(config, name) {
+            Some(here) if !typed.on.is_empty() => Ok(typed.applied_on(&here, "")?.0),
+            _ => {
+                let mut flags = typed.flags;
+                flags.retain_portable()?;
+                Ok(flags)
+            }
         }
-        Ok(flags)
+    }
+
+    /// The command-line flags with the endpoint they were typed for: the one
+    /// the host pinned when it started, else that of `profile` or the config's
+    /// default. The router's admission and a chat's utility targets derive
+    /// with them as a terminal session does with its own.
+    pub(crate) fn typed_flags(&self, config: &Config) -> TypedFlags {
+        let mut typed = self.flags.clone();
+        if typed.on.is_empty() {
+            let started = self.profile.as_deref().unwrap_or(&config.default_profile);
+            typed.on = Self::endpoint(config, started).unwrap_or_default();
+        }
+        typed
+    }
+
+    fn endpoint(config: &Config, name: &str) -> Option<String> {
+        config
+            .profiles
+            .get(name)
+            .map(|profile| builder_config::endpoint_id(name, profile))
     }
 }
 
@@ -300,10 +314,7 @@ impl RemoteControl {
         )?;
         // Pinned here: a later change of `default_profile` in config.toml must
         // not move the command-line overrides to another profile.
-        options.started_on = Some(StartedOn {
-            profile: stack.name().to_owned(),
-            endpoint: stack.base().endpoint_key(),
-        });
+        options.flags.on = stack.endpoint_id();
         let resolved = stack.resolve(
             ProfileOverrides::default(),
             &options.flags_for(&config, stack.name())?,
@@ -410,11 +421,13 @@ mod tests {
             config_home: PathBuf::new(),
             workspace: PathBuf::new(),
             profile: profile.map(str::to_owned),
-            overrides,
+            flags: TypedFlags {
+                flags: overrides,
+                ..Default::default()
+            },
             approval: ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         }
     }
 
@@ -505,10 +518,7 @@ mod tests {
         let mut config = config();
         let mut host = options(None, &["model=local-override"]);
         // Pinned once, as `RemoteControl::new` does.
-        host.started_on = Some(StartedOn {
-            profile: "local".into(),
-            endpoint: config.profiles["local"].endpoint_key(),
-        });
+        host.flags.on = builder_config::endpoint_id("local", &config.profiles["local"]);
         assert_eq!(effective(&host, &config, "local").model, "local-override");
         // config.toml now names another default: the flags still belong to the
         // profile the host started on, and the new default is not given them.
@@ -516,7 +526,7 @@ mod tests {
         assert_eq!(effective(&host, &config, "local").model, "local-override");
         assert_eq!(effective(&host, &config, "cloud").model, "cloud-model");
         // Unpinned, they would have followed the default.
-        host.started_on = None;
+        host.flags.on.clear();
         assert_eq!(effective(&host, &config, "cloud").model, "local-override");
     }
 
@@ -524,10 +534,7 @@ mod tests {
     fn a_profile_config_toml_moved_to_another_server_loses_the_endpoint_flags() {
         let mut config = config();
         let mut host = options(None, &["model=local-override", "stream=false"]);
-        host.started_on = Some(StartedOn {
-            profile: "local".into(),
-            endpoint: config.profiles["local"].endpoint_key(),
-        });
+        host.flags.on = builder_config::endpoint_id("local", &config.profiles["local"]);
         let typed_for = config.profiles["local"].base_url.clone();
         // Another editor points `local` at another server: the model typed for
         // the old one does not follow it there, how to drive models still does.

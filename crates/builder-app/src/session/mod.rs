@@ -132,10 +132,10 @@ impl Session {
     ) -> Self {
         let profile_name = stack.name().to_owned();
         // What applies on the endpoint the session starts on.
-        let mut flags = typed.flags.clone();
-        if typed.on != stack.endpoint_id() {
-            let _ = flags.retain_portable();
-        }
+        let here = stack.endpoint_id();
+        let flags = typed
+            .applied_on(&here, &here)
+            .map_or_else(|_| typed.flags.clone(), |(flags, _)| flags);
         let inputs = SessionInputs::shared(&overrides, typed.clone());
         // The router reads its roles from the profile the session runs (the
         // stack's project and flag values applied), so a trusted project's

@@ -46,11 +46,13 @@ pub(crate) async fn run(
         config_home,
         workspace: cli.workspace.clone(),
         profile: cli.profile.clone(),
-        overrides,
+        flags: builder_config::TypedFlags {
+            flags: overrides,
+            ..Default::default()
+        },
         approval: cli.approval_mode(),
         max_rounds: cli.max_rounds.map(usize::from),
         origin: public_origin,
-        started_on: None,
     })?;
     match command {
         Some(RemoteCommand::Connect {

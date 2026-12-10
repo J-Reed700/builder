@@ -3,7 +3,7 @@
 //! A proposal is committed only after its transition applied, so a refused
 //! one leaves router, session and store as they were.
 
-use super::{ApplyTransition, Moved, Notice, Session, save_record};
+use super::{ApplyTransition, Moved, Notice, Session, save_record, targets::HostFixesProfile};
 use crate::agent::{
     Agent, AgentEvent, MacroPhaseRouter, RouteProposal, RouteTransition, changes_trust_boundary,
 };
@@ -123,7 +123,8 @@ pub enum NotEscalated {
     Refused(anyhow::Error),
     /// The chat already runs the reviewer, on `profile` with `model`.
     AlreadyThere { profile: String, model: String },
-    /// The host fixes the profile, and the reviewer is on another endpoint.
+    /// The host fixes the profile, and the reviewer is on another one: the
+    /// admission refused it with [`HostFixesProfile`].
     Pinned,
     /// The chat's record could not be written.
     Store(anyhow::Error),
@@ -139,19 +140,23 @@ pub enum NotEscalated {
 /// stored as the chat's model override; a terminal session's router keeps it
 /// instead. A move to another endpoint takes the target profile whole, so the
 /// old overrides end (and the caller ends the grants); a model swap on the
-/// same endpoint keeps them. `pinned` is a host that fixes its profile, which
-/// refuses a move to another endpoint.
+/// same endpoint keeps them. A host that fixes its profile says so in
+/// `admission` ([`super::targets::admission`]), whose refusal of the reviewer
+/// is [`NotEscalated::Pinned`].
 pub fn escalate_stored(
     store: &mut dyn SessionProfileRepository,
     chat: &StoredChat<'_>,
     admission: Admission,
-    pinned: bool,
 ) -> Result<Escalated, NotEscalated> {
     let name = chat.stack.name();
     let mut router = router_for(name, chat.running, chat.config, chat.overrides, admission);
-    let proposal = router
-        .propose_escalation(None)
-        .map_err(NotEscalated::Refused)?;
+    let proposal = router.propose_escalation(None).map_err(|error| {
+        if error.downcast_ref::<HostFixesProfile>().is_some() {
+            NotEscalated::Pinned
+        } else {
+            NotEscalated::Refused(error)
+        }
+    })?;
     let Some(transition) = proposal.transition().cloned() else {
         return Err(NotEscalated::AlreadyThere {
             profile: name.to_owned(),
@@ -159,9 +164,6 @@ pub fn escalate_stored(
         });
     };
     let crossed = changes_trust_boundary(transition.same_endpoint);
-    if crossed && pinned {
-        return Err(NotEscalated::Pinned);
-    }
     transition
         .resulting_profile(chat.running)
         .validate()
