@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import tomllib
-from terminal_smoke import Terminal
+from smoke import Terminal
 
 
 def synchronized_mark(term):

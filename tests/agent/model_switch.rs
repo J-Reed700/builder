@@ -1,7 +1,7 @@
 //! The host serves one model at a time. A swap that is abandoned partway (a
 //! cancelled subagent's) must never leave the parent talking to the wrong
 //! model, even where nothing could await a swap back.
-mod support;
+use crate::support;
 
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},

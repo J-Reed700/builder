@@ -100,11 +100,11 @@ The baseline workspace tests passed before changes. Final local checks on macOS:
 | `cargo test --workspace --locked` | 379 passed, 0 failed, 10 opt-in tests ignored |
 | `cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json` | All 16 case/variant quality gates passed |
 | `cargo test --locked --example retrieval_eval` | Manifest regression passed |
-| `python3 tests/retrieval_eval_cli.py target/debug/examples/retrieval_eval` | Failure exit, report retention, and label checks passed |
-| `python3 tests/terminal_smoke.py target/debug/builder` | Paste, input, resize, and terminal cleanup passed |
-| `python3 tests/terminal_interrupt.py target/debug/builder` | Interruption, rewind, cancellation, and recovery passed |
-| `python3 tests/terminal_compact.py target/debug/builder` | Compaction and checkpoint recovery passed |
-| `node tests/remote_web.cjs` | Lost acknowledgements and queued-message recovery passed |
+| `python3 tests/memory/retrieval_eval_cli.py target/debug/examples/retrieval_eval` | Failure exit, report retention, and label checks passed |
+| `python3 tests/terminal/smoke.py target/debug/builder` | Paste, input, resize, and terminal cleanup passed |
+| `python3 tests/terminal/interrupt.py target/debug/builder` | Interruption, rewind, cancellation, and recovery passed |
+| `python3 tests/terminal/compact.py target/debug/builder` | Compaction and checkpoint recovery passed |
+| `node tests/web/remote_web.cjs` | Lost acknowledgements and queued-message recovery passed |
 | `git diff --check` | Passed |
 
 The ignored tests require explicitly configured live model endpoints, installed

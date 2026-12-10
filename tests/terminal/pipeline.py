@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 import tomllib
-from terminal_smoke import Terminal, Endpoint
+from smoke import Terminal, Endpoint
 
 
 def main():
@@ -108,7 +108,7 @@ max_output_tokens = 1024
             plain.expect_row("Research pipeline", "On", mark)
             # A loop-guard budget is a menu setting and applies without restarting.
             import re
-            field_source = Path(__file__).resolve().parents[1] / "src/input/pipeline.rs"
+            field_source = Path(__file__).resolve().parents[2] / "src/input/pipeline.rs"
             field_keys = re.findall(r'\(\s*"([a-z_]+)",', field_source.read_text().split("const SAVE")[0])
             budget_index = field_keys.index("progress_check_calls") + 1
             plain.send(f"{budget_index}\r")

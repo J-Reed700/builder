@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 import time
-from terminal_smoke import Terminal
+from smoke import Terminal
 
 
 class Endpoint(http.server.BaseHTTPRequestHandler):

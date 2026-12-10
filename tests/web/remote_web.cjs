@@ -6,7 +6,7 @@ const { join } = require('node:path');
 
 // The production modules, loaded once against a stand-in `document` that each
 // scenario replaces, as the page would have loaded them.
-const web = name => import(pathToFileURL(join(__dirname, '../remote/web', name)).href);
+const web = name => import(pathToFileURL(join(__dirname, '../../remote/web', name)).href);
 const realTimeout = setTimeout;
 const element = () => ({
   value: '', textContent: '', hidden: false, disabled: false, checked: false, append() {}, replaceChildren() {},
