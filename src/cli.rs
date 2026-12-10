@@ -122,7 +122,14 @@ pub enum Command {
     },
     /// Trust a workspace's own hooks, MCP servers and project settings,
     /// pinned to the files as they are now (default: the current workspace).
-    Trust { path: Option<PathBuf> },
+    /// Shows what they would do and asks first.
+    Trust {
+        path: Option<PathBuf>,
+        /// Trust without the review and the question, for scripts. Read the
+        /// files first: this pins them as they are.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Stop trusting a workspace (default: the current workspace).
     Untrust { path: Option<PathBuf> },
     /// Check configuration, storage, and endpoint model discovery.

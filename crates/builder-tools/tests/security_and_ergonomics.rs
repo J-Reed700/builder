@@ -605,10 +605,7 @@ fn write_hooks(dir: &std::path::Path, source: &str) -> Workspace {
 /// The trust entry `builder trust` would write for `dir` as it is now.
 #[cfg(unix)]
 fn pinned(dir: &std::path::Path) -> TrustedWorkspace {
-    TrustedWorkspace::Pinned {
-        path: dir.to_owned(),
-        fingerprint: Gate::read(dir, &[]).unwrap().fingerprint().to_owned(),
-    }
+    Gate::read(dir, &[]).unwrap().pin()
 }
 
 /// A workspace opened with the gate read for `dir` against `trusted`.

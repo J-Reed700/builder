@@ -5,21 +5,35 @@
 //! to ([`PROJECT_FILES`]), so a cloned repository's copies must not take effect
 //! on their own. They are honored only for a workspace the user listed in
 //! `trusted_workspaces` in the user-global `config.toml`; a workspace cannot
-//! grant itself trust because that file lives outside it. [`trust_state`] is
-//! the one check: hooks, MCP servers and project settings all ask it, and
-//! [`Config::change_trust`] is the one writer behind `builder trust`,
-//! `builder untrust`, `/trust` and the prompt at interactive start.
+//! grant itself trust because that file lives outside it.
+//!
+//! A [`Gate`] is the one check, and the one read. It reads every gated file
+//! once when a start begins (bounded, and never through a symbolic link), and
+//! everything afterwards works from those bytes: the fingerprint, the review
+//! the user is shown, the project settings, the hooks and the MCP servers.
+//! A file that changes after the read changes nothing in this start; a later
+//! start reads it again. [`Config::change_trust`] is the one writer behind
+//! `builder trust`, `builder untrust`, `/trust` and the prompt at start, and a
+//! grant pins the fingerprint of the bytes its [`Gate`] holds, which are the
+//! bytes that were shown.
 //!
 //! An entry is either a plain path (trust by path: whatever the workspace's
-//! files say later is honored) or a path with the [`fingerprint`] of the gated
-//! files at the time it was granted (trust by content: any change to them is
-//! untrusted until the user grants it again). User-global hooks, MCP servers
-//! and settings are unaffected.
+//! files say later is honored) or a path with the [`Gate::fingerprint`] of the
+//! gated files at the time it was granted (trust by content: any change to
+//! them is untrusted until the user grants it again). User-global hooks, MCP
+//! servers and settings are unaffected.
+//!
+//! What the gate does not cover: workspace skills (`.agents/skills`,
+//! `.builder/skills`) are instructions for the model, not commands Builder
+//! runs, load without trust and are not fingerprinted. A gated file that does
+//! not exist cannot be protected from a sandboxed command creating it; the
+//! sandbox binds the ones that do exist and the directory `.builder`.
 
 use super::{Config, ConfigBaseline, PROJECT_FILES};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -30,7 +44,8 @@ pub const HOOKS_FILE: &str = ".builder/hooks.toml";
 pub const MCP_FILE: &str = ".builder/mcp.json";
 
 /// Workspace-relative files that need trust before they take effect. This is
-/// the one list: the gate, the fingerprint, the notice and the review all use it.
+/// the one list: the gate, the fingerprint, the notice, the review and the
+/// sandbox's protected paths all use it.
 pub fn gated_files() -> impl Iterator<Item = &'static str> {
     [HOOKS_FILE, MCP_FILE].into_iter().chain(PROJECT_FILES)
 }
@@ -73,7 +88,16 @@ pub enum TrustedWorkspace {
     /// Trust by path: the workspace's files are honored whatever they say.
     Path(PathBuf),
     /// Trust by content: honored only while [`fingerprint`] still matches.
-    Pinned { path: PathBuf, fingerprint: String },
+    /// `files` has a digest per gated file that was there when it was pinned,
+    /// so a later review can say which files changed; a pin written before
+    /// that has none (it still verifies, by `fingerprint`, and says only that
+    /// something changed).
+    Pinned {
+        path: PathBuf,
+        fingerprint: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        files: BTreeMap<String, String>,
+    },
 }
 
 /// Read by hand rather than as an untagged enum, so a mistyped entry is an
@@ -88,7 +112,7 @@ impl<'de> Deserialize<'de> for TrustedWorkspace {
             type Value = TrustedWorkspace;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a path string or { path, fingerprint }")
+                f.write_str("a path string or { path, fingerprint, files }")
             }
 
             fn visit_str<E: Error>(self, path: &str) -> Result<Self::Value, E> {
@@ -97,14 +121,16 @@ impl<'de> Deserialize<'de> for TrustedWorkspace {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let (mut path, mut fingerprint) = (None::<PathBuf>, None::<String>);
+                let mut files = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "path" => path = Some(map.next_value()?),
                         "fingerprint" => fingerprint = Some(map.next_value()?),
+                        "files" => files = map.next_value()?,
                         other => {
                             return Err(A::Error::custom(format!(
                                 "a trusted_workspaces entry has the unknown key `{other}`; \
-                                 it takes `path` and `fingerprint`"
+                                 it takes `path`, `fingerprint` and `files`"
                             )));
                         }
                     }
@@ -122,7 +148,11 @@ impl<'de> Deserialize<'de> for TrustedWorkspace {
                         path.display()
                     )));
                 };
-                Ok(TrustedWorkspace::Pinned { path, fingerprint })
+                Ok(TrustedWorkspace::Pinned {
+                    path,
+                    fingerprint,
+                    files,
+                })
             }
         }
         deserializer.deserialize_any(Entry)
@@ -139,7 +169,7 @@ impl TrustedWorkspace {
     /// Whether this entry names `root`, a canonical workspace root. The entry
     /// is canonicalized first so symlinks and `..` cannot alias a path; an
     /// entry that does not exist names nothing.
-    fn names(&self, root: &Path) -> bool {
+    pub(super) fn names(&self, root: &Path) -> bool {
         self.path().canonicalize().is_ok_and(|path| path == root)
     }
 }
@@ -159,91 +189,6 @@ impl TrustState {
     pub fn is_trusted(self) -> bool {
         self == Self::Trusted
     }
-}
-
-/// Whether the canonical workspace root `root` may have its gated files
-/// honored, according to `trusted`.
-pub fn trust_state(root: &Path, trusted: &[TrustedWorkspace]) -> TrustState {
-    let mut listed = false;
-    for entry in trusted.iter().filter(|entry| entry.names(root)) {
-        match entry {
-            TrustedWorkspace::Path(_) => return TrustState::Trusted,
-            TrustedWorkspace::Pinned {
-                fingerprint: pinned,
-                ..
-            } => {
-                if *pinned == fingerprint(root) {
-                    return TrustState::Trusted;
-                }
-                listed = true;
-            }
-        }
-    }
-    if listed {
-        TrustState::Changed
-    } else {
-        TrustState::Untrusted
-    }
-}
-
-/// SHA-256 over the sorted (relative path, content or absence) pairs of
-/// `root`'s [`gated_files`]. A file that is added, removed or edited changes
-/// it; an absent file and an empty one differ.
-pub fn fingerprint(root: &Path) -> String {
-    let mut files: Vec<&str> = gated_files().collect();
-    files.sort_unstable();
-    let mut hasher = Sha256::new();
-    for relative in files {
-        hasher.update((relative.len() as u64).to_le_bytes());
-        hasher.update(relative.as_bytes());
-        match content_digest(&root.join(relative)) {
-            Some(digest) => {
-                hasher.update([1]);
-                hasher.update(digest);
-            }
-            None => hasher.update([0]),
-        }
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-/// The digest of a file's bytes, streamed so a huge file costs no memory;
-/// `None` when there is no such file. A file that exists but cannot be read
-/// digests its error kind instead, so it differs from an absent file.
-fn content_digest(path: &Path) -> Option<[u8; 32]> {
-    let opened = std::fs::File::open(path);
-    let mut hasher = Sha256::new();
-    match opened.and_then(|mut file| std::io::copy(&mut file, &mut hasher)) {
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => hasher.update(format!("unreadable: {:?}", error.kind())),
-    }
-    Some(hasher.finalize().into())
-}
-
-/// The gated files `root` has, in [`gated_files`] order.
-pub fn present_files(root: &Path) -> Vec<&'static str> {
-    gated_files()
-        .filter(|file| std::fs::symlink_metadata(root.join(file)).is_ok())
-        .collect()
-}
-
-/// One-line notice naming the gated files of a workspace that is not trusted
-/// that are being ignored, and how to trust it; `None` when there are none.
-pub fn untrusted_notice(root: &Path, state: TrustState) -> Option<String> {
-    let present = present_files(root);
-    (!present.is_empty() && !state.is_trusted()).then(|| {
-        let why = if state == TrustState::Changed {
-            "changed since you trusted it"
-        } else {
-            "untrusted"
-        };
-        format!(
-            "Ignoring {} in this {why} workspace; run `builder trust \"{}\"` to honor it.",
-            present.join(" and "),
-            root.display()
-        )
-    })
 }
 
 /// The most of one gated file that is read. A larger file is refused, not
@@ -455,7 +400,12 @@ pub struct Gate {
     /// In [`gated_files`] order; empty for [`Self::unread`].
     files: Vec<(&'static str, Gated)>,
     fingerprint: String,
+    /// A digest per gated file that is there, as a pin records them.
+    digests: BTreeMap<String, String>,
     state: TrustState,
+    /// When the state is [`TrustState::Changed`] and the pin recorded its
+    /// files: how each differing file changed.
+    changes: Option<Vec<String>>,
     /// False for [`Gate::unread`], which can never be trusted or granted.
     read: bool,
 }
@@ -470,11 +420,14 @@ impl Gate {
             .map(|relative| (relative, read_gated(&root, relative)))
             .collect();
         let fingerprint = fingerprint_of(&files);
+        let digests = digests_of(&files);
         let mut gate = Self {
             root,
             files,
             fingerprint,
+            digests,
             state: TrustState::Untrusted,
+            changes: None,
             read: true,
         };
         gate.retrust(trusted);
@@ -491,7 +444,9 @@ impl Gate {
             root,
             files: Vec::new(),
             fingerprint: String::new(),
+            digests: BTreeMap::new(),
             state: TrustState::Untrusted,
+            changes: None,
             read: false,
         })
     }
@@ -513,8 +468,9 @@ impl Gate {
     /// Decide the state again from the same bytes, against a changed list,
     /// as after a grant. Nothing is read.
     pub fn retrust(&mut self, trusted: &[TrustedWorkspace]) {
-        let mut listed = false;
+        let mut listed = None::<&BTreeMap<String, String>>;
         self.state = TrustState::Untrusted;
+        self.changes = None;
         if !self.read {
             return;
         }
@@ -524,17 +480,50 @@ impl Gate {
                     self.state = TrustState::Trusted;
                     return;
                 }
-                TrustedWorkspace::Pinned { fingerprint, .. } => {
+                TrustedWorkspace::Pinned {
+                    fingerprint, files, ..
+                } => {
                     if *fingerprint == self.fingerprint {
                         self.state = TrustState::Trusted;
                         return;
                     }
-                    listed = true;
+                    listed.get_or_insert(files);
                 }
             }
         }
-        if listed {
+        if let Some(files) = listed {
             self.state = TrustState::Changed;
+            // A pin from before digests were recorded cannot say which.
+            self.changes = (!files.is_empty()).then(|| {
+                gated_files()
+                    .filter_map(|file| {
+                        let how = match (files.get(file), self.digests.get(file)) {
+                            (None, Some(_)) => "added",
+                            (Some(_), None) => "removed",
+                            (Some(old), Some(new)) if old != new => "edited",
+                            _ => return None,
+                        };
+                        Some(format!("{file} ({how})"))
+                    })
+                    .collect()
+            });
+        }
+    }
+
+    /// The files that differ from the pin this workspace is `Changed` against,
+    /// each with how (`added`, `removed` or `edited`); `None` when the state is
+    /// not `Changed` or the pin predates per-file digests and cannot say.
+    pub fn changes(&self) -> Option<&[String]> {
+        self.changes.as_deref()
+    }
+
+    /// The entry `builder trust` records for this gate: the workspace pinned to
+    /// the fingerprint and per-file digests of the bytes held.
+    pub fn pin(&self) -> TrustedWorkspace {
+        TrustedWorkspace::Pinned {
+            path: self.root.clone(),
+            fingerprint: self.fingerprint.clone(),
+            files: self.digests.clone(),
         }
     }
 
@@ -635,6 +624,23 @@ pub fn escape_untrusted(text: &str) -> String {
     out
 }
 
+/// One digest per gated file that is there: the content's SHA-256, or the
+/// refusal's fixed code. Not the fingerprint's own stream, so the fingerprint
+/// is unchanged.
+fn digests_of(files: &[(&'static str, Gated)]) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .filter_map(|(relative, found)| {
+            let digest = match found {
+                Gated::Absent => return None,
+                Gated::Bytes(bytes) => format!("{:x}", Sha256::digest(bytes)),
+                Gated::Refused(why) => format!("refused-{}", why.code()),
+            };
+            Some(((*relative).to_owned(), digest))
+        })
+        .collect()
+}
+
 fn fingerprint_of(files: &[(&'static str, Gated)]) -> String {
     let mut sorted: Vec<&(&str, Gated)> = files.iter().collect();
     sorted.sort_unstable_by_key(|(relative, _)| *relative);
@@ -656,51 +662,74 @@ fn fingerprint_of(files: &[(&'static str, Gated)]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// What [`Config::change_trust`] does to a workspace's entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `path` made absolute, with the part that exists resolved through links and
+/// the part that does not (a deleted workspace) kept as written, so it can be
+/// compared with the canonical path an entry was recorded under.
+fn absolute_through_existing(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let mut missing = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            return Some(
+                missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |acc, part| acc.join(part)),
+            );
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+}
+
+/// What [`Config::change_trust`] does.
+#[derive(Debug, Clone, Copy)]
 pub enum TrustChange<'a> {
-    /// Record the workspace with the fingerprint its files have now. When
-    /// `reviewed` is the fingerprint of the files the user was shown, the
-    /// grant fails if they have changed since, so trust never covers contents
-    /// that were not reviewed.
-    Grant { reviewed: Option<&'a str> },
-    /// Remove the workspace's entry, whatever kind it is.
-    Revoke,
+    /// Record the gate's workspace pinned to the fingerprint of the bytes the
+    /// gate holds: the bytes that were shown and are being loaded, so trust
+    /// never covers contents that were not reviewed. Files that changed since
+    /// the gate read them are untrusted at the next start, not trusted now.
+    Grant(&'a Gate),
+    /// Remove the workspace's entry, whatever kind it is. The directory need
+    /// not exist, so an entry for a deleted workspace can be removed.
+    Revoke(&'a Path),
 }
 
 impl Config {
-    /// Grant or revoke trust for the workspace at `workspace`: the one writer
-    /// of `trusted_workspaces`. A grant records the canonical path with the
-    /// fingerprint its files have, taken under the config lock so it is their
-    /// state at the moment of writing, and replaces any entry that names the
-    /// same workspace. Returns whether the workspace already had an entry.
+    /// Grant or revoke trust: the one writer of `trusted_workspaces`. A grant
+    /// replaces any entry that names the same workspace. Returns whether the
+    /// workspace already had an entry.
     pub fn change_trust(
         &mut self,
         home: &Path,
         baseline: Option<&mut ConfigBaseline>,
-        workspace: &Path,
         change: TrustChange<'_>,
     ) -> Result<bool> {
-        let root = workspace
-            .canonicalize()
-            .with_context(|| format!("Workspace {} does not exist", workspace.display()))?;
-        ensure!(root.is_dir(), "Workspace must be a directory");
+        let (root, literal) = match change {
+            TrustChange::Grant(gate) => {
+                ensure!(
+                    gate.read,
+                    "That workspace's files were not read, so there is nothing to trust"
+                );
+                (Some(gate.root.clone()), None)
+            }
+            TrustChange::Revoke(workspace) => (
+                workspace.canonicalize().ok(),
+                absolute_through_existing(workspace),
+            ),
+        };
         self.update(home, baseline, |latest| {
             let before = latest.trusted_workspaces.len();
-            latest
-                .trusted_workspaces
-                .retain(|entry| !entry.names(&root));
+            latest.trusted_workspaces.retain(|entry| {
+                let by_root = root.as_deref().is_some_and(|root| entry.names(root));
+                let by_text =
+                    literal.is_some() && absolute_through_existing(entry.path()) == literal;
+                !(by_root || by_text)
+            });
             let had_entry = latest.trusted_workspaces.len() != before;
-            if let TrustChange::Grant { reviewed } = change {
-                let current = fingerprint(&root);
-                ensure!(
-                    reviewed.is_none_or(|shown| shown == current),
-                    "The files changed while you were reviewing them; nothing was trusted"
-                );
-                latest.trusted_workspaces.push(TrustedWorkspace::Pinned {
-                    fingerprint: current,
-                    path: root,
-                });
+            if let TrustChange::Grant(gate) = change {
+                latest.trusted_workspaces.push(gate.pin());
             }
             Ok(had_entry)
         })
@@ -721,11 +750,20 @@ mod tests {
         dir
     }
 
+    fn gate(root: &Path, trusted: &[TrustedWorkspace]) -> Gate {
+        Gate::read(root, trusted).unwrap()
+    }
+
+    fn fingerprint(root: &Path) -> String {
+        gate(root, &[]).fingerprint().to_owned()
+    }
+
+    fn state(root: &Path, trusted: &[TrustedWorkspace]) -> TrustState {
+        gate(root, trusted).state()
+    }
+
     fn pinned(root: &Path) -> Vec<TrustedWorkspace> {
-        vec![TrustedWorkspace::Pinned {
-            path: root.to_owned(),
-            fingerprint: fingerprint(root),
-        }]
+        vec![gate(root, &[]).pin()]
     }
 
     #[test]
@@ -741,6 +779,22 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             assert_eq!(empty, fingerprint(dir.path()), "removing {file}");
         }
+    }
+
+    #[test]
+    fn the_fingerprint_algorithm_is_the_one_existing_pins_were_made_with() {
+        // Reference values computed outside this code, from the definition:
+        // sha256 over (len, name, 0 | 1 + sha256(content)) of the sorted files.
+        // A pin written before the gate existed must keep matching; change
+        // these only if every existing pin is meant to go stale.
+        assert_eq!(
+            fingerprint(workspace_with(&[]).path()),
+            "6ffce58e7a4dbe7d4b52cde164fe3734eaebcbb1413ee95b08c9faa279f4023d"
+        );
+        assert_eq!(
+            fingerprint(workspace_with(&[(MCP_FILE, "{}")]).path()),
+            "9cde729d487d1cd6ef2dbb2c05d348100de0ccfc0681420501a84926f70fd5dc"
+        );
     }
 
     #[test]
@@ -776,233 +830,6 @@ mod tests {
         std::fs::write(dir.path().join("README.md"), "hello").unwrap();
         std::fs::write(dir.path().join(".builder/notes.txt"), "hello").unwrap();
         assert_eq!(before, fingerprint(dir.path()));
-    }
-
-    #[test]
-    fn a_plain_path_trusts_by_path_whatever_the_files_say() {
-        let dir = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = dir.path().canonicalize().unwrap();
-        let by_path = vec![TrustedWorkspace::Path(root.clone())];
-        assert_eq!(trust_state(&root, &by_path), TrustState::Trusted);
-        std::fs::write(root.join(HOOKS_FILE), "rewritten").unwrap();
-        assert_eq!(trust_state(&root, &by_path), TrustState::Trusted);
-    }
-
-    #[test]
-    fn a_pinned_entry_is_untrusted_once_the_files_change_and_trusted_again_on_revert() {
-        let dir = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = dir.path().canonicalize().unwrap();
-        let entries = pinned(&root);
-        assert_eq!(trust_state(&root, &entries), TrustState::Trusted);
-        std::fs::write(root.join(HOOKS_FILE), "b").unwrap();
-        assert_eq!(trust_state(&root, &entries), TrustState::Changed);
-        std::fs::write(root.join(HOOKS_FILE), "a").unwrap();
-        assert_eq!(trust_state(&root, &entries), TrustState::Trusted);
-        std::fs::write(root.join(".builder.toml"), "").unwrap();
-        assert_eq!(trust_state(&root, &entries), TrustState::Changed);
-    }
-
-    #[test]
-    fn a_workspace_that_is_not_listed_is_untrusted_and_entries_compare_canonically() {
-        let base = tempfile::tempdir().unwrap();
-        std::fs::create_dir(base.path().join("repo")).unwrap();
-        let root = base.path().join("repo").canonicalize().unwrap();
-        let aliased = TrustedWorkspace::Path(base.path().join("repo/../repo"));
-        assert_eq!(trust_state(&root, &[aliased]), TrustState::Trusted);
-        let elsewhere = TrustedWorkspace::Path(base.path().join("other"));
-        assert_eq!(trust_state(&root, &[elsewhere]), TrustState::Untrusted);
-        assert_eq!(trust_state(&root, &[]), TrustState::Untrusted);
-    }
-
-    #[test]
-    fn plain_and_pinned_entries_read_and_write_in_one_list() {
-        let source = "trusted_workspaces = [\"/work/a\", { path = \"/work/b\", fingerprint = \"abc\" }]\ndefault_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
-        let config: Config = toml::from_str(source).unwrap();
-        assert_eq!(
-            config.trusted_workspaces,
-            [
-                TrustedWorkspace::Path("/work/a".into()),
-                TrustedWorkspace::Pinned {
-                    path: "/work/b".into(),
-                    fingerprint: "abc".into()
-                },
-            ]
-        );
-        let written = toml::to_string_pretty(&config).unwrap();
-        let again: Config = toml::from_str(&written).unwrap();
-        assert_eq!(again.trusted_workspaces, config.trusted_workspaces);
-        assert!(written.contains("\"/work/a\""), "{written}");
-    }
-
-    #[test]
-    fn granting_and_revoking_round_trip_through_the_config_file() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = workspace.path().canonicalize().unwrap();
-        let mut config = Config::default();
-        config.save(home.path()).unwrap();
-        let (_, mut baseline) = Config::load_with_baseline(home.path()).unwrap();
-
-        let had = config
-            .change_trust(
-                home.path(),
-                Some(&mut baseline),
-                &root,
-                TrustChange::Grant { reviewed: None },
-            )
-            .unwrap();
-        assert!(!had);
-        let saved = Config::load(home.path()).unwrap();
-        assert_eq!(saved.trusted_workspaces, pinned(&root));
-        assert_eq!(config.trusted_workspaces, pinned(&root));
-
-        // Granting again replaces the entry, and a plain path for the same
-        // workspace is replaced by the pinned one.
-        std::fs::write(root.join(HOOKS_FILE), "b").unwrap();
-        config
-            .update(home.path(), Some(&mut baseline), |latest| {
-                latest
-                    .trusted_workspaces
-                    .push(TrustedWorkspace::Path(root.clone()));
-                Ok(())
-            })
-            .unwrap();
-        assert!(
-            config
-                .change_trust(
-                    home.path(),
-                    Some(&mut baseline),
-                    &root,
-                    TrustChange::Grant { reviewed: None }
-                )
-                .unwrap()
-        );
-        let saved = Config::load(home.path()).unwrap();
-        assert_eq!(saved.trusted_workspaces, pinned(&root));
-        assert_eq!(
-            trust_state(&root, &saved.trusted_workspaces),
-            TrustState::Trusted
-        );
-
-        assert!(
-            config
-                .change_trust(home.path(), Some(&mut baseline), &root, TrustChange::Revoke)
-                .unwrap()
-        );
-        assert!(
-            Config::load(home.path())
-                .unwrap()
-                .trusted_workspaces
-                .is_empty()
-        );
-        assert!(
-            !config
-                .change_trust(home.path(), Some(&mut baseline), &root, TrustChange::Revoke)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn a_grant_for_reviewed_contents_fails_when_they_changed_since() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = workspace_with(&[(HOOKS_FILE, "benign")]);
-        let root = workspace.path().canonicalize().unwrap();
-        let mut config = Config::default();
-        let reviewed = fingerprint(&root);
-        std::fs::write(root.join(HOOKS_FILE), "swapped").unwrap();
-        let error = config
-            .change_trust(
-                home.path(),
-                None,
-                &root,
-                TrustChange::Grant {
-                    reviewed: Some(&reviewed),
-                },
-            )
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("changed while you were reviewing"),
-            "{error:#}"
-        );
-        assert!(config.trusted_workspaces.is_empty());
-        assert!(!home.path().join("config.toml").exists());
-
-        std::fs::write(root.join(HOOKS_FILE), "benign").unwrap();
-        config
-            .change_trust(
-                home.path(),
-                None,
-                &root,
-                TrustChange::Grant {
-                    reviewed: Some(&reviewed),
-                },
-            )
-            .unwrap();
-        assert_eq!(config.trusted_workspaces, pinned(&root));
-    }
-
-    #[test]
-    fn trust_for_a_workspace_that_does_not_exist_is_refused() {
-        let home = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        let error = config
-            .change_trust(
-                home.path(),
-                None,
-                &home.path().join("missing"),
-                TrustChange::Grant { reviewed: None },
-            )
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
-        assert!(!home.path().join("config.toml").exists());
-    }
-
-    #[test]
-    fn the_notice_names_the_present_files_the_cause_and_builder_trust() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(untrusted_notice(root, TrustState::Untrusted), None);
-        let dir = workspace_with(&[(MCP_FILE, "{}")]);
-        let root = dir.path();
-        let notice = untrusted_notice(root, TrustState::Untrusted).unwrap();
-        assert!(
-            notice.contains(MCP_FILE) && !notice.contains("hooks.toml"),
-            "{notice}"
-        );
-        assert!(notice.contains("builder trust"), "{notice}");
-        assert!(notice.contains("untrusted workspace"), "{notice}");
-        assert!(!notice.contains('\n'));
-        let changed = untrusted_notice(root, TrustState::Changed).unwrap();
-        assert!(
-            changed.contains("changed since you trusted it"),
-            "{changed}"
-        );
-        assert_eq!(untrusted_notice(root, TrustState::Trusted), None);
-    }
-
-    #[test]
-    fn the_notice_covers_the_project_settings_files_too() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(".builder")).unwrap();
-        for file in PROJECT_FILES {
-            std::fs::write(dir.path().join(file), "").unwrap();
-        }
-        let notice = untrusted_notice(dir.path(), TrustState::Untrusted).unwrap();
-        for file in PROJECT_FILES {
-            assert!(notice.contains(file), "{file} missing from: {notice}");
-        }
-        assert!(
-            !notice.contains("mcp.json") && !notice.contains("hooks.toml"),
-            "{notice}"
-        );
-    }
-
-    fn gate(root: &Path, trusted: &[TrustedWorkspace]) -> Gate {
-        Gate::read(root, trusted).unwrap()
-    }
-
-    fn state(root: &Path, trusted: &[TrustedWorkspace]) -> TrustState {
-        gate(root, trusted).state()
     }
 
     #[test]
@@ -1252,6 +1079,63 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_path_trusts_by_path_whatever_the_files_say() {
+        let dir = workspace_with(&[(HOOKS_FILE, "a")]);
+        let root = dir.path().canonicalize().unwrap();
+        let by_path = vec![TrustedWorkspace::Path(root.clone())];
+        assert_eq!(state(&root, &by_path), TrustState::Trusted);
+        std::fs::write(root.join(HOOKS_FILE), "rewritten").unwrap();
+        assert_eq!(state(&root, &by_path), TrustState::Trusted);
+    }
+
+    #[test]
+    fn a_pinned_entry_is_untrusted_once_the_files_change_and_trusted_again_on_revert() {
+        let dir = workspace_with(&[(HOOKS_FILE, "a")]);
+        let root = dir.path().canonicalize().unwrap();
+        let entries = pinned(&root);
+        assert_eq!(state(&root, &entries), TrustState::Trusted);
+        std::fs::write(root.join(HOOKS_FILE), "b").unwrap();
+        assert_eq!(state(&root, &entries), TrustState::Changed);
+        std::fs::write(root.join(HOOKS_FILE), "a").unwrap();
+        assert_eq!(state(&root, &entries), TrustState::Trusted);
+        std::fs::write(root.join(".builder.toml"), "").unwrap();
+        assert_eq!(state(&root, &entries), TrustState::Changed);
+    }
+
+    #[test]
+    fn a_workspace_that_is_not_listed_is_untrusted_and_entries_compare_canonically() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("repo")).unwrap();
+        let root = base.path().join("repo").canonicalize().unwrap();
+        let aliased = TrustedWorkspace::Path(base.path().join("repo/../repo"));
+        assert_eq!(state(&root, &[aliased]), TrustState::Trusted);
+        let elsewhere = TrustedWorkspace::Path(base.path().join("other"));
+        assert_eq!(state(&root, &[elsewhere]), TrustState::Untrusted);
+        assert_eq!(state(&root, &[]), TrustState::Untrusted);
+    }
+
+    #[test]
+    fn plain_and_pinned_entries_read_and_write_in_one_list() {
+        let source = "trusted_workspaces = [\"/work/a\", { path = \"/work/b\", fingerprint = \"abc\" }]\ndefault_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
+        let config: Config = toml::from_str(source).unwrap();
+        assert_eq!(
+            config.trusted_workspaces,
+            [
+                TrustedWorkspace::Path("/work/a".into()),
+                TrustedWorkspace::Pinned {
+                    path: "/work/b".into(),
+                    fingerprint: "abc".into(),
+                    files: BTreeMap::new(),
+                },
+            ]
+        );
+        let written = toml::to_string_pretty(&config).unwrap();
+        let again: Config = toml::from_str(&written).unwrap();
+        assert_eq!(again.trusted_workspaces, config.trusted_workspaces);
+        assert!(written.contains("\"/work/a\""), "{written}");
+    }
+
+    #[test]
     fn a_malformed_entry_is_named_instead_of_matching_no_variant() {
         let base = "default_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
         for (entry, expected) in [
@@ -1271,6 +1155,190 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("path string"), "{error}");
+    }
+
+    #[test]
+    fn granting_and_revoking_round_trip_through_the_config_file() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = workspace_with(&[(HOOKS_FILE, "a")]);
+        let root = workspace.path().canonicalize().unwrap();
+        let mut config = Config::default();
+        config.save(home.path()).unwrap();
+        let (_, mut baseline) = Config::load_with_baseline(home.path()).unwrap();
+
+        let had = config
+            .change_trust(
+                home.path(),
+                Some(&mut baseline),
+                TrustChange::Grant(&gate(&root, &[])),
+            )
+            .unwrap();
+        assert!(!had);
+        let saved = Config::load(home.path()).unwrap();
+        assert_eq!(saved.trusted_workspaces, pinned(&root));
+        assert_eq!(config.trusted_workspaces, pinned(&root));
+
+        // Granting again replaces the entry, and a plain path for the same
+        // workspace is replaced by the pinned one.
+        std::fs::write(root.join(HOOKS_FILE), "b").unwrap();
+        config
+            .update(home.path(), Some(&mut baseline), |latest| {
+                latest
+                    .trusted_workspaces
+                    .push(TrustedWorkspace::Path(root.clone()));
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            config
+                .change_trust(
+                    home.path(),
+                    Some(&mut baseline),
+                    TrustChange::Grant(&gate(&root, &[]))
+                )
+                .unwrap()
+        );
+        let saved = Config::load(home.path()).unwrap();
+        assert_eq!(saved.trusted_workspaces, pinned(&root));
+        assert_eq!(state(&root, &saved.trusted_workspaces), TrustState::Trusted);
+
+        assert!(
+            config
+                .change_trust(home.path(), Some(&mut baseline), TrustChange::Revoke(&root))
+                .unwrap()
+        );
+        assert!(
+            Config::load(home.path())
+                .unwrap()
+                .trusted_workspaces
+                .is_empty()
+        );
+        assert!(
+            !config
+                .change_trust(home.path(), Some(&mut baseline), TrustChange::Revoke(&root))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_grant_pins_the_bytes_that_were_read_and_a_later_edit_is_untrusted_not_trusted() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = workspace_with(&[(HOOKS_FILE, "benign")]);
+        let root = workspace.path().canonicalize().unwrap();
+        let mut config = Config::default();
+        let mut read = gate(&root, &[]);
+        // The file is swapped after it was read and shown, before the grant.
+        std::fs::write(root.join(HOOKS_FILE), "swapped").unwrap();
+        config
+            .change_trust(home.path(), None, TrustChange::Grant(&read))
+            .unwrap();
+        // This start keeps working from what was shown and trusted ...
+        read.retrust(&config.trusted_workspaces);
+        assert_eq!(read.state(), TrustState::Trusted);
+        assert_eq!(read.honored(HOOKS_FILE), &Gated::Bytes(b"benign".to_vec()));
+        // ... and the next start sees the swapped file as a change.
+        assert_eq!(
+            state(&root, &config.trusted_workspaces),
+            TrustState::Changed
+        );
+    }
+
+    #[test]
+    fn a_gate_that_read_nothing_cannot_be_granted() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = workspace_with(&[(HOOKS_FILE, "a")]);
+        let mut config = Config::default();
+        let unread = Gate::unread(workspace.path()).unwrap();
+        let error = config
+            .change_trust(home.path(), None, TrustChange::Grant(&unread))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("nothing to trust"),
+            "{error:#}"
+        );
+        assert!(config.trusted_workspaces.is_empty());
+        assert!(unread.present().is_empty() && !unread.is_trusted());
+        // Not even a plain path entry makes a gate that read nothing trusted.
+        let mut unread = unread;
+        unread.retrust(&[TrustedWorkspace::Path(unread.root().to_owned())]);
+        assert!(!unread.is_trusted());
+    }
+
+    #[test]
+    fn a_workspace_that_does_not_exist_has_no_gate() {
+        let home = tempfile::tempdir().unwrap();
+        let error = Gate::read(&home.path().join("missing"), &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
+    }
+
+    #[test]
+    fn trust_for_a_deleted_workspace_can_be_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("repo");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join(".builder.toml"), "").unwrap();
+        let root = workspace.canonicalize().unwrap();
+        let mut config = Config::default();
+        config
+            .change_trust(home.path(), None, TrustChange::Grant(&gate(&root, &[])))
+            .unwrap();
+        config
+            .update(home.path(), None, |latest| {
+                latest
+                    .trusted_workspaces
+                    .push(TrustedWorkspace::Path(workspace.clone()));
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&workspace).unwrap();
+        let had = config
+            .change_trust(home.path(), None, TrustChange::Revoke(&workspace))
+            .unwrap();
+        assert!(had);
+        assert!(
+            Config::load(home.path())
+                .unwrap()
+                .trusted_workspaces
+                .is_empty()
+        );
+        // Re-creating the directory does not bring the trust back.
+        std::fs::create_dir(&workspace).unwrap();
+        assert_eq!(
+            state(
+                &workspace.canonicalize().unwrap(),
+                &config.trusted_workspaces
+            ),
+            TrustState::Untrusted
+        );
+    }
+
+    #[test]
+    fn the_notice_names_the_present_files_the_cause_and_builder_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(gate(dir.path(), &[]).notice(), None);
+        let dir = workspace_with(&[(MCP_FILE, "{}")]);
+        let root = dir.path().canonicalize().unwrap();
+        let notice = gate(&root, &[]).notice().unwrap();
+        assert!(
+            notice.contains(MCP_FILE) && !notice.contains("hooks.toml"),
+            "{notice}"
+        );
+        assert!(notice.contains("builder trust"), "{notice}");
+        assert!(notice.contains("untrusted workspace"), "{notice}");
+        assert!(!notice.contains('\n'));
+        let stale = vec![TrustedWorkspace::Pinned {
+            path: root.clone(),
+            fingerprint: "old".into(),
+            files: BTreeMap::new(),
+        }];
+        let changed = gate(&root, &stale).notice().unwrap();
+        assert!(
+            changed.contains("changed since you trusted it"),
+            "{changed}"
+        );
+        let by_path = [TrustedWorkspace::Path(root.clone())];
+        assert_eq!(gate(&root, &by_path).notice(), None);
     }
 
     #[test]
@@ -1303,5 +1371,75 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("from inside that directory"), "{notice}");
+    }
+
+    #[test]
+    fn the_notice_covers_the_project_settings_files_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".builder")).unwrap();
+        for file in PROJECT_FILES {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        let notice = gate(dir.path(), &[]).notice().unwrap();
+        for file in PROJECT_FILES {
+            assert!(notice.contains(file), "{file} missing from: {notice}");
+        }
+        assert!(
+            !notice.contains("mcp.json") && !notice.contains("hooks.toml"),
+            "{notice}"
+        );
+    }
+    #[test]
+    fn a_pin_in_the_old_format_still_verifies_and_says_only_that_something_changed() {
+        let dir = workspace_with(&[(".builder.toml", "max_cost_usd = 1.0\n")]);
+        let root = dir.path().canonicalize().unwrap();
+        // `{ path, fingerprint }` as written before per-file digests existed.
+        let source = format!(
+            "trusted_workspaces = [{{ path = {:?}, fingerprint = {:?} }}]\ndefault_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n",
+            root.display().to_string(),
+            fingerprint(&root)
+        );
+        let config: Config = toml::from_str(&source).unwrap();
+        assert_eq!(
+            state(&root, &config.trusted_workspaces),
+            TrustState::Trusted
+        );
+        std::fs::write(root.join(".builder.toml"), "max_cost_usd = 2.0\n").unwrap();
+        let changed = gate(&root, &config.trusted_workspaces);
+        assert_eq!(changed.state(), TrustState::Changed);
+        assert_eq!(changed.changes(), None);
+    }
+
+    #[test]
+    fn a_pin_records_each_file_so_a_changed_workspace_says_which() {
+        let dir = workspace_with(&[
+            (".builder.toml", "max_cost_usd = 1.0\n"),
+            (HOOKS_FILE, "x = 1\n"),
+            (MCP_FILE, "{}"),
+        ]);
+        let root = dir.path().canonicalize().unwrap();
+        let pin = gate(&root, &[]).pin();
+        let written = toml::to_string(&Config {
+            trusted_workspaces: vec![pin.clone()],
+            ..Config::default()
+        })
+        .unwrap();
+        let reread: Config = toml::from_str(&written).unwrap();
+        assert_eq!(reread.trusted_workspaces, std::slice::from_ref(&pin));
+        let pins = [pin];
+        assert_eq!(state(&root, &pins), TrustState::Trusted);
+        std::fs::write(root.join(".builder.toml"), "max_cost_usd = 2.0\n").unwrap();
+        std::fs::remove_file(root.join(MCP_FILE)).unwrap();
+        std::fs::write(root.join(".builder/config.toml"), "").unwrap();
+        let changed = gate(&root, &pins);
+        assert_eq!(changed.state(), TrustState::Changed);
+        assert_eq!(
+            changed.changes().unwrap(),
+            [
+                ".builder/mcp.json (removed)",
+                ".builder.toml (edited)",
+                ".builder/config.toml (added)",
+            ]
+        );
     }
 }
