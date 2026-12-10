@@ -3,7 +3,7 @@ mod commands;
 mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
-    agent::{Agent, SYSTEM},
+    agent::Agent,
     input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
@@ -347,9 +347,7 @@ async fn app(cli: Cli) -> Result<()> {
     let session = if let Some(session) = resume {
         session.id
     } else {
-        let mut system = format!("{SYSTEM}\n\nWorkspace: {}", workspace.root().display());
-        builder::instructions::InstructionLoader::new(workspace.root(), Some(&config_home))
-            .append_static_instructions(&mut system);
+        let system = builder::startup::system_prompt(&stack, workspace.root(), &config_home, None);
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,

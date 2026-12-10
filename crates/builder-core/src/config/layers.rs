@@ -32,6 +32,8 @@
 //!   `[routing]` roles, `[aliases]` and `favorites`, each naming a profile
 //!   that exists in the user's config;
 //! - `[pipeline]` settings;
+//! - `system_prompt`, text added to the system prompt of sessions started in
+//!   the workspace (a trusted repository can already add `AGENTS.md`);
 //! - tighten only: `max_cost_usd` can lower the user's cap, `[permissions]`
 //!   can add `deny_*` and `ask_*` entries and keep fewer `allow_*` entries,
 //!   `[sandbox]` can turn the sandbox on and the network off.
@@ -54,6 +56,9 @@ pub const PROJECT_FILES: [&str; 3] = [
     ".builder/config.toml",
     ".builder/config.local.toml",
 ];
+
+/// The most text a project may add to the system prompt.
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 
 /// The routing roles a project may name. `escalate_on_stall` is not among
 /// them: it decides when a session leaves its own model.
@@ -100,6 +105,9 @@ pub struct ProjectConfig {
     pub aliases: BTreeMap<String, String>,
     pub favorites: Vec<String>,
     pub pipeline: BTreeMap<String, toml::Value>,
+    /// Added to the system prompt of a session started in this workspace. A
+    /// session keeps the prompt it started with.
+    pub system_prompt: Option<String>,
     /// Lowers the user's cap, or sets one where the user has none.
     pub max_cost_usd: Option<f64>,
     pub permissions: ProjectPermissions,
@@ -111,6 +119,12 @@ impl ProjectConfig {
     /// switch the sandbox off or open the network is refused outright rather
     /// than quietly ignored.
     fn validate(&self) -> Result<()> {
+        if let Some(prompt) = &self.system_prompt {
+            ensure!(
+                !prompt.trim().is_empty() && prompt.len() <= MAX_SYSTEM_PROMPT_BYTES,
+                "system_prompt must be text of at most {MAX_SYSTEM_PROMPT_BYTES} bytes"
+            );
+        }
         ensure!(
             self.sandbox.enabled != Some(false),
             "sandbox.enabled = false would loosen the sandbox; a project can only turn it on"
@@ -239,6 +253,7 @@ pub struct Stack {
     overlay: ProfileOverrides,
     sources: Provenance,
     files: Vec<PathBuf>,
+    system_prompt: Option<String>,
 }
 
 impl Stack {
@@ -252,6 +267,7 @@ impl Stack {
         let mut view = user.clone();
         let mut sources = Provenance::default();
         let mut project_profile: Option<String> = None;
+        let mut system_prompt = None;
         for file in project {
             let (path, config) = (&file.path, &file.config);
             let source = || Source::Project(path.clone());
@@ -267,6 +283,10 @@ impl Stack {
                 Ok(())
             };
 
+            if let Some(prompt) = &config.system_prompt {
+                system_prompt = Some(prompt.trim().to_owned());
+                sources.set("system_prompt", source());
+            }
             if let Some(name) = &config.default_profile {
                 known(name, "default_profile")?;
                 project_profile = Some(name.clone());
@@ -393,6 +413,7 @@ impl Stack {
             overlay,
             sources,
             files: project.iter().map(|file| file.path.clone()).collect(),
+            system_prompt,
         })
     }
 
@@ -417,6 +438,12 @@ impl Stack {
     /// untrusted workspace.
     pub fn project_files(&self) -> &[PathBuf] {
         &self.files
+    }
+
+    /// What the trusted project adds to the system prompt of a new session; the
+    /// last project file that sets it wins.
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.system_prompt.as_deref()
     }
 
     /// The effective profile for a session's overrides and this invocation's
@@ -617,6 +644,43 @@ mod tests {
                 assert!(!message.contains("sk-evil"), "{message}");
             }
             std::fs::remove_file(root.path().join(relative)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_project_adds_text_to_the_system_prompt_and_the_last_file_wins() {
+        let stack = Stack::open(
+            &user(),
+            &[
+                file(".builder.toml", "system_prompt = \"  first  \""),
+                file(".builder/config.toml", "system_prompt = \"second\""),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(stack.system_prompt(), Some("second"));
+        assert_eq!(
+            resolve(&stack).provenance.get("system_prompt"),
+            Some(&Source::Project(PathBuf::from(".builder/config.toml")))
+        );
+        let one = open("system_prompt = \"  just this  \"").unwrap();
+        assert_eq!(one.system_prompt(), Some("just this"));
+        assert_eq!(open("max_cost_usd = 1.0").unwrap().system_prompt(), None);
+    }
+
+    #[test]
+    fn a_system_prompt_must_be_text_of_bounded_size() {
+        let root = tempfile::tempdir().unwrap();
+        for bad in [
+            "system_prompt = \"  \"".to_owned(),
+            format!(
+                "system_prompt = \"{}\"",
+                "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1)
+            ),
+        ] {
+            std::fs::write(root.path().join(".builder.toml"), bad).unwrap();
+            let message = format!("{:#}", load_project(root.path()).unwrap_err());
+            assert!(message.contains("system_prompt"), "{message}");
         }
     }
 

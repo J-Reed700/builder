@@ -3,6 +3,7 @@
 //! [`Config::check_run`], so none of them can run on a profile that skips a
 //! project's settings or the checks a start owes: [`open_stack`] and
 //! [`start_profile`].
+use crate::{agent::SYSTEM, instructions::InstructionLoader};
 use anyhow::{Context, Result};
 use builder_core::config::{Config, ProfileOverrides, Resolved, Stack, load_project, trust};
 use std::path::Path;
@@ -46,4 +47,29 @@ pub fn start_profile(
     let resolved = stack.resolve(ProfileOverrides::default(), flags)?;
     stack.config().check_run(stack.name(), &resolved.profile)?;
     Ok((stack, resolved))
+}
+
+/// The system prompt a new session starts with, built here and nowhere else:
+/// the agent's own, the workspace, what a trusted project's `system_prompt`
+/// adds, `unattended` for a run nobody watches, and the workspace's static
+/// instructions. The session keeps it, so a resumed session does not see a
+/// later change to the project's text. Subagents have prompts of their own and
+/// do not carry it.
+pub fn system_prompt(
+    stack: &Stack,
+    workspace: &Path,
+    config_home: &Path,
+    unattended: Option<&str>,
+) -> String {
+    let mut prompt = format!("{SYSTEM}\n\nWorkspace: {}", workspace.display());
+    if let Some(text) = stack.system_prompt() {
+        prompt.push_str("\n\nProject instructions from its settings:\n");
+        prompt.push_str(text);
+    }
+    if let Some(text) = unattended {
+        prompt.push_str("\n\n");
+        prompt.push_str(text);
+    }
+    InstructionLoader::new(workspace, Some(config_home)).append_static_instructions(&mut prompt);
+    prompt
 }
