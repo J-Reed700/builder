@@ -59,6 +59,7 @@ fn probe_call(id: &str, arguments: Value) -> ToolCall {
 
 fn assistant(content: Option<&str>, tool_calls: Vec<ToolCall>) -> Message {
     Message {
+        images: vec![],
         role: Role::Assistant,
         content: content.map(Into::into),
         reasoning: None,
