@@ -66,6 +66,7 @@ struct Session {
     store: Store,
     agent: Agent<Endpoint>,
     notices: Vec<String>,
+    sizes: Vec<usize>,
 }
 
 impl Session {
@@ -87,6 +88,7 @@ impl Session {
             store,
             agent,
             notices: Vec::new(),
+            sizes: Vec::new(),
         }
     }
 
@@ -97,15 +99,15 @@ impl Session {
     ) -> anyhow::Result<()> {
         self.agent
             .submit_with_images(&mut self.store, text, images)?;
-        let notices = &mut self.notices;
+        let (notices, sizes) = (&mut self.notices, &mut self.sizes);
         let mut approve = |_: &builder::agent::Approval<'_>| true;
         self.agent
             .run(
                 &mut self.store,
-                &mut |event| {
-                    if let AgentEvent::MemoryNotice(text) = event {
-                        notices.push(text);
-                    }
+                &mut |event| match event {
+                    AgentEvent::MemoryNotice(text) => notices.push(text),
+                    AgentEvent::PromptSize { tokens } => sizes.push(tokens),
+                    _ => {}
                 },
                 &mut approve,
             )
@@ -312,4 +314,33 @@ async fn a_lost_picture_does_not_use_up_the_budget_of_an_older_one() {
     assert!(last.contains("[image no longer stored: gone.png]"));
     assert_eq!(last.matches("data:image/png").count(), 20);
     assert!(!last.contains("earlier image omitted"));
+}
+
+#[tokio::test]
+async fn the_size_estimate_counts_only_the_pictures_that_are_sent() {
+    let (url, _requests) = server((200, "")).await;
+    let size_with = |count: usize| {
+        let url = url.clone();
+        async move {
+            let mut s = Session::new(&url, "m");
+            let mut images = Vec::new();
+            for n in 0..count {
+                let mut data = png();
+                data.push(n as u8);
+                images.push(s.store.put_image(&format!("p{n:02}.png"), &data).unwrap());
+            }
+            // A turn takes at most 20 attachments; split the rest.
+            let rest = images.split_off(images.len().min(20));
+            s.send("here", images).await.unwrap();
+            if !rest.is_empty() {
+                s.send("more", rest).await.unwrap();
+            }
+            *s.sizes.last().unwrap()
+        }
+    };
+    let twenty = size_with(20).await;
+    let thirty = size_with(30).await;
+    // Ten older pictures went as markers: they cost a line of text each, far
+    // less than the 255 tokens a picture of this size is estimated at.
+    assert!(thirty - twenty < 255, "{twenty} vs {thirty}");
 }
