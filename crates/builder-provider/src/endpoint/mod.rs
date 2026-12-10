@@ -12,7 +12,10 @@ use builder_core::{
     config::{
         Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice, TransportOptions,
     },
-    domain::protocol::Message,
+    domain::{
+        embedding::{BoxedEmbedding, Embedder},
+        protocol::Message,
+    },
 };
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -872,6 +875,12 @@ impl Provider for Endpoint {
         self.respond(&runtime, messages, &[], max_output_tokens, true, emit)
             .await
             .map(|reply| reply.message)
+    }
+}
+
+impl Embedder for Endpoint {
+    fn embed<'a>(&'a self, text: &'a str) -> BoxedEmbedding<'a, Vec<f32>> {
+        Box::pin(Endpoint::embed(self, text))
     }
 }
 
