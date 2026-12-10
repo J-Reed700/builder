@@ -216,13 +216,6 @@ impl ProfileOverrides {
                         .insert(sub.to_owned(), FieldPatch::Set(parsed));
                 } else {
                     self.parse_and_apply(&format!("{canonical}={val}"))?;
-                    // Older stores may hold a literal header value; it is
-                    // dropped with a warning and never applied again.
-                    self.ensure_storable().map_err(|_| {
-                        anyhow::anyhow!(
-                            "held a literal value, kept in plain text in the session store and now removed; put it in config.toml or use env:NAME, and consider rotating it if it was a credential"
-                        )
-                    })?;
                 }
             }
         }
