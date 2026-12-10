@@ -7,12 +7,12 @@ use super::{
     session::{self, ChatProfile, OverrideEdit},
 };
 use crate::{
+    agent::mcp_bridge::ExtensionRuntime,
     agent::{
         Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentActivity,
         changes_trust_boundary,
         permissions::{ApprovalChoice, PermissionPolicy, ShellGrant},
     },
-    mcp_bridge::ExtensionRuntime,
     memory::MemoryRuntime,
 };
 use anyhow::{Context, Result};
@@ -352,8 +352,12 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             let RunAction::Message { prompt } = &request.operation else {
                 return Err(ApiError::conflict("Retry requires a saved session"));
             };
-            let system =
-                crate::startup::system_prompt(&stack, &workspace, &options.config_home, None);
+            let system = crate::agent::startup::system_prompt(
+                &stack,
+                &workspace,
+                &options.config_home,
+                None,
+            );
             let id = store.create(prompt, &name, &workspace, &system)?;
             let guard = store.lock(&id)?;
             if changes {
@@ -723,7 +727,7 @@ async fn drive_run(
     store.interrupt_attempts(&session)?;
     let task_outcome =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
-            Some(crate::completion::assess(
+            Some(crate::agent::completion::assess(
                 &store,
                 &session,
                 &agent.workspace,

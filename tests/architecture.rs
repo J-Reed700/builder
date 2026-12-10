@@ -128,21 +128,13 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
 
 #[test]
 fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
-    for module in [
-        "agent",
-        "memory",
-        "code_index",
-        "research",
-        "embedding.rs",
-        "completion.rs",
-    ] {
+    for module in ["agent", "memory", "code_index", "research", "retrieval"] {
         assert_boundaries(
             &root().join("src").join(module),
             &[
                 &["crate", "ui"],
                 &["crate", "input"],
                 &["crate", "remote"],
-                &["crate", "remote_connect"],
                 &["console"],
                 &["crossterm"],
                 &["indicatif"],

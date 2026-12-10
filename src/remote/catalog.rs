@@ -240,7 +240,7 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
                 let model = gate
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error:#}"))
-                    .and_then(|gate| crate::startup::open_stack(&config, gate, Some(name)))
+                    .and_then(|gate| crate::agent::startup::open_stack(&config, gate, Some(name)))
                     .and_then(|(stack, _)| {
                         stack.resolve(
                             ProfileOverrides::default(),

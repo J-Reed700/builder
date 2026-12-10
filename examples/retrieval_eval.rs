@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use builder::{
     code_index,
     memory::MemoryRuntime,
-    retrieval_eval::{Expectation, Region, assess},
+    retrieval::eval::{Expectation, Region, assess},
 };
 use builder_core::{config::PipelineSettings, store::Store};
 use builder_tools::Workspace;

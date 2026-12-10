@@ -4,6 +4,7 @@ mod driver;
 #[cfg(test)]
 #[path = "../../tests/support/mod.rs"]
 mod gate_support;
+mod images;
 mod maintenance;
 mod model_menu;
 mod overrides;
@@ -737,8 +738,8 @@ pub(crate) fn prepare_images<P>(
     agent: &Agent<P>,
     text: &str,
     attach: Attach<'_>,
-) -> Result<builder::image_input::Prepared> {
-    use builder::image_input as input;
+) -> Result<images::Prepared> {
+    use images as input;
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let origin = input::Origin {
         cwd: agent.workspace.root(),
@@ -756,7 +757,7 @@ pub(crate) fn prepare_images<P>(
 pub(crate) fn submit_prepared<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,
-    prepared: builder::image_input::Prepared,
+    prepared: images::Prepared,
 ) -> Result<()> {
     agent.submit_with_images(store, &prepared.text, prepared.images.clone())?;
     for image in &prepared.images {
@@ -797,7 +798,7 @@ mod tests {
 
     #[test]
     fn every_command_the_repl_dispatches_is_in_the_command_table() {
-        use builder::command_table::{ALIASES, find};
+        use builder::presentation::command_table::{ALIASES, find};
         let dispatched = dispatched_commands();
         assert!(dispatched.contains("/memory"), "{dispatched:?}");
         for name in &dispatched {
@@ -813,14 +814,14 @@ mod tests {
         let source = "match line {\n  \"/status\" => {}\n  \"/zzz-new\" | \"/zzz\" => {}\n}\nis_unknown_command(line)";
         let dispatched = dispatched_in(source);
         assert!(dispatched.contains("/zzz"), "{dispatched:?}");
-        assert!(builder::command_table::find("/zzz").is_none());
-        assert!(builder::command_table::find("/status").is_some());
+        assert!(builder::presentation::command_table::find("/zzz").is_none());
+        assert!(builder::presentation::command_table::find("/status").is_some());
     }
 
     #[test]
     fn every_command_in_the_table_is_dispatched_by_the_repl() {
         let dispatched = dispatched_commands();
-        for command in builder::command_table::COMMANDS {
+        for command in builder::presentation::command_table::COMMANDS {
             assert!(
                 dispatched.contains(command.name),
                 "{} is in the command table but the REPL does not dispatch it",

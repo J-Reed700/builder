@@ -3702,7 +3702,9 @@ async fn the_command_list_is_the_remote_subset_of_the_table_and_matches_its_fixt
         .iter()
         .map(|command| command["name"].as_str().unwrap())
         .collect();
-    let table: Vec<&str> = builder::command_table::remote().map(|c| c.name).collect();
+    let table: Vec<&str> = builder::presentation::command_table::remote()
+        .map(|c| c.name)
+        .collect();
     assert_eq!(served, table);
     for command in value["commands"].as_array().unwrap() {
         let mut keys: Vec<_> = command.as_object().unwrap().keys().cloned().collect();

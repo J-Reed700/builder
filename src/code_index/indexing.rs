@@ -1,5 +1,5 @@
 use super::{clip, scope, watcher::CodeIndexWatch};
-use crate::embedding::EmbeddingRuntime;
+use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
 use builder_core::{
     config::PipelineSettings,

@@ -28,21 +28,24 @@ builder (application + adapters)
 ├── commands/               one-shot CLI command handlers
 ├── cli.rs                  command-line grammar and global flags
 ├── interactive/            session loop, session commands (/profile, /plan, /escalate, /routing, /undo, /rewind, /status),
-│                           permission policy, compaction worker, maintenance, runtime overrides, driver
+│                           permission policy, compaction worker, maintenance, runtime overrides, driver,
+│                           pictures named in a typed message (images.rs)
 ├── agent/                  public contract, rounds, request context, tools, compaction, delegation,
-│                           macro-phase routing, turn file undo, worktree subagents, calibration
+│                           macro-phase routing, turn file undo, worktree subagents, calibration;
+│                           startup.rs (the config stack every agent starts from), instructions.rs (InstructionLoader:
+│                           AGENTS.md / CLAUDE.md hierarchy and .builder/rules), mcp_bridge.rs (MCP server and skill
+│                           runtime that supplies agent extensions), completion.rs (completion assessment),
+│                           doctor.rs (endpoint conformance probes)
 ├── memory/                 evidence validation, retrieval, extraction, consolidation, idle guard, memory tool policy
-├── embedding.rs            shared embedding backend, fingerprints, deadlines, query cache
+├── retrieval/              shared embedding backend (embedding.rs: fingerprints, deadlines, query cache) and the
+│                           retrieval evaluation harness (eval.rs)
 ├── research/               evidence freshness, workflow projections, operation policy
 ├── code_index/             query policy, index maintenance, filesystem watcher
 ├── scheduler/              durable local daemon, slash/CLI commands, OS service templates
 ├── remote/                 host API, authentication, catalog, run execution
 │   └── connection/         resilient outbound gateway connection and private credential storage
-├── instructions.rs         InstructionLoader: AGENTS.md / CLAUDE.md hierarchy and .builder/rules
-├── mcp_bridge.rs           MCP server and skill runtime that supplies agent extensions
-├── completion.rs, doctor.rs, retrieval_eval.rs
-│                           completion assessment, endpoint conformance probes, retrieval evaluation harness
-├── presentation.rs         plain activity, model/gate, and session formatters shared by adapters
+├── presentation/           plain activity, model/gate, and session formatters shared by adapters, and the one
+│                           slash-command table (command_table.rs)
 ├── input/                  editable buffer, layout, screen, pure interactive model picker
 └── ui/                     terminal prompts, help, renderer, panels, streams, theme
 
@@ -107,8 +110,8 @@ depending on the memory runtime. Memory schemas live with other schemas in
 
 Agent context assembly lives in `agent/request.rs`, separate from the round loop.
 Compaction, instruction memory, and child-agent execution live beneath the agent
-that owns them. `remote_connect` remains a compatibility re-export of
-`remote::connection`; the earlier `subagent` path is gone (use `agent::subagent`).
+that owns them. The outbound connection is reached only as `remote::connection`;
+the earlier `subagent` path is gone (use `agent::subagent`).
 Agents started by `builder remote` and by the scheduler have no extensions
 (`extensions: None`): they start no MCP servers and load no skills.
 

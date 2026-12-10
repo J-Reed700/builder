@@ -54,7 +54,7 @@ establish that every execution path is defect-free.
 
 CLI commands, configuration formats, database schemas, message ordering, retry
 budgets, tool permissions, memory thresholds, and remote wire formats are
-preserved. The `builder::subagent`, `builder::remote_connect`,
+preserved. The `builder::subagent`, `builder::remote::connection`,
 `builder::memory::definitions`, and `builder_core::store` outcome paths remain
 available through facades or re-exports.
 

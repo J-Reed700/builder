@@ -2,19 +2,24 @@
 mod allowance;
 mod calibration;
 mod compaction;
+pub mod completion;
 mod context_memory;
+pub mod doctor;
 mod events;
 mod execution;
 pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
 mod images;
+pub mod instructions;
+pub mod mcp_bridge;
 pub mod permissions;
 mod progress;
 mod request;
 pub mod request_notes;
 pub mod routing;
 mod run;
+pub mod startup;
 pub mod subagent;
 pub mod undo;
 pub mod worktree;
@@ -99,7 +104,7 @@ pub enum ApprovalMode {
 pub struct Agent<P> {
     pub provider: P,
     pub memory: Option<crate::memory::MemoryRuntime>,
-    pub extensions: Option<crate::mcp_bridge::ExtensionRuntime>,
+    pub extensions: Option<crate::agent::mcp_bridge::ExtensionRuntime>,
     pub profile: Profile,
     pub workspace: Workspace,
     pub session: String,
@@ -159,7 +164,10 @@ impl<P> Agent<P> {
 
     /// Attach an [`ExtensionRuntime`] (MCP servers + `SKILL.md` skills) to this
     /// agent. Passing an empty runtime is a zero-overhead no-op.
-    pub fn with_extensions(mut self, extensions: crate::mcp_bridge::ExtensionRuntime) -> Self {
+    pub fn with_extensions(
+        mut self,
+        extensions: crate::agent::mcp_bridge::ExtensionRuntime,
+    ) -> Self {
         self.extensions = if extensions.is_empty() {
             None
         } else {

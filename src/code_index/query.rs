@@ -3,7 +3,7 @@ use super::{
     indexing::{refresh_history_locked, refresh_locked},
     scope,
 };
-use crate::embedding::EmbeddingRuntime;
+use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
 use builder_core::{
     config::PipelineSettings,

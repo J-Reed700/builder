@@ -3,7 +3,7 @@
 //! The web palette is built from this response rather than a hard-coded list.
 
 use super::Shared;
-use crate::command_table;
+use crate::presentation::command_table;
 use axum::{Json, Router, routing::get};
 use serde_json::{Value, json};
 use std::sync::Arc;
