@@ -378,9 +378,12 @@ async fn shell_bg_holds_to_deny_and_ask_in_every_mode() {
     let config = tempfile::tempdir().unwrap();
     let workspace = enforcing(work.path(), config.path(), &deny("touch"));
     let _ = workspace
-        .execute_gated(&builder_tools::Action::ShellBg {
-            command: format!("touch {}", marker.display()),
-        })
+        .execute_recorded(
+            &builder_tools::Action::ShellBg {
+                command: format!("touch {}", marker.display()),
+            },
+            None,
+        )
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!marker.exists(), "a denied background command ran");
