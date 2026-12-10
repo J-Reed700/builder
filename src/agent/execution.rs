@@ -1,11 +1,11 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode, cost,
+    Agent, AgentEvent, ApprovalMode,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
     },
     subagent::WorktreeSubagentRequest,
-    subagent_slots,
+    subagent_slots, usage,
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
@@ -608,12 +608,8 @@ impl<P: Provider> Agent<P> {
                     Err(anyhow::anyhow!(
                         "Memory is disabled; procedural learning/recall is unavailable"
                     ))
-                } else if request.calls_model()
-                    && let Err(error) = cost::ensure_within_cap(store, &self.session, &self.profile)
-                {
-                    Err(error)
                 } else {
-                    let metered = cost::Metered::new(&self.provider);
+                    let metered = usage::Metered::new(&self.provider);
                     let result = crate::research::execute_with_settings(
                         &metered,
                         store,
@@ -624,8 +620,13 @@ impl<P: Provider> Agent<P> {
                         &self.profile.pipeline,
                     )
                     .await;
-                    // Billed even when the analysis was then rejected.
-                    match cost::charge(store, &self.session, &self.profile, metered.into_tally()) {
+                    // Recorded even when the analysis was then rejected.
+                    match usage::record_usage(
+                        store,
+                        &self.session,
+                        &self.profile,
+                        metered.into_tally(),
+                    ) {
                         Ok(()) => result,
                         Err(error) => result.and(Err(error)),
                     }

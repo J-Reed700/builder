@@ -264,8 +264,9 @@ async fn manage(
     }
     blocking(shared, move |store, options| {
         let schedule = store
-            .schedule_get(&id)
-            .ok()
+            .schedules()?
+            .into_iter()
+            .find(|schedule| schedule.id == id)
             .filter(|schedule| {
                 exposed(options, schedule) && !matches!(schedule.state, ScheduleState::Deleted)
             })

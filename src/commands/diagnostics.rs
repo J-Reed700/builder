@@ -105,15 +105,16 @@ fn image_storage_line(count: usize, bytes: u64, retention_days: u32) -> String {
 /// What `builder doctor` prints for `check`. The report keeps only data (and
 /// leaves the host's paths and the endpoint URL out of its details, as it is
 /// shown to remote clients too), so the host's own values come in here. A
-/// check with no line of its own prints an empty one.
+/// check the extension listing or another line already covers (an MCP server,
+/// the skill warnings) has none.
 fn terminal_line(
     check: &Check,
     home: &Path,
     endpoint: &str,
     extensions: Option<&ExtensionStatus>,
-) -> String {
+) -> Option<String> {
     let detail = ui::safe(&check.detail);
-    match (check.name.as_str(), check.status) {
+    Some(match (check.name.as_str(), check.status) {
         ("configuration", CheckStatus::Ok) => format!("✓ configuration {detail}"),
         ("configuration", _) => format!("✗ configuration {detail}"),
         ("durable storage", _) => format!("✓ durable storage: {}", home.display()),
@@ -125,8 +126,8 @@ fn terminal_line(
             "✓ extensions:\n{}",
             ui::safe(&extensions.map(ExtensionStatus::render).unwrap_or_default())
         ),
-        _ => String::new(),
-    }
+        _ => return None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -150,18 +151,17 @@ pub(crate) async fn run(
         )?;
         let report = builder::doctor::static_checks(builder::doctor::StaticChecks {
             references,
-            home,
             profile_name,
-            endpoint: &profile.base_url,
             workspace: &workspace,
             config_home,
         })
         .await;
         for check in &report.checks {
-            println!(
-                "{}",
+            if let Some(line) =
                 terminal_line(check, home, &profile.base_url, report.extensions.as_ref())
-            );
+            {
+                println!("{line}");
+            }
             if check.name == "durable storage" {
                 let (count, bytes) = store.image_usage()?;
                 println!(
@@ -290,32 +290,43 @@ mod tests {
             terminal_line(check, Path::new("/home/me/.builder"), "http://h/v1", None)
         };
         assert_eq!(
-            line(&check("configuration", CheckStatus::Ok, "valid")),
-            "✓ configuration valid"
+            line(&check("configuration", CheckStatus::Ok, "valid")).as_deref(),
+            Some("✓ configuration valid")
         );
         assert_eq!(
-            line(&check("configuration", CheckStatus::Fail, "references: x")),
-            "✗ configuration references: x"
+            line(&check("configuration", CheckStatus::Fail, "references: x")).as_deref(),
+            Some("✗ configuration references: x")
         );
         assert_eq!(
-            line(&check("durable storage", CheckStatus::Ok, "available")),
-            "✓ durable storage: /home/me/.builder"
+            line(&check("durable storage", CheckStatus::Ok, "available")).as_deref(),
+            Some("✓ durable storage: /home/me/.builder")
         );
         assert_eq!(
-            line(&check("endpoint", CheckStatus::Ok, "configured")),
-            "  endpoint: http://h/v1"
+            line(&check("endpoint", CheckStatus::Ok, "configured")).as_deref(),
+            Some("  endpoint: http://h/v1")
         );
         assert_eq!(
-            line(&check("workspace notice", CheckStatus::Warn, "careful")),
-            "! careful"
+            line(&check("workspace notice", CheckStatus::Warn, "careful")).as_deref(),
+            Some("! careful")
         );
         assert_eq!(
             line(&check(
                 "extensions",
                 CheckStatus::Fail,
                 "configuration error: x"
-            )),
-            "! extensions configuration error: x"
+            ))
+            .as_deref(),
+            Some("! extensions configuration error: x")
+        );
+        // The extension listing already shows each server and the skill
+        // warnings, so their checks print no line, not an empty one.
+        assert_eq!(
+            line(&check("mcp server files", CheckStatus::Ok, "idle")),
+            None
+        );
+        assert_eq!(
+            line(&check("skills", CheckStatus::Warn, "1 skill warnings")),
+            None
         );
     }
 

@@ -144,10 +144,9 @@ pub(super) struct OverrideEdit<'a> {
 }
 
 /// A remote client may drive and tune the model of its own chat. It may never
-/// choose where requests go, whose credentials or certificates they carry, or
-/// what the host's owner capped (`base_url`, `api`, `api_key_env`, `headers.*`,
-/// `extra_body.*`, the spend cap; the role routing keys are the one
-/// exception): such a key is refused, naming it.
+/// choose where requests go or whose credentials or certificates they carry
+/// (`base_url`, `api`, `api_key_env`, `headers.*`, `extra_body.*`; the role
+/// routing keys are the one exception): such a key is refused, naming it.
 fn check_key(key: &str) -> Result<(), ApiError> {
     let key = key.trim();
     if !ProfileOverrides::is_remotely_settable(key) {
@@ -411,4 +410,20 @@ pub(super) fn view(
         Err(error) => value["profile_error"] = json!(format!("{error:#}")),
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_literal_header_override_is_shown_to_a_client_redacted() {
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .apply_assignments(&["headers.X-Org=plain-secret-123".into()])
+            .unwrap();
+        let shown = json!(overrides_json(&overrides)).to_string();
+        assert!(shown.contains("headers.x-org"), "{shown}");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+    }
 }

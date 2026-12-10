@@ -1,7 +1,7 @@
 // The host's diagnostics.
 import { api } from './api.js';
 import { $, card, empty, error, guard, tag } from './dom.js';
-import { setDrawer } from './shell.js';
+import { setDrawer } from './drawer.js';
 
 async function loadDoctor() {
   const data = await api('diagnostics');

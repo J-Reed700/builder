@@ -30,7 +30,7 @@ pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         keys.extend_from_slice(&[
             (
                 "headers.<Header-Name>",
-                "Custom HTTP request header: a literal, or an environment reference: env:NAME or ${NAME} inside the value (/set keeps only references; use unset to remove)",
+                "Custom HTTP request header: a literal, or an environment reference: env:NAME or ${NAME} inside the value (shown redacted; use unset to remove)",
             ),
             (
                 "env_headers.<Header-Name>",

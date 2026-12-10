@@ -2,10 +2,10 @@
 //! to this module; domain models never issue SQL. Public methods remain on Store.
 mod checkpoints;
 mod code_index;
-mod cost;
 mod database;
 mod execution;
 mod images;
+mod ledger;
 mod memory;
 mod messages;
 mod migrations;
@@ -32,7 +32,7 @@ use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
 pub use crate::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
 pub use checkpoints::{TurnFileCheckpoint, TurnFileCheckpointInput};
-pub use cost::ModelCost;
+pub use ledger::ModelUsage;
 pub use pages::{ChatSession, HistoryEntry, HistoryPage};
 pub use recovery::RewindOutcome;
 pub use schedules::{RequestedSchedule, SchedulerGuard};

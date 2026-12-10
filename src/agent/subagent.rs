@@ -5,8 +5,8 @@
 use crate::agent::{
     Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, SubagentActivity,
     allowance::OutputAllowance,
-    cost,
     run::BudgetEnd,
+    usage,
     worktree::{ApplyOutcome, ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
 };
 use anyhow::{Context, Result, ensure};
@@ -303,7 +303,7 @@ impl<P: Provider> Agent<P> {
             );
             if let Some(model) = self.child_model_switch(requested_model) {
                 switched = self.provider.switch_model(model).await?;
-                // The model's own window, output budget, pricing and sampling.
+                // The model's own window, output budget and sampling.
                 profile = self.profile.effective_for_model(model);
             }
         }
@@ -656,9 +656,8 @@ impl<P: Provider> Agent<P> {
         // retried one.
         allowance.next_response();
         let (attempt, message) = loop {
-            cost::ensure_within_cap(store, &self.session, &self.profile)?;
             let attempt = store.begin_attempt(&self.session)?;
-            let mut tally = cost::Tally::default();
+            let mut tally = usage::Tally::default();
             let response = self
                 .provider
                 .complete_with_runtime(&runtime, &messages, &[], allowance.tokens(), &mut |event| {
@@ -666,7 +665,7 @@ impl<P: Provider> Agent<P> {
                     emit(AgentEvent::Model(event))
                 })
                 .await;
-            cost::charge(store, &self.session, &self.profile, tally)?;
+            usage::record_usage(store, &self.session, &self.profile, tally)?;
             match response {
                 Ok(message) if message.tool_calls.is_empty() => break (attempt, message),
                 Ok(_) => {

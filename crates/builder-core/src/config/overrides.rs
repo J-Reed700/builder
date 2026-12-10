@@ -32,7 +32,7 @@ pub enum FieldPatch<T> {
 ///
 /// Values are parsed and validated once on entry; [`Self::apply_to`] assigns
 /// typed fields directly onto a cloned [`Profile`] without string re-parsing.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ProfilePatch {
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -50,7 +50,6 @@ pub struct ProfilePatch {
     pub request_timeout_secs: Option<u64>,
     pub reasoning_history: Option<ReasoningHistory>,
     pub reasoning_effort: Option<FieldPatch<ReasoningEffort>>,
-    pub max_cost_usd: Option<FieldPatch<f64>>,
     pub api_key_env: Option<FieldPatch<String>>,
     pub routing_planner: Option<FieldPatch<RoleTarget>>,
     pub routing_implementer: Option<FieldPatch<RoleTarget>>,
@@ -110,9 +109,6 @@ struct WireOverrides {
 
 impl Serialize for ProfileOverrides {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        // The one place session overrides leave the process: never in plain text.
-        self.ensure_storable()
-            .map_err(<S::Error as serde::ser::Error>::custom)?;
         WireOverrides {
             entries: self.patch.to_entries(),
         }
@@ -126,6 +122,20 @@ pub(super) enum OverrideLayer {
     Project,
     Session,
     Cli,
+}
+
+/// Each override as the terminal lists it ([`describe_override`]), so a
+/// header's value never appears as typed.
+impl std::fmt::Debug for ProfilePatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(
+                self.to_entries()
+                    .iter()
+                    .map(|(key, action)| (key, describe_override(key, action))),
+            )
+            .finish()
+    }
 }
 
 impl ProfilePatch {
@@ -277,21 +287,6 @@ pub const ROUTING_KEYS: [&str; 5] = [
 ];
 
 impl ProfileOverrides {
-    /// Whether the session's overrides may be written to the session store.
-    /// The store keeps them in plain text, so a header value that is a
-    /// literal (not `env:NAME` or `${NAME}`) is refused: whoever sets one
-    /// belongs in `config.toml`. Names the header, never its value. `/set`
-    /// checks this as it applies, and [`Serialize`] refuses to write what
-    /// fails it.
-    pub fn ensure_storable(&self) -> Result<()> {
-        for (name, patch) in &self.patch.headers {
-            if let FieldPatch::Set(value) = patch {
-                Secret::reference(value).with_context(|| format!("headers.{name}"))?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         supported_keys()
     }
@@ -329,10 +324,10 @@ impl ProfileOverrides {
         ROUTING_KEYS.iter().copied().find(|key| *key == canonical)
     }
     /// Whether a remote client may set `key` for its own chat: the settings
-    /// that drive or tune a model, never one that changes where requests go,
-    /// whose credentials or certificates they carry, or what the host's owner
-    /// capped ([`Scope::Destination`]). A key that names nothing known is not
-    /// settable. `model` is chosen through the model grammar, not here.
+    /// that drive or tune a model, never one that changes where requests go or
+    /// whose credentials or certificates they carry ([`Scope::Destination`]).
+    /// A key that names nothing known is not settable. `model` is chosen
+    /// through the model grammar, not here.
     /// Destination keys are always endpoint-bound; the model keys are bound
     /// too yet settable, so the two answers differ only for them.
     ///
@@ -1074,7 +1069,6 @@ mod tests {
             "base_url",
             "api",
             "api_key_env",
-            "max_cost_usd",
             "completion",
             "headers.X-Org",
             "env_headers.X-Org",
@@ -1164,7 +1158,6 @@ mod tests {
             ("request_timeout_secs", false),
             ("reasoning_history", true),
             ("reasoning_effort", true),
-            ("max_cost_usd", true),
             ("api_key_env", true),
             ("routing.planner", true),
             ("routing.implementer", true),
@@ -1252,7 +1245,6 @@ mod tests {
     /// Everything the stack and `config set` can say about the settings added
     /// with it, in one list of `key=value` assignments.
     const STACK_KEYS: &[&str] = &[
-        "max_cost_usd=2.5",
         "api_key_env=BUILDER_TEST_KEY",
         "routing.planner=cloud/big",
         "routing.implementer=small-model",
@@ -1264,7 +1256,7 @@ mod tests {
     ];
 
     #[test]
-    fn spend_cap_key_variable_routing_and_headers_apply_validate_and_clear() {
+    fn key_variable_routing_and_headers_apply_validate_and_clear() {
         let mut base = sample_profile();
         base.api_key = Some(Secret::Literal("stored".into()));
         base.headers
@@ -1279,7 +1271,6 @@ mod tests {
             )
             .unwrap();
         let profile = overrides.apply_to(&base).unwrap();
-        assert_eq!(profile.max_cost_usd, Some(2.5));
         assert_eq!(profile.api_key_env.as_deref(), Some("BUILDER_TEST_KEY"));
         assert!(
             profile.api_key.is_none(),
@@ -1311,7 +1302,6 @@ mod tests {
 
         // Each clears again, and clearing a header removes the stored one.
         for key in [
-            "max_cost_usd",
             "api_key_env",
             "routing.planner",
             "routing.small",
@@ -1320,7 +1310,6 @@ mod tests {
             overrides.unset_field(key).unwrap();
         }
         let cleared = overrides.apply_to(&base).unwrap();
-        assert_eq!(cleared.max_cost_usd, None);
         assert_eq!(cleared.api_key_env, None);
         assert!(cleared.routing.planner.is_none() && cleared.routing.small.is_none());
         assert!(!cleared.headers.contains_key("x-org"));
@@ -1333,7 +1322,7 @@ mod tests {
         assert!(overrides.reset_key("routing").unwrap());
         assert!(overrides.reset_key("headers").unwrap());
         assert!(!overrides.reset_key("headers").unwrap());
-        assert!(overrides.reset_key("max_cost_usd").unwrap());
+        assert!(overrides.reset_key("api_key_env").unwrap());
         assert!(
             overrides
                 .apply_to(&base)
@@ -1348,9 +1337,6 @@ mod tests {
     #[test]
     fn the_new_keys_reject_bad_values_and_leave_the_overrides_unchanged() {
         for bad in [
-            "max_cost_usd=0",
-            "max_cost_usd=-1",
-            "max_cost_usd=lots",
             "api_key_env=not a name",
             "api_key_env=1BAD",
             "routing.planner=",
@@ -1458,10 +1444,6 @@ mod tests {
                 assert!(dropped.is_empty(), "{order:?} dropped {dropped:?}");
                 assert_eq!(restored.apply_to(&base).unwrap().routing, expected.routing);
                 assert_eq!(
-                    restored.apply_to(&base).unwrap().max_cost_usd,
-                    expected.max_cost_usd
-                );
-                assert_eq!(
                     restored.apply_to(&base).unwrap().headers.len(),
                     expected.headers.len()
                 );
@@ -1476,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_drops_a_new_key_whose_value_no_longer_validates() {
+    fn restore_drops_a_removed_key_and_a_new_key_whose_value_no_longer_validates() {
         let stored = r#"{"entries":{
             "max_cost_usd":{"action":"set","value":"-3"},
             "routing.small":{"action":"set","value":"tiny"},
@@ -1489,6 +1471,13 @@ mod tests {
             .map(|d| d.split(':').next().unwrap())
             .collect();
         assert_eq!(names, ["headers.host", "max_cost_usd"]);
+        // `max_cost_usd` is a key an earlier build stored and this one no longer has.
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.starts_with("max_cost_usd: ") && d.contains("max_cost_usd")),
+            "{dropped:?}"
+        );
         let kept: Vec<String> = restored.iter().map(|(key, _)| key).collect();
         assert_eq!(kept, ["routing.reviewer", "routing.small"]);
     }
@@ -1761,44 +1750,57 @@ mod tests {
     }
 
     #[test]
-    fn a_literal_header_value_is_never_stored_in_the_session_database() {
-        // Typed, a literal applies (`config set` writes it to the user's own
-        // file, `--set` never stores it)...
+    fn a_literal_header_value_is_stored_applied_resumed_and_never_shown() {
+        const LITERAL: &str = "Bearer plain-secret-123";
         let mut overrides = ProfileOverrides::default();
         overrides
-            .parse_and_apply("headers.Authorization=Bearer plain-secret")
+            .parse_and_apply(&format!("headers.Authorization={LITERAL}"))
             .unwrap();
+
+        // Stored like any other override.
+        let stored = serde_json::to_string(&overrides).unwrap();
+        assert!(stored.contains("headers.authorization"), "{stored}");
+
+        // Applied to the profile that makes the requests.
         let profile = overrides.apply_to(&sample_profile()).unwrap();
-        assert!(profile.headers.contains_key("authorization"));
-        // ...but the session's own overrides refuse to be stored with it.
-        let error = overrides.ensure_storable().unwrap_err();
-        assert!(!format!("{error:#}").contains("plain-secret"), "{error:#}");
-        assert!(format!("{error:#}").contains("headers.authorization"));
-        let error = serde_json::to_string(&overrides).unwrap_err();
-        assert!(!error.to_string().contains("plain-secret"), "{error}");
-        // A reference stores fine, and so does everything else.
-        let mut stored = ProfileOverrides::default();
-        stored
-            .apply_assignments(&[
-                "headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}".into(),
-                "temperature=0.2".into(),
-            ])
+        assert_eq!(profile.headers["authorization"].resolve().unwrap(), LITERAL);
+
+        // Survives a resume.
+        let (restored, dropped) = ProfileOverrides::restore(&stored, &sample_profile()).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(restored, overrides);
+        let resumed = restored.apply_to(&sample_profile()).unwrap();
+        assert_eq!(resumed.headers["authorization"].resolve().unwrap(), LITERAL);
+
+        // Hidden wherever it is shown: the override listing, the profile's
+        // own display, `Debug` of the overrides and of the profile.
+        let listed: Vec<String> = overrides
+            .iter()
+            .map(|(key, action)| describe_override(&key, &action))
+            .collect();
+        let shown = [
+            listed.join("\n"),
+            ProfileOverrides::describe_profile_setting(&profile, "headers.authorization").unwrap(),
+            format!("{overrides:?}"),
+            format!("{:?}", profile.redacted()),
+            format!("{profile:?}"),
+            toml::to_string_pretty(&profile.redacted()).unwrap(),
+        ]
+        .join("\n");
+        assert!(!shown.contains("plain-secret"), "{shown}");
+        assert!(shown.contains("headers.authorization"), "{shown}");
+    }
+
+    #[test]
+    fn a_header_reference_is_listed_as_the_variable_it_reads() {
+        let mut overrides = ProfileOverrides::default();
+        overrides
+            .parse_and_apply("headers.Authorization=Bearer ${BUILDER_TEST_TOKEN}")
             .unwrap();
-        stored.ensure_storable().unwrap();
-        assert!(
-            serde_json::to_string(&stored)
-                .unwrap()
-                .contains("${BUILDER_TEST_TOKEN}")
-        );
-        // An older store that holds a literal drops it on restore, with a
-        // warning that names the header and never the value.
-        let json = r#"{"entries":{"headers.x-old":{"action":"set","value":"plain-secret"},"temperature":{"action":"set","value":"0.4"}}}"#;
-        let (restored, dropped) = ProfileOverrides::restore(json, &sample_profile()).unwrap();
-        assert_eq!(dropped.len(), 1, "{dropped:?}");
-        assert!(dropped[0].contains("headers.x-old") && !dropped[0].contains("plain-secret"));
-        assert!(dropped[0].contains("consider rotating"), "{dropped:?}");
-        let profile = restored.apply_to(&sample_profile()).unwrap();
-        assert!(profile.headers.is_empty());
-        assert_eq!(profile.completion.temperature, Some(0.4));
+        let listed: Vec<String> = overrides
+            .iter()
+            .map(|(key, action)| describe_override(&key, &action))
+            .collect();
+        assert_eq!(listed, ["headers.authorization=<env:BUILDER_TEST_TOKEN>"]);
     }
 }

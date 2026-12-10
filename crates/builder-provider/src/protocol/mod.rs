@@ -73,7 +73,8 @@ pub(crate) struct Descriptor {
     /// The sampling fields the API rejects for `model`, given whether
     /// reasoning is on in the final request.
     pub rejected_sampling: fn(model: &str, reasoning_on: bool) -> &'static [&'static str],
-    /// Why `rejected_sampling` fields are not sent, for the note.
+    /// Why `rejected_sampling` fields are not sent, for the note; empty for a
+    /// protocol whose `rejected_sampling` is always empty.
     pub rejection_why: fn(model: &str) -> String,
     /// Whether reasoning is on in a request, from the configuration alone.
     pub reasoning_on: fn(

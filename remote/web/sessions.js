@@ -1,9 +1,9 @@
 // The chat list, and opening a chat.
 import { api } from './api.js';
-import { controls, drafts, saveDraft } from './chat.js';
+import { controls, drafts, saveDraft } from './composer.js';
 import { $, el, error, guard } from './dom.js';
+import { setDrawer } from './drawer.js';
 import { renderAttachments } from './files.js';
-import { setDrawer } from './shell.js';
 import { active, app, draftKey, phaseLabel } from './state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
 

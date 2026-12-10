@@ -1,17 +1,11 @@
 // The transcript: its messages, the history paging behind them, the scroll position, and the activity inspector that reads the tool calls in it.
 import { api } from './api.js';
-import { controls } from './chat.js';
-import { $, el, empty, error, fmtBytes, fmtTokens, folderLabel, guard } from './dom.js';
+import { controls } from './composer.js';
+import { $, el, error, fmtBytes, guard } from './dom.js';
+import { describeToolCall, toolVerb } from './inspector.js';
 import { prose } from './markdown.js';
-import { app, folderOf, phaseLabel, state } from './state.js';
+import { app } from './state.js';
 
-export function setInspector(open) {
-  app.inspectorOpen = open;
-  $('app').setAttribute('data-inspector', String(open));
-  $('inspector').hidden = !open;
-  $('inspector-toggle').setAttribute('aria-expanded', String(open));
-  if (open) renderInspector();
-}
 // Desktop scrolls the conversation pane; phones scroll the page itself, so keep both at the latest message.
 function atEnd() {
   const pane = document.querySelector('.conversation'), page = document.scrollingElement;
@@ -23,60 +17,10 @@ export function scrollToEnd() {
   $('jump-latest').hidden = true;
 }
 function updateJumpButton() { $('jump-latest').hidden = !app.items.length || atEnd(); }
-function describeToolCall(call) {
-  const name = call.function.name;
-  let args = {};
-  try { args = JSON.parse(call.function.arguments || '{}') || {}; } catch { /* Keep the raw fallback. */ }
-  const kind = /^(write_file|edit_file|multi_edit|apply_patch)$/.test(name) ? 'write'
-    : /^(shell|shell_bg|shell_stop|mcp__)/.test(name) ? 'shell'
-    : /^(subagent|read_skill)$/.test(name) ? 'agent' : 'read';
-  const verb = { read_file: 'read', list_files: 'list', search: 'search', code_search: 'code', write_file: 'write', edit_file: 'edit', multi_edit: 'edit', apply_patch: 'patch', shell: 'shell', shell_bg: 'bg', shell_logs: 'logs', shell_stop: 'stop', subagent: 'agent', read_skill: 'skill', todo_write: 'steps' }[name] || name.replace(/^mcp__/, 'mcp:');
-  const target = args.path || args.command || args.query || args.pattern || args.description || args.name || args.id || '';
-  const suffix = args.start_line ? `:${args.start_line}${args.end_line ? '-' + args.end_line : ''}` : '';
-  return { name, kind, verb, target: String(target) + suffix };
-}
-function toolVerb(desc) { const verb = el('span', 'tool-verb', desc.verb); verb.setAttribute('data-kind', desc.kind); return verb; }
 function toolPill(desc) {
   const pill = el('span', 'tool-pill'); pill.append(toolVerb(desc));
   if (desc.target) pill.append(el('span', 'tool-target', desc.target));
   return pill;
-}
-function collectActivity() {
-  const feed = [];
-  for (const entry of app.items) {
-    for (const call of entry.message.role === 'assistant' ? entry.message.tool_calls || [] : []) feed.push({ seq: entry.seq, ...describeToolCall(call) });
-  }
-  return feed;
-}
-export function renderInspector() {
-  const feed = collectActivity(), s = state();
-  $('inspector-badge').textContent = String(feed.length); $('inspector-badge').hidden = !feed.length;
-  $('inspector-tools-count').textContent = `${feed.length} calls`;
-  const rows = [
-    ['Folder', folderLabel(folderOf())], ['Profile', app.info?.profile || $('profile').value || '—'],
-    ['Status', phaseLabel(s.phase)], ['Messages', String(app.items.length)],
-  ];
-  if (app.info?.model) rows.push(['Model', app.info.model]);
-  if (app.planMode) rows.push(['Mode', 'Plan (read-only)']);
-  const u = s.usage;
-  if (u) {
-    if (u.prompt_tokens != null) rows.push(['Prompt', `${fmtTokens(u.prompt_tokens)} tokens`]);
-    if (u.completion_tokens != null) rows.push(['Output', `${fmtTokens(u.completion_tokens)} tokens`]);
-    if (u.prompt_tokens > 0 && u.cached_tokens != null) rows.push(['Cached', `${Math.round((u.cached_tokens / u.prompt_tokens) * 100)}%`]);
-    if (u.tok_per_sec > 0) rows.push(['Speed', `${Number(u.tok_per_sec).toFixed(1)} tok/s`]);
-  }
-  $('inspector-meta').replaceChildren(...rows.flatMap(([k, v]) => { const dd = el('dd', '', v); dd.title = v; return [el('dt', '', k), dd]; }));
-  const list = s.todos || [];
-  $('inspector-steps-card').hidden = !list.length;
-  $('inspector-steps-count').textContent = `${list.filter(t => t.status === 'completed').length}/${list.length}`;
-  $('inspector-steps').replaceChildren(...list.map(t => el('li', t.status, t.content)));
-  const buttons = feed.slice(-40).reverse().map(item => {
-    const button = el('button', 'activity-item'); button.type = 'button';
-    button.append(toolVerb(item), el('span', 'tool-target', item.target || item.name));
-    button.onclick = () => $('messages').querySelector(`article[data-seq="${item.seq}"]`)?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-    return button;
-  });
-  $('inspector-activity').replaceChildren(...(buttons.length ? buttons : [empty('No tool activity in this conversation yet.')]));
 }
 export function renderMessages() {
   const bottom = atEnd();
@@ -108,7 +52,7 @@ export function renderMessages() {
     } else {
       // Pictures sent with a message show by name, size and dimensions, never as bytes;
       // one whose bytes expired shows the server's marker (the text the model was sent) instead.
-      if (m.images?.length) { const list = el('ul', 'message-images'); list.append(...m.images.map(image => el('li', '', entry.image_markers?.[image.hash] ?? `${image.name} · ${fmtBytes(image.bytes)}${image.width && image.height ? ` · ${image.width}×${image.height}` : ''}`))); article.append(list); }
+      if (m.images?.length) { const list = el('ul', 'message-images'); list.append(...m.images.map((image, at) => el('li', '', entry.image_markers?.[at] ?? `${image.name} · ${fmtBytes(image.bytes)}${image.width && image.height ? ` · ${image.width}×${image.height}` : ''}`))); article.append(list); }
       article.append(el('pre', '', m.content || ''));
     }
     fragment.append(article);
@@ -131,8 +75,6 @@ export async function history(older = false) {
   if (older || app.items.length === page.entries.length) app.nextBefore = page.next_before;
   if (changed) renderMessages(); else controls();
 }
-$('inspector-toggle').onclick = () => setInspector(!app.inspectorOpen);
-$('inspector-close').onclick = () => setInspector(false);
 $('jump-latest').onclick = () => scrollToEnd();
 document.querySelector('.conversation').addEventListener('scroll', updateJumpButton);
 $('older').onclick = guard(() => history(true));

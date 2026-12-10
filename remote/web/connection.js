@@ -1,21 +1,25 @@
 // Connecting to the host (or its gateway), polling its status, and disconnecting.
 import { api, gatewayStatus, rememberToken, savedToken } from './api.js';
-import { controls, drafts, maybeSendQueued, posting, queued } from './chat.js';
+import { controls, drafts, posting, queued } from './composer.js';
 import { $, el, error } from './dom.js';
 import { renderAttachments, resetFiles } from './files.js';
 import { resetModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
-import { clearCommands, loadCommands, setDrawer } from './shell.js';
+import { setDrawer } from './drawer.js';
+import { setInspector } from './inspector.js';
+import { clearCommands, loadCommands } from './shell.js';
 import { active, app, state } from './state.js';
-import { history, setInspector } from './transcript.js';
+import { history } from './transcript.js';
 
-let polling = false, gatewayPoll = false, runsKey = '';
+let polling = false, gatewayPoll = false, runsKey = '', afterRefresh;
 function showGatewaySetup(status) {
   app.gatewayMode = true; app.token = 'gateway'; $('login').hidden = true; $('app').hidden = true; $('gateway-setup').hidden = false;
   const name = status?.device?.name;
   $('gateway-state').textContent = status?.paired ? `${name || 'Your computer'} is offline. Start Builder there, or generate a fresh pairing command.` : 'Builder is waiting for a computer.';
 }
-export async function initialize() {
+// `afterRefresh` runs when a poll has brought the chat up to date; the entry module passes it, so this module never imports the composer's run.
+export async function initialize(onRefreshed) {
+  afterRefresh = onRefreshed;
   try {
     const status = await gatewayStatus();
     if (status) {
@@ -74,7 +78,7 @@ export async function refresh() {
       await Promise.all([history(), ...(stored !== app.metaKey ? [metadata()] : [])]);
       if (version === app.epoch) { app.historyKey = key; app.metaKey = stored; }
     }
-    maybeSendQueued();
+    afterRefresh();
   } catch (e) { if (app.token) error(e.message + ' · No action is automatically resubmitted.'); } finally { polling = false; }
 }
 async function connect(value, remember) {

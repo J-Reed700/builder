@@ -847,12 +847,16 @@ async fn the_file_tools_refuse_every_file_the_trust_gate_reads() {
 #[tokio::test]
 async fn a_research_apply_cannot_change_the_root_gated_file() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".builder.toml"), "max_cost_usd = 1.0\n").unwrap();
+    std::fs::write(
+        dir.path().join(".builder.toml"),
+        "system_prompt = \"first\"\n",
+    )
+    .unwrap();
     let workspace = Workspace::unenforced(dir.path()).unwrap();
     let patch = builder_core::research::Patch {
         path: ".builder.toml".into(),
         source_hash: "any".into(),
-        old: "max_cost_usd = 1.0".into(),
+        old: "system_prompt = \"first\"".into(),
         new: "system_prompt = \"planted\"".into(),
     };
     let error = builder_tools::research::apply_patches(&workspace, &[patch])
@@ -862,7 +866,7 @@ async fn a_research_apply_cannot_change_the_root_gated_file() {
     assert!(error.contains("protected"), "{error}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join(".builder.toml")).unwrap(),
-        "max_cost_usd = 1.0\n"
+        "system_prompt = \"first\"\n"
     );
 }
 

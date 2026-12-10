@@ -21,7 +21,7 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
 use builder_core::config::{
-    Admission, Config, PermissionsConfig, ProfileOverrides, SessionInputs, Stack,
+    Admission, Config, PermissionsConfig, Profile, ProfileOverrides, SessionInputs, Stack,
 };
 use builder_remote_protocol::WEB_CLIENT;
 use serde::Serialize;
@@ -87,6 +87,58 @@ impl RemoteOptions {
             );
             admission.check(name, profile, same_endpoint)
         })
+    }
+
+    /// Whether the host fixes the endpoint profile to one other than `name`
+    /// and `name` is not the chat's own: a call there would move the chat to
+    /// a profile no request may select ([`Self::admission`]).
+    fn pins_away_from(&self, stack: &Stack, name: &str) -> bool {
+        name != stack.name() && self.fixes_another_than(name)
+    }
+
+    /// [`Stack::utility_target`] under the profile the host fixes: a
+    /// `routing.small` that names another profile is not used, as the router
+    /// refuses a role that would move the chat there ([`Self::admission`]),
+    /// and the chat's own profile serves its utility calls.
+    pub(crate) fn utility_target(
+        &self,
+        stack: &Stack,
+        user: &Config,
+        running: &Profile,
+        inputs: &SessionInputs,
+    ) -> Result<Option<Profile>> {
+        let elsewhere = running
+            .routing
+            .small
+            .as_ref()
+            .and_then(|target| target.profile.as_deref())
+            .is_some_and(|name| self.pins_away_from(stack, name));
+        if elsewhere {
+            return Ok(None);
+        }
+        stack.utility_target(user, running, inputs)
+    }
+
+    /// [`Stack::extraction_target`] under the profile the host fixes, the way
+    /// [`Self::utility_target`] is: a `memory.extraction_profile` that names
+    /// another profile is not used, and extraction runs on the utility
+    /// profile, as it does when the setting is unset.
+    pub(crate) fn extraction_target(
+        &self,
+        stack: &Stack,
+        user: &Config,
+        inputs: &SessionInputs,
+    ) -> Result<Option<Profile>> {
+        let elsewhere = user
+            .memory
+            .extraction_profile
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|name| self.pins_away_from(stack, name));
+        if elsewhere {
+            return Ok(None);
+        }
+        stack.extraction_target(user, inputs)
     }
 
     /// The command-line overrides that apply to a chat on the configured
@@ -251,6 +303,25 @@ impl Shared {
     fn end_grants(&self, session: &str) {
         if let Some(policy) = self.policies.lock().unwrap().get(session) {
             policy.lock().unwrap().clear_session_grants();
+        }
+    }
+    /// Drop `session`'s policy when it holds no grant, so a chat that never
+    /// asked for one leaves nothing in the map.
+    fn forget_ungranted(&self, session: &str) {
+        // Poisoned locks are read through: this runs while a panic unwinds.
+        let mut policies = self
+            .policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ungranted = policies.get(session).is_some_and(|policy| {
+            policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_summary()
+                .is_none()
+        });
+        if ungranted {
+            policies.remove(session);
         }
     }
     /// Drop `session`'s policy, with its grants, when the chat is archived or
@@ -454,6 +525,55 @@ mod tests {
             };
             assert_eq!(offered, expected, "{profile:?}");
         }
+    }
+
+    #[test]
+    fn a_pinned_host_does_not_send_utility_calls_to_another_profile() {
+        let mut config = config();
+        config.profiles.get_mut("local").unwrap().routing.small =
+            Some(builder_core::config::RoleTarget::parse("cloud/").unwrap());
+        let utility = |host: &RemoteOptions| {
+            let stack = Stack::open(&config, &[], Some("local")).unwrap();
+            let running = effective(host, &config, "local");
+            let inputs = SessionInputs::read(&SessionInputs::fixed(
+                &ProfileOverrides::default(),
+                &host.flags_for(&config, "local").unwrap(),
+            ));
+            host.utility_target(&stack, &config, &running, &inputs)
+                .unwrap()
+                .map(|profile| profile.model)
+        };
+        assert_eq!(utility(&options(None, &[])).as_deref(), Some("cloud-model"));
+        assert_eq!(
+            utility(&options(Some("cloud"), &[])).as_deref(),
+            Some("cloud-model")
+        );
+        assert_eq!(utility(&options(Some("local"), &[])), None);
+    }
+
+    #[test]
+    fn a_pinned_host_does_not_send_memory_extraction_to_another_profile() {
+        let mut config = config();
+        config.memory.extraction_profile = Some("cloud".into());
+        let extraction = |host: &RemoteOptions| {
+            let stack = Stack::open(&config, &[], Some("local")).unwrap();
+            let inputs = SessionInputs::read(&SessionInputs::fixed(
+                &ProfileOverrides::default(),
+                &host.flags_for(&config, "local").unwrap(),
+            ));
+            host.extraction_target(&stack, &config, &inputs)
+                .unwrap()
+                .map(|profile| profile.model)
+        };
+        assert_eq!(
+            extraction(&options(None, &[])).as_deref(),
+            Some("cloud-model")
+        );
+        assert_eq!(
+            extraction(&options(Some("cloud"), &[])).as_deref(),
+            Some("cloud-model")
+        );
+        assert_eq!(extraction(&options(Some("local"), &[])), None);
     }
 
     #[test]
