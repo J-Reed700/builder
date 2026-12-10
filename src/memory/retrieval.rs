@@ -6,7 +6,6 @@ use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::memory::{Memory, cosine},
     domain::protocol::{Message, Role},
-    store::Store,
 };
 use builder_tools::Workspace;
 use serde_json::{Value, json};
@@ -21,13 +20,18 @@ struct RankInput {
 }
 
 impl MemoryRuntime {
-    pub async fn search(&self, store: &Store, workspace: &Workspace, query: &str) -> Result<Value> {
+    pub async fn search(
+        &self,
+        store: &dyn MemoryRepository,
+        workspace: &Workspace,
+        query: &str,
+    ) -> Result<Value> {
         self.search_with_thresholds(store, workspace, query, 0, 0)
             .await
     }
     pub async fn search_with_settings(
         &self,
-        store: &Store,
+        store: &dyn MemoryRepository,
         workspace: &Workspace,
         query: &str,
         settings: &builder_core::config::PipelineSettings,
@@ -43,7 +47,7 @@ impl MemoryRuntime {
     }
     async fn search_with_thresholds(
         &self,
-        store: &Store,
+        store: &dyn MemoryRepository,
         workspace: &Workspace,
         query: &str,
         minimum_similarity_percent: usize,
@@ -73,7 +77,7 @@ impl MemoryRuntime {
     }
     pub(super) fn search_lexical(
         &self,
-        store: &Store,
+        store: &dyn MemoryRepository,
         workspace: &Workspace,
         query: &str,
     ) -> Result<Value> {
@@ -94,7 +98,7 @@ impl MemoryRuntime {
     }
     fn rank(
         &self,
-        store: &Store,
+        store: &dyn MemoryRepository,
         workspace: &Workspace,
         query: &str,
         input: RankInput,
@@ -181,7 +185,7 @@ impl MemoryRuntime {
     }
     pub async fn packet(
         &self,
-        store: &Store,
+        store: &(impl MemoryRepository + SessionRepository),
         session: &str,
         workspace: &Workspace,
     ) -> Result<Message> {
@@ -193,7 +197,7 @@ impl MemoryRuntime {
     /// is unfinished, an extracted next-action proposal would compete with it.
     pub async fn packet_with_todos(
         &self,
-        store: &Store,
+        store: &(impl MemoryRepository + SessionRepository),
         session: &str,
         workspace: &Workspace,
         todos: bool,

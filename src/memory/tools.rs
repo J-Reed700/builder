@@ -2,10 +2,7 @@
 use super::MemoryRuntime;
 use anyhow::{Context, Result};
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::{
-    domain::memory::{Memory, MemoryKind},
-    store::Store,
-};
+use builder_core::domain::memory::{Memory, MemoryKind};
 use builder_tools::{Action, Workspace};
 use serde_json::json;
 use std::collections::HashMap;
@@ -15,7 +12,7 @@ pub use builder_tools::memory_definitions as definitions;
 impl MemoryRuntime {
     pub async fn execute(
         &self,
-        store: &mut Store,
+        store: &mut dyn MemoryRepository,
         session: &str,
         workspace: &Workspace,
         action: &Action,
@@ -26,7 +23,7 @@ impl MemoryRuntime {
 
     pub async fn execute_with_settings(
         &self,
-        store: &mut Store,
+        store: &mut dyn MemoryRepository,
         session: &str,
         workspace: &Workspace,
         action: &Action,

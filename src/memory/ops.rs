@@ -8,10 +8,7 @@
 
 use super::{ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation};
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::{
-    domain::memory::{EvidenceKind, Memory, MemoryKind},
-    store::Store,
-};
+use builder_core::domain::memory::{EvidenceKind, Memory, MemoryKind};
 use builder_tools::Workspace;
 use chrono::Utc;
 use serde::Serialize;
@@ -206,6 +203,11 @@ impl SearchResult {
 
 /// Every action on stored notes. Implemented over the store by
 /// [`StoreMemories`]; the manager takes this so it never touches storage.
+///
+/// This is a service a person drives, not the storage port: it speaks in
+/// [`Scope`]s and [`Entry`]s, validates text, and reports [`MemoryError`]s
+/// a person can act on, all on top of
+/// [`MemoryRepository`].
 pub trait Memories {
     fn list(&self, scope: Scope) -> Result<Vec<Entry>, MemoryError>;
     fn get(&self, scope: Scope, key: &str, revision: Option<i64>) -> Result<Entry, MemoryError>;
@@ -220,13 +222,14 @@ pub trait Memories {
     fn consolidate(&mut self) -> Result<ConsolidationReport, MemoryError>;
 }
 
+/// [`Memories`] over any memory repository, for one workspace.
 pub struct StoreMemories<'a> {
-    store: &'a mut Store,
+    store: &'a mut dyn MemoryRepository,
     workspace: &'a Workspace,
 }
 
 impl<'a> StoreMemories<'a> {
-    pub fn new(store: &'a mut Store, workspace: &'a Workspace) -> Self {
+    pub fn new(store: &'a mut dyn MemoryRepository, workspace: &'a Workspace) -> Self {
         Self { store, workspace }
     }
 
@@ -391,6 +394,7 @@ mod tests {
     use super::*;
     use builder_core::domain::memory::MemoryRepository;
     use builder_core::domain::session::SessionRepository;
+    use builder_core::store::Store;
     use builder_core::{
         domain::memory::{Evidence, digest},
         domain::protocol::{Message, Role},
