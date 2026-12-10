@@ -168,6 +168,19 @@ pub(crate) fn print_effective(stack: &Stack, resolved: &Resolved) -> Result<()> 
     Ok(())
 }
 
+/// The settings of `profile` that will not reach the model, as warnings: the
+/// sampling fields its API rejects and a reasoning effort its model ignores.
+fn sampling_issues(scope: &str, profile: &Profile) -> Vec<ConfigIssue> {
+    builder::agent::request_notes::notes_for(profile, profile.context_tokens)
+        .into_iter()
+        .map(|message| ConfigIssue {
+            severity: ConfigIssueSeverity::Warning,
+            scope: scope.to_owned(),
+            message,
+        })
+        .collect()
+}
+
 /// Mutate, validate and save one named profile (defaulting to
 /// `config.default_profile`) through [`Config::update`].
 pub(crate) fn update_profile<T, F>(
@@ -357,6 +370,7 @@ pub(crate) fn run(
                 .iter()
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
             let mut issues = stack.config().validate_all();
+            let mut notes: Vec<ConfigIssue> = Vec::new();
             let mut report_error = |scope: &str, error: anyhow::Error| {
                 issues.push(ConfigIssue {
                     severity: ConfigIssueSeverity::Error,
@@ -370,8 +384,14 @@ pub(crate) fn run(
                     if let Err(error) = stack.config().check_run(stack.name(), &resolved.profile) {
                         report_error("effective profile", error);
                     }
+                    // What the profile asks that will not reach the model.
+                    notes.extend(sampling_issues("effective profile", &resolved.profile));
                 }
             }
+            for (name, profile) in &stack.config().profiles {
+                notes.extend(sampling_issues(&format!("profiles.{name}"), profile));
+            }
+            issues.extend(notes);
             let mut errors = 0;
             for issue in &issues {
                 let label = match issue.severity {
@@ -578,11 +598,15 @@ pub(crate) fn connect_report(preset: &config::ProviderPreset, name: &str) -> Str
         preset.api,
         ui::safe(preset.model)
     );
-    if let Some(var) = preset.api_key_env
-        && !std::env::var(var).is_ok_and(|value| !value.trim().is_empty())
+    let envs = preset.credential_envs();
+    if !envs.is_empty()
+        && !envs
+            .iter()
+            .any(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
     {
         report.push_str(&format!(
-            "\n  It reads its key from {var}, which is not set; export it, or store one with `builder config token -p {}`.",
+            "\n  It reads its key from {}, none of which is set; export one, or store a key with `builder config token -p {}`.",
+            envs.join(" or "),
             ui::safe(name)
         ));
     }
