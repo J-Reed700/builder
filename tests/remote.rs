@@ -3426,12 +3426,9 @@ async fn undo_asks_for_confirmation_only_for_files_a_restore_would_change() {
 
 // ---- core: contract fixtures ----
 
-/// Write `value`, the real JSON body of a route, to
-/// `tests/web/fixtures/<name>.json` for the browser's tests, or fail when it
-/// differs from the committed file. `UPDATE_FIXTURES=1` rewrites the file.
-/// Ids, timestamps and paths that change between runs are replaced first, the
-/// same id by the same placeholder.
-fn contract_fixture(host: &Host, name: &str, value: &Value) {
+/// `value` with what changes between runs replaced: the host's temporary
+/// paths, timestamps, and ids (the same id by the same placeholder).
+fn stable(host: &Host, value: &Value) -> Value {
     let mut text = serde_json::to_string_pretty(value).unwrap();
     for path in [host.workspace.path(), host.home.path()] {
         let label = if path == host.workspace.path() {
@@ -3447,8 +3444,7 @@ fn contract_fixture(host: &Host, name: &str, value: &Value) {
     let mut out = String::new();
     let mut rest = text.as_str();
     while !rest.is_empty() {
-        let candidate = rest.get(..36);
-        match candidate {
+        match rest.get(..36) {
             Some(id) if uuid::Uuid::parse_str(id).is_ok() => {
                 let index = ids.iter().position(|seen| seen == id).unwrap_or_else(|| {
                     ids.push(id.to_owned());
@@ -3466,23 +3462,7 @@ fn contract_fixture(host: &Host, name: &str, value: &Value) {
     }
     let mut value: Value = serde_json::from_str(&out).unwrap();
     zero_clocks(&mut value);
-    let text = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/web/fixtures")
-        .join(format!("{name}.json"));
-    if std::env::var_os("UPDATE_FIXTURES").is_some() {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        return;
-    }
-    let committed = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| panic!("{} is missing; run with UPDATE_FIXTURES=1", path.display()));
-    assert_eq!(
-        committed,
-        text,
-        "{} differs from the server's response; run with UPDATE_FIXTURES=1 if the contract changed",
-        path.display()
-    );
+    value
 }
 
 fn zero_clocks(value: &mut Value) {
@@ -3533,17 +3513,17 @@ async fn core_routes_match_the_contract_fixtures() {
     let run = host.start(None).await;
     let id = run["session"].as_str().unwrap().to_owned();
     let with_grant = host.approval(None).await;
-    contract_fixture(&host, "status-approval-grant", &host.get("status").await);
+    assert_fixture("status", &stable(&host, &host.get("status").await));
     host.answer(&run, &with_grant, false, None).await;
     let without = host.approval(with_grant["approval"]["id"].as_str()).await;
-    contract_fixture(&host, "status-approval-no-grant", &host.get("status").await);
+    assert_fixture("status_no_grant", &stable(&host, &host.get("status").await));
     host.answer(&run, &without, false, None).await;
     host.phase(&["complete", "failed"]).await;
 
     // A finished run's usage.
     host.start(Some(&id)).await;
     host.phase(&["complete"]).await;
-    contract_fixture(&host, "status-usage", &host.get("status").await);
+    assert_fixture("status_usage", &stable(&host, &host.get("status").await));
 
     // Chat state and its changes.
     let set = host
@@ -3552,19 +3532,21 @@ async fn core_routes_match_the_contract_fixtures() {
             json!({"action":"set_overrides","model":"qwen-remote","set":["stream=false"]}),
         )
         .await;
-    contract_fixture(&host, "set-overrides", &set);
-    contract_fixture(&host, "session", &host.get(&format!("sessions/{id}")).await);
-    contract_fixture(
-        &host,
+    assert_fixture("set_overrides", &stable(&host, &set));
+    assert_fixture(
+        "session",
+        &stable(&host, &host.get(&format!("sessions/{id}")).await),
+    );
+    assert_fixture(
         "models",
-        &host.get(&format!("models?session={id}")).await,
+        &stable(&host, &host.get(&format!("models?session={id}")).await),
     );
     let escalated = host.chat_ok(&id, json!({"action":"escalate"})).await;
-    contract_fixture(&host, "escalate", &escalated);
+    assert_fixture("escalate", &stable(&host, &escalated));
     let switched = host
         .chat_ok(&id, json!({"action":"switch_profile","profile":local}))
         .await;
-    contract_fixture(&host, "switch-profile", &switched);
+    assert_fixture("switch_profile", &stable(&host, &switched));
 
     // Undo: the confirmation, then the restore.
     let run = host.start(None).await;
@@ -3576,13 +3558,13 @@ async fn core_routes_match_the_contract_fixtures() {
     let body = json!({"action":"undo","expected_tip":tip,"restore_files":true});
     let needs = host.chat(undo_id, body.clone()).await;
     assert_eq!(needs.status(), 409);
-    contract_fixture(
-        &host,
-        "undo-needs-confirmation",
-        &needs.json().await.unwrap(),
-    );
+    let needs: Value = needs.json().await.unwrap();
+    assert_fixture("undo_confirmation", &stable(&host, &needs));
     let mut confirmed = body;
     confirmed["confirm"] = json!(true);
-    contract_fixture(&host, "undo", &host.chat_ok(undo_id, confirmed).await);
+    assert_fixture(
+        "undo",
+        &stable(&host, &host.chat_ok(undo_id, confirmed).await),
+    );
     server.abort();
 }
