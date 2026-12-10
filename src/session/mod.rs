@@ -12,10 +12,17 @@
 //! chat lives in the store and is read again for every request; the functions
 //! that take a store and a session id serve it.
 
+mod approval;
 mod overrides;
+mod route;
 mod switch;
 
+pub use approval::{AboveCeiling, admit_approval};
 pub use overrides::effective_profile;
+pub use route::{
+    Escalated, NotEscalated, StoredChat, ends_grants, enter_plan_mode_for_run, escalate_stored,
+    router_for,
+};
 pub use switch::{ApplyTransition, Moved, Switch};
 
 use crate::agent::{ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
@@ -69,9 +76,10 @@ pub struct Session {
     overrides: ProfileOverrides,
     pub router: MacroPhaseRouter,
     pub permissions: PermissionPolicy,
-    /// The session started `--approval read-only`, which `/approval` may not
-    /// lift.
-    pub approval_locked: bool,
+    /// The most `/approval` may allow ([`admit_approval`]): read-only for a
+    /// session started `--approval read-only`, which it may not lift, and no
+    /// ceiling otherwise.
+    pub approval_ceiling: Option<ApprovalMode>,
     /// The session's overrides and flags as router admission reads them. Kept
     /// equal to `overrides` and `typed` by every write to them.
     pub inputs: Arc<Mutex<SessionInputs>>,
@@ -132,13 +140,13 @@ impl Session {
         // The router reads its roles from the profile the session runs (the
         // stack's project and flag values applied), so a trusted project's
         // `[routing]` reaches it.
-        let router = MacroPhaseRouter::new(
-            profile_name.clone(),
-            running.clone(),
-            config.profiles.clone(),
-        )
-        .starting_on_chosen_model(&overrides, &running.model)
-        .with_admission(stack.admission(config.clone(), inputs.clone()));
+        let router = router_for(
+            &profile_name,
+            running,
+            &config,
+            &overrides,
+            stack.admission(config.clone(), inputs.clone()),
+        );
         let permissions = PermissionPolicy::from_config(&stack.config().permissions);
         Self {
             profile_name,
@@ -151,7 +159,7 @@ impl Session {
             overrides,
             router,
             permissions,
-            approval_locked: false,
+            approval_ceiling: None,
             inputs,
             notices: Vec::new(),
         }
@@ -161,7 +169,7 @@ impl Session {
     /// lift it.
     #[must_use]
     pub fn locked_if_read_only(mut self, approval: ApprovalMode) -> Self {
-        self.approval_locked = approval == ApprovalMode::ReadOnly;
+        self.approval_ceiling = (approval == ApprovalMode::ReadOnly).then_some(approval);
         self
     }
 

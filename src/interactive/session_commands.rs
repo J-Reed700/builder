@@ -14,10 +14,10 @@ use crate::{cli::Approval, commands};
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
     agent::{
-        Agent, ApprovalMode, RouteProposal, RouteTransition, changes_trust_boundary,
-        estimate_history_tokens, pending, switch_kind, undo::UndoManager,
+        Agent, ApprovalMode, RouteProposal, RouteTransition, estimate_history_tokens, pending,
+        switch_kind, undo::UndoManager,
     },
-    session::{self, ApplyTransition, Moved},
+    session::{self, ApplyTransition},
     ui,
 };
 use builder_core::store::Store;
@@ -27,7 +27,7 @@ use std::{future::Future, pin::Pin};
 /// Handle `/profile [name]`: list profiles or switch active profile mid-session
 /// without losing conversation history, session ID, or working reads. A switch
 /// to another endpoint ends the session's overrides and approvals
-/// ([`changes_trust_boundary`]); naming the profile the session is on reloads
+/// ([`builder::agent::changes_trust_boundary`]); naming the profile the session is on reloads
 /// it from `config.toml` and keeps them.
 pub(super) async fn handle_profile_command(
     arg_str: &str,
@@ -174,7 +174,7 @@ pub(super) fn handle_approval_command(
         println!(
             "\n  Approval mode: {}{}\n  {usage}\n",
             super::approval_label(agent.approval),
-            if state.approval_locked {
+            if state.approval_ceiling.is_some() {
                 " (locked: this session started read-only)"
             } else {
                 ""
@@ -185,11 +185,11 @@ pub(super) fn handle_approval_command(
     let mode: ApprovalMode = Approval::from_str(arg, true)
         .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?
         .into();
-    ensure!(
-        !state.approval_locked || mode == ApprovalMode::ReadOnly,
-        "This session started with --approval read-only, which /approval cannot lift. Restart without it to change the mode."
-    );
-    agent.approval = mode;
+    agent.approval = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
+        anyhow::anyhow!(
+            "This session started with --approval read-only, which /approval cannot lift. Restart without it to change the mode."
+        )
+    })?;
     println!(
         "\n  Approval mode: {}\n",
         super::approval_label(agent.approval)
@@ -279,57 +279,20 @@ pub(super) async fn handle_escalate_command(
     Ok(())
 }
 
-/// Carry out a router proposal for `/plan` or `/escalate`: apply its
-/// transition through [`Agent::apply_transition`], the same applier a run
-/// uses, commit it, and, when the session moved to another endpoint, make that
-/// profile the session's the way every switch does
-/// ([`session::Session::derive_switch`]: its approvals and overrides end with
-/// the old one, and its record is saved before the agent moves). A model swap
-/// on the same endpoint keeps both. The proposal is committed only after the
-/// switch succeeded, so a refused one leaves router, session and store as they
-/// were.
-///
-/// When the switch asks a `llama-gate` to load another model, the user is told
-/// and may skip the wait with Ctrl+C ([`GateProgress`]): the command is then
-/// cancelled, and the session stays as it was.
+/// [`session::Session::carry_out`] for `/plan` or `/escalate`, then what the
+/// terminal shows of it. When the move asks a `llama-gate` to load another
+/// model, the user is told and may skip the wait with Ctrl+C
+/// ([`GateProgress`]): the command is then cancelled, and the session stays as
+/// it was.
 async fn carry_out(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
     proposal: RouteProposal,
 ) -> Result<Option<RouteTransition>> {
-    let transition = proposal.transition().cloned();
-    if let Some(notice) = proposal.notice() {
-        eprintln!("  {}", ui::safe(notice));
-    }
-    let carried = match &transition {
-        Some(transition) if changes_trust_boundary(transition.same_endpoint) => {
-            match state
-                .derive_switch(&transition.to_profile, None, false)
-                .and_then(|derived| derived.check_run().map(|()| derived))
-            {
-                Ok(derived) => {
-                    state
-                        .move_to(
-                            derived,
-                            Moved::Routed(Box::new(proposal), &GateProgress),
-                            agent,
-                            store,
-                        )
-                        .await
-                }
-                Err(error) => Err(error),
-            }
-        }
-        Some(transition) => match GateProgress.apply(agent, transition).await {
-            Ok(()) => state.router.commit(proposal),
-            Err(error) => Err(error),
-        },
-        None => state.router.commit(proposal),
-    };
+    let carried = state.carry_out(agent, store, proposal, &GateProgress).await;
     state.tell();
-    carried?;
-    Ok(transition)
+    carried
 }
 
 /// [`Agent::apply_transition`], with a gate's model load shown and skippable.
@@ -1529,7 +1492,7 @@ mod tests {
         );
         assert!(handle_approval_command("trust ask", &mut agent, &state).is_err());
 
-        state.approval_locked = true;
+        state.approval_ceiling = Some(ApprovalMode::ReadOnly);
         agent.approval = ApprovalMode::ReadOnly;
         for text in ["ask", "trust"] {
             let error = handle_approval_command(text, &mut agent, &state).unwrap_err();

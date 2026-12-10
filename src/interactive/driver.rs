@@ -5,9 +5,7 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use builder::{
-    agent::{
-        Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, changes_trust_boundary, pending,
-    },
+    agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, pending},
     session, ui,
 };
 use builder_core::{config::PermissionsConfig, store::Store};
@@ -65,7 +63,9 @@ async fn drive_with_options(
     let mut interrupted = false;
     let result = {
         let mut emit = |event: AgentEvent| {
-            end_grants_on_profile_change(&event, &mut permissions.borrow_mut());
+            if session::ends_grants(&event) {
+                permissions.borrow_mut().clear_session_grants();
+            }
             renderer.borrow_mut().event(event)
         };
         let mut approve = |approval: &Approval<'_>| {
@@ -136,47 +136,12 @@ fn dispatch_approval(
     }
 }
 
-/// Session approvals were granted for the profile that was running. When a
-/// route transition moves the run to another endpoint it changes trust
-/// boundary ([`changes_trust_boundary`]), so they end at that moment, not when
-/// the run returns; a model swap on the same endpoint keeps them. Approvals
-/// granted afterwards are for the new profile and stay.
-fn end_grants_on_profile_change(event: &AgentEvent, permissions: &mut PermissionPolicy) {
-    if let AgentEvent::PhaseRouted { same_endpoint, .. } = event
-        && changes_trust_boundary(*same_endpoint)
-    {
-        permissions.clear_session_grants();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder::agent::ApprovalMode;
     use builder::agent::permissions::ApprovalChoice;
-    use builder::agent::{ApprovalMode, MacroPhase, TransitionReason};
     use builder_tools::Action;
-
-    fn routed(same_endpoint: bool) -> AgentEvent {
-        AgentEvent::PhaseRouted {
-            phase: MacroPhase::Review,
-            profile: "cloud".into(),
-            model: "cloud-model".into(),
-            same_endpoint,
-            reason: TransitionReason::StallEscalation,
-        }
-    }
-
-    fn granted() -> PermissionPolicy {
-        let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
-        let edit = Action::EditFile {
-            path: "a.rs".into(),
-            old: "a".into(),
-            new: "b".into(),
-        };
-        policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
-        assert!(policy.session_summary().is_some());
-        policy
-    }
 
     /// The agent says whether a `[permissions]` ask applies; the driver sends an
     /// asked call to the unconditional prompt and anything else to the policy,
@@ -267,34 +232,5 @@ mod tests {
             |_, _| panic!("an asked call reached the grants"),
         );
         assert!(prompted, "the user was not asked");
-    }
-
-    #[test]
-    fn grants_end_when_a_run_moves_to_another_profile_but_not_on_a_model_swap() {
-        let mut policy = granted();
-        end_grants_on_profile_change(&routed(true), &mut policy);
-        assert!(
-            policy.session_summary().is_some(),
-            "same endpoint keeps them"
-        );
-        end_grants_on_profile_change(&AgentEvent::MemoryNotice("x".into()), &mut policy);
-        assert!(policy.session_summary().is_some());
-        end_grants_on_profile_change(&routed(false), &mut policy);
-        assert_eq!(policy.session_summary(), None);
-    }
-
-    #[test]
-    fn a_grant_made_after_the_transition_survives_the_end_of_the_run() {
-        // The order a run produces: the profile changes, then the user grants
-        // for the new one while the run goes on.
-        let mut policy = granted();
-        end_grants_on_profile_change(&routed(false), &mut policy);
-        let edit = Action::EditFile {
-            path: "b.rs".into(),
-            old: "a".into(),
-            new: "b".into(),
-        };
-        policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
-        assert!(policy.session_summary().is_some());
     }
 }

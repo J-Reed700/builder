@@ -9,9 +9,8 @@ use super::{
 use crate::{
     agent::mcp_bridge::ExtensionRuntime,
     agent::{
-        Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentActivity,
-        changes_trust_boundary,
-        permissions::{ApprovalChoice, PermissionPolicy, ShellGrant},
+        Agent, AgentEvent, ApprovalMode, RunOptions, SubagentActivity,
+        permissions::{ApprovalChoice, ShellGrant},
     },
     memory::MemoryRuntime,
 };
@@ -82,13 +81,6 @@ fn approval_name(mode: ApprovalMode) -> &'static str {
         ApprovalMode::Trust => "trust",
     }
 }
-fn approval_rank(mode: ApprovalMode) -> u8 {
-    match mode {
-        ApprovalMode::ReadOnly => 0,
-        ApprovalMode::Ask => 1,
-        ApprovalMode::Trust => 2,
-    }
-}
 #[derive(Debug, PartialEq, Eq)]
 enum ApprovalError {
     Unknown(String),
@@ -129,13 +121,12 @@ fn run_approval(
         Some("trust" | "auto") => ApprovalMode::Trust,
         Some(other) => return Err(ApprovalError::Unknown(other.to_owned())),
     };
-    if approval_rank(mode) > approval_rank(options.approval) {
-        return Err(ApprovalError::Escalation {
-            requested: mode,
-            ceiling: options.approval,
-        });
-    }
-    Ok(mode)
+    crate::session::admit_approval(mode, Some(options.approval)).map_err(|above| {
+        ApprovalError::Escalation {
+            requested: above.requested,
+            ceiling: above.ceiling,
+        }
+    })
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -389,7 +380,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             store,
             guard,
             config,
-            (name, profile, small, extraction, admission),
+            (name, profile, overrides, small, extraction, admission),
             session,
             request,
             workspace,
@@ -403,7 +394,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, small, extraction, admission),
+        (name, profile, overrides, small, extraction, admission),
         session,
         request,
         workspace,
@@ -479,6 +470,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             config,
                             profile_name: name,
                             profile,
+                            overrides,
                             small,
                             extraction,
                             admission,
@@ -560,6 +552,9 @@ struct RunInput {
     config: Config,
     profile_name: String,
     profile: builder_core::config::Profile,
+    /// The chat's stored overrides: a model chosen there stands against the
+    /// router's first move.
+    overrides: ProfileOverrides,
     /// Where the agent's utility calls go (`routing.small`).
     small: Option<builder_core::config::Profile>,
     /// The profile `memory.extraction_profile` names, derived like a role target.
@@ -617,6 +612,7 @@ async fn drive_run(
         config,
         profile_name,
         profile,
+        overrides,
         small,
         extraction,
         admission,
@@ -668,16 +664,27 @@ async fn drive_run(
             format!("Extensions unavailable: {error:#}"),
         ),
     }
-    let mut router =
-        MacroPhaseRouter::new(profile_name, agent.profile.clone(), config.profiles.clone())
-            .with_admission(admission);
+    let mut router = crate::session::router_for(
+        &profile_name,
+        &agent.profile,
+        &config,
+        &overrides,
+        admission,
+    );
     // Plan mode is the router's, for this run: the same proposal `/plan on`
     // makes, applied before the message is sent.
-    if request.plan_mode
-        && let Err(error) = enter_plan_mode(&mut router, &mut agent, &policy).await
-    {
-        let _ = started.send(Err(format!("{error:#}")));
-        return Err(error);
+    if request.plan_mode {
+        match crate::session::enter_plan_mode_for_run(&mut router, &mut agent).await {
+            Ok(crossed) => {
+                if crossed {
+                    policy.lock().unwrap().clear_session_grants();
+                }
+            }
+            Err(error) => {
+                let _ = started.send(Err(format!("{error:#}")));
+                return Err(error);
+            }
+        }
     }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
@@ -697,7 +704,9 @@ async fn drive_run(
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
     let mut emit = |event: AgentEvent| {
-        end_grants_on_profile_change(&event, &policy);
+        if crate::session::ends_grants(&event) {
+            policy.lock().unwrap().clear_session_grants();
+        }
         event_update(&run, event)
     };
     let approval_cancel = cancel.clone();
@@ -971,38 +980,6 @@ fn push_notice(state: &mut Snapshot, notice: String) {
     state.notices.push_back(notice);
 }
 
-/// Session approvals were granted for the profile that was running. A route
-/// transition to another endpoint changes the trust boundary, so they end
-/// there; a model swap on the same endpoint keeps them.
-fn end_grants_on_profile_change(event: &AgentEvent, policy: &Mutex<PermissionPolicy>) {
-    if let AgentEvent::PhaseRouted { same_endpoint, .. } = event
-        && changes_trust_boundary(*same_endpoint)
-    {
-        policy.lock().unwrap().clear_session_grants();
-    }
-}
-
-/// `/plan on` for one run, through the router's propose, apply and commit.
-async fn enter_plan_mode(
-    router: &mut MacroPhaseRouter,
-    agent: &mut Agent<Endpoint>,
-    policy: &Mutex<PermissionPolicy>,
-) -> Result<()> {
-    let proposal = router.propose_plan_mode(true)?;
-    let transition = proposal.transition().cloned();
-    if let Some(transition) = &transition {
-        agent.apply_transition(transition).await?;
-    }
-    router.commit(proposal)?;
-    if transition
-        .as_ref()
-        .is_some_and(|transition| changes_trust_boundary(transition.same_endpoint))
-    {
-        policy.lock().unwrap().clear_session_grants();
-    }
-    Ok(())
-}
-
 /// When a run ends, a chat that was deleted or archived keeps no grants, and a
 /// chat without any needs no policy kept for it.
 fn settle_grants(shared: &Shared, store: &Store, session: &str) {
@@ -1252,6 +1229,7 @@ mod tests {
             config,
             profile_name: "local".into(),
             profile,
+            overrides: ProfileOverrides::default(),
             small: None,
             extraction: None,
             request: serde_json::from_value(json!({
