@@ -4,9 +4,10 @@
 //! write them under the session lock.
 
 use super::{RemoteOptions, error::ApiError};
+use crate::agent::{MacroPhaseRouter, RoleTable};
 use anyhow::Result;
 use builder_core::{
-    config::{Config, Gate, Profile, ProfileOverrides, Stack, describe_override},
+    config::{Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override},
     store::{Session, Store},
 };
 use serde_json::{Value, json};
@@ -77,7 +78,8 @@ pub(super) struct OverrideEdit<'a> {
 /// A remote client may drive and tune the model of its own chat. It may never
 /// choose where requests go, whose credentials or certificates they carry, or
 /// what the host's owner capped (`base_url`, `api`, `api_key_env`, `headers.*`,
-/// `extra_body.*`, the spend cap; the role routing keys are the one exception): such a key is refused, naming it.
+/// `extra_body.*`, the spend cap; the role routing keys are the one
+/// exception): such a key is refused, naming it.
 fn check_key(key: &str) -> Result<(), ApiError> {
     let key = key.trim();
     if !ProfileOverrides::is_remotely_settable(key) {
@@ -152,6 +154,7 @@ pub(super) fn check_edit(edit: &OverrideEdit) -> Result<(), ApiError> {
 /// it, which only `switch_profile` makes.
 pub(super) fn edit_overrides(
     options: &RemoteOptions,
+    user: &Config,
     stack: &Stack,
     overrides: &mut ProfileOverrides,
     edit: &OverrideEdit,
@@ -178,8 +181,101 @@ pub(super) fn edit_overrides(
     config
         .check_run(profile, &running)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    refuse_role_targets(options, user, stack, &next, edit)?;
     *overrides = next;
     Ok(())
+}
+
+/// The roles of a chat as its router would use them: the router's own table,
+/// whose refusals are [`Stack::admission`]'s, the check every move the router
+/// proposes passes. Nothing here restates those rules.
+pub(super) fn role_table(
+    options: &RemoteOptions,
+    user: &Config,
+    stack: &Stack,
+    overrides: &ProfileOverrides,
+) -> Result<RoleTable, ApiError> {
+    let name = stack.name();
+    let running = ChatProfile::effective(options, stack, overrides)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
+    let router = MacroPhaseRouter::new(name.to_owned(), running, user.profiles.clone())
+        .with_admission(options.admission(stack, user, inputs));
+    Ok(router.role_table())
+}
+
+/// A role target this edit sets must be one the router would adopt. One it
+/// would refuse is rejected here and not stored; the terminal instead keeps
+/// it and shows the refusal, since the user can see and fix it there.
+fn refuse_role_targets(
+    options: &RemoteOptions,
+    user: &Config,
+    stack: &Stack,
+    next: &ProfileOverrides,
+    edit: &OverrideEdit,
+) -> Result<(), ApiError> {
+    // The keys as `apply_assignments` reads them, never a second parse.
+    let touched: Vec<&str> = edit
+        .set
+        .iter()
+        .filter_map(|assignment| key_of(assignment).ok())
+        .filter_map(ProfileOverrides::routing_key)
+        .collect();
+    if touched.is_empty() {
+        return Ok(());
+    }
+    for row in role_table(options, user, stack, next)?.rows {
+        if touched.contains(&format!("routing.{}", row.role).as_str())
+            && let Some(reason) = &row.refusal
+        {
+            return Err(ApiError::bad_request(format!(
+                "routing.{} cannot be set: {reason}",
+                row.role
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The roles of a chat for the web client: each role's target and what it
+/// resolves to, its refusal if any, stall escalation, and the targets the
+/// client may offer (the chat profiles and the models known without asking
+/// a server).
+pub(super) fn routing_view(
+    options: &RemoteOptions,
+    user: &Config,
+    stack: &Stack,
+    overrides: &ProfileOverrides,
+) -> Result<Value, ApiError> {
+    let table = role_table(options, user, stack, overrides)?;
+    let roles: Vec<Value> = table
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "role": row.role,
+                "key": format!("routing.{}", row.role),
+                "target": row.target,
+                "profile": row.resolved.as_ref().map(|r| &r.profile),
+                "model": row.resolved.as_ref().map(|r| &r.model),
+                "refusal": row.refusal,
+            })
+        })
+        .collect();
+    let targets: Vec<Value> = user
+        .profiles
+        .iter()
+        .filter(|(name, profile)| {
+            profile.supports_chat() && (*name == stack.name() || !options.fixes_another_than(name))
+        })
+        .map(|(name, profile)| json!({"profile": name, "models": profile.known_models()}))
+        .collect();
+    Ok(json!({
+        "profile": stack.name(),
+        "roles": roles,
+        "escalate_on_stall": table.escalate_on_stall,
+        "targets": targets,
+    }))
 }
 
 /// The model `text` names on `profile`. Nothing is asked of the network.

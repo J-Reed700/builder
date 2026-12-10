@@ -20,7 +20,9 @@ use crate::agent::{
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
-use builder_core::config::{Config, PermissionsConfig, ProfileOverrides};
+use builder_core::config::{
+    Admission, Config, PermissionsConfig, ProfileOverrides, SessionInputs, Stack,
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -51,7 +53,41 @@ pub struct RemoteOptions {
     pub started_on: Option<String>,
 }
 
+/// Whether `fixed`, the profile a host is started on with `--profile`, is
+/// another than `name`.
+fn fixes_another(fixed: Option<&str>, name: &str) -> bool {
+    fixed.is_some_and(|fixed| fixed != name)
+}
+
 impl RemoteOptions {
+    /// Whether the host fixes the endpoint profile (`--profile`) to one other
+    /// than `name`.
+    pub(crate) fn fixes_another_than(&self, name: &str) -> bool {
+        fixes_another(self.profile.as_deref(), name)
+    }
+
+    /// [`Stack::admission`] for a chat on `stack`, under the profile the host
+    /// fixes: no role, fallback or escalation may move the chat to another
+    /// profile, as no request may select one. The chat's own profile stays
+    /// allowed, since it was admitted when the chat started.
+    pub(crate) fn admission(
+        &self,
+        stack: &Stack,
+        user: &Config,
+        inputs: Arc<Mutex<SessionInputs>>,
+    ) -> Admission {
+        let fixed = self.profile.clone();
+        let own = stack.name().to_owned();
+        let admission = stack.admission(user.clone(), inputs);
+        Admission::new(move |name, profile, same_endpoint| {
+            ensure!(
+                name == own || !fixes_another(fixed.as_deref(), name),
+                "The host fixes the endpoint profile"
+            );
+            admission.check(name, profile, same_endpoint)
+        })
+    }
+
     /// The command-line overrides that apply to a chat on the configured
     /// profile `name`, to resolve through the config stack as its flags.
     /// Endpoint-bound overrides ([`ProfileOverrides::is_endpoint_bound`]:
@@ -404,6 +440,37 @@ mod tests {
             )
             .unwrap()
             .profile
+    }
+
+    #[test]
+    fn a_host_started_with_a_profile_lets_no_role_reach_another() {
+        let config = config();
+        let set = ["routing.planner=cloud/".to_owned()];
+        let edit = session::OverrideEdit {
+            set: &set,
+            ..Default::default()
+        };
+        for (profile, allowed) in [(Some("local"), false), (Some("cloud"), true), (None, true)] {
+            let host = options(profile, &[]);
+            let stack = Stack::open(&config, &[], Some("local")).unwrap();
+            let mut overrides = ProfileOverrides::default();
+            let result = session::edit_overrides(&host, &config, &stack, &mut overrides, &edit);
+            assert_eq!(result.is_ok(), allowed, "{profile:?}");
+            assert_eq!(overrides.is_empty(), !allowed, "{profile:?}");
+            let targets = session::routing_view(&host, &config, &stack, &overrides).unwrap();
+            let offered: Vec<&str> = targets["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|target| target["profile"].as_str().unwrap())
+                .collect();
+            let expected: &[&str] = if profile == Some("local") {
+                &["local"]
+            } else {
+                &["cloud", "local"]
+            };
+            assert_eq!(offered, expected, "{profile:?}");
+        }
     }
 
     #[test]
