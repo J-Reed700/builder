@@ -1,3 +1,4 @@
+use builder_core::config::SessionProfileRepository;
 use builder_core::domain::code_index::CodeIndexRepository;
 use builder_core::domain::image::ImageRef;
 use builder_core::domain::image::ImageRepository;
@@ -1155,6 +1156,23 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     assert_eq!(version, 23);
 }
 
+/// What resuming a session does to its record: read the overrides and, when
+/// any were dropped, write back what was kept.
+fn resume_overrides(
+    store: &mut Store,
+    session: &str,
+    profile: &str,
+    base: &builder_core::config::Profile,
+) -> (builder_core::config::ProfileOverrides, Vec<String>) {
+    let (restored, dropped) = store.session_overrides(session, base).unwrap();
+    if !dropped.is_empty() {
+        store
+            .save_session_profile(session, profile, &base.endpoint_key(), &restored)
+            .unwrap();
+    }
+    (restored, dropped)
+}
+
 #[test]
 fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     use builder_core::config::{OverrideAction, Profile};
@@ -1188,9 +1206,7 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     write_row(
         r#"{"entries":{"retired_setting":{"action":"set","value":"1"},"model":{"action":"set","value":"qwen4"}}}"#,
     );
-    let (restored, dropped) = store
-        .restore_session_overrides(&session, "local", &base)
-        .unwrap();
+    let (restored, dropped) = resume_overrides(&mut store, &session, "local", &base);
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(
         restored.get("model"),
@@ -1199,25 +1215,19 @@ fn resuming_rewrites_saved_overrides_after_dropping_entries() {
     let saved = row().expect("surviving entries stay saved");
     assert!(!saved.contains("retired_setting"), "{saved}");
     assert!(
-        store
-            .restore_session_overrides(&session, "local", &base)
-            .unwrap()
+        resume_overrides(&mut store, &session, "local", &base)
             .1
             .is_empty()
     );
 
     // Every entry dropped: the row is deleted, so the next resume is silent.
     write_row(r#"{"entries":{"retired_setting":{"action":"set","value":"1"}}}"#);
-    let (restored, dropped) = store
-        .restore_session_overrides(&session, "local", &base)
-        .unwrap();
+    let (restored, dropped) = resume_overrides(&mut store, &session, "local", &base);
     assert!(restored.is_empty());
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(row(), None, "a stale row would warn on every resume");
     assert!(
-        store
-            .restore_session_overrides(&session, "local", &base)
-            .unwrap()
+        resume_overrides(&mut store, &session, "local", &base)
             .1
             .is_empty()
     );

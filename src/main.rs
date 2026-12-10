@@ -8,6 +8,7 @@ use builder::{
     presentation::{format_gate_status_line, format_model_entry_line},
     ui,
 };
+use builder_core::config::SessionProfileRepository;
 use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{self, Config, ProfileOverrides, SessionInputs, TypedFlags},

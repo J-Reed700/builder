@@ -4,9 +4,8 @@
 use super::Session;
 use crate::agent::Agent;
 use anyhow::{Context, Result, ensure};
-use builder_core::{
-    config::{Config, PipelineSettings, Profile, ProfileOverrides},
-    store::Store,
+use builder_core::config::{
+    Config, PipelineSettings, Profile, ProfileOverrides, SessionProfileRepository,
 };
 use builder_provider::Endpoint;
 use std::path::Path;
@@ -37,7 +36,7 @@ impl Session {
         &mut self,
         candidate: ProfileOverrides,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
     ) -> Result<()> {
         // Removing the model override returns the session to the base's model,
         // not to the one that override had chosen.
@@ -64,7 +63,7 @@ impl Session {
     pub async fn save_to_config(
         &mut self,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
         snapshot: ProfileOverrides,
     ) -> Result<Option<String>> {
         let mut base = self.stack.base().clone();
@@ -195,7 +194,7 @@ impl Session {
         &mut self,
         settings: PipelineSettings,
         agent: &mut Agent<Endpoint>,
-        store: &mut Store,
+        store: &mut dyn SessionProfileRepository,
     ) -> Result<()> {
         let mut base = self.stack.base().clone();
         base.pipeline = settings;

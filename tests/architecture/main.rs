@@ -230,10 +230,7 @@ fn application_code_reaches_storage_through_repository_ports() {
     // lock, or restore session overrides, which are config-typed and so have
     // no port in the domain.
     let roots: &[(&str, &[&str])] = &[
-        (
-            "src/agent/startup.rs",
-            &["saved_overrides", "resumed_overrides", "expire_images_in"],
-        ),
+        ("src/agent/startup.rs", &["expire_images_in"]),
         ("src/scheduler/mod.rs", &["serve", "execute"]),
     ];
     for module in [

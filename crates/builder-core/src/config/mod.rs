@@ -8,6 +8,7 @@ mod persistence;
 pub mod pipeline;
 pub mod presets;
 mod profile;
+mod session_record;
 pub mod trust;
 mod validate;
 pub use layers::{
@@ -28,6 +29,7 @@ pub use trust::{Gate, Gated, TrustChange, TrustState, TrustedWorkspace};
 pub use validate::{ConfigIssue, ConfigIssueSeverity};
 mod secret;
 pub use secret::{Secret, display_env_name};
+pub use session_record::SessionProfileRepository;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};

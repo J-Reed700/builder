@@ -28,9 +28,8 @@ pub use switch::{ApplyTransition, Moved, NotSwitched, Switch, switch_stored};
 
 use crate::agent::{ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
 use anyhow::{Context, Result};
-use builder_core::{
-    config::{Config, Profile, ProfileOverrides, SessionInputs, Stack, TypedFlags},
-    store::Store,
+use builder_core::config::{
+    Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -265,7 +264,11 @@ impl Session {
 
     /// Write the session's profile, with the server it points at and the
     /// session's own overrides, as one record.
-    pub fn save_record(&self, store: &mut Store, session: &str) -> Result<()> {
+    pub fn save_record(
+        &self,
+        store: &mut dyn SessionProfileRepository,
+        session: &str,
+    ) -> Result<()> {
         save_record(
             store,
             session,
@@ -280,7 +283,7 @@ impl Session {
 /// (`base`'s) and its own overrides, together, so an override is never stored
 /// against a profile the session has left.
 pub fn save_record(
-    store: &mut Store,
+    store: &mut dyn SessionProfileRepository,
     session: &str,
     profile_name: &str,
     base: &Profile,
