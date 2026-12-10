@@ -5,6 +5,7 @@ use builder::agent::{
     Agent, AgentEvent, ApprovalMode, RunOptions, SYSTEM,
     worktree::{IsolatedWorktree, WorktreeManager},
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     domain::protocol::{Function, Message, Role, ToolCall},

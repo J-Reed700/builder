@@ -2,6 +2,7 @@
 //! No shell execution or access to the user's repositories is permitted.
 use anyhow::{Result, ensure};
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Config,
     domain::protocol::{Function, Message, Role, ToolCall},

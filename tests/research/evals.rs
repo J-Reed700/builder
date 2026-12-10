@@ -5,6 +5,7 @@ use builder::{
     agent::{Agent, AgentEvent, ApprovalMode, SYSTEM},
     memory::MemoryRuntime,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Config, domain::protocol::Message, domain::research::Request, store::Store,
 };

@@ -1048,6 +1048,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use builder_core::domain::session::SessionRepository;
     #[test]
     fn effort_requests_parse_to_a_level_unset_or_a_look() {
         assert_eq!(parse_effort("").unwrap(), EffortRequest::Show);

@@ -7,6 +7,7 @@ use axum::{
     routing::{get, post},
 };
 use builder_core::config::{CompletionOptions, Config, Profile};
+use builder_core::domain::session::SessionRepository;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::time::Duration;

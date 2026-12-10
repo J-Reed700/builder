@@ -12,6 +12,7 @@ use builder::agent::{
     Agent, AgentEvent, ApprovalMode, MacroPhase, MacroPhaseRouter, PLAN_MODE_NOTICE,
     PLAN_MODE_REFUSAL_PREFIX, RunOptions,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{
         Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig,

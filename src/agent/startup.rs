@@ -5,6 +5,7 @@
 //! [`start_profile`].
 use crate::{agent::SYSTEM, agent::instructions::InstructionLoader};
 use anyhow::Result;
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, Gate, ProfileOverrides, Resolved, Stack, load_project},
     store::Store,

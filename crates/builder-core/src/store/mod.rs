@@ -1,23 +1,17 @@
 //! Concrete SQLite repository. Connections and transaction boundaries are private
-//! to this module; domain models never issue SQL. Public methods remain on Store.
-mod checkpoints;
+//! to this module; domain models never issue SQL. [`Store`] implements the
+//! repository traits of the domain modules; opening, locks and transactions
+//! stay on the concrete type.
 mod code_index;
 mod database;
-mod execution;
 mod images;
 mod ledger;
 mod memory;
-mod messages;
 mod migrations;
-mod pages;
 mod provider;
-mod recovery;
 mod research;
 mod schedules;
 mod sessions;
-mod subagents;
-mod todos;
-mod turn_context;
 mod usage;
 
 use crate::{
@@ -27,16 +21,12 @@ use crate::{
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
-use serde::Serialize;
 use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 
 pub use crate::domain::execution::{AttemptOutcome, ToolOutcome, ToolRunState};
-pub use checkpoints::{TurnFileCheckpoint, TurnFileCheckpointInput};
+pub use crate::domain::session::{Session, TurnFileCheckpointInput};
 pub use ledger::ModelUsage;
-pub use pages::{ChatSession, HistoryEntry, HistoryPage};
-pub use recovery::RewindOutcome;
 pub use schedules::{RequestedSchedule, SchedulerGuard};
-use sessions::insert_session;
 pub use usage::UsageSample;
 
 pub const INTERRUPTED_SIDE_EFFECT_FREE: &str = "ERROR: Interrupted before this result was saved. The call has no side effects; repeat it if the result is still needed.";
@@ -48,15 +38,6 @@ pub struct Store {
     /// tool claim, or tool result, nor block another checkout's index.
     indexes: RefCell<HashMap<String, Connection>>,
     home: PathBuf,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Session {
-    pub id: String,
-    pub title: String,
-    pub profile: String,
-    pub workspace: PathBuf,
-    pub updated_at: String,
 }
 
 /// Held for the entire agent lifetime; prevents two processes driving one session.
@@ -100,12 +81,6 @@ impl Store {
         self.conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Authoritative journal remained busy before a durable write")
-    }
-
-    /// A second connection to the same journal, for work that runs beside
-    /// this one, such as a subagent's child session.
-    pub fn reopen(&self) -> Result<Self> {
-        Self::open(&self.home)
     }
 }
 

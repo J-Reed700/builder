@@ -1,6 +1,7 @@
 //! The todo list is derived from committed tool results: it is shown when
 //! recorded, reminds every later request, and follows rewind and compaction.
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
     domain::protocol::{Function, Message, Role, ToolCall},

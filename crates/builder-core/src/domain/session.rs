@@ -1,0 +1,320 @@
+//! A session and its journal: the session record and the pages that list it,
+//! the messages and tool runs of the conversation, cancellation and rewind,
+//! the file checkpoints that back `/undo`, and the child sessions of
+//! subagents. [`SessionRepository`] is the port the application reaches them
+//! through.
+use crate::domain::{
+    execution::{AttemptOutcome, ToolOutcome, ToolRunState},
+    protocol::Message,
+    todo::List,
+};
+use anyhow::Result;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Serialize)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub profile: String,
+    pub workspace: PathBuf,
+    pub updated_at: String,
+}
+
+#[derive(Serialize)]
+pub struct ChatSession {
+    #[serde(flatten)]
+    pub session: Session,
+    pub archived: bool,
+}
+
+#[derive(Serialize)]
+pub struct HistoryEntry {
+    pub seq: i64,
+    pub active: bool,
+    pub message: Message,
+    /// For each picture of `message` whose bytes are no longer stored (they
+    /// expired), by its position in `message.images`, the text that stands
+    /// for it: the same marker the model is sent. Pictures with the same
+    /// bytes under different names each keep their own. Absent when every
+    /// picture is stored.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_markers: BTreeMap<usize, String>,
+}
+
+#[derive(Serialize)]
+pub struct HistoryPage {
+    pub entries: Vec<HistoryEntry>,
+    pub next_before: Option<i64>,
+}
+
+/// Result of rewinding one or more user turns in the durable journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindOutcome {
+    /// Original user prompt from the oldest rewound turn.
+    pub prompt: String,
+    /// Number of interrupted tools closed as uncertain.
+    pub uncertain: usize,
+    /// Sequence ID of the oldest rewound user turn.
+    pub cutoff_seq: i64,
+    /// Number of user turns archived.
+    pub turns_rewound: usize,
+}
+
+/// Stored pre-turn file state for a single `(session_id, turn_id, path)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFileCheckpoint {
+    pub session_id: String,
+    pub turn_id: i64,
+    pub path: String,
+    pub existed: bool,
+    pub backup_path: Option<String>,
+    pub before_sha256: Option<String>,
+    pub after_sha256: Option<String>,
+    pub created_at: String,
+}
+
+/// Borrowed input for recording a turn-linked file checkpoint.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnFileCheckpointInput<'a> {
+    pub session_id: &'a str,
+    pub turn_id: i64,
+    pub path: &'a str,
+    pub existed: bool,
+    pub backup_path: Option<&'a str>,
+    pub before_sha256: Option<&'a str>,
+    pub after_sha256: Option<&'a str>,
+}
+
+/// Sessions and their journals. Original rows are never deleted: compaction,
+/// rewind and clearing archive them, and every write that belongs to a turn
+/// commits with it or not at all.
+pub trait SessionRepository {
+    /// Start a session in `workspace` with `system` as its first message and
+    /// return its ID.
+    fn create(
+        &mut self,
+        title: &str,
+        profile: &str,
+        workspace: &Path,
+        system: &str,
+    ) -> Result<String>;
+    /// The one session whose ID starts with `prefix`, subagent sessions
+    /// included.
+    fn resolve(&self, prefix: &str) -> Result<Session>;
+    /// User conversations, newest first. Subagent child sessions are
+    /// excluded; `resolve` still finds them by ID for export and inspection.
+    fn sessions(&self) -> Result<Vec<Session>>;
+    /// The session with the complete ID `id`.
+    fn session(&self, id: &str) -> Result<Session>;
+    /// The endpoint a session's profile pointed at when it was last saved
+    /// (`Profile::endpoint_key`), or empty when it was saved before that was kept.
+    fn session_endpoint(&self, id: &str) -> Result<String>;
+    /// Create the child session for one parent tool call. A child inherits
+    /// the parent's profile and workspace and cannot delegate further.
+    fn create_subagent(
+        &mut self,
+        parent: &str,
+        call_id: &str,
+        title: &str,
+        system: &str,
+    ) -> Result<String>;
+    /// Whether `session` is a subagent's child session.
+    fn is_subagent(&self, session: &str) -> Result<bool>;
+    /// A second connection to the same journal, for work that runs beside
+    /// this one, such as a subagent's child session.
+    fn reopen(&self) -> Result<Self>
+    where
+        Self: Sized;
+
+    /// Return up to 25 original rows, newest page first, with explicit pagination.
+    /// Compaction never hides originals; `include_archived` also includes rewound rows.
+    fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage>;
+    /// Whether the chat `id` was archived from the remote chat list.
+    fn chat_archived(&self, id: &str) -> Result<bool>;
+    /// A page of 50 chats in `workspace`, newest first, archived or not,
+    /// whose title or ID contains `search`.
+    fn chat_sessions_page(
+        &self,
+        workspace: &Path,
+        offset: u32,
+        archived: bool,
+        search: &str,
+    ) -> Result<Vec<ChatSession>>;
+    /// Chats whose workspace is `root` or any directory below it.
+    fn chat_sessions_within(
+        &self,
+        root: &Path,
+        offset: u32,
+        archived: bool,
+        search: &str,
+    ) -> Result<Vec<ChatSession>>;
+    /// Give the chat `id` a new title of 1–80 characters.
+    fn rename_chat(&self, id: &str, title: &str) -> Result<()>;
+    /// Move the chat `id` into or out of the archived list.
+    fn archive_chat(&self, id: &str, archived: bool) -> Result<()>;
+    /// The sequence number of the chat's newest active message, 0 when empty.
+    fn chat_tip(&self, id: &str) -> Result<i64>;
+    /// Whether the chat's newest active message still awaits an answer.
+    fn chat_pending(&self, id: &str) -> Result<bool>;
+
+    /// The context the model is sent: the active checkpoint followed by the
+    /// active messages after it, or every active message when there is none.
+    fn messages(&self, id: &str) -> Result<Vec<Message>>;
+    /// Every active original message, in order, whatever compaction installed.
+    fn history_messages(&self, id: &str) -> Result<Vec<Message>>;
+    /// Messages rewound or covered by a checkpoint, in order.
+    fn archived_messages(&self, id: &str) -> Result<Vec<Message>>;
+    /// Read the runtime checkpoint projection separately from original rows.
+    /// It includes a verbatim tail; callers must distinguish owned metadata slots.
+    fn checkpoint_messages(&self, id: &str) -> Result<Option<Vec<Message>>>;
+    /// Activate a complete checkpoint atomically; original rows and previous
+    /// checkpoints remain durable. Never install a summary of stale context.
+    fn checkpoint(&mut self, id: &str, expected: &[Message], context: &[Message]) -> Result<()>;
+    /// Add `message` to the journal, with the bytes of any pictures it carries.
+    fn append(&mut self, id: &str, message: &Message) -> Result<()>;
+    /// Stable transcript IDs for source-backed user memory. Rewound rows are excluded.
+    fn user_sources(&self, id: &str) -> Result<Vec<(i64, Message)>>;
+    /// The sequence number of the latest active user message, 0 when none.
+    fn latest_user_seq(&self, session: &str) -> Result<i64>;
+    /// Call IDs stay reserved even when their turn has been rewound.
+    fn used_call_ids(&self, id: &str) -> Result<HashSet<String>>;
+    /// IDs with more than one durable tool-call occurrence, including calls in
+    /// rewound turns. A resumed batch must never borrow another call's result.
+    fn reused_call_ids(&self, id: &str) -> Result<HashSet<String>>;
+    /// Map `tool_call_id -> message seq` for active tool results so deterministic
+    /// micro-compaction can emit exact `history_read(seq=..., offset=0)` pointers.
+    fn tool_result_seqs(&self, id: &str) -> Result<HashMap<String, i64>>;
+    /// The context saved with the session's latest active user message, if
+    /// any. Sequence numbers are never reused, so context saved with a turn
+    /// that was rewound belongs to no active message and is never returned.
+    /// A remote client's attached files travel this way: the model is sent
+    /// them with the turn, but the saved message is the prompt alone.
+    fn turn_context(&self, session: &str) -> Result<Option<String>>;
+    /// The agent's to-do list as the active journal last wrote it.
+    fn todos(&self, session: &str) -> Result<Option<List>>;
+
+    /// Mark a dropped model future in the audit without changing retry context.
+    fn interrupt_attempts(&self, id: &str) -> Result<()>;
+    /// Record that a model request started and return its attempt ID.
+    fn begin_attempt(&self, id: &str) -> Result<i64>;
+    /// Record how the attempt `attempt` ended.
+    fn finish_attempt(&self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()>;
+    /// Claim before executing. An existing claim is never executed automatically.
+    fn claim_tool(&self, session: &str, call: &str) -> Result<bool>;
+    /// Claim a call the executor guarantees has no side effects. If it is
+    /// interrupted, it closes as a retryable failure rather than uncertain.
+    fn claim_side_effect_free_tool(&self, session: &str, call: &str) -> Result<bool>;
+    /// Close a side-effect-free claim that never recorded a result. Returns
+    /// false, changing nothing, for any other claim state.
+    fn close_interrupted_side_effect_free_tool(
+        &mut self,
+        session: &str,
+        call: &str,
+    ) -> Result<bool>;
+    /// Whether the call has been claimed, and whether it finished.
+    fn tool_run_state(&self, session: &str, call: &str) -> Result<ToolRunState>;
+    /// The saved result of the call, if it has one.
+    fn tool_result(&self, session: &str, call: &str) -> Result<Option<String>>;
+    /// Restore a result omitted by a malformed legacy context projection.
+    /// This never claims or executes the tool. A finished run missing its
+    /// atomic result is conservatively repaired as uncertain.
+    fn restore_finished_tool_message(&mut self, session: &str, call: &str) -> Result<bool>;
+    /// Result and conversation message become durable in the same transaction.
+    fn complete_tool(&mut self, session: &str, call: &str, result: &str) -> Result<()>;
+    /// [`Self::complete_tool`] with the typed outcome of the call.
+    fn complete_tool_with_outcome(
+        &mut self,
+        session: &str,
+        call: &str,
+        result: &str,
+        outcome: ToolOutcome,
+    ) -> Result<()>;
+    /// The typed outcome of every call that recorded one, by call ID.
+    fn tool_outcomes(&self, session: &str) -> Result<HashMap<String, ToolOutcome>>;
+
+    /// Close pending calls without executing them, and optionally commit a new
+    /// instruction in the same transaction. Claimed calls remain uncertain.
+    fn interrupt_turn(&mut self, id: &str, next: Option<&str>) -> Result<usize>;
+    /// [`Self::interrupt_turn`] for a new instruction that comes with request
+    /// context (see [`Self::turn_context`]), committed with it or not at all.
+    /// `context` is meaningful only with `next`.
+    fn interrupt_turn_with_context(
+        &mut self,
+        id: &str,
+        next: Option<&str>,
+        context: Option<&str>,
+    ) -> Result<usize>;
+    /// [`Self::interrupt_turn_with_context`] with the new instruction as a
+    /// whole user message, so it can carry images.
+    fn interrupt_with(
+        &mut self,
+        id: &str,
+        next: Option<Message>,
+        context: Option<&str>,
+    ) -> Result<usize>;
+    /// Archive the last user turn, retaining the original prompt as a durable
+    /// composer draft. Workspace side effects and tool claims are never undone
+    /// by the store layer itself; use `UndoManager` to restore tracked files.
+    fn rewind(&mut self, id: &str) -> Result<(String, usize)>;
+    /// Archive the last `turns` user turns atomically in the journal and clear
+    /// their `turn_file_checkpoints`.
+    ///
+    /// - `files_restored`: when `true`, the system note informs the model that
+    ///   tracked workspace files were restored to their pre-turn state; when
+    ///   `false`, it notes that workspace changes remain on disk.
+    /// - `save_draft`: when `true`, saves the oldest rewound user prompt into
+    ///   `composer_drafts` for editing.
+    fn rewind_turns(
+        &mut self,
+        id: &str,
+        turns: usize,
+        files_restored: bool,
+        save_draft: bool,
+    ) -> Result<RewindOutcome>;
+    /// Close a pending turn without archiving anything, so an interrupted tool
+    /// keeps its durable claim and typed outcome. A no-op when the turn is
+    /// already complete.
+    fn close_pending_turn(&mut self, id: &str) -> Result<usize>;
+    /// Archive the whole conversation, keeping only the system message active.
+    /// The session, transcript, and workspace are all preserved; every
+    /// archived message stays available through `/history archived`.
+    fn clear(&mut self, id: &str) -> Result<usize>;
+    /// The prompt a rewind left for the user to edit, if any.
+    fn composer_draft(&self, id: &str) -> Result<Option<String>>;
+
+    /// Record a file mutation against `(session_id, turn_id, path)`.
+    ///
+    /// Preserves the *earliest* pre-turn state (`existed`, `backup_path`,
+    /// `before_sha256`, `created_at`) if a row already exists for that tuple,
+    /// updating only `after_sha256` to the newest post-mutation hash, so
+    /// several edits in one turn restore to the exact pre-turn content and an
+    /// edit made outside Builder can be detected on undo.
+    ///
+    /// Returns `Ok(true)` if a new earliest checkpoint was inserted, or
+    /// `Ok(false)` if an earlier checkpoint already existed for that turn/file.
+    fn record_turn_file_checkpoint(&mut self, input: &TurnFileCheckpointInput<'_>) -> Result<bool>;
+    /// Return all turn-linked file checkpoints for `session_id` at or after
+    /// `min_turn_id`, ordered chronologically (`turn_id ASC, path ASC`).
+    fn turn_file_checkpoints_from(
+        &self,
+        session_id: &str,
+        min_turn_id: i64,
+    ) -> Result<Vec<TurnFileCheckpoint>>;
+    /// Return all turn-linked file checkpoints currently recorded for `session_id`.
+    fn turn_file_checkpoints_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<TurnFileCheckpoint>>;
+    /// Return all backup paths still referenced by active turn checkpoints for
+    /// sessions targeting `workspace`, so backup pruning never evicts them.
+    fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>>;
+    /// Sequence ID of the oldest of the last `turns` active user turns: the
+    /// `min_turn_id` that `rewind_turns` would archive from.
+    fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64>;
+    /// Return active user message `seq` IDs for `session_id` in ascending order.
+    fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>>;
+}

@@ -163,6 +163,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::domain::protocol::Role;
+    use crate::domain::session::SessionRepository;
 
     /// Attach `data` and send it: the picture is stored by the append of the
     /// message that carries it, as in a session.

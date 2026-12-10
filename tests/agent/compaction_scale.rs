@@ -1,6 +1,7 @@
 //! Synthetic multi-turn size measurements and opt-in factual recall evaluation.
 use anyhow::{Result, ensure};
 use builder::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, Profile},
     domain::protocol::{Message, Role},

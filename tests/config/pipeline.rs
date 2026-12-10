@@ -2,6 +2,7 @@ use builder::{
     agent::{Agent, ApprovalMode, SYSTEM},
     research,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, PipelineSettings, Profile},
     domain::protocol::{Function, Message, Role, ToolCall},

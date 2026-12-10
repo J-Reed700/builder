@@ -8,6 +8,7 @@ use super::{
     subagent_slots, usage,
 };
 use anyhow::{Result, bail, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::protocol::{Role, ToolCall},
     store::{Store, ToolOutcome, ToolRunState, TurnFileCheckpointInput},
@@ -977,6 +978,7 @@ fn refusal(violation: &ToolGuardViolation<'_>) -> String {
 mod tests {
     use super::*;
     use crate::agent::{ApprovalMode, SYSTEM};
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         config::Profile,
         domain::protocol::{Function, Message},

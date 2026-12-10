@@ -6,6 +6,7 @@ use builder::{
     agent::{Agent, ApprovalMode, SYSTEM},
     memory::MemoryRuntime,
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Gate, PermissionsConfig, Profile},
     domain::protocol::{Function, Message, Role, ToolCall},

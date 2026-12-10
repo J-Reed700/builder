@@ -8,6 +8,7 @@ pub mod doctor;
 mod events;
 mod execution;
 pub(crate) mod usage;
+use builder_core::domain::session::SessionRepository;
 pub use execution::Approval;
 mod guard;
 mod images;

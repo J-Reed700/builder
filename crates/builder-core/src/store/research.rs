@@ -3,6 +3,7 @@ use super::Store;
 use crate::{
     domain::protocol::Message,
     domain::research::{Record, Request},
+    domain::session::SessionRepository,
 };
 use anyhow::{Result, ensure};
 use rusqlite::params;
@@ -119,9 +120,6 @@ impl Store {
     }
 }
 impl Store {
-    pub fn latest_user_seq(&self, session: &str) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'",[session],|r|r.get(0))?)
-    }
     pub fn research_candidate_attempts(&self, session: &str) -> Result<usize> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM messages a,json_each(a.body,'$.tool_calls') c JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id') WHERE a.session_id=?1 AND a.active=1 AND a.seq>?2 AND json_extract(c.value,'$.function.name')='research' AND json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')='candidate_test'",params![session,self.latest_user_seq(session)?],|r|r.get(0))?)
     }

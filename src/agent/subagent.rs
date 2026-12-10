@@ -10,6 +10,7 @@ use crate::agent::{
     worktree::{ApplyOutcome, ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
 };
 use anyhow::{Context, Result, ensure};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     domain::protocol::{Message, Role, ToolCall},
@@ -1274,6 +1275,7 @@ mod worktree_child_tests {
 #[cfg(test)]
 mod child_model_tests {
     use super::*;
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{config::ModelSettings, domain::protocol::Function};
     use std::sync::Mutex;
 

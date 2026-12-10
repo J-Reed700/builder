@@ -1,5 +1,6 @@
 //! Completion is derived from durable execution facts, never assistant prose.
 use anyhow::Result;
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::protocol::Role,
     store::{Store, ToolOutcome},

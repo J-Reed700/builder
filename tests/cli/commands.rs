@@ -5,6 +5,7 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Config, EmbeddingBackend, Profile, Secret},
     domain::protocol::{Message, Role},

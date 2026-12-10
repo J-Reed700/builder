@@ -388,6 +388,7 @@ impl Memories for StoreMemories<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         domain::memory::{Evidence, digest},
         domain::protocol::{Message, Role},

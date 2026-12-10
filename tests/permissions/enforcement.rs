@@ -6,6 +6,7 @@
 //! existence says whether the command ran.
 
 use builder::agent::{Agent, ApprovalMode, SYSTEM};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::{Gate, PermissionsConfig, Profile},
     domain::protocol::{Function, Message, Role, ToolCall},

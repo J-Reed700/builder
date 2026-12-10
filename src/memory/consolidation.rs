@@ -513,6 +513,7 @@ fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::session::SessionRepository;
     use builder_core::{
         domain::memory::{Evidence, EvidenceKind, MemoryKind, digest},
         domain::protocol::{Message, Role},

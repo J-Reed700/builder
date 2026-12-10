@@ -283,6 +283,7 @@ fn load(path: &Path) -> Result<ImageRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::session::SessionRepository;
     use builder_core::store::Store;
 
     fn png() -> Vec<u8> {

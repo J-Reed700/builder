@@ -3,6 +3,7 @@
 //! lost or oversized picture never fails the request.
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use builder::agent::{Agent, AgentEvent, ApprovalMode};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{config::Profile, domain::image::ImageRef, store::Store};
 use builder_provider::Endpoint;
 use builder_tools::Workspace;

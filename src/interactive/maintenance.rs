@@ -301,6 +301,7 @@ mod tests {
     use super::*;
     use builder::agent::{ApprovalMode, SYSTEM};
     use builder_core::domain::protocol::{Message, Role};
+    use builder_core::domain::session::SessionRepository;
 
     #[test]
     fn unavailable_filesystem_watch_is_reported_as_periodic_fallback() {

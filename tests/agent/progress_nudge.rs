@@ -1,6 +1,7 @@
 //! Repeated evidence consumes the progress budget, while new inspection
 //! results reset it. The trailing runtime message recommends a todo list.
 use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::Profile,
     domain::protocol::{Function, Message, Role, ToolCall},

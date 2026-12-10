@@ -1,3 +1,4 @@
+use builder_core::domain::session::SessionRepository;
 use builder_core::{
     domain::schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},
     store::Store,
