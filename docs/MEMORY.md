@@ -33,7 +33,25 @@ After changing settings through a separate terminal command, restart an already-
 
 `builder memory refresh SESSION_ID` runs a bounded extraction and embedding pass for an inactive saved session, using that session’s workspace and chat profile. It never invents replacement evidence for source that has changed.
 
-Other commands include `memory list`, `memory get KEY [--revision N]`, `memory task SESSION_ID`, `memory remember KEY TEXT` for explicit global preferences, and `memory forget KEY [--user]`. Forgetting retains audit history. These notes never grant permissions or prove a task complete.
+Other commands include `memory list`, `memory get KEY [--revision N]`, `memory task SESSION_ID`, `memory remember KEY TEXT` for explicit global preferences, `memory forget KEY [--user]`, `memory pin KEY [--user]`, `memory unpin KEY [--user]`, `memory consolidate` and `memory browse`. Forgetting retains audit history. These notes never grant permissions or prove a task complete.
+
+### One set of operations, four front ends
+
+`builder memory`, the `/memory` command in a session, the memory manager and the remote `/api/memories` routes all call one operations layer (`src/memory/ops.rs`), so they follow the same rules.
+
+- `/memory` alone opens the chooser: the three settings, **Browse & manage memories** and **Consolidate project notes**. `/memory <words>` is parsed exactly like `builder memory <words>` (`/memory list --user`, `/memory forget KEY --user`, `/memory remember KEY some text`, `/memory search some words`). Commands that change settings or call a model (`enable`, `disable`, `refresh`, `index`, `task`) run only from the command line; in a session, change settings through the chooser.
+- **Scope is explicit.** A project note and an `@user` preference can share a key. `forget`, `pin`, `unpin`, `get` and `list` act on project notes unless `--user` is given, in the command line and in `/memory` alike, so a typo cannot delete a preference.
+- **Output.** On a terminal, commands print a panel. `--json` (one flag, accepted before or after any subcommand) prints the JSON instead, and output that is not a terminal is always JSON.
+- **What a note shows** comes only from what is stored: its kind (`finding` or `preference`), `pinned`, and the kind of its strongest evidence (`file`, `command` or `user`). Confidence is the stored base value decayed by the consolidation rule: evidence that still checks out does not decay, pinned and preference notes do not decay, and any other note halves every `half_life_days` since it was last confirmed. It is the same number consolidation prunes by.
+- **Consolidation** merges near-duplicate project notes and prunes stale or low-confidence ones; pins and preferences are kept. It reports `scanned`, `merged_duplicates`, `pruned_stale`, `pruned_capacity` and `preserved_pins`.
+
+### The memory manager
+
+`/memory browse` (or `builder memory browse`) opens a full-screen list of project notes and `@user` preferences. Keys: arrows or `j`/`k` move, `tab` cycles All, Project and @user, `/` filters (key, text, kind, scope, evidence), `p` pins or unpins, `a` adds an `@user` preference (key up to 100 bytes, text up to 1600 bytes), `d` forgets after `y`, `c` consolidates, `esc` or `q` leaves. Failed actions and a failed reload are shown in the footer rather than dropped. With `--plain` it is a line-oriented prompt with the same actions.
+
+### Remote control
+
+`GET /api/memories` and `POST /api/memories` expose project notes of one folder under the host root, and nothing else: no `@user` preferences, and no remember action, because a client must not plant instructions that follow the user into other workspaces. See `docs/REMOTE_CONTROL.md`.
 
 ## What happens automatically
 

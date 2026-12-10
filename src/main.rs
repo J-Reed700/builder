@@ -141,10 +141,9 @@ async fn app(cli: Cli) -> Result<()> {
         }
         _ => {}
     }
-    if let Some(Command::Memory { command, json }) = &cli.command {
+    if let Some(Command::Memory { command, .. }) = &cli.command {
         commands::memory::run(
             command,
-            *json,
             &cli,
             &mut config,
             &mut baseline,

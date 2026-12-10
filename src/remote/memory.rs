@@ -65,10 +65,10 @@ fn status(error: &MemoryError) -> StatusCode {
 }
 
 /// A folder the client named, resolved inside the host root.
-fn folder(options: &RemoteOptions, workspace: Option<&str>) -> Result<Workspace, Response> {
+fn folder(options: &RemoteOptions, workspace: Option<&str>) -> Result<Workspace, Box<Response>> {
     chat_folder(options, workspace)
         .and_then(|path| Workspace::read_only(&path))
-        .map_err(|error| problem(StatusCode::BAD_REQUEST, &format!("{error:#}")))
+        .map_err(|error| Box::new(problem(StatusCode::BAD_REQUEST, &format!("{error:#}"))))
 }
 
 /// Run `work` against the folder's notes off the async threads. It may block
@@ -79,24 +79,24 @@ async fn with_notes<T: Send + 'static>(
     work: impl FnOnce(StoreMemories<'_>, &Workspace, &RemoteOptions) -> Result<T, MemoryError>
     + Send
     + 'static,
-) -> Result<T, Response> {
+) -> Result<T, Box<Response>> {
     let workspace = folder(&shared.options, workspace.as_deref())?;
-    let worked = tokio::task::spawn_blocking(move || -> Result<T, Response> {
+    let worked = tokio::task::spawn_blocking(move || -> Result<T, Box<Response>> {
         let mut store = Store::open(&shared.options.home)
-            .map_err(|error| problem(StatusCode::CONFLICT, &format!("{error:#}")))?;
+            .map_err(|error| Box::new(problem(StatusCode::CONFLICT, &format!("{error:#}"))))?;
         work(
             StoreMemories::new(&mut store, &workspace),
             &workspace,
             &shared.options,
         )
-        .map_err(|error| problem(status(&error), &error.to_string()))
+        .map_err(|error| Box::new(problem(status(&error), &error.to_string())))
     })
     .await;
     worked.unwrap_or_else(|_| {
-        Err(problem(
+        Err(Box::new(problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Memory worker failed",
-        ))
+        )))
     })
 }
 
@@ -128,7 +128,7 @@ async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>)
     match listed {
         Ok(entries) => Json(json!({"memories": entries.iter().map(describe).collect::<Vec<_>>()}))
             .into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
@@ -182,7 +182,7 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
     .await;
     match done {
         Ok(value) => Json(value).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
