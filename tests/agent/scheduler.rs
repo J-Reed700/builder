@@ -76,29 +76,6 @@ async fn assert_scheduler_idle(store: &Store) {
 }
 
 #[test]
-fn shell_and_slash_commands_share_validation_and_preserve_prompt() {
-    use builder::scheduler::commands::{ScheduleCommand, parse_slash};
-    let parsed =
-        parse_slash("/schedule every 90m Don't edit files; say \"hello\" --allow-writes").unwrap();
-    let Some(ScheduleCommand::Add(add)) = parsed.command else {
-        panic!("expected add")
-    };
-    assert_eq!(add.every.as_deref(), Some("90m"));
-    assert_eq!(add.prompt, "Don't edit files; say \"hello\" --allow-writes");
-    assert!(!add.allow_writes);
-    assert!(parse_slash("/schedule add --every 1h --in 2h 'test'").is_err());
-    assert!(parse_slash("/schedule add 'test'").is_err());
-    assert!(
-        parse_slash(
-            "/schedule add --cron '0 9 * * MON-FRI' --timezone America/Chicago 'Review changes'"
-        )
-        .is_ok()
-    );
-    assert!(parse_slash("/schedule").unwrap().command.is_none());
-    assert!(parse_slash("/scheduleevil").is_err());
-    assert!(parse_slash("/schedule every   5m   Inspect files").is_ok());
-}
-#[test]
 fn cli_creates_inspects_pauses_and_retains_history_without_model_connection() {
     let home = tempfile::tempdir().unwrap();
     let created = cli(

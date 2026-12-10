@@ -1,6 +1,5 @@
 //! Local automation execution. The journal owns scheduling state, a process
 //! lifetime lock owns dispatch, and the ordinary agent owns tool semantics.
-pub mod commands;
 pub mod service;
 use crate::{
     agent::{Agent, ApprovalMode, pending},

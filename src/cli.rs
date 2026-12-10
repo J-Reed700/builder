@@ -72,7 +72,7 @@ impl From<Approval> for ApprovalMode {
 #[derive(Subcommand)]
 pub enum Command {
     /// Create and manage persistent local automations.
-    Schedule(builder::scheduler::commands::ScheduleArgs),
+    Schedule(crate::commands::schedules::ScheduleArgs),
     /// Run saved automations independently of any terminal conversation.
     Daemon {
         /// Execute at most one due or queued job, then exit.
