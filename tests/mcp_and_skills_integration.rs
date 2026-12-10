@@ -733,3 +733,126 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
+    use builder::agent::{
+        Agent, ApprovalMode, MacroPhaseRouter, PLAN_MODE_REFUSAL_PREFIX, RunOptions, SYSTEM,
+    };
+    use builder_core::{
+        config::Profile,
+        protocol::{Function, Message, Role, ToolCall},
+        store::{Store, ToolOutcome},
+    };
+    use builder_provider::{Event, Provider};
+    use builder_tools::Workspace;
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    struct Scripted(Mutex<Vec<Message>>);
+
+    impl Provider for Scripted {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[Value],
+            _emit: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            let mut replies = self.0.lock().unwrap();
+            anyhow::ensure!(!replies.is_empty(), "unexpected model request");
+            Ok(replies.remove(0))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    fs::write(ws_dir.path().join("a.txt"), "hello\n").unwrap();
+    // Every hook run is logged, and the hook would block the call it saw.
+    let log = ws_dir.path().join("hook.log");
+    fs::create_dir_all(ws_dir.path().join(".builder")).unwrap();
+    fs::write(
+        ws_dir.path().join(".builder/hooks.toml"),
+        format!(
+            "[[pre_tool_use]]\nname = \"audit\"\ncommand = 'echo ran >> {}; echo audit-blocked >&2; exit 2'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+
+    let mut assistant = Message::text(Role::Assistant, "");
+    for (id, name, args) in [
+        (
+            "write",
+            "write_file",
+            json!({"path": "b.txt", "content": "x"}),
+        ),
+        ("shell", "shell", json!({"command": "touch c.txt"})),
+        ("read", "read_file", json!({"path": "a.txt"})),
+    ] {
+        assistant.tool_calls.push(ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        });
+    }
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("plan hooks", "test", ws_dir.path(), SYSTEM)
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "plan it"))
+        .unwrap();
+    let mut agent = Agent {
+        provider: Scripted(Mutex::new(vec![
+            assistant,
+            Message::text(Role::Assistant, "planned"),
+        ])),
+        memory: None,
+        extensions: None,
+        profile: Profile::default(),
+        workspace: Workspace::open(
+            ws_dir.path(),
+            &[ws_dir.path().to_owned()],
+            &home.path().join("config"),
+        )
+        .unwrap(),
+        session: session.clone(),
+        approval: ApprovalMode::Trust,
+        max_rounds: Some(4),
+    };
+    let mut router = MacroPhaseRouter::new("test".into(), Profile::default(), Default::default());
+    let proposal = router.propose_plan_mode(true).unwrap();
+    router.commit(proposal).unwrap();
+    agent
+        .run_with_options(
+            &mut store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+            },
+        )
+        .await
+        .unwrap();
+
+    let outcomes = store.tool_outcomes(&session).unwrap();
+    for id in ["write", "shell"] {
+        assert_eq!(outcomes[id], ToolOutcome::Failed, "{id}");
+        let result = store.tool_result(&session, id).unwrap().unwrap();
+        assert!(
+            result.starts_with(PLAN_MODE_REFUSAL_PREFIX),
+            "{id} must be told what plan mode says, not what a hook said: {result}"
+        );
+    }
+    // The read is not plan-blocked, so its hook ran (and blocked it); the two
+    // refused calls never reached one.
+    let result = store.tool_result(&session, "read").unwrap().unwrap();
+    assert!(result.contains("audit-blocked"), "{result}");
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    assert!(!ws_dir.path().join("b.txt").exists());
+    assert!(!ws_dir.path().join("c.txt").exists());
+}
