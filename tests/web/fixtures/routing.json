@@ -37,7 +37,7 @@
   "escalate_on_stall": true,
   "targets": [
     {
-      "profile": "capped",
+      "profile": "broken",
       "models": [
         "qwen3:8b"
       ]

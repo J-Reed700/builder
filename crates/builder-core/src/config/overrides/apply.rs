@@ -163,7 +163,7 @@ impl ProfileOverrides {
             vec![canonical]
         } else {
             bail!(
-                "Cannot unset '{canonical}'; only optional settings (sampling, spend cap, key variable, routing targets) and headers.*, env_headers.* and extra_body.* keys can be unset (use reset to revert an override to config.toml)"
+                "Cannot unset '{canonical}'; only optional settings (sampling, key variable, routing targets) and headers.*, env_headers.* and extra_body.* keys can be unset (use reset to revert an override to config.toml)"
             );
         };
         Ok(affected)

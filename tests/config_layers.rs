@@ -19,8 +19,6 @@ impl Env {
             workspace: tempfile::tempdir().unwrap(),
         };
         let mut config = Config::default();
-        config.profiles.get_mut("local").unwrap().max_cost_usd = Some(9.0);
-        config.profiles.get_mut("local").unwrap().pricing = Some(Default::default());
         config.profiles.insert(
             "cloud".into(),
             Profile {
@@ -86,7 +84,6 @@ impl Env {
 const PROJECT: &str = r#"
 default_profile = "cloud"
 favorites = ["cloud/big"]
-max_cost_usd = 1.5
 [pipeline]
 subagents = false
 [aliases]
@@ -139,12 +136,10 @@ fn a_trusted_workspace_applies_its_settings_and_names_where_each_came_from() {
     let out = env.ok(&["config", "show", "--effective"]);
     assert!(out.contains("Effective profile 'cloud'"), "{out}");
     assert!(out.contains("subagents = false"), "{out}");
-    assert!(out.contains("max_cost_usd = 1.5"), "{out}");
     let source = format!("project file {}", file.canonicalize().unwrap().display());
     for key in [
         "default_profile",
         "pipeline.subagents",
-        "max_cost_usd",
         "permissions.deny_shell_prefixes",
         "aliases.big",
         "favorites",
@@ -266,7 +261,6 @@ fn writers_change_the_users_file_only_even_with_a_project_layer() {
         "subagents = false",
         "local/x",
         "cloud/big",
-        "max_cost_usd = 1.5",
     ] {
         assert!(
             !after.contains(project_only),
@@ -383,12 +377,12 @@ fn set_saves_valid_settings_atomically_and_rejects_the_rest() {
     env.ok(&[
         "config",
         "set",
-        "max_cost_usd=2.5",
+        "max_attempts=4",
         "temperature=0.3",
         "routing.small=tiny",
     ]);
     let local = &Config::load(env.home.path()).unwrap().profiles["local"];
-    assert_eq!(local.max_cost_usd, Some(2.5));
+    assert_eq!(local.max_attempts, 4);
     assert_eq!(local.completion.temperature, Some(0.3));
     assert_eq!(
         local.routing.small.as_ref().unwrap().model.as_deref(),
@@ -396,21 +390,20 @@ fn set_saves_valid_settings_atomically_and_rejects_the_rest() {
     );
 
     let before = env.config_text();
-    let err = env.fails(&["config", "set", "temperature=0.5", "max_cost_usd=-1"]);
-    assert!(err.contains("max_cost_usd"), "{err}");
+    let err = env.fails(&["config", "set", "max_attempts=5", "temperature=9"]);
+    assert!(err.contains("temperature"), "{err}");
     assert_eq!(env.config_text(), before, "one bad setting saves none");
     let err = env.fails(&["config", "set", "no_such_key=1"]);
     assert!(err.contains("no_such_key"), "{err}");
 }
 
 #[test]
-fn validate_reports_dangling_references_cost_caps_without_pricing_and_unset_variables() {
+fn validate_reports_dangling_references_and_unset_variables() {
     let env = Env::new();
     let out = env.ok(&["config", "validate"]);
     assert!(out.contains("configuration valid"), "{out}");
 
     let mut config = Config::load(env.home.path()).unwrap();
-    config.profiles.get_mut("cloud").unwrap().max_cost_usd = Some(3.0);
     config.profiles.get_mut("cloud").unwrap().api_key = None;
     config.profiles.get_mut("cloud").unwrap().api_key_env =
         Some("BUILDER_LAYERS_TEST_UNSET".into());
@@ -424,7 +417,6 @@ fn validate_reports_dangling_references_cost_caps_without_pricing_and_unset_vari
         String::from_utf8_lossy(&output.stderr),
     );
     for expected in [
-        "[error] profiles.cloud: max_cost_usd is set but model 'cloud-model' has no pricing",
         "[error] aliases.ghost: Alias 'ghost' names unknown profile 'nobody'",
         "[error] favorites: Favorite 'nobody/model' names unknown profile 'nobody'",
         "[warning] profiles.cloud: Environment variable 'BUILDER_LAYERS_TEST_UNSET' (api_key_env) is not set",
@@ -435,29 +427,28 @@ fn validate_reports_dangling_references_cost_caps_without_pricing_and_unset_vari
 }
 
 #[test]
-fn a_project_cost_cap_needs_pricing_for_the_model_it_runs() {
+fn a_cost_setting_from_an_older_build_is_refused() {
     let env = Env::new();
-    env.project_file(
-        ".builder.toml",
-        "default_profile = \"cloud\"\nmax_cost_usd = 1.0",
+    let config = env.config_text();
+    assert!(config.contains("[profiles.local]\n"), "{config}");
+    let text = config.replacen(
+        "[profiles.local]\n",
+        "[profiles.local]\nmax_cost_usd = 1.0\n",
+        1,
     );
+    std::fs::write(env.home.path().join("config.toml"), text).unwrap();
+    // The user's config is never quoted, so the message does not name the key.
+    let said = env.fails(&["config", "validate"]);
+    assert!(said.contains("Invalid config"), "{said}");
+    std::fs::write(env.home.path().join("config.toml"), config).unwrap();
+    // A key in a trusted project's file.
+    env.project_file(".builder.toml", "max_cost_usd = 1.0");
     env.trust_workspace();
-    // The cloud profile has no pricing, so the cap cannot be enforced.
-    for args in [&["run", "hello"][..], &["doctor"], &["config", "validate"]] {
-        let err_or_out = {
-            let output = env.run(args);
-            assert!(!output.status.success(), "{args:?}");
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            )
-        };
-        assert!(
-            err_or_out.contains("has no pricing"),
-            "{args:?}: {err_or_out}"
-        );
-    }
+    let said = env.fails(&["config", "show", "--effective"]);
+    assert!(
+        said.contains("max_cost_usd") && said.contains(".builder.toml"),
+        "{said}"
+    );
 }
 
 #[test]

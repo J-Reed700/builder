@@ -272,7 +272,7 @@ pub(crate) async fn run(
 }
 
 /// The profile `memory refresh` extracts with, derived as a running session
-/// derives it, so the project's `max_cost_usd` and [`Config::check_run`] apply:
+/// derives it, so [`Config::check_run`] applies:
 /// `memory.extraction_profile`, else `routing.small`, else the profile `requested`
 /// names.
 fn extraction_profile(
@@ -403,34 +403,35 @@ mod tests {
     }
 
     #[test]
-    fn refresh_extracts_under_the_project_cost_cap_like_a_session() {
-        use builder_core::config::{ModelPricing, TrustedWorkspace};
+    fn refresh_extracts_with_the_extraction_profile_else_the_small_one_else_the_chat_profile() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".builder.toml"), "max_cost_usd = 2.0").unwrap();
         let mut config = Config::default();
-        let cheap = Profile {
-            base_url: "https://cheap.example.test/v1".into(),
-            model: "cheap-model".into(),
-            pricing: Some(ModelPricing::default()),
+        let profile = |model: &str| Profile {
+            base_url: format!("https://{model}.example.test/v1"),
+            model: model.into(),
             ..Profile::default()
         };
+        config
+            .profiles
+            .insert("cheap".into(), profile("cheap-model"));
+        config.profiles.insert("tiny".into(), profile("tiny-model"));
         let default = config.default_profile.clone();
-        config.profiles.get_mut(&default).unwrap().pricing = Some(ModelPricing::default());
-        config.profiles.insert("cheap".into(), cheap);
-        config.memory.extraction_profile = Some("cheap".into());
-        config.trusted_workspaces = vec![TrustedWorkspace::Path(dir.path().to_path_buf())];
         let gate = config::Gate::read(dir.path(), &config.trusted_workspaces).unwrap();
+        let model = |config: &Config| extraction_profile(config, &gate, None).unwrap().model;
 
-        // The project's cap follows the extraction to the other profile.
-        let profile = extraction_profile(&config, &gate, None).unwrap();
-        assert_eq!(
-            (profile.model.as_str(), profile.max_cost_usd),
-            ("cheap-model", Some(2.0))
-        );
+        // Neither is set: the chat's own profile.
+        assert_eq!(model(&config), Profile::default().model);
 
-        // A target with no price cannot be held to the cap, so it is refused.
-        config.profiles.get_mut("cheap").unwrap().pricing = None;
-        let error = extraction_profile(&config, &gate, None).unwrap_err();
-        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+        // `routing.small` is the next choice...
+        config.profiles.get_mut(&default).unwrap().routing.small =
+            Some(builder_core::config::RoleTarget {
+                profile: Some("tiny".into()),
+                model: None,
+            });
+        assert_eq!(model(&config), "tiny-model");
+
+        // ...and `memory.extraction_profile` beats it.
+        config.memory.extraction_profile = Some("cheap".into());
+        assert_eq!(model(&config), "cheap-model");
     }
 }
