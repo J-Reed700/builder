@@ -244,6 +244,7 @@ impl Parts {
         let mut tool_calls: Vec<ToolCall> = std::mem::take(&mut self.calls).into_values().collect();
         normalize_tool_calls(&mut tool_calls);
         let message = Message {
+            images: vec![],
             role: Role::Assistant,
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),

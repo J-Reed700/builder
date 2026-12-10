@@ -138,6 +138,7 @@ impl Provider for RecordingProvider {
 
 fn tool_call_msg(id: &str, name: &str, args: Value) -> Message {
     Message {
+        images: vec![],
         role: Role::Assistant,
         content: None,
         reasoning: None,
@@ -483,6 +484,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         tool_call_msg("p1", "read_file", json!({"path": "notes.txt"})),
         // 2) Write + Shell are mechanically blocked!
         Message {
+            images: vec![],
             role: Role::Assistant,
             content: None,
             reasoning: None,

@@ -411,6 +411,7 @@ mod tests {
     #[test]
     fn tool_probe_requires_typed_names_nonce_and_exact_slot_coverage() {
         let message = Message {
+            images: vec![],
             role: Role::Assistant,
             content: None,
             reasoning: None,
