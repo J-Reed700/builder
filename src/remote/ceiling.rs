@@ -12,6 +12,9 @@ use std::fmt;
 
 /// A remote action that changes state beyond the session's own model use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `RestoreFiles` and `Memory` are constructed by the undo and memory routes,
+// which land in their own commits of the PR #19 port.
+#[allow(dead_code)]
 pub(crate) enum Mutation {
     /// An undo that restores or deletes workspace files from checkpoints.
     // Constructed by the undo route (core); drop the allow with it.

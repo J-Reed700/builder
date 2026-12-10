@@ -43,6 +43,8 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 struct RuntimeBlock {
     plan_notice: Option<Message>,
     guidance: Option<Message>,
+    /// Files the user attached to this turn; see `Store::turn_context`.
+    attachment_packet: Option<Message>,
     instruction_packet: Option<Message>,
     skill_catalog_packet: Option<Message>,
     code_packet: Option<Message>,
@@ -58,6 +60,7 @@ impl RuntimeBlock {
         let text: Vec<&str> = [
             &self.plan_notice,
             &self.guidance,
+            &self.attachment_packet,
             &self.instruction_packet,
             &self.skill_catalog_packet,
             &self.code_packet,
@@ -172,9 +175,15 @@ impl<P: Provider> Agent<P> {
             .as_ref()
             .and_then(|ext| ext.skill_catalog_context())
             .map(|catalog| Message::text(Role::System, catalog));
+        // Never dropped to fit the budget: the user asked the model to read
+        // these, so a request that cannot hold them fails instead.
+        let attachment_packet = store
+            .turn_context(&self.session)?
+            .map(|text| Message::text(Role::System, text));
         let mut block = RuntimeBlock {
             plan_notice,
             guidance,
+            attachment_packet,
             instruction_packet,
             skill_catalog_packet,
             code_packet,

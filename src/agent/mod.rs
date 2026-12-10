@@ -242,8 +242,21 @@ impl<P: Provider> Agent<P> {
     }
 
     pub fn submit(&self, store: &mut Store, prompt: &str) -> Result<()> {
+        self.submit_with_context(store, prompt, None)
+    }
+
+    /// [`Self::submit`] for a prompt that comes with `context` (a client's
+    /// attached files). The saved message is `prompt` alone; the model is sent
+    /// `context` with every request of this turn and with no later turn's
+    /// (see `Store::turn_context`).
+    pub fn submit_with_context(
+        &self,
+        store: &mut Store,
+        prompt: &str,
+        context: Option<&str>,
+    ) -> Result<()> {
         ensure!(!prompt.trim().is_empty(), "Prompt is empty");
-        let uncertain = store.interrupt_turn(&self.session, Some(prompt))?;
+        let uncertain = store.interrupt_turn_with_context(&self.session, Some(prompt), context)?;
         ensure!(
             uncertain == 0,
             "Your new message is saved. An interrupted tool has an uncertain outcome; inspect the workspace, then /retry to continue with your new instruction."
