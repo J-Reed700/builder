@@ -716,7 +716,11 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
         &["--plain", "--set", "max_attempts=7"],
     )
     .await;
-    repl.send_line("/set temperature=0.9 headers.X-Org=pty-header-secret")
+    // A literal header value is refused (it would be stored in plain text) and
+    // the same line applies nothing; a reference is kept.
+    repl.send_line("/set temperature=0.4 headers.X-Org=pty-header-secret")
+        .await;
+    repl.send_line("/set temperature=0.9 headers.X-Org=env:PATH")
         .await;
     repl.send_line("/set save").await;
     repl.send_line("/status").await;
@@ -724,7 +728,11 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
     assert!(status.success(), "output:\n{output}");
     assert!(!output.contains("pty-header-secret"), "output:\n{output}");
     assert!(
-        output.contains("headers.x-org=[redacted]"),
+        output.contains("not stored in session overrides"),
+        "output:\n{output}"
+    );
+    assert!(
+        output.contains("headers.x-org=<env:PATH>"),
         "output:\n{output}"
     );
 
@@ -883,7 +891,7 @@ async fn session_overrides_persist_and_flags_do_not() {
             "model=qwen4-35b-a3b-ud-q6_k_xl",
             "temperature=0.25",
             "reasoning_effort=high",
-            "headers.X-Org=secret-org",
+            "headers.X-Org=env:PATH",
         ],
     );
     let second = run_cli(
@@ -922,16 +930,16 @@ async fn session_overrides_persist_and_flags_do_not() {
     let first_request = &guard.chat_requests[0];
     assert_eq!(first_request["model"], "qwen4-35b-a3b-ud-q6_k_xl");
     assert_eq!(first_request["temperature"], 0.25);
-    for idx in [1, 2] {
+    for (idx, temperature) in [(1, 0.25), (2, 0.9)] {
         let req = &guard.chat_requests[idx];
         assert_eq!(
             req["model"], "qwen4-35b-a3b-ud-q6_k_xl",
             "turn {idx} reverted to config default: {req}"
         );
         assert_eq!(req["reasoning_effort"], "high", "turn {idx}: {req}");
-        // A reasoning request takes no sampling parameters, whichever
-        // temperature the session or a flag asks for.
-        assert!(req.get("temperature").is_none(), "turn {idx}: {req}");
+        // Chat Completions to a model that is not an OpenAI reasoning family
+        // keeps the sampling asked for, beside the effort.
+        assert_eq!(req["temperature"], temperature, "turn {idx}: {req}");
     }
     drop(guard);
     let (saved, _) = builder_core::store::Store::open(home.path())

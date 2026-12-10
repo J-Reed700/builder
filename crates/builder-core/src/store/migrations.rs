@@ -13,6 +13,15 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // WAL mode is persistent. Only migrations may change it or acquire
         // a write lock; opening a current journal is a read-only fast path.
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // `secure_delete` only clears pages freed from now on. An existing
+        // journal is rebuilt once, before the version moves, so pages freed by
+        // an older release (a legacy literal header) are cleared too, and the
+        // WAL that holds the rebuilt pages is truncated. A busy journal fails
+        // the open and the next one tries again.
+        if version > 0 {
+            conn.execute_batch("PRAGMA secure_delete=ON; VACUUM;")?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Authoritative journal is busy while applying a schema migration")?;

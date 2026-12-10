@@ -138,7 +138,8 @@ impl Store {
         write_overrides(&tx, id, overrides)?;
         touch(&tx, id)?;
         tx.commit()?;
-        Ok(())
+        // The saved overrides may have held a literal that is now gone.
+        self.scrub_wal()
     }
 
     /// The endpoint a session's profile pointed at when it was last saved
