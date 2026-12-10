@@ -280,12 +280,12 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             .as_deref()
             .map(|id| scoped_session(&store, options, id))
             .transpose()?;
-        if let Some(session) = &existing {
-            if store.chat_archived(&session.id)? {
-                return Err(ApiError::conflict(
-                    "Restore this archived chat before continuing",
-                ));
-            }
+        if let Some(session) = &existing
+            && store.chat_archived(&session.id)?
+        {
+            return Err(ApiError::conflict(
+                "Restore this archived chat before continuing",
+            ));
         }
         if let (Some(fixed), Some(selected)) = (&options.profile, &request.profile)
             && fixed != selected
@@ -1144,6 +1144,35 @@ mod tests {
             origin: "http://127.0.0.1:7432".into(),
             started_on: None,
         }
+    }
+
+    #[test]
+    fn a_usage_report_reaches_the_snapshot_without_moving_the_transcript() {
+        use builder_core::protocol::{Timings, Usage};
+        let run = Run {
+            snapshot: Mutex::new(Snapshot::default()),
+            done: AtomicBool::new(false),
+        };
+        event_update(
+            &run,
+            AgentEvent::Model(Event::Usage(Usage {
+                prompt_tokens: Some(120),
+                completion_tokens: Some(30),
+                cached_tokens: Some(100),
+                timings: Some(Timings {
+                    predicted_per_second: Some(42.5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        );
+        let state = run.snapshot.lock().unwrap();
+        let usage = serde_json::to_value(&state.usage).unwrap();
+        assert_eq!(
+            usage,
+            json!({"prompt_tokens":120,"completion_tokens":30,"cached_tokens":100,"tok_per_sec":42.5})
+        );
+        assert_eq!(state.transcript_version, 0);
     }
 
     #[test]

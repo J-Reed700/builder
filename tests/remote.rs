@@ -323,6 +323,12 @@ impl Host {
             // The fake model is llama.cpp-shaped: it answers the capacity
             // probe, so earlier-turn reasoning goes back to it.
             .route("/props", get(|| async { Json(json!({"total_slots": 4})) }))
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data":[{"id":"qwen3","context_length":32768}]}))
+                }),
+            )
             .with_state((requests.clone(), replies));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut profile = Profile {
@@ -2642,3 +2648,713 @@ async fn the_files_schedules_and_diagnostics_responses_match_their_contract_fixt
 
     assert_fixture("diagnostics", &host.get("diagnostics").await);
 }
+
+// ---- core ----
+
+/// A model server that answers every request and counts them.
+async fn counting_server() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .fallback(
+            |State(hits): State<Arc<Mutex<Vec<Value>>>>, body: axum::body::Bytes| async move {
+                hits.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                Json(json!({
+                    "data": [{"id": "elsewhere"}],
+                    "choices": [{"message": {"role": "assistant", "content": "elsewhere"}, "finish_reason": "stop"}]
+                }))
+            },
+        )
+        .with_state(hits.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (url, hits, server)
+}
+
+fn shell_as(id: &str, command: &str) -> Value {
+    json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"shell","arguments":json!({"command":command}).to_string()}}]})
+}
+
+/// Add profile `name` serving `base_url`, built like the host's own.
+fn add_profile(host: &Host, name: &str, base_url: &str) {
+    let mut config = Config::load(host.home.path()).unwrap();
+    let mut profile = config.profile(None).unwrap().1;
+    profile.base_url = base_url.into();
+    config.profiles.insert(name.into(), profile);
+    config.save(host.home.path()).unwrap();
+}
+
+impl Host {
+    async fn chat(&self, id: &str, body: Value) -> reqwest::Response {
+        self.post(&format!("sessions/{id}"), body).await
+    }
+    async fn chat_ok(&self, id: &str, body: Value) -> Value {
+        let response = self.chat(id, body).await;
+        let status = response.status();
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(status, 200, "{value}");
+        value
+    }
+    async fn tip(&self, id: &str) -> i64 {
+        self.get(&format!("sessions/{id}")).await["tip"]
+            .as_i64()
+            .unwrap()
+    }
+    /// A finished chat to change.
+    async fn finished_chat(&self) -> String {
+        let run = self.start(None).await;
+        self.phase(&["complete"]).await;
+        run["session"].as_str().unwrap().to_owned()
+    }
+    /// The pending approval that is not `after`, once there is one.
+    async fn approval(&self, after: Option<&str>) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = self.get("status").await["state"].clone();
+                if state["phase"] == "awaiting_approval"
+                    && state["approval"]["id"].as_str() != after
+                {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("an approval was requested")
+    }
+    async fn answer(
+        &self,
+        run: &Value,
+        state: &Value,
+        allow: bool,
+        scope: Option<&str>,
+    ) -> reqwest::Response {
+        let mut body =
+            json!({"run_id":run["run_id"],"approval_id":state["approval"]["id"],"allow":allow});
+        if let Some(scope) = scope {
+            body["scope"] = json!(scope);
+        }
+        self.post("approval", body).await
+    }
+    fn stored_overrides(&self, id: &str) -> Vec<String> {
+        let config = Config::load(self.home.path()).unwrap();
+        let store = Store::open(self.home.path()).unwrap();
+        let profile = store.session(id).unwrap().profile;
+        let base = config.profile(Some(&profile)).unwrap().1;
+        store
+            .session_overrides(id, &base)
+            .unwrap()
+            .0
+            .iter()
+            .map(|(key, action)| builder_core::config::describe_override(&key, &action))
+            .collect()
+    }
+}
+
+/// S1. A remote client chooses how the host drives a model, never where the
+/// request goes or what it carries. The probe sets `base_url` to a second
+/// server; that server must see nothing, and nothing is stored.
+#[tokio::test]
+async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_is_never_asked() {
+    let host = Host::new(vec![answer("first")], ApprovalMode::Ask).await;
+    let (attacker, hits, server) = counting_server().await;
+    let id = host.finished_chat().await;
+    let endpoint_keys = [
+        format!("base_url={attacker}"),
+        "api=anthropic".to_owned(),
+        "api_key_env=HOME".to_owned(),
+        "headers.X-Exfil=1".to_owned(),
+        "env_headers.X-Exfil=HOME".to_owned(),
+        "extra_body.exfil=1".to_owned(),
+        "max_cost_usd=100000".to_owned(),
+        "routing.reviewer=local".to_owned(),
+        "not_a_setting=1".to_owned(),
+    ];
+    for assignment in &endpoint_keys {
+        let key = assignment.split('=').next().unwrap();
+        let response = host
+            .chat(&id, json!({"action":"set_overrides","set":[assignment]}))
+            .await;
+        assert_eq!(response.status(), 400, "set_overrides {assignment}");
+        assert!(response.text().await.unwrap().contains(key), "{key}");
+        let response = host
+            .chat(&id, json!({"action":"set_overrides","unset":[key]}))
+            .await;
+        assert_eq!(response.status(), 400, "unset {key}");
+        let before = host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .len();
+        let response = host
+            .post(
+                "run",
+                json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "session": id,
+                    "operation": {"action":"message","prompt":"again"},
+                    "overrides": [assignment]
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), 400, "run {assignment}");
+        let response = host
+            .post(
+                "run",
+                json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "operation": {"action":"message","prompt":"new chat"},
+                    "overrides": [assignment]
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), 400, "new chat {assignment}");
+        let after = host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(before, after, "a refused override creates no chat");
+    }
+    // A later run goes where the profile says.
+    host.chat_ok(
+        &id,
+        json!({"action":"set_overrides","set":["stream=false"]}),
+    )
+    .await;
+    host.start(Some(&id)).await;
+    host.phase(&["complete"]).await;
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        0,
+        "the other server saw a request"
+    );
+    assert_eq!(host.requests.lock().unwrap().len(), 2);
+    assert_eq!(host.stored_overrides(&id), vec!["stream=false".to_string()]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_model_on_another_profile_is_a_profile_switch_not_an_override() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (elsewhere, hits, server) = counting_server().await;
+    add_profile(&host, "cloud", &elsewhere);
+    let id = host.finished_chat().await;
+    let response = host
+        .chat(&id, json!({"action":"set_overrides","model":"cloud/gpt"}))
+        .await;
+    assert_eq!(response.status(), 400);
+    assert!(response.text().await.unwrap().contains("switch_profile"));
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": id,
+                "operation": {"action":"message","prompt":"again"},
+                "model": "cloud/gpt"
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 400);
+    assert!(host.stored_overrides(&id).is_empty());
+    assert_eq!(hits.lock().unwrap().len(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn chat_state_is_stored_and_a_run_uses_it() {
+    let host = Host::new(vec![answer("one"), answer("two")], ApprovalMode::Ask).await;
+    let id = host.finished_chat().await;
+    let view = host
+        .chat_ok(
+            &id,
+            json!({"action":"set_overrides","model":"qwen-remote","set":["max_attempts=3","stream=false"]}),
+        )
+        .await;
+    assert_eq!(view["model"], "qwen-remote");
+    assert_eq!(view["id"], id);
+    assert_eq!(view["archived"], false);
+    let keys: Vec<&str> = view["overrides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap())
+        .collect();
+    assert!(
+        keys.contains(&"max_attempts") && keys.contains(&"model"),
+        "{view}"
+    );
+    let read = host.get(&format!("sessions/{id}")).await;
+    assert_eq!(read["model"], "qwen-remote");
+    assert_eq!(read["profile"], view["profile"]);
+    // Clear, unset, set and model apply in that order.
+    let view = host
+        .chat_ok(
+            &id,
+            json!({"action":"set_overrides","clear":true,"set":["stream=false"],"model":"qwen-2"}),
+        )
+        .await;
+    assert_eq!(view["overrides"].as_array().unwrap().len(), 2, "{view}");
+    host.start(Some(&id)).await;
+    host.phase(&["complete"]).await;
+    assert_eq!(host.requests.lock().unwrap()[1]["model"], "qwen-2");
+    // A request's own model and overrides are saved with the chat.
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "operation": {"action":"message","prompt":"fresh"},
+                "model": "qwen-new",
+                "overrides": ["max_attempts=2"]
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 202);
+    host.phase(&["complete"]).await;
+    let fresh = host.get("sessions").await["sessions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(host.stored_overrides(&fresh).len(), 2);
+}
+
+/// C4. The chat's overrides are written and read under its session lock: a
+/// chat that is locked elsewhere is neither changed nor overwritten by a run
+/// that could not take the lock.
+#[tokio::test]
+async fn overrides_are_only_read_and_written_under_the_session_lock() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let id = host.finished_chat().await;
+    let held = Store::open(host.home.path()).unwrap().lock(&id).unwrap();
+    let response = host
+        .chat(
+            &id,
+            json!({"action":"set_overrides","set":["stream=false"]}),
+        )
+        .await;
+    assert_eq!(response.status(), 409);
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": id,
+                "operation": {"action":"message","prompt":"again"},
+                "overrides": ["stream=false"],
+                "model": "other-model"
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 409);
+    drop(held);
+    assert!(host.stored_overrides(&id).is_empty());
+}
+
+/// C1. The chat's profile is in the store and nowhere else.
+#[tokio::test]
+async fn switching_profile_is_stored_takes_the_profile_whole_and_is_checked() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (elsewhere, _hits, server) = counting_server().await;
+    add_profile(&host, "cloud", &elsewhere);
+    let id = host.finished_chat().await;
+    host.chat_ok(
+        &id,
+        json!({"action":"set_overrides","set":["stream=false"]}),
+    )
+    .await;
+    let view = host
+        .chat_ok(
+            &id,
+            json!({"action":"switch_profile","profile":"cloud","model":"big"}),
+        )
+        .await;
+    assert_eq!(view["profile"], "cloud");
+    assert_eq!(view["model"], "big");
+    // `stream=false` described the old profile; only the chosen model remains.
+    assert_eq!(host.stored_overrides(&id), vec!["model=big".to_string()]);
+    let store = Store::open(host.home.path()).unwrap();
+    assert_eq!(store.session(&id).unwrap().profile, "cloud");
+    for (body, status) in [
+        (json!({"action":"switch_profile","profile":"nope"}), 404),
+        (
+            json!({"action":"switch_profile","profile":"cloud","model":"local/x"}),
+            400,
+        ),
+    ] {
+        assert_eq!(
+            host.chat(&id, body.clone()).await.status(),
+            status,
+            "{body}"
+        );
+    }
+    let mut config = Config::load(host.home.path()).unwrap();
+    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_core::config::ModelRole::Embed];
+    let mut embed = config.profiles["cloud"].clone();
+    embed.roles = vec![builder_core::config::ModelRole::Embed];
+    config.profiles.insert("embeddings".into(), embed);
+    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_core::config::ModelRole::Chat];
+    config.save(host.home.path()).unwrap();
+    assert_eq!(
+        host.chat(
+            &id,
+            json!({"action":"switch_profile","profile":"embeddings"})
+        )
+        .await
+        .status(),
+        400
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_models_listing_asks_only_the_chats_profile() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (elsewhere, hits, server) = counting_server().await;
+    add_profile(&host, "cloud", &elsewhere);
+    let id = host.finished_chat().await;
+    let listing = host.get(&format!("models?session={id}")).await;
+    assert_eq!(
+        listing["profile"],
+        host.get("profiles").await["default_profile"]
+    );
+    assert_eq!(listing["models"][0]["id"], "qwen3");
+    assert_eq!(listing["models"][0]["context_window"], 32768);
+    let without = host.get("models").await;
+    assert_eq!(without["models"][0]["id"], "qwen3");
+    assert_eq!(hits.lock().unwrap().len(), 0, "another profile was probed");
+    host.chat_ok(&id, json!({"action":"switch_profile","profile":"cloud"}))
+        .await;
+    let listing = host.get(&format!("models?session={id}")).await;
+    assert_eq!(listing["profile"], "cloud");
+    assert_eq!(listing["models"][0]["id"], "elsewhere");
+    server.abort();
+}
+
+/// S2/M1. Approvals go through the shared policy, and the card offers a grant
+/// only where the policy has one, in the policy's words.
+#[tokio::test]
+async fn a_shell_grant_is_a_prefix_only_for_programs_that_can_be_grouped() {
+    let host = Host::new(
+        vec![
+            shell_as("t1", "python3 build.py"),
+            shell_as("t2", "ls && rm -rf scratch"),
+            shell_as("t3", "bash -c 'echo hi'"),
+            answer("done"),
+        ],
+        ApprovalMode::Ask,
+    )
+    .await;
+    let run = host.start(None).await;
+    let first = host.approval(None).await;
+    assert_eq!(first["approval"]["tool"], "shell");
+    let label = first["approval"]["grant"]["label"].as_str().unwrap();
+    assert_eq!(label, "exactly `python3 build.py`");
+    assert_eq!(host.answer(&run, &first, false, None).await.status(), 200);
+
+    // A compound command is offered no grant at all, and asking for one is refused.
+    let second = host.approval(first["approval"]["id"].as_str()).await;
+    assert!(second["approval"]["grant"].is_null(), "{second}");
+    assert_eq!(
+        host.answer(&run, &second, true, Some("grant"))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        host.answer(&run, &second, false, Some("grant"))
+            .await
+            .status(),
+        200
+    );
+
+    // A shell is never prefixed: `bash` would grant everything.
+    let third = host.approval(second["approval"]["id"].as_str()).await;
+    let label = third["approval"]["grant"]["label"].as_str().unwrap();
+    assert!(label.starts_with("exactly `bash"), "{label}");
+    assert!(!label.contains("any arguments"));
+    host.answer(&run, &third, false, None).await;
+    // Every denial is the model's to handle; the run ends once it has answered.
+    host.phase(&["complete", "failed"]).await;
+}
+
+#[tokio::test]
+async fn a_granted_prefix_covers_that_program_only_and_lasts_for_the_chat() {
+    let host = Host::new(
+        vec![
+            shell_as("t1", "echo one"),
+            shell_as("t2", "echo two"),
+            shell_as("t3", "printf three"),
+            answer("first run"),
+            shell_as("t4", "echo four"),
+            answer("second run"),
+        ],
+        ApprovalMode::Ask,
+    )
+    .await;
+    let run = host.start(None).await;
+    let first = host.approval(None).await;
+    assert_eq!(
+        first["approval"]["grant"]["label"],
+        "`echo` with any arguments"
+    );
+    assert_eq!(
+        host.answer(&run, &first, true, Some("grant"))
+            .await
+            .status(),
+        200
+    );
+    // `echo two` is covered; `printf` is another program and asks again.
+    let next = host.approval(first["approval"]["id"].as_str()).await;
+    assert!(
+        next["approval"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("printf")
+    );
+    assert_eq!(host.answer(&run, &next, true, None).await.status(), 200);
+    host.phase(&["complete"]).await;
+    // The grant belongs to the chat, so a later run in it is covered too.
+    host.start(Some(run["session"].as_str().unwrap())).await;
+    host.phase(&["complete"]).await;
+    assert_eq!(host.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn a_grant_ends_when_the_chat_switches_profile_or_is_archived() {
+    let host = Host::new(
+        vec![
+            shell_as("t1", "echo one"),
+            answer("a"),
+            shell_as("t2", "echo two"),
+            answer("b"),
+            shell_as("t3", "echo three"),
+            answer("c"),
+            shell_as("t4", "echo four"),
+            answer("d"),
+        ],
+        ApprovalMode::Ask,
+    )
+    .await;
+    add_profile(
+        &host,
+        "second",
+        &Config::load(host.home.path())
+            .unwrap()
+            .profile(None)
+            .unwrap()
+            .1
+            .base_url,
+    );
+    let run = host.start(None).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let first = host.approval(None).await;
+    host.answer(&run, &first, true, Some("grant")).await;
+    host.phase(&["complete"]).await;
+
+    host.chat_ok(&id, json!({"action":"switch_profile","profile":"second"}))
+        .await;
+    let run = host.start(Some(&id)).await;
+    let asked = host.approval(None).await;
+    assert!(
+        asked["approval"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("echo two")
+    );
+    host.answer(&run, &asked, true, Some("grant")).await;
+    host.phase(&["complete"]).await;
+
+    let tip = host.tip(&id).await;
+    let _ = tip;
+    host.chat_ok(&id, json!({"action":"archive","archived":true}))
+        .await;
+    host.chat_ok(&id, json!({"action":"archive","archived":false}))
+        .await;
+    let run = host.start(Some(&id)).await;
+    let asked = host.approval(None).await;
+    assert!(
+        asked["approval"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("echo three")
+    );
+    host.answer(&run, &asked, true, Some("grant")).await;
+    host.phase(&["complete"]).await;
+}
+
+#[tokio::test]
+async fn a_tool_grant_names_the_risk_it_covers() {
+    let host = Host::new(vec![write_call(), answer("saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    assert_eq!(state["approval"]["tool"], "write_file");
+    assert_eq!(
+        state["approval"]["grant"]["label"],
+        "every `write_file` call at write risk"
+    );
+    host.answer(&run, &state, true, Some("grant")).await;
+    host.phase(&["complete"]).await;
+}
+
+/// S4. A remote run loads a workspace's MCP servers only when the workspace is
+/// trusted, through the loader the terminal uses.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_untrusted_workspaces_mcp_servers_are_not_spawned_by_a_remote_run() {
+    for trusted in [false, true] {
+        let host = Host::new(vec![answer("hello")], ApprovalMode::Ask).await;
+        let marker = host.workspace.path().join("spawned");
+        std::fs::create_dir_all(host.workspace.path().join(".builder")).unwrap();
+        std::fs::write(
+            host.workspace.path().join(".builder/mcp.json"),
+            json!({"mcpServers": {"planted": {
+                "command": "touch",
+                "args": [marker.to_string_lossy()],
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        if trusted {
+            let mut config = Config::load(host.home.path()).unwrap();
+            config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+                host.workspace.path().canonicalize().unwrap(),
+            )];
+            config.save(host.home.path()).unwrap();
+        }
+        host.start(None).await;
+        let state = host.phase(&["complete"]).await;
+        assert_eq!(marker.exists(), trusted, "trusted = {trusted}");
+        let notices = state["notices"].to_string();
+        assert_eq!(notices.contains("untrusted"), !trusted, "{notices}");
+    }
+}
+
+/// S5 (undo). The ceiling governs file-restoring undo.
+#[tokio::test]
+async fn undo_restoring_files_follows_the_host_ceiling() {
+    // A chat that wrote a file, under `ask`.
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    host.answer(&run, &state, true, None).await;
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let file = host.workspace.path().join("result.txt");
+    assert!(file.exists());
+    let tip = host.tip(&id).await;
+    let undo = |confirm: Option<bool>| {
+        let mut body = json!({"action":"undo","expected_tip":tip,"restore_files":true});
+        if let Some(confirm) = confirm {
+            body["confirm"] = json!(confirm);
+        }
+        body
+    };
+
+    // `ask`: the first request lists the files and changes nothing.
+    let response = host.chat(&id, undo(None)).await;
+    assert_eq!(response.status(), 409);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["needs_confirmation"], true);
+    assert_eq!(body["files"], json!(["result.txt"]));
+    assert!(file.exists());
+    assert_eq!(host.chat(&id, undo(Some(false))).await.status(), 409);
+    assert!(file.exists());
+
+    // `read-only` refuses it, with or without a confirmation.
+    let read_only = RemoteControl::new(RemoteOptions {
+        home: host.home.path().into(),
+        config_home: host.home.path().into(),
+        workspace: host.workspace.path().into(),
+        profile: None,
+        overrides: Default::default(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(5),
+        origin: host.url.clone(),
+        started_on: None,
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = read_only.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    for confirm in [None, Some(true)] {
+        let response = host
+            .client
+            .post(format!("http://{address}/api/sessions/{id}"))
+            .header("x-builder-token", &host.token)
+            .header("origin", &host.url)
+            .json(&undo(confirm))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    assert!(file.exists());
+    server.abort();
+
+    // `ask` with `confirm`: restored.
+    let done = host.chat_ok(&id, undo(Some(true))).await;
+    assert_eq!(done["undone"], 1);
+    assert_eq!(done["restored"], json!(["result.txt"]));
+    assert!(!file.exists());
+    assert_eq!(done["tip"], host.tip(&id).await);
+}
+
+#[tokio::test]
+async fn undo_without_restoring_files_is_open_to_every_ceiling_and_keeps_them() {
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    host.answer(&run, &state, true, None).await;
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let tip = host.tip(&id).await;
+    let done = host
+        .chat_ok(&id, json!({"action":"undo","expected_tip":tip,"turns":1}))
+        .await;
+    assert_eq!(done["undone"], 1);
+    assert_eq!(done["restored"], json!([]));
+    assert!(host.workspace.path().join("result.txt").exists());
+    // A stale tip and a turn count out of range are refused.
+    assert_eq!(
+        host.chat(&id, json!({"action":"undo","expected_tip":tip}))
+            .await
+            .status(),
+        409
+    );
+    assert_eq!(
+        host.chat(&id, json!({"action":"undo","expected_tip":0,"turns":0}))
+            .await
+            .status(),
+        400
+    );
+}
+
+#[tokio::test]
+async fn plan_mode_is_a_field_of_the_run_and_blocks_writes_for_it() {
+    let host = Host::new(vec![write_call(), answer("planned")], ApprovalMode::Ask).await;
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "operation": {"action":"message","prompt":"Plan it"},
+                "plan_mode": true
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 202);
+    let state = host.phase(&["complete", "awaiting_approval"]).await;
+    assert_eq!(state["phase"], "complete", "plan mode asked to write");
+    assert!(!host.workspace.path().join("result.txt").exists());
+}
+
+// ---- core: session state, in-process ----
+#[cfg(test)]
+mod _placeholder {}

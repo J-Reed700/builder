@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 #[derive(Debug)]
 pub(super) struct ApiError {
-    status: StatusCode,
-    message: String,
+    pub(super) status: StatusCode,
+    pub(super) message: String,
     /// Fields added to the `{"error": …}` body, such as the files a
     /// confirmation is asked for.
     extra: Option<Value>,
