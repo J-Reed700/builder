@@ -226,9 +226,10 @@ impl CodeIndexRepository for Store {
     fn code_index_lexical(
         &self,
         scope: &str,
-        expression: &str,
+        terms: &[String],
         limit: usize,
     ) -> Result<Vec<(CodeChunk, f64)>> {
+        let expression = match_any(terms);
         ensure!(!expression.is_empty(), "Code index query is empty");
         // Paths and extracted references repeat across passages; give source
         // text and declarations greater weight than duplicated metadata.
@@ -546,9 +547,10 @@ impl CodeIndexRepository for Store {
     fn code_history_lexical(
         &self,
         scope: &str,
-        expression: &str,
+        terms: &[String],
         limit: usize,
     ) -> Result<Vec<(CodeHistoryEntry, f64)>> {
+        let expression = match_any(terms);
         ensure!(!expression.is_empty(), "Code history query is empty");
         let index = self.index(scope)?;
         let mut statement = index.prepare(
@@ -632,6 +634,16 @@ impl CodeIndexRepository for Store {
         }
         Ok(chunks)
     }
+}
+
+/// An FTS5 query matching any of `terms`, each quoted as a phrase so its
+/// characters are never read as query syntax. Empty when there are no terms.
+fn match_any(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 #[cfg(test)]

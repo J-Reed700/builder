@@ -75,9 +75,8 @@ pub async fn search_with_trace(
         !terms.is_empty(),
         "Code search query needs an identifier or word"
     );
-    let expression = fts_expression(&terms);
     let lexical =
-        store.code_index_lexical(&scope, &expression, settings.code_index_lexical_candidates)?;
+        store.code_index_lexical(&scope, &terms, settings.code_index_lexical_candidates)?;
     let mut ranked: HashMap<String, Ranked> = HashMap::new();
     for (rank, (chunk, bm25)) in lexical.into_iter().enumerate() {
         let entry = ranked
@@ -106,11 +105,7 @@ pub async fn search_with_trace(
     let (history_hits, history_error) = match history_available {
         Some(available) => match available {
             Ok(true) => (
-                store.code_history_lexical(
-                    &scope,
-                    &expression,
-                    settings.code_index_history_results,
-                )?,
+                store.code_history_lexical(&scope, &terms, settings.code_index_history_results)?,
                 None,
             ),
             Ok(false) => (Vec::new(), None),
@@ -432,11 +427,8 @@ pub fn packet(
     if terms.is_empty() {
         return Ok(None);
     }
-    let candidates = store.code_index_lexical(
-        &index_scope,
-        &fts_expression(&terms),
-        settings.code_index_auto_candidates,
-    )?;
+    let candidates =
+        store.code_index_lexical(&index_scope, &terms, settings.code_index_auto_candidates)?;
     let mut selected = Vec::new();
     let mut paths = BTreeSet::new();
     for (chunk, _) in candidates {
@@ -529,14 +521,6 @@ const QUERY_STOP_WORDS: &[&str] = &[
     "is", "it", "make", "of", "on", "or", "should", "so", "that", "the", "this", "to", "was",
     "what", "when", "where", "which", "with", "would", "you",
 ];
-
-fn fts_expression(terms: &[String]) -> String {
-    terms
-        .iter()
-        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" OR ")
-}
 
 struct Ranked {
     chunk: CodeChunk,

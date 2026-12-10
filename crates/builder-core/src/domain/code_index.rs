@@ -125,12 +125,13 @@ pub trait CodeIndexRepository {
         writer: &Self::Writer,
         snapshot: &CodeIndexSnapshot,
     ) -> Result<bool>;
-    /// Up to `limit` chunks matching the full-text `expression`, best first,
-    /// with their scores.
+    /// Up to `limit` chunks whose text matches any of `terms`, each taken as
+    /// a whole phrase, best first, with their full-text scores (lower is
+    /// better). Refused when there are no terms.
     fn code_index_lexical(
         &self,
         scope: &str,
-        expression: &str,
+        terms: &[String],
         limit: usize,
     ) -> Result<Vec<(CodeChunk, f64)>>;
     /// Up to `limit` (at most 128) chunks with distinct content that have no
@@ -182,12 +183,13 @@ pub trait CodeIndexRepository {
     ) -> Result<bool>;
     /// Whether a commit history index was ever published for `scope`.
     fn code_history_available(&self, scope: &str) -> Result<bool>;
-    /// Up to `limit` history entries matching the full-text `expression`,
-    /// best first, with their scores.
+    /// Up to `limit` history entries matching any of `terms`, each taken as a
+    /// whole phrase, best first, with their full-text scores (lower is
+    /// better). Refused when there are no terms.
     fn code_history_lexical(
         &self,
         scope: &str,
-        expression: &str,
+        terms: &[String],
         limit: usize,
     ) -> Result<Vec<(CodeHistoryEntry, f64)>>;
     /// The first `chunks_per_path` chunks of each of up to 100 `paths`, in
