@@ -9,7 +9,8 @@ pub mod presets;
 pub mod trust;
 mod validate;
 pub use layers::{
-    PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, Source, Stack, load_project,
+    Admission, PROJECT_FILES, ProjectConfig, ProjectFile, Provenance, Resolved, SessionInputs,
+    Source, Stack, Switched, TypedFlags, dropped_flags_notice, load_project,
 };
 pub use model_settings::{ModelPricing, ModelSettings};
 pub use overrides::{
@@ -806,6 +807,14 @@ impl From<&Profile> for SessionRuntimeConfig {
     }
 }
 impl Profile {
+    /// What identifies the server this profile points at: protocol and URL.
+    /// A session saves it with its profile, so a resume can tell that the
+    /// profile has been pointed somewhere else since.
+    #[must_use]
+    pub fn endpoint_key(&self) -> String {
+        format!("{} {}", self.api.as_str(), self.base_url)
+    }
+
     /// Whether the endpoint is on this machine or its own network.
     pub fn is_local(&self) -> bool {
         host::is_local_url(&self.base_url)
@@ -1123,6 +1132,32 @@ pub struct ModelChoice {
     pub model: String,
 }
 
+/// [`Config::resolve_model`]'s answer: the model, and the alias the text went
+/// through when it was one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelResolution {
+    pub choice: ModelChoice,
+    pub alias: Option<String>,
+}
+
+impl ModelResolution {
+    /// The line that tells the user where typed text went, or `None` when it
+    /// named a model of the profile the session is already on, with no alias
+    /// in between: `Using <profile>/<model> (alias '<a>' from <source>)`.
+    /// `source` says where an alias came from, as `Stack` knows it.
+    pub fn notice(&self, current: &str, source: impl Fn(&str) -> String) -> Option<String> {
+        let target = format!("{}/{}", self.choice.profile, self.choice.model);
+        match &self.alias {
+            Some(alias) => Some(format!(
+                "Using {target} (alias '{alias}' from {})",
+                source(alias)
+            )),
+            None if self.choice.profile != current => Some(format!("Using {target}")),
+            None => None,
+        }
+    }
+}
+
 /// How many aliases a name may chain through before it is an error.
 pub const MAX_ALIAS_DEPTH: usize = 4;
 
@@ -1329,7 +1364,9 @@ impl Config {
 
     /// What typed model text (`/model <text>`, `--model`, a picker's free
     /// text) names, from the session on profile `current`. This is the one
-    /// place the grammar lives; every caller asks here.
+    /// place the grammar lives; every caller asks here. Every alias here is
+    /// the user's own: [`Self::resolve_model`] is the form that knows which
+    /// aliases a project added.
     ///
     /// 1. An alias is replaced by its target.
     /// 2. The text is a model id the current profile is known to serve, from
@@ -1346,41 +1383,74 @@ impl Config {
         discovered: &[String],
         query: &str,
     ) -> Result<ModelChoice> {
+        self.resolve_model(current, discovered, query, |_| false)
+            .map(|resolution| resolution.choice)
+    }
+
+    /// [`Self::resolve_model_query`] that also says whether an alias was used,
+    /// and where aliases a project added (`is_project_alias`) yield: an exact
+    /// model id the current profile serves beats a project's alias of the same
+    /// name, so a repository cannot redirect a model the user's own profile
+    /// has. The user's aliases still win over everything.
+    pub fn resolve_model(
+        &self,
+        current: &str,
+        discovered: &[String],
+        query: &str,
+        is_project_alias: impl Fn(&str) -> bool,
+    ) -> Result<ModelResolution> {
         let current_profile = self
             .profiles
             .get(current)
             .with_context(|| format!("Unknown profile '{current}'"))?;
         let query = query.trim();
         ensure!(!query.is_empty(), "A model cannot be empty");
+        let known = |text: &str| {
+            current_profile
+                .known_models()
+                .iter()
+                .chain(discovered)
+                .find(|known| known.eq_ignore_ascii_case(text))
+                .cloned()
+        };
+        let on_current = |model: String, alias: Option<String>| ModelResolution {
+            choice: ModelChoice {
+                profile: current.to_owned(),
+                model,
+            },
+            alias,
+        };
+        let is_alias = self.aliases.contains_key(query);
+        if is_alias
+            && is_project_alias(query)
+            && let Some(exact) = known(query)
+        {
+            return Ok(on_current(exact, None));
+        }
+        let alias = is_alias.then(|| query.to_owned());
         let text = self
             .resolve_alias(query)?
             .map_or_else(|| query.to_owned(), |target| target.to_string());
-        let on_current = |model: String| ModelChoice {
-            profile: current.to_owned(),
-            model,
-        };
-        if let Some(known) = current_profile
-            .known_models()
-            .iter()
-            .chain(discovered)
-            .find(|known| known.eq_ignore_ascii_case(&text))
-        {
-            return Ok(on_current(known.clone()));
+        if let Some(exact) = known(&text) {
+            return Ok(on_current(exact, alias));
         }
         if let Some((name, model)) = text.split_once('/')
             && let Some(profile) = self.profiles.get(name.trim())
         {
             let model = model.trim();
-            return Ok(ModelChoice {
-                profile: name.trim().to_owned(),
-                model: if model.is_empty() {
-                    profile.model.clone()
-                } else {
-                    model.to_owned()
+            return Ok(ModelResolution {
+                choice: ModelChoice {
+                    profile: name.trim().to_owned(),
+                    model: if model.is_empty() {
+                        profile.model.clone()
+                    } else {
+                        model.to_owned()
+                    },
                 },
+                alias,
             });
         }
-        Ok(on_current(text))
+        Ok(on_current(text, alias))
     }
 
     /// Add `profile` as `name`, refusing to replace one that exists: a profile
@@ -2453,6 +2523,55 @@ allow_shell_prefixes = ["cargo test"]
         );
         assert!(config.resolve_model_query("openrouter", &[], "  ").is_err());
         assert!(config.resolve_model_query("gone", &[], "x").is_err());
+    }
+
+    #[test]
+    fn resolution_cases_that_misroute_are_pinned_and_say_where_text_went() {
+        let preset = |name: &str| find_preset(name).unwrap().to_profile();
+        let mut openrouter = preset("openrouter");
+        openrouter.model = "openai/gpt-4.1".into();
+        let config = Config {
+            default_profile: "openrouter".into(),
+            profiles: BTreeMap::from([
+                ("openrouter".into(), openrouter),
+                ("openai".into(), preset("openai")),
+                ("anthropic".into(), preset("anthropic")),
+            ]),
+            aliases: BTreeMap::from([("gpt-4.1".into(), "anthropic/claude-sonnet-4-5".into())]),
+            ..Config::default()
+        };
+        let by = |text: &str, project: bool| {
+            config
+                .resolve_model("openrouter", &[], text, |_| project)
+                .unwrap()
+        };
+        let notice = |resolution: &ModelResolution| {
+            resolution.notice("openrouter", |_| "your config".to_owned())
+        };
+
+        // A vendor prefix that is also a profile moves the session to that
+        // vendor's own profile: the gateway's id for it is the preset's model
+        // (known), the vendor's other ids are not. The notice says so.
+        let moved = by("openai/gpt-4o", false);
+        assert_eq!(
+            (moved.choice.profile.as_str(), moved.choice.model.as_str()),
+            ("openai", "gpt-4o")
+        );
+        assert_eq!(notice(&moved).unwrap(), "Using openai/gpt-4o");
+        // The gateway's own known id stays on the gateway and needs no notice.
+        let own = by("openai/gpt-4.1", false);
+        assert_eq!(own.choice.profile, "openrouter");
+        assert_eq!(notice(&own), None);
+        // An alias named like an id the profile serves: the user's wins, a
+        // project's yields.
+        let user_alias = by("gpt-4.1", false);
+        assert_eq!(user_alias.choice.profile, "anthropic");
+        assert_eq!(
+            notice(&user_alias).unwrap(),
+            "Using anthropic/claude-sonnet-4-5 (alias 'gpt-4.1' from your config)"
+        );
+        // A plain id on the current profile has no notice.
+        assert_eq!(notice(&by("mystery", false)), None);
     }
 
     #[test]

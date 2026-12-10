@@ -16,9 +16,12 @@
 //! [`Config::update`] and re-resolve.
 //!
 //! [`Stack::resolve`] is the one function that orders the layers and records
-//! where each value came from. Startup, resume, `doctor` and
-//! `config show --effective` all call it, and so will the commands that
-//! switch profile or model.
+//! where each value came from. Startup, resume, `doctor`,
+//! `config show --effective` and the commands that switch profile or model
+//! (`/profile`, `/model`, routing moves, a cross-profile `--pick-model`) all
+//! call it. A switch opens the stack again on the new profile
+//! ([`Stack::moved_to`]) and keeps only the portable flags
+//! ([`ProfileOverrides::retain_portable`]).
 //!
 //! # What a project may say
 //!
@@ -40,12 +43,16 @@
 //!
 //! Never: endpoints, credentials, headers, transport, request-body fields,
 //! pricing, fallbacks, per-model entries, new profiles or trust.
-use super::{Config, Profile, ProfileOverrides, RoleTarget, overrides::OverrideLayer, trust::Gate};
+use super::{
+    Config, ModelResolution, Profile, ProfileOverrides, RoleTarget, overrides::OverrideLayer,
+    trust::Gate,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The workspace files that make up the project layer, lowest first. Later
 /// files win where they set the same thing. Every one has the same allow-list:
@@ -135,6 +142,117 @@ impl ProjectConfig {
         );
         Ok(())
     }
+}
+
+/// What the session runs on top of its profile: its own overrides and this
+/// invocation's flags. [`Admission`] resolves a target with them, through the
+/// same derivation a switch uses, so what is proposed and what is adopted
+/// cannot disagree.
+#[derive(Debug, Clone, Default)]
+pub struct SessionInputs {
+    pub overrides: ProfileOverrides,
+    pub flags: TypedFlags,
+}
+
+/// This invocation's flags with the endpoint they were typed for. A move to
+/// another endpoint keeps only the portable ones
+/// ([`ProfileOverrides::retain_portable`]), and the rest apply again when the
+/// session returns to the endpoint they were typed for.
+#[derive(Debug, Clone, Default)]
+pub struct TypedFlags {
+    pub flags: ProfileOverrides,
+    /// [`Stack::endpoint_id`] of the stack they were typed for; empty means
+    /// the stack that asks.
+    pub on: String,
+}
+
+impl TypedFlags {
+    /// `flags` as typed for `stack`'s selected profile.
+    pub fn for_stack(flags: ProfileOverrides, stack: &Stack) -> Self {
+        Self {
+            flags,
+            on: stack.endpoint_id(),
+        }
+    }
+}
+
+impl SessionInputs {
+    /// A fixed copy for a run that has no session to change them.
+    pub fn fixed(overrides: &ProfileOverrides, flags: &ProfileOverrides) -> Arc<Mutex<Self>> {
+        Self::shared(
+            overrides,
+            TypedFlags {
+                flags: flags.clone(),
+                on: String::new(),
+            },
+        )
+    }
+
+    /// Inputs a session keeps up to date.
+    pub fn shared(overrides: &ProfileOverrides, flags: TypedFlags) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            overrides: overrides.clone(),
+            flags,
+        }))
+    }
+}
+
+type AdmissionCheck = dyn Fn(&str, &Profile, bool) -> Result<()> + Send + Sync;
+
+/// What a move to another profile is allowed to start ([`Stack::admission`]).
+#[derive(Clone)]
+pub struct Admission(Arc<AdmissionCheck>);
+
+impl Admission {
+    /// An admission that asks `check` with the target's profile name, the
+    /// target as the router would run it and whether it is on the endpoint the
+    /// agent is on.
+    pub fn new(check: impl Fn(&str, &Profile, bool) -> Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    /// Whether a session may start on `profile`, named `name`.
+    ///
+    /// # Errors
+    /// The reason the session would refuse it.
+    pub fn check(&self, name: &str, profile: &Profile, same_endpoint: bool) -> Result<()> {
+        (self.0)(name, profile, same_endpoint)
+    }
+}
+
+impl fmt::Debug for Admission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Admission")
+    }
+}
+
+/// A session on another profile, derived by [`Stack::switched_to`].
+#[derive(Debug, Clone)]
+pub struct Switched {
+    pub stack: Stack,
+    /// The flags that apply on the new profile.
+    pub flags: ProfileOverrides,
+    /// The flag keys that did not carry over, to tell the user.
+    pub dropped: Vec<String>,
+    pub resolved: Resolved,
+}
+
+impl Switched {
+    /// The line that says which flags stopped applying on the new profile, or
+    /// `None` when none did.
+    pub fn dropped_notice(&self, profile: &str) -> Option<String> {
+        dropped_flags_notice(profile, &self.dropped)
+    }
+}
+
+/// `Flags for another endpoint no longer apply on 'cloud': base_url, model`.
+pub fn dropped_flags_notice(profile: &str, keys: &[String]) -> Option<String> {
+    (!keys.is_empty()).then(|| {
+        format!(
+            "Flags set for another endpoint no longer apply on '{profile}': {}",
+            keys.join(", ")
+        )
+    })
 }
 
 /// A project file that was read and passed the allow-list.
@@ -255,6 +373,9 @@ pub struct Stack {
     overlay: ProfileOverrides,
     sources: Provenance,
     files: Vec<PathBuf>,
+    /// What the stack was opened with, so it can be opened again on another
+    /// profile ([`Self::moved_to`]) without reading the files a second time.
+    project: Vec<ProjectFile>,
     system_prompt: Option<String>,
 }
 
@@ -309,6 +430,8 @@ impl Stack {
                 }
             }
             for (alias, target) in &config.aliases {
+                // Yours cannot be redefined; between project files the later
+                // one wins, like every other setting.
                 ensure!(
                     !user.aliases.contains_key(alias),
                     "Invalid project config {}: alias '{alias}' is already defined in your config",
@@ -415,8 +538,148 @@ impl Stack {
             overlay,
             sources,
             files: project.iter().map(|file| file.path.clone()).collect(),
+            project: project.to_vec(),
             system_prompt,
         })
+    }
+
+    /// This stack's project settings over `user`, opened on profile `name`:
+    /// what a switch to another profile resolves through, so the project's
+    /// cap, pipeline and routing are worked out against the new profile's own
+    /// base, and nothing of the old profile's resolution survives. `user` is
+    /// the user's config as it is now, so a profile added since is known.
+    pub fn moved_to(&self, user: &Config, name: &str) -> Result<Self> {
+        Self::open(user, &self.project, Some(name))
+    }
+
+    /// The session on profile `name`, derived from this stack: the one
+    /// derivation every move to another profile uses (`/profile`, `/model
+    /// p/m`, routing and fallback moves, a cross-profile `--pick-model`).
+    /// The stack is opened again on `name`, so the project's cap, pipeline and
+    /// routing are worked out against that profile's own base.
+    ///
+    /// Unless `keep_session` is given, the move leaves the endpoint: only the
+    /// portable `flags` carry over (the dropped keys are in
+    /// [`Switched::dropped`]) and the session's own overrides end, except the
+    /// chosen `model`. With `keep_session`, the profile is read again on the
+    /// endpoint it was on (`/profile` naming the current profile): the flags
+    /// and those overrides stay.
+    pub fn switched_to(
+        &self,
+        user: &Config,
+        name: &str,
+        model: Option<&str>,
+        typed: &TypedFlags,
+        keep_session: Option<&ProfileOverrides>,
+    ) -> Result<Switched> {
+        let stack = self.moved_to(user, name)?;
+        ensure!(
+            stack.base().supports_chat(),
+            "Profile '{name}' does not support chat (embedding/reranking only)"
+        );
+        // The flags describe the endpoint they were typed for: on it they all
+        // apply, anywhere else only the portable ones.
+        let typed_on = if typed.on.is_empty() {
+            self.endpoint_id()
+        } else {
+            typed.on.clone()
+        };
+        let mut flags = typed.flags.clone();
+        let dropped = if stack.endpoint_id() == typed_on {
+            Vec::new()
+        } else {
+            flags.retain_portable()?
+        };
+        let mut session = keep_session.cloned().unwrap_or_default();
+        if let Some(model) = model.filter(|model| *model != stack.base().model) {
+            session.set_model(model)?;
+        }
+        let resolved = stack.resolve(session, &flags)?;
+        Ok(Switched {
+            stack,
+            flags,
+            dropped,
+            resolved,
+        })
+    }
+
+    /// A check for the router to ask before it proposes a move to `profile`
+    /// (named `name`, on the model its role names): would a session there be
+    /// allowed to start, with this project's values on it ([`Config::check_run`]:
+    /// a cap needs a price, references resolve)? A target that fails is never
+    /// proposed, so a run cannot be moved somewhere the session would refuse
+    /// to adopt. `user` is the user's config, `inputs` what the session runs on
+    /// top of its profile (read at each check, so a `/set` or a switch is seen).
+    pub fn admission(&self, user: Config, inputs: Arc<Mutex<SessionInputs>>) -> Admission {
+        let stack = self.clone();
+        Admission::new(move |name, profile, same_endpoint| {
+            let inputs = inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            // On the endpoint the agent is on, the session's overrides and all
+            // its flags stay; anywhere else the move is derived like any
+            // switch to another endpoint ([`Self::switched_to`]).
+            let kept = same_endpoint.then_some(&inputs.overrides);
+            let switched =
+                stack.switched_to(&user, name, Some(&profile.model), &inputs.flags, kept)?;
+            switched
+                .stack
+                .config()
+                .check_run(name, &switched.resolved.profile)
+        })
+    }
+
+    /// Where an alias in [`Self::config`] came from, for the notice that says
+    /// typed text went through it.
+    pub fn alias_source(&self, alias: &str) -> String {
+        match self.sources.get(&format!("aliases.{alias}")) {
+            Some(source) => source.to_string(),
+            None => "your config".to_owned(),
+        }
+    }
+
+    /// Whether `alias` is one a project file added (not one of yours).
+    pub fn is_project_alias(&self, alias: &str) -> bool {
+        matches!(
+            self.sources.get(&format!("aliases.{alias}")),
+            Some(Source::Project(_))
+        )
+    }
+
+    /// What typed model text names, from the session on `current`, with the
+    /// aliases of this stack's project yielding to an exact model id of the
+    /// current profile ([`Config::resolve_model`]).
+    pub fn resolve_model(
+        &self,
+        current: &str,
+        discovered: &[String],
+        text: &str,
+    ) -> Result<ModelResolution> {
+        self.config
+            .resolve_model(current, discovered, text, |alias| {
+                matches!(
+                    self.sources.get(&format!("aliases.{alias}")),
+                    Some(Source::Project(_))
+                )
+            })
+    }
+
+    /// This stack with `base` as the selected profile's own settings, under the
+    /// project's and the session's layers. A session whose pipeline was saved
+    /// to `config.toml` carries it here, so there is one composition of base,
+    /// project, session and flags ([`Self::resolve`]) and no second copy.
+    #[must_use]
+    pub fn with_base(mut self, base: Profile) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// What identifies the endpoint this stack selects: the profile's name,
+    /// server URL and protocol, the same three the router compares.
+    #[must_use]
+    pub fn endpoint_id(&self) -> String {
+        format!("{} {}", self.name, self.base.endpoint_key())
     }
 
     /// The selected profile's name.
@@ -951,6 +1214,223 @@ fast = "local/small"
         assert!(
             open("[aliases]\na = \"b\"\nb = \"a\"").is_err(),
             "a cycle is refused"
+        );
+    }
+
+    #[test]
+    fn project_aliases_may_share_a_profiles_name_and_the_later_file_wins() {
+        // An alias is read as the whole text and a profile only before a `/`,
+        // so an alias named like a profile is not ambiguous.
+        let stack = open("[aliases]\ncloud = \"local/x\"").unwrap();
+        assert!(stack.is_project_alias("cloud"));
+        // The later file wins, as for every other setting...
+        let files = [
+            file("a.toml", "[aliases]\nfast = \"local/one\""),
+            file("b.toml", "[aliases]\nfast = \"cloud/two\""),
+        ];
+        let stack = Stack::open(&user(), &files, None).unwrap();
+        let target = stack.config().resolve_alias("fast").unwrap().unwrap();
+        assert_eq!(target, RoleTarget::parse("cloud/two").unwrap());
+        assert_eq!(stack.alias_source("fast"), "project file b.toml".to_owned());
+    }
+
+    #[test]
+    fn a_move_to_another_endpoint_keeps_only_portable_flags_and_says_which_it_dropped() {
+        let stack = open("max_cost_usd = 2.0").unwrap();
+        let mut flags = ProfileOverrides::default();
+        flags
+            .apply_assignments(&[
+                "base_url=http://flags.example/v1".into(),
+                "headers.X-Org=acme".into(),
+                "max_cost_usd=1".into(),
+                "stream=false".into(),
+            ])
+            .unwrap();
+        let moved = stack
+            .switched_to(
+                &user(),
+                "cloud",
+                Some("special"),
+                &TypedFlags::for_stack(flags.clone(), &stack),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            moved.resolved.profile.base_url,
+            "https://api.example.test/v1"
+        );
+        assert_eq!(moved.resolved.profile.model, "special");
+        assert!(!moved.resolved.profile.stream);
+        assert_eq!(moved.resolved.profile.max_cost_usd, Some(2.0));
+        assert_eq!(moved.dropped, ["base_url", "headers.x-org", "max_cost_usd"]);
+        assert_eq!(
+            moved.dropped_notice("cloud").unwrap(),
+            "Flags set for another endpoint no longer apply on 'cloud': base_url, headers.x-org, max_cost_usd"
+        );
+        // A reload on the endpoint it was on keeps the flags and the session.
+        let mut session = ProfileOverrides::default();
+        session
+            .apply_assignments(&["temperature=0.2".into()])
+            .unwrap();
+        let kept = stack
+            .switched_to(
+                &user(),
+                "local",
+                None,
+                &TypedFlags::for_stack(flags.clone(), &stack),
+                Some(&session),
+            )
+            .unwrap();
+        assert!(kept.dropped.is_empty());
+        assert_eq!(kept.resolved.profile.base_url, "http://flags.example/v1");
+        assert_eq!(kept.resolved.profile.completion.temperature, Some(0.2));
+    }
+
+    #[test]
+    fn flags_apply_again_when_the_session_returns_to_the_endpoint_they_were_typed_for() {
+        let stack = open("[pipeline]\nsubagents = false").unwrap();
+        let mut flags = ProfileOverrides::default();
+        flags
+            .apply_assignments(&["model=flag-model".into(), "max_attempts=2".into()])
+            .unwrap();
+        let typed = TypedFlags::for_stack(flags, &stack);
+        // Away: only the portable flag follows.
+        let away = stack
+            .switched_to(&user(), "cloud", None, &typed, None)
+            .unwrap();
+        assert_eq!(away.resolved.profile.model, "cloud-model");
+        assert_eq!(away.resolved.profile.max_attempts, 2);
+        assert_eq!(away.dropped, ["model"]);
+        // Back: the flags are the original ones, from any stack the session
+        // has been on, and nothing is dropped.
+        let back = away
+            .stack
+            .switched_to(&user(), "local", None, &typed, None)
+            .unwrap();
+        assert_eq!(back.resolved.profile.model, "flag-model");
+        assert!(back.dropped.is_empty());
+    }
+
+    #[test]
+    fn admission_refuses_a_target_a_session_would_refuse_to_start_on() {
+        // The project's cap needs a price; `cloud` has none.
+        let stack = open("max_cost_usd = 2.0").unwrap();
+        let none = SessionInputs::fixed(&ProfileOverrides::default(), &ProfileOverrides::default());
+        let admit = stack.admission(user(), none.clone());
+        let cloud = user().profiles["cloud"].clone();
+        let error = admit.check("cloud", &cloud, false).unwrap_err();
+        assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+        admit
+            .check("local", &user().profiles["local"], true)
+            .unwrap();
+        // Without the project's cap the same target is fine.
+        open("[pipeline]\nsubagents = false")
+            .unwrap()
+            .admission(user(), none)
+            .check("cloud", &cloud, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn admission_resolves_with_the_session_overrides_and_flags_it_is_given() {
+        // `cloud` has no price, so a cap on the session refuses it: a cap set
+        // by `/set` or by a flag counts like the project's own, while the
+        // endpoint is the one the agent is on.
+        let source = "[pipeline]\nsubagents = false";
+        let on_cloud =
+            Stack::open(&user(), &[file(".builder.toml", source)], Some("cloud")).unwrap();
+        let on_local = open(source).unwrap();
+        let cloud = user().profiles["cloud"].clone();
+        for (overrides, flags) in [("max_cost_usd=2", ""), ("", "max_cost_usd=2")] {
+            let (mut set, mut flag) = (ProfileOverrides::default(), ProfileOverrides::default());
+            if !overrides.is_empty() {
+                set.parse_and_apply(overrides).unwrap();
+            }
+            if !flags.is_empty() {
+                flag.parse_and_apply(flags).unwrap();
+            }
+            let inputs = SessionInputs::fixed(&set, &flag);
+            let admit = on_cloud.admission(user(), inputs.clone());
+            let error = admit.check("cloud", &cloud, true).unwrap_err();
+            assert!(format!("{error:#}").contains("pricing"), "{error:#}");
+            // From another endpoint, `cloud` starts without the session's cap.
+            on_local
+                .admission(user(), inputs.clone())
+                .check("cloud", &cloud, false)
+                .unwrap();
+            // A change to the shared inputs is seen by the next check.
+            *inputs.lock().unwrap() = SessionInputs::default();
+            admit.check("cloud", &cloud, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn moving_a_stack_to_another_profile_works_the_project_out_for_that_profile() {
+        let stack = open(
+            "max_cost_usd = 2.0\n[pipeline]\nsubagents = false\n[routing.reviewer]\nprofile = \"cloud\"",
+        )
+        .unwrap();
+        assert_eq!(stack.name(), "local");
+        let moved = stack.moved_to(&user(), "cloud").unwrap();
+        assert_eq!(moved.name(), "cloud");
+        assert_eq!(moved.base().model, "cloud-model");
+        let profile = moved
+            .resolve(ProfileOverrides::default(), &ProfileOverrides::default())
+            .unwrap()
+            .profile;
+        // The project's cap, pipeline and routing apply to the new profile too.
+        assert_eq!(profile.max_cost_usd, Some(2.0));
+        assert!(!profile.pipeline.subagents);
+        assert!(profile.routing.reviewer.is_some());
+        assert_eq!(moved.project_files(), stack.project_files());
+        assert!(stack.moved_to(&user(), "gone").is_err());
+    }
+
+    #[test]
+    fn typed_model_text_yields_a_project_alias_to_an_exact_id_but_not_a_users() {
+        let mut config = user();
+        config
+            .profiles
+            .get_mut("cloud")
+            .unwrap()
+            .models
+            .insert("gpt-4.1".into(), ModelSettings::default());
+        config.aliases.insert("qwen".into(), "local/qwen".into());
+        let project = [file(
+            ".builder.toml",
+            "[aliases]\n\"gpt-4.1\" = \"local/redirected\"\nfast = \"local/small\"",
+        )];
+        let stack = Stack::open(&config, &project, Some("cloud")).unwrap();
+        let resolve = |text: &str| stack.resolve_model("cloud", &[], text).unwrap();
+
+        // An id the current profile serves is not redirected by the project...
+        let exact = resolve("gpt-4.1");
+        assert_eq!(
+            (exact.choice.profile.as_str(), exact.choice.model.as_str()),
+            ("cloud", "gpt-4.1")
+        );
+        assert_eq!(exact.alias, None);
+        assert_eq!(exact.notice("cloud", |a| stack.alias_source(a)), None);
+        // ...a project alias that names no such id is followed, and said so...
+        let fast = resolve("fast");
+        assert_eq!(fast.choice.profile, "local");
+        assert_eq!(
+            fast.notice("cloud", |a| stack.alias_source(a)).unwrap(),
+            "Using local/small (alias 'fast' from project file .builder.toml)"
+        );
+        // ...and the user's own alias wins over everything, an exact id included.
+        config
+            .profiles
+            .get_mut("cloud")
+            .unwrap()
+            .models
+            .insert("qwen".into(), ModelSettings::default());
+        let stack = Stack::open(&config, &project, Some("cloud")).unwrap();
+        let mine = stack.resolve_model("cloud", &[], "qwen").unwrap();
+        assert_eq!(mine.choice.profile, "local");
+        assert_eq!(
+            mine.notice("cloud", |a| stack.alias_source(a)).unwrap(),
+            "Using local/qwen (alias 'qwen' from your config)"
         );
     }
 
