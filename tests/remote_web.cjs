@@ -12,8 +12,8 @@ async function uncertainReply(kind) {
   const get = id => { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); };
   let posts = 0, acceptedId;
   const context = vm.createContext({
-    crypto: webcrypto, AbortSignal, setInterval() {},
-    document: { getElementById: get, createElement: element, createDocumentFragment: element, querySelectorAll: () => [], addEventListener() {} },
+    crypto: webcrypto, AbortSignal, setInterval() {}, setTimeout() {}, clearTimeout() {},
+    document: { getElementById: get, createElement: element, createDocumentFragment: element, querySelector: () => ({ addEventListener() {} }), querySelectorAll: () => [], addEventListener() {} },
     async fetch(path, options) {
       if (options.method === 'POST') {
         posts++;
@@ -45,8 +45,8 @@ async function queuesMessageDuringCompaction() {
   const get = id => { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); };
   let posts = 0;
   const context = vm.createContext({
-    crypto: webcrypto, AbortSignal, setInterval() {},
-    document: { getElementById: get, createElement: element, createDocumentFragment: element, addEventListener() {}, querySelector: () => ({ scrollHeight: 0, scrollTop: 0, clientHeight: 0 }), scrollingElement: { scrollHeight: 0, scrollTop: 0, clientHeight: 0 }, querySelectorAll: () => [] },
+    crypto: webcrypto, AbortSignal, setInterval() {}, setTimeout() {}, clearTimeout() {},
+    document: { getElementById: get, createElement: element, createDocumentFragment: element, addEventListener() {}, querySelector: () => ({ scrollHeight: 0, scrollTop: 0, clientHeight: 0, addEventListener() {} }), scrollingElement: { scrollHeight: 0, scrollTop: 0, clientHeight: 0 }, querySelectorAll: () => [] },
     async fetch(path, options) {
       if (options.method === 'POST') { posts++; return { ok: true, status: 202, json: async () => ({ session: 'chat' }) }; }
       return { ok: true, json: async () => ({ states: [], sessions: [], next_offset: null, workspace: '/fixture', approval_mode: 'ask' }) };
