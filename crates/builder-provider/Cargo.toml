@@ -9,6 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 builder-core = { path = "../builder-core" }
 anyhow = "1"
 chrono = "0.4"
