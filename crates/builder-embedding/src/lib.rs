@@ -1,7 +1,10 @@
 //! Offline CPU embeddings. Only explicit installation performs network I/O.
 
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::memory::{digest, validate_vector};
+use builder_core::domain::{
+    embedding::{BoxedEmbedding, Embedder},
+    memory::{digest, validate_vector},
+};
 use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
 };
@@ -177,5 +180,15 @@ impl LocalEmbedding {
         })
         .await
         .context("Local embedding worker failed")?
+    }
+}
+
+impl Embedder for LocalEmbedding {
+    fn embed<'a>(&'a self, text: &'a str) -> BoxedEmbedding<'a, Vec<f32>> {
+        Box::pin(LocalEmbedding::embed(self, text))
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [String]) -> BoxedEmbedding<'a, Vec<Vec<f32>>> {
+        Box::pin(LocalEmbedding::embed_batch(self, texts.to_vec()))
     }
 }
