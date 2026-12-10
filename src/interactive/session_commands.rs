@@ -973,6 +973,32 @@ pub(super) fn parse_undo_args(command: &str) -> Result<usize> {
     Ok(turns)
 }
 
+/// A rewound message comes back as text, and a picture is only a reference
+/// with no path to put back: name the pictures of every message that went.
+fn name_pictures(pictures: &[String]) {
+    if !pictures.is_empty() {
+        eprintln!(
+            "  The rewound {} had {} attached ({}); {} not restored. Attach again with /image PATH or by naming the path.",
+            if pictures.len() == 1 {
+                "message"
+            } else {
+                "messages"
+            },
+            if pictures.len() == 1 {
+                "a picture"
+            } else {
+                "pictures"
+            },
+            ui::safe(&pictures.join(", ")),
+            if pictures.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+        );
+    }
+}
+
 /// Handle `/rewind [--keep-files]`: restores tracked workspace files by default
 /// (opt out with `--keep-files`) and restores the previous prompt into the composer.
 pub(super) fn handle_rewind_command(
@@ -1004,6 +1030,7 @@ pub(super) fn handle_rewind_command(
             outcome.files.format_summary()
         );
     }
+    name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
         eprintln!("  Warning: {}", ui::safe(warning));
     }
@@ -1034,6 +1061,7 @@ pub(super) fn handle_undo_command(
         "Undid {label}. {} View originals with /history archived.",
         outcome.files.format_summary()
     );
+    name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
         eprintln!("  Warning: {}", ui::safe(warning));
     }
