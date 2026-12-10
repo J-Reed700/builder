@@ -126,7 +126,7 @@ async fn app(cli: Cli) -> Result<()> {
     let mut store = Store::open(&home)?;
     builder::agent::startup::expire_images(&store, &config);
     if let Some(Command::Schedule(args)) = &cli.command {
-        return builder::scheduler::commands::handle(
+        return commands::schedules::handle(
             args,
             &mut store,
             &config,

@@ -210,8 +210,8 @@ pub(crate) async fn run(
             "/exit" | "/quit" => break,
             "/help" => println!("\n{}", ui::help(ui::panel::width())),
             command if command == "/schedule" || command.starts_with("/schedule ") => {
-                let result = builder::scheduler::commands::parse_slash(command).and_then(|args| {
-                    builder::scheduler::commands::handle(
+                let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
+                    crate::commands::schedules::handle(
                         &args,
                         store,
                         &state.config,

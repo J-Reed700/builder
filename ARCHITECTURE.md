@@ -25,7 +25,7 @@ The workspace follows an inward dependency rule: adapters and orchestration may 
 ```text
 builder (application + adapters)
 ├── main.rs                 composition root only
-├── commands/               one-shot CLI command handlers
+├── commands/               one-shot CLI command handlers; schedules.rs is the `builder schedule` and /schedule surface
 ├── cli.rs                  command-line grammar and global flags
 ├── interactive/            session loop, session commands (/profile, /plan, /escalate, /routing, /undo, /rewind, /status),
 │                           permission policy, compaction worker, maintenance, runtime overrides, driver,
@@ -41,7 +41,7 @@ builder (application + adapters)
 │                           retrieval evaluation harness (eval.rs)
 ├── research/               evidence freshness, workflow projections, operation policy
 ├── code_index/             query policy, index maintenance, filesystem watcher
-├── scheduler/              durable local daemon, slash/CLI commands, OS service templates
+├── scheduler/              durable local daemon, OS service templates
 ├── remote/                 host API, authentication, catalog, run execution
 │   └── connection/         resilient outbound gateway connection and private credential storage
 ├── presentation/           plain activity, model/gate, and session formatters shared by adapters, and the one
@@ -880,8 +880,8 @@ memory extraction and research analysis (through `usage::Metered`) all use them.
 cadence calculation. `store::schedules` owns schema 14, transaction boundaries,
 execution history, and the process-lifetime scheduler lock. `builder::scheduler`
 executes claimed work using the existing agent, provider, workspace instructions,
-and tool journal. `scheduler::commands` is the shared shell/slash adapter;
-`scheduler::service` only renders OS service definitions.
+and tool journal. `scheduler::service` only renders OS service definitions; the
+shared shell/slash adapter is the binary's `commands::schedules`, because it prints.
 
 A schedule contains a workspace, named profile, prompt, cadence, explicit access
 mode, and deadline. Calendar schedules carry an IANA timezone;

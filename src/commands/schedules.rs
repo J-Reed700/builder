@@ -1,6 +1,6 @@
 //! Shared command surface for shell and interactive clients.
-use crate::ui::{self, panel};
 use anyhow::{Context, Result, ensure};
+use builder::ui::{self, panel};
 use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::{
     config::Config,
@@ -137,7 +137,7 @@ pub fn handle(
     workspace: &Path,
     profile: Option<&str>,
 ) -> Result<()> {
-    let now = super::now();
+    let now = builder::scheduler::now();
     let command = args.command.as_ref().unwrap_or(&ScheduleCommand::List);
     let value = match command {
         ScheduleCommand::Add(add) => {
@@ -338,4 +338,33 @@ fn render(report: &Report) -> String {
         rows.push(panel::field("Note", note));
     }
     panel::render("Schedules", "Local automations", &rows, panel::width())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScheduleCommand, parse_slash};
+
+    #[test]
+    fn shell_and_slash_commands_share_validation_and_preserve_prompt() {
+        let parsed =
+            parse_slash("/schedule every 90m Don't edit files; say \"hello\" --allow-writes")
+                .unwrap();
+        let Some(ScheduleCommand::Add(add)) = parsed.command else {
+            panic!("expected add")
+        };
+        assert_eq!(add.every.as_deref(), Some("90m"));
+        assert_eq!(add.prompt, "Don't edit files; say \"hello\" --allow-writes");
+        assert!(!add.allow_writes);
+        assert!(parse_slash("/schedule add --every 1h --in 2h 'test'").is_err());
+        assert!(parse_slash("/schedule add 'test'").is_err());
+        assert!(
+            parse_slash(
+                "/schedule add --cron '0 9 * * MON-FRI' --timezone America/Chicago 'Review changes'"
+            )
+            .is_ok()
+        );
+        assert!(parse_slash("/schedule").unwrap().command.is_none());
+        assert!(parse_slash("/scheduleevil").is_err());
+        assert!(parse_slash("/schedule every   5m   Inspect files").is_ok());
+    }
 }
