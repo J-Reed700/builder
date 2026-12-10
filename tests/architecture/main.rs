@@ -76,67 +76,29 @@ impl<'ast> Visit<'ast> for Dependencies {
     }
 }
 
-fn parse(file: &Path) -> syn::File {
-    syn::parse_file(&fs::read_to_string(file).unwrap())
-        .unwrap_or_else(|error| panic!("{}: {error}", file.display()))
-}
-
 fn assert_boundaries(path: &Path, forbidden: &[&[&str]]) {
     for file in rust_files(path) {
-        assert_syntax_boundaries(&file, &parse(&file), forbidden);
-    }
-}
-
-fn assert_syntax_boundaries(file: &Path, syntax: &syn::File, forbidden: &[&[&str]]) {
-    let mut dependencies = Dependencies::default();
-    dependencies.visit_file(syntax);
-    for dependency in dependencies.0 {
-        for prefix in forbidden {
-            assert!(
-                !dependency
-                    .iter()
-                    .map(String::as_str)
-                    .take(prefix.len())
-                    .eq(prefix.iter().copied()),
-                "{} crosses an architecture boundary via {}",
-                file.display(),
-                dependency.join("::"),
-            );
+        let syntax = syn::parse_file(&fs::read_to_string(&file).unwrap())
+            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+        let mut dependencies = Dependencies::default();
+        dependencies.visit_file(&syntax);
+        for dependency in dependencies.0 {
+            for prefix in forbidden {
+                assert!(
+                    !dependency
+                        .iter()
+                        .map(String::as_str)
+                        .take(prefix.len())
+                        .eq(prefix.iter().copied()),
+                    "{} crosses an architecture boundary via {}",
+                    file.display(),
+                    dependency.join("::"),
+                );
+            }
         }
     }
 }
 
-/// Remove `#[cfg(test)]` items, in inline modules too, so a rule can cover
-/// production code alone.
-fn retain_production(items: &mut Vec<syn::Item>) {
-    let test_only = |attrs: &[syn::Attribute]| {
-        attrs.iter().any(|attr| {
-            attr.path().is_ident("cfg")
-                && attr
-                    .parse_args::<syn::Ident>()
-                    .is_ok_and(|ident| ident == "test")
-        })
-    };
-    items.retain(|item| match item {
-        syn::Item::Fn(function) => !test_only(&function.attrs),
-        syn::Item::Mod(module) => !test_only(&module.attrs),
-        syn::Item::Impl(block) => !test_only(&block.attrs),
-        syn::Item::Use(import) => !test_only(&import.attrs),
-        _ => true,
-    });
-    for item in items {
-        if let syn::Item::Mod(syn::ItemMod {
-            content: Some((_, items)),
-            ..
-        }) = item
-        {
-            retain_production(items);
-        }
-    }
-}
-
-/// Every dependency a manifest declares, target tables included, as
-/// `(kind, package)`; a renamed entry is listed under its real package.
 fn manifest_dependencies(manifest: &toml::Value) -> Vec<(String, String)> {
     let mut tables = vec![manifest.as_table().unwrap()];
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
@@ -242,29 +204,6 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
 }
 
 #[test]
-fn application_code_reaches_storage_through_repository_ports() {
-    for module in [
-        "agent",
-        "memory",
-        "code_index",
-        "research",
-        "retrieval",
-        "scheduling",
-        "session",
-    ] {
-        for file in rust_files(&root().join("crates/builder-app/src").join(module)) {
-            // Test modules may construct a real store.
-            if file.ends_with("tests.rs") {
-                continue;
-            }
-            let mut syntax = parse(&file);
-            retain_production(&mut syntax.items);
-            assert_syntax_boundaries(&file, &syntax, &[&["builder_store"]]);
-        }
-    }
-}
-
-#[test]
 fn input_adapter_does_not_depend_on_provider_http_or_storage() {
     assert_boundaries(
         &root().join("src/terminal/input"),
@@ -298,6 +237,8 @@ fn workspace_dependencies_follow_the_inward_rule() {
             }
             // The application reaches storage only through the domain's
             // repository traits; the frontends open the store and hand it in.
+            // With no normal dependency on builder-store, production code in
+            // builder-app cannot name it: the compiler holds the line.
             "builder-app" => &[
                 "builder-core",
                 "builder-config",

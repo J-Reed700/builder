@@ -146,7 +146,7 @@ The organization applies SOLID principles pragmatically:
 Avoid cross-layer convenience imports that reverse this direction. New CLI commands belong in `commands/`; interactive lifecycle work belongs in `terminal/interactive/`; provider-specific serialization stays in `builder-provider`; durable facts stay in `builder-core` and migrations in `builder-store`; and filesystem/process behavior stays in `builder-tools`.
 
 `tests/architecture/main.rs` checks the crate layers from each manifest, domain/SQL
-separation, application/storage separation (`builder-app`'s production code never names `builder-store`), runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/terminal/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
+separation, application/storage separation (`builder-app` may use `builder-store` only in its tests), runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/terminal/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
 code-index/embedding boundary. It parses Rust paths and imports, including
 grouped and renamed imports; it is a regression guard, not a proof about macro
 expansion or every possible re-export. All packages inherit their version,
