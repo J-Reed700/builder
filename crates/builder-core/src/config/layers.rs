@@ -686,8 +686,9 @@ impl Stack {
     /// stay; anywhere else the move is derived like any switch to another
     /// endpoint ([`Self::switched_to`]), so the project's cap applies and the
     /// session's own does not follow. A target a session would refuse to start
-    /// on ([`Config::check_run`]) is an error. The router's admission, the
-    /// utility target and the extraction target all go through here.
+    /// on ([`Config::check_run`]) is an error. The router's admission goes
+    /// through here; the utility and extraction targets derive the same way and
+    /// add the session's own cap.
     ///
     /// # Errors
     /// The target cannot be derived, or a session could not start on it.
@@ -699,13 +700,32 @@ impl Stack {
         same_endpoint: bool,
         inputs: &SessionInputs,
     ) -> Result<Profile> {
+        self.derive_target(user, name, model, same_endpoint, inputs, false)
+    }
+
+    /// [`Self::target_profile`], and for a call the session makes for itself
+    /// (`under_session_cap`: utility, memory extraction) the target also runs
+    /// under the lower of the cap the session set with `/set max_cost_usd` and
+    /// its own, so a session cap holds on another profile too. A cap in
+    /// `[profiles.X]` still applies only to that profile.
+    fn derive_target(
+        &self,
+        user: &Config,
+        name: &str,
+        model: &str,
+        same_endpoint: bool,
+        inputs: &SessionInputs,
+        under_session_cap: bool,
+    ) -> Result<Profile> {
         let kept = same_endpoint.then_some(&inputs.overrides);
         let switched = self.switched_to(user, name, Some(model), &inputs.flags, kept)?;
-        switched
-            .stack
-            .config()
-            .check_run(name, &switched.resolved.profile)?;
-        Ok(switched.resolved.profile)
+        let mut profile = switched.resolved.profile;
+        if under_session_cap && let Some(session) = inputs.overrides.session_max_cost_usd() {
+            profile.max_cost_usd =
+                Some(profile.max_cost_usd.map_or(session, |own| own.min(session)));
+        }
+        switched.stack.config().check_run(name, &profile)?;
+        Ok(profile)
     }
 
     /// The profile utility calls (compaction, the user-memory handoff) run on
@@ -732,14 +752,14 @@ impl Stack {
                 user.check_run(&name, &profile)?;
                 Ok(profile)
             } else {
-                self.target_profile(user, &name, &profile.model, false, inputs)
+                self.derive_target(user, &name, &profile.model, false, inputs, true)
             }
         };
         derive().map(Some).context("routing.small")
     }
 
     /// The profile `memory.extraction_profile` names, derived by
-    /// [`Self::target_profile`] like a role target, or `None` when the setting
+    /// [`Self::target_profile`] with the session's cap added, or `None` when the setting
     /// is unset.
     ///
     /// # Errors
@@ -762,7 +782,7 @@ impl Stack {
             .profiles
             .get(name)
             .with_context(|| format!("Unknown memory.extraction_profile '{name}'"))?;
-        self.target_profile(user, name, &stored.model, name == self.name, inputs)
+        self.derive_target(user, name, &stored.model, name == self.name, inputs, true)
             .map(Some)
             .context("memory.extraction_profile")
     }
@@ -1617,6 +1637,65 @@ fast = "local/small"
             (small.model.as_str(), small.max_cost_usd),
             ("tiny", Some(1.0))
         );
+    }
+
+    #[test]
+    fn a_session_cap_governs_utility_and_extraction_targets_on_another_profile() {
+        let target = |own: Option<f64>| {
+            let mut config = user();
+            config.profiles.get_mut("local").unwrap().routing.small = Some(RoleTarget {
+                profile: Some("cheap".into()),
+                model: None,
+            });
+            config.profiles.insert(
+                "cheap".into(),
+                Profile {
+                    base_url: "https://cheap.example.test/v1".into(),
+                    model: "cheap-model".into(),
+                    pricing: Some(ModelPricing::default()),
+                    max_cost_usd: own,
+                    ..Profile::default()
+                },
+            );
+            config.memory.extraction_profile = Some("cheap".into());
+            config
+        };
+        let caps = |own: Option<f64>, session: Option<&str>| {
+            let config = target(own);
+            let stack = Stack::open(&config, &[], None).unwrap();
+            let running = resolve(&stack).profile;
+            let mut inputs = SessionInputs::default();
+            if let Some(assignment) = session {
+                inputs.overrides.parse_and_apply(assignment).unwrap();
+            }
+            (
+                stack
+                    .utility_target(&config, &running, &inputs)
+                    .unwrap()
+                    .unwrap()
+                    .max_cost_usd,
+                stack
+                    .extraction_target(&config, &inputs)
+                    .unwrap()
+                    .unwrap()
+                    .max_cost_usd,
+            )
+        };
+        // A session cap lower than the target's own: the session's holds.
+        assert_eq!(
+            caps(Some(3.0), Some("max_cost_usd=1")),
+            (Some(1.0), Some(1.0))
+        );
+        // Higher than the target's own: the target's stays.
+        assert_eq!(
+            caps(Some(3.0), Some("max_cost_usd=5")),
+            (Some(3.0), Some(3.0))
+        );
+        // The target has none: the session's applies.
+        assert_eq!(caps(None, Some("max_cost_usd=1")), (Some(1.0), Some(1.0)));
+        // No session cap: the target's own, as before.
+        assert_eq!(caps(Some(3.0), None), (Some(3.0), Some(3.0)));
+        assert_eq!(caps(None, None), (None, None));
     }
 
     #[test]
