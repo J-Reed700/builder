@@ -10,7 +10,7 @@ use builder_core::{
     store::Store,
 };
 use builder_provider::{Endpoint, Provider};
-use builder_tools::{Workspace, redact};
+use builder_tools::{Workspace, security::redact};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

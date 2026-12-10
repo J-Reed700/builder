@@ -23,7 +23,7 @@
 //! Hook output is untrusted text bound for the model, so it is redacted before
 //! it leaves this module.
 
-use crate::{env, redact, text::truncate_bytes};
+use crate::{security::env, security::redact, text::truncate_bytes};
 use anyhow::{Context, Result, ensure};
 use builder_core::config::{Gated, trust::HOOKS_FILE};
 use globset::Glob;

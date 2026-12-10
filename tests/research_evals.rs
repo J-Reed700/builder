@@ -54,13 +54,13 @@ async fn grade(source: &str, hidden: &str) -> Result<bool> {
     let root = tempfile::tempdir()?;
     fixture(root.path(), source)?;
     std::fs::write(root.path().join("tests/hidden.rs"), hidden)?;
-    let output = builder_tools::research::check(
+    let output = builder_tools::code::research::check(
         &Workspace::unenforced(root.path())?,
         "cargo test --offline --quiet",
         Some(30),
     )
     .await?;
-    Ok(builder_tools::research::passed(&output))
+    Ok(builder_tools::code::research::passed(&output))
 }
 struct Ablation {
     inner: Endpoint,

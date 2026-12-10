@@ -49,7 +49,7 @@ pub async fn capture(
 
 async fn git_head(root: &Path, timeout_secs: u64) -> Result<Option<String>> {
     let mut command = tokio::process::Command::new("git");
-    crate::env::apply_scrubbed_env(&mut command);
+    crate::security::env::apply_scrubbed_env(&mut command);
     command
         .current_dir(root)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -85,7 +85,7 @@ async fn git_head(root: &Path, timeout_secs: u64) -> Result<Option<String>> {
 
 async fn git_output(root: &Path, args: &[&str], timeout_secs: u64) -> Result<String> {
     let mut command = tokio::process::Command::new("git");
-    crate::env::apply_scrubbed_env(&mut command);
+    crate::security::env::apply_scrubbed_env(&mut command);
     command
         .current_dir(root)
         .args(args)

@@ -245,7 +245,7 @@ mod tests {
             raw.push_str(&format!("middle line {i:04} padding padding padding\n"));
         }
         raw.push_str("TAIL_MARKER_LINE\n");
-        let redacted = crate::redact::redact_secrets(&raw);
+        let redacted = crate::security::redact::redact_secrets(&raw);
         let spilled = maybe_spill(dir.path(), "shell", &redacted, SPILL_THRESHOLD_BYTES, 4096)
             .unwrap()
             .expect("should spill");

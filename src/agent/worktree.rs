@@ -4,13 +4,13 @@
 //! Each [`IsolatedWorktree`] checks out a detached worktree under
 //! `<repo_root>/.builder/worktrees/<uuid>` at the repository's current `HEAD`,
 //! never creating branches or touching the parent working tree. All child `git`
-//! processes run with a scrubbed environment (`builder_tools::env::scrubbed_env`)
+//! processes run with a scrubbed environment (`builder_tools::security::env::scrubbed_env`)
 //! and `GIT_TERMINAL_PROMPT=0`. Dropping an [`IsolatedWorktree`] guarantees
 //! synchronous removal and metadata pruning so zero orphan worktrees leak on
 //! error, timeout, cancellation, or panic.
 
 use anyhow::{Context, Result};
-use builder_tools::env::scrubbed_env;
+use builder_tools::security::env::scrubbed_env;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,

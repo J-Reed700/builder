@@ -14,7 +14,7 @@ use builder_core::{
 use builder_provider::Provider;
 use builder_tools::{
     Workspace,
-    research::{self as execution, Snapshot},
+    code::research::{self as execution, Snapshot},
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -140,7 +140,7 @@ pub async fn execute_with_settings<P: Provider>(
         }
 
         Request::Semantic { .. } => {
-            builder_tools::semantic::query_with_settings(workspace, request, settings).await?
+            builder_tools::code::semantic::query_with_settings(workspace, request, settings).await?
         }
         Request::Observe { artifacts } => {
             json!({"observations":execution::observe(workspace,artifacts)?,"meaning":"Observed source versions. Excerpts may be previews; interpretation and dependency completeness remain unproven."})

@@ -28,7 +28,7 @@ pub(super) fn refresh_locked(
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
-    match builder_tools::code_index::capture(workspace, settings) {
+    match builder_tools::code::index::capture(workspace, settings) {
         Ok(snapshot) => store.code_index_replace(writer, &snapshot),
         Err(error) => {
             store.code_index_record_failure(writer, &error.to_string())?;
@@ -111,7 +111,7 @@ pub(super) async fn refresh_history_locked(
     workspace: &Workspace,
     settings: &PipelineSettings,
 ) -> Result<bool> {
-    let Some(snapshot) = builder_tools::git_history::capture(
+    let Some(snapshot) = builder_tools::code::git_history::capture(
         workspace,
         settings.code_history_commits,
         settings.code_history_timeout_secs,

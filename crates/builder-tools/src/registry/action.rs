@@ -142,7 +142,7 @@ pub enum Risk {
 
 impl Action {
     pub fn from_call(call: &ToolCall) -> Result<Self> {
-        if crate::mcp::is_mcp_tool_name(&call.function.name) {
+        if crate::extensions::mcp::is_mcp_tool_name(&call.function.name) {
             let arguments: Value = serde_json::from_str(&call.function.arguments)?;
             anyhow::ensure!(
                 arguments.is_object(),

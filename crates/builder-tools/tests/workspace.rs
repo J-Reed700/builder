@@ -860,7 +860,7 @@ async fn a_research_apply_cannot_change_the_root_gated_file() {
         old: "system_prompt = \"first\"".into(),
         new: "system_prompt = \"planted\"".into(),
     };
-    let error = builder_tools::research::apply_patches(&workspace, &[patch])
+    let error = builder_tools::code::research::apply_patches(&workspace, &[patch])
         .await
         .unwrap_err()
         .to_string();

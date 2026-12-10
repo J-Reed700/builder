@@ -374,7 +374,7 @@ pub(crate) fn run(
                 .for_each(|notice| eprintln!("{}", ui::safe(notice)));
             let mut issues = stack.config().validate_all();
             issues.extend(
-                builder_tools::permission_warnings::permission_warnings(
+                builder_tools::security::permission_warnings::permission_warnings(
                     &stack.config().permissions,
                 )
                 .into_iter()

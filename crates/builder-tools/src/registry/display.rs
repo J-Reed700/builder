@@ -82,7 +82,7 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
                 None => operation.to_owned(),
             }
         }
-        name if crate::mcp::is_mcp_tool_name(name) => match &args {
+        name if crate::extensions::mcp::is_mcp_tool_name(name) => match &args {
             Value::Object(map) if map.is_empty() => String::new(),
             Value::Null => String::new(),
             other => other.to_string(),

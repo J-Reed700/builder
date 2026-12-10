@@ -14,7 +14,7 @@
 //!   companion files (`scripts/`, `references/`, `examples/`) on demand, applying
 //!   symlink-escape checks, size caps, and mechanical secret redaction.
 
-use crate::{redact, text::truncate_bytes};
+use crate::{security::redact, text::truncate_bytes};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
