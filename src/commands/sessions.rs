@@ -1,7 +1,7 @@
 use anyhow::Result;
-use builder::{presentation, ui};
+use builder::{presentation, terminal::ui};
 use builder_core::domain::session::SessionRepository;
-use builder_core::store::Store;
+use builder_store::Store;
 
 pub(crate) fn list(store: &Store) -> Result<()> {
     let sessions = store.sessions()?;

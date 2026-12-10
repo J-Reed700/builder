@@ -780,7 +780,7 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
         })
         .await
         .unwrap();
-    let Some(unflushable) = builder_core::files::atomic_file::unflushable_directory(dir.path())
+    let Some(unflushable) = builder_config::files::atomic_file::unflushable_directory(dir.path())
     else {
         return;
     };
@@ -819,7 +819,7 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
 async fn the_file_tools_refuse_every_file_the_trust_gate_reads() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::unenforced(dir.path()).unwrap();
-    for file in builder_core::config::trust::gated_files() {
+    for file in builder_config::trust::gated_files() {
         let path = dir.path().join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "original").unwrap();

@@ -1,6 +1,7 @@
+use builder_config::Config;
 #[cfg(unix)]
 use builder_core::domain::session::SessionRepository;
-use builder_core::{config::Config, store::Store};
+use builder_store::Store;
 use std::process::Command;
 
 #[test]

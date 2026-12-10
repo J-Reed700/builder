@@ -1,15 +1,15 @@
-use builder::{
+use builder_app::{
     agent::{Agent, ApprovalMode, SYSTEM},
     research,
 };
+use builder_config::{Config, PipelineSettings, Profile};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, PipelineSettings, Profile},
-    domain::protocol::{Function, Message, Role, ToolCall},
-    domain::research::{Artifact, Completion, Request, Selector},
-    store::Store,
+use builder_core::domain::{
+    protocol::{Function, Message, Role, ToolCall},
+    research::{Artifact, Completion, Request, Selector},
 };
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::{path::Path, process::Command, sync::Mutex};
@@ -362,7 +362,9 @@ async fn completion_gate_and_review_can_be_disabled_without_bypassing_freshness(
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
         .unwrap();
-    assert!(!builder::agent::pending(&store.messages(&session).unwrap()));
+    assert!(!builder_app::agent::pending(
+        &store.messages(&session).unwrap()
+    ));
 }
 
 #[tokio::test]
@@ -819,7 +821,7 @@ fn research_schemas_reject_cross_operation_fields_and_require_decoder_inputs() {
 #[test]
 fn retired_round_budgets_still_load_but_are_no_longer_settings() {
     // Saved before round budgets were removed.
-    let saved: builder_core::config::PipelineSettings = toml::from_str(
+    let saved: builder_config::PipelineSettings = toml::from_str(
         "max_rounds = 100\nsubagent_rounds = 30\nfailure_recovery_rounds = 3\nparallel_tools = 4",
     )
     .unwrap();
@@ -841,7 +843,7 @@ fn retired_round_budgets_still_load_but_are_no_longer_settings() {
 
 #[test]
 fn commands_have_no_time_limit_unless_the_model_or_the_user_sets_one() {
-    let mut settings = builder_core::config::PipelineSettings::default();
+    let mut settings = builder_config::PipelineSettings::default();
     assert_eq!(settings.command_timeout_secs, 0);
     assert_eq!(settings.command_timeout(None), None);
     assert_eq!(settings.command_timeout(Some(900)), Some(900));
@@ -853,14 +855,14 @@ fn commands_have_no_time_limit_unless_the_model_or_the_user_sets_one() {
     assert_eq!(settings.command_timeout(Some(30)), Some(30));
     assert_eq!(settings.command_timeout(Some(3600)), Some(600));
     // Configurations saved with the old 120-second ceiling still load.
-    let saved: builder_core::config::PipelineSettings =
+    let saved: builder_config::PipelineSettings =
         toml::from_str("command_timeout_secs = 120").unwrap();
     assert_eq!(saved.command_timeout(None), Some(120));
 }
 
 #[test]
 fn runtime_budgets_default_migrate_validate_and_persist() {
-    let settings: builder_core::config::PipelineSettings = serde_json::from_str("{}").unwrap();
+    let settings: builder_config::PipelineSettings = serde_json::from_str("{}").unwrap();
     assert_eq!(settings.progress_check_calls, 12);
     assert_eq!(settings.progress_recovery_rounds, 88);
     assert_eq!(settings.max_no_progress_calls(), 100);

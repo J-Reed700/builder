@@ -3,7 +3,7 @@
 use super::{Endpoint, probes::HttpProbe};
 use crate::endpoint::models::{ModelCatalog, ProfileCatalog, ProfileModel, merge_model_catalog};
 use anyhow::Result;
-use builder_core::config::Profile;
+use builder_config::Profile;
 use serde_json::Value;
 use std::time::Duration;
 

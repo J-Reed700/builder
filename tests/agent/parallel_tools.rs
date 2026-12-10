@@ -1,13 +1,11 @@
 //! Consecutive side-effect-free calls run together but are claimed, recorded
 //! and reported in call order; interrupting them never creates uncertainty.
-use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_config::Profile;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::{INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome},
-};
 use builder_provider::{Event, Provider};
+use builder_store::{INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome};
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -244,7 +242,9 @@ async fn interrupted_inspections_close_as_retryable_not_uncertain() {
     let outcomes = store.tool_outcomes(&session).unwrap();
     assert_eq!(outcomes["read"], ToolOutcome::Failed);
     assert_eq!(outcomes["next"], ToolOutcome::Succeeded);
-    assert!(!builder::agent::pending(&store.messages(&session).unwrap()));
+    assert!(!builder_app::agent::pending(
+        &store.messages(&session).unwrap()
+    ));
 
     // A new instruction closes the same situation without reporting
     // uncertainty; an ordinary interrupted claim still does.

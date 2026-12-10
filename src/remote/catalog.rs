@@ -5,8 +5,6 @@ use super::{
     error::ApiError,
     session::{self, Admitted, ChatProfile, OverrideEdit},
 };
-use crate::agent::undo::UndoManager;
-use crate::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -15,13 +13,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use builder_app::agent::undo::UndoManager;
+use builder_app::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
+use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, ProfileOverrides},
-    store::Store,
-};
 use builder_provider::Endpoint;
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -118,7 +116,7 @@ pub(super) fn scoped_session(
     store: &Store,
     options: &RemoteOptions,
     id: &str,
-) -> Result<builder_core::store::Session, ApiError> {
+) -> Result<builder_store::Session, ApiError> {
     let missing = || ApiError::not_found("No such chat");
     let session = store.session(id).map_err(|_| missing())?;
     // A chat may live in any folder at or below the host root, so the boundary
@@ -234,7 +232,7 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
     read(shared, move |_store, options| {
         let config = Config::load(&options.config_home)?;
         // One read of the workspace's gated files for the whole listing.
-        let gate = builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces);
+        let gate = builder_config::Gate::read(&options.workspace, &config.trusted_workspaces);
         let profiles: Vec<_> = config
             .profiles
             .iter()
@@ -243,7 +241,9 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
                 let model = gate
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error:#}"))
-                    .and_then(|gate| crate::agent::startup::open_stack(&config, gate, Some(name)))
+                    .and_then(|gate| {
+                        builder_app::bootstrap::startup::open_stack(&config, gate, Some(name))
+                    })
                     .and_then(|(stack, _)| {
                         stack.resolve(
                             ProfileOverrides::default(),
@@ -273,7 +273,7 @@ struct ModelsQuery {
 async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQuery>) -> Response {
     let prepared = tokio::task::spawn_blocking({
         let shared = shared.clone();
-        move || -> Result<(String, builder_core::config::Profile), ApiError> {
+        move || -> Result<(String, builder_config::Profile), ApiError> {
             let options = &shared.options;
             let store = Store::open(&options.home)?;
             let chosen = match &query.session {
@@ -470,7 +470,7 @@ fn apply(
                 Some(stored.profile.clone())
             })?;
             session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
-            crate::session::save_record(
+            builder_app::session::save_record(
                 store,
                 id,
                 chat.name(),
@@ -492,7 +492,7 @@ fn apply(
             if options.fixes_another_than(&profile) {
                 return Err(ApiError::forbidden("The host fixes the endpoint profile"));
             }
-            let gate = builder_core::config::Gate::read(
+            let gate = builder_config::Gate::read(
                 &store.session(id)?.workspace,
                 &config.trusted_workspaces,
             )?;
@@ -553,7 +553,7 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
     let flags = options.flags_for(&config, chat.name())?;
     let admission = chat.stack.admission(
         config.clone(),
-        builder_core::config::SessionInputs::fixed(&chat.overrides, &flags),
+        builder_config::SessionInputs::fixed(&chat.overrides, &flags),
     );
     let stored = StoredChat {
         session: id,
@@ -603,7 +603,7 @@ fn undo(
     };
     let config = Config::load(&options.config_home)?;
     let session = store.session(id)?;
-    let gate = builder_core::config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
+    let gate = builder_config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
     let workspace = Workspace::open(
         &session.workspace,
         &gate,
@@ -637,15 +637,13 @@ fn undo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        agent::{
-            ApprovalMode,
-            permissions::{ApprovalChoice, PolicyDecision},
-        },
-        remote::{RemoteControl, RemoteOptions},
+    use crate::remote::{RemoteControl, RemoteOptions};
+    use builder_app::agent::{
+        ApprovalMode,
+        permissions::{ApprovalChoice, PolicyDecision},
     };
-    use builder_core::config::RoleTarget;
-    use builder_core::config::SessionProfileRepository;
+    use builder_config::RoleTarget;
+    use builder_config::SessionProfileRepository;
     use builder_tools::Action;
 
     struct Fixture {
@@ -727,7 +725,7 @@ mod tests {
     #[test]
     fn a_chats_allow_lists_follow_the_config_while_its_grants_stay() {
         let f = fixture(false);
-        let allowing = |prefix: &str| builder_core::config::PermissionsConfig {
+        let allowing = |prefix: &str| builder_config::PermissionsConfig {
             allow_shell_prefixes: vec![prefix.to_owned()],
             ..Default::default()
         };
@@ -735,7 +733,7 @@ mod tests {
             command: command.into(),
             timeout_secs: None,
         };
-        let decision = |permissions: &builder_core::config::PermissionsConfig, command: &str| {
+        let decision = |permissions: &builder_config::PermissionsConfig, command: &str| {
             let policy = f.control.shared.policy(&f.id, permissions);
             let policy = policy.lock().unwrap();
             policy.evaluate(ApprovalMode::Ask, &shell(command))

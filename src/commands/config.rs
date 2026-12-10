@@ -1,9 +1,10 @@
 use crate::cli::{Cli, ConfigCommand, PipelineCommand};
 use anyhow::{Context, Result, ensure};
-use builder::{agent::startup::open_stack, ui};
-use builder_core::config::{
-    self, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Gate, ModelResolution, Profile,
-    ProfileOverrides, Resolved, Stack, dropped_flags_notice,
+use builder::terminal::ui;
+use builder_app::bootstrap::startup::open_stack;
+use builder_config::{
+    self as config, Config, ConfigBaseline, ConfigIssue, ConfigIssueSeverity, Gate,
+    ModelResolution, Profile, ProfileOverrides, Resolved, Stack, dropped_flags_notice,
 };
 use builder_provider::Endpoint;
 use std::path::Path;
@@ -171,7 +172,7 @@ pub(crate) fn print_effective(stack: &Stack, resolved: &Resolved) -> Result<()> 
 /// The settings of `profile` that will not reach the model, as warnings: the
 /// sampling fields its API rejects and a reasoning effort its model ignores.
 fn sampling_issues(scope: &str, profile: &Profile) -> Vec<ConfigIssue> {
-    builder::agent::request_notes::notes_for(profile, profile.context_tokens)
+    builder_app::agent::request_notes::notes_for(profile, profile.context_tokens)
         .into_iter()
         .map(|message| ConfigIssue {
             severity: ConfigIssueSeverity::Warning,

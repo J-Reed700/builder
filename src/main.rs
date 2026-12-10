@@ -1,21 +1,22 @@
 mod cli;
 mod commands;
+#[path = "terminal/interactive/mod.rs"]
 mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
-    agent::Agent,
-    input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
-    ui,
+    terminal::{
+        input::model::{Current, ModelPick},
+        ui,
+    },
 };
-use builder_core::config::SessionProfileRepository;
+use builder_app::agent::Agent;
+use builder_config::SessionProfileRepository;
+use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
 use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{self, Config, ProfileOverrides, SessionInputs, TypedFlags},
-    store::Store,
-};
 use builder_provider::Endpoint;
+use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
 use clap::Parser;
 use cli::{Cli, Command};
@@ -112,7 +113,7 @@ async fn app(cli: Cli) -> Result<()> {
         if let Some(format) = service {
             print!(
                 "{}",
-                builder::scheduler::service::render(
+                builder_app::scheduling::service::render(
                     *format,
                     &std::env::current_exe()?,
                     cli.home.as_deref(),
@@ -122,11 +123,12 @@ async fn app(cli: Cli) -> Result<()> {
             return Ok(());
         }
         let mut store = Store::open(&home)?;
-        builder::agent::startup::expire_images(&store, &config);
-        return builder::scheduler::serve(&mut store, &home, &config_home, *once, ui::safe).await;
+        builder_app::bootstrap::startup::expire_images(&store, &config);
+        return builder_app::scheduling::serve(&mut store, &home, &config_home, *once, ui::safe)
+            .await;
     }
     let mut store = Store::open(&home)?;
-    builder::agent::startup::expire_images(&store, &config);
+    builder_app::bootstrap::startup::expire_images(&store, &config);
     if let Some(Command::Schedule(args)) = &cli.command {
         return commands::schedules::handle(
             args,
@@ -237,7 +239,7 @@ async fn app(cli: Cli) -> Result<()> {
     let mut session_overrides = match &resume {
         Some(saved) if stack.name() == saved.profile => {
             let (restored, warnings) =
-                builder::agent::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
+                builder_app::bootstrap::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
             for warning in warnings {
                 eprintln!("{}", ui::safe(&warning));
             }
@@ -418,8 +420,12 @@ async fn app(cli: Cli) -> Result<()> {
     let session = if let Some(session) = resume {
         session.id
     } else {
-        let system =
-            builder::agent::startup::system_prompt(&stack, workspace.root(), &config_home, None);
+        let system = builder_app::bootstrap::startup::system_prompt(
+            &stack,
+            workspace.root(),
+            &config_home,
+            None,
+        );
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,
@@ -439,7 +445,7 @@ async fn app(cli: Cli) -> Result<()> {
         &session_overrides,
     )?;
     let max_rounds = cli.max_rounds.map(usize::from);
-    let extensions = match builder::agent::mcp_bridge::ExtensionRuntime::load(
+    let extensions = match builder_app::agent::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
         workspace.root(),
         workspace.honored_mcp(),
@@ -462,7 +468,7 @@ async fn app(cli: Cli) -> Result<()> {
         cli.approval_mode(),
         max_rounds,
     )
-    .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
+    .with_memory(builder_app::memory::MemoryRuntime::from_config(&config)?);
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
@@ -484,7 +490,7 @@ async fn app(cli: Cli) -> Result<()> {
             interactive::Attach::Flags(&initial_images),
         )?;
         interactive::submit_prepared(&agent, &mut store, prepared)?;
-        let mut router = builder::agent::MacroPhaseRouter::new(
+        let mut router = builder_app::agent::MacroPhaseRouter::new(
             profile_name.clone(),
             agent.profile.clone(),
             config.profiles.clone(),

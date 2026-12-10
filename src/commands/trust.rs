@@ -25,7 +25,7 @@
 //!   repository, shown on their own terminal, is not a leak.
 
 use anyhow::{Context, Result, bail};
-use builder_core::config::{
+use builder_config::{
     Config, ConfigBaseline, Gate, TrustChange, TrustState,
     trust::{HOOKS_FILE, MCP_FILE, escape_untrusted as escape},
 };
@@ -138,7 +138,7 @@ pub(crate) struct Prompt<'a> {
 /// server of the same name replaces; and, when that file cannot be read, why,
 /// since the review then cannot say which servers replace yours.
 fn user_servers(config_home: &Path) -> (BTreeSet<String>, Option<String>) {
-    match McpConfig::load(Some(config_home), &builder_core::config::Gated::Absent) {
+    match McpConfig::load(Some(config_home), &builder_config::Gated::Absent) {
         Ok(config) => (config.mcp_servers.into_keys().collect(), None),
         Err(error) => (
             BTreeSet::new(),
@@ -667,7 +667,7 @@ mod tests {
     fn a_changed_workspace_says_so() {
         let dir = workspace(&[(HOOKS_FILE, HOOKS)]);
         let root = dir.path().canonicalize().unwrap();
-        let stale = [builder_core::config::TrustedWorkspace::Pinned {
+        let stale = [builder_config::TrustedWorkspace::Pinned {
             path: root.clone(),
             fingerprint: "old".into(),
             files: Default::default(),
@@ -1125,7 +1125,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let mut trusted = Gate::read(
             &root,
-            &[builder_core::config::TrustedWorkspace::Path(root.clone())],
+            &[builder_config::TrustedWorkspace::Path(root.clone())],
         )
         .unwrap();
         offer_to(
@@ -1345,7 +1345,7 @@ mod tests {
         );
         assert!(!text.contains(".builder/hooks.toml ("), "{text}");
         // A pin without per-file digests cannot say which.
-        let old = [builder_core::config::TrustedWorkspace::Pinned {
+        let old = [builder_config::TrustedWorkspace::Pinned {
             path: root.clone(),
             fingerprint: "old".into(),
             files: Default::default(),

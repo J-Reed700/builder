@@ -8,7 +8,7 @@
 //! workspace's `.builder`, `.git/hooks`, `.git/config` and every submodule's
 //! `hooks` and `config` read-only so a command cannot plant code that runs
 //! outside the sandbox. Builder's own protected paths are derived from the
-//! files the trust gate controls (`builder_core::config::trust::gated_files`):
+//! files the trust gate controls (`builder_config::trust::gated_files`):
 //! the top-level entry of each, so `.builder` and an existing `.builder.toml`.
 //! A path can be bound only if it exists, so a root-level gated file that is
 //! absent (`.builder.toml`) cannot be protected from a sandboxed command
@@ -29,7 +29,7 @@
 
 use crate::security::env;
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{SandboxConfig, trust};
+use builder_config::{SandboxConfig, trust};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},

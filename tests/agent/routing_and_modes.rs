@@ -8,20 +8,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder::agent::{
+use builder_app::agent::{
     Agent, AgentEvent, ApprovalMode, MacroPhase, MacroPhaseRouter, PLAN_MODE_NOTICE,
     PLAN_MODE_REFUSAL_PREFIX, RunOptions,
 };
-use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{
-        Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig,
-        ToolChoice,
-    },
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::Store,
+use builder_config::{
+    Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig, ToolChoice,
 };
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+use builder_core::domain::session::SessionRepository;
 use builder_provider::{Endpoint, Event, Provider};
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::{
@@ -250,7 +247,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             routed_events.push((phase, profile, model, same_endpoint));
         }
     };
-    let mut approve = |_: &builder::agent::Approval<'_>| true;
+    let mut approve = |_: &builder_app::agent::Approval<'_>| true;
 
     agent
         .run_with_options(
@@ -398,7 +395,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
             routed_events.push((phase, profile, model, same_endpoint));
         }
     };
-    let mut approve = |_: &builder::agent::Approval<'_>| true;
+    let mut approve = |_: &builder_app::agent::Approval<'_>| true;
 
     agent
         .run_with_options(
@@ -539,7 +536,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         .submit(&mut store, "Plan how to update files")
         .unwrap();
     let mut emit = |_: AgentEvent| {};
-    let mut approve = |_: &builder::agent::Approval<'_>| true;
+    let mut approve = |_: &builder_app::agent::Approval<'_>| true;
     agent
         .run_with_options(
             &mut store,
@@ -566,7 +563,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
         })
         .count();
     assert_eq!(refusal_count, 2);
-    let outcome = builder::agent::completion::assess(
+    let outcome = builder_app::agent::completion::assess(
         &store,
         &agent.session,
         &agent.workspace,
@@ -839,7 +836,7 @@ async fn mid_session_profile_switch_preserves_conversation_history_across_endpoi
     );
 
     let mut emit = |_: AgentEvent| {};
-    let mut approve = |_: &builder::agent::Approval<'_>| false;
+    let mut approve = |_: &builder_app::agent::Approval<'_>| false;
 
     // Turn 1 on local endpoint
     agent
@@ -1000,7 +997,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_chat_run() {
             std::fs::write(ws.path().join(".builder.toml"), project).unwrap();
             config
                 .trusted_workspaces
-                .push(builder_core::config::TrustedWorkspace::Path(
+                .push(builder_config::TrustedWorkspace::Path(
                     ws.path().canonicalize().unwrap(),
                 ));
         }

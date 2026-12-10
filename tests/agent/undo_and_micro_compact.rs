@@ -3,15 +3,13 @@
 //! LLM summarization.
 
 use axum::{Json, Router, routing::post};
-use builder::agent::{Agent, AgentEvent, ApprovalMode, undo::UndoManager};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, undo::UndoManager};
+use builder_config::Profile;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::{Store, ToolOutcome},
-};
 use builder_provider::Endpoint;
+use builder_store::{Store, ToolOutcome};
 use builder_tools::{BackupRetentionPolicy, Workspace};
 use serde_json::{Value, json};
 use std::{

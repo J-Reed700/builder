@@ -1,10 +1,8 @@
-use builder::agent::completion::{Outcome, assess};
+use builder_app::agent::completion::{Outcome, assess};
+use builder_config::PipelineSettings;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::PipelineSettings,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::{Store, ToolOutcome},
-};
+use builder_store::{Store, ToolOutcome};
 use builder_tools::Workspace;
 
 fn call(store: &mut Store, session: &str, id: &str, command: &str, outcome: ToolOutcome) {
@@ -145,15 +143,15 @@ async fn a_real_timeout_blocks_identical_side_effects_under_a_new_call_id() {
     let session = store
         .create("timeout", "local", dir.path(), "system")
         .unwrap();
-    let mut profile = builder_core::config::Profile::default();
+    let mut profile = builder_config::Profile::default();
     profile.pipeline.subagents = false;
     profile.pipeline.code_index = false;
-    let agent = builder::agent::Agent::new(
+    let agent = builder_app::agent::Agent::new(
         Retry(std::sync::atomic::AtomicUsize::new(0)),
         profile,
         workspace,
         session.clone(),
-        builder::agent::ApprovalMode::Trust,
+        builder_app::agent::ApprovalMode::Trust,
         Some(3),
     );
     agent.submit(&mut store, "run the check").unwrap();
@@ -243,7 +241,7 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
         });
         store.append(&session, &message).unwrap();
         store.claim_tool(&session, id).unwrap();
-        let output = builder::research::execute_with_settings(
+        let output = builder_app::research::execute_with_settings(
             &NoModel, &store, &session, &workspace, &request, 32768, &settings,
         )
         .await

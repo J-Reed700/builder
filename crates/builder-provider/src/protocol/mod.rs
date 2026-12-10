@@ -17,7 +17,7 @@ use crate::{
     protocol::sse::TruncatedUtf8,
 };
 use anyhow::{Result, ensure};
-use builder_core::config::{
+use builder_config::{
     Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, default_api_key_envs_for_profile,
 };
 use builder_core::domain::protocol::{Message, Role, ToolCall};
@@ -612,7 +612,7 @@ mod tests {
     /// for a profile written by hand.
     #[test]
     fn a_connected_preset_reads_every_ambient_variable_of_its_vendor() {
-        use builder_core::config::find_preset;
+        use builder_config::find_preset;
         let only =
             |var: &'static str| move |name: &str| (name == var).then(|| "the-key".to_owned());
         for (preset, var) in [

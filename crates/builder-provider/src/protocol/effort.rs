@@ -55,7 +55,7 @@
 //! penalties; Anthropic and Gemini: `min_p` and the penalties) are never sent;
 //! [`sampling_note`] says so.
 use crate::protocol::descriptor;
-use builder_core::config::{Api, CompletionOptions, ReasoningEffort, SessionRuntimeConfig};
+use builder_config::{Api, CompletionOptions, ReasoningEffort, SessionRuntimeConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -1060,7 +1060,7 @@ mod tests {
         let runtime = |model: &str| SessionRuntimeConfig {
             model: model.into(),
             reasoning_effort: Some(High),
-            ..SessionRuntimeConfig::from_profile(&builder_core::config::Profile::default())
+            ..SessionRuntimeConfig::from_profile(&builder_config::Profile::default())
         };
         let messages = [Message::text(Role::User, "hi")];
         for max in [4096, 8192] {

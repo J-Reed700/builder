@@ -3,10 +3,8 @@
 //! model, even where nothing could await a swap back.
 use crate::support;
 
-use builder_core::{
-    config::{Profile, SessionRuntimeConfig},
-    domain::protocol::{Message, Role},
-};
+use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Message, Role};
 use builder_provider::{Endpoint, Provider};
 use std::{sync::atomic::Ordering, time::Duration};
 use support::{ServedGate, Shared};

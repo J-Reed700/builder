@@ -1,10 +1,10 @@
 //! The real gateway and the real host connector, paired in-process: enrollment,
 //! the saved device credential, and requests relayed to the host's remote API.
-use builder::{
-    agent::ApprovalMode,
-    remote::connection::{ConnectOptions, serve},
-    remote::{RemoteControl, RemoteOptions},
+use builder::remote::{
+    RemoteControl, RemoteOptions,
+    connection::{ConnectOptions, serve},
 };
+use builder_app::agent::ApprovalMode;
 use builder_gateway::{Gateway, GatewayOptions};
 use serde_json::Value;
 use std::{path::Path, time::Duration};

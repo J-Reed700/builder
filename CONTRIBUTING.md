@@ -18,7 +18,7 @@ change, open an issue so the design and compatibility impact can be discussed.
   semantics.
 - Prefer small concrete types and do not introduce unsafe code.
 - Keep domain values free of SQL and place repository implementations under
-  `builder-core/src/store/`. Database connections remain private there.
+  `builder-store/src/`. Database connections remain private there.
 - Give consumers the capability they need: code-index operations take the shared
   embedding service, not the entire memory runtime. Keep runtime policy free of
   terminal and HTTP adapters.

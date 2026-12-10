@@ -2,7 +2,7 @@
 //!
 //! Loads optional hook definitions from `hooks.toml` in Builder's user
 //! configuration directory (`~/.config/builder` by default) and, for
-//! a trusted workspace only (see [`builder_core::config::trust`]), `<workspace>/.builder/hooks.toml`.
+//! a trusted workspace only (see [`builder_config::trust`]), `<workspace>/.builder/hooks.toml`.
 //! Absent files are skipped so default execution is a zero-overhead no-op. A
 //! configured file that cannot be read, parsed, or validated fails closed: every
 //! tool call is blocked with the reason until it is fixed.
@@ -25,7 +25,7 @@
 
 use crate::{security::env, security::redact, text::truncate_bytes};
 use anyhow::{Context, Result, ensure};
-use builder_core::config::{Gated, trust::HOOKS_FILE};
+use builder_config::{Gated, trust::HOOKS_FILE};
 use globset::Glob;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -151,7 +151,7 @@ impl HookRunner {
     /// Load hooks from user-global (`hooks.toml` in `config_dir`, Builder's
     /// user configuration directory, unless `BUILDER_DISABLE_USER_HOOKS=1`)
     /// and from the workspace's `.builder/hooks.toml` as the trust gate read
-    /// it: `workspace` is [`builder_core::config::Gate::honored`] for
+    /// it: `workspace` is [`builder_config::Gate::honored`] for
     /// [`HOOKS_FILE`], which is nothing for an untrusted workspace. Missing
     /// files are ignored. A file that exists but is unreadable, unparsable,
     /// or invalid is not skipped: the runner blocks every call until it is
@@ -796,7 +796,7 @@ mod tests {
         for broken in [
             Gated::Bytes(b"not toml [".to_vec()),
             Gated::Bytes(vec![0xff, 0xfe]),
-            Gated::Refused(builder_core::config::trust::Refusal::Symlink),
+            Gated::Refused(builder_config::trust::Refusal::Symlink),
         ] {
             let runner = HookRunner::load_from(None, &broken);
             let error = runner.load_error().expect("a broken file is an error");

@@ -15,7 +15,7 @@ use crate::{
     protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, ensure};
-use builder_core::config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
+use builder_config::{Api, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -549,7 +549,7 @@ fn describe_effort(model: &str, effort: ReasoningEffort, _max_output_tokens: usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::config::{Profile, ReasoningEffort};
+    use builder_config::{Profile, ReasoningEffort};
 
     fn runtime(model: &str, effort: Option<ReasoningEffort>) -> SessionRuntimeConfig {
         SessionRuntimeConfig::from(&Profile {
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn reasoning_history_strip_keeps_provider_state_and_send_changes_nothing_here() {
-        use builder_core::config::ReasoningHistory;
+        use builder_config::ReasoningHistory;
         let messages = [Message::text(Role::User, "go"), reasoning_turn()];
         for history in [ReasoningHistory::Strip, ReasoningHistory::Send] {
             let mut config = runtime("o3", None);

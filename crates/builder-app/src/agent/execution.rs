@@ -1,0 +1,1045 @@
+use super::{
+    Agent, AgentEvent, ApprovalMode, Repositories,
+    guard::{
+        ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
+        structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
+    },
+    subagent::WorktreeSubagentRequest,
+    subagent_slots, usage,
+};
+use anyhow::{Result, bail, ensure};
+use builder_core::{
+    domain::execution::{ToolOutcome, ToolRunState},
+    domain::protocol::{Role, ToolCall},
+    domain::session::{SessionRepository, TurnFileCheckpointInput},
+};
+use builder_provider::Provider;
+use builder_tools::{
+    Action, FileMutationRecord, Risk, Workspace,
+    security::permission_rules::{UserApproval, Verdict},
+};
+
+impl<P: Provider> Agent<P> {
+    pub(super) async fn recover_tools(
+        &self,
+        store: &mut impl Repositories,
+        emit: &mut dyn FnMut(AgentEvent),
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
+        plan_mode: bool,
+        no_progress_since: usize,
+    ) -> Result<()> {
+        // An interrupted side-effect-free call (an inspection or a subagent)
+        // changed nothing, so it closes as a retryable failure, never as an
+        // uncertain outcome that would pause the session.
+        if let Some(assistant) = store
+            .messages(&self.session)?
+            .into_iter()
+            .rfind(|message| message.role == Role::Assistant)
+        {
+            for call in &assistant.tool_calls {
+                store.close_interrupted_side_effect_free_tool(&self.session, &call.id)?;
+            }
+        }
+        let messages = store.messages(&self.session)?;
+        let Some(assistant_index) = messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant)
+        else {
+            return Ok(());
+        };
+        let assistant = &messages[assistant_index];
+        // A durable started claim outranks every saved-message validation error:
+        // execution may already have happened, so record and surface uncertainty
+        // before malformed or ambiguous legacy data can disguise it.
+        for call in &assistant.tool_calls {
+            if store.tool_run_state(&self.session, &call.id)? == ToolRunState::Started {
+                let result = store.tool_result(&self.session, &call.id)?.unwrap_or_else(|| "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into());
+                store.complete_tool_with_outcome(
+                    &self.session,
+                    &call.id,
+                    &result,
+                    ToolOutcome::Uncertain,
+                )?;
+                bail!(
+                    "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
+                );
+            }
+        }
+        if let Some(id) = invalid_tool_call_id(&assistant.tool_calls) {
+            bail!(
+                "Saved assistant response contains an empty or duplicate tool call ID {id:?}. No unclaimed call was executed. Session remains pending; send a new instruction or /cancel to discard the ambiguous batch."
+            );
+        }
+        if assistant
+            .tool_calls
+            .iter()
+            .any(|call| !structurally_valid_tool_call(call))
+        {
+            bail!(
+                "Saved assistant response contains a malformed tool call. No unclaimed call was executed. Session remains pending; send a new instruction or /cancel to discard the ambiguous batch."
+            );
+        }
+        let reused_ids = store.reused_call_ids(&self.session)?;
+        if let Some(call) = assistant
+            .tool_calls
+            .iter()
+            .find(|call| reused_ids.contains(&call.id))
+        {
+            bail!(
+                "Saved assistant response reuses earlier tool call ID {:?}. No result was borrowed and no unclaimed call was executed. Session remains pending; send a new instruction or /cancel to discard the ambiguous batch.",
+                call.id
+            );
+        }
+        let completed: std::collections::HashSet<_> = messages[assistant_index + 1..]
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        let unresolved = assistant
+            .tool_calls
+            .iter()
+            .filter(|call| !completed.contains(call.id.as_str()))
+            .collect::<Vec<_>>();
+
+        let mut finished = Vec::new();
+        // A durable started claim means execution may already have happened.
+        // Resolve that uncertainty before applying liveness policy so a new
+        // guard can never disguise or replay an interrupted side effect.
+        for call in &unresolved {
+            match store.tool_run_state(&self.session, &call.id)? {
+                ToolRunState::Unclaimed => {}
+                ToolRunState::Started => {
+                    let result = store.tool_result(&self.session, &call.id)?.unwrap_or_else(|| "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into());
+                    store.complete_tool_with_outcome(
+                        &self.session,
+                        &call.id,
+                        &result,
+                        ToolOutcome::Uncertain,
+                    )?;
+                    bail!(
+                        "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
+                    );
+                }
+                ToolRunState::Finished => finished.push(*call),
+            }
+        }
+        if !finished.is_empty() {
+            let mut restored_uncertain = false;
+            for call in finished {
+                restored_uncertain |=
+                    store.restore_finished_tool_message(&self.session, &call.id)?;
+            }
+            if restored_uncertain {
+                bail!(
+                    "A finished tool result was restored with an uncertain outcome. Its status is saved and no further tool or model request was dispatched. Inspect possible side effects and send a new instruction before continuing."
+                );
+            }
+            // The current projection now contains the durable results. Do not
+            // process the stale unresolved list from before the repair.
+            return Ok(());
+        }
+
+        if !unresolved.is_empty()
+            && assistant.tool_calls.len() > self.profile.pipeline.tool_calls_per_response
+        {
+            bail!(
+                "Saved assistant response contains {} tool calls; the configured limit is {}. The unresolved batch was rejected before execution. Session remains pending; send a new instruction or /cancel to discard the saved calls.",
+                assistant.tool_calls.len(),
+                self.profile.pipeline.tool_calls_per_response
+            );
+        }
+        let mut next = 0;
+        while next < unresolved.len() {
+            let mut admitted = self.admit(
+                store,
+                &unresolved[next..],
+                plan_mode,
+                no_progress_since,
+                emit,
+            )?;
+            next += admitted.len();
+            self.gate_with_hooks(&mut admitted).await;
+            let results = if admitted
+                .first()
+                .is_some_and(|entry| self.side_effect_free(&entry.action))
+            {
+                self.execute_side_effect_free(store, &admitted, emit).await
+            } else {
+                let mut results = Vec::with_capacity(admitted.len());
+                for entry in &admitted {
+                    results.push(self.execute(store, entry, emit, approve).await);
+                }
+                results
+            };
+            self.post_hooks(&mut admitted, &results).await;
+            for (entry, (result, outcome)) in admitted.into_iter().zip(results) {
+                self.commit(store, entry, result, outcome, emit)?;
+            }
+            // Approval callbacks and bounded file tools can complete synchronously.
+            // Let the owning adapter observe cancellation before another tool or
+            // model request, after these results are safely committed.
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// Run the `PreToolUse` hooks for every admitted call. This is the one
+    /// gate for all tools (inspections, edits, shell, MCP, skills, subagents):
+    /// a blocked call is answered with the hook's reason instead of running.
+    async fn gate_with_hooks(&self, admitted: &mut [Admitted<'_>]) {
+        let verdicts = futures_util::future::join_all(admitted.iter().map(|entry| async {
+            match (&entry.action, &entry.refusal) {
+                (Ok(action), None) if !self.read_only_refuses(action) => self
+                    .workspace
+                    .gate(action)
+                    .await
+                    .err()
+                    .map(|error| format!("ERROR: {error:#}")),
+                _ => None,
+            }
+        }))
+        .await;
+        for (entry, verdict) in admitted.iter_mut().zip(verdicts) {
+            if verdict.is_some() {
+                entry.refusal = verdict;
+            }
+        }
+    }
+
+    /// Whether [`ApprovalMode::ReadOnly`] refuses `action`: anything but a
+    /// read, whatever the user would answer. [`Self::execute`] answers it with a
+    /// denial, so no hook is run for it.
+    fn read_only_refuses(&self, action: &Action) -> bool {
+        self.approval == ApprovalMode::ReadOnly && action.risk() != Risk::Read
+    }
+
+    /// Run the `PostToolUse` hooks for every admitted call that ran, the other
+    /// half of [`Self::gate_with_hooks`] and the one place they run for every
+    /// tool. A call answered without running (refused, blocked by a hook, or
+    /// declined by the user) is not shown to one. A group holds several calls
+    /// only when they are all side-effect-free, so no call waits on another's
+    /// hook. Each hook's feedback, on failure as on success, is kept to be
+    /// appended to the call's result.
+    async fn post_hooks(&self, admitted: &mut [Admitted<'_>], results: &[(String, ToolOutcome)]) {
+        let feedback = futures_util::future::join_all(admitted.iter().zip(results).map(
+            |(entry, (result, outcome))| async move {
+                let (Ok(action), None) = (&entry.action, &entry.refusal) else {
+                    return None;
+                };
+                let succeeded = match outcome {
+                    ToolOutcome::Succeeded | ToolOutcome::Changed => true,
+                    ToolOutcome::Failed | ToolOutcome::Uncertain => false,
+                    ToolOutcome::Denied | ToolOutcome::Unknown => return None,
+                };
+                let output = result.strip_prefix("ERROR: ").unwrap_or(result);
+                self.workspace
+                    .post_tool_use(action, succeeded, output)
+                    .await
+            },
+        ))
+        .await;
+        for (entry, feedback) in admitted.iter_mut().zip(feedback) {
+            entry.feedback = feedback;
+        }
+    }
+
+    /// Answer a call without running it: the reason becomes its result, so
+    /// the model can adapt instead of the run ending.
+    pub(super) fn refuse_call(
+        &self,
+        store: &mut dyn SessionRepository,
+        call: &ToolCall,
+        reason: String,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<()> {
+        if !store.claim_side_effect_free_tool(&self.session, &call.id)? {
+            return Ok(());
+        }
+        let detail = builder_tools::call_summary(&call.function.name, &call.function.arguments);
+        emit(AgentEvent::ToolStarted {
+            name: call.function.name.clone(),
+            detail: detail.clone(),
+        });
+        let entry = Admitted {
+            call,
+            action: Action::from_call(call),
+            detail,
+            refusal: None,
+            asked: None,
+            feedback: None,
+        };
+        self.commit(store, entry, reason, ToolOutcome::Failed, emit)
+    }
+
+    /// Whether a decoded call is guaranteed not to change the workspace.
+    fn side_effect_free(&self, action: &Result<Action>) -> bool {
+        match action {
+            Ok(action) if action.is_inspection() => true,
+            Ok(Action::Subagent {
+                isolation,
+                apply_patch,
+                ..
+            }) => {
+                self.profile.pipeline.subagents
+                    && isolation.as_deref() != Some("worktree")
+                    && !*apply_patch
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a side-effect-free call may run beside others. A subagent that
+    /// switches the host model changes what every concurrent request talks to,
+    /// so it runs alone.
+    fn parallel_safe(&self, action: &Result<Action>) -> bool {
+        self.side_effect_free(action)
+            && !matches!(
+                action,
+                Ok(Action::Subagent { model, .. })
+                    if self.child_model_switch(model.as_deref()).is_some()
+            )
+    }
+
+    /// Claim the next call, or a run of consecutive side-effect-free calls
+    /// that execute together. Admission reads durable state; the first call
+    /// keeps the original stop-and-explain semantics, and a later call that
+    /// fails a check simply waits to be the first call of the next group.
+    ///
+    /// Plan mode is decided here and nowhere else: a write or execute call is
+    /// admitted already refused, so no `PreToolUse` hook runs for a call that
+    /// was never going to run and the model is told what plan mode told it,
+    /// whichever way the call arrived (a new response or a resumed batch).
+    fn admit<'a>(
+        &self,
+        store: &mut dyn SessionRepository,
+        calls: &[&'a ToolCall],
+        plan_mode: bool,
+        no_progress_since: usize,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<Vec<Admitted<'a>>> {
+        let history = store.history_messages(&self.session)?;
+        let outcomes = store.tool_outcomes(&self.session)?;
+        let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
+        let guards = tool_guard_state(&history, &outcomes);
+        let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
+        let mut admitted: Vec<Admitted<'a>> = Vec::new();
+        for call in calls {
+            let action = Action::from_call(call);
+            let side_effect_free = self.side_effect_free(&action);
+            if let Some(first) = admitted.first() {
+                let group_open = self.parallel_safe(&first.action)
+                    && self.parallel_safe(&action)
+                    && admitted.len() < self.profile.pipeline.parallel_tools
+                    && no_progress + admitted.len() < max_no_progress_calls;
+                if !group_open {
+                    break;
+                }
+            } else {
+                ensure!(
+                    no_progress < max_no_progress_calls,
+                    "Stopped before executing saved {} call {}: {no_progress} tool calls have completed without new inspection evidence or a successful file edit since the latest user instruction, reaching the configured limit of {max_no_progress_calls}. This call remains unclaimed. Existing evidence is preserved; send a new instruction to continue a narrowed task or /cancel to discard saved calls.",
+                    call.function.name,
+                    call.id
+                );
+                // A request the guards will not run is answered with the
+                // reason instead of ending the run, so the model can adapt.
+                if let Some(violation) = tool_guard_violation(
+                    [*call],
+                    &guards,
+                    self.profile.pipeline.identical_shell_calls,
+                ) && store.claim_side_effect_free_tool(&self.session, &call.id)?
+                {
+                    let detail =
+                        builder_tools::call_summary(&call.function.name, &call.function.arguments);
+                    emit(AgentEvent::ToolStarted {
+                        name: call.function.name.clone(),
+                        detail: detail.clone(),
+                    });
+                    return Ok(vec![Admitted {
+                        call,
+                        action,
+                        detail,
+                        refusal: Some(refusal(&violation)),
+                        asked: None,
+                        feedback: None,
+                    }]);
+                }
+            }
+            let claimed = if side_effect_free {
+                store.claim_side_effect_free_tool(&self.session, &call.id)?
+            } else {
+                store.claim_tool(&self.session, &call.id)?
+            };
+            if !claimed {
+                if !admitted.is_empty() {
+                    break;
+                }
+                let result = store.tool_result(&self.session, &call.id)?.unwrap_or_else(|| "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into());
+                store.complete_tool_with_outcome(
+                    &self.session,
+                    &call.id,
+                    &result,
+                    ToolOutcome::Uncertain,
+                )?;
+                // Stop before the model can issue a replacement mutation.
+                bail!(
+                    "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
+                );
+            }
+            let detail = builder_tools::call_summary(&call.function.name, &call.function.arguments);
+            emit(AgentEvent::ToolStarted {
+                name: call.function.name.clone(),
+                detail: detail.clone(),
+            });
+            let (refusal, asked) = match &action {
+                Ok(action) => self.admission(action, plan_mode),
+                Err(_) => (None, None),
+            };
+            admitted.push(Admitted {
+                call,
+                action,
+                detail,
+                refusal,
+                asked,
+                feedback: None,
+            });
+        }
+        Ok(admitted)
+    }
+
+    /// The refusals decided before any hook runs, so a call that was never going
+    /// to run is not shown to one. They are the static steps of the decision
+    /// every tool call goes through, in this order:
+    ///
+    /// 1. a `[permissions]` deny refuses it, in every approval mode, for every
+    ///    caller, and nothing after this can undo that;
+    /// 2. plan mode refuses a write or an execution, and so does
+    ///    [`ApprovalMode::ReadOnly`] ([`Self::read_only_refuses`], answered by
+    ///    [`Self::execute`]);
+    /// 3. the `PreToolUse` hooks ([`Self::gate_with_hooks`]) may refuse it. A hook
+    ///    only restricts: its `Allow` means it has no objection, not that the
+    ///    call is approved, so it cannot lift a deny;
+    /// 4. a `[permissions]` ask puts the call to the user even under
+    ///    [`ApprovalMode::Trust`], and refuses it where nobody can be asked;
+    /// 5. session grants and `[permissions]` allow entries approve it;
+    /// 6. the approval mode decides what is left;
+    /// 7. a call that ran has its `PostToolUse` hooks run ([`Self::post_hooks`]).
+    ///
+    /// Steps 1 and 2 are decided here, at admission, for the reason above, apart
+    /// from read-only, which the hooks skip. Steps 4 to 6 are in
+    /// [`Self::execute`] and the callback it is given.
+    ///
+    /// The rules are judged once, here. Returns why the call is refused, if it
+    /// is, and why a `[permissions]` ask applies to it, if one does (step 4), which
+    /// [`Self::execute`] and the approve callback are told and do not re-derive.
+    /// The workspace judges a shell command again where it runs, which is the
+    /// check no caller can skip; this one lets the call be refused or asked
+    /// about before that.
+    fn admission(&self, action: &Action, plan_mode: bool) -> (Option<String>, Option<String>) {
+        let verdict = self.workspace.permissions().verdict(action);
+        if let Verdict::Deny(reason) = verdict {
+            return (
+                Some(format!(
+                    "DENIED: {reason}. The user's configuration refuses this in every approval mode. Do not retry it or work around it; choose a different action or ask the user."
+                )),
+                None,
+            );
+        }
+        let refusal = (plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute))
+            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
+        let asked = match verdict {
+            Verdict::Ask(reason) => Some(reason),
+            _ => None,
+        };
+        (refusal, asked)
+    }
+
+    /// Run an action that was allowed, giving the workspace the user's yes when
+    /// an ask was put to them, so the check where it runs agrees.
+    /// The file mutations the action made go into `mutations`, whether or not
+    /// it succeeded.
+    async fn run_allowed(
+        &self,
+        action: &Action,
+        approval: Option<UserApproval>,
+        mutations: &mut Vec<FileMutationRecord>,
+    ) -> Result<String> {
+        let recorded = self.workspace.execute_recorded(action, approval).await;
+        mutations.extend(recorded.mutations);
+        recorded.result
+    }
+
+    fn read_skill(&self, name: &str, file: Option<&str>) -> Result<String> {
+        match &self.extensions {
+            Some(extensions) => extensions.read_skill(name, file),
+            None => Err(anyhow::anyhow!("No skills are configured")),
+        }
+    }
+
+    /// Run claimed side-effect-free calls together. Inspections use blocking
+    /// threads; subagents share the model through a bounded number of slots.
+    async fn execute_side_effect_free(
+        &self,
+        store: &impl Repositories,
+        admitted: &[Admitted<'_>],
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Vec<(String, ToolOutcome)> {
+        let emit = std::cell::RefCell::new(emit);
+        let capacity = if admitted
+            .iter()
+            .any(|entry| matches!(&entry.action, Ok(Action::Subagent { .. })))
+        {
+            self.provider.parallel_capacity().await
+        } else {
+            None
+        };
+        let slots = tokio::sync::Semaphore::new(subagent_slots(&self.profile, capacity));
+        let runs = admitted.iter().map(|entry| async {
+            if let Some(reason) = &entry.refusal {
+                return (reason.clone(), ToolOutcome::Failed);
+            }
+            let result = match &entry.action {
+                Ok(Action::Subagent {
+                    description,
+                    prompt,
+                    model,
+                    ..
+                }) => match slots.acquire().await {
+                    Ok(_slot) => {
+                        self.delegate(
+                            store,
+                            entry.call,
+                            description,
+                            prompt,
+                            model.as_deref(),
+                            &emit,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error.into()),
+                },
+                Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
+                Ok(action) => {
+                    let workspace = self.workspace.clone();
+                    let action = action.clone();
+                    tokio::task::spawn_blocking(move || workspace.inspect(&action))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result)
+                }
+                Err(error) => Err(anyhow::anyhow!("Invalid tool request: {error}")),
+            };
+            match result {
+                Ok(text) => (text, ToolOutcome::Succeeded),
+                Err(error) => (format!("ERROR: {error:#}"), ToolOutcome::Failed),
+            }
+        });
+        futures_util::future::join_all(runs).await
+    }
+
+    /// Execute one claimed call that may change the workspace or needs the
+    /// session store, after the approval policy allows it.
+    async fn execute(
+        &self,
+        store: &mut impl Repositories,
+        entry: &Admitted<'_>,
+        emit: &mut dyn FnMut(AgentEvent),
+        approve: &mut dyn FnMut(&Approval<'_>) -> bool,
+    ) -> (String, ToolOutcome) {
+        if let Some(reason) = &entry.refusal {
+            return (reason.clone(), ToolOutcome::Failed);
+        }
+        let action = match &entry.action {
+            Ok(action) => action,
+            Err(error) => {
+                return (
+                    format!("ERROR: Invalid tool request: {error}"),
+                    ToolOutcome::Failed,
+                );
+            }
+        };
+        let approval = Approval {
+            action,
+            ask_reason: entry.asked.as_deref(),
+        };
+        let allowed = match (action.risk(), self.approval) {
+            (Risk::Read, _) => true,
+            (_, ApprovalMode::ReadOnly) => false,
+            (_, ApprovalMode::Ask) => approve(&approval),
+            // Only a configured ask is put to `approve` under trust, so a
+            // caller with nobody to ask answers no.
+            (_, ApprovalMode::Trust) => entry.asked.is_none() || approve(&approval),
+        };
+        if !allowed {
+            let why = entry
+                .asked
+                .as_deref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            return (
+                format!("DENIED: The user did not authorize this tool{why}. Do not repeat it."),
+                ToolOutcome::Denied,
+            );
+        }
+        // A configured ask that was answered yes is what the workspace checks
+        // for where the call runs. A read is never put to the user.
+        let user_approval = entry
+            .asked
+            .as_ref()
+            .filter(|_| action.risk() != Risk::Read)
+            .and_then(|_| UserApproval::from_answer(allowed));
+        let mutation_path = action.target_path().filter(|_| action.is_file_mutation());
+        let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
+        let mut mutations = Vec::new();
+        if mutation_path.is_some()
+            && let Ok(referenced) =
+                store.referenced_backup_paths_for_workspace(self.workspace.root())
+        {
+            self.workspace.set_protected_backups(referenced);
+        }
+        let mut worktree_outcome = ToolOutcome::Succeeded;
+        let execution = match action {
+            Action::Research { request } => {
+                if self.memory.is_none()
+                    && matches!(
+                        request,
+                        builder_core::domain::research::Request::Learn { .. }
+                            | builder_core::domain::research::Request::Recall { .. }
+                    )
+                {
+                    Err(anyhow::anyhow!(
+                        "Memory is disabled; procedural learning/recall is unavailable"
+                    ))
+                } else {
+                    let metered = usage::Metered::new(&self.provider);
+                    let result = crate::research::execute_with_settings(
+                        &metered,
+                        store,
+                        &self.session,
+                        &self.workspace,
+                        request,
+                        self.effective_context().await,
+                        &self.profile.pipeline,
+                    )
+                    .await;
+                    // Recorded even when the analysis was then rejected.
+                    match usage::record_usage(
+                        store,
+                        &self.session,
+                        &self.profile,
+                        metered.into_tally(),
+                    ) {
+                        Ok(()) => result,
+                        Err(error) => result.and(Err(error)),
+                    }
+                }
+            }
+            Action::CodeSearch { query, limit } => {
+                crate::code_index::search(
+                    store,
+                    &self.session,
+                    &self.workspace,
+                    self.memory.as_ref().map(|memory| memory.embeddings()),
+                    &self.profile.pipeline,
+                    query,
+                    *limit,
+                )
+                .await
+            }
+            Action::TodoWrite { .. } if !self.profile.pipeline.todos => Err(anyhow::anyhow!(
+                "The todo list is disabled by pipeline configuration"
+            )),
+            Action::Subagent {
+                description,
+                prompt,
+                isolation,
+                apply_patch,
+                model,
+            } => {
+                if !self.profile.pipeline.subagents {
+                    Err(anyhow::anyhow!(
+                        "Subagents are disabled by pipeline configuration"
+                    ))
+                } else if isolation.as_deref() != Some("worktree") {
+                    Err(anyhow::anyhow!(
+                        "apply_patch is only supported when isolation is \"worktree\""
+                    ))
+                } else {
+                    if *apply_patch
+                        && let Ok(referenced) =
+                            store.referenced_backup_paths_for_workspace(self.workspace.root())
+                    {
+                        self.workspace.set_protected_backups(referenced);
+                    }
+                    let emit_cell = std::cell::RefCell::new(emit);
+                    match self
+                        .delegate_worktree(
+                            store,
+                            entry.call,
+                            WorktreeSubagentRequest {
+                                description,
+                                prompt,
+                                apply_patch: *apply_patch,
+                                model: model.as_deref(),
+                            },
+                            &emit_cell,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            worktree_outcome = outcome.outcome;
+                            Ok(outcome.report)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            action if crate::memory::is_memory(action) => match &self.memory {
+                Some(memory) => {
+                    memory
+                        .execute_with_settings(
+                            store,
+                            &self.session,
+                            &self.workspace,
+                            action,
+                            Some(&self.profile.pipeline),
+                        )
+                        .await
+                }
+                None => Err(anyhow::anyhow!("Memory is disabled")),
+            },
+            Action::Shell {
+                command,
+                timeout_secs,
+            } => {
+                let shell = Action::Shell {
+                    command: command.clone(),
+                    timeout_secs: self.profile.pipeline.command_timeout(*timeout_secs),
+                };
+                self.run_allowed(&shell, user_approval, &mut mutations)
+                    .await
+            }
+            Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
+            Action::McpTool { name, arguments } => match &self.extensions {
+                Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
+                None => Err(anyhow::anyhow!("No MCP servers are configured")),
+            },
+            action => {
+                self.run_allowed(action, user_approval, &mut mutations)
+                    .await
+            }
+        };
+        // Record undo checkpoints before reporting, on success and failure
+        // alike: a tool that errors after writing still changed the file.
+        let mut warnings = Vec::new();
+        if mutation_path.is_some() {
+            warnings.extend(self.record_checkpoints(store, mutations.iter().map(FileEdit::from)));
+        }
+        match execution {
+            Ok(result) => {
+                let mut outcome = worktree_outcome;
+                if matches!(
+                    action,
+                    Action::Research {
+                        request: builder_core::domain::research::Request::CandidateApply { .. }
+                    }
+                ) {
+                    // Candidate application validates nonempty, changing patches.
+                    outcome = ToolOutcome::Changed;
+                }
+                if let Some(path) = mutation_path {
+                    let after = self.workspace.source_hash(path).ok();
+                    if after.is_some() && after != before {
+                        outcome = ToolOutcome::Changed;
+                    }
+                }
+                (with_warnings(result, &warnings), outcome)
+            }
+            Err(error) => {
+                let outcome = match error.downcast_ref::<builder_tools::ShellFailure>() {
+                    Some(failure)
+                        if failure.kind != builder_tools::ShellFailureKind::NonZeroExit =>
+                    {
+                        ToolOutcome::Uncertain
+                    }
+                    _ => ToolOutcome::Failed,
+                };
+                (
+                    with_warnings(format!("ERROR: {error:#}"), &warnings),
+                    outcome,
+                )
+            }
+        }
+    }
+
+    /// Record `edits` as undo checkpoints of the latest user turn and protect
+    /// their backups from pruning. Returns a warning naming every edit that
+    /// `/undo` will not cover, so a failure to record is never silent.
+    fn record_checkpoints<'a>(
+        &self,
+        store: &mut dyn SessionRepository,
+        edits: impl Iterator<Item = FileEdit<'a>>,
+    ) -> Option<String> {
+        let edits: Vec<_> = edits.collect();
+        if edits.is_empty() {
+            return None;
+        }
+        let turn_id = match store.latest_user_seq(&self.session) {
+            Ok(turn_id) if turn_id > 0 => turn_id,
+            // Tools only run in answer to a user message, so this is not
+            // expected; if it ever happens the edits are uncovered, not hidden.
+            Ok(_) => return Some(uncovered_all(&edits, "the session has no user turn")),
+            Err(error) => return Some(uncovered_all(&edits, &format!("{error:#}"))),
+        };
+        let mut failures = Vec::new();
+        for edit in &edits {
+            if let Err(error) = store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+                session_id: &self.session,
+                turn_id,
+                path: edit.path,
+                existed: edit.existed,
+                backup_path: edit.backup_path,
+                before_sha256: edit.before_sha256,
+                after_sha256: edit.after_sha256,
+            }) {
+                failures.push((edit.path, format!("{error:#}")));
+            }
+        }
+        if let Ok(referenced) = store.referenced_backup_paths_for_workspace(self.workspace.root()) {
+            self.workspace.set_protected_backups(referenced.clone());
+            let _ = self.workspace.prune_backups(&referenced);
+        }
+        (!failures.is_empty()).then(|| {
+            failures
+                .iter()
+                .map(|(path, reason)| uncovered(path, reason))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// Durably record one result, in call order, then report it.
+    fn commit(
+        &self,
+        store: &mut dyn SessionRepository,
+        entry: Admitted<'_>,
+        result: String,
+        outcome: ToolOutcome,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<()> {
+        let Admitted {
+            call,
+            action,
+            detail,
+            feedback,
+            ..
+        } = entry;
+        let is_research = matches!(&action, Ok(Action::Research { .. }));
+        // A research record is JSON that is read back, so its hook feedback
+        // goes inside it; any other result carries the feedback after it.
+        let result = match (
+            is_research
+                .then(|| serde_json::from_str::<serde_json::Value>(&result).ok())
+                .flatten(),
+            feedback,
+        ) {
+            (Some(mut value), feedback) if value["builder_research"] == 1 => {
+                value["record_id"] = serde_json::json!(format!("{}:{}", self.session, call.id));
+                if let Some(feedback) = feedback {
+                    value["hook_feedback"] = serde_json::json!(feedback);
+                }
+                serde_json::to_string(&value)?
+            }
+            (_, Some(feedback)) => Workspace::with_post_feedback(result, &feedback),
+            (_, None) => result,
+        };
+        store.complete_tool_with_outcome(&self.session, &call.id, &result, outcome)?;
+        emit(AgentEvent::ToolFinished {
+            name: call.function.name.clone(),
+            detail,
+            note: builder_tools::result_note(&call.function.name, &result),
+            failed: matches!(
+                outcome,
+                ToolOutcome::Failed | ToolOutcome::Denied | ToolOutcome::Uncertain
+            ) || (is_research
+                && serde_json::from_str::<serde_json::Value>(&result).is_ok_and(|value| {
+                    value["passed"] == false || value["verdict"] == "needs_work"
+                })),
+        });
+        if outcome == ToolOutcome::Succeeded
+            && let Ok(Action::TodoWrite { todos }) = action
+        {
+            emit(AgentEvent::TodosUpdated(todos));
+        }
+        Ok(())
+    }
+}
+
+/// One file edit to record as an undo checkpoint.
+struct FileEdit<'a> {
+    path: &'a str,
+    existed: bool,
+    backup_path: Option<&'a str>,
+    before_sha256: Option<&'a str>,
+    after_sha256: Option<&'a str>,
+}
+
+impl<'a> From<&'a builder_tools::FileMutationRecord> for FileEdit<'a> {
+    fn from(record: &'a builder_tools::FileMutationRecord) -> Self {
+        Self {
+            path: &record.relative_path,
+            existed: record.existed,
+            backup_path: record.backup_path.as_deref(),
+            before_sha256: record.before_sha256.as_deref(),
+            after_sha256: Some(&record.after_sha256),
+        }
+    }
+}
+
+fn uncovered(path: &str, reason: &str) -> String {
+    format!(
+        "WARNING: /undo will not restore {path}: its checkpoint could not be recorded ({reason})."
+    )
+}
+
+fn uncovered_all(edits: &[FileEdit<'_>], reason: &str) -> String {
+    edits
+        .iter()
+        .map(|edit| uncovered(edit.path, reason))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A tool result followed by any warnings about its side effects.
+fn with_warnings(result: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        result
+    } else {
+        format!("{result}\n\n{}", warnings.join("\n"))
+    }
+}
+
+/// A tool call put to the approve callback.
+///
+/// It dereferences to the [`Action`]. `ask_reason` carries the decision the
+/// agent already made when it admitted the call: a `[permissions]` ask applies
+/// (the reason names the rule, or what could not be seen through), so the user
+/// is asked whatever grants or the approval mode say. The callback reads it
+/// instead of judging the rules again, and shows the reason.
+pub struct Approval<'a> {
+    pub action: &'a Action,
+    pub ask_reason: Option<&'a str>,
+}
+
+impl std::ops::Deref for Approval<'_> {
+    type Target = Action;
+
+    fn deref(&self) -> &Action {
+        self.action
+    }
+}
+
+/// A claimed call awaiting execution.
+struct Admitted<'a> {
+    call: &'a ToolCall,
+    action: Result<Action>,
+    detail: String,
+    /// Why the guards answer this call instead of running it.
+    refusal: Option<String>,
+    /// Why a `[permissions]` ask applies: the user answers before it runs.
+    asked: Option<String>,
+    /// What the `PostToolUse` hooks said about the result, for the model.
+    feedback: Option<String>,
+}
+
+/// The result recorded for a call the guards will not run. The run goes on:
+/// the model reads this and chooses something else.
+fn refusal(violation: &ToolGuardViolation<'_>) -> String {
+    match violation {
+        ToolGuardViolation::Blocked {
+            call,
+            outcome: ToolOutcome::Denied,
+        } => format!(
+            "NOT RUN: the user denied this exact {} request earlier, and it stays denied until their next message. Choose a different action or ask the user.",
+            call.function.name
+        ),
+        ToolGuardViolation::Blocked { call, outcome } => format!(
+            "NOT RUN: an identical {} request already ran and its outcome is {} (it timed out or was interrupted after starting). Check what it changed before relying on it. The identical request stays blocked until the user's next message; a different or corrected request runs normally.",
+            call.function.name,
+            blocked_outcome_name(*outcome)
+        ),
+        ToolGuardViolation::Repeated { call, prior_count } => format!(
+            "NOT RUN: this identical {} request already ran {prior_count} times since the latest user message or file change, so its result would not change. Use the recorded result, change something first, or answer the user.",
+            call.function.name
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{ApprovalMode, SYSTEM};
+    use builder_config::Profile;
+    use builder_core::domain::{
+        protocol::{Function, Message},
+        session::SessionRepository,
+    };
+    use builder_provider::Event;
+    use builder_store::Store;
+    use serde_json::{Value, json};
+
+    struct NoModel;
+
+    impl Provider for NoModel {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            unreachable!("admission never generates")
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_skill_read_runs_in_a_parallel_group_and_closes_as_retryable_when_interrupted() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("skill", "t", home.path(), SYSTEM).unwrap();
+        let agent = Agent::new(
+            NoModel,
+            Profile::default(),
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            None,
+        );
+        let calls = [
+            call("a", "read_file", json!({"path": "x"})),
+            call("b", "read_skill", json!({"name": "deploy"})),
+            call("c", "search", json!({"query": "q"})),
+        ];
+        let refs: Vec<&ToolCall> = calls.iter().collect();
+        let admitted = agent
+            .admit(&mut store, &refs, false, 0, &mut |_| {})
+            .unwrap();
+        assert_eq!(admitted.len(), 3, "one group, not three rounds");
+        // Interrupted before it finished, it changed nothing, so it closes as a
+        // retryable failure and never as an uncertain outcome.
+        assert!(
+            store
+                .close_interrupted_side_effect_free_tool(&session, "b")
+                .unwrap()
+        );
+    }
+}

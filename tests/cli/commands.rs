@@ -5,12 +5,10 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
+use builder_config::{Config, EmbeddingBackend, Profile, Secret};
+use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, EmbeddingBackend, Profile, Secret},
-    domain::protocol::{Message, Role},
-    store::Store,
-};
+use builder_store::Store;
 use serde_json::{Value, json};
 use std::{path::Path, process::Output, time::Duration};
 
@@ -224,7 +222,7 @@ async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
     local
         .headers
         .insert("X-Org".into(), Secret::Literal("org-doctor-secret".into()));
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -457,10 +455,7 @@ async fn config_connect_adds_a_preset_and_refuses_to_replace_a_profile() {
     let workspace = tempfile::tempdir().unwrap();
     let cli = Cli::new(home.path(), workspace.path());
     let presets = ok(&cli.run(&["config", "presets"]).await);
-    for id in builder_core::config::all_presets()
-        .iter()
-        .map(|preset| preset.id)
-    {
+    for id in builder_config::all_presets().iter().map(|preset| preset.id) {
         assert!(presets.contains(id), "{id} missing from {presets}");
     }
 
@@ -471,7 +466,7 @@ async fn config_connect_adds_a_preset_and_refuses_to_replace_a_profile() {
     let config = Config::load(home.path()).unwrap();
     assert_eq!(
         config.profiles["work"].base_url,
-        builder_core::config::ANTHROPIC_BASE_URL
+        builder_config::ANTHROPIC_BASE_URL
     );
     assert_eq!(config.default_profile, "local");
 
@@ -1777,7 +1772,7 @@ async fn doctor_and_models_still_work_when_a_trusted_projects_file_is_broken() {
     let workspace = tempfile::tempdir().unwrap();
     save_config(home.path(), &server.url, true);
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -1836,7 +1831,7 @@ async fn model_text_through_a_project_alias_says_where_it_went_and_pick_model_ex
             ..Profile::default()
         },
     );
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -1889,7 +1884,7 @@ async fn an_error_that_is_not_the_projects_is_not_labelled_as_one() {
     let workspace = tempfile::tempdir().unwrap();
     save_config(home.path(), &server.url, true);
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -1941,7 +1936,7 @@ async fn an_alias_that_moves_the_profile_leaves_the_endpoint_flags_behind() {
     let workspace = tempfile::tempdir().unwrap();
     two_profiles(home.path(), &server.url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -2004,7 +1999,7 @@ async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable
     let workspace = tempfile::tempdir().unwrap();
     two_profiles(home.path(), &server.url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -2028,7 +2023,7 @@ async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable
         "https://other.example/v1",
     );
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -2072,7 +2067,7 @@ async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_c
     let workspace = tempfile::tempdir().unwrap();
     two_profiles(home.path(), &url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -2161,7 +2156,7 @@ async fn a_project_alias_that_is_a_command_word_or_has_a_slash_is_skipped_with_a
     let workspace = tempfile::tempdir().unwrap();
     two_profiles(home.path(), &server.url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();

@@ -1,17 +1,15 @@
 //! Integration tests for git worktree write-subagents, optional model override,
 //! approval/plan-mode gating, and concurrent workspace isolation.
 
-use builder::agent::{
+use builder_app::agent::{
     Agent, AgentEvent, ApprovalMode, RunOptions, SYSTEM,
     worktree::{IsolatedWorktree, WorktreeManager},
 };
+use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Profile, SessionRuntimeConfig},
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::{Store, ToolOutcome},
-};
 use builder_provider::{Event, Provider};
+use builder_store::{Store, ToolOutcome};
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::{collections::HashMap, fs, path::Path, process::Command, sync::Mutex};
@@ -663,7 +661,7 @@ async fn plan_mode_blocks_worktree_subagents_while_allowing_readonly_subagents()
         )],
     );
 
-    let mut plan_router = builder::agent::MacroPhaseRouter::new(
+    let mut plan_router = builder_app::agent::MacroPhaseRouter::new(
         "local".into(),
         Profile::default(),
         Default::default(),
@@ -689,7 +687,7 @@ async fn plan_mode_blocks_worktree_subagents_while_allowing_readonly_subagents()
 
     let wt_result = f.store.tool_result(&f.session, "plan-wt").unwrap().unwrap();
     assert!(
-        wt_result.starts_with(builder::agent::PLAN_MODE_REFUSAL_PREFIX),
+        wt_result.starts_with(builder_app::agent::PLAN_MODE_REFUSAL_PREFIX),
         "{wt_result}"
     );
     assert_eq!(agent.provider.child_requests().len(), 1);
@@ -961,7 +959,7 @@ fn worktree_subagent_action_always_has_execute_risk() {
 
 #[tokio::test]
 async fn undo_reverts_worktree_applied_modified_added_and_deleted_files() {
-    use builder::agent::undo::UndoManager;
+    use builder_app::agent::undo::UndoManager;
 
     let mut f = Fixture::new_git();
     let prompt = "Edit src/lib.rs, add created.txt, and delete README.md.";
@@ -1278,7 +1276,7 @@ async fn a_child_that_never_reported_is_not_applied() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_io_failure_midway_reports_the_files_applied_and_keeps_their_undo_records() {
-    use builder::agent::undo::UndoManager;
+    use builder_app::agent::undo::UndoManager;
     use std::os::unix::fs::PermissionsExt;
 
     let mut f = Fixture::new_git();
@@ -1333,7 +1331,7 @@ async fn an_io_failure_midway_reports_the_files_applied_and_keeps_their_undo_rec
 #[cfg(unix)]
 #[tokio::test]
 async fn a_cleanup_failure_after_apply_is_a_warning_and_keeps_the_checkpoints() {
-    use builder::agent::undo::UndoManager;
+    use builder_app::agent::undo::UndoManager;
     use std::os::unix::fs::PermissionsExt;
 
     // A read-only directory the worktree cannot delete; root ignores that.

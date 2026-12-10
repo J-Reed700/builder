@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+builder-config = { path = "../builder-config" }
 builder-core = { path = "../builder-core" }
 url = "2"
 tempfile = "3"
@@ -44,8 +45,8 @@ test-support = []
 nix = { version = "0.30", features = ["signal", "process", "fs"] }
 
 [dev-dependencies]
+builder-config = { path = "../builder-config", features = ["test-support"] }
 builder-tools = { path = ".", features = ["test-support"] }
-builder-core = { path = "../builder-core", features = ["test-support"] }
 tempfile = "3"
 # The crate's own tests must build without relying on feature unification
 # with the application crate.

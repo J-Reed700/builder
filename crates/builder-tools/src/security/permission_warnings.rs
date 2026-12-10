@@ -7,10 +7,8 @@
 //! module cannot drift from it.
 
 use crate::{Action, Risk};
-use builder_core::{
-    config::PermissionsConfig,
-    domain::protocol::{Function, ToolCall},
-};
+use builder_config::PermissionsConfig;
+use builder_core::domain::protocol::{Function, ToolCall};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 

@@ -1,15 +1,13 @@
-use builder::{
+use builder_app::{
     agent::{Agent, ApprovalMode, SYSTEM},
     memory::MemoryRuntime,
 };
+use builder_config::Profile;
 use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::Store,
-};
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -529,13 +527,13 @@ async fn automatic_packet_is_bounded_even_with_large_preferences_and_task() {
 #[tokio::test]
 #[ignore = "Uses explicitly configured live embedding endpoint"]
 async fn live_embedding_index_survives_restart_and_retrieves_in_another_session() {
-    use builder_core::config::Config;
+    use builder_config::Config;
     let mut config = Config::load(std::path::Path::new(
         &std::env::var("BUILDER_LIVE_CONFIG_HOME").unwrap(),
     ))
     .unwrap();
     config.memory.enabled = true;
-    config.memory.embedding_backend = builder_core::config::EmbeddingBackend::Remote;
+    config.memory.embedding_backend = builder_config::EmbeddingBackend::Remote;
     config.memory.embedding_profile = Some("Nomic Embed (llama.cpp)".into());
     config.memory.query_prefix = "search_query: ".into();
     config.memory.document_prefix = "search_document: ".into();
@@ -594,7 +592,7 @@ async fn live_embedding_index_survives_restart_and_retrieves_in_another_session(
 #[tokio::test]
 async fn hybrid_indexing_is_durable_and_endpoint_failure_falls_back_without_losing_notes() {
     use axum::{Json, Router, http::StatusCode, routing::post};
-    use builder_core::config::{Config, ModelRole};
+    use builder_config::{Config, ModelRole};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -630,7 +628,7 @@ async fn hybrid_indexing_is_durable_and_endpoint_failure_falls_back_without_losi
     let mut config = Config::default();
     config.profiles.insert("embedding-test".into(), profile);
     config.memory.enabled = true;
-    config.memory.embedding_backend = builder_core::config::EmbeddingBackend::Remote;
+    config.memory.embedding_backend = builder_config::EmbeddingBackend::Remote;
     config.memory.embedding_profile = Some("embedding-test".into());
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
@@ -753,7 +751,7 @@ async fn ineligible_batches_do_not_call_extractor_and_finals_do_not_run_maintena
 #[tokio::test]
 async fn embedding_deadline_opens_circuit_and_preserves_lexical_results() {
     use axum::{Router, routing::post};
-    use builder_core::config::{Config, ModelRole};
+    use builder_config::{Config, ModelRole};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -782,7 +780,7 @@ async fn embedding_deadline_opens_circuit_and_preserves_lexical_results() {
         },
     );
     config.memory.enabled = true;
-    config.memory.embedding_backend = builder_core::config::EmbeddingBackend::Remote;
+    config.memory.embedding_backend = builder_config::EmbeddingBackend::Remote;
     config.memory.embedding_profile = Some("embed".into());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let home = tempfile::tempdir().unwrap();
@@ -811,7 +809,7 @@ async fn embedding_deadline_opens_circuit_and_preserves_lexical_results() {
 #[tokio::test]
 async fn default_local_memory_never_contacts_a_saved_remote_profile() {
     use axum::{Router, routing::post};
-    use builder_core::config::{Config, EmbeddingBackend, ModelRole};
+    use builder_config::{Config, EmbeddingBackend, ModelRole};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -886,7 +884,7 @@ async fn default_local_memory_never_contacts_a_saved_remote_profile() {
 #[tokio::test]
 #[ignore = "Needs the explicitly installed local model; performs no model download or remote embedding request"]
 async fn local_semantic_vectors_persist_and_retrieve_offline() {
-    use builder_core::config::{Config, EmbeddingBackend};
+    use builder_config::{Config, EmbeddingBackend};
     let root = std::path::PathBuf::from(std::env::var("BUILDER_LOCAL_MODEL_DIR").unwrap());
     let local = builder_embedding::LocalEmbedding::new(Some(root.clone()));
     let vector = local.embed("An automobile is a vehicle.").await.unwrap();
@@ -1062,7 +1060,7 @@ async fn an_idle_pass_leaves_near_duplicate_and_old_notes_until_consolidation_is
     memory.maintain_index(&mut store, &workspace).await;
     assert_eq!(store.memory_list(&scope).unwrap().len(), 3);
 
-    let report = builder::memory::consolidate_memories(&mut store, &workspace).unwrap();
+    let report = builder_app::memory::consolidate_memories(&mut store, &workspace).unwrap();
     assert_eq!(
         (report.merged_duplicates, report.pruned_stale),
         (1, 1),
@@ -1133,7 +1131,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
         .unwrap();
     let mut profile = Profile::default();
     profile.pipeline.code_index_semantic = false;
-    builder::code_index::refresh(&mut store, &workspace, &profile.pipeline).unwrap();
+    builder_app::code_index::refresh(&mut store, &workspace, &profile.pipeline).unwrap();
     let agent = Agent::new(
         Replies {
             replies: Mutex::new(vec![Message::text(

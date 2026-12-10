@@ -1,10 +1,10 @@
 //! Bounded, language-aware code snapshotting. Parsing stays in the tool layer;
 //! durable generation publication stays in `builder-core`.
 use anyhow::{Context, Result, ensure};
-use builder_core::{
-    config::PipelineSettings,
-    domain::code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
-    domain::memory::digest,
+use builder_config::PipelineSettings;
+use builder_core::domain::{
+    code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
+    memory::digest,
 };
 use ignore::WalkBuilder;
 use std::{collections::BTreeSet, io::Read, path::Path};

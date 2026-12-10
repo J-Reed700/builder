@@ -154,7 +154,7 @@ pub enum RunStatus {
     Cancelled,
 }
 impl RunStatus {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",

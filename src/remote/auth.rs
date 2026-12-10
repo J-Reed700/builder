@@ -7,7 +7,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use builder_core::store::Store;
+use builder_store::Store;
 use serde_json::json;
 use std::{
     io::{Read, Write},

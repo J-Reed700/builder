@@ -1,0 +1,33 @@
+[package]
+name = "builder-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+builder-config = { path = "../builder-config" }
+builder-core = { path = "../builder-core" }
+builder-embedding = { path = "../builder-embedding" }
+builder-provider = { path = "../builder-provider" }
+builder-tools = { path = "../builder-tools" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+chrono = "0.4"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["full"] }
+notify = "8.2"
+futures-util = "0.3"
+url = "2"
+
+[dev-dependencies]
+builder-config = { path = "../builder-config", features = ["test-support"] }
+builder-store = { path = "../builder-store" }
+builder-tools = { path = "../builder-tools", features = ["test-support"] }
+tempfile = "3"
+rusqlite = { version = "0.37", features = ["bundled"] }

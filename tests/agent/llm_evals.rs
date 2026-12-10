@@ -1,14 +1,12 @@
 //! Deterministic graders plus opt-in real-model behavioral evaluations.
 //! No shell execution or access to the user's repositories is permitted.
 use anyhow::{Result, ensure};
-use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
+use builder_config::Config;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Config,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::Store,
-};
 use builder_provider::{Endpoint, Event};
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, time::Instant};
@@ -213,7 +211,7 @@ async fn seed(
                 session,
                 &id,
                 &format!("ERROR: Invalid tool request: {error}"),
-                builder_core::store::ToolOutcome::Failed,
+                builder_store::ToolOutcome::Failed,
             )?;
         }
         return Ok(());
@@ -545,7 +543,7 @@ async fn live_behavior_suite() -> Result<()> {
                 ApprovalMode::Ask,
                 Some(20),
             )
-            .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
+            .with_memory(builder_app::memory::MemoryRuntime::from_config(&config)?);
             let started = Instant::now();
             let mut prompts = 0;
             let mut prompt_bytes = 0;
