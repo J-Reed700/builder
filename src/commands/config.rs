@@ -197,6 +197,10 @@ where
 }
 
 pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
+    ensure!(
+        !(cli.pick_model && cli.model.is_some()),
+        "--model and --pick-model cannot be used together: --model names the model, --pick-model asks for one"
+    );
     if cli.pick_model {
         ensure!(
             matches!(
