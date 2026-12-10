@@ -101,6 +101,10 @@ pub trait Provider {
     fn parallel_capacity(&self) -> impl Future<Output = Option<usize>> {
         async { None }
     }
+    /// The `llama-gate` status, if the server runs that switcher.
+    fn gate_status(&self) -> impl Future<Output = Option<GateStatus>> {
+        async { None }
+    }
     /// The server's per-request context window in tokens, if it exposes one.
     /// Unknown capacity must never prevent normal generation.
     fn context_capacity(&self) -> impl Future<Output = Option<usize>> {

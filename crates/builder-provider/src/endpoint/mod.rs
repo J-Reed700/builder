@@ -6,7 +6,7 @@ use crate::endpoint::failure::{Failure, extract_http_error_detail, parse_retry_a
 use crate::endpoint::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
 use crate::protocol::reply::Reply;
 use crate::protocol::{Options, Protocol};
-use crate::{Event, OutputLimit, Provider, TransientFailure};
+use crate::{Event, GateStatus, OutputLimit, Provider, TransientFailure};
 use anyhow::{Context, Result, bail, ensure};
 use builder_core::{
     config::{
@@ -808,6 +808,10 @@ impl Provider for Endpoint {
 
     async fn parallel_capacity(&self) -> Option<usize> {
         self.props().await.and_then(|props| props.slots)
+    }
+
+    async fn gate_status(&self) -> Option<GateStatus> {
+        Endpoint::gate_status(self).await
     }
 
     async fn context_capacity(&self) -> Option<usize> {
