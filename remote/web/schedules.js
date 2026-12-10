@@ -1,7 +1,7 @@
 // Schedules.
 import { api } from './api.js';
 import { $, button, card, empty, error, guard, requestId, tag } from './dom.js';
-import { setDrawer } from './shell.js';
+import { setDrawer } from './drawer.js';
 import { folderOf, workspaceQuery } from './state.js';
 
 let scheduleRequest = '';
