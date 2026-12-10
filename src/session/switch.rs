@@ -49,7 +49,8 @@ impl Switch {
 
     /// Utility calls follow the profile whose routing they are read from.
     fn utility(&self, config: &Config) -> Result<Option<Profile>> {
-        self.stack.utility_target(
+        super::targets::utility_target(
+            &self.stack,
             config,
             &self.profile,
             &SessionInputs {
@@ -59,6 +60,7 @@ impl Switch {
                     on: String::new(),
                 },
             },
+            None,
         )
     }
 
@@ -130,11 +132,12 @@ impl Session {
 
     fn install(&mut self, derived: Switch) {
         self.profile_name = derived.name;
-        self.router.set_admission(
-            derived
-                .stack
-                .admission(self.config.clone(), self.inputs.clone()),
-        );
+        self.router.set_admission(super::targets::admission(
+            &derived.stack,
+            &self.config,
+            self.inputs.clone(),
+            None,
+        ));
         self.stack = derived.stack;
         self.flags = derived.flags;
         *self.overrides_mut() = derived.overrides;

@@ -254,8 +254,9 @@ pub(super) fn edit_overrides(
 }
 
 /// The roles of a chat as its router would use them: the router's own table,
-/// whose refusals are [`Stack::admission`]'s, the check every move the router
-/// proposes passes. Nothing here restates those rules.
+/// whose refusals are the admission every move the router proposes passes
+/// ([`crate::session::targets::admission`]). Nothing here restates those
+/// rules.
 pub(super) fn role_table(
     options: &RemoteOptions,
     user: &Config,
@@ -266,8 +267,10 @@ pub(super) fn role_table(
     let running = ChatProfile::effective(options, stack, overrides)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
+    let admission =
+        crate::session::targets::admission(stack, user, inputs, options.profile.as_deref());
     let router = MacroPhaseRouter::new(name.to_owned(), running, user.profiles.clone())
-        .with_admission(options.admission(stack, user, inputs));
+        .with_admission(admission);
     Ok(router.role_table())
 }
 

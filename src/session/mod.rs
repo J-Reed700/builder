@@ -16,6 +16,7 @@ mod approval;
 mod overrides;
 mod route;
 mod switch;
+pub mod targets;
 
 pub use approval::{AboveCeiling, admit_approval};
 pub use overrides::effective_profile;
@@ -145,7 +146,7 @@ impl Session {
             running,
             &config,
             &overrides,
-            stack.admission(config.clone(), inputs.clone()),
+            targets::admission(&stack, &config, inputs.clone(), None),
         );
         let permissions = PermissionPolicy::from_config(&stack.config().permissions);
         Self {
@@ -195,7 +196,7 @@ impl Session {
                     self.profile_name
                 )
             })?;
-        let admission = stack.admission(latest.clone(), self.inputs.clone());
+        let admission = targets::admission(&stack, &latest, self.inputs.clone(), None);
         self.router.refresh_profiles(latest.profiles.clone());
         self.router.set_admission(admission);
         self.config = latest;
@@ -204,17 +205,26 @@ impl Session {
     }
 
     /// The profile utility calls run on when the session runs `profile`
-    /// ([`Stack::utility_target`]).
+    /// ([`targets::utility_target`]).
     pub fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
-        self.stack
-            .utility_target(&self.config, profile, &SessionInputs::read(&self.inputs))
+        targets::utility_target(
+            &self.stack,
+            &self.config,
+            profile,
+            &SessionInputs::read(&self.inputs),
+            None,
+        )
     }
 
     /// The profile `memory.extraction_profile` names, derived like a role
-    /// target ([`Stack::extraction_target`]).
+    /// target ([`targets::extraction_target`]).
     pub fn extraction_target(&self) -> Result<Option<Profile>> {
-        self.stack
-            .extraction_target(&self.config, &SessionInputs::read(&self.inputs))
+        targets::extraction_target(
+            &self.stack,
+            &self.config,
+            &SessionInputs::read(&self.inputs),
+            None,
+        )
     }
 
     /// Tell the router about a command that may have changed the model. Only
