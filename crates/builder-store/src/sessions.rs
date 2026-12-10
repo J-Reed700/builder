@@ -1,0 +1,1140 @@
+//! The session repository over SQLite: session records and the pages that
+//! list them, the journal of messages and tool runs, cancellation and rewind,
+//! turn-linked file checkpoints, turn context and subagent child sessions.
+use super::{
+    INTERRUPTED_SIDE_EFFECT_FREE, SessionGuard, Store, insert_message, now, private_lock_options,
+    touch,
+};
+use anyhow::{Context, Result, bail, ensure};
+use builder_config::{Profile, ProfileOverrides, SessionProfileRepository};
+use builder_core::domain::{
+    execution::{AttemptOutcome, ToolOutcome, ToolRunState},
+    protocol::{Message, Role},
+    session::{
+        ChatSession, HistoryEntry, HistoryPage, RewindOutcome, Session, SessionLocks,
+        SessionRepository, TurnFileCheckpoint, TurnFileCheckpointInput,
+    },
+    todo::List,
+};
+use fs2::FileExt;
+use rusqlite::{OptionalExtension, Transaction, params};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Child sessions for delegated research. A child is an ordinary durable session
+/// linked to the tool call that started it, so its transcript has the same
+/// crash and audit guarantees. It stays out of session lists so it never
+/// competes with the user's own conversations.
+pub(super) const SUBAGENTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS subagent_sessions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    parent_id TEXT NOT NULL REFERENCES sessions(id),
+    call_id TEXT NOT NULL,
+    UNIQUE(parent_id, call_id));";
+
+/// Turn-linked file checkpoints backing `/undo` and file-restoring `/rewind`.
+/// Only the earliest pre-turn state per `(session_id, turn_id, path)` is kept
+/// in `existed` / `backup_path` / `before_sha256`, while `after_sha256` tracks
+/// the latest post-mutation hash.
+pub(super) const CHECKPOINTS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS turn_file_checkpoints (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    turn_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    existed INTEGER NOT NULL CHECK(existed IN (0, 1)),
+    backup_path TEXT,
+    before_sha256 TEXT,
+    after_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, turn_id, path)
+);
+CREATE INDEX IF NOT EXISTS turn_file_checkpoints_session_turn
+    ON turn_file_checkpoints(session_id, turn_id);
+PRAGMA user_version=17;
+";
+
+/// Request context that belongs to one user turn without being part of what
+/// the user said.
+pub(super) const TURN_CONTEXT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_context (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    user_seq INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY(session_id, user_seq));
+PRAGMA user_version=21;";
+
+fn insert_session(
+    tx: &Transaction<'_>,
+    title: &str,
+    profile: &str,
+    workspace: &Path,
+    system: &str,
+) -> Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sessions(id, title, profile, workspace, updated_at) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            id,
+            title.chars().take(80).collect::<String>(),
+            profile,
+            workspace.to_string_lossy(),
+            now()
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO messages(session_id,body) VALUES (?1,?2)",
+        params![
+            id,
+            serde_json::to_string(&Message::text(Role::System, system))?
+        ],
+    )?;
+    Ok(id)
+}
+
+/// Replace the saved overrides of a session inside `tx`; none saved means the
+/// row is removed.
+fn write_overrides(tx: &Transaction<'_>, id: &str, overrides: &ProfileOverrides) -> Result<()> {
+    if overrides.is_empty() {
+        tx.execute("DELETE FROM session_overrides WHERE session_id=?1", [id])?;
+    } else {
+        tx.execute(
+            "INSERT INTO session_overrides(session_id, overrides, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET overrides=excluded.overrides, updated_at=excluded.updated_at",
+            params![id, serde_json::to_string(overrides)?, now()],
+        )?;
+    }
+    Ok(())
+}
+
+fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        profile: row.get(2)?,
+        workspace: PathBuf::from(row.get::<_, String>(3)?),
+        updated_at: row.get(4)?,
+    })
+}
+
+/// Tie `context` to the user message `user_seq`, in the transaction that saves it.
+fn save_turn_context(
+    tx: &Transaction<'_>,
+    session: &str,
+    user_seq: i64,
+    context: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO turn_context(session_id,user_seq,body) VALUES (?1,?2,?3)",
+        params![session, user_seq, context],
+    )?;
+    Ok(())
+}
+
+/// Check that `turns` is a valid request given `active` user turns exist.
+fn ensure_turn_count(turns: usize, active: usize) -> Result<()> {
+    ensure!(turns >= 1, "Must undo at least 1 turn");
+    if active == 0 {
+        bail!("No previous user message to rewind");
+    }
+    ensure!(
+        turns <= active,
+        "Cannot undo {turns} turns: only {active} active turn(s) exist"
+    );
+    Ok(())
+}
+
+fn close_pending(tx: &Transaction<'_>, id: &str, messages: &[Message]) -> Result<usize> {
+    let pending = messages
+        .last()
+        .is_some_and(|m| m.role == Role::User || m.role == Role::Tool || !m.tool_calls.is_empty());
+    let mut uncertain = 0;
+    if pending {
+        let completed: HashSet<_> = messages
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        for call in messages.iter().flat_map(|m| &m.tool_calls) {
+            if completed.contains(call.id.as_str()) {
+                continue;
+            }
+            let run: Option<(String, Option<String>, bool)> = tx
+                .query_row(
+                    "SELECT state,result,side_effect_free FROM tool_runs WHERE session_id=?1 AND call_id=?2",
+                    params![id, call.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (result, outcome) = match run {
+                None => (
+                    "CANCELLED: User stopped this turn before this tool ran. Do not execute the cancelled request.".to_owned(),
+                    None,
+                ),
+                Some((state, Some(result), _)) if state == "finished" => (result, None),
+                Some((_, _, true)) => (
+                    INTERRUPTED_SIDE_EFFECT_FREE.to_owned(),
+                    Some(serde_json::to_string(&ToolOutcome::Failed)?),
+                ),
+                Some(_) => {
+                    uncertain += 1;
+                    (
+                        "ERROR: Execution uncertain after interruption. Do not rerun this tool; inspect any side effects before further mutations.".to_owned(),
+                        Some(serde_json::to_string(&ToolOutcome::Uncertain)?),
+                    )
+                }
+            };
+            tx.execute("INSERT INTO tool_runs(session_id,call_id,state,result,outcome) VALUES (?1,?2,'finished',?3,?4)
+                ON CONFLICT(session_id,call_id) DO UPDATE SET state='finished',result=excluded.result,
+                outcome=COALESCE(excluded.outcome,tool_runs.outcome)",
+                params![id, call.id, result, outcome])?;
+            insert_message(tx, id, &Message::tool(&call.id, result))?;
+        }
+        insert_message(
+            tx,
+            id,
+            &Message::text(
+                Role::Assistant,
+                "[Response cancelled by the user. Completed tool results remain valid; follow the user's next instruction.]",
+            ),
+        )?;
+    }
+    tx.execute(
+        "UPDATE attempts SET status='failed',detail='Turn stopped by user'
+        WHERE session_id=?1 AND status='running'",
+        [id],
+    )?;
+    Ok(uncertain)
+}
+
+impl SessionLocks for Store {
+    type Guard = SessionGuard;
+
+    fn lock(&self, id: &str) -> Result<SessionGuard> {
+        // Validate before using an externally supplied ID in a filename.
+        uuid::Uuid::parse_str(id).context("Invalid session ID")?;
+        let file = private_lock_options().open(self.home.join(format!("{id}.lock")))?;
+        file.try_lock_exclusive()
+            .context("This session is already open in another Builder process")?;
+        Ok(SessionGuard { file })
+    }
+}
+
+impl Store {
+    fn sessions_where(&self, filter: &str) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id,title,profile,workspace,updated_at FROM sessions {filter} ORDER BY updated_at DESC"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Session {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                profile: r.get(2)?,
+                workspace: PathBuf::from(r.get::<_, String>(3)?),
+                updated_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn chat_sessions(
+        &self,
+        workspace: &Path,
+        within: bool,
+        offset: u32,
+        archived: bool,
+        search: &str,
+    ) -> Result<Vec<ChatSession>> {
+        ensure!(search.len() <= 256, "Chat search must be at most 256 bytes");
+        // Session creation stores canonical paths. Preserve lookup of archived
+        // sessions when their workspace has since been removed.
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        // Prefix match by path component, without LIKE escaping concerns. Stored
+        // paths are canonical, so the boundary is the platform separator: a
+        // chat under `C:\root\apps` follows `C:\root` with `\`, never `/`.
+        let scope = if within {
+            format!(
+                "(s.workspace=?1 OR substr(s.workspace,1,length(?1)+1)=?1||'{}')",
+                std::path::MAIN_SEPARATOR_STR
+            )
+        } else {
+            "s.workspace=?1".to_owned()
+        };
+        let mut stmt = self.conn.prepare(&format!("SELECT s.id,s.title,s.profile,s.workspace,s.updated_at,COALESCE(m.archived,0)
+            FROM sessions s LEFT JOIN chat_metadata m ON m.session_id=s.id
+            WHERE {scope} AND s.id NOT IN (SELECT session_id FROM subagent_sessions) AND COALESCE(m.archived,0)=?2 AND instr(lower(s.title || ' ' || s.id), lower(?3))>0
+            ORDER BY s.updated_at DESC,s.id LIMIT 50 OFFSET ?4"))?;
+        Ok(stmt
+            .query_map(
+                params![workspace.to_string_lossy(), archived, search, offset],
+                |r| {
+                    Ok(ChatSession {
+                        session: session_row(r)?,
+                        archived: r.get(5)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn read_messages(&self, id: &str, filter: &str) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT body FROM messages WHERE session_id=?1 {filter} ORDER BY seq"
+        ))?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    fn claim(&self, session: &str, call: &str, side_effect_free: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO tool_runs(session_id,call_id,state,side_effect_free) VALUES (?1,?2,'started',?3)",
+            params![session, call, side_effect_free],
+        )? == 1)
+    }
+}
+
+impl SessionProfileRepository for Store {
+    fn save_session_profile(
+        &mut self,
+        id: &str,
+        profile: &str,
+        endpoint: &str,
+        overrides: &ProfileOverrides,
+    ) -> Result<()> {
+        ensure!(
+            !profile.trim().is_empty(),
+            "Session profile cannot be empty"
+        );
+        let tx = self.journal_transaction()?;
+        let updated = tx.execute(
+            "UPDATE sessions SET profile=?1, endpoint=?2 WHERE id=?3",
+            params![profile, endpoint, id],
+        )?;
+        ensure!(updated == 1, "Unknown session '{id}'");
+        write_overrides(&tx, id, overrides)?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        // The saved overrides may have held a literal that is now gone.
+        self.scrub_wal()
+    }
+
+    fn session_overrides(
+        &self,
+        id: &str,
+        base: &Profile,
+    ) -> Result<(ProfileOverrides, Vec<String>)> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT overrides FROM session_overrides WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => ProfileOverrides::restore(&json, base),
+            None => Ok((ProfileOverrides::default(), Vec::new())),
+        }
+    }
+}
+
+impl SessionRepository for Store {
+    fn create(
+        &mut self,
+        title: &str,
+        profile: &str,
+        workspace: &Path,
+        system: &str,
+    ) -> Result<String> {
+        let workspace = workspace
+            .canonicalize()
+            .context("Session workspace does not exist")?;
+        ensure!(workspace.is_dir(), "Session workspace must be a directory");
+        let tx = self.journal_transaction()?;
+        let id = insert_session(&tx, title, profile, &workspace, system)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn resolve(&self, prefix: &str) -> Result<Session> {
+        let matches: Vec<_> = self
+            .sessions_where("")?
+            .into_iter()
+            .filter(|s| s.id.starts_with(prefix))
+            .collect();
+        ensure!(
+            matches.len() == 1,
+            "Session prefix must match exactly one session (matched {})",
+            matches.len()
+        );
+        Ok(matches.into_iter().next().unwrap())
+    }
+
+    fn sessions(&self) -> Result<Vec<Session>> {
+        self.sessions_where("WHERE id NOT IN (SELECT session_id FROM subagent_sessions)")
+    }
+
+    fn session(&self, id: &str) -> Result<Session> {
+        uuid::Uuid::parse_str(id).context("Use a complete session ID")?;
+        Ok(self.conn.query_row(
+            "SELECT id,title,profile,workspace,updated_at FROM sessions WHERE id=?1",
+            [id],
+            session_row,
+        )?)
+    }
+
+    fn session_endpoint(&self, id: &str) -> Result<String> {
+        Ok(self
+            .conn
+            .query_row("SELECT endpoint FROM sessions WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    fn create_subagent(
+        &mut self,
+        parent: &str,
+        call_id: &str,
+        title: &str,
+        system: &str,
+    ) -> Result<String> {
+        ensure!(!call_id.is_empty(), "Subagent call ID is empty");
+        let tx = self.journal_transaction()?;
+        let (profile, workspace): (String, String) = tx
+            .query_row(
+                "SELECT profile,workspace FROM sessions WHERE id=?1",
+                [parent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .context("Parent session not found")?;
+        let nested: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subagent_sessions WHERE session_id=?1)",
+            [parent],
+            |r| r.get(0),
+        )?;
+        ensure!(!nested, "A subagent cannot start another subagent");
+        let id = insert_session(&tx, title, &profile, &PathBuf::from(workspace), system)?;
+        tx.execute(
+            "INSERT INTO subagent_sessions VALUES (?1,?2,?3)",
+            params![id, parent, call_id],
+        )
+        .context("This tool call already started a subagent")?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn is_subagent(&self, session: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subagent_sessions WHERE session_id=?1)",
+            [session],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn reopen(&self) -> Result<Self> {
+        Self::open(&self.home)
+    }
+
+    fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage> {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,active,CASE WHEN length(CAST(body AS BLOB))<=8388608 THEN body ELSE NULL END FROM messages WHERE session_id=?1 AND seq<?2 AND (active=1 OR ?3) ORDER BY seq DESC LIMIT 26",
+        )?;
+        let mut rows = stmt.query(params![id, before, include_archived])?;
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            if entries.len() == 25 {
+                more = true;
+                break;
+            }
+            let body: Option<String> = row.get(2)?;
+            let body = body.context(
+                "A transcript message exceeds the 8 MiB browser limit; inspect it locally",
+            )?;
+            if bytes + body.len() > MAX_BYTES {
+                more = true;
+                break;
+            }
+            bytes += body.len();
+            let message: Message = serde_json::from_str(&body)?;
+            let mut image_markers = BTreeMap::new();
+            for (at, image) in message.images.iter().enumerate() {
+                if !self.image_stored(&image.hash)? {
+                    image_markers.insert(at, image.unavailable_marker());
+                }
+            }
+            entries.push(HistoryEntry {
+                seq: row.get(0)?,
+                active: row.get(1)?,
+                message,
+                image_markers,
+            });
+        }
+        let next_before = if more {
+            entries.last().map(|entry| entry.seq)
+        } else {
+            None
+        };
+        entries.reverse();
+        Ok(HistoryPage {
+            entries,
+            next_before,
+        })
+    }
+
+    fn chat_archived(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT archived FROM chat_metadata WHERE session_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    fn chat_sessions_page(
+        &self,
+        workspace: &Path,
+        offset: u32,
+        archived: bool,
+        search: &str,
+    ) -> Result<Vec<ChatSession>> {
+        self.chat_sessions(workspace, false, offset, archived, search)
+    }
+
+    fn chat_sessions_within(
+        &self,
+        root: &Path,
+        offset: u32,
+        archived: bool,
+        search: &str,
+    ) -> Result<Vec<ChatSession>> {
+        self.chat_sessions(root, true, offset, archived, search)
+    }
+
+    fn rename_chat(&self, id: &str, title: &str) -> Result<()> {
+        ensure!(
+            !title.trim().is_empty()
+                && title.chars().count() <= 80
+                && !title.chars().any(char::is_control),
+            "Chat title must contain 1–80 characters without control characters"
+        );
+        ensure!(
+            self.conn.execute(
+                "UPDATE sessions SET title=?2 WHERE id=?1",
+                params![id, title.trim()]
+            )? == 1,
+            "Chat not found"
+        );
+        Ok(())
+    }
+
+    fn archive_chat(&self, id: &str, archived: bool) -> Result<()> {
+        self.session(id)?;
+        self.conn.execute("INSERT INTO chat_metadata(session_id,archived) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET archived=excluded.archived",params![id,archived])?;
+        Ok(())
+    }
+
+    fn chat_tip(&self, id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?1 AND active=1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn chat_pending(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT json_extract(body,'$.role') IN ('user','tool') OR COALESCE(json_array_length(body,'$.tool_calls'),0)>0 FROM messages WHERE session_id=?1 AND active=1 ORDER BY seq DESC LIMIT 1",[id],|r|r.get(0)).optional()?.unwrap_or(false))
+    }
+
+    fn messages(&self, id: &str) -> Result<Vec<Message>> {
+        let checkpoint: Option<(i64, String)> = self.conn.query_row(
+            "SELECT through_seq,context FROM context_checkpoints WHERE session_id=?1 AND active=1 ORDER BY id DESC LIMIT 1",
+            [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((through, context)) = checkpoint else {
+            return self.history_messages(id);
+        };
+        let mut messages: Vec<Message> = serde_json::from_str(&context)?;
+        messages.extend(self.read_messages(id, &format!("AND active=1 AND seq>{through}"))?);
+        Ok(messages)
+    }
+
+    fn history_messages(&self, id: &str) -> Result<Vec<Message>> {
+        self.read_messages(id, "AND active=1")
+    }
+
+    fn archived_messages(&self, id: &str) -> Result<Vec<Message>> {
+        self.read_messages(id, "AND (active=0 OR seq<=(SELECT MAX(through_seq) FROM context_checkpoints WHERE session_id=messages.session_id))")
+    }
+
+    fn checkpoint_messages(&self, id: &str) -> Result<Option<Vec<Message>>> {
+        let context: Option<String> = self.conn.query_row(
+            "SELECT context FROM context_checkpoints WHERE session_id=?1 AND active=1 ORDER BY id DESC LIMIT 1",
+            [id], |r| r.get(0)).optional()?;
+        context
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    fn checkpoint(&mut self, id: &str, expected: &[Message], context: &[Message]) -> Result<()> {
+        ensure!(
+            self.messages(id)? == expected,
+            "Conversation changed while compacting; history is intact"
+        );
+        let tx = self.journal_transaction()?;
+        let through: i64 = tx.query_row(
+            "SELECT MAX(seq) FROM messages WHERE session_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE context_checkpoints SET active=0 WHERE session_id=?1",
+            [id],
+        )?;
+        tx.execute("INSERT INTO context_checkpoints(session_id,through_seq,context,created_at) VALUES (?1,?2,?3,?4)",
+            params![id, through, serde_json::to_string(context)?, now()])?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn append(&mut self, id: &str, message: &Message) -> Result<()> {
+        let tx = self.journal_transaction()?;
+        insert_message(&tx, id, message)?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn user_sources(&self, id: &str) -> Result<Vec<(i64, Message)>> {
+        let mut stmt = self.conn.prepare("SELECT seq,body FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body, '$.role')='user' ORDER BY seq")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (seq, body) = row?;
+            Ok((seq, serde_json::from_str(&body)?))
+        })
+        .collect()
+    }
+
+    fn latest_user_seq(&self, session: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'",[session],|r|r.get(0))?)
+    }
+
+    fn used_call_ids(&self, id: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(call.value, '$.id') FROM messages AS message,
+             json_each(message.body, '$.tool_calls') AS call WHERE message.session_id=?1",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn reused_call_ids(&self, id: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(call.value, '$.id') FROM messages AS message,
+             json_each(message.body, '$.tool_calls') AS call WHERE message.session_id=?1
+             GROUP BY json_extract(call.value, '$.id') HAVING COUNT(*) > 1",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn tool_result_seqs(&self, id: &str) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(body, '$.tool_call_id'), seq
+             FROM messages
+             WHERE session_id=?1 AND active=1
+               AND json_extract(body, '$.role')='tool'
+               AND json_extract(body, '$.tool_call_id') IS NOT NULL
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn turn_context(&self, session: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT body FROM turn_context WHERE session_id=?1 AND user_seq=(
+                   SELECT MAX(seq) FROM messages WHERE session_id=?1 AND active=1
+                   AND json_extract(body,'$.role')='user')",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn todos(&self, session: &str) -> Result<Option<List>> {
+        Ok(List::latest(
+            &self.history_messages(session)?,
+            &self.tool_outcomes(session)?,
+        ))
+    }
+
+    fn interrupt_attempts(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE attempts SET status='failed',detail='Interrupted by user'
+            WHERE session_id=?1 AND status='running'",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    fn begin_attempt(&self, id: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO attempts(session_id,started_at,status) VALUES (?1,?2,'running')",
+            params![id, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn finish_attempt(&self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE attempts SET status=?2,detail=?3 WHERE id=?1",
+            params![attempt, status.as_str(), detail],
+        )?;
+        Ok(())
+    }
+
+    fn claim_tool(&self, session: &str, call: &str) -> Result<bool> {
+        self.claim(session, call, false)
+    }
+
+    fn claim_side_effect_free_tool(&self, session: &str, call: &str) -> Result<bool> {
+        self.claim(session, call, true)
+    }
+
+    fn close_interrupted_side_effect_free_tool(
+        &mut self,
+        session: &str,
+        call: &str,
+    ) -> Result<bool> {
+        let free: bool = self
+            .conn
+            .query_row(
+                "SELECT side_effect_free FROM tool_runs WHERE session_id=?1 AND call_id=?2 AND state='started'",
+                params![session, call],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if free {
+            self.complete_tool_with_outcome(
+                session,
+                call,
+                INTERRUPTED_SIDE_EFFECT_FREE,
+                ToolOutcome::Failed,
+            )?;
+        }
+        Ok(free)
+    }
+
+    fn tool_run_state(&self, session: &str, call: &str) -> Result<ToolRunState> {
+        let state = self
+            .conn
+            .query_row(
+                "SELECT state FROM tool_runs WHERE session_id=?1 AND call_id=?2",
+                params![session, call],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match state.as_deref() {
+            None => Ok(ToolRunState::Unclaimed),
+            Some("started") => Ok(ToolRunState::Started),
+            Some("finished") => Ok(ToolRunState::Finished),
+            Some(state) => anyhow::bail!("Unknown durable tool state: {state}"),
+        }
+    }
+
+    fn tool_result(&self, session: &str, call: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT result FROM tool_runs WHERE session_id=?1 AND call_id=?2")?;
+        let mut rows = stmt.query(params![session, call])?;
+        Ok(match rows.next()? {
+            Some(r) => r.get(0)?,
+            None => None,
+        })
+    }
+
+    fn restore_finished_tool_message(&mut self, session: &str, call: &str) -> Result<bool> {
+        let tx = self.journal_transaction()?;
+        let (state, result, outcome): (String, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT state,result,outcome FROM tool_runs WHERE session_id=?1 AND call_id=?2",
+                params![session, call],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .context("Tool run is missing")?;
+        ensure!(state == "finished", "Tool run is not finished");
+        let was_uncertain = result.is_none()
+            || outcome
+                .as_deref()
+                .map(serde_json::from_str::<ToolOutcome>)
+                .transpose()?
+                == Some(ToolOutcome::Uncertain);
+        let (result, uncertain) = match result {
+            Some(result) => (result, None),
+            None => (
+                "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into(),
+                Some(serde_json::to_string(&ToolOutcome::Uncertain)?),
+            ),
+        };
+        tx.execute(
+            "UPDATE tool_runs SET result=?3,outcome=COALESCE(?4,outcome)
+             WHERE session_id=?1 AND call_id=?2 AND state='finished'",
+            params![session, call, result, uncertain],
+        )?;
+        insert_message(&tx, session, &Message::tool(call, result))?;
+        touch(&tx, session)?;
+        tx.commit()?;
+        Ok(was_uncertain)
+    }
+
+    fn complete_tool(&mut self, session: &str, call: &str, result: &str) -> Result<()> {
+        self.complete_tool_with_outcome(session, call, result, ToolOutcome::Unknown)
+    }
+
+    fn complete_tool_with_outcome(
+        &mut self,
+        session: &str,
+        call: &str,
+        result: &str,
+        outcome: ToolOutcome,
+    ) -> Result<()> {
+        let tx = self.journal_transaction()?;
+        let state: String = tx
+            .query_row(
+                "SELECT state FROM tool_runs WHERE session_id=?1 AND call_id=?2",
+                params![session, call],
+                |r| r.get(0),
+            )
+            .context("Tool must be claimed before completion")?;
+        if state == "finished" {
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE tool_runs SET state='finished',result=?3,outcome=?4 WHERE session_id=?1 AND call_id=?2 AND state='started'",
+            params![session, call, result, serde_json::to_string(&outcome)?],
+        )?;
+        tx.execute(
+            "INSERT INTO messages(session_id,body) VALUES (?1,?2)",
+            params![
+                session,
+                serde_json::to_string(&Message::tool(call, result.into()))?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn tool_outcomes(&self, session: &str) -> Result<HashMap<String, ToolOutcome>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT call_id,outcome FROM tool_runs WHERE session_id=?1 AND outcome IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (id, outcome) = row?;
+            Ok((id, serde_json::from_str(&outcome)?))
+        })
+        .collect()
+    }
+
+    fn interrupt_turn(&mut self, id: &str, next: Option<&str>) -> Result<usize> {
+        self.interrupt_with(
+            id,
+            next.map(|prompt| Message::text(Role::User, prompt)),
+            None,
+        )
+    }
+
+    fn interrupt_turn_with_context(
+        &mut self,
+        id: &str,
+        next: Option<&str>,
+        context: Option<&str>,
+    ) -> Result<usize> {
+        self.interrupt_with(
+            id,
+            next.map(|prompt| Message::text(Role::User, prompt)),
+            context,
+        )
+    }
+
+    fn interrupt_with(
+        &mut self,
+        id: &str,
+        next: Option<Message>,
+        context: Option<&str>,
+    ) -> Result<usize> {
+        if let Some(message) = &next {
+            ensure!(
+                !message.content.as_deref().unwrap_or("").trim().is_empty(),
+                "Prompt is empty"
+            );
+        }
+        let messages = self.messages(id)?;
+        let tx = self.journal_transaction()?;
+        let uncertain = close_pending(&tx, id, &messages)?;
+        if let Some(message) = next {
+            let seq = insert_message(&tx, id, &message)?;
+            if let Some(context) = context {
+                save_turn_context(&tx, id, seq, context)?;
+            }
+            tx.execute("DELETE FROM composer_drafts WHERE session_id=?1", [id])?;
+        }
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(uncertain)
+    }
+
+    fn rewind(&mut self, id: &str) -> Result<(String, usize)> {
+        let outcome = self.rewind_turns(id, 1, false, true)?;
+        Ok((outcome.prompt, outcome.uncertain))
+    }
+
+    fn rewind_turns(
+        &mut self,
+        id: &str,
+        turns: usize,
+        files_restored: bool,
+        save_draft: bool,
+    ) -> Result<RewindOutcome> {
+        let messages = self.history_messages(id)?;
+        let tx = self.journal_transaction()?;
+        let user_turns: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq,body FROM messages WHERE session_id=?1 AND active=1
+                 AND json_extract(body, '$.role')='user' ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![id, turns as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        ensure_turn_count(turns, user_turns.len())?;
+        let (cutoff_seq, body) = user_turns.last().expect("non-empty user_turns");
+        let cutoff_seq = *cutoff_seq;
+        let prompt = serde_json::from_str::<Message>(body)?
+            .content
+            .unwrap_or_default();
+        let uncertain = close_pending(&tx, id, &messages)?;
+        let had_tool_calls = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM messages
+                WHERE session_id=?1 AND active=1 AND seq>=?2
+                  AND json_array_length(json_extract(body, '$.tool_calls')) > 0
+            )",
+            params![id, cutoff_seq],
+            |r| r.get::<_, bool>(0),
+        )?;
+        tx.execute(
+            "UPDATE context_checkpoints SET active=0 WHERE session_id=?1",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE messages SET active=0 WHERE session_id=?1 AND seq>=?2 AND active=1",
+            params![id, cutoff_seq],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_file_checkpoints WHERE session_id=?1 AND turn_id>=?2",
+            params![id, cutoff_seq],
+        )?;
+        // Keep the current filesystem state explicit when removing tool context.
+        if had_tool_calls {
+            let notice = if files_restored {
+                "The user rewound the last conversation turn(s) and restored tracked workspace files to their pre-turn state. Its transcript is archived. Non-file side effects (such as shell commands) are not undone; inspect current files before editing or repeating actions."
+            } else {
+                "The user rewound the last conversation turn. Its transcript is archived. Workspace changes from that turn remain; inspect current files before editing or repeating actions. Any interrupted execution may have had side effects."
+            };
+            insert_message(&tx, id, &Message::text(Role::System, notice))?;
+        }
+        if save_draft {
+            tx.execute(
+                "INSERT INTO composer_drafts(session_id,prompt) VALUES (?1,?2)
+                ON CONFLICT(session_id) DO UPDATE SET prompt=excluded.prompt",
+                params![id, prompt],
+            )?;
+        }
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(RewindOutcome {
+            prompt,
+            uncertain,
+            cutoff_seq,
+            turns_rewound: turns,
+        })
+    }
+
+    fn close_pending_turn(&mut self, id: &str) -> Result<usize> {
+        let messages = self.messages(id)?;
+        let tx = self.journal_transaction()?;
+        let uncertain = close_pending(&tx, id, &messages)?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(uncertain)
+    }
+
+    fn clear(&mut self, id: &str) -> Result<usize> {
+        let tx = self.journal_transaction()?;
+        let (system_seq, active): (i64, i64) = tx
+            .query_row(
+                "SELECT (SELECT seq FROM messages WHERE session_id=?1
+                    AND json_extract(body,'$.role')='system' ORDER BY seq LIMIT 1),
+                 (SELECT COUNT(*) FROM messages WHERE session_id=?1 AND active=1)",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .context("Session not found")?;
+        let archived = if active <= 1 {
+            0
+        } else {
+            tx.execute(
+                "UPDATE messages SET active=0 WHERE session_id=?1 AND active=1 AND seq>?2",
+                params![id, system_seq],
+            )?
+        };
+        tx.execute(
+            "UPDATE context_checkpoints SET active=0 WHERE session_id=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_file_checkpoints WHERE session_id=?1",
+            [id],
+        )?;
+        touch(&tx, id)?;
+        tx.commit()?;
+        Ok(archived)
+    }
+
+    fn composer_draft(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT prompt FROM composer_drafts WHERE session_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn record_turn_file_checkpoint(&mut self, input: &TurnFileCheckpointInput<'_>) -> Result<bool> {
+        let tx = self.journal_transaction()?;
+        let already_exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM turn_file_checkpoints
+                WHERE session_id=?1 AND turn_id=?2 AND path=?3
+            )",
+            params![input.session_id, input.turn_id, input.path],
+            |r| r.get(0),
+        )?;
+        if already_exists {
+            tx.execute(
+                "UPDATE turn_file_checkpoints
+                 SET after_sha256=?4
+                 WHERE session_id=?1 AND turn_id=?2 AND path=?3",
+                params![
+                    input.session_id,
+                    input.turn_id,
+                    input.path,
+                    input.after_sha256
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO turn_file_checkpoints(
+                    session_id, turn_id, path, existed, backup_path,
+                    before_sha256, after_sha256, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    input.session_id,
+                    input.turn_id,
+                    input.path,
+                    input.existed,
+                    input.backup_path,
+                    input.before_sha256,
+                    input.after_sha256,
+                    now(),
+                ],
+            )?;
+        }
+        touch(&tx, input.session_id)?;
+        tx.commit()?;
+        Ok(!already_exists)
+    }
+
+    fn turn_file_checkpoints_from(
+        &self,
+        session_id: &str,
+        min_turn_id: i64,
+    ) -> Result<Vec<TurnFileCheckpoint>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, turn_id, path, existed, backup_path,
+                    before_sha256, after_sha256, created_at
+             FROM turn_file_checkpoints
+             WHERE session_id=?1 AND turn_id>=?2
+             ORDER BY turn_id ASC, path ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id, min_turn_id], |r| {
+            Ok(TurnFileCheckpoint {
+                session_id: r.get(0)?,
+                turn_id: r.get(1)?,
+                path: r.get(2)?,
+                existed: r.get(3)?,
+                backup_path: r.get(4)?,
+                before_sha256: r.get(5)?,
+                after_sha256: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn turn_file_checkpoints_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<TurnFileCheckpoint>> {
+        self.turn_file_checkpoints_from(session_id, 0)
+    }
+
+    fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>> {
+        let canonical = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        let workspace_str = canonical.to_string_lossy();
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT c.backup_path
+             FROM turn_file_checkpoints c
+             JOIN sessions s ON s.id = c.session_id
+             WHERE s.workspace=?1 AND c.backup_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([workspace_str.as_ref()], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+    }
+
+    fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64> {
+        let active = self.active_user_turn_seqs(session_id)?;
+        ensure_turn_count(turns, active.len())?;
+        Ok(active[active.len() - turns])
+    }
+
+    fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq FROM messages
+             WHERE session_id=?1 AND active=1
+               AND json_extract(body, '$.role')='user'
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}

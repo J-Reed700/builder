@@ -8,14 +8,12 @@ use crate::protocol::reply::Reply;
 use crate::protocol::{Options, Protocol};
 use crate::{Event, GateStatus, OutputLimit, Provider, TransientFailure};
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::{
-    config::{
-        Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice, TransportOptions,
-    },
-    domain::{
-        embedding::{BoxedEmbedding, Embedder},
-        protocol::Message,
-    },
+use builder_config::{
+    Api, Profile, ReasoningEffort, Secret, SessionRuntimeConfig, ToolChoice, TransportOptions,
+};
+use builder_core::domain::{
+    embedding::{BoxedEmbedding, Embedder},
+    protocol::Message,
 };
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};

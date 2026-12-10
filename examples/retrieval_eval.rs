@@ -1,12 +1,13 @@
 //! Offline retrieval evaluation. The manifest supplies independent labels;
 //! reports retain ranked evidence so aggregate scores can be audited.
 use anyhow::{Result, ensure};
-use builder::{
+use builder_app::{
     code_index,
     memory::MemoryRuntime,
     retrieval::eval::{Expectation, Region, assess},
 };
-use builder_core::{config::PipelineSettings, store::Store};
+use builder_config::PipelineSettings;
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde::Deserialize;
 use serde_json::json;
@@ -52,9 +53,9 @@ async fn main() -> Result<()> {
         case.expectation.validate(&case.relevant)?;
     }
     let memory = if let Some(model) = std::env::var_os("BUILDER_LOCAL_MODEL_DIR") {
-        let mut config = builder_core::config::Config::default();
+        let mut config = builder_config::Config::default();
         config.memory.enabled = true;
-        config.memory.embedding_backend = builder_core::config::EmbeddingBackend::Local;
+        config.memory.embedding_backend = builder_config::EmbeddingBackend::Local;
         config.memory.local_model_dir = Some(model.into());
         MemoryRuntime::from_config(&config)?
     } else {

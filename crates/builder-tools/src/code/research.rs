@@ -1,7 +1,7 @@
 //! Current-source observations and isolated, bounded experiments.
 use crate::{Action, Workspace};
 use anyhow::{Context, Result, ensure};
-use builder_core::config::PipelineSettings;
+use builder_config::PipelineSettings;
 use builder_core::{
     domain::memory::digest,
     domain::research::{Artifact, Observation, Patch, Phase, Selector},

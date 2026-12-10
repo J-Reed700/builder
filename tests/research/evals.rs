@@ -1,15 +1,15 @@
 //! Opt-in same-model ablations. Hidden graders live in a separate workspace and
 //! are never sent to the actor. Ordinary cargo test runs only the grader contract.
 use anyhow::Result;
-use builder::{
+use builder_app::{
     agent::{Agent, AgentEvent, ApprovalMode, SYSTEM},
     memory::MemoryRuntime,
 };
+use builder_config::Config;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Config, domain::protocol::Message, domain::research::Request, store::Store,
-};
+use builder_core::domain::{protocol::Message, research::Request};
 use builder_provider::{Endpoint, Event, Provider};
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 use std::{
@@ -215,7 +215,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                     };
                     store.append(&session, &message)?;
                     store.claim_tool(&session, "eval_plan")?;
-                    let result = builder::research::execute(
+                    let result = builder_app::research::execute(
                         &agent.provider,
                         &store,
                         &session,
@@ -238,7 +238,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                             AgentEvent::ToolStarted { .. } => tools += 1,
                             _ => {}
                         },
-                        &mut |approval: &builder::agent::Approval<'_>| allowed(approval),
+                        &mut |approval: &builder_app::agent::Approval<'_>| allowed(approval),
                     ),
                 )
                 .await;
@@ -250,7 +250,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                 let runtime_ok = matches!(run, Ok(Ok(())));
                 let source = std::fs::read_to_string(root.path().join("src/lib.rs"))?;
                 let solved = grade(&source, case.hidden).await?;
-                let state = builder::research::status(&store, &session, &agent.workspace)?;
+                let state = builder_app::research::status(&store, &session, &agent.workspace)?;
                 let immutable =
                     std::fs::read_to_string(root.path().join("Cargo.toml"))? == MANIFEST;
                 reports.push(json!({"case":case.name,"mode":mode,"repetition":repetition+1,"held_out_passed":solved&&immutable,"runtime_completed":runtime_ok,"runtime_error":runtime_error,"elapsed_ms":started.elapsed().as_millis(),"model_calls":agent.provider.calls.load(Ordering::Relaxed),"actor_serialized_prompt_bytes":bytes,"tool_calls":tools,"research_outcome":state["outcome"],"false_verified":state["outcome"]=="verified"&&!solved}));

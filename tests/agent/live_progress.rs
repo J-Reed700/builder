@@ -1,12 +1,10 @@
 //! Opt-in endpoint check. Only disposable fixture files may be edited; shell is denied.
-use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
+use builder_config::Config;
+use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Config,
-    domain::protocol::{Message, Role},
-    store::Store,
-};
 use builder_provider::Endpoint;
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use serde_json::json;
 

@@ -1,8 +1,8 @@
-use builder::input::{
+use builder::terminal::input::{
     buffer::{Atom, Buffer, MAX_INPUT_BYTES},
     layout::Layout,
 };
-use builder::ui::stream::{Sanitizer, StreamBuffer};
+use builder::terminal::ui::stream::{Sanitizer, StreamBuffer};
 use std::sync::Arc;
 
 #[test]
@@ -13,9 +13,9 @@ fn pasted_source_and_paths_are_not_treated_as_slash_commands() {
         "/src/main.rs",
         "// header\nfn main() {}",
     ] {
-        assert!(!builder::input::is_unknown_command(text));
+        assert!(!builder::terminal::input::is_unknown_command(text));
     }
-    assert!(builder::input::is_unknown_command("/unknown"));
+    assert!(builder::terminal::input::is_unknown_command("/unknown"));
 }
 
 #[test]

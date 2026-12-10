@@ -1,13 +1,11 @@
 //! Repeated evidence consumes the progress budget, while new inspection
 //! results reset it. The trailing runtime message recommends a todo list.
-use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_config::Profile;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::{Store, ToolOutcome},
-};
 use builder_provider::{Event, Provider};
+use builder_store::{Store, ToolOutcome};
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::sync::Mutex;

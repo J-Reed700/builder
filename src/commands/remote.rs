@@ -1,6 +1,6 @@
 use crate::cli::{Cli, RemoteCommand};
 use anyhow::{Context, Result};
-use builder_core::config::Config;
+use builder_config::Config;
 use builder_provider::Endpoint;
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -16,12 +16,16 @@ pub(crate) async fn run(
     let mut overrides = cli.profile_overrides()?;
     let config = Config::load(&config_home)?;
     // The host opens the store again for itself.
-    if let Ok(store) = builder_core::store::Store::open(&home) {
-        builder::agent::startup::expire_images(&store, &config);
+    if let Ok(store) = builder_store::Store::open(&home) {
+        builder_app::bootstrap::startup::expire_images(&store, &config);
     }
-    let gate = builder_core::config::Gate::read(&cli.workspace, &config.trusted_workspaces)?;
-    let (_, resolved) =
-        builder::agent::startup::start_profile(&config, &gate, cli.profile.as_deref(), &overrides)?;
+    let gate = builder_config::Gate::read(&cli.workspace, &config.trusted_workspaces)?;
+    let (_, resolved) = builder_app::bootstrap::startup::start_profile(
+        &config,
+        &gate,
+        cli.profile.as_deref(),
+        &overrides,
+    )?;
     if cli.model.is_some() {
         let effective = resolved.profile;
         if let Ok(provider) = Endpoint::new(effective.clone())

@@ -20,12 +20,10 @@ use axum::{
     routing::get,
 };
 use builder_core::domain::schedule::ScheduleRepository;
-use builder_core::{
-    domain::schedule::{
-        Access, Definition, Schedule, ScheduleState, format_cadence, parse_cadence_text,
-    },
-    store::{RequestedSchedule, Store},
+use builder_core::domain::schedule::{
+    Access, Definition, Schedule, ScheduleState, format_cadence, parse_cadence_text,
 };
+use builder_store::{RequestedSchedule, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -156,7 +154,7 @@ async fn create(State(shared): State<Arc<Shared>>, Json(request): Json<CreateReq
     if Uuid::parse_str(&request.request_id).is_err() {
         return bad("request_id must be a UUID").into_response();
     }
-    let now = crate::scheduler::now();
+    let now = builder_app::scheduling::now();
     let cadence = match parse_cadence_text(&request.cadence, now) {
         Ok(cadence) => cadence,
         Err(error) => return bad(&format!("{error:#}")).into_response(),
@@ -279,7 +277,7 @@ async fn manage(
         if request.action == Action::Resume {
             admit_schedule(options.approval, schedule.definition.access)?;
         }
-        let now = crate::scheduler::now();
+        let now = builder_app::scheduling::now();
         match request.action {
             Action::Pause => store.schedule_pause(&schedule.id, false, now),
             Action::Delete => store.schedule_pause(&schedule.id, true, now),

@@ -2,7 +2,7 @@
 //! proxy, CA certificate), driven through `Endpoint` over real sockets.
 mod support;
 
-use builder_core::config::{Api, Profile, ReasoningEffort, Secret, ToolChoice, TransportOptions};
+use builder_config::{Api, Profile, ReasoningEffort, Secret, ToolChoice, TransportOptions};
 use builder_core::domain::protocol::{Message, Role};
 use builder_provider::{Endpoint, Event, Provider, TransientFailure, discover_profile_models};
 use serde_json::{Value, json};

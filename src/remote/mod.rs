@@ -14,13 +14,13 @@ mod schedules;
 mod session;
 
 use self::auth::{authenticate, headers, load_token};
-use crate::agent::{
+use anyhow::{Context, Result, ensure};
+use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
+use builder_app::agent::{
     ApprovalMode,
     permissions::{ApprovalChoice, PermissionPolicy},
 };
-use anyhow::{Context, Result, ensure};
-use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
-use builder_core::config::{Config, PermissionsConfig, ProfileOverrides};
+use builder_config::{Config, PermissionsConfig, ProfileOverrides};
 use builder_remote_protocol::WEB_CLIENT;
 use serde::Serialize;
 use std::{
@@ -53,7 +53,7 @@ pub struct RemoteOptions {
 }
 
 /// The profile a host started on and the server it pointed at then
-/// ([`Profile::endpoint_key`](builder_core::config::Profile::endpoint_key)).
+/// ([`Profile::endpoint_key`](builder_config::Profile::endpoint_key)).
 /// The command line's endpoint-bound overrides were typed for that server.
 pub struct StartedOn {
     pub profile: String,
@@ -62,9 +62,9 @@ pub struct StartedOn {
 
 impl RemoteOptions {
     /// Whether the host fixes the endpoint profile (`--profile`) to one other
-    /// than `name` ([`crate::session::targets`]).
+    /// than `name` ([`builder_app::session::targets`]).
     pub(crate) fn fixes_another_than(&self, name: &str) -> bool {
-        crate::session::targets::fixes_another(self.profile.as_deref(), name)
+        builder_app::session::targets::fixes_another(self.profile.as_deref(), name)
     }
 
     /// The command-line overrides that apply to a chat on the configured
@@ -77,7 +77,7 @@ impl RemoteOptions {
     /// (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) apply
     /// to every profile. They stop applying to that profile too while
     /// `config.toml` points it at another server than the one the host started
-    /// on, as a session's flags do ([`builder_core::config::TypedFlags`]), and
+    /// on, as a session's flags do ([`builder_config::TypedFlags`]), and
     /// apply again once it points back.
     pub(crate) fn flags_for(&self, config: &Config, name: &str) -> Result<ProfileOverrides> {
         let (started_on, endpoint) = match &self.started_on {
@@ -143,7 +143,7 @@ struct SnapshotUsage {
 struct Snapshot {
     phase: Phase,
     /// Transport completion is separate from evidence-backed task completion.
-    task_outcome: Option<crate::agent::completion::Outcome>,
+    task_outcome: Option<builder_app::agent::completion::Outcome>,
     /// Approval mode this run was started with.
     approval_mode: Option<&'static str>,
     /// The operation currently represented by this run. The browser combines
@@ -292,10 +292,12 @@ impl RemoteControl {
         );
         HeaderValue::from_str(&options.origin).context("Invalid origin")?;
         let config = Config::load(&options.config_home)?;
-        let gate =
-            builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
-        let (stack, _) =
-            crate::agent::startup::open_stack(&config, &gate, options.profile.as_deref())?;
+        let gate = builder_config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
+        let (stack, _) = builder_app::bootstrap::startup::open_stack(
+            &config,
+            &gate,
+            options.profile.as_deref(),
+        )?;
         // Pinned here: a later change of `default_profile` in config.toml must
         // not move the command-line overrides to another profile.
         options.started_on = Some(StartedOn {
@@ -391,7 +393,7 @@ impl Drop for RemoteControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::config::{Profile, ReasoningHistory, Stack};
+    use builder_config::{Profile, ReasoningHistory, Stack};
 
     fn options(profile: Option<&str>, assignments: &[&str]) -> RemoteOptions {
         let mut overrides = ProfileOverrides::default();
@@ -472,7 +474,7 @@ mod tests {
     fn an_unset_role_is_a_chat_setting_that_hides_the_one_in_config_toml() {
         let mut config = config();
         config.profiles.get_mut("local").unwrap().routing.planner =
-            Some(builder_core::config::RoleTarget::parse("cloud/").unwrap());
+            Some(builder_config::RoleTarget::parse("cloud/").unwrap());
         let host = options(None, &[]);
         let stack = Stack::open(&config, &[], Some("local")).unwrap();
         let planner = |overrides: &ProfileOverrides| {

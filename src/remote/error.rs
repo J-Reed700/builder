@@ -200,16 +200,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let workspace = home.path().join("work");
         std::fs::create_dir(&workspace).unwrap();
-        builder_core::config::Config::default()
-            .save(home.path())
-            .unwrap();
+        builder_config::Config::default().save(home.path()).unwrap();
         let control = super::super::RemoteControl::new(RemoteOptions {
             home: home.path().into(),
             config_home: home.path().into(),
             workspace: workspace.clone(),
             profile: None,
             overrides: Default::default(),
-            approval: crate::agent::ApprovalMode::Ask,
+            approval: builder_app::agent::ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
             started_on: None,

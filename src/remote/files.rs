@@ -7,7 +7,7 @@
 //! `.gitignore`, `.ignore` or the user's global excludes, and, once symlinks
 //! are followed, it still lies inside the chat's folder and passes the same
 //! tests. A file is opened by one helper
-//! ([`builder_core::files::regular_file::open`]) that never blocks on a pipe or
+//! ([`builder_config::files::regular_file::open`]) that never blocks on a pipe or
 //! follows a link, and the opened handle is checked: it is a regular file
 //! with a single hard link, so a name linked to a file elsewhere cannot lead
 //! outside. This is a blocklist and an ignore list, not a secret scanner.
@@ -22,8 +22,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use builder_config::files::regular_file;
 use builder_core::domain::image::ImageRef;
-use builder_core::{files::regular_file, store::Store};
+use builder_store::Store;
 use builder_tools::{is_sensitive_path, security::redact::redact_secrets};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;

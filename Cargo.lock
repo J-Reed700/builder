@@ -218,11 +218,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "builder-app",
+ "builder-config",
  "builder-core",
  "builder-embedding",
  "builder-gateway",
  "builder-provider",
  "builder-remote-protocol",
+ "builder-store",
  "builder-tools",
  "chrono",
  "clap",
@@ -232,7 +235,6 @@ dependencies = [
  "ignore",
  "image",
  "indicatif",
- "notify",
  "pulldown-cmark",
  "reqwest",
  "rusqlite",
@@ -255,20 +257,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "builder-core"
+name = "builder-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "builder-config",
  "builder-core",
+ "builder-embedding",
+ "builder-provider",
+ "builder-store",
+ "builder-tools",
  "chrono",
- "chrono-tz",
- "croner",
+ "clap",
+ "futures-util",
+ "notify",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "builder-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "builder-config",
+ "builder-core",
  "directories",
  "fs2",
- "image",
  "json5",
  "nix",
- "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -277,6 +299,20 @@ dependencies = [
  "toml",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "builder-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "chrono-tz",
+ "croner",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -317,6 +353,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "builder-config",
  "builder-core",
  "chrono",
  "futures-util",
@@ -337,10 +374,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "builder-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "builder-config",
+ "builder-core",
+ "chrono",
+ "fs2",
+ "image",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "builder-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "builder-config",
  "builder-core",
  "builder-tools",
  "fs2",

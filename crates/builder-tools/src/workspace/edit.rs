@@ -111,7 +111,9 @@ impl Workspace {
                     "File was removed during write; refusing to recreate it"
                 );
             }
-            Ok(builder_core::files::atomic_file::replace_file(&tmp, path)?)
+            Ok(builder_config::files::atomic_file::replace_file(
+                &tmp, path,
+            )?)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);

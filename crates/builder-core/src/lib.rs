@@ -1,5 +1,4 @@
-//! Durable domain state. No terminal UI or model transport lives here.
-pub mod config;
+//! The domain: the values each bounded context works with, and the traits
+//! the outer layers implement for it. It depends on no other workspace crate,
+//! and on no storage, transport, runtime or terminal crate (ARCHITECTURE.md).
 pub mod domain;
-pub mod files;
-pub mod store;

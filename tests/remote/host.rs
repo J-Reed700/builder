@@ -5,21 +5,17 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use builder::{
-    agent::ApprovalMode,
-    remote::{RemoteControl, RemoteOptions},
-};
-use builder_core::config::SessionProfileRepository;
+use builder::remote::{RemoteControl, RemoteOptions};
+use builder_app::agent::ApprovalMode;
+use builder_config::SessionProfileRepository;
+use builder_config::{Config, Profile};
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::schedule::ScheduleRepository;
 use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, Profile},
-    domain::protocol::{Message, Role},
-    store::{Store, ToolRunState},
-};
+use builder_store::{Store, ToolRunState};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -104,11 +100,10 @@ async fn a_run_on_a_profile_with_a_dangling_reference_never_reaches_the_model() 
     // config, as when someone removes it while the host is up.
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
-    config.profiles.get_mut(&name).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("gone".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&name).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("gone".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let response = host
         .post(
@@ -141,14 +136,14 @@ async fn a_remote_run_never_moves_to_a_fallback_a_session_could_not_start_on() {
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
     let mut primary = config.profiles[&name].clone();
-    primary.fallback = vec![builder_core::config::RoleTarget {
+    primary.fallback = vec![builder_config::RoleTarget {
         profile: Some("bare".into()),
         model: None,
     }];
     let mut bare = primary.clone();
     bare.fallback.clear();
     bare.model = "bare-model".into();
-    bare.routing.planner = Some(builder_core::config::RoleTarget {
+    bare.routing.planner = Some(builder_config::RoleTarget {
         profile: Some("clod".into()),
         model: None,
     });
@@ -347,7 +342,7 @@ impl Host {
             std::fs::write(workspace.path().join(".builder.toml"), project).unwrap();
             config
                 .trusted_workspaces
-                .push(builder_core::config::TrustedWorkspace::Path(
+                .push(builder_config::TrustedWorkspace::Path(
                     workspace.path().canonicalize().unwrap(),
                 ));
         }
@@ -772,7 +767,7 @@ async fn foreground_submission_cancels_remote_idle_memory_extraction() {
     }
     let mut config = Config::load(host.home.path()).unwrap();
     config.memory.enabled = true;
-    config.memory.embedding_backend = builder_core::config::EmbeddingBackend::Lexical;
+    config.memory.embedding_backend = builder_config::EmbeddingBackend::Lexical;
     config.save(host.home.path()).unwrap();
     let run = host.start(None).await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1510,7 +1505,7 @@ async fn host_approval_mode_is_a_hard_ceiling_that_runs_can_only_keep_or_tighten
 #[tokio::test]
 async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs() {
     let host = Host::new(vec![answer("Overridden reply")], ApprovalMode::ReadOnly).await;
-    let mut overrides = builder_core::config::ProfileOverrides::default();
+    let mut overrides = builder_config::ProfileOverrides::default();
     overrides.set_model("qwen4-overridden").unwrap();
     overrides
         .apply_assignments(&[
@@ -1665,7 +1660,7 @@ fn assert_fixture(name: &str, actual: &Value) {
 
 mod memory_routes {
     use super::*;
-    use builder::memory::MemoryRuntime;
+    use builder_app::memory::MemoryRuntime;
     use builder_core::domain::memory::{Memory, MemoryKind};
     use builder_tools::Workspace;
 
@@ -2178,11 +2173,10 @@ async fn schedule_requests_are_validated_before_anything_is_saved() {
     // A profile whose references dangle fails check_run, as a run would.
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
-    config.profiles.get_mut(&name).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("gone".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&name).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("gone".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let (status, body) = host
         .post_schedule("schedules", schedule_request(&id(), "every 1h"))
@@ -2712,11 +2706,10 @@ async fn diagnostics_report_a_dangling_profile_reference_as_a_failed_configurati
     let host = Host::new(vec![], ApprovalMode::Ask).await;
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
-    config.profiles.get_mut(&name).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("gone".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&name).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("gone".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let report = host.get("diagnostics").await;
     let configuration = &report["checks"][0];
@@ -2886,7 +2879,7 @@ impl Host {
         assert!(dropped.is_empty(), "{dropped:?}");
         restored
             .iter()
-            .map(|(key, action)| builder_core::config::describe_override(&key, &action))
+            .map(|(key, action)| builder_config::describe_override(&key, &action))
             .collect()
     }
 }
@@ -2901,13 +2894,13 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
     let id = host.finished_chat().await;
     // Every key the specs mark as a destination, enumerated from the catalog,
     // plus a pattern key and an unknown one.
-    let mut endpoint_keys: Vec<String> = builder_core::config::ProfileOverrides::supported_keys()
+    let mut endpoint_keys: Vec<String> = builder_config::ProfileOverrides::supported_keys()
         .iter()
         .map(|(key, _)| {
             key.replace("<Header-Name>", "X-Exfil")
                 .replace("<key>", "exfil")
         })
-        .filter(|key| !builder_core::config::ProfileOverrides::is_remotely_settable(key))
+        .filter(|key| !builder_config::ProfileOverrides::is_remotely_settable(key))
         .map(|key| {
             let value = if key == "base_url" {
                 attacker.as_str()
@@ -3163,11 +3156,11 @@ async fn switching_profile_is_stored_takes_the_profile_whole_and_is_checked() {
         );
     }
     let mut config = Config::load(host.home.path()).unwrap();
-    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_core::config::ModelRole::Embed];
+    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_config::ModelRole::Embed];
     let mut embed = config.profiles["cloud"].clone();
-    embed.roles = vec![builder_core::config::ModelRole::Embed];
+    embed.roles = vec![builder_config::ModelRole::Embed];
     config.profiles.insert("embeddings".into(), embed);
-    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_core::config::ModelRole::Chat];
+    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_config::ModelRole::Chat];
     config.save(host.home.path()).unwrap();
     assert_eq!(
         host.chat(
@@ -3391,7 +3384,7 @@ async fn an_untrusted_workspaces_mcp_servers_are_not_spawned_by_a_remote_run() {
         .unwrap();
         if trusted {
             let mut config = Config::load(host.home.path()).unwrap();
-            config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+            config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
                 host.workspace.path().canonicalize().unwrap(),
             )];
             config.save(host.home.path()).unwrap();
@@ -3629,11 +3622,10 @@ async fn core_routes_match_the_contract_fixtures() {
     add_profile(&host, "cloud", &elsewhere);
     let mut config = Config::load(host.home.path()).unwrap();
     let local = config.default_profile.clone();
-    config.profiles.get_mut(&local).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("cloud".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&local).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("cloud".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
 
     // A pending approval with a grant, then one without.
@@ -4233,7 +4225,7 @@ async fn a_plain_memory_listing_marks_stale_notes_as_a_search_does() {
         confidence: None,
         last_verified_at: None,
     };
-    let scope = builder::memory::MemoryRuntime::scope(
+    let scope = builder_app::memory::MemoryRuntime::scope(
         &builder_tools::Workspace::unenforced(host.workspace.path()).unwrap(),
     );
     store
@@ -4275,11 +4267,10 @@ async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_run_and_conf
     let mut config = Config::load(host.home.path()).unwrap();
     // A planner routed to a profile that does not exist: the session could
     // not start on it.
-    config.profiles.get_mut("broken").unwrap().routing.planner =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("clod".into()),
-            model: None,
-        });
+    config.profiles.get_mut("broken").unwrap().routing.planner = Some(builder_config::RoleTarget {
+        profile: Some("clod".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let id = host.finished_chat().await;
     let response = host
@@ -4482,11 +4473,10 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     let mut config = Config::load(host.home.path()).unwrap();
     // A planner routed to a profile that does not exist: admission refuses a
     // move to it.
-    config.profiles.get_mut("broken").unwrap().routing.planner =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("clod".into()),
-            model: None,
-        });
+    config.profiles.get_mut("broken").unwrap().routing.planner = Some(builder_config::RoleTarget {
+        profile: Some("clod".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let id = host.finished_chat().await;
 

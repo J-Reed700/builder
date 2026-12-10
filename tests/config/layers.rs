@@ -1,6 +1,6 @@
 //! Layered configuration through the real binary: which project files take
 //! effect, which are ignored, and that no writer ever sees the layered view.
-use builder_core::config::{Config, Profile, Secret};
+use builder_config::{Config, Profile, Secret};
 use std::{
     path::PathBuf,
     process::{Command, Output},
@@ -70,7 +70,7 @@ impl Env {
 
     fn trust_workspace(&self) {
         let mut config = Config::load(self.home.path()).unwrap();
-        config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+        config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
             self.workspace.path().canonicalize().unwrap(),
         )];
         config.save(self.home.path()).unwrap();

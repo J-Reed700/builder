@@ -1,15 +1,15 @@
 //! The todo list is derived from committed tool results: it is shown when
 //! recorded, reminds every later request, and follows rewind and compaction.
-use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_config::Profile;
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    domain::todo::Status,
-    store::Store,
+use builder_core::domain::{
+    protocol::{Function, Message, Role, ToolCall},
+    todo::Status,
 };
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -312,7 +312,7 @@ async fn disabling_todos_hides_the_tool_and_rejects_queued_writes() {
 
 #[tokio::test]
 async fn an_unfinished_list_supersedes_extracted_next_actions() {
-    use builder::memory::MemoryRuntime;
+    use builder_app::memory::MemoryRuntime;
     use builder_core::domain::memory::TaskState;
     let mut f = Fixture::new();
     let agent = f.agent(

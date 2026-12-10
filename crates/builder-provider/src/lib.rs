@@ -7,10 +7,8 @@ mod endpoint;
 mod protocol;
 
 use anyhow::Result;
-use builder_core::{
-    config::{Profile, SessionRuntimeConfig},
-    domain::protocol::{Message, Usage},
-};
+use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Message, Usage};
 pub use endpoint::gate::{GateStatus, GateSwitchError, GateSwitchResult, is_model_mismatch};
 pub use endpoint::models::{
     ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel, merge_model_catalog,

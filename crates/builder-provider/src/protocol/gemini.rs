@@ -17,7 +17,7 @@ use crate::{
     protocol::reply::{MalformedToolCall, Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{
+use builder_config::{
     Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice,
     default_api_key_envs_for_profile,
 };
@@ -587,7 +587,7 @@ fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usiz
 mod tests {
     use super::*;
     use crate::protocol::stamp_state;
-    use builder_core::config::ReasoningEffort;
+    use builder_config::ReasoningEffort;
 
     fn runtime(model: &str, effort: Option<ReasoningEffort>) -> SessionRuntimeConfig {
         SessionRuntimeConfig::from(&Profile {
@@ -650,7 +650,7 @@ mod tests {
         let profile = |key: Option<&str>| Profile {
             api: Api::Gemini,
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
-            api_key: key.map(|k| builder_core::config::Secret::Literal(k.into())),
+            api_key: key.map(|k| builder_config::Secret::Literal(k.into())),
             ..Profile::default()
         };
         let mut headers = HeaderMap::new();

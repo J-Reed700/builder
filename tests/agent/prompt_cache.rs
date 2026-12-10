@@ -6,10 +6,8 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
-use builder_core::{
-    config::{Profile, ReasoningHistory},
-    domain::protocol::{Message, Role},
-};
+use builder_config::{Profile, ReasoningHistory};
+use builder_core::domain::protocol::{Message, Role};
 use builder_provider::{Endpoint, Provider};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};

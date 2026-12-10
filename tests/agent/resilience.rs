@@ -1,14 +1,12 @@
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
-use builder::agent::{Agent, ApprovalMode, pending};
+use builder_app::agent::{Agent, ApprovalMode, pending};
+use builder_config::Profile;
+use builder_core::domain::protocol::Message;
 use builder_core::domain::protocol::Role;
 use builder_core::domain::session::SessionLocks;
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::Message,
-    store::{Store, ToolOutcome, ToolRunState},
-};
 use builder_provider::{Endpoint, Event, Provider, SseDecoder};
+use builder_store::{Store, ToolOutcome, ToolRunState};
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::{
@@ -194,7 +192,7 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
             &mut |e| {
                 if matches!(
                     e,
-                    builder::agent::AgentEvent::ProgressNudge { calls: 12, .. }
+                    builder_app::agent::AgentEvent::ProgressNudge { calls: 12, .. }
                 ) {
                     notices += 1;
                 }
@@ -362,7 +360,7 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
                 &session,
                 &id,
                 "exit: exit status: 0",
-                builder_core::store::ToolOutcome::Succeeded,
+                builder_store::ToolOutcome::Succeeded,
             )
             .unwrap();
     }
@@ -384,7 +382,7 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
             &mut |event| {
                 if matches!(
                     event,
-                    builder::agent::AgentEvent::ProgressNudge { calls: 12, .. }
+                    builder_app::agent::AgentEvent::ProgressNudge { calls: 12, .. }
                 ) {
                     recoveries += 1;
                 }
@@ -609,7 +607,7 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::Model(Event::Delta(text)) = event {
+                if let builder_app::agent::AgentEvent::Model(Event::Delta(text)) = event {
                     visible.push_str(&text);
                 }
             },
@@ -1314,7 +1312,7 @@ async fn finished_tool_missing_from_legacy_projection_is_restored_without_reexec
         .run(
             &mut store,
             &mut |event| {
-                if matches!(event, builder::agent::AgentEvent::ToolStarted { .. }) {
+                if matches!(event, builder_app::agent::AgentEvent::ToolStarted { .. }) {
                     tool_starts += 1;
                 }
             },
@@ -1470,7 +1468,7 @@ async fn completed_legacy_oversized_batch_can_resume_to_final_without_reexecutio
         .run(
             &mut store,
             &mut |event| {
-                if matches!(event, builder::agent::AgentEvent::ToolStarted { .. }) {
+                if matches!(event, builder_app::agent::AgentEvent::ToolStarted { .. }) {
                     tool_starts += 1;
                 }
             },
@@ -1752,7 +1750,7 @@ async fn giant_read_returns_a_bounded_opening_then_a_targeted_read() {
     assert!(narrow_result.contains("  490|source line 490"));
     assert!(narrow_result.contains("  510|source line 510"));
     assert!(!narrow_result.contains("source line 511"));
-    assert!(builder::agent::estimate_tokens(&store.messages(&session).unwrap()) < 5000);
+    assert!(builder_app::agent::estimate_tokens(&store.messages(&session).unwrap()) < 5000);
 }
 
 #[tokio::test]
@@ -2345,7 +2343,7 @@ async fn cli_auto_approves_mutations_while_default_denies_without_a_terminal() {
         let server = server(vec![(StatusCode::OK, reply), text_reply("finished")]).await;
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        builder_core::config::Config {
+        builder_config::Config {
             memory: Default::default(),
             permissions: Default::default(),
             trusted_workspaces: Default::default(),
@@ -2646,7 +2644,7 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::Compacted { before, after, .. } = event {
+                if let builder_app::agent::AgentEvent::Compacted { before, after, .. } = event {
                     assert!(after < before);
                     compacted = true;
                 }
@@ -2831,7 +2829,7 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
             _: &mut dyn FnMut(Event),
         ) -> anyhow::Result<Message> {
             assert!(tools.is_empty());
-            assert!(builder::agent::estimate_tokens(messages) + 1024 <= 10000);
+            assert!(builder_app::agent::estimate_tokens(messages) + 1024 <= 10000);
             self.requests.lock().unwrap().push(messages.to_vec());
             Ok(Message::text(
                 Role::Assistant,
@@ -3101,7 +3099,7 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             .run(
                 &mut store,
                 &mut |event| {
-                    if let builder::agent::AgentEvent::OutputRecovery { budget } = event {
+                    if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
                         recoveries.push(budget);
                     }
                 },
@@ -3121,7 +3119,7 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             let messages: Vec<Message> =
                 serde_json::from_value(request["messages"].clone()).unwrap();
             assert!(
-                builder::agent::estimate_tokens(&messages)
+                builder_app::agent::estimate_tokens(&messages)
                     + request["max_tokens"].as_u64().unwrap() as usize
                     <= 81920
             );
@@ -3193,7 +3191,10 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
     assert!(
         agent
             .compact(&mut store, &mut |event| {
-                if matches!(event, builder::agent::AgentEvent::SummaryRecovery { .. }) {
+                if matches!(
+                    event,
+                    builder_app::agent::AgentEvent::SummaryRecovery { .. }
+                ) {
                     shortenings += 1;
                 }
             })
@@ -3298,11 +3299,11 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
     assert!(
         agent
             .compact(&mut store, &mut |event| match event {
-                builder::agent::AgentEvent::SummaryRecovery { size, limit } => {
+                builder_app::agent::AgentEvent::SummaryRecovery { size, limit } => {
                     assert!(size > limit);
                     shorten_count += 1;
                 }
-                builder::agent::AgentEvent::OutputRecovery { .. } => output_count += 1,
+                builder_app::agent::AgentEvent::OutputRecovery { .. } => output_count += 1,
                 _ => (),
             })
             .await
@@ -3321,7 +3322,7 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         assert!(!request.to_string().contains("partial draft"));
         let messages: Vec<Message> = serde_json::from_value(request["messages"].clone()).unwrap();
         assert!(
-            builder::agent::estimate_tokens(&messages)
+            builder_app::agent::estimate_tokens(&messages)
                 + request["max_tokens"].as_u64().unwrap() as usize
                 <= 81920
         );
@@ -3385,7 +3386,7 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
                 .run(
                     &mut store,
                     &mut |event| {
-                        if let builder::agent::AgentEvent::Model(Event::Retry { .. }) = event {
+                        if let builder_app::agent::AgentEvent::Model(Event::Retry { .. }) = event {
                             retries += 1;
                         }
                     },
@@ -3454,7 +3455,7 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
                 .run(
                     &mut store,
                     &mut |event| {
-                        if let builder::agent::AgentEvent::Model(Event::Delta(text)) = event {
+                        if let builder_app::agent::AgentEvent::Model(Event::Delta(text)) = event {
                             visible.push_str(&text);
                         }
                     },
@@ -3710,7 +3711,7 @@ async fn invalid_research_loop_keeps_recovery_guidance_until_the_model_recovers(
                     &session,
                     &id,
                     "ERROR: Invalid tool request: unknown field verification_ids",
-                    builder_core::store::ToolOutcome::Failed,
+                    builder_store::ToolOutcome::Failed,
                 )
                 .unwrap();
         }
@@ -3804,7 +3805,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
         evidence_ids: vec![id.into()],
     };
     assert!(
-        builder::research::execute(
+        builder_app::research::execute(
             &agent.provider,
             &store,
             &session,
@@ -3817,7 +3818,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
     );
     std::fs::write(home.path().join("contract.json"), "{\"optional\":false}").unwrap();
     assert!(
-        builder::research::execute(
+        builder_app::research::execute(
             &agent.provider,
             &store,
             &session,
@@ -3901,7 +3902,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
             ApprovalMode::ReadOnly,
             Some(20),
         )
-        .with_memory(Some(builder::memory::MemoryRuntime::lexical()));
+        .with_memory(Some(builder_app::memory::MemoryRuntime::lexical()));
         agent
             .run(&mut store, &mut |_| {}, &mut |_| {
                 panic!("read-only question")
@@ -3947,7 +3948,7 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
 
 #[tokio::test]
 async fn recorded_outcomes_distinguish_real_edits_noops_and_execution_errors() {
-    use builder_core::store::ToolOutcome;
+    use builder_store::ToolOutcome;
     let mut first = tool_message().tool_calls.remove(0);
     first.id = "changed".into();
     let mut same = first.clone();
@@ -4174,10 +4175,10 @@ async fn reported_prompt_processing_becomes_progress_and_drives_the_summary_bar(
     assert!(
         agent
             .compact(&mut store, &mut |event| match event {
-                builder::agent::AgentEvent::CompactionProgress { fraction, .. } => {
+                builder_app::agent::AgentEvent::CompactionProgress { fraction, .. } => {
                     fractions.push(fraction)
                 }
-                builder::agent::AgentEvent::Compacted { .. } => compacted = true,
+                builder_app::agent::AgentEvent::Compacted { .. } => compacted = true,
                 _ => {}
             })
             .await
@@ -4229,7 +4230,7 @@ async fn malformed_tool_json_retries_and_succeeds_within_max_attempts() {
             &mut |event| {
                 if matches!(
                     event,
-                    builder::agent::AgentEvent::Model(Event::Retry { .. })
+                    builder_app::agent::AgentEvent::Model(Event::Retry { .. })
                 ) {
                     retries += 1;
                 }
@@ -4340,7 +4341,7 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::OutputRecovery { budget } = event {
+                if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
                     recoveries.push(budget);
                 }
             },
@@ -4464,8 +4465,8 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
     let background = "a".repeat(26_000);
     agent.submit(&mut store, &background).unwrap();
     let mut compactions = 0;
-    let mut count = |event: builder::agent::AgentEvent| {
-        if matches!(event, builder::agent::AgentEvent::AutoCompact { .. }) {
+    let mut count = |event: builder_app::agent::AgentEvent| {
+        if matches!(event, builder_app::agent::AgentEvent::AutoCompact { .. }) {
             compactions += 1;
         }
     };
@@ -4475,7 +4476,7 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
         .unwrap();
     // The next turn crosses the threshold by the raw byte estimate alone...
     agent.submit(&mut store, &"b".repeat(4_000)).unwrap();
-    let raw = builder::agent::estimate_tokens(&store.messages(&session).unwrap());
+    let raw = builder_app::agent::estimate_tokens(&store.messages(&session).unwrap());
     assert!(raw + 1_000 >= threshold, "raw estimate {raw}");
     // ...but the server counted the first request at about half its estimate,
     // so the window is far from full and the conversation is sent whole.
@@ -4539,7 +4540,7 @@ fn session_agent(
 
 /// Builder's raw estimate of the saved conversation.
 fn raw_tokens(store: &Store, session: &str) -> usize {
-    builder::agent::estimate_tokens(&store.messages(session).unwrap())
+    builder_app::agent::estimate_tokens(&store.messages(session).unwrap())
 }
 
 /// Run one turn in which the server counts the prompt at about half its
@@ -4600,7 +4601,7 @@ async fn calibration_survives_a_fresh_agent_on_the_same_session() {
         .run(
             &mut store,
             &mut |event| {
-                if matches!(event, builder::agent::AgentEvent::AutoCompact { .. }) {
+                if matches!(event, builder_app::agent::AgentEvent::AutoCompact { .. }) {
                     compactions += 1;
                 }
             },
@@ -4635,7 +4636,7 @@ async fn a_calibration_that_cannot_be_saved_does_not_lose_the_response() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::MemoryNotice(text) = event {
+                if let builder_app::agent::AgentEvent::MemoryNotice(text) = event {
                     notices.push(text);
                 }
             },
@@ -4677,7 +4678,7 @@ async fn a_model_switch_ignores_the_previous_models_count() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::AutoCompact { conversation, .. } = event {
+                if let builder_app::agent::AgentEvent::AutoCompact { conversation, .. } = event {
                     triggered = Some(conversation);
                 }
             },
@@ -4740,7 +4741,7 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::PromptSize { tokens } = event {
+                if let builder_app::agent::AgentEvent::PromptSize { tokens } = event {
                     first_request.get_or_insert(tokens);
                 }
             },
@@ -4776,13 +4777,15 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
         .run(
             &mut store,
             &mut |event| match event {
-                builder::agent::AgentEvent::AutoCompact {
+                builder_app::agent::AgentEvent::AutoCompact {
                     conversation,
                     overhead,
                     ..
                 } => triggered = Some((conversation, overhead)),
-                builder::agent::AgentEvent::Compacting { before, .. } => summarizing = Some(before),
-                builder::agent::AgentEvent::Compacted { before, after, .. } => {
+                builder_app::agent::AgentEvent::Compacting { before, .. } => {
+                    summarizing = Some(before)
+                }
+                builder_app::agent::AgentEvent::Compacted { before, after, .. } => {
                     compacted = Some((before, after))
                 }
                 _ => {}
@@ -4809,7 +4812,7 @@ async fn compaction_notices_quote_the_calibrated_conversation_size() {
         Some("done"),
         "the last saved message is the final reply"
     );
-    let retained = builder::agent::estimate_tokens(&retained);
+    let retained = builder_app::agent::estimate_tokens(&retained);
     assert!(retained < counted_conversation, "{retained}");
     assert_eq!(after, scaled(retained));
     assert!(after < retained, "calibrated {after} vs raw {retained}");
@@ -4846,7 +4849,7 @@ async fn real_usage_and_timings_surface_through_agent_events() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::Model(Event::Usage(u)) = event {
+                if let builder_app::agent::AgentEvent::Model(Event::Usage(u)) = event {
                     usages.push(u);
                 }
             },
@@ -4883,7 +4886,7 @@ async fn prompt_sizes(agent: &Agent<Endpoint>, store: &mut Store) -> Vec<usize> 
         .run(
             store,
             &mut |event| {
-                if let builder::agent::AgentEvent::PromptSize { tokens } = event {
+                if let builder_app::agent::AgentEvent::PromptSize { tokens } = event {
                     sizes.push(tokens);
                 }
             },
@@ -5043,13 +5046,13 @@ async fn the_recorded_estimate_describes_the_request_that_was_sent() {
     );
     // Without a report the announced size is the raw estimate: the messages
     // sent, header and joins included, plus the one token of an empty tool list.
-    assert_eq!(sizes, [builder::agent::estimate_tokens(&sent) + 1]);
+    assert_eq!(sizes, [builder_app::agent::estimate_tokens(&sent) + 1]);
 }
 
 #[tokio::test]
 async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allowance() {
-    use builder::agent::{AgentEvent, MacroPhaseRouter, RunOptions};
-    use builder_core::config::{RoleRouting, RoleTarget};
+    use builder_app::agent::{AgentEvent, MacroPhaseRouter, RunOptions};
+    use builder_config::{RoleRouting, RoleTarget};
     let todo = format!(
         "{}{}",
         delta(
@@ -5135,7 +5138,7 @@ async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allow
     // (before the final reply), not the planner's lighter count.
     let mut saved = store.messages(&session).unwrap();
     saved.pop();
-    let raw = builder::agent::estimate_tokens(&saved);
+    let raw = builder_app::agent::estimate_tokens(&saved);
     assert_eq!(sizes.len(), 3);
     assert!(
         sizes[1] < raw,
@@ -5162,7 +5165,7 @@ async fn a_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
     )
     .unwrap();
     let mut store = Store::open(home.path()).unwrap();
-    builder::code_index::refresh(
+    builder_app::code_index::refresh(
         &mut store,
         &Workspace::unenforced(home.path()).unwrap(),
         &profile.pipeline,
@@ -5181,7 +5184,7 @@ async fn a_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::MemoryNotice(text) = event {
+                if let builder_app::agent::AgentEvent::MemoryNotice(text) = event {
                     notices.push(text);
                 }
             },
@@ -5212,13 +5215,13 @@ async fn a_memory_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_si
     tight.auto_compact = false;
     tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens + 20;
     let mut fresh = session_agent(&tight, home.path(), &session, 2);
-    fresh.memory = Some(builder::memory::MemoryRuntime::lexical());
+    fresh.memory = Some(builder_app::memory::MemoryRuntime::lexical());
     let mut notices = Vec::new();
     fresh
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::MemoryNotice(text) = event {
+                if let builder_app::agent::AgentEvent::MemoryNotice(text) = event {
                     notices.push(text);
                 }
             },
@@ -5327,7 +5330,7 @@ async fn the_retry_is_sized_by_the_calibrated_prompt() {
         .run(
             &mut store,
             &mut |event| {
-                if let builder::agent::AgentEvent::OutputRecovery { budget } = event {
+                if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
                     recoveries.push(budget);
                 }
             },

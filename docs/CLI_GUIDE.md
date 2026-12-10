@@ -710,18 +710,22 @@ Resume uses the saved workspace and profile name. Profiles are resolved at start
 
 ## Architecture and development
 
-Seven workspace packages, an acyclic dependency graph, and no application `unsafe` code:
+Ten workspace packages, an acyclic dependency graph, and no application `unsafe` code:
 
 ```text
-builder (CLI + application engine)
-  ├── builder-provider (Provider trait, HTTP retries, SSE decoding)
-  │     └── builder-core
-  ├── builder-embedding (pinned local model + CPU inference)
-  │     └── builder-core
-  ├── builder-tools (typed actions, workspace I/O, subprocess lifetime)
-  │     └── builder-core
-  ├── builder-remote-protocol (shared wire messages)
-  └── builder-core (typed messages, config, durable session repository)
+builder (CLI, terminal and remote host)
+  ├── builder-app (agent loop, memory, research, code index, retrieval, scheduling)
+  │     ├── builder-store (durable session repository on SQLite)
+  │     ├── builder-provider (Provider trait, HTTP retries, SSE decoding)
+  │     ├── builder-embedding (pinned local model + CPU inference)
+  │     └── builder-tools (typed actions, workspace I/O, subprocess lifetime)
+  └── builder-remote-protocol (shared wire messages)
+
+builder-store, builder-provider, builder-tools
+  └── builder-config (settings, profiles, trust, file helpers)
+        └── builder-core (the domain: typed messages and values)
+builder-embedding
+  └── builder-core
 
 builder-gateway (remote enrollment + request proxy)
   └── builder-remote-protocol

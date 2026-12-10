@@ -146,7 +146,7 @@ keeps the same columns.
 
 ### Assistant answers
 
-The answer streams through a line-oriented markdown renderer (`src/ui/markdown/`)
+The answer streams through a line-oriented markdown renderer (`src/terminal/ui/markdown/`)
 after the terminal-escape sanitizer, so the model can never inject escapes. It
 renders headings, wrapped paragraphs, bullet and numbered lists with hanging
 indents, block quotes, rules, verbatim fenced code (soft-wrapped under the

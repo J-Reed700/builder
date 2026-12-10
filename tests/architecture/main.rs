@@ -135,6 +135,34 @@ fn retain_production(items: &mut Vec<syn::Item>) {
     }
 }
 
+/// Every dependency a manifest declares, target tables included, as
+/// `(kind, package)`; a renamed entry is listed under its real package.
+fn manifest_dependencies(manifest: &toml::Value) -> Vec<(String, String)> {
+    let mut tables = vec![manifest.as_table().unwrap()];
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        tables.extend(targets.values().map(|target| target.as_table().unwrap()));
+    }
+    let mut out = Vec::new();
+    for table in tables {
+        for kind in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            if let Some(dependencies) = table.get(kind).and_then(toml::Value::as_table) {
+                for (alias, dependency) in dependencies {
+                    let package = dependency
+                        .get("package")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(alias);
+                    out.push((kind.to_owned(), package.to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn manifest(package: &str) -> toml::Value {
+    toml::from_str(&fs::read_to_string(root().join(package).join("Cargo.toml")).unwrap()).unwrap()
+}
+
 #[test]
 fn domain_values_do_not_depend_on_storage_or_adapters() {
     for module in [
@@ -152,7 +180,7 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
             &root().join(format!("crates/builder-core/src/domain/{module}.rs")),
             &[
                 &["rusqlite"],
-                &["crate", "store"],
+                &["builder_store"],
                 &["super", "store"],
                 &["reqwest"],
                 &["tokio"],
@@ -166,26 +194,37 @@ fn domain_values_do_not_depend_on_storage_or_adapters() {
 
 #[test]
 fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
-    for module in ["agent", "memory", "code_index", "research", "retrieval"] {
-        assert_boundaries(
-            &root().join("src").join(module),
-            &[
-                &["crate", "ui"],
-                &["crate", "input"],
-                &["crate", "remote"],
-                &["console"],
-                &["crossterm"],
-                &["indicatif"],
-                &["axum"],
-                &["builder_gateway"],
-            ],
+    // builder-app is the application: it never reaches a frontend, whether the
+    // terminal, the remote host or the gateway, nor a terminal or server crate.
+    let frontends = [
+        "builder",
+        "builder-gateway",
+        "builder-remote-protocol",
+        "axum",
+        "console",
+        "crossterm",
+        "indicatif",
+    ];
+    for (_, package) in manifest_dependencies(&manifest("crates/builder-app")) {
+        assert!(
+            !frontends.contains(&package.as_str()),
+            "builder-app must not depend on {package}"
         );
     }
     assert_boundaries(
+        &root().join("crates/builder-app/src"),
+        &[
+            &["console"],
+            &["crossterm"],
+            &["indicatif"],
+            &["axum"],
+            &["builder_gateway"],
+        ],
+    );
+    assert_boundaries(
         &root().join("src/remote"),
         &[
-            &["crate", "ui"],
-            &["crate", "input"],
+            &["crate", "terminal"],
             &["console"],
             &["crossterm"],
             &["indicatif"],
@@ -193,7 +232,7 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
     );
     // Code-index policy requires embeddings, never the memory record runtime.
     // Test fixtures may construct MemoryRuntime to check compatibility.
-    for file in rust_files(&root().join("src/code_index")) {
+    for file in rust_files(&root().join("crates/builder-app/src/code_index")) {
         if file.file_name().is_some_and(|name| name != "tests.rs") {
             assert_boundaries(&file, &[&["crate", "memory"]]);
         }
@@ -206,12 +245,12 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
 #[test]
 fn session_service_does_not_depend_on_frontends() {
     assert_boundaries(
-        &root().join("src/session"),
+        &root().join("crates/builder-app/src/session"),
         &[
-            &["crate", "ui"],
-            &["crate", "input"],
-            &["crate", "presentation"],
-            &["crate", "remote"],
+            &["builder", "terminal", "ui"],
+            &["builder", "terminal", "input"],
+            &["builder", "presentation"],
+            &["builder", "remote"],
             &["console"],
             &["crossterm"],
             &["indicatif"],
@@ -229,17 +268,17 @@ fn application_code_reaches_storage_through_repository_ports() {
         "code_index",
         "research",
         "retrieval",
-        "scheduler",
+        "scheduling",
         "session",
     ] {
-        for file in rust_files(&root().join("src").join(module)) {
+        for file in rust_files(&root().join("crates/builder-app/src").join(module)) {
             // Test modules may construct a real store.
             if file.ends_with("tests.rs") {
                 continue;
             }
             let mut syntax = parse(&file);
             retain_production(&mut syntax.items);
-            assert_syntax_boundaries(&file, &syntax, &[&["builder_core", "store"]]);
+            assert_syntax_boundaries(&file, &syntax, &[&["builder_store"]]);
         }
     }
 }
@@ -247,12 +286,12 @@ fn application_code_reaches_storage_through_repository_ports() {
 #[test]
 fn input_adapter_does_not_depend_on_provider_http_or_storage() {
     assert_boundaries(
-        &root().join("src/input"),
+        &root().join("src/terminal/input"),
         &[
             &["builder_provider"],
             &["reqwest"],
             &["rusqlite"],
-            &["builder_core", "store"],
+            &["builder_store"],
             &["axum"],
             &["builder_gateway"],
         ],
@@ -266,32 +305,38 @@ fn workspace_dependencies_follow_the_inward_rule() {
         let manifest: toml::Value =
             toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
         let name = manifest["package"]["name"].as_str().unwrap();
+        // Each layer builds only on the layers inside it: the domain, then the
+        // configuration, the store and the other infrastructure, then the
+        // application. The frontends are the root package and the gateway.
         let allowed: &[&str] = match name {
             "builder-core" | "builder-remote-protocol" => &[],
-            "builder-provider" | "builder-tools" | "builder-embedding" => &["builder-core"],
+            "builder-config" => &["builder-core"],
+            "builder-store" => &["builder-core", "builder-config"],
+            "builder-provider" | "builder-tools" | "builder-embedding" => {
+                &["builder-core", "builder-config"]
+            }
+            // The application still names the concrete Store in places; drop
+            // builder-store here once every caller goes through the domain's
+            // repository traits.
+            "builder-app" => &[
+                "builder-core",
+                "builder-config",
+                "builder-store",
+                "builder-provider",
+                "builder-tools",
+                "builder-embedding",
+            ],
             "builder-gateway" => &["builder-remote-protocol"],
             _ => panic!("Declare the dependency boundary for new crate {name}"),
         };
-        let mut tables = vec![manifest.as_table().unwrap()];
-        if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-            tables.extend(targets.values().map(|target| target.as_table().unwrap()));
-        }
-        for table in tables {
-            for kind in ["dependencies", "build-dependencies"] {
-                if let Some(dependencies) = table.get(kind).and_then(toml::Value::as_table) {
-                    for (alias, dependency) in dependencies {
-                        let package = dependency
-                            .get("package")
-                            .and_then(toml::Value::as_str)
-                            .unwrap_or(alias);
-                        if package == "builder" || package.starts_with("builder-") {
-                            assert!(
-                                allowed.contains(&package),
-                                "{name} must not depend on {package}"
-                            );
-                        }
-                    }
-                }
+        for (kind, package) in manifest_dependencies(&manifest) {
+            if kind != "dev-dependencies"
+                && (package == "builder" || package.starts_with("builder-"))
+            {
+                assert!(
+                    allowed.contains(&package.as_str()),
+                    "{name} must not depend on {package}"
+                );
             }
         }
         for key in ["version", "edition", "license", "rust-version"] {

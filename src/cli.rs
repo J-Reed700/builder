@@ -1,4 +1,4 @@
-use builder::agent::ApprovalMode;
+use builder_app::agent::ApprovalMode;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -30,7 +30,7 @@ pub struct Cli {
     /// Reasoning effort for this run: none, minimal, low, medium, high, xhigh
     /// or max. `/effort` in a session shows what a level sends.
     #[arg(long, global = true, value_name = "LEVEL")]
-    pub effort: Option<builder_core::config::ReasoningEffort>,
+    pub effort: Option<builder_config::ReasoningEffort>,
     /// Override a profile, completion, extra_body, or pipeline setting for this run.
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     pub set: Vec<String>,
@@ -80,7 +80,7 @@ pub enum Command {
         once: bool,
         /// Print a service definition for installation with the OS service manager.
         #[arg(long, value_enum, conflicts_with = "once")]
-        service: Option<builder::scheduler::service::ServiceFormat>,
+        service: Option<builder_app::scheduling::service::ServiceFormat>,
     },
     /// Control this workspace from a browser directly or through Builder Gateway.
     Remote {
@@ -275,7 +275,7 @@ pub enum ApiArg {
     Anthropic,
     Gemini,
 }
-impl From<ApiArg> for builder_core::config::Api {
+impl From<ApiArg> for builder_config::Api {
     fn from(value: ApiArg) -> Self {
         match value {
             ApiArg::Openai => Self::OpenAi,
@@ -291,7 +291,7 @@ pub enum ImportFormat {
     Continue,
     Opencode,
 }
-impl From<ImportFormat> for builder_core::config::import::Format {
+impl From<ImportFormat> for builder_config::import::Format {
     fn from(value: ImportFormat) -> Self {
         match value {
             ImportFormat::Continue => Self::Continue,
@@ -324,8 +324,8 @@ impl Cli {
     /// (`--pipeline`, `--set`, `--base-url`, `--effort`). `--model` is not
     /// among them: its text is resolved against the config first (see
     /// `commands::config::open_selected_stack`).
-    pub fn profile_overrides(&self) -> anyhow::Result<builder_core::config::ProfileOverrides> {
-        let mut overrides = builder_core::config::ProfileOverrides::default();
+    pub fn profile_overrides(&self) -> anyhow::Result<builder_config::ProfileOverrides> {
+        let mut overrides = builder_config::ProfileOverrides::default();
         overrides.apply_pipeline_assignments(&self.pipeline)?;
         overrides.apply_assignments(&self.set)?;
         if let Some(url) = &self.base_url {
@@ -449,11 +449,11 @@ mod tests {
         let cli = Cli::try_parse_from(["builder", "--effort", "xhigh", "run", "hi"]).unwrap();
         let overrides = cli.profile_overrides().unwrap();
         let profile = overrides
-            .apply_to(&builder_core::config::Profile::default())
+            .apply_to(&builder_config::Profile::default())
             .unwrap();
         assert_eq!(
             profile.reasoning_effort,
-            Some(builder_core::config::ReasoningEffort::Xhigh)
+            Some(builder_config::ReasoningEffort::Xhigh)
         );
         let error = Cli::try_parse_from(["builder", "--effort", "turbo", "run", "hi"])
             .err()

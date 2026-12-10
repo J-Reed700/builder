@@ -1,13 +1,11 @@
 //! Compaction must leave an agent able to edit from exact source, without
 //! asking the model to reconstruct it from a lossy summary.
-use builder::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_app::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_config::Profile;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::{Store, ToolOutcome},
-};
 use builder_provider::{Event, Provider};
+use builder_store::{Store, ToolOutcome};
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 use std::sync::Mutex;

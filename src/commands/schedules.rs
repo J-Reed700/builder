@@ -1,15 +1,13 @@
 //! Shared command surface for shell and interactive clients.
 use anyhow::{Context, Result, ensure};
-use builder::ui::{self, panel};
+use builder::terminal::ui::{self, panel};
+use builder_config::Config;
 use builder_core::domain::schedule::ScheduleRepository;
-use builder_core::{
-    config::Config,
-    domain::schedule::{
-        Access, CadenceInput, Definition, Run, Schedule, ScheduleState, format_cadence,
-        format_timestamp, parse_cadence,
-    },
-    store::Store,
+use builder_core::domain::schedule::{
+    Access, CadenceInput, Definition, Run, Schedule, ScheduleState, format_cadence,
+    format_timestamp, parse_cadence,
 };
+use builder_store::Store;
 use clap::{Args, Parser, Subcommand};
 use std::path::Path;
 
@@ -137,7 +135,7 @@ pub fn handle(
     workspace: &Path,
     profile: Option<&str>,
 ) -> Result<()> {
-    let now = builder::scheduler::now();
+    let now = builder_app::scheduling::now();
     let command = args.command.as_ref().unwrap_or(&ScheduleCommand::List);
     let value = match command {
         ScheduleCommand::Add(add) => {

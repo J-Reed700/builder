@@ -4,13 +4,13 @@
 //! write them under the session lock.
 
 use super::{RemoteOptions, error::ApiError};
-use crate::agent::RoleTable;
 use anyhow::Result;
-use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override},
-    store::{Session, Store},
+use builder_app::agent::RoleTable;
+use builder_config::{
+    Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override,
 };
+use builder_core::domain::session::SessionRepository;
+use builder_store::{Session, Store};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -32,7 +32,7 @@ impl ChatProfile {
 
     /// The stack for a chat in `workspace` on the configured profile `name`.
     pub(super) fn open(config: &Config, gate: &Gate, name: Option<&str>) -> Result<Stack> {
-        Ok(crate::agent::startup::open_stack(config, gate, name)?.0)
+        Ok(builder_app::bootstrap::startup::open_stack(config, gate, name)?.0)
     }
 
     /// The profile `name` names, or the default when it names none. A chat
@@ -52,7 +52,7 @@ impl ChatProfile {
         // when the terminal resumes.
         let overrides = match saved {
             Some((store, session)) => {
-                crate::agent::startup::saved_overrides(store, session, &stack)?.0
+                builder_app::bootstrap::startup::saved_overrides(store, session, &stack)?.0
             }
             None => ProfileOverrides::default(),
         };
@@ -259,7 +259,7 @@ pub(super) fn edit_overrides(
 
 /// The roles of a chat as its router would use them: the router's own table,
 /// whose refusals are the admission every move the router proposes passes
-/// ([`crate::session::targets::admission`]). Nothing here restates those
+/// ([`builder_app::session::targets::admission`]). Nothing here restates those
 /// rules.
 pub(super) fn role_table(
     options: &RemoteOptions,
@@ -272,8 +272,8 @@ pub(super) fn role_table(
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
     let admission =
-        crate::session::targets::admission(stack, user, inputs, options.profile.as_deref());
-    Ok(crate::session::router_for(name, &running, user, overrides, admission).role_table())
+        builder_app::session::targets::admission(stack, user, inputs, options.profile.as_deref());
+    Ok(builder_app::session::router_for(name, &running, user, overrides, admission).role_table())
 }
 
 /// A role target this edit sets must be one the router would adopt. One it

@@ -1,13 +1,11 @@
 //! Synthetic multi-turn size measurements and opt-in factual recall evaluation.
 use anyhow::{Result, ensure};
-use builder::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_app::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_config::{Config, Profile};
+use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::SessionRepository;
-use builder_core::{
-    config::{Config, Profile},
-    domain::protocol::{Message, Role},
-    store::Store,
-};
 use builder_provider::{Endpoint, Event, Provider};
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::path::Path;

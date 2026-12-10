@@ -1,10 +1,8 @@
 //! A forced conclusion asks the server not to call tools with `tool_choice`;
 //! a server that rejects that optional field must not lose the response.
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
-use builder_core::{
-    config::{Profile, SessionRuntimeConfig, ToolChoice},
-    domain::protocol::{Message, Role},
-};
+use builder_config::{Profile, SessionRuntimeConfig, ToolChoice};
+use builder_core::domain::protocol::{Message, Role};
 use builder_provider::{Endpoint, Provider};
 use serde_json::{Value, json};
 use std::{
