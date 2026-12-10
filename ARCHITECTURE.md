@@ -646,12 +646,16 @@ The host uses the same `Agent`, `Store`, `MemoryRuntime`, and session OS lock as
 the terminal. The dependency direction remains application → provider/tools → core.
 The browser client (`remote/web/`) is ES modules loaded by `index.html`'s
 `<script type="module" src="/app.js">`, which keeps the CSP at `script-src 'self'`:
-`app.js` is the entry, `state.js` holds the one `app` object the areas share, `dom.js`
-and `api.js` are the shared helpers, and each area (chat, transcript, sessions,
-connection, manage, settings, models, files, memories, schedules, doctor, shell) owns the
-state of its own dialog. The host and the gateway serve them from the one
-`WEB_CLIENT` table in `builder-remote-protocol`, so a module is listed once; Jest
-runs them as native modules.
+`app.js` is the entry, `state.js` holds the one `app` object the areas share, `dom.js`,
+`api.js`, `markdown.js`, `drawer.js` (the phone drawer), `inspector.js` (the activity panel)
+and `composer.js` (drafts, queued sends and the controls that follow the chat's state) are
+the shared leaves, and each area (chat, transcript, sessions, connection, manage, settings,
+models, files, memories, schedules, doctor, shell) owns the state of its own dialog. The
+import graph has no cycle: an area never imports one that imports it back, and where an
+area has to call upward the entry wires it (`app.js` passes `maybeSendQueued` to
+`initialize`; the settings dialog passes its model chooser to `loadModels`). The host and
+the gateway serve the modules from the one `WEB_CLIENT` table in `builder-remote-protocol`,
+so a module is listed once; Jest runs them as native modules.
 The outbound WebSocket connector (`src/remote/connection/`) enforces dial, handshake,
 and link deadlines, TCP keepalive, non-fatal `502`/`503`/`504` reconnect backoff with
 jitter and `Retry-After`, concurrent request dispatch (cap 32), systemd readiness /
