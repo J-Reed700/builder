@@ -1,9 +1,179 @@
 //! Active provider conformance probes. These exercise the configured endpoint
 //! through the provider contract without touching the workspace or journal.
+use crate::{mcp_bridge::ExtensionRuntime, ui};
 use builder_core::protocol::{Message, Role};
 use builder_provider::Provider;
+use builder_tools::Workspace;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::Path;
+
+/// How one check of the doctor report came out.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// One line of the doctor report, built once for every client.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub status: CheckStatus,
+    /// Safe to show a remote client: no command arguments, no paths into the
+    /// host, no credentials.
+    pub detail: String,
+    /// What `builder doctor` prints for this check, exactly. Local only.
+    #[serde(skip)]
+    pub terminal: String,
+}
+
+impl Check {
+    fn new(
+        name: &str,
+        status: CheckStatus,
+        detail: impl Into<String>,
+        terminal: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+            terminal: terminal.into(),
+        }
+    }
+}
+
+/// What the static (no network) part of the doctor report is built from.
+pub struct StaticChecks<'a> {
+    /// The outcome of `Config::check_references` for the running profile.
+    pub references: Option<&'a anyhow::Error>,
+    pub home: &'a Path,
+    pub profile_name: &'a str,
+    pub endpoint: &'a str,
+    pub workspace: &'a Workspace,
+    pub config_home: &'a Path,
+}
+
+/// The program an MCP server is started with, without its path or arguments.
+fn program_name(command: &str) -> String {
+    let program = command.split_whitespace().next().unwrap_or("");
+    Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_owned())
+}
+
+/// The checks of `builder doctor` that need no model server, in the order it
+/// prints them: configuration, storage, profile and endpoint, the workspace's
+/// notices, then extensions. `builder doctor` and the remote diagnostics both
+/// render this one list. A load error in the extension configuration is a
+/// `fail` check, never an empty list of servers.
+pub async fn static_checks(input: StaticChecks<'_>) -> Vec<Check> {
+    use CheckStatus::{Fail, Ok, Warn};
+    let mut checks = vec![match input.references {
+        Some(error) => {
+            let detail = format!("references: {error:#}");
+            Check::new(
+                "configuration",
+                Fail,
+                detail.clone(),
+                format!("✗ configuration {}", ui::safe(&detail)),
+            )
+        }
+        None => Check::new("configuration", Ok, "valid", "✓ configuration valid"),
+    }];
+    checks.push(Check::new(
+        "durable storage",
+        Ok,
+        "available",
+        format!("✓ durable storage: {}", input.home.display()),
+    ));
+    checks.push(Check::new(
+        "profile",
+        Ok,
+        input.profile_name,
+        format!("✓ profile: {}", ui::safe(input.profile_name)),
+    ));
+    // A base URL can carry credentials, so only `builder doctor` shows it.
+    checks.push(Check::new(
+        "endpoint",
+        Ok,
+        "configured",
+        format!("  endpoint: {}", input.endpoint),
+    ));
+    for notice in input.workspace.notices() {
+        checks.push(Check::new(
+            "workspace notice",
+            Warn,
+            notice.clone(),
+            format!("! {}", ui::safe(&notice)),
+        ));
+    }
+    match ExtensionRuntime::load(
+        Some(input.config_home),
+        input.workspace.root(),
+        input.workspace.honored_mcp(),
+    ) {
+        Err(error) => {
+            let detail = format!("configuration error: {error:#}");
+            checks.push(Check::new(
+                "extensions",
+                Fail,
+                detail.clone(),
+                format!("! extensions {}", ui::safe(&detail)),
+            ));
+        }
+        Result::Ok(extensions) => {
+            let status = extensions.list_status().await;
+            if status.is_empty() {
+                return checks;
+            }
+            checks.push(Check::new(
+                "extensions",
+                Ok,
+                format!(
+                    "{} MCP servers, {} skills",
+                    status.mcp_servers.len(),
+                    status.skills.len()
+                ),
+                format!("✓ extensions:\n{}", ui::safe(&status.render())),
+            ));
+            for server in &status.mcp_servers {
+                let (state, level) = if !server.enabled {
+                    ("disabled", Warn)
+                } else if server.last_error.is_some() {
+                    ("last connection failed", Warn)
+                } else if server.connected {
+                    ("connected", Ok)
+                } else {
+                    ("idle", Ok)
+                };
+                checks.push(Check {
+                    name: format!("mcp server {}", server.name),
+                    status: level,
+                    detail: format!(
+                        "program {} · {state} · {} tools",
+                        program_name(&server.command),
+                        server.tool_count
+                    ),
+                    terminal: String::new(),
+                });
+            }
+            if !status.skill_warnings.is_empty() {
+                checks.push(Check {
+                    name: "skills".into(),
+                    status: Warn,
+                    detail: format!("{} skill warnings", status.skill_warnings.len()),
+                    terminal: String::new(),
+                });
+            }
+        }
+    }
+    checks
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -298,5 +468,20 @@ mod tests {
             report.required_failures(true, 8),
             ["json_object", "native_tool_call", "parallel_tool_calls"]
         );
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::program_name;
+
+    #[test]
+    fn a_program_name_has_no_path_and_no_arguments() {
+        assert_eq!(
+            program_name("/usr/local/bin/mcp-git --token abc"),
+            "mcp-git"
+        );
+        assert_eq!(program_name("npx"), "npx");
+        assert_eq!(program_name(""), "");
     }
 }
