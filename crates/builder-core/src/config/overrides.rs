@@ -292,6 +292,15 @@ impl ProfileOverrides {
         Ok(())
     }
 
+    /// The cap the session itself set (`/set max_cost_usd=...`), not the
+    /// project's or a flag's.
+    pub fn session_max_cost_usd(&self) -> Option<f64> {
+        match self.patch.max_cost_usd {
+            Some(FieldPatch::Set(cap)) => Some(cap),
+            _ => None,
+        }
+    }
+
     pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         supported_keys()
     }
