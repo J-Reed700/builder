@@ -19,8 +19,9 @@ use self::{
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{effort_as_set, handle_model_command, handle_set_command, print_effort},
     session_commands::{
-        SessionState, handle_escalate_command, handle_plan_command, handle_profile_command,
-        handle_rewind_command, handle_undo_command, print_status_panel,
+        SessionState, handle_approval_command, handle_connect_command, handle_escalate_command,
+        handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
+        print_status_panel,
     },
 };
 use crate::commands;
@@ -80,6 +81,7 @@ pub(crate) async fn run(
         overrides,
         &agent.profile.model,
     );
+    state.approval_locked = agent.approval == ApprovalMode::ReadOnly;
     ui::banner(
         &state.profile_name,
         &agent.profile.model,
@@ -239,6 +241,18 @@ pub(crate) async fn run(
                 let arg_str = command.strip_prefix("/profile").unwrap_or("");
                 if let Err(error) = handle_profile_command(arg_str, agent, store, &mut state).await
                 {
+                    report(&error);
+                }
+            }
+            command if command == "/connect" || command.starts_with("/connect ") => {
+                let arg_str = command.strip_prefix("/connect").unwrap_or("");
+                if let Err(error) = handle_connect_command(arg_str, &mut state) {
+                    report(&error);
+                }
+            }
+            command if command == "/approval" || command.starts_with("/approval ") => {
+                let arg_str = command.strip_prefix("/approval").unwrap_or("");
+                if let Err(error) = handle_approval_command(arg_str, agent, &state) {
                     report(&error);
                 }
             }

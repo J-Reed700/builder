@@ -451,6 +451,66 @@ async fn models_asks_the_active_profile_and_only_models_all_asks_the_rest() {
 }
 
 #[tokio::test]
+async fn config_connect_adds_a_preset_and_refuses_to_replace_a_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cli = Cli::new(home.path(), workspace.path());
+    let presets = ok(&cli.run(&["config", "presets"]).await);
+    for id in builder_core::config::all_presets()
+        .iter()
+        .map(|preset| preset.id)
+    {
+        assert!(presets.contains(id), "{id} missing from {presets}");
+    }
+
+    let added = ok(&cli
+        .run(&["config", "connect", "claude", "--name", "work"])
+        .await);
+    assert!(added.contains("Added profile 'work'"), "{added}");
+    let config = Config::load(home.path()).unwrap();
+    assert_eq!(
+        config.profiles["work"].base_url,
+        builder_core::config::ANTHROPIC_BASE_URL
+    );
+    assert_eq!(config.default_profile, "local");
+
+    // A customised profile keeps its settings when the same name is asked for again.
+    let mut customised = Config::load(home.path()).unwrap();
+    customised.profiles.get_mut("work").unwrap().model = "my-model".into();
+    customised.save(home.path()).unwrap();
+    let refused = failed(
+        &cli.run(&["config", "connect", "anthropic", "--name", "work"])
+            .await,
+    );
+    assert!(refused.contains("already exists"), "{refused}");
+    assert_eq!(
+        Config::load(home.path()).unwrap().profiles["work"].model,
+        "my-model"
+    );
+    // So does `config add`, which shares the function.
+    let refused = failed(
+        &cli.run(&[
+            "config",
+            "add",
+            "work",
+            "--api",
+            "gemini",
+            "--base-url",
+            "http://x/v1",
+            "--model",
+            "m",
+        ])
+        .await,
+    );
+    assert!(refused.contains("already exists"), "{refused}");
+
+    ok(&cli.run(&["config", "connect", "gemini", "--default"]).await);
+    assert_eq!(Config::load(home.path()).unwrap().default_profile, "gemini");
+    let unknown = failed(&cli.run(&["config", "connect", "nonesuch"]).await);
+    assert!(unknown.contains("Unknown preset"), "{unknown}");
+}
+
+#[tokio::test]
 async fn doctor_fails_on_required_tool_probes_and_warns_about_an_unadvertised_model() {
     let server = serve(
         Tools::Prose,

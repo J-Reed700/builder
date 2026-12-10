@@ -1366,6 +1366,30 @@ impl Config {
         Ok((name, profile))
     }
 
+    /// Add the built-in preset `preset` (by id or alias) as profile `name`,
+    /// which defaults to the preset's id, through [`Config::add_profile`]: an
+    /// existing profile is never replaced. `config connect` and `/connect`
+    /// both call this inside [`Config::update`]. Returns the preset and the
+    /// name as stored.
+    pub fn connect_preset(
+        &mut self,
+        preset: &str,
+        name: Option<&str>,
+        make_default: bool,
+    ) -> Result<(&'static ProviderPreset, String)> {
+        let found = find_preset(preset).with_context(|| {
+            let ids: Vec<&str> = all_presets().iter().map(|preset| preset.id).collect();
+            format!(
+                "Unknown preset '{}'. Presets: {}",
+                preset.trim(),
+                ids.join(", ")
+            )
+        })?;
+        let stored =
+            self.add_profile(name.unwrap_or(found.id), found.to_profile(), make_default)?;
+        Ok((found, stored))
+    }
+
     pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {
         let name = name.unwrap_or(&self.default_profile);
         match self.profiles.get(name) {
@@ -2338,5 +2362,28 @@ allow_shell_prefixes = ["cargo test"]
             Profile::default().known_models(),
             [Profile::default().model]
         );
+    }
+
+    #[test]
+    fn connecting_a_preset_adds_it_by_id_or_alias_and_never_replaces_a_profile() {
+        let mut config = Config::default();
+        let (preset, name) = config.connect_preset(" Claude ", None, false).unwrap();
+        assert_eq!((preset.id, name.as_str()), ("anthropic", "anthropic"));
+        assert_eq!(config.profiles["anthropic"].api, Api::Anthropic);
+        assert_eq!(config.default_profile, "local");
+
+        let (_, name) = config.connect_preset("ollama", Some("home"), true).unwrap();
+        assert_eq!(name, "home");
+        assert_eq!(config.default_profile, "home");
+
+        // A customised profile of that name is not overwritten by preset defaults.
+        config.profiles.get_mut("anthropic").unwrap().model = "mine".into();
+        let error = config.connect_preset("anthropic", None, false).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(config.profiles["anthropic"].model, "mine");
+
+        let error = config.connect_preset("nonesuch", None, false).unwrap_err();
+        assert!(error.to_string().contains("openai"), "{error}");
+        assert!(config.connect_preset("openai", Some("a/b"), false).is_err());
     }
 }

@@ -380,6 +380,17 @@ pub(crate) fn run(
             )?;
             println!("Updated {} model: {}", ui::safe(&name), ui::safe(model));
         }
+        ConfigCommand::Presets => print_presets("builder config connect"),
+        ConfigCommand::Connect {
+            preset,
+            name,
+            default,
+        } => {
+            let (preset, name) = config.update(config_home, Some(baseline), |latest| {
+                latest.connect_preset(preset, name.as_deref(), *default)
+            })?;
+            println!("{}", connect_report(preset, &name));
+        }
         ConfigCommand::Use { name } => {
             config.update(config_home, Some(baseline), |latest| {
                 latest.profile(Some(name))?;
@@ -455,6 +466,43 @@ pub(crate) fn run(
         }
     }
     Ok(())
+}
+
+/// The built-in provider presets `connect` takes, one per line.
+pub(crate) fn print_presets(usage: &str) {
+    println!();
+    for preset in config::all_presets() {
+        println!(
+            "  {:<16} {} · {} · {}",
+            ui::safe(preset.id),
+            preset.api,
+            if preset.is_local() { "local" } else { "hosted" },
+            ui::safe(preset.model)
+        );
+        println!("  {:<16} {}", "", ui::safe(preset.description));
+    }
+    println!("\n  Usage: {usage} <preset> [name]\n");
+}
+
+/// What to tell the user after a preset was added as profile `name`: what it
+/// is, and the credential variable it will read when that is not set here.
+pub(crate) fn connect_report(preset: &config::ProviderPreset, name: &str) -> String {
+    let mut report = format!(
+        "Added profile '{}' ({} · {} · {}).",
+        ui::safe(name),
+        preset.display_name,
+        preset.api,
+        ui::safe(preset.model)
+    );
+    if let Some(var) = preset.api_key_env
+        && !std::env::var(var).is_ok_and(|value| !value.trim().is_empty())
+    {
+        report.push_str(&format!(
+            "\n  It reads its key from {var}, which is not set; export it, or store one with `builder config token -p {}`.",
+            ui::safe(name)
+        ));
+    }
+    report
 }
 
 /// Reads one line from stdin without echo when it is a terminal; piped input
