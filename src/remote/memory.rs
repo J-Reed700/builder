@@ -31,6 +31,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// The longest search query, and how many searches may run at once.
+const MAX_QUERY_BYTES: usize = 512;
+pub(super) const MAX_SEARCHES: usize = 2;
+
 pub(super) fn router() -> Router<Arc<Shared>> {
     Router::new().route("/api/memories", get(list).post(change))
 }
@@ -103,7 +107,34 @@ async fn with_notes<T: Send + 'static>(
 async fn list(State(shared): State<Arc<Shared>>, Query(query): Query<ListQuery>) -> Response {
     let runtime = tokio::runtime::Handle::current();
     let ListQuery { workspace, query } = query;
+    if query
+        .as_ref()
+        .is_some_and(|query| query.len() > MAX_QUERY_BYTES)
+    {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            &format!("A search query has at most {MAX_QUERY_BYTES} bytes"),
+        );
+    }
+    // A search may call the embedding endpoint; the request timeout cancels
+    // the reply, not the work, so searches are limited to a few at a time.
+    let search = match &query {
+        Some(query) if !query.trim().is_empty() => {
+            match shared.searches.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return problem(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many memory searches are running; try again shortly",
+                    );
+                }
+            }
+        }
+        _ => None,
+    };
     let listed = with_notes(shared, workspace, move |notes, _workspace, options| {
+        // Held until the blocking work ends, even if the request is dropped.
+        let _search = search;
         let mut entries = notes.list(Scope::Project)?;
         let Some(query) = query.filter(|query| !query.trim().is_empty()) else {
             return Ok(entries);

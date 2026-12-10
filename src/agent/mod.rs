@@ -299,14 +299,7 @@ impl<P: Provider> Agent<P> {
     /// cost a model load for nothing. The provider's own switcher decides
     /// whether a host swap is needed at all.
     pub async fn apply_transition(&mut self, transition: &RouteTransition) -> Result<()> {
-        let profile = if transition.same_endpoint {
-            Profile {
-                model: transition.to_model.clone(),
-                ..self.profile.clone()
-            }
-        } else {
-            transition.target_profile.clone()
-        };
+        let profile = transition.resulting_profile(&self.profile);
         profile.validate()?;
         if transition.same_endpoint {
             let _ = self.provider.switch_model(&transition.to_model).await?;

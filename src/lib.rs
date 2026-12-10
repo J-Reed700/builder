@@ -1,6 +1,7 @@
 //! Builder application services and adapters. See ARCHITECTURE.md for dependency rules.
 pub mod agent;
 pub mod code_index;
+pub mod command_table;
 pub mod completion;
 pub mod doctor;
 mod embedding;

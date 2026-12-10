@@ -680,6 +680,61 @@ mod tests {
     use super::*;
     use builder_core::config::Profile;
 
+    /// The names the REPL's dispatch `match` handles, read from its own source.
+    fn dispatched_commands() -> std::collections::BTreeSet<String> {
+        dispatched_in(include_str!("mod.rs"))
+    }
+
+    fn dispatched_in(source: &str) -> std::collections::BTreeSet<String> {
+        let start = source.find("match line {").expect("dispatch match");
+        let end = source[start..]
+            .find("is_unknown_command(line)")
+            .expect("end of dispatch")
+            + start;
+        let mut names = std::collections::BTreeSet::new();
+        for piece in source[start..end].split("\"/").skip(1) {
+            let name: String = piece.chars().take_while(char::is_ascii_lowercase).collect();
+            if !name.is_empty() {
+                names.insert(format!("/{name}"));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_command_the_repl_dispatches_is_in_the_command_table() {
+        use builder::command_table::{ALIASES, find};
+        let dispatched = dispatched_commands();
+        assert!(dispatched.contains("/memory"), "{dispatched:?}");
+        for name in &dispatched {
+            assert!(
+                find(name).is_some() || ALIASES.iter().any(|(alias, _)| alias == name),
+                "{name} is dispatched by the REPL but missing from the command table"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arm_missing_from_the_table_is_what_the_scan_would_report() {
+        let source = "match line {\n  \"/status\" => {}\n  \"/zzz-new\" | \"/zzz\" => {}\n}\nis_unknown_command(line)";
+        let dispatched = dispatched_in(source);
+        assert!(dispatched.contains("/zzz"), "{dispatched:?}");
+        assert!(builder::command_table::find("/zzz").is_none());
+        assert!(builder::command_table::find("/status").is_some());
+    }
+
+    #[test]
+    fn every_command_in_the_table_is_dispatched_by_the_repl() {
+        let dispatched = dispatched_commands();
+        for command in builder::command_table::COMMANDS {
+            assert!(
+                dispatched.contains(command.name),
+                "{} is in the command table but the REPL does not dispatch it",
+                command.name
+            );
+        }
+    }
+
     #[tokio::test]
     async fn settings_sync_keeps_applying_the_servers_context_window() {
         use axum::{Json, Router, routing::get};

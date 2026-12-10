@@ -310,7 +310,7 @@ fn a_repeated_request_id_returns_the_first_schedule_and_creates_one_row() {
     let mut store = Store::open(home.path()).unwrap();
     let request = uuid::Uuid::new_v4().to_string();
     let RequestedSchedule::Created(first) = store
-        .schedule_create_once(&definition(home.path()), 1000, &request, 50)
+        .schedule_create_once(&definition(home.path()), 1000, &request, 50, 1000)
         .unwrap()
     else {
         panic!("the first request creates");
@@ -321,7 +321,7 @@ fn a_repeated_request_id_returns_the_first_schedule_and_creates_one_row() {
     let mut other = definition(home.path());
     other.prompt = "something else".into();
     let RequestedSchedule::Existing(again) = store
-        .schedule_create_once(&other, 9000, &request, 50)
+        .schedule_create_once(&other, 9000, &request, 50, 1000)
         .unwrap()
     else {
         panic!("a repeat returns the schedule it made");
@@ -333,7 +333,7 @@ fn a_repeated_request_id_returns_the_first_schedule_and_creates_one_row() {
     store.schedule_pause(&first.id, true, 2000).unwrap();
     assert!(matches!(
         store
-            .schedule_create_once(&definition(home.path()), 3000, &request, 50)
+            .schedule_create_once(&definition(home.path()), 3000, &request, 50, 1000)
             .unwrap(),
         RequestedSchedule::Existing(_)
     ));
@@ -354,6 +354,7 @@ fn a_workspace_holds_at_most_the_requested_number_of_schedules() {
                 1000,
                 &uuid::Uuid::new_v4().to_string(),
                 3,
+                1000,
             )
             .unwrap()
         else {
@@ -364,14 +365,14 @@ fn a_workspace_holds_at_most_the_requested_number_of_schedules() {
     let over = uuid::Uuid::new_v4().to_string();
     assert!(matches!(
         store
-            .schedule_create_once(&definition(home.path()), 1000, &over, 3)
+            .schedule_create_once(&definition(home.path()), 1000, &over, 3, 1000)
             .unwrap(),
         RequestedSchedule::AtLimit(3)
     ));
     // Another workspace has its own allowance, and a deleted schedule frees one.
     assert!(matches!(
         store
-            .schedule_create_once(&definition(elsewhere.path()), 1000, &over, 3)
+            .schedule_create_once(&definition(elsewhere.path()), 1000, &over, 3, 1000)
             .unwrap(),
         RequestedSchedule::Created(_)
     ));
@@ -379,8 +380,33 @@ fn a_workspace_holds_at_most_the_requested_number_of_schedules() {
     let again = uuid::Uuid::new_v4().to_string();
     assert!(matches!(
         store
-            .schedule_create_once(&definition(home.path()), 1000, &again, 3)
+            .schedule_create_once(&definition(home.path()), 1000, &again, 3, 1000)
             .unwrap(),
         RequestedSchedule::Created(_)
+    ));
+}
+
+#[test]
+fn schedules_are_capped_across_every_folder_too() {
+    use builder_core::store::RequestedSchedule;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let folders: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    for folder in &folders[..2] {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(
+            store
+                .schedule_create_once(&definition(folder.path()), 1000, &id, 50, 2)
+                .unwrap(),
+            RequestedSchedule::Created(_)
+        ));
+    }
+    // Each folder is far under its own cap, but the store is full.
+    let id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        store
+            .schedule_create_once(&definition(folders[2].path()), 1000, &id, 50, 2)
+            .unwrap(),
+        RequestedSchedule::AtTotalLimit(2)
     ));
 }

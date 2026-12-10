@@ -196,9 +196,6 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     {
         return problem(StatusCode::BAD_REQUEST, "Prompt must contain 1–65536 bytes");
     }
-    if request.overrides.as_ref().is_some_and(|set| set.len() > 32) {
-        return problem(StatusCode::BAD_REQUEST, "At most 32 overrides per request");
-    }
     if let Err(error) = session::check_edit(&request.edit()) {
         return error.into_response();
     }
@@ -212,7 +209,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     .await
     {
         Ok(attachments) => attachments,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     // Serialize only admission/storage preparation. Model runs remain independent.
     let gate = match shared.starts.clone().acquire_owned().await {

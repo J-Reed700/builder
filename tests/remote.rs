@@ -488,7 +488,7 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
         .create("private", "local", elsewhere.path(), "secret")
         .unwrap();
     let r = host.post("run",json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":id,"operation":{"action":"retry"}})).await;
-    assert_eq!(r.status(), 409);
+    assert_eq!(r.status(), 404);
     assert!(
         host.get("sessions").await["sessions"]
             .as_array()
@@ -502,7 +502,7 @@ async fn remote_auth_origin_body_limits_and_workspace_scope_fail_closed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 409);
+    assert_eq!(response.status(), 404);
     assert!(host.requests.lock().unwrap().is_empty());
     let response = host.client.get(&host.url).send().await.unwrap();
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -979,7 +979,7 @@ async fn chat_management_preserves_originals_and_rejects_stale_rewind() {
         host.post(&path, json!({"action":"rename","title":"\n"}))
             .await
             .status(),
-        409
+        400
     );
     assert_eq!(
         host.post(&path, json!({"action":"archive","archived":true}))
@@ -2105,6 +2105,32 @@ async fn a_repeated_schedule_request_returns_the_same_schedule_and_creates_one_r
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_failure_of_the_store_is_not_blamed_on_the_schedule_request() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let (past, _) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "at 2000-01-01T00:00:00Z"),
+        )
+        .await;
+    assert_eq!(
+        past, 400,
+        "a request the store would refuse is the client's"
+    );
+    rusqlite::Connection::open(host.home.path().join("builder.sqlite3"))
+        .unwrap()
+        .execute("DROP TABLE schedule_requests", [])
+        .unwrap();
+    let (status, body) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
 }
 
 #[tokio::test]
@@ -3557,4 +3583,771 @@ async fn core_routes_match_the_contract_fixtures() {
         &stable(&host, &host.chat_ok(undo_id, confirmed).await),
     );
     server.abort();
+}
+
+// ---- web ----
+
+#[tokio::test]
+async fn the_command_list_is_the_remote_subset_of_the_table_and_matches_its_fixture() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let value = host.get("commands").await;
+    let served: Vec<&str> = value["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    let table: Vec<&str> = builder::command_table::remote().map(|c| c.name).collect();
+    assert_eq!(served, table);
+    for command in value["commands"].as_array().unwrap() {
+        let mut keys: Vec<_> = command.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["name", "summary", "usage"]);
+    }
+    // The route sits behind the same token check as every other route.
+    let anonymous = host
+        .client
+        .get(format!("{}/api/commands", host.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    assert_fixture("commands", &value);
+    host.control.shutdown().await;
+}
+
+// ---- review: the merged port's security review ----
+
+fn local_schedule(host: &Host, access: builder_core::schedule::Access) -> String {
+    use builder_core::schedule::{Cadence, Definition};
+    let mut store = Store::open(host.home.path()).unwrap();
+    let schedule = store
+        .schedule_create(
+            &Definition {
+                name: "n".into(),
+                prompt: "p".into(),
+                workspace: host.workspace.path().canonicalize().unwrap(),
+                profile: "local".into(),
+                cadence: Cadence::Every { seconds: 3600 },
+                access,
+                timeout_seconds: 60,
+            },
+            1,
+        )
+        .unwrap();
+    store.schedule_pause(&schedule.id, false, 2).unwrap();
+    schedule.id
+}
+
+/// SEC-1. Resuming starts runs with the access the schedule was made with, so
+/// a remote client cannot give an unattended schedule more authority than the
+/// host's ceiling allows.
+#[tokio::test]
+async fn a_remote_resume_never_runs_a_schedule_with_more_access_than_the_ceiling() {
+    use builder_core::schedule::Access;
+    let ask = Host::new(vec![], ApprovalMode::Ask).await;
+    let trust_schedule = local_schedule(&ask, Access::Trust);
+    let read_only_schedule = local_schedule(&ask, Access::ReadOnly);
+    let listed = ask.get("schedules").await;
+    let access: Vec<_> = listed["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["access"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(access.contains(&"trust".to_owned()) && access.contains(&"read_only".to_owned()));
+    let (status, body) = ask
+        .post_schedule(
+            &format!("schedules/{trust_schedule}"),
+            json!({"action":"resume"}),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    let state = Store::open(ask.home.path())
+        .unwrap()
+        .schedule_get(&trust_schedule)
+        .unwrap()
+        .state;
+    assert!(matches!(
+        state,
+        builder_core::schedule::ScheduleState::Paused
+    ));
+    // A read-only schedule is within the ceiling, and pausing is always open.
+    let (status, _) = ask
+        .post_schedule(
+            &format!("schedules/{read_only_schedule}"),
+            json!({"action":"resume"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = ask
+        .post_schedule(
+            &format!("schedules/{trust_schedule}"),
+            json!({"action":"delete"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let trust = Host::new(vec![], ApprovalMode::Trust).await;
+    let id = local_schedule(&trust, Access::Trust);
+    let (status, body) = trust
+        .post_schedule(&format!("schedules/{id}"), json!({"action":"resume"}))
+        .await;
+    assert_eq!((status, body["access"].clone()), (200, json!("trust")));
+}
+
+#[tokio::test]
+async fn schedules_have_a_total_cap_beside_the_per_folder_one_and_a_request_id_names_one_body() {
+    use builder_core::schedule::{Access, Cadence, Definition};
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, first) = host
+        .post_schedule("schedules", schedule_request(&id, "every 1h"))
+        .await;
+    assert_eq!(status, 201, "{first}");
+    // The same request id with another body is a client bug, not a retry.
+    let mut other = schedule_request(&id, "every 2h");
+    other["prompt"] = json!("Something else");
+    let (status, body) = host.post_schedule("schedules", other).await;
+    assert_eq!(status, 409, "{body}");
+    let (status, _) = host
+        .post_schedule("schedules", schedule_request(&id, "every 1h"))
+        .await;
+    assert_eq!(status, 200);
+    // Fill the host to its total with schedules in many folders.
+    let mut store = Store::open(host.home.path()).unwrap();
+    for index in 0..199 {
+        let folder = host.workspace.path().join(format!("f{index}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        store
+            .schedule_create(
+                &Definition {
+                    name: "n".into(),
+                    prompt: "p".into(),
+                    workspace: folder.canonicalize().unwrap(),
+                    profile: "local".into(),
+                    cadence: Cadence::Every { seconds: 3600 },
+                    access: Access::ReadOnly,
+                    timeout_seconds: 60,
+                },
+                1,
+            )
+            .unwrap();
+    }
+    drop(store);
+    let (status, body) = host
+        .post_schedule(
+            "schedules",
+            schedule_request(&uuid::Uuid::new_v4().to_string(), "every 1h"),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("in all"), "{body}");
+}
+
+/// SEC-2. The cap counts the bytes read from the disk, and the text the model
+/// receives is held to it too, because redaction makes some text longer.
+#[tokio::test]
+async fn attachments_count_raw_bytes_and_redaction_cannot_push_them_past_the_cap() {
+    let host = Host::new(vec![answer("seen")], ApprovalMode::Ask).await;
+    // About 252 KB raw (under 256 KiB), and over it once the keys are redacted.
+    let keys = "AKIAIOSFODNN7EXAMPLE\n".repeat(12_000);
+    std::fs::write(host.workspace.path().join("keys.txt"), &keys).unwrap();
+    std::fs::write(host.workspace.path().join("small.txt"), "hi").unwrap();
+    for attachments in [json!(["keys.txt"]), json!(["keys.txt", "small.txt"])] {
+        let response = host
+            .post(
+                "run",
+                json!({
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "operation": {"action":"message","prompt":"look"},
+                    "attachments": attachments,
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), 413, "{attachments}");
+    }
+    // Two files that fit each but not together, by raw size.
+    std::fs::write(host.workspace.path().join("a.txt"), "a".repeat(140_000)).unwrap();
+    std::fs::write(host.workspace.path().join("b.txt"), "b".repeat(140_000)).unwrap();
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "operation": {"action":"message","prompt":"look"},
+                "attachments": ["a.txt", "b.txt"],
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 413);
+    assert!(host.requests.lock().unwrap().is_empty());
+}
+
+/// SEC-3. A named pipe in the folder is not a file: it is refused at once on
+/// every path that opens files, and never blocks a worker.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_named_pipe_is_refused_by_the_file_listing_the_reader_and_attachments_without_blocking() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let pipe = host.workspace.path().join("pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(host.workspace.path().join("a.txt"), "hi").unwrap();
+    let started = std::time::Instant::now();
+    let read = host.get_raw("file?path=pipe").await;
+    assert_eq!(read.status(), 400);
+    assert!(read.json::<Value>().await.unwrap()["error"].is_string());
+    let listing = host.get_json("files", 200).await;
+    let names: Vec<_> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "operation": {"action":"message","prompt":"look"},
+                "attachments": ["pipe"],
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 400);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(host.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_nul_byte_or_a_hard_link_or_an_ignored_file_is_refused_with_the_json_error_shape() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let root = host.workspace.path();
+    std::fs::write(root.join("notes.txt"), "hi").unwrap();
+    for path in ["notes.txt%00.rs", "%00"] {
+        let response = host.get_raw(&format!("file?path={path}")).await;
+        assert_eq!(response.status(), 400, "{path}");
+        assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    assert_eq!(host.get_raw("files?path=a%00b").await.status(), 400);
+    // A name with another link may be a file from elsewhere.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("outside.txt"), "OUT").unwrap();
+    std::fs::hard_link(elsewhere.path().join("outside.txt"), root.join("hard.txt")).unwrap();
+    assert_eq!(host.get_raw("file?path=hard.txt").await.status(), 403);
+    // The folder's ignore rules hide what they ignore, for reading and listing.
+    std::fs::write(
+        root.join(".gitignore"),
+        "ignored.txt\nbuild/\n*.log\n!keep.log\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".ignore"), "scratch.txt\n").unwrap();
+    std::fs::create_dir_all(root.join("build")).unwrap();
+    for name in [
+        "ignored.txt",
+        "build/out.txt",
+        "scratch.txt",
+        "a.log",
+        "keep.log",
+    ] {
+        std::fs::write(root.join(name), "data").unwrap();
+    }
+    for hidden in ["ignored.txt", "build/out.txt", "scratch.txt", "a.log"] {
+        assert_eq!(
+            host.get_raw(&format!("file?path={hidden}")).await.status(),
+            403,
+            "{hidden}"
+        );
+    }
+    assert_eq!(host.get_raw("file?path=keep.log").await.status(), 200);
+    let listing = host.get_json("files", 200).await;
+    let names: Vec<_> = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["keep.log", "notes.txt"]);
+    assert_eq!(host.get_raw("files?path=build").await.status(), 403);
+    // Credentials for other systems are never served.
+    std::fs::write(root.join("kubeconfig"), "x").unwrap();
+    std::fs::write(root.join("ca.crt"), "x").unwrap();
+    assert_eq!(host.get_raw("file?path=kubeconfig").await.status(), 403);
+    assert_eq!(host.get_raw("file?path=ca.crt").await.status(), 403);
+}
+
+/// BUG-1, BUG-2, SMELL-4. One rule set for every route that edits overrides.
+#[tokio::test]
+async fn override_edits_are_bounded_and_model_has_one_path() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let id = host.finished_chat().await;
+    let long_value = format!("pipeline.enabled={}", "x".repeat(5000));
+    let many: Vec<String> = (0..17).map(|n| format!("max_attempts={}", n + 1)).collect();
+    let unsets: Vec<String> = (0..16).map(|_| "stream".to_owned()).collect();
+    let cases = [
+        json!({"set":["model=cloud/x"]}),
+        json!({"set":["Model=other"]}),
+        json!({"model":"m".repeat(100_000)}),
+        json!({"model":"  "}),
+        json!({"set":[long_value]}),
+        json!({"set":many, "unset":unsets}),
+        json!({"set":["BASE_URL=http://evil/v1"]}),
+        json!({"set":["Base-Url=http://evil/v1"]}),
+        json!({"set":[" base_url=http://evil/v1"]}),
+        json!({"unset":["Base_Url"]}),
+        // The values the shared validator bounds are bounded for a remote too.
+        json!({"set":["pipeline.subagent_parallel=9999"]}),
+        json!({"set":["max_attempts=0"]}),
+    ];
+    for case in cases {
+        let mut body = json!({"action":"set_overrides"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(case.as_object().unwrap().clone());
+        let response = host.chat(&id, body.clone()).await;
+        assert_eq!(response.status(), 400, "{}", body.to_string().len());
+        assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+        // The run route holds the same rules.
+        let mut run = json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "session": id,
+            "operation": {"action":"message","prompt":"again"},
+        });
+        for key in ["set", "unset", "model"] {
+            if let Some(value) = case.get(key) {
+                let field = match key {
+                    "set" => "overrides",
+                    "model" => "model",
+                    _ => continue,
+                };
+                run[field] = value.clone();
+            }
+        }
+        // `/api/run` has no `unset`, so a case that mixes both is a `set_overrides` rule only.
+        if case.get("unset").is_none()
+            && (run.get("overrides").is_some() || run.get("model").is_some())
+        {
+            assert_eq!(host.post("run", run).await.status(), 400);
+        }
+    }
+    assert!(host.stored_overrides(&id).is_empty());
+    // `model` keeps its grammar, and pipeline settings within the validator's range work.
+    let view = host
+        .chat_ok(
+            &id,
+            json!({"action":"set_overrides","model":"local/qwen-x","set":["pipeline.subagent_parallel=2"]}),
+        )
+        .await;
+    assert_eq!(view["model"], "qwen-x");
+}
+
+/// BUG-5. Every error has one shape, whoever produced it, and one status for
+/// a chat that is not there.
+#[tokio::test]
+async fn every_error_is_json_with_one_status_for_a_missing_chat_and_no_host_paths() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let id = host.finished_chat().await;
+    let url = |path: &str| format!("{}/api/{path}", host.url);
+    let send = |request: reqwest::RequestBuilder| async move {
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        (status, text)
+    };
+    let authed = |request: reqwest::RequestBuilder| {
+        request
+            .header("x-builder-token", &host.token)
+            .header("origin", &host.url)
+    };
+    let mut bodies = vec![];
+    // Extractor rejections.
+    bodies.push((
+        400,
+        send(
+            authed(host.client.post(url("run")))
+                .header("content-type", "application/json")
+                .body("{not json"),
+        )
+        .await,
+    ));
+    bodies.push((
+        415,
+        send(
+            authed(host.client.post(url("run")))
+                .header("content-type", "text/plain")
+                .body("hello"),
+        )
+        .await,
+    ));
+    bodies.push((
+        422,
+        send(authed(host.client.post(url("pause"))).json(&json!({"unknown": true}))).await,
+    ));
+    bodies.push((
+        413,
+        send(
+            authed(host.client.post(url("pause")))
+                .header("content-type", "application/json")
+                .body(format!("{{\"run_id\":\"{}\"}}", "x".repeat(200_000))),
+        )
+        .await,
+    ));
+    bodies.push((401, send(host.client.get(url("status"))).await));
+    bodies.push((
+        400,
+        send(authed(host.client.get(url("sessions?offset=-1")))).await,
+    ));
+    bodies.push((
+        404,
+        send(authed(host.client.get(url("nothing-here")))).await,
+    ));
+    // A chat that is not there, or not ours, is the same 404 everywhere.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = Store::open(host.home.path())
+        .unwrap()
+        .create("private", "local", elsewhere.path(), "secret")
+        .unwrap();
+    for missing in [
+        "not-an-id".to_owned(),
+        uuid::Uuid::new_v4().to_string(),
+        outside.clone(),
+    ] {
+        for path in [
+            format!("sessions/{missing}"),
+            format!("sessions/{missing}/messages"),
+        ] {
+            bodies.push((404, send(authed(host.client.get(url(&path)))).await));
+        }
+        bodies.push((
+            404,
+            send(
+                authed(host.client.post(url(&format!("sessions/{missing}"))))
+                    .json(&json!({"action":"rename","title":"x"})),
+            )
+            .await,
+        ));
+        bodies.push((
+            404,
+            send(authed(host.client.post(url("run"))).json(&json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "session": missing,
+                "operation": {"action":"retry"},
+            })))
+            .await,
+        ));
+    }
+    bodies.push((
+        400,
+        send(
+            authed(host.client.post(url(&format!("sessions/{id}"))))
+                .json(&json!({"action":"rename","title":"\n"})),
+        )
+        .await,
+    ));
+    // A broken config reaches the browser without the host's paths.
+    std::fs::write(host.home.path().join("config.toml"), "not = [valid").unwrap();
+    bodies.push((
+        409,
+        send(authed(host.client.post(url("run"))).json(&json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "operation": {"action":"message","prompt":"hi"},
+        })))
+        .await,
+    ));
+    let (_, diagnostics) = send(authed(host.client.get(url("diagnostics")))).await;
+    for (expected, (status, text)) in &bodies {
+        assert_eq!(status, expected, "{text}");
+        let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));
+        assert!(
+            value["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{text}"
+        );
+    }
+    for text in bodies
+        .iter()
+        .map(|(_, (_, text))| text)
+        .chain([&diagnostics])
+    {
+        for private in [host.home.path(), host.workspace.path()] {
+            for path in [private.to_path_buf(), private.canonicalize().unwrap()] {
+                assert!(
+                    !text.contains(path.to_str().unwrap()),
+                    "{text} names {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// BUG-4.
+#[tokio::test]
+async fn a_plain_memory_listing_marks_stale_notes_as_a_search_does() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let mut store = Store::open(host.home.path()).unwrap();
+    let session = store
+        .create("s", "local", host.workspace.path(), "system")
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "look"))
+        .unwrap();
+    let seq = store.memory_latest_seq(&session).unwrap();
+    std::fs::write(host.workspace.path().join("a.rs"), "one").unwrap();
+    let hash = builder_core::memory::digest(b"one");
+    let note = |key: &str, hash: &str| builder_core::memory::Memory {
+        key: key.into(),
+        revision: 0,
+        kind: builder_core::memory::MemoryKind::Finding,
+        text: format!("note {key}"),
+        evidence: vec![builder_core::memory::Evidence {
+            session: session.clone(),
+            seq,
+            call_id: "c".into(),
+            path: "a.rs".into(),
+            hash: hash.into(),
+            kind: builder_core::memory::EvidenceKind::FileRead,
+        }],
+        origin_session: session.clone(),
+        origin_seq: seq,
+        created_at: String::new(),
+        pinned: false,
+        confidence: None,
+        last_verified_at: None,
+    };
+    let scope = builder::memory::MemoryRuntime::scope(
+        &builder_tools::Workspace::unenforced(host.workspace.path()).unwrap(),
+    );
+    store
+        .memory_put(&scope, 0, note("fresh_note", &hash))
+        .unwrap();
+    store
+        .memory_put(&scope, 0, note("old_note", "deadbeef"))
+        .unwrap();
+    drop(store);
+    let listed = host.get("memories").await;
+    let stale = |key: &str| {
+        listed["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|note| note["key"] == key)
+            .unwrap()["stale"]
+            .clone()
+    };
+    assert_eq!(stale("old_note"), json!(true));
+    assert_eq!(stale("fresh_note"), json!(false));
+    // The query is bounded.
+    let long = "q".repeat(600);
+    assert_eq!(
+        host.get_raw(&format!("memories?query={long}"))
+            .await
+            .status(),
+        400
+    );
+}
+
+/// RISK-2, RISK-3, decision 8 and 9.
+#[tokio::test]
+async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_cost_cap_and_confirm_is_a_ui_guard()
+ {
+    let host = Host::new(vec![answer("Saved")], ApprovalMode::Ask).await;
+    let (elsewhere, _hits, server) = counting_server().await;
+    add_profile(&host, "capped", &elsewhere);
+    let mut config = Config::load(host.home.path()).unwrap();
+    // A cost cap needs a price to be enforced against.
+    config.profiles.get_mut("capped").unwrap().max_cost_usd = Some(1.0);
+    config.save(host.home.path()).unwrap();
+    let id = host.finished_chat().await;
+    let response = host
+        .chat(&id, json!({"action":"switch_profile","profile":"capped"}))
+        .await;
+    assert_eq!(response.status(), 400);
+    assert!(
+        Store::open(host.home.path())
+            .unwrap()
+            .session(&id)
+            .unwrap()
+            .profile
+            != "capped"
+    );
+    // Under a read-only host a switch to a configured, runnable profile works.
+    let (other, _hits, other_server) = counting_server().await;
+    add_profile(&host, "plain", &other);
+    let read_only = RemoteControl::new(RemoteOptions {
+        home: host.home.path().into(),
+        config_home: host.home.path().into(),
+        workspace: host.workspace.path().into(),
+        profile: None,
+        overrides: Default::default(),
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(5),
+        origin: host.url.clone(),
+        started_on: None,
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = read_only.router();
+    let ro = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = host
+        .client
+        .post(format!("http://{address}/api/sessions/{id}"))
+        .header("x-builder-token", &host.token)
+        .header("origin", &host.url)
+        .json(&json!({"action":"switch_profile","profile":"plain"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    ro.abort();
+    other_server.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_confirmation_sent_with_the_first_request_restores_directly() {
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    host.answer(&run, &state, true, None).await;
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let tip = host.tip(&id).await;
+    let done = host
+        .chat_ok(
+            &id,
+            json!({"action":"undo","expected_tip":tip,"restore_files":true,"confirm":true}),
+        )
+        .await;
+    assert_eq!(done["restored"], json!(["result.txt"]));
+}
+
+/// SMELL-6.
+#[tokio::test]
+async fn renaming_a_chat_keeps_its_finished_runs_status() {
+    let host = Host::new(
+        vec![shell_as("t1", "echo one"), answer("done")],
+        ApprovalMode::Ask,
+    )
+    .await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    host.answer(&run, &state, false, None).await;
+    host.phase(&["complete", "failed"]).await;
+    let id = run["session"].as_str().unwrap();
+    let before = host.get("status").await["states"].as_array().unwrap().len();
+    host.chat_ok(id, json!({"action":"rename","title":"Renamed"}))
+        .await;
+    host.chat_ok(id, json!({"action":"archive","archived":true}))
+        .await;
+    let after = host.get("status").await["states"].as_array().unwrap().len();
+    assert_eq!((before, after), (1, 1));
+}
+
+/// Auth gaps (T2): the checks the review ran by hand.
+#[tokio::test]
+async fn the_api_refuses_every_way_around_the_token_and_the_origin() {
+    let host = Host::new(vec![], ApprovalMode::Ask).await;
+    let url = |path: &str| format!("{}/api/{path}", host.url);
+    // A bad Origin is refused even with the token, on a read.
+    let response = host
+        .client
+        .get(url("status"))
+        .header("x-builder-token", &host.token)
+        .header("origin", "https://attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    // The token is a header and nothing else.
+    let in_query = host
+        .client
+        .get(format!("{}?token={}", url("status"), host.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(in_query.status(), 401);
+    let bearer = host
+        .client
+        .get(url("status"))
+        .header("authorization", format!("Bearer {}", host.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), 401);
+    // No CORS: a preflight is not answered with permission.
+    let preflight = host
+        .client
+        .request(reqwest::Method::OPTIONS, url("run"))
+        .header("origin", "https://attacker.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        preflight
+            .headers()
+            .keys()
+            .all(|name| !name.as_str().starts_with("access-control-"))
+    );
+    // A page that cannot send JSON cannot send a form or text.
+    for content_type in ["text/plain", "application/x-www-form-urlencoded"] {
+        let response = host
+            .client
+            .post(url("pause"))
+            .header("x-builder-token", &host.token)
+            .header("origin", &host.url)
+            .header("content-type", content_type)
+            .body("run_id=x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 415, "{content_type}");
+    }
+    // Static pages carry the policy headers and never the token.
+    let page = host.client.get(&host.url).send().await.unwrap();
+    for name in [
+        "content-security-policy",
+        "cross-origin-opener-policy",
+        "permissions-policy",
+        "x-frame-options",
+    ] {
+        assert!(page.headers().contains_key(name), "{name}");
+    }
+    assert!(!page.text().await.unwrap().contains(&host.token));
+}
+
+/// T2 fixture hygiene: committed fixtures hold no host paths, tokens or users.
+#[test]
+fn committed_fixtures_hold_no_host_paths_or_secrets() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/web/fixtures");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for private in [
+            "/Users/",
+            "/home/",
+            "/private/",
+            "/var/folders",
+            "/tmp/",
+            "C:\\Users",
+        ] {
+            assert!(!text.contains(private), "{} has {private}", path.display());
+        }
+        let longest_hex = text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        assert!(longest_hex < 32, "{} holds a long hex run", path.display());
+        checked += 1;
+    }
+    assert!(checked > 10);
 }

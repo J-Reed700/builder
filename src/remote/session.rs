@@ -95,13 +95,51 @@ fn key_of(assignment: &str) -> Result<&str, ApiError> {
         .ok_or_else(|| ApiError::bad_request(format!("Expected key=value, got '{assignment}'")))
 }
 
-/// Check `edit` against the remote rules without changing anything.
+/// Most overrides one request may carry, `set` and `unset` together.
+pub(super) const MAX_EDITS: usize = 32;
+/// The longest value of one override, and the longest key.
+const MAX_VALUE_BYTES: usize = 4096;
+const MAX_KEY_BYTES: usize = 128;
+/// The longest model name a chat may be given.
+const MAX_MODEL_BYTES: usize = 256;
+
+/// Check `edit` against the remote rules without changing anything. Both
+/// routes that edit a chat's overrides call this one function, so the count,
+/// size and key rules are written once. Values are validated by the one
+/// validator `/set` uses when they are applied ([`edit_overrides`]).
 pub(super) fn check_edit(edit: &OverrideEdit) -> Result<(), ApiError> {
+    if edit.set.len() + edit.unset.len() > MAX_EDITS {
+        return Err(ApiError::bad_request(format!(
+            "At most {MAX_EDITS} overrides per request"
+        )));
+    }
     for key in edit.unset {
+        if key.len() > MAX_KEY_BYTES {
+            return Err(ApiError::bad_request("An override key is too long"));
+        }
         check_key(key)?;
     }
     for assignment in edit.set {
-        check_key(key_of(assignment)?)?;
+        let key = key_of(assignment)?;
+        let value = &assignment[key.len() + 1..];
+        if key.len() > MAX_KEY_BYTES || value.len() > MAX_VALUE_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "An override key may have at most {MAX_KEY_BYTES} bytes and its value {MAX_VALUE_BYTES}"
+            )));
+        }
+        if key.trim().eq_ignore_ascii_case("model") {
+            return Err(ApiError::bad_request(
+                "Choose a model with the `model` field, not as an override",
+            ));
+        }
+        check_key(key)?;
+    }
+    if let Some(model) = edit.model
+        && (model.trim().is_empty() || model.len() > MAX_MODEL_BYTES)
+    {
+        return Err(ApiError::bad_request(format!(
+            "A model name has 1 to {MAX_MODEL_BYTES} bytes"
+        )));
     }
     Ok(())
 }

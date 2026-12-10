@@ -256,6 +256,19 @@ impl<'a> StoreMemories<'a> {
         ))
     }
 
+    /// The keys among `entries` whose cited sources no longer match: the check
+    /// a search applies to each note it returns, applied to a plain listing.
+    pub fn stale_keys(&self, entries: &[Entry]) -> Vec<String> {
+        let mut hashes = HashMap::new();
+        entries
+            .iter()
+            .filter(|entry| {
+                !MemoryRuntime::fresh(self.store, self.workspace, &entry.memory, &mut hashes)
+            })
+            .map(|entry| entry.memory.key.clone())
+            .collect()
+    }
+
     fn entry(
         &self,
         scope: Scope,

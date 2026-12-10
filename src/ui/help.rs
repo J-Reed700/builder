@@ -1,89 +1,21 @@
 use super::panel;
+use crate::command_table::{COMMANDS, Group};
 
 /// The `/help` panel: commands grouped by what they do, then the editing keys.
-/// Command names are kept in step with the composer's `/` menu by a test.
+/// The commands come from the one command table, which also feeds the
+/// composer's `/` menu and the remote palette.
 pub fn help(width: usize) -> String {
-    let rows = [
-        panel::section("Conversation"),
-        panel::field(
-            "/attach PATH",
-            "Send a workspace file into the conversation",
-        ),
-        panel::field(
-            "/history",
-            "Show the active conversation; /history archived shows rewound turns",
-        ),
-        panel::field("/todo", "Show the agent's current todo list"),
-        panel::field("/retry", "Continue an unfinished turn"),
-        panel::field("/cancel", "End pending work and keep the completed context"),
-        panel::field(
-            "/undo [N]",
-            "Undo the last N turn(s) (default 1) and restore tracked workspace files",
-        ),
-        panel::field(
-            "/rewind [--keep-files]",
-            "Archive the last turn, edit its message, and restore files (--keep-files skips restore)",
-        ),
-        panel::field(
-            "/clear",
-            "Start a fresh conversation and archive the current one",
-        ),
-        panel::section("Context"),
-        panel::field("/status", "Session, context estimate, and recovery state"),
-        panel::field(
-            "/cost",
-            "What this session has spent, by model, against max_cost_usd",
-        ),
-        panel::field(
-            "/compact",
-            "Summarize context now and preserve the originals",
-        ),
-        panel::section("Configuration"),
-        panel::field(
-            "/settings",
-            "Pipeline features and budgets for this profile",
-        ),
-        panel::field("/model", "Switch model or inspect available server models"),
-        panel::field(
-            "/profile",
-            "List available profiles or switch active profile mid-session",
-        ),
-        panel::field(
-            "/connect",
-            "Add a profile from a built-in provider preset (/connect <preset> [name])",
-        ),
-        panel::field(
-            "/effort",
-            "Show what the reasoning effort sends, or set it (/effort <level>|unset)",
-        ),
-        panel::field(
-            "/approval",
-            "Show or change the approval mode (/approval ask|read-only|trust)",
-        ),
-        panel::field(
-            "/plan",
-            "Toggle plan mode (/plan on|off|execute); blocks writes & shell while planning",
-        ),
-        panel::field(
-            "/escalate",
-            "Switch to the configured reviewer profile (the local model stays loaded)",
-        ),
-        panel::field(
-            "/set",
-            "Temporarily override profile, sampling, or pipeline settings",
-        ),
-        panel::field(
-            "/schedule",
-            "Schedule tasks; list, pause, resume, and inspect runs",
-        ),
-        panel::field("/memory", "Local memory settings and model setup"),
-        panel::field(
-            "/trust",
-            "Trust this workspace's own hooks, MCP servers and settings from the next start",
-        ),
-        panel::section("Session"),
-        panel::field("/help", "This list"),
-        panel::field("/exit", "Save and leave"),
+    let mut rows = Vec::new();
+    for group in Group::ALL {
+        rows.push(panel::section(group.title()));
+        rows.extend(
+            COMMANDS
+                .iter()
+                .filter(|command| command.group == group)
+                .map(|command| panel::field(command.usage, command.summary)),
+        );
+    }
+    rows.extend([
         panel::section("Editing"),
         panel::field("enter", "Send the message"),
         panel::field("alt+enter", "Insert a new line; ctrl+j does the same"),
@@ -118,7 +50,7 @@ pub fn help(width: usize) -> String {
         panel::note(
             "While context is compacting, enter the next message to queue it for sending when compaction finishes.",
         ),
-    ];
+    ]);
     panel::render(
         concat!("builder ", env!("CARGO_PKG_VERSION")),
         "commands and keys",
@@ -130,9 +62,18 @@ pub fn help(width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::help;
+    use crate::command_table::COMMANDS;
+
     #[test]
-    fn help_lists_every_composer_command_and_nothing_extra() {
-        let panel = console::strip_ansi_codes(&help(96)).into_owned();
+    fn help_is_generated_from_the_command_table() {
+        let panel = console::strip_ansi_codes(&help(200)).into_owned();
+        for command in COMMANDS {
+            let line = panel
+                .lines()
+                .find(|line| line.contains(command.usage))
+                .unwrap_or_else(|| panic!("{} is missing from /help:\n{panel}", command.name));
+            assert!(line.contains(command.summary), "{line}");
+        }
         let listed: std::collections::BTreeSet<&str> = panel
             .lines()
             .filter_map(|line| line.trim_start().strip_prefix('/'))
@@ -140,11 +81,11 @@ mod tests {
             .filter(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
             .map(|line| line.split_whitespace().next().unwrap_or_default())
             .collect();
-        let composer: std::collections::BTreeSet<&str> = crate::input::COMMANDS
+        let table: std::collections::BTreeSet<&str> = COMMANDS
             .iter()
-            .map(|(command, _)| command.trim().trim_start_matches('/'))
+            .map(|command| command.name.trim_start_matches('/'))
             .collect();
-        assert_eq!(listed, composer);
+        assert_eq!(listed, table, "/help lists a command the table lacks");
         assert!(panel.contains("builder "), "{panel}");
     }
 }
