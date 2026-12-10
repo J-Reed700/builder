@@ -1,10 +1,10 @@
 use super::*;
 use crate::memory::MemoryRuntime;
-use builder_core::domain::code_index::CodeIndexRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::PipelineSettings,
+    domain::code_index::CodeIndexRepository,
     domain::protocol::{Message, Role},
+    domain::session::SessionRepository,
     store::Store,
 };
 use builder_tools::Workspace;

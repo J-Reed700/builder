@@ -1,12 +1,12 @@
 //! Bounded, extractive user memory. Selection is fallible; provenance is checked.
 use crate::agent::{Agent, AgentEvent, CONTEXT_HEADROOM, estimate_tokens, usage};
 use anyhow::{Result, ensure};
-use builder_core::domain::session::SessionRepository;
-use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     domain::execution::AttemptOutcome,
     domain::markers::MEMORY_SNAPSHOT_HEADER,
     domain::protocol::{Message, Role},
+    domain::session::SessionRepository,
+    domain::usage::UsageRepository,
 };
 use builder_provider::Provider;
 use serde::{Deserialize, Serialize};

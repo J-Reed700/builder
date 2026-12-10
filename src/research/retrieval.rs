@@ -4,12 +4,11 @@ use super::{
     scope,
 };
 use anyhow::{Result, ensure};
-use builder_core::domain::research::ResearchRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
     config::PipelineSettings,
     domain::protocol::{Message, Role},
-    domain::research::{Record, Request},
+    domain::research::{Record, Request, ResearchRepository},
+    domain::session::SessionRepository,
 };
 use builder_tools::{
     Workspace,

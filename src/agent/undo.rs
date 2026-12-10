@@ -475,11 +475,11 @@ fn format_path_list(paths: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::image::ImageRepository;
-    use builder_core::domain::session::SessionRepository;
     use builder_core::store::Store;
     use builder_core::{
+        domain::image::ImageRepository,
         domain::protocol::{Function, Message, Role, ToolCall},
+        domain::session::SessionRepository,
         store::TurnFileCheckpointInput,
     };
     use builder_tools::Action;

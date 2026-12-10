@@ -10,13 +10,12 @@ use crate::agent::{
     worktree::{ApplyOutcome, ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
 };
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::session::SessionRepository;
-use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::{Profile, SessionRuntimeConfig},
     domain::execution::{AttemptOutcome, ToolOutcome},
     domain::protocol::{Message, Role, ToolCall},
-    domain::session::TurnFileCheckpointInput,
+    domain::session::{SessionRepository, TurnFileCheckpointInput},
+    domain::usage::UsageRepository,
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
 use serde_json::Value;

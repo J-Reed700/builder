@@ -3,12 +3,11 @@
 use super::{MemoryRuntime, bounded, consolidation::normalized_tokens};
 use crate::agent::usage;
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::usage::UsageRepository;
 use builder_core::{
     config::Profile,
-    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, TaskState},
+    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, MemoryRepository, TaskState},
     domain::protocol::{Message, Role},
+    domain::usage::UsageRepository,
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::{Workspace, security::redact};

@@ -8,12 +8,10 @@ use super::{
     subagent_slots, usage,
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::domain::session::SessionRepository;
 use builder_core::{
-    domain::execution::ToolOutcome,
-    domain::execution::ToolRunState,
+    domain::execution::{ToolOutcome, ToolRunState},
     domain::protocol::{Role, ToolCall},
-    domain::session::TurnFileCheckpointInput,
+    domain::session::{SessionRepository, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
 use builder_tools::{
@@ -980,11 +978,11 @@ fn refusal(violation: &ToolGuardViolation<'_>) -> String {
 mod tests {
     use super::*;
     use crate::agent::{ApprovalMode, SYSTEM};
-    use builder_core::domain::session::SessionRepository;
     use builder_core::store::Store;
     use builder_core::{
         config::Profile,
         domain::protocol::{Function, Message},
+        domain::session::SessionRepository,
     };
     use builder_provider::Event;
     use serde_json::{Value, json};

@@ -392,12 +392,11 @@ impl Memories for StoreMemories<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::memory::MemoryRepository;
-    use builder_core::domain::session::SessionRepository;
     use builder_core::store::Store;
     use builder_core::{
-        domain::memory::{Evidence, digest},
+        domain::memory::{Evidence, MemoryRepository, digest},
         domain::protocol::{Message, Role},
+        domain::session::SessionRepository,
     };
 
     struct Fixture {

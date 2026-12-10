@@ -5,12 +5,10 @@ use super::{
 };
 use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
-use builder_core::domain::code_index::CodeIndexRepository;
-use builder_core::domain::memory::MemoryRepository;
 use builder_core::{
     config::PipelineSettings,
-    domain::code_index::{CodeChunk, CodeQuerySource, CodeQueryTelemetry},
-    domain::memory::cosine,
+    domain::code_index::{CodeChunk, CodeIndexRepository, CodeQuerySource, CodeQueryTelemetry},
+    domain::memory::{MemoryRepository, cosine},
     domain::protocol::{Message, Role},
 };
 use builder_tools::Workspace;
