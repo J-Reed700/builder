@@ -319,7 +319,6 @@ pub(crate) async fn handle_model_command(
                 ModelPick::ResetToConfig => {
                     reset_model_override(agent, store, state).await?;
                 }
-                ModelPick::Probe(_) => unreachable!("the menu asks servers itself"),
                 ModelPick::Cancelled => {
                     println!("Model unchanged ({}).", ui::safe(&agent.profile.model));
                 }

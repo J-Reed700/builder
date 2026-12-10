@@ -370,7 +370,6 @@ async fn app(cli: Cli) -> Result<()> {
                 profile = resolved.profile.clone();
                 provider.reconfigure_in_place(&profile).await?;
             }
-            ModelPick::Probe(_) => unreachable!("the menu asks servers itself"),
             ModelPick::Cancelled => return Ok(()),
         }
     }

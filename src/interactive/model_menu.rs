@@ -7,7 +7,7 @@
 //! endpoint.
 use anyhow::Result;
 use builder::{
-    input::model::{Current, ModelOption, ModelPick, ModelPickerCatalog, choose},
+    input::model::{Chosen, Current, ModelOption, ModelPick, ModelPickerCatalog, choose},
     presentation::format_gate_subtitle,
     ui,
 };
@@ -109,13 +109,13 @@ pub(crate) async fn pick(
     loop {
         let catalog = picker_catalog(config, active, active_catalog, &probed);
         match choose(&catalog, current, config_model)? {
-            ModelPick::Probe(name) => {
+            Chosen::Probe(name) => {
                 let Some(profile) = config.profiles.get(&name) else {
                     continue;
                 };
                 probe(&name, profile, &mut probed).await;
             }
-            pick => return Ok(pick),
+            Chosen::Pick(pick) => return Ok(pick),
         }
     }
 }
