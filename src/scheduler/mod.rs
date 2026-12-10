@@ -3,7 +3,7 @@
 pub mod commands;
 pub mod service;
 use crate::{
-    agent::{Agent, ApprovalMode, SYSTEM, pending},
+    agent::{Agent, ApprovalMode, pending},
     memory::MemoryRuntime,
     ui,
 };
@@ -108,12 +108,14 @@ async fn execute(
         &stack.config().sandbox,
     )?
     .with_permissions(&stack.config().permissions);
-    let mut system = format!(
-        "{SYSTEM}\n\nWorkspace: {}\n\nThis is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
-        workspace.root().display()
+    let system = crate::startup::system_prompt(
+        &stack,
+        workspace.root(),
+        config_home,
+        Some(
+            "This is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
+        ),
     );
-    crate::instructions::InstructionLoader::new(workspace.root(), Some(config_home))
-        .append_static_instructions(&mut system);
     let session = store.create(
         &definition.name,
         &definition.profile,
