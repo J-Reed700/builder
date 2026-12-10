@@ -74,15 +74,15 @@ pub(super) struct OverrideEdit<'a> {
     pub(super) model: Option<&'a str>,
 }
 
-/// A remote client may choose how the host drives a model for its own chat.
-/// It may never choose where requests go or what they carry: a key bound to
-/// an endpoint (`base_url`, `api`, `api_key_env`, `headers.*`, `extra_body.*`,
-/// and the settings tuned for one model) is refused, naming the key.
+/// A remote client may drive and tune the model of its own chat. It may never
+/// choose where requests go, whose credentials or certificates they carry, or
+/// what the host's owner capped (`base_url`, `api`, `api_key_env`, `headers.*`,
+/// `extra_body.*`, routing, the spend cap): such a key is refused, naming it.
 fn check_key(key: &str) -> Result<(), ApiError> {
     let key = key.trim();
-    if ProfileOverrides::is_endpoint_bound(key) {
+    if !ProfileOverrides::is_remotely_settable(key) {
         return Err(ApiError::bad_request(format!(
-            "'{key}' describes the model server and cannot be set remotely; choose a model with `model`, or another profile with switch_profile"
+            "'{key}' cannot be set remotely; it is not a setting of this chat's model (choose a model with `model`, or another profile with switch_profile)"
         )));
     }
     Ok(())
