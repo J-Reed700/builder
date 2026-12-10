@@ -206,7 +206,7 @@ impl Session {
 
     /// The profile utility calls run on when the session runs `profile`
     /// ([`targets::utility_target`]).
-    pub fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
+    fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
         targets::utility_target(
             &self.stack,
             &self.config,
