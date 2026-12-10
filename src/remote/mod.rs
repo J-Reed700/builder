@@ -2,6 +2,10 @@
 
 mod auth;
 mod catalog;
+// Its callers are the mutating routes the PR #19 port adds; this allow goes
+// with the first of them.
+#[allow(dead_code)]
+mod ceiling;
 pub mod connection;
 mod execution;
 
