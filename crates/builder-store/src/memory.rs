@@ -2,7 +2,7 @@
 use super::Store;
 use anyhow::{Result, ensure};
 use builder_core::domain::{
-    memory::{Memory, MemoryKind, MemoryRepository, TaskState, validate_vector},
+    memory::{Memory, MemoryKind, MemoryRepository, RevisionConflict, TaskState, validate_vector},
     protocol::{Message, ToolCall},
 };
 use rusqlite::{OptionalExtension, params};
@@ -232,7 +232,7 @@ impl MemoryRepository for Store {
         );
         ensure!(
             existing.map_or(0, |x| x.0) == expected,
-            "Memory revision conflict; retrieve the current revision before updating"
+            RevisionConflict::Update
         );
         if existing.is_none() {
             let count: i64 = tx.query_row(
@@ -271,7 +271,7 @@ impl MemoryRepository for Store {
 
     fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()> {
         let tx = self.journal_transaction()?;
-        ensure!(tx.execute("UPDATE memories SET forgotten=1 WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,expected])?==1,"Memory revision conflict or missing memory");
+        ensure!(tx.execute("UPDATE memories SET forgotten=1 WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,expected])?==1,RevisionConflict::Forget);
         tx.execute(
             "DELETE FROM memory_fts WHERE scope=?1 AND key=?2",
             params![scope, key],

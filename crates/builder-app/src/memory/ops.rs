@@ -7,7 +7,9 @@
 //! of it; everything here is a person's action.
 
 use super::{ConsolidationPolicy, ConsolidationReport, MemoryRuntime, consolidation};
-use builder_core::domain::memory::{EvidenceKind, Memory, MemoryKind, MemoryRepository};
+use builder_core::domain::memory::{
+    EvidenceKind, Memory, MemoryKind, MemoryRepository, RevisionConflict,
+};
 use builder_tools::Workspace;
 use chrono::Utc;
 use serde::Serialize;
@@ -85,9 +87,9 @@ impl std::error::Error for MemoryError {
 
 impl From<anyhow::Error> for MemoryError {
     fn from(error: anyhow::Error) -> Self {
-        // The store reports a lost race as text; this is the one place that
-        // turns it into a variant callers can act on.
-        if error.to_string().contains("revision conflict") {
+        // A lost race comes back as the domain's RevisionConflict, under any
+        // context added on the way; callers can act on this variant.
+        if error.downcast_ref::<RevisionConflict>().is_some() {
             Self::Conflict(error.to_string())
         } else {
             Self::Store(error)

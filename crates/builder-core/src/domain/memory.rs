@@ -49,6 +49,31 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A write that named a revision the memory no longer has: another writer got
+/// there first. A [`MemoryRepository`] returns it inside its error, so a caller
+/// can tell a lost race, which the user can retry, from a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionConflict {
+    /// An update named a revision other than the current one.
+    Update,
+    /// A forget named a revision other than the current one, or a memory that
+    /// is not there.
+    Forget,
+}
+
+impl std::fmt::Display for RevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Update => {
+                "Memory revision conflict; retrieve the current revision before updating"
+            }
+            Self::Forget => "Memory revision conflict or missing memory",
+        })
+    }
+}
+
+impl std::error::Error for RevisionConflict {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
     pub key: String,
@@ -180,10 +205,12 @@ pub trait MemoryRepository {
     fn memory_list(&self, scope: &str) -> Result<Vec<Memory>>;
     /// Save `memory` as the next revision after `expected` (0 for a new key)
     /// and return it as saved. The memory's origin and evidence must still be
-    /// active; a forgotten key, a stale `expected` or a full scope is refused.
+    /// active. A forgotten key or a full scope is refused, and a stale
+    /// `expected` fails with [`RevisionConflict::Update`].
     fn memory_put(&mut self, scope: &str, expected: i64, memory: Memory) -> Result<Memory>;
-    /// Forget the memory under `key` if its current revision is `expected`.
-    /// A forgotten key is never reused.
+    /// Forget the memory under `key` if its current revision is `expected`,
+    /// else fail with [`RevisionConflict::Forget`]. A forgotten key is never
+    /// reused.
     fn memory_forget(&mut self, scope: &str, key: &str, expected: i64) -> Result<()>;
     /// Keys in `scope` whose text matches any word of `query`, best first.
     fn memory_keywords(&self, scope: &str, query: &str) -> Result<Vec<String>>;
