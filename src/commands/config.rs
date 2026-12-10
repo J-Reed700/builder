@@ -193,7 +193,7 @@ pub(crate) fn update_profile<T, F>(
 where
     F: FnOnce(&mut Profile) -> Result<T>,
 {
-    config.update(config_home, Some(baseline), |latest| {
+    let (saved, warning) = config.update(config_home, Some(baseline), |latest| {
         let name = requested_profile
             .unwrap_or(&latest.default_profile)
             .to_owned();
@@ -206,7 +206,9 @@ where
         profile.validate()?;
         latest.profiles.insert(name.clone(), profile);
         Ok((name, output))
-    })
+    })?;
+    report_unflushed(warning);
+    Ok(saved)
 }
 
 pub(crate) fn validate_transient_override_scope(cli: &Cli) -> Result<()> {
@@ -348,7 +350,8 @@ pub(crate) fn run(
         },
         ConfigCommand::Init => {
             // Creates the file when there is none and leaves an existing one as it is.
-            config.update(config_home, Some(baseline), |_| Ok(()))?;
+            let ((), warning) = config.update(config_home, Some(baseline), |_| Ok(()))?;
+            report_unflushed(warning);
             println!("{}", config_home.join("config.toml").display());
         }
         ConfigCommand::Show { effective: false } => {
@@ -447,7 +450,7 @@ pub(crate) fn run(
             );
         }
         ConfigCommand::Remove { name } => {
-            config.update(config_home, Some(baseline), |latest| {
+            let ((), warning) = config.update(config_home, Some(baseline), |latest| {
                 ensure!(
                     latest.profiles.contains_key(name),
                     "Unknown profile '{name}'"
@@ -461,6 +464,7 @@ pub(crate) fn run(
                 );
                 Ok(())
             })?;
+            report_unflushed(warning);
             println!("Removed profile {}", ui::safe(name));
         }
         ConfigCommand::Import {
@@ -471,9 +475,10 @@ pub(crate) fn run(
         } => {
             let imported = config::import::read(path, (*format).into())?;
             let names: Vec<_> = imported.config.profiles.keys().cloned().collect();
-            let warnings = config.update(config_home, Some(baseline), |latest| {
+            let (warnings, unflushed) = config.update(config_home, Some(baseline), |latest| {
                 imported.merge(latest, *replace, *activate)
             })?;
+            report_unflushed(unflushed);
             for name in names {
                 println!("Imported profile: {}", ui::safe(&name));
             }
@@ -501,17 +506,20 @@ pub(crate) fn run(
             name,
             default,
         } => {
-            let (preset, name) = config.update(config_home, Some(baseline), |latest| {
-                latest.connect_preset(preset, name.as_deref(), *default)
-            })?;
+            let ((preset, name), warning) =
+                config.update(config_home, Some(baseline), |latest| {
+                    latest.connect_preset(preset, name.as_deref(), *default)
+                })?;
+            report_unflushed(warning);
             println!("{}", connect_report(preset, &name));
         }
         ConfigCommand::Use { name } => {
-            config.update(config_home, Some(baseline), |latest| {
+            let ((), warning) = config.update(config_home, Some(baseline), |latest| {
                 latest.profile(Some(name))?;
                 latest.default_profile = name.clone();
                 Ok(())
             })?;
+            report_unflushed(warning);
             println!("Default profile: {}", ui::safe(name));
         }
         ConfigCommand::Token { clear } => {
@@ -574,9 +582,10 @@ pub(crate) fn run(
                 max_output_tokens: *max_output_tokens,
                 ..Profile::default()
             };
-            let name = config.update(config_home, Some(baseline), |latest| {
+            let (name, warning) = config.update(config_home, Some(baseline), |latest| {
                 latest.add_profile(name, profile, false)
             })?;
+            report_unflushed(warning);
             println!("Saved profile {}", ui::safe(&name));
         }
     }
@@ -597,6 +606,14 @@ pub(crate) fn print_presets(usage: &str) {
         println!("  {:<16} {}", "", ui::safe(preset.description));
     }
     println!("\n  Usage: {usage} <preset> [name]\n");
+}
+
+/// Tell the user that a config save went through but its directory could not
+/// be flushed to disk, the warning [`Config::update`] returns.
+pub(crate) fn report_unflushed(warning: Option<String>) {
+    if let Some(warning) = warning {
+        eprintln!("{}", ui::safe(&warning));
+    }
 }
 
 /// What to tell the user after a preset was added as profile `name`: what it

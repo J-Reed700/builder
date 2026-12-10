@@ -585,7 +585,7 @@ async fn handle_memory_command(
             Setting::Disabled => staged.memory.enabled = false,
         }
         let memory = builder::memory::MemoryRuntime::from_config(&staged)?;
-        state.config.update(&state.config_home, None, |latest| {
+        let ((), warning) = state.config.update(&state.config_home, None, |latest| {
             ensure!(
                 latest.memory == shown,
                 "Memory settings changed during setup; reopen /memory before saving"
@@ -593,6 +593,7 @@ async fn handle_memory_command(
             latest.memory = staged.memory;
             Ok(())
         })?;
+        commands::config::report_unflushed(warning);
         agent.memory = memory;
         println!("Memory settings saved and applied to this session.");
         Ok::<_, anyhow::Error>(())
@@ -617,6 +618,7 @@ async fn handle_settings_command(
         .clone();
     let config_home = state.config_home.clone();
     let profile_name = state.profile_name.clone();
+    let mut unflushed = None;
     let changed = builder::input::pipeline::edit(
         &agent.profile.pipeline,
         &state.profile_name,
@@ -636,9 +638,11 @@ async fn handle_settings_command(
                     profile.pipeline = settings.clone();
                     profile.validate()
                 })
+                .map(|((), warning)| unflushed = warning)
                 .map_err(|e| format!("Could not save: {e}"))
         },
     );
+    commands::config::report_unflushed(unflushed);
     match changed {
         Ok(Some(settings)) => {
             // Saved already: failing to apply them is reported as such.

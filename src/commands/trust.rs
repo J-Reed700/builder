@@ -56,7 +56,9 @@ pub(crate) fn revoke(
     config_home: &Path,
     workspace: &Path,
 ) -> Result<String> {
-    let had_entry = config.change_trust(config_home, baseline, TrustChange::Revoke(workspace))?;
+    let (had_entry, warning) =
+        config.change_trust(config_home, baseline, TrustChange::Revoke(workspace))?;
+    super::config::report_unflushed(warning);
     let shown = escape(&workspace.display().to_string());
     Ok(if had_entry {
         format!("Removed trust for {shown}.")
@@ -112,7 +114,9 @@ fn pin(
     gate: &Gate,
     unreviewed: bool,
 ) -> Result<Granted> {
-    let replaced = config.change_trust(config_home, baseline, TrustChange::Grant(gate))?;
+    let (replaced, warning) =
+        config.change_trust(config_home, baseline, TrustChange::Grant(gate))?;
+    super::config::report_unflushed(warning);
     Ok(Granted::Pinned {
         root: gate.root().to_owned(),
         replaced,
