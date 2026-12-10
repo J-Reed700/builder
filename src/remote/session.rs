@@ -46,10 +46,13 @@ impl ChatProfile {
         name: Option<&str>,
     ) -> Result<Self> {
         let stack = Self::open(config, gate, name)?;
-        // Entries the profile can no longer take are dropped on restore, as
-        // they are in the terminal.
+        // Entries the profile can no longer take are dropped on restore, and
+        // so are endpoint-bound ones saved for another server, as they are
+        // when the terminal resumes.
         let overrides = match saved {
-            Some((store, session)) => store.session_overrides(session, stack.base())?.0,
+            Some((store, session)) => {
+                crate::agent::startup::saved_overrides(store, session, &stack)?.0
+            }
             None => ProfileOverrides::default(),
         };
         let effective = Self::effective(options, &stack, &overrides)?;
