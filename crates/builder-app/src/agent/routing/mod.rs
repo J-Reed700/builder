@@ -203,6 +203,10 @@ struct Standing {
     /// On the reviewer, by `/escalate` or a stall: no further auto escalation
     /// until the phase changes.
     escalated: bool,
+    /// The user asked for a review with `/escalate`: the session is on the
+    /// reviewer to review the work, not because a stall handed a stuck
+    /// implementation over. Ends when the user leaves the phase.
+    reviewing: bool,
     /// The current phase's target has been resolved and applied, or the user
     /// chose one explicitly. Until then the next round resolves it.
     entered: bool,
@@ -302,6 +306,7 @@ impl MacroPhaseRouter {
                 phase: Self::starting_phase(&home_profile, false),
                 plan_mode: false,
                 escalated: false,
+                reviewing: false,
                 entered: false,
                 refusal_told: false,
             },
@@ -399,6 +404,13 @@ impl MacroPhaseRouter {
 
     pub fn plan_mode(&self) -> bool {
         self.standing.plan_mode
+    }
+
+    /// Whether the user asked for a review (`/escalate`) and the session is
+    /// still on it. A stall escalation is not one: it hands a stalled
+    /// implementation to the reviewer to move it along.
+    pub fn reviewing(&self) -> bool {
+        self.standing.reviewing
     }
 
     pub fn active_profile_name(&self) -> &str {
