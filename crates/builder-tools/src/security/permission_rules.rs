@@ -31,7 +31,7 @@
 //! with one family: `shell_bg` is covered by an entry for `shell`.
 
 use crate::{Action, command_words};
-use builder_core::config::PermissionsConfig;
+use builder_config::PermissionsConfig;
 use std::collections::BTreeSet;
 
 /// What the rules say about one action.

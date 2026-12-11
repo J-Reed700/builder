@@ -1,7 +1,6 @@
-use builder_core::{
-    domain::protocol::{Message, Role},
-    store::Store,
-};
+use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::session::{JournalRepository, SessionRepository};
+use builder_store::Store;
 
 #[test]
 fn export_returns_original_active_messages_after_compaction() {

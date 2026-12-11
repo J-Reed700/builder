@@ -9,21 +9,26 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
-use builder::{
-    agent::instructions::InstructionLoader,
-    agent::{Agent, AgentEvent, ApprovalMode, RUNTIME_CONTEXT_HEADER, SYSTEM},
+use builder_app::{
+    agent::{
+        Agent, AgentEvent, ApprovalMode, RUNTIME_CONTEXT_HEADER, SYSTEM,
+        instructions::InstructionLoader,
+    },
     memory::{
         ConsolidationPolicy, EXTRACTION_EXISTING_NOTES_LIMIT, MemoryRuntime,
         check_idle_extraction_guard, consolidate_memories_at, resolve_extraction_profile,
     },
 };
-use builder_core::{
-    config::{Api, Profile},
-    domain::memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::Store,
+use builder_config::{Api, Profile};
+use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::{
+    execution::ExecutionRepository,
+    memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
+    protocol::{Function, Message, Role, ToolCall},
+    session::{JournalRepository, SessionRepository},
 };
 use builder_provider::{Endpoint, Event, Provider};
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
@@ -701,11 +706,9 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
     // 3. Cloud Anthropic & dedicated extraction_profile -> Allow
     let cloud_profile = Profile {
         api: Api::Anthropic,
-        base_url: builder_core::config::ANTHROPIC_BASE_URL.into(),
+        base_url: builder_config::ANTHROPIC_BASE_URL.into(),
         model: "claude-sonnet-4-5".into(),
-        api_key: Some(builder_core::config::Secret::Literal(
-            "test-anthropic-key".into(),
-        )),
+        api_key: Some(builder_config::Secret::Literal("test-anthropic-key".into())),
         ..Default::default()
     };
     let (resolved, separate_endpoint) =

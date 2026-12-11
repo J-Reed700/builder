@@ -1,18 +1,20 @@
 mod cli;
 mod commands;
+#[path = "terminal/interactive/mod.rs"]
 mod interactive;
 use anyhow::{Context, Result, bail, ensure};
 use builder::{
-    agent::Agent,
-    input::model::{Current, ModelPick},
     presentation::{format_gate_status_line, format_model_entry_line},
-    ui,
+    terminal::{
+        input::model::{Current, ModelPick},
+        ui,
+    },
 };
-use builder_core::{
-    config::{self, Config, ProfileOverrides, SessionInputs, TypedFlags},
-    store::Store,
-};
+use builder_app::agent::Agent;
+use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
+use builder_core::domain::session::{JournalRepository, SessionLocks, SessionRepository};
 use builder_provider::Endpoint;
+use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
 use clap::Parser;
 use cli::{Cli, Command};
@@ -109,7 +111,7 @@ async fn app(cli: Cli) -> Result<()> {
         if let Some(format) = service {
             print!(
                 "{}",
-                builder::scheduler::service::render(
+                commands::service::render(
                     *format,
                     &std::env::current_exe()?,
                     cli.home.as_deref(),
@@ -118,13 +120,15 @@ async fn app(cli: Cli) -> Result<()> {
             );
             return Ok(());
         }
-        builder::agent::startup::expire_images_in(&home, &config);
-        return builder::scheduler::serve(&home, &config_home, *once).await;
+        let mut store = Store::open(&home)?;
+        builder_app::bootstrap::startup::expire_images(&mut store, &config);
+        return builder_app::scheduling::serve(&mut store, &home, &config_home, *once, ui::safe)
+            .await;
     }
     let mut store = Store::open(&home)?;
-    builder::agent::startup::expire_images(&store, &config);
+    builder_app::bootstrap::startup::expire_images(&mut store, &config);
     if let Some(Command::Schedule(args)) = &cli.command {
-        return builder::scheduler::commands::handle(
+        return commands::schedules::handle(
             args,
             &mut store,
             &config,
@@ -231,9 +235,9 @@ async fn app(cli: Cli) -> Result<()> {
     // Only the session's own overrides are saved; the project's values and
     // this run's flags are layered over them by `stack.resolve`.
     let mut session_overrides = match &resume {
-        Some(saved) if stack.name() == saved.profile => {
+        Some(saved) => {
             let (restored, warnings) =
-                builder::agent::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
+                builder_app::bootstrap::startup::resumed_overrides(&mut store, &saved.id, &stack)?;
             for warning in warnings {
                 eprintln!("{}", ui::safe(&warning));
             }
@@ -414,8 +418,12 @@ async fn app(cli: Cli) -> Result<()> {
     let session = if let Some(session) = resume {
         session.id
     } else {
-        let system =
-            builder::agent::startup::system_prompt(&stack, workspace.root(), &config_home, None);
+        let system = builder_app::bootstrap::startup::system_prompt(
+            &stack,
+            workspace.root(),
+            &config_home,
+            None,
+        );
         store.create(
             initial_prompt.as_deref().unwrap_or("Interactive session"),
             &profile_name,
@@ -428,14 +436,15 @@ async fn app(cli: Cli) -> Result<()> {
     // server it points at and its own overrides, together. That also moves a
     // resumed session that `--profile`, `--model p/m` or `--pick-model` took
     // to another profile.
-    store.save_session_profile(
+    builder_app::session::save_record(
+        &mut store,
         &session,
         &profile_name,
-        &stack.base().endpoint_key(),
+        stack.base(),
         &session_overrides,
     )?;
     let max_rounds = cli.max_rounds.map(usize::from);
-    let extensions = match builder::agent::mcp_bridge::ExtensionRuntime::load(
+    let extensions = match builder_app::agent::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
         workspace.root(),
         workspace.honored_mcp(),
@@ -458,11 +467,11 @@ async fn app(cli: Cli) -> Result<()> {
         cli.approval_mode(),
         max_rounds,
     )
-    .with_memory(builder::memory::MemoryRuntime::from_config(&config)?);
+    .with_memory(builder_app::memory::MemoryRuntime::from_config(&config)?);
     if let Some(ext) = extensions {
         agent = agent.with_extensions(ext);
     }
-    let inputs = SessionInputs::fixed(&session_overrides, &flags);
+    let inputs = SessionInputs::shared(&session_overrides, typed.clone());
     agent.route_utility_to(stack.utility_target(
         &config,
         &agent.profile,
@@ -480,13 +489,13 @@ async fn app(cli: Cli) -> Result<()> {
             interactive::Attach::Flags(&initial_images),
         )?;
         interactive::submit_prepared(&agent, &mut store, prepared)?;
-        let mut router = builder::agent::MacroPhaseRouter::new(
-            profile_name.clone(),
-            agent.profile.clone(),
-            config.profiles.clone(),
-        )
-        .starting_on_chosen_model(&resolved.overrides, &agent.profile.model)
-        .with_admission(stack.admission(config.clone(), inputs));
+        let mut router = builder_app::session::router_for(
+            &profile_name,
+            &agent.profile,
+            &config,
+            &resolved.overrides,
+            builder_app::session::targets::admission(&stack, &config, inputs, None),
+        );
         let router_opt = router.is_active().then_some(&mut router);
         let run_result = interactive::drive(
             &mut agent,

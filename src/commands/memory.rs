@@ -1,16 +1,16 @@
 use crate::cli::{Cli, MemoryCommand};
 use anyhow::{Context, Result};
-use builder::{
-    memory::{
-        MemoryRuntime,
-        ops::{Memories, MemoryError, Scope, StoreMemories},
-    },
-    ui::{self, memory as memory_ui, panel},
+use builder::terminal::ui::{self, memory as memory_ui, panel};
+use builder_app::memory::{
+    MemoryRuntime,
+    ops::{Memories, MemoryError, Scope, StoreMemories},
 };
-use builder_core::{
-    config::{self, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs},
-    store::Store,
+use builder_config::{
+    self as config, Config, ConfigBaseline, Profile, ProfileOverrides, SessionInputs,
 };
+use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::session::{SessionLocks, SessionRepository};
+use builder_store::Store;
 use builder_tools::Workspace;
 use std::{io::IsTerminal, path::Path};
 
@@ -123,7 +123,7 @@ pub(crate) async fn execute(
             )
         }
         MemoryCommand::Browse => {
-            builder::input::memory::manage(&mut notes, &config.memory, plain)?;
+            builder::terminal::input::memory::manage(&mut notes, &config.memory, plain)?;
             return Ok(None);
         }
         MemoryCommand::Enable { .. }
@@ -280,7 +280,7 @@ fn extraction_profile(
     gate: &config::Gate,
     requested: Option<&str>,
 ) -> Result<Profile> {
-    let (stack, running) = builder::agent::startup::start_profile(
+    let (stack, running) = builder_app::bootstrap::startup::start_profile(
         config,
         gate,
         requested,
@@ -428,7 +428,7 @@ mod tests {
 
         // `routing.small` is the next choice...
         config.profiles.get_mut(&default).unwrap().routing.small =
-            Some(builder_core::config::RoleTarget {
+            Some(builder_config::RoleTarget {
                 profile: Some("tiny".into()),
                 model: None,
             });

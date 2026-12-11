@@ -1,18 +1,20 @@
-use builder::agent::mcp_bridge::ExtensionRuntime;
+use builder_app::agent::mcp_bridge::ExtensionRuntime;
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use serde_json::json;
 use std::fs;
 
 /// The workspace's `.builder/mcp.json` as the trust gate hands it on: read for
 /// a workspace trusted by path, or ignored as for an untrusted one.
-fn mcp_of(dir: &std::path::Path, trusted: bool) -> builder_core::config::Gated {
+fn mcp_of(dir: &std::path::Path, trusted: bool) -> builder_config::Gated {
     let list = if trusted {
-        vec![builder_core::config::TrustedWorkspace::Path(dir.to_owned())]
+        vec![builder_config::TrustedWorkspace::Path(dir.to_owned())]
     } else {
         Vec::new()
     };
-    builder_core::config::Gate::read(dir, &list)
+    builder_config::Gate::read(dir, &list)
         .unwrap()
-        .honored(builder_core::config::trust::MCP_FILE)
+        .honored(builder_config::trust::MCP_FILE)
         .clone()
 }
 
@@ -215,15 +217,13 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_end_to_end_read_skill_and_mcp_gating_with_static_schemas_and_trailing_catalog() {
-    use builder::agent::{
+    use builder_app::agent::{
         Agent, ApprovalMode, PLAN_MODE_REFUSAL_PREFIX, RUNTIME_CONTEXT_HEADER, RunOptions, SYSTEM,
     };
-    use builder_core::{
-        config::Profile,
-        domain::protocol::{Function, Message, Role, ToolCall},
-        store::{Store, ToolOutcome},
-    };
+    use builder_config::Profile;
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
     use builder_provider::{Event, Provider};
+    use builder_store::{Store, ToolOutcome};
     use builder_tools::Workspace;
     use serde_json::Value;
     use std::sync::Mutex;
@@ -493,7 +493,7 @@ for line in sys.stdin:
         Some(4),
     )
     .with_extensions(plan_runtime);
-    let mut plan_router = builder::agent::MacroPhaseRouter::new(
+    let mut plan_router = builder_app::agent::MacroPhaseRouter::new(
         "local".into(),
         Profile::default(),
         Default::default(),
@@ -658,13 +658,11 @@ async fn untrusted_workspace_mcp_servers_are_never_configured_or_spawned() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
-    use builder::agent::{Agent, ApprovalMode, SYSTEM};
-    use builder_core::{
-        config::Profile,
-        domain::protocol::{Function, Message, Role, ToolCall},
-        store::{Store, ToolOutcome},
-    };
+    use builder_app::agent::{Agent, ApprovalMode, SYSTEM};
+    use builder_config::Profile;
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
     use builder_provider::{Event, Provider};
+    use builder_store::{Store, ToolOutcome};
     use builder_tools::Workspace;
     use serde_json::Value;
     use std::sync::Mutex;
@@ -737,9 +735,9 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
         Profile::default(),
         Workspace::open(
             ws_dir.path(),
-            &builder_core::config::Gate::read(
+            &builder_config::Gate::read(
                 ws_dir.path(),
-                &[builder_core::config::TrustedWorkspace::Path(
+                &[builder_config::TrustedWorkspace::Path(
                     ws_dir.path().to_owned(),
                 )],
             )
@@ -779,15 +777,13 @@ async fn pre_tool_hooks_gate_every_tool_path_before_dispatch() {
 #[cfg(unix)]
 #[tokio::test]
 async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
-    use builder::agent::{
+    use builder_app::agent::{
         Agent, ApprovalMode, MacroPhaseRouter, PLAN_MODE_REFUSAL_PREFIX, RunOptions, SYSTEM,
     };
-    use builder_core::{
-        config::Profile,
-        domain::protocol::{Function, Message, Role, ToolCall},
-        store::{Store, ToolOutcome},
-    };
+    use builder_config::Profile;
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
     use builder_provider::{Event, Provider};
+    use builder_store::{Store, ToolOutcome};
     use builder_tools::Workspace;
     use serde_json::Value;
     use std::sync::Mutex;
@@ -856,9 +852,9 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
         Profile::default(),
         Workspace::open(
             ws_dir.path(),
-            &builder_core::config::Gate::read(
+            &builder_config::Gate::read(
                 ws_dir.path(),
-                &[builder_core::config::TrustedWorkspace::Path(
+                &[builder_config::TrustedWorkspace::Path(
                     ws_dir.path().to_owned(),
                 )],
             )

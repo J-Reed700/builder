@@ -13,10 +13,6 @@ use super::{
     catalog::chat_folder,
     ceiling::{Mutation, admit},
 };
-use crate::memory::{
-    MemoryRuntime,
-    ops::{self, Entry, Found, Memories, MemoryError, Scope, StoreMemories},
-};
 use anyhow::Result;
 use axum::{
     Json, Router,
@@ -25,7 +21,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_core::{config::Config, store::Store};
+use builder_app::memory::{
+    MemoryRuntime,
+    ops::{self, Entry, Found, Memories, MemoryError, Scope, StoreMemories},
+};
+use builder_config::Config;
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -238,8 +239,8 @@ async fn change(State(shared): State<Arc<Shared>>, Json(change): Json<Change>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::ApprovalMode;
-    use crate::memory::ops::Entry;
+    use builder_app::agent::ApprovalMode;
+    use builder_app::memory::ops::Entry;
     use builder_tools::Action;
 
     /// A folder a client names so its notes can be listed is a view for
@@ -253,11 +254,10 @@ mod tests {
             config_home: dir.path().into(),
             workspace: dir.path().into(),
             profile: None,
-            overrides: Default::default(),
+            flags: Default::default(),
             approval: ApprovalMode::Trust,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         };
         let workspace = folder(&options, None).ok().unwrap();
         let refused = workspace

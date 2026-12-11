@@ -6,15 +6,6 @@ use super::{
     error::ApiError,
     session::{self, ChatProfile, OverrideEdit},
 };
-use crate::{
-    agent::mcp_bridge::ExtensionRuntime,
-    agent::{
-        Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, SubagentActivity,
-        changes_trust_boundary,
-        permissions::{ApprovalChoice, PermissionPolicy, ShellGrant},
-    },
-    memory::MemoryRuntime,
-};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -23,11 +14,21 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_core::{
-    config::{Config, ProfileOverrides},
-    store::{SessionGuard, Store},
+use builder_app::{
+    agent::{
+        Agent, AgentEvent, ApprovalMode, RunOptions, SubagentActivity,
+        mcp_bridge::ExtensionRuntime,
+        permissions::{ApprovalChoice, ShellGrant},
+    },
+    memory::MemoryRuntime,
+};
+use builder_config::{Config, ProfileOverrides};
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::session::{
+    ChatListRepository, JournalRepository, SessionLocks, SessionRepository,
 };
 use builder_provider::{Activity, Endpoint, Event};
+use builder_store::{SessionGuard, Store};
 use builder_tools::{Action, Workspace};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,13 +83,6 @@ fn approval_name(mode: ApprovalMode) -> &'static str {
         ApprovalMode::Trust => "trust",
     }
 }
-fn approval_rank(mode: ApprovalMode) -> u8 {
-    match mode {
-        ApprovalMode::ReadOnly => 0,
-        ApprovalMode::Ask => 1,
-        ApprovalMode::Trust => 2,
-    }
-}
 #[derive(Debug, PartialEq, Eq)]
 enum ApprovalError {
     Unknown(String),
@@ -129,13 +123,12 @@ fn run_approval(
         Some("trust" | "auto") => ApprovalMode::Trust,
         Some(other) => return Err(ApprovalError::Unknown(other.to_owned())),
     };
-    if approval_rank(mode) > approval_rank(options.approval) {
-        return Err(ApprovalError::Escalation {
-            requested: mode,
-            ceiling: options.approval,
-        });
-    }
-    Ok(mode)
+    builder_app::session::admit_approval(mode, Some(options.approval)).map_err(|above| {
+        ApprovalError::Escalation {
+            requested: above.requested,
+            ceiling: above.ceiling,
+        }
+    })
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -315,12 +308,11 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             None => chat_folder(options, request.workspace.as_deref())?,
         };
         // Read once here; the run's workspace is opened from the same bytes.
-        let trust_gate = builder_core::config::Gate::read(&workspace, &config.trusted_workspaces)?;
-        let requested = options
-            .profile
-            .as_deref()
-            .or(existing.as_ref().map(|s| s.profile.as_str()))
-            .or(request.profile.as_deref());
+        let trust_gate = builder_config::Gate::read(&workspace, &config.trusted_workspaces)?;
+        let requested = match &existing {
+            Some(chat) => Some(options.chat_profile(chat)),
+            None => options.profile.as_deref().or(request.profile.as_deref()),
+        };
         let stack = ChatProfile::open(&config, &trust_gate, requested)?;
         let name = stack.name().to_owned();
         let edit = request.edit();
@@ -329,13 +321,20 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             // Read the overrides under the lock, so a change made through
             // `set_overrides` meanwhile is not overwritten by this run's.
             let guard = store.lock(&session.id)?;
-            let (mut overrides, _dropped) = store.session_overrides(&session.id, stack.base())?;
+            let (mut overrides, _warnings) =
+                builder_app::bootstrap::startup::saved_overrides(&store, &session.id, &stack)?;
             if changes {
                 session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
-                store.save_session_profile(
+            }
+            // A chat saved on another profile than the host fixes moves to it,
+            // as a resumed terminal session does, so its record and the
+            // routes that read it agree on what it runs.
+            if changes || session.profile != name {
+                builder_app::session::save_record(
+                    &mut store,
                     &session.id,
                     &name,
-                    &stack.base().endpoint_key(),
+                    stack.base(),
                     &overrides,
                 )?;
             }
@@ -347,12 +346,12 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             if changes {
                 session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
             }
-            let profile = ChatProfile::effective(options, &stack, &overrides)?;
+            let profile = ChatProfile::resolved(options, &stack, &overrides)?.profile;
             stack.config().check_run(&name, &profile)?;
             let RunAction::Message { prompt } = &request.operation else {
                 return Err(ApiError::conflict("Retry requires a saved session"));
             };
-            let system = crate::agent::startup::system_prompt(
+            let system = builder_app::bootstrap::startup::system_prompt(
                 &stack,
                 &workspace,
                 &options.config_home,
@@ -361,34 +360,46 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             let id = store.create(prompt, &name, &workspace, &system)?;
             let guard = store.lock(&id)?;
             if changes {
-                store.save_session_profile(&id, &name, &stack.base().endpoint_key(), &overrides)?;
+                builder_app::session::save_record(
+                    &mut store,
+                    &id,
+                    &name,
+                    stack.base(),
+                    &overrides,
+                )?;
             }
             (id, guard, overrides)
         };
-        let profile = ChatProfile::effective(options, &stack, &overrides)?;
+        let builder_config::Resolved {
+            profile,
+            overrides: running,
+            ..
+        } = ChatProfile::resolved(options, &stack, &overrides)?;
         stack.config().check_run(&name, &profile)?;
         if !profile.supports_chat() {
             return Err(ApiError::conflict("Select a chat profile"));
         }
         // The router proposes only moves the session could start on, as every
         // other run does (the user's config, with the chat's overrides and the
-        // flags this chat has), and utility and extraction calls run under the
-        // same derivation.
-        let inputs = builder_core::config::SessionInputs::fixed(
-            &overrides,
-            &options.flags_for(&config, &name)?,
-        );
-        let snapshot = builder_core::config::SessionInputs::read(&inputs);
-        let small = options.utility_target(&stack, &config, &profile, &snapshot)?;
-        let extraction = options.extraction_target(&stack, &config, &snapshot)?;
-        let admission = options.admission(&stack, &config, inputs);
+        // flags as the host was given them), and utility and extraction calls
+        // run under the same derivation.
+        let inputs =
+            builder_config::SessionInputs::shared(&overrides, options.typed_flags(&config));
+        let snapshot = builder_config::SessionInputs::read(&inputs);
+        let fixed = options.profile.as_deref();
+        let small = builder_app::session::targets::utility_target(
+            &stack, &config, &profile, &snapshot, fixed,
+        )?;
+        let extraction =
+            builder_app::session::targets::extraction_target(&stack, &config, &snapshot, fixed)?;
+        let admission = builder_app::session::targets::admission(&stack, &config, inputs, fixed);
         // The project's tightenings are part of the config this run reads.
         let config = stack.config().clone();
         Ok((
             store,
             guard,
             config,
-            (name, profile, small, extraction, admission),
+            (name, profile, running, small, extraction, admission),
             session,
             request,
             workspace,
@@ -402,7 +413,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, small, extraction, admission),
+        (name, profile, overrides, small, extraction, admission),
         session,
         request,
         workspace,
@@ -478,6 +489,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             config,
                             profile_name: name,
                             profile,
+                            overrides,
                             small,
                             extraction,
                             admission,
@@ -558,17 +570,22 @@ struct RunInput {
     guard: SessionGuard,
     config: Config,
     profile_name: String,
-    profile: builder_core::config::Profile,
+    profile: builder_config::Profile,
+    /// What the chat runs on top of its profile: its stored overrides with the
+    /// project's values and the host's flags attached. A model chosen in any
+    /// of them (the host's `--model` too) stands against the router's first
+    /// move, as in the terminal.
+    overrides: ProfileOverrides,
     /// Where the agent's utility calls go (`routing.small`).
-    small: Option<builder_core::config::Profile>,
+    small: Option<builder_config::Profile>,
     /// The profile `memory.extraction_profile` names, derived like a role target.
-    extraction: Option<builder_core::config::Profile>,
-    /// What the router may move the run to ([`builder_core::config::Stack::admission`]).
-    admission: builder_core::config::Admission,
+    extraction: Option<builder_config::Profile>,
+    /// What the router may move the run to ([`builder_config::Stack::admission`]).
+    admission: builder_config::Admission,
     request: RunRequest,
     workspace: PathBuf,
     /// The workspace's gated files as read when the run was prepared.
-    trust_gate: builder_core::config::Gate,
+    trust_gate: builder_config::Gate,
     approval: ApprovalMode,
     attachments: super::files::Attachments,
 }
@@ -616,6 +633,7 @@ async fn drive_run(
         config,
         profile_name,
         profile,
+        overrides,
         small,
         extraction,
         admission,
@@ -667,16 +685,27 @@ async fn drive_run(
             format!("Extensions unavailable: {error:#}"),
         ),
     }
-    let mut router =
-        MacroPhaseRouter::new(profile_name, agent.profile.clone(), config.profiles.clone())
-            .with_admission(admission);
+    let mut router = builder_app::session::router_for(
+        &profile_name,
+        &agent.profile,
+        &config,
+        &overrides,
+        admission,
+    );
     // Plan mode is the router's, for this run: the same proposal `/plan on`
     // makes, applied before the message is sent.
-    if request.plan_mode
-        && let Err(error) = enter_plan_mode(&mut router, &mut agent, &policy).await
-    {
-        let _ = started.send(Err(format!("{error:#}")));
-        return Err(error);
+    if request.plan_mode {
+        match builder_app::session::enter_plan_mode_for_run(&mut router, &mut agent).await {
+            Ok(crossed) => {
+                if crossed {
+                    policy.lock().unwrap().clear_session_grants();
+                }
+            }
+            Err(error) => {
+                let _ = started.send(Err(format!("{error:#}")));
+                return Err(error);
+            }
+        }
     }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
@@ -696,11 +725,13 @@ async fn drive_run(
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
     let mut emit = |event: AgentEvent| {
-        end_grants_on_profile_change(&event, &policy);
+        if builder_app::session::ends_grants(&event) {
+            policy.lock().unwrap().clear_session_grants();
+        }
         event_update(&run, event)
     };
     let approval_cancel = cancel.clone();
-    let mut approve = |asked: &crate::agent::Approval<'_>| {
+    let mut approve = |asked: &builder_app::agent::Approval<'_>| {
         let mut policy = policy.lock().unwrap();
         let mut prompt = |action: &Action, grant: Option<&ShellGrant>| {
             prompt_browser(&run, action, grant, &approval_cancel)
@@ -727,7 +758,7 @@ async fn drive_run(
     store.interrupt_attempts(&session)?;
     let task_outcome =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
-            Some(crate::agent::completion::assess(
+            Some(builder_app::agent::completion::assess(
                 &store,
                 &session,
                 &agent.workspace,
@@ -764,18 +795,19 @@ async fn drive_run(
         }
     }
     if maintenance && let Some(memory) = &agent.memory {
-        let (extraction_profile, separate_endpoint) = crate::memory::resolve_extraction_profile(
-            extraction.as_ref(),
-            &agent.profile,
-            agent.utility_profile(),
-        )?;
+        let (extraction_profile, separate_endpoint) =
+            builder_app::memory::resolve_extraction_profile(
+                extraction.as_ref(),
+                &agent.profile,
+                agent.utility_profile(),
+            )?;
         let extraction_profile = extraction_profile.clone();
         let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => {},
             _ = tokio::time::timeout(Duration::from_secs(105), async {
-                let guard = crate::memory::check_idle_extraction_guard(
+                let guard = builder_app::memory::check_idle_extraction_guard(
                     &extraction_provider,
                     &extraction_profile,
                     separate_endpoint,
@@ -927,7 +959,7 @@ fn event_update(run: &Run, event: AgentEvent) {
                     same_endpoint,
                     ..
                 } => {
-                    let kind = crate::agent::switch_kind(same_endpoint);
+                    let kind = builder_app::agent::switch_kind(same_endpoint);
                     format!("Macro-phase [{phase}] → {profile} · {model} ({kind})")
                 }
                 // Finished calls only: streamed phases would push every other
@@ -968,38 +1000,6 @@ fn push_notice(state: &mut Snapshot, notice: String) {
         state.notices.pop_front();
     }
     state.notices.push_back(notice);
-}
-
-/// Session approvals were granted for the profile that was running. A route
-/// transition to another endpoint changes the trust boundary, so they end
-/// there; a model swap on the same endpoint keeps them.
-fn end_grants_on_profile_change(event: &AgentEvent, policy: &Mutex<PermissionPolicy>) {
-    if let AgentEvent::PhaseRouted { same_endpoint, .. } = event
-        && changes_trust_boundary(*same_endpoint)
-    {
-        policy.lock().unwrap().clear_session_grants();
-    }
-}
-
-/// `/plan on` for one run, through the router's propose, apply and commit.
-async fn enter_plan_mode(
-    router: &mut MacroPhaseRouter,
-    agent: &mut Agent<Endpoint>,
-    policy: &Mutex<PermissionPolicy>,
-) -> Result<()> {
-    let proposal = router.propose_plan_mode(true)?;
-    let transition = proposal.transition().cloned();
-    if let Some(transition) = &transition {
-        agent.apply_transition(transition).await?;
-    }
-    router.commit(proposal)?;
-    if transition
-        .as_ref()
-        .is_some_and(|transition| changes_trust_boundary(transition.same_endpoint))
-    {
-        policy.lock().unwrap().clear_session_grants();
-    }
-    Ok(())
 }
 
 /// When a run ends, a chat that was deleted or archived keeps no grants, and a
@@ -1170,6 +1170,7 @@ fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::session::SessionLocks;
 
     fn options_with_approval(approval: ApprovalMode) -> RemoteOptions {
         RemoteOptions {
@@ -1177,11 +1178,10 @@ mod tests {
             config_home: PathBuf::from("/tmp"),
             workspace: PathBuf::from("/tmp"),
             profile: None,
-            overrides: builder_core::config::ProfileOverrides::default(),
+            flags: Default::default(),
             approval,
             max_rounds: None,
             origin: "http://127.0.0.1:7432".into(),
-            started_on: None,
         }
     }
 
@@ -1247,10 +1247,11 @@ mod tests {
         let input = RunInput {
             store,
             guard,
-            admission: builder_core::config::Admission::new(|_, _, _| Ok(())),
+            admission: builder_config::Admission::new(|_, _, _| Ok(())),
             config,
             profile_name: "local".into(),
             profile,
+            overrides: ProfileOverrides::default(),
             small: None,
             extraction: None,
             request: serde_json::from_value(json!({
@@ -1259,7 +1260,7 @@ mod tests {
             }))
             .unwrap(),
             workspace: workspace.path().into(),
-            trust_gate: builder_core::config::Gate::read(elsewhere.path(), &[]).unwrap(),
+            trust_gate: builder_config::Gate::read(elsewhere.path(), &[]).unwrap(),
             approval: ApprovalMode::Ask,
             attachments: Default::default(),
         };

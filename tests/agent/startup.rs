@@ -1,6 +1,9 @@
 //! Every agent start resolves its profile through the one config stack.
-use builder::agent::startup::{start_profile, system_prompt};
-use builder_core::config::{Config, Gate, Profile, ProfileOverrides, TrustedWorkspace};
+use builder_app::bootstrap::startup::{start_profile, system_prompt};
+use builder_config::{
+    Config, Gate, Profile, ProfileOverrides, SessionProfileRepository, TrustedWorkspace,
+};
+use builder_core::domain::session::SessionRepository;
 
 fn config(trusted: Option<&std::path::Path>) -> Config {
     Config {
@@ -59,11 +62,10 @@ fn an_untrusted_projects_settings_are_ignored() {
 fn a_small_target_that_does_not_resolve_stops_the_start() {
     let dir = workspace("");
     let mut config = config(None);
-    config.profiles.get_mut("local").unwrap().routing.small =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("nowhere".into()),
-            model: None,
-        });
+    config.profiles.get_mut("local").unwrap().routing.small = Some(builder_config::RoleTarget {
+        profile: Some("nowhere".into()),
+        model: None,
+    });
     let error = profile_for(&config, dir.path()).unwrap_err();
     assert!(format!("{error:#}").contains("nowhere"), "{error:#}");
 }
@@ -81,7 +83,7 @@ fn a_trusted_projects_system_prompt_is_built_into_a_new_sessions_prompt_once() {
     )
     .unwrap();
     let prompt = system_prompt(&stack, dir.path(), home.path(), None);
-    assert!(prompt.starts_with(builder::agent::SYSTEM));
+    assert!(prompt.starts_with(builder_app::agent::SYSTEM));
     assert_eq!(prompt.matches("Prefer small diffs.").count(), 1);
     let unattended = system_prompt(&stack, dir.path(), home.path(), Some("Nobody is watching."));
     assert!(
@@ -148,8 +150,40 @@ fn a_project_is_parsed_from_the_bytes_the_gate_read() {
 }
 
 #[test]
+fn a_session_saved_on_another_profile_starts_without_its_overrides() {
+    use builder_config::Stack;
+    use builder_store::Store;
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let id = store.create("s", "local", home.path(), "system").unwrap();
+    let mut overrides = ProfileOverrides::default();
+    overrides
+        .apply_assignments(&["model=local-only".into(), "max_attempts=2".into()])
+        .unwrap();
+    let mut config = config(None);
+    config
+        .profiles
+        .insert("other".into(), config.profiles["local"].clone());
+    let local = Stack::open(&config, &[], Some("local")).unwrap();
+    store
+        .save_session_profile(&id, "local", &local.base().endpoint_key(), &overrides)
+        .unwrap();
+
+    // Opened on another profile (a host's `--profile`), the overrides made for
+    // `local` stay behind, even the portable ones, and the record is kept.
+    let other = Stack::open(&config, &[], Some("other")).unwrap();
+    let (restored, said) =
+        builder_app::bootstrap::startup::resumed_overrides(&mut store, &id, &other).unwrap();
+    assert_eq!(restored, ProfileOverrides::default());
+    assert!(said.is_empty());
+    let (kept, _) = builder_app::bootstrap::startup::saved_overrides(&store, &id, &local).unwrap();
+    assert_eq!(kept, overrides);
+}
+
+#[test]
 fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_servers() {
-    use builder_core::{config::Stack, store::Store};
+    use builder_config::Stack;
+    use builder_store::Store;
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let id = store.create("s", "local", home.path(), "system").unwrap();
@@ -166,7 +200,7 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
 
     // The profile is where it was: everything comes back, silently.
     let (restored, said) =
-        builder::agent::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+        builder_app::bootstrap::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
     assert!(restored.get("headers.X-Org").is_some() && restored.get("max_attempts").is_some());
     assert!(said.is_empty(), "{said:?}");
 
@@ -177,7 +211,7 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
     moved.profiles.get_mut("local").unwrap().base_url = "https://elsewhere.example/v1".into();
     let stack = Stack::open(&moved, &[], Some("local")).unwrap();
     let (restored, said) =
-        builder::agent::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+        builder_app::bootstrap::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
     assert!(restored.get("headers.X-Org").is_none());
     assert!(restored.get("max_attempts").is_some());
     assert!(
@@ -191,7 +225,7 @@ fn a_resumed_session_loses_its_endpoint_bound_overrides_when_its_profile_moved_s
         .save_session_profile(&id, "local", "", &overrides)
         .unwrap();
     let (restored, said) =
-        builder::agent::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
+        builder_app::bootstrap::startup::resumed_overrides(&mut store, &id, &stack).unwrap();
     assert!(restored.get("headers.X-Org").is_some());
     assert!(said.is_empty(), "{said:?}");
 }

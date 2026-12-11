@@ -5,7 +5,6 @@ use super::{
     error::ApiError,
     session::{self, Admitted, ChatProfile, OverrideEdit},
 };
-use crate::agent::{MacroPhaseRouter, changes_trust_boundary, undo::UndoManager};
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -14,11 +13,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use builder_core::{
-    config::{Config, ProfileOverrides},
-    store::Store,
+use builder_app::agent::undo::UndoManager;
+use builder_app::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
+use builder_config::{Config, ProfileOverrides};
+use builder_core::domain::session::{
+    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, TurnRepository,
 };
 use builder_provider::Endpoint;
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,7 +117,7 @@ pub(super) fn scoped_session(
     store: &Store,
     options: &RemoteOptions,
     id: &str,
-) -> Result<builder_core::store::Session, ApiError> {
+) -> Result<builder_store::Session, ApiError> {
     let missing = || ApiError::not_found("No such chat");
     let session = store.session(id).map_err(|_| missing())?;
     // A chat may live in any folder at or below the host root, so the boundary
@@ -215,7 +217,7 @@ async fn routing(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> R
     read(shared, move |store, options| {
         let session = scoped_session(store, options, &id)?;
         let admitted = Admitted::open(options, Some((store, &id)), &session.workspace, |_| {
-            Some(session.profile.clone())
+            Some(options.chat_profile(&session).to_owned())
         })?;
         session::routing_view(
             options,
@@ -231,7 +233,7 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
     read(shared, move |_store, options| {
         let config = Config::load(&options.config_home)?;
         // One read of the workspace's gated files for the whole listing.
-        let gate = builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces);
+        let gate = builder_config::Gate::read(&options.workspace, &config.trusted_workspaces);
         let profiles: Vec<_> = config
             .profiles
             .iter()
@@ -240,7 +242,9 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
                 let model = gate
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error:#}"))
-                    .and_then(|gate| crate::agent::startup::open_stack(&config, gate, Some(name)))
+                    .and_then(|gate| {
+                        builder_app::bootstrap::startup::open_stack(&config, gate, Some(name))
+                    })
                     .and_then(|(stack, _)| {
                         stack.resolve(
                             ProfileOverrides::default(),
@@ -270,7 +274,7 @@ struct ModelsQuery {
 async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQuery>) -> Response {
     let prepared = tokio::task::spawn_blocking({
         let shared = shared.clone();
-        move || -> Result<(String, builder_core::config::Profile), ApiError> {
+        move || -> Result<(String, builder_config::Profile), ApiError> {
             let options = &shared.options;
             let store = Store::open(&options.home)?;
             let chosen = match &query.session {
@@ -282,11 +286,13 @@ async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQue
                 _ => (None, &options.workspace),
             };
             let admitted = Admitted::open(options, saved, workspace, |config| {
-                Some(options.profile.clone().unwrap_or_else(|| {
-                    chosen
-                        .as_ref()
-                        .map_or_else(|| config.default_profile.clone(), |s| s.profile.clone())
-                }))
+                Some(match &chosen {
+                    Some(session) => options.chat_profile(session).to_owned(),
+                    None => options
+                        .profile
+                        .clone()
+                        .unwrap_or_else(|| config.default_profile.clone()),
+                })
             })?;
             Ok((admitted.chat.name().to_owned(), admitted.chat.effective))
         }
@@ -464,13 +470,14 @@ fn apply(
             let Admitted {
                 config, mut chat, ..
             } = Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
-                Some(stored.profile.clone())
+                Some(options.chat_profile(&stored).to_owned())
             })?;
             session::edit_overrides(options, &config, &chat.stack, &mut chat.overrides, &edit)?;
-            store.save_session_profile(
+            builder_app::session::save_record(
+                store,
                 id,
                 chat.name(),
-                &chat.stack.base().endpoint_key(),
+                chat.stack.base(),
                 &chat.overrides,
             )?;
             session::view(options, &config, store, &store.session(id)?)?
@@ -488,26 +495,26 @@ fn apply(
             if options.fixes_another_than(&profile) {
                 return Err(ApiError::forbidden("The host fixes the endpoint profile"));
             }
-            let gate = builder_core::config::Gate::read(
+            let gate = builder_config::Gate::read(
                 &store.session(id)?.workspace,
                 &config.trusted_workspaces,
             )?;
             let stack = ChatProfile::open(&config, &gate, Some(&profile))
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            // The profile whole: what was set for the old one does not follow.
-            let mut overrides = ProfileOverrides::default();
-            if let Some(text) = &model {
-                overrides
-                    .set_model(session::model_on(&stack, &profile, text)?)
-                    .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            let model = model
+                .as_deref()
+                .map(|text| session::model_on(&stack, &profile, text))
+                .transpose()?;
+            let flags = options
+                .flags_for(stack.config(), &profile)
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            match switch_stored(store, id, &stack, model, &flags) {
+                Ok(()) => {}
+                Err(NotSwitched::Refused(error)) => {
+                    return Err(ApiError::bad_request(format!("{error:#}")));
+                }
+                Err(NotSwitched::Store(error)) => return Err(error.into()),
             }
-            let running = ChatProfile::effective(options, &stack, &overrides)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            stack
-                .config()
-                .check_run(&profile, &running)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            store.save_session_profile(id, &profile, &stack.base().endpoint_key(), &overrides)?;
             shared.end_grants(id);
             session::view(options, &config, store, &store.session(id)?)?
         }
@@ -536,92 +543,49 @@ fn apply(
     })
 }
 
-/// `/escalate` for a chat: the same router decision, with the chat's stored
-/// profile standing in for the session the terminal keeps in memory. The
-/// router proposes, the target is validated as `Agent::apply_transition` would,
-/// and only then is the proposal committed and the move saved.
+/// `/escalate` for a chat ([`escalate_stored`]), with the admission every run
+/// of the chat has ([`builder_app::session::targets::admission`]). A host
+/// that fixes its profile answers a move to another one with 403; every other
+/// refusal is a conflict.
 fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiError> {
     let options = &shared.options;
     let stored = store.session(id)?;
     let Admitted { config, chat, .. } =
         Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
-            Some(stored.profile.clone())
+            Some(options.chat_profile(&stored).to_owned())
         })?;
-    let mut router = MacroPhaseRouter::new(
-        chat.name().to_owned(),
-        chat.effective.clone(),
-        config.profiles.clone(),
-    )
-    .starting_on_chosen_model(&chat.overrides, &chat.effective.model)
-    .with_admission(chat.stack.admission(
-        config.clone(),
-        builder_core::config::SessionInputs::fixed(
-            &chat.overrides,
-            &options.flags_for(&config, chat.name())?,
-        ),
-    ));
-    let proposal = router
-        .propose_escalation(None)
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    let Some(transition) = proposal.transition().cloned() else {
-        return Err(ApiError::conflict(format!(
-            "Already on the reviewer: {} · {}",
-            chat.name(),
-            chat.effective.model
-        )));
+    let admission = builder_app::session::targets::admission(
+        &chat.stack,
+        &config,
+        builder_config::SessionInputs::shared(&chat.overrides, options.typed_flags(&config)),
+        options.profile.as_deref(),
+    );
+    let stored = StoredChat {
+        session: id,
+        config: &config,
+        stack: &chat.stack,
+        overrides: &chat.overrides,
+        running: &chat.effective,
     };
-    let crosses = changes_trust_boundary(transition.same_endpoint);
-    if crosses && options.profile.is_some() {
-        return Err(ApiError::forbidden("The host fixes the endpoint profile"));
-    }
-    transition
-        .resulting_profile(&chat.effective)
-        .validate()
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    router
-        .commit(proposal)
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    if crosses {
-        // Another endpoint: the target profile whole, so the old overrides and
-        // approvals end. A model the reviewer role chose stays chosen.
-        let mut overrides = ProfileOverrides::default();
-        let configured = config
-            .profiles
-            .get(&transition.to_profile)
-            .map_or(transition.to_model.as_str(), |profile| {
-                profile.model.as_str()
-            });
-        if transition.to_model != configured {
-            overrides
-                .set_model(transition.to_model.clone())
-                .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    match escalate_stored(store, &stored, admission) {
+        Ok(escalated) => {
+            if escalated.crossed {
+                shared.end_grants(id);
+            }
+            Ok(json!({
+                "profile": escalated.profile,
+                "model": escalated.model,
+                "overrides_cleared": escalated.crossed,
+            }))
         }
-        store.save_session_profile(
-            id,
-            &transition.to_profile,
-            &transition.target_profile.endpoint_key(),
-            &overrides,
-        )?;
-        shared.end_grants(id);
-        Ok(
-            json!({"profile": transition.to_profile, "model": transition.to_model, "overrides_cleared": true}),
-        )
-    } else {
-        // A model swap on the endpoint in use keeps the chat's profile,
-        // overrides and approvals; it changes only the model.
-        let mut overrides = chat.overrides.clone();
-        overrides
-            .set_model(transition.to_model.clone())
-            .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-        store.save_session_profile(
-            id,
-            chat.name(),
-            &chat.stack.base().endpoint_key(),
-            &overrides,
-        )?;
-        Ok(
-            json!({"profile": chat.name(), "model": transition.to_model, "overrides_cleared": false}),
-        )
+        Err(NotEscalated::Refused(error)) => Err(ApiError::conflict(format!("{error:#}"))),
+        Err(NotEscalated::AlreadyThere { profile, model }) => Err(ApiError::conflict(format!(
+            "Already on the reviewer: {profile} · {model}"
+        ))),
+        Err(NotEscalated::Pinned) => {
+            Err(ApiError::forbidden("The host fixes the endpoint profile"))
+        }
+        Err(NotEscalated::Store(error)) => Err(error.into()),
     }
 }
 
@@ -644,7 +608,7 @@ fn undo(
     };
     let config = Config::load(&options.config_home)?;
     let session = store.session(id)?;
-    let gate = builder_core::config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
+    let gate = builder_config::Gate::read(&session.workspace, &config.trusted_workspaces)?;
     let workspace = Workspace::open(
         &session.workspace,
         &gate,
@@ -678,14 +642,13 @@ fn undo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        agent::{
-            ApprovalMode,
-            permissions::{ApprovalChoice, PolicyDecision},
-        },
-        remote::{RemoteControl, RemoteOptions},
+    use crate::remote::{RemoteControl, RemoteOptions};
+    use builder_app::agent::{
+        ApprovalMode,
+        permissions::{ApprovalChoice, PolicyDecision},
     };
-    use builder_core::config::RoleTarget;
+    use builder_config::RoleTarget;
+    use builder_config::SessionProfileRepository;
     use builder_tools::Action;
 
     struct Fixture {
@@ -699,6 +662,11 @@ mod tests {
     /// `local` has a reviewer: the profile `cloud` (another endpoint) or, when
     /// `same_endpoint`, a bigger model on `local` itself.
     fn fixture(same_endpoint: bool) -> Fixture {
+        fixture_on(same_endpoint, None)
+    }
+
+    /// [`fixture`] on a host that fixes the profile `fixed`, if any.
+    fn fixture_on(same_endpoint: bool, fixed: Option<&str>) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -722,12 +690,11 @@ mod tests {
             home: home.path().into(),
             config_home: home.path().into(),
             workspace: workspace.path().into(),
-            profile: None,
-            overrides: Default::default(),
+            profile: fixed.map(str::to_owned),
+            flags: Default::default(),
             approval: ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         })
         .unwrap();
         let mut store = Store::open(home.path()).unwrap();
@@ -767,7 +734,7 @@ mod tests {
     #[test]
     fn a_chats_allow_lists_follow_the_config_while_its_grants_stay() {
         let f = fixture(false);
-        let allowing = |prefix: &str| builder_core::config::PermissionsConfig {
+        let allowing = |prefix: &str| builder_config::PermissionsConfig {
             allow_shell_prefixes: vec![prefix.to_owned()],
             ..Default::default()
         };
@@ -775,7 +742,7 @@ mod tests {
             command: command.into(),
             timeout_secs: None,
         };
-        let decision = |permissions: &builder_core::config::PermissionsConfig, command: &str| {
+        let decision = |permissions: &builder_config::PermissionsConfig, command: &str| {
             let policy = f.control.shared.policy(&f.id, permissions);
             let policy = policy.lock().unwrap();
             policy.evaluate(ApprovalMode::Ask, &shell(command))
@@ -810,6 +777,40 @@ mod tests {
         let error = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();
         assert_eq!(f.store.session(&f.id).unwrap().profile, "local");
         drop(error);
+    }
+
+    #[test]
+    fn a_host_that_fixes_its_profile_refuses_a_reviewer_on_another_with_403() {
+        let mut f = fixture_on(false, Some("local"));
+        grant(&f);
+        let error = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(f.store.session(&f.id).unwrap().profile, "local");
+        assert!(granted(&f));
+    }
+
+    #[test]
+    fn a_chat_saved_on_another_profile_escalates_from_the_one_the_host_fixes() {
+        let mut f = fixture_on(true, Some("local"));
+        let cloud = Config::load(f._home.path()).unwrap().profiles["cloud"].clone();
+        let mut saved = ProfileOverrides::default();
+        saved.apply_assignments(&["stream=false".into()]).unwrap();
+        f.store
+            .save_session_profile(&f.id, "cloud", &cloud.endpoint_key(), &saved)
+            .unwrap();
+        // `local`'s reviewer, a bigger model there: `cloud` has none.
+        let value = escalate(&f.control.shared, &mut f.store, &f.id).unwrap();
+        assert_eq!(value["profile"], "local");
+        assert_eq!(value["model"], "big");
+        assert_eq!(f.store.session(&f.id).unwrap().profile, "local");
+        let (kept, _) = f
+            .store
+            .session_overrides(&f.id, &Config::default().profiles["local"])
+            .unwrap();
+        assert!(
+            kept.get("stream").is_none(),
+            "cloud's override stays behind"
+        );
     }
 
     #[test]

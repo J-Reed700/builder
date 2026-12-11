@@ -5,13 +5,13 @@
 //! command whose effect is visible. A rule names `touch`; the marker file's
 //! existence says whether the command ran.
 
-use builder::agent::{Agent, ApprovalMode, SYSTEM};
-use builder_core::{
-    config::{Gate, PermissionsConfig, Profile},
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::Store,
-};
+use builder_app::agent::{Agent, ApprovalMode, SYSTEM};
+use builder_config::{Gate, PermissionsConfig, Profile};
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+use builder_core::domain::session::SessionRepository;
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::{HookRunner, Workspace, WorkspacePolicy};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Mutex};
@@ -134,7 +134,7 @@ async fn run_call(
         .run(
             &mut store,
             &mut |_| {},
-            &mut |_: &builder::agent::Approval<'_>| {
+            &mut |_: &builder_app::agent::Approval<'_>| {
                 approvals += 1;
                 answer
             },

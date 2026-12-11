@@ -36,8 +36,8 @@ impl Workspace {
                 c.as_os_str().to_str().is_some_and(|name| {
                     name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".builder")
                 })
-            }) && !builder_core::config::trust::is_gated_path(rel)
-                && !builder_core::config::trust::is_protected_git_path(rel),
+            }) && !builder_config::trust::is_gated_path(rel)
+                && !builder_config::trust::is_protected_git_path(rel),
             "Builder metadata and .git internals are protected"
         );
         ensure!(

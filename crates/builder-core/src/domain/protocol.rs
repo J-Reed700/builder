@@ -1,6 +1,7 @@
-use crate::config::Api;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -40,7 +41,7 @@ pub struct ProviderState {
     /// has none, so it is never replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The endpoint it came from ([`Profile::endpoint_key`](crate::config::Profile::endpoint_key)):
+    /// The endpoint it came from (`Profile::endpoint_key` in the configuration):
     /// the same model id on another server (a gateway, Azure, Vertex) checks
     /// signatures and encrypted items on its own terms. Without one, never
     /// replayed.
@@ -281,6 +282,158 @@ impl Usage {
         }
     }
 }
+
+/// The request/response protocol a profile's endpoint speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Api {
+    /// OpenAI-compatible `/chat/completions` (llama.cpp, Ollama, vLLM, gateways).
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// OpenAI Responses API (`/responses`): reasoning items round-trip with
+    /// the history, and `store` is off so nothing is kept server-side.
+    #[serde(rename = "openai-responses")]
+    OpenAiResponses,
+    /// Anthropic Messages API (`/messages`). Authenticates with a Claude API
+    /// key (`x-api-key`) or a Claude Pro/Max OAuth token (`sk-ant-oat…`, sent
+    /// as a bearer token with the OAuth beta), the same way pi and Claude Code
+    /// do. Without a profile credential, `ANTHROPIC_OAUTH_TOKEN` and then
+    /// `ANTHROPIC_API_KEY` are used for the official host.
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    /// Google Gemini `generateContent` API (`x-goog-api-key`).
+    #[serde(rename = "gemini")]
+    Gemini,
+}
+impl Api {
+    pub const ALL: [Self; 4] = [
+        Self::OpenAi,
+        Self::OpenAiResponses,
+        Self::Anthropic,
+        Self::Gemini,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether a server speaking this API may be a llama.cpp or `llama-gate`
+    /// host that exposes `/props`, `/gate/status` and `/embeddings`. Only the
+    /// OpenAI-compatible chat API may; hosted Claude, Gemini and the
+    /// Responses API have none of them, so nothing is probed and there is no
+    /// local KV cache to protect.
+    pub fn has_server_extensions(self) -> bool {
+        matches!(self, Self::OpenAi)
+    }
+
+    /// The base URL a profile of this API gets when none is given, for the
+    /// APIs with one hosted endpoint everybody uses.
+    pub fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some(ANTHROPIC_BASE_URL),
+            Self::OpenAi | Self::OpenAiResponses | Self::Gemini => None,
+        }
+    }
+
+    /// Top-level request-body keys the protocol sets itself. `extra_body` is
+    /// merged over the body, so letting it name one of these would replace
+    /// the conversation, the token budget, the tool choice or the stream
+    /// switch. Anything else, including `thinking` and `reasoning`, is the
+    /// user's to set.
+    pub fn reserved_body_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &[
+                "model",
+                "messages",
+                "stream",
+                "stream_options",
+                "tools",
+                "tool_choice",
+                "max_tokens",
+                "max_completion_tokens",
+                "n",
+                "system",
+            ],
+            Self::OpenAiResponses => &[
+                "model",
+                "input",
+                "instructions",
+                "stream",
+                "tools",
+                "tool_choice",
+                "max_output_tokens",
+                "store",
+                "previous_response_id",
+                "include",
+            ],
+            Self::Anthropic => &[
+                "model",
+                "messages",
+                "system",
+                "stream",
+                "tools",
+                "tool_choice",
+                "max_tokens",
+            ],
+            Self::Gemini => &[
+                "contents",
+                "systemInstruction",
+                "tools",
+                "toolConfig",
+                "generationConfig",
+            ],
+        }
+    }
+
+    /// Refuse an `extra_body` key this API sets itself.
+    pub fn check_body_key(self, key: &str) -> Result<()> {
+        ensure!(
+            !self.reserved_body_keys().contains(&key),
+            "extra_body cannot override '{key}': a {self} request sets it itself"
+        );
+        Ok(())
+    }
+
+    /// Whether any API reserves `key`. A setting typed before the profile's
+    /// API is known (a session override) is checked against all of them; the
+    /// profile's own API is enforced when the request is built.
+    pub fn is_reserved_body_key_anywhere(key: &str) -> bool {
+        Self::ALL
+            .iter()
+            .any(|api| api.reserved_body_keys().contains(&key))
+    }
+
+    /// The spelling used in config files, flags and displays.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+}
+impl std::fmt::Display for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl FromStr for Api {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|api| api.as_str().eq_ignore_ascii_case(text))
+            .with_context(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|api| api.as_str()).collect();
+                format!("api must be one of: {}", names.join(", "))
+            })
+    }
+}
+/// Default endpoint for [`Api::Anthropic`] profiles.
+pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 
 #[cfg(test)]
 mod tests {

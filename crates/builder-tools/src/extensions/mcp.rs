@@ -25,7 +25,7 @@ use crate::{
     workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use builder_core::config::{Gated, trust::MCP_FILE};
+use builder_config::{Gated, trust::MCP_FILE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -166,7 +166,7 @@ impl McpConfig {
 
     /// Load and merge MCP configs from the optional `user_config_dir`
     /// (`<dir>/mcp.json`) and the workspace's `.builder/mcp.json` as the trust
-    /// gate read it: `workspace` is [`builder_core::config::Gate::honored`] for
+    /// gate read it: `workspace` is [`builder_config::Gate::honored`] for
     /// [`MCP_FILE`], which is nothing for an untrusted workspace. A workspace
     /// file that was refused (a link, too large) is an error.
     ///

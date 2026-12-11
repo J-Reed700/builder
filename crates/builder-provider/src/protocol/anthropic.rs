@@ -12,7 +12,7 @@ use crate::{
     protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, bail};
-use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
+use builder_config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
@@ -853,7 +853,7 @@ fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::config::{Api, Secret};
+    use builder_config::{Api, Secret};
 
     fn call(id: &str, args: &str) -> ToolCall {
         ToolCall {
@@ -1094,7 +1094,7 @@ mod tests {
         }
     }
 
-    fn sampled(effort: Option<builder_core::config::ReasoningEffort>) -> SessionRuntimeConfig {
+    fn sampled(effort: Option<builder_config::ReasoningEffort>) -> SessionRuntimeConfig {
         let mut profile = Profile {
             model: "claude-sonnet-4-5".into(),
             ..Profile::default()
@@ -1123,10 +1123,7 @@ mod tests {
     /// The rows of the table in `effort::claude_mode`, from Anthropic's
     /// "Steering thinking" and "Effort" pages
     /// (`platform.claude.com/docs/en/build-with-claude/{thinking-steering-and-cost,effort}`).
-    fn table_row(
-        model: &str,
-        effort: builder_core::config::ReasoningEffort,
-    ) -> (Value, Value, bool) {
+    fn table_row(model: &str, effort: builder_config::ReasoningEffort) -> (Value, Value, bool) {
         let mut runtime = sampled(Some(effort));
         runtime.model = model.into();
         let body = encode_user(&runtime, 16_384);
@@ -1139,7 +1136,7 @@ mod tests {
 
     #[test]
     fn row_up_to_3_5_sends_no_thinking_and_no_effort() {
-        use builder_core::config::ReasoningEffort::High;
+        use builder_config::ReasoningEffort::High;
         assert_eq!(
             table_row("claude-3-5-sonnet-latest", High),
             (Value::Null, Value::Null, true)
@@ -1148,7 +1145,7 @@ mod tests {
 
     #[test]
     fn row_3_7_to_sonnet_4_5_sends_a_budget_and_no_effort() {
-        use builder_core::config::ReasoningEffort::Medium;
+        use builder_config::ReasoningEffort::Medium;
         for model in [
             "claude-3-7-sonnet-latest",
             "claude-sonnet-4",
@@ -1170,7 +1167,7 @@ mod tests {
 
     #[test]
     fn row_opus_4_5_sends_a_budget_and_clamps_effort_to_high() {
-        use builder_core::config::ReasoningEffort::{Max, Medium};
+        use builder_config::ReasoningEffort::{Max, Medium};
         let budget = json!({"type": "enabled", "budget_tokens": 10_240});
         assert_eq!(
             table_row("claude-opus-4-5", Medium),
@@ -1182,7 +1179,7 @@ mod tests {
 
     #[test]
     fn row_4_6_sends_adaptive_thinking_and_effort_up_to_max() {
-        use builder_core::config::ReasoningEffort::{Low, Max, None as Off, Xhigh};
+        use builder_config::ReasoningEffort::{Low, Max, None as Off, Xhigh};
         let adaptive = json!({"type": "adaptive"});
         for model in ["claude-opus-4-6", "claude-sonnet-4-6"] {
             assert_eq!(
@@ -1200,7 +1197,7 @@ mod tests {
 
     #[test]
     fn row_4_7_and_4_8_send_adaptive_thinking_effort_to_xhigh_and_no_sampling() {
-        use builder_core::config::ReasoningEffort::{Max, Medium, None as Off, Xhigh};
+        use builder_config::ReasoningEffort::{Max, Medium, None as Off, Xhigh};
         for model in ["claude-opus-4-7", "claude-opus-4-8"] {
             assert_eq!(
                 table_row(model, Xhigh),
@@ -1220,7 +1217,7 @@ mod tests {
 
     #[test]
     fn row_5_and_later_omit_thinking_send_effort_and_no_sampling() {
-        use builder_core::config::ReasoningEffort::{High, Low, Max, None as Off, Xhigh};
+        use builder_config::ReasoningEffort::{High, Low, Max, None as Off, Xhigh};
         for model in [
             "claude-opus-5",
             "claude-sonnet-5",
@@ -1244,7 +1241,7 @@ mod tests {
 
     #[test]
     fn an_unparseable_claude_id_sends_no_thinking_and_no_effort() {
-        use builder_core::config::ReasoningEffort::High;
+        use builder_config::ReasoningEffort::High;
         assert_eq!(
             table_row("my-claude-deployment", High),
             (Value::Null, Value::Null, true)
@@ -1253,7 +1250,7 @@ mod tests {
 
     #[test]
     fn an_effort_becomes_a_budget_below_max_tokens_which_is_never_raised() {
-        use builder_core::config::ReasoningEffort::{High, Low, Medium};
+        use builder_config::ReasoningEffort::{High, Low, Medium};
         let body = encode_user(&sampled(Some(Medium)), 16_384);
         assert_eq!(
             body["thinking"],
@@ -1271,7 +1268,7 @@ mod tests {
 
     #[test]
     fn thinking_replaces_every_sampling_parameter_judged_on_the_final_body() {
-        use builder_core::config::ReasoningEffort::{Medium, None as Off};
+        use builder_config::ReasoningEffort::{Medium, None as Off};
         let on = encode_user(&sampled(Some(Medium)), 16_384);
         for key in ["temperature", "top_p", "top_k"] {
             assert!(on.get(key).is_none(), "{key} with thinking on");
@@ -1302,7 +1299,7 @@ mod tests {
 
     #[test]
     fn thinking_dropped_for_the_tool_history_keeps_sampling() {
-        use builder_core::config::ReasoningEffort::Medium;
+        use builder_config::ReasoningEffort::Medium;
         let runtime = sampled(Some(Medium));
         let assistant = Message {
             tool_calls: vec![call("c1", "{}")],
@@ -1412,7 +1409,7 @@ mod tests {
 
     #[test]
     fn thinking_survives_a_tool_loop_by_replaying_the_signed_blocks_first() {
-        use builder_core::config::ReasoningEffort::Medium;
+        use builder_config::ReasoningEffort::Medium;
         let runtime = SessionRuntimeConfig {
             model: "claude-sonnet-4-5".into(),
             ..sampled(Some(Medium))
@@ -1439,7 +1436,7 @@ mod tests {
 
     #[test]
     fn signatures_are_not_replayed_after_a_model_change_and_thinking_waits_for_the_next_answer() {
-        use builder_core::config::ReasoningEffort::Medium;
+        use builder_config::ReasoningEffort::Medium;
         let runtime = SessionRuntimeConfig {
             model: "claude-opus-4-1".into(),
             ..sampled(Some(Medium))
@@ -1488,7 +1485,7 @@ mod tests {
     }
 
     fn sonnet() -> SessionRuntimeConfig {
-        use builder_core::config::ReasoningEffort::Medium;
+        use builder_config::ReasoningEffort::Medium;
         SessionRuntimeConfig {
             model: "claude-sonnet-4-5".into(),
             ..sampled(Some(Medium))
@@ -1608,7 +1605,7 @@ mod tests {
 
     #[test]
     fn a_model_without_extended_thinking_is_never_sent_a_thinking_block() {
-        use builder_core::config::ReasoningEffort::High;
+        use builder_config::ReasoningEffort::High;
         let runtime = SessionRuntimeConfig {
             model: "claude-3-5-sonnet-latest".into(),
             ..sampled(Some(High))

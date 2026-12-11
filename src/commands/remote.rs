@@ -1,6 +1,6 @@
 use crate::cli::{Cli, RemoteCommand};
 use anyhow::{Context, Result};
-use builder_core::config::Config;
+use builder_config::Config;
 use builder_provider::Endpoint;
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -15,10 +15,17 @@ pub(crate) async fn run(
     crate::commands::config::validate_transient_override_scope(cli)?;
     let mut overrides = cli.profile_overrides()?;
     let config = Config::load(&config_home)?;
-    builder::agent::startup::expire_images_in(&home, &config);
-    let gate = builder_core::config::Gate::read(&cli.workspace, &config.trusted_workspaces)?;
-    let (_, resolved) =
-        builder::agent::startup::start_profile(&config, &gate, cli.profile.as_deref(), &overrides)?;
+    // The host opens the store again for itself.
+    if let Ok(mut store) = builder_store::Store::open(&home) {
+        builder_app::bootstrap::startup::expire_images(&mut store, &config);
+    }
+    let gate = builder_config::Gate::read(&cli.workspace, &config.trusted_workspaces)?;
+    let (_, resolved) = builder_app::bootstrap::startup::start_profile(
+        &config,
+        &gate,
+        cli.profile.as_deref(),
+        &overrides,
+    )?;
     if cli.model.is_some() {
         let effective = resolved.profile;
         if let Ok(provider) = Endpoint::new(effective.clone())
@@ -39,11 +46,13 @@ pub(crate) async fn run(
         config_home,
         workspace: cli.workspace.clone(),
         profile: cli.profile.clone(),
-        overrides,
+        flags: builder_config::TypedFlags {
+            flags: overrides,
+            ..Default::default()
+        },
         approval: cli.approval_mode(),
         max_rounds: cli.max_rounds.map(usize::from),
         origin: public_origin,
-        started_on: None,
     })?;
     match command {
         Some(RemoteCommand::Connect {

@@ -7,10 +7,8 @@ mod endpoint;
 mod protocol;
 
 use anyhow::Result;
-use builder_core::{
-    config::{Profile, SessionRuntimeConfig},
-    domain::protocol::{Message, Usage},
-};
+use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Message, Usage};
 pub use endpoint::gate::{GateStatus, GateSwitchError, GateSwitchResult, is_model_mismatch};
 pub use endpoint::models::{
     ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel, merge_model_catalog,
@@ -99,6 +97,10 @@ pub trait Provider {
     /// Advertised simultaneous inference requests, if the server exposes them.
     /// Unknown capacity must never prevent normal generation.
     fn parallel_capacity(&self) -> impl Future<Output = Option<usize>> {
+        async { None }
+    }
+    /// The `llama-gate` status, if the server runs that switcher.
+    fn gate_status(&self) -> impl Future<Output = Option<GateStatus>> {
         async { None }
     }
     /// The server's per-request context window in tokens, if it exposes one.

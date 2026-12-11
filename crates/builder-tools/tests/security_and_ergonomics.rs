@@ -1,7 +1,7 @@
 //! End-to-end integration tests for Wave 1–3 security hardening, frontier
 //! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
 
-use builder_core::config::{Gate, TrustedWorkspace};
+use builder_config::{Gate, TrustedWorkspace};
 use builder_tools::{
     Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions, security::env,
     security::redact,
@@ -947,7 +947,7 @@ async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit
 
 #[test]
 fn a_child_workspace_enforces_the_permission_rules_of_its_parent() {
-    use builder_core::config::PermissionsConfig;
+    use builder_config::PermissionsConfig;
     use builder_tools::security::permission_rules::Verdict;
     let parent_dir = tempfile::tempdir().unwrap();
     let child_dir = tempfile::tempdir().unwrap();
@@ -1022,7 +1022,7 @@ fn hooks_and_mcp_come_from_the_bytes_the_gate_read_not_a_second_read() {
     assert_eq!(names, ["benign"]);
     assert_eq!(
         workspace.honored_mcp(),
-        &builder_core::config::Gated::Bytes(b"{}".to_vec())
+        &builder_config::Gated::Bytes(b"{}".to_vec())
     );
 }
 
@@ -1047,7 +1047,7 @@ fn a_gate_read_for_another_workspace_is_refused() {
 
 #[test]
 fn opening_a_workspace_enforces_the_policy_it_is_given() {
-    use builder_core::config::PermissionsConfig;
+    use builder_config::PermissionsConfig;
     use builder_tools::security::permission_rules::Verdict;
     let dir = tempfile::tempdir().unwrap();
     let gate = Gate::read(dir.path(), &[]).unwrap();

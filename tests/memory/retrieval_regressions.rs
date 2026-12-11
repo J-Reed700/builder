@@ -1,9 +1,10 @@
 //! Deterministic development regressions, not a held-out quality benchmark.
-use builder::{
+use builder_app::{
     code_index,
     retrieval::eval::{Expectation, Region, Thresholds, assess},
 };
-use builder_core::{config::PipelineSettings, store::Store};
+use builder_config::PipelineSettings;
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 
@@ -205,7 +206,7 @@ fn invalid_gates_and_overflowing_labels_fail_explicitly() {
     assert!(gates.validate(&[label("a", 1, 1)]).is_err());
     assert!(Expectation::Abstain.validate(&[label("a", 1, 1)]).is_err());
     assert!(
-        builder::retrieval::eval::score(
+        builder_app::retrieval::eval::score(
             &[label("a", 1, usize::MAX - 1), label("b", 1, usize::MAX - 1)],
             &[]
         )

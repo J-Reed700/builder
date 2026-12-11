@@ -6,7 +6,7 @@ use crate::{
     security::sandbox::SandboxPolicy,
 };
 use anyhow::{Context, Result, bail, ensure};
-use builder_core::config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
+use builder_config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
@@ -63,7 +63,7 @@ pub struct Workspace {
     /// not a read, shell commands included. See [`Self::read_only`].
     read_only: bool,
     /// Builder's user configuration directory, as resolved by the caller (see
-    /// [`builder_core::config::location::directory`]). File tools refuse it
+    /// [`builder_config::location::directory`]). File tools refuse it
     /// and the sandbox hides it.
     config_dir: PathBuf,
 }
@@ -127,7 +127,7 @@ impl Workspace {
         let mut view = Self::build(
             root,
             &Gate::unread(root)?,
-            &builder_core::config::location::directory(None)?,
+            &builder_config::location::directory(None)?,
             WorkspacePolicy::none(),
         )?;
         view.read_only = true;
@@ -143,7 +143,7 @@ impl Workspace {
         Self::build(
             root,
             &Gate::unread(root)?,
-            &builder_core::config::location::directory(None)?,
+            &builder_config::location::directory(None)?,
             WorkspacePolicy::none(),
         )
     }
@@ -377,7 +377,7 @@ impl Workspace {
                 }
                 file.write_all(bytes)?;
                 file.sync_all()?;
-                Ok(builder_core::files::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
+                Ok(builder_config::files::atomic_file::replace_file(&tmp, &resolved)?.map(|error| {
                 format!(
                     "`{}` was restored but its directory could not be flushed to disk: {error}",
                     resolved.display()

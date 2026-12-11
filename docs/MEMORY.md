@@ -37,7 +37,7 @@ Other commands include `memory list`, `memory get KEY [--revision N]`, `memory t
 
 ### One set of operations, four front ends
 
-`builder memory`, the `/memory` command in a session, the memory manager and the remote `/api/memories` routes all call one operations layer (`src/memory/ops.rs`), so they follow the same rules.
+`builder memory`, the `/memory` command in a session, the memory manager and the remote `/api/memories` routes all call one operations layer (`crates/builder-app/src/memory/ops.rs`), so they follow the same rules.
 
 - `/memory` alone opens the chooser: the three settings, **Browse & manage memories** and **Consolidate project notes**. `/memory <words>` is parsed exactly like `builder memory <words>` (`/memory list --user`, `/memory forget KEY --user`, `/memory remember KEY some text`, `/memory search some words`). Commands that change settings or call a model (`enable`, `disable`, `refresh`, `index`, `task`) run only from the command line; in a session, change settings through the chooser.
 - **Scope is explicit.** A project note and an `@user` preference can share a key. `forget`, `pin`, `unpin`, `get` and `list` act on project notes unless `--user` is given, in the command line and in `/memory` alike, so a typo cannot delete a preference.

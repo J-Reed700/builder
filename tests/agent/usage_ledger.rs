@@ -1,12 +1,12 @@
 //! The session usage ledger: every model call is recorded under the model that
 //! answered.
-use builder::agent::{Agent, ApprovalMode};
-use builder_core::{
-    config::{Profile, SessionRuntimeConfig},
-    domain::protocol::{Message, Role, Usage},
-    store::Store,
-};
+use builder_app::agent::{Agent, ApprovalMode};
+use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Message, Role, Usage};
+use builder_core::domain::session::{JournalRepository, SessionRepository};
+use builder_core::domain::usage::UsageRepository;
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::Value;
 use std::{collections::VecDeque, sync::Mutex};

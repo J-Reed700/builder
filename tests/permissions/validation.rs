@@ -1,6 +1,6 @@
 //! `builder config validate` on the `[permissions]` table: an `ask_tools` entry
 //! that can never ask is reported, and one that can is not.
-use builder_core::config::Config;
+use builder_config::Config;
 use std::process::Command;
 
 fn validate(ask_tools: &[&str]) -> String {

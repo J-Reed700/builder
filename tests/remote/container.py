@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / 'target/debug/builder').resolve()
 
 

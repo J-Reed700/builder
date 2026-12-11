@@ -1,15 +1,19 @@
 //! Behavioral evaluation of proof freshness, isolated alternatives and journal recovery.
-use builder::{
+use builder_app::{
     agent::{Agent, ApprovalMode, SYSTEM},
     research,
 };
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall},
-    domain::research::{Artifact, Phase, Request, Selector},
-    store::Store,
+use builder_config::Profile;
+use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::research::ResearchRepository;
+use builder_core::domain::{
+    execution::ExecutionRepository,
+    protocol::{Function, Message, Role, ToolCall},
+    research::{Artifact, Phase, Request, Selector},
+    session::{JournalRepository, SessionRepository, TurnRepository},
 };
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 
@@ -650,7 +654,7 @@ async fn acceptance_requires_current_checks_and_independent_review_and_rejects_f
             .to_string()
             .contains("Completion remains unverified")
     );
-    assert!(builder::agent::pending(
+    assert!(builder_app::agent::pending(
         &f.store.messages(&f.session).unwrap()
     ));
     assert!(
@@ -965,7 +969,7 @@ async fn cancelled_language_server_cannot_leave_its_process_group_running() {
 
 #[tokio::test]
 async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
-    use builder_core::config::PipelineSettings;
+    use builder_config::PipelineSettings;
     let mut f = Fixture::new();
     f.run(
         "observe",
@@ -1045,7 +1049,7 @@ async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("0 corrective rounds"));
-    assert!(builder::agent::pending(
+    assert!(builder_app::agent::pending(
         &f.store.messages(&f.session).unwrap()
     ));
 }

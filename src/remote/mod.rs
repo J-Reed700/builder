@@ -14,15 +14,13 @@ mod schedules;
 mod session;
 
 use self::auth::{authenticate, headers, load_token};
-use crate::agent::{
+use anyhow::{Context, Result, ensure};
+use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
+use builder_app::agent::{
     ApprovalMode,
     permissions::{ApprovalChoice, PermissionPolicy},
 };
-use anyhow::{Context, Result, ensure};
-use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
-use builder_core::config::{
-    Admission, Config, PermissionsConfig, Profile, ProfileOverrides, SessionInputs, Stack,
-};
+use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
 use builder_remote_protocol::WEB_CLIENT;
 use serde::Serialize;
 use std::{
@@ -43,102 +41,33 @@ pub struct RemoteOptions {
     pub workspace: PathBuf,
     pub profile: Option<String>,
     /// Command-line `--model`, `--base-url`, `--set` and `--pipeline`
-    /// overrides; see [`RemoteOptions::effective_profile`] for where they apply.
-    pub overrides: ProfileOverrides,
+    /// overrides, with the profile and server they were typed for; see
+    /// [`RemoteOptions::flags_for`] for where they apply. The host pins what
+    /// they were typed for when it starts ([`RemoteControl::new`]); until then,
+    /// and for a host built without that, it is `profile`, else the config's
+    /// default.
+    pub flags: TypedFlags,
     pub approval: ApprovalMode,
     pub max_rounds: Option<usize>,
     pub origin: String,
-    /// The profile the host started on, which `overrides` were typed for. Set
-    /// once when the host starts ([`RemoteControl::new`]); until then, and for
-    /// a host built without one, it is `profile`, else the config's default.
-    pub started_on: Option<String>,
-}
-
-/// Whether `fixed`, the profile a host is started on with `--profile`, is
-/// another than `name`.
-fn fixes_another(fixed: Option<&str>, name: &str) -> bool {
-    fixed.is_some_and(|fixed| fixed != name)
 }
 
 impl RemoteOptions {
     /// Whether the host fixes the endpoint profile (`--profile`) to one other
-    /// than `name`.
+    /// than `name` ([`builder_app::session::targets`]).
     pub(crate) fn fixes_another_than(&self, name: &str) -> bool {
-        fixes_another(self.profile.as_deref(), name)
+        builder_app::session::targets::fixes_another(self.profile.as_deref(), name)
     }
 
-    /// [`Stack::admission`] for a chat on `stack`, under the profile the host
-    /// fixes: no role, fallback or escalation may move the chat to another
-    /// profile, as no request may select one. The chat's own profile stays
-    /// allowed, since it was admitted when the chat started.
-    pub(crate) fn admission(
-        &self,
-        stack: &Stack,
-        user: &Config,
-        inputs: Arc<Mutex<SessionInputs>>,
-    ) -> Admission {
-        let fixed = self.profile.clone();
-        let own = stack.name().to_owned();
-        let admission = stack.admission(user.clone(), inputs);
-        Admission::new(move |name, profile, same_endpoint| {
-            ensure!(
-                name == own || !fixes_another(fixed.as_deref(), name),
-                "The host fixes the endpoint profile"
-            );
-            admission.check(name, profile, same_endpoint)
-        })
-    }
-
-    /// Whether the host fixes the endpoint profile to one other than `name`
-    /// and `name` is not the chat's own: a call there would move the chat to
-    /// a profile no request may select ([`Self::admission`]).
-    fn pins_away_from(&self, stack: &Stack, name: &str) -> bool {
-        name != stack.name() && self.fixes_another_than(name)
-    }
-
-    /// [`Stack::utility_target`] under the profile the host fixes: a
-    /// `routing.small` that names another profile is not used, as the router
-    /// refuses a role that would move the chat there ([`Self::admission`]),
-    /// and the chat's own profile serves its utility calls.
-    pub(crate) fn utility_target(
-        &self,
-        stack: &Stack,
-        user: &Config,
-        running: &Profile,
-        inputs: &SessionInputs,
-    ) -> Result<Option<Profile>> {
-        let elsewhere = running
-            .routing
-            .small
-            .as_ref()
-            .and_then(|target| target.profile.as_deref())
-            .is_some_and(|name| self.pins_away_from(stack, name));
-        if elsewhere {
-            return Ok(None);
-        }
-        stack.utility_target(user, running, inputs)
-    }
-
-    /// [`Stack::extraction_target`] under the profile the host fixes, the way
-    /// [`Self::utility_target`] is: a `memory.extraction_profile` that names
-    /// another profile is not used, and extraction runs on the utility
-    /// profile, as it does when the setting is unset.
-    pub(crate) fn extraction_target(
-        &self,
-        stack: &Stack,
-        user: &Config,
-        inputs: &SessionInputs,
-    ) -> Result<Option<Profile>> {
-        let elsewhere = user
-            .memory
-            .extraction_profile
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|name| self.pins_away_from(stack, name));
-        if elsewhere {
-            return Ok(None);
-        }
-        stack.extraction_target(user, inputs)
+    /// The profile the saved chat `chat` runs on at this host: the one the
+    /// host fixes, else the chat's own. A chat saved on another profile has
+    /// none of its overrides there ([`saved_overrides`]), and moves to it when
+    /// the host next writes its record, as a resumed terminal session moves
+    /// to the profile `--profile` names.
+    ///
+    /// [`saved_overrides`]: builder_app::bootstrap::startup::saved_overrides
+    pub(crate) fn chat_profile<'a>(&'a self, chat: &'a builder_store::Session) -> &'a str {
+        self.profile.as_deref().unwrap_or(&chat.profile)
     }
 
     /// The command-line overrides that apply to a chat on the configured
@@ -149,18 +78,40 @@ impl RemoteOptions {
     /// else the default. A chat that selects another profile keeps that
     /// profile's own endpoint. Overrides about how this host drives any model
     /// (`stream`, `tools`, compaction, timeouts, retries, `pipeline.*`) apply
-    /// to every profile.
+    /// to every profile. They stop applying to that profile too while
+    /// `config.toml` points it at another server than the one the host started
+    /// on, and apply again once it points back: the rule a session's flags
+    /// follow ([`TypedFlags::applied_on`]).
     pub(crate) fn flags_for(&self, config: &Config, name: &str) -> Result<ProfileOverrides> {
-        let started_on = self
-            .started_on
-            .as_deref()
-            .or(self.profile.as_deref())
-            .unwrap_or(&config.default_profile);
-        let mut flags = self.overrides.clone();
-        if name != started_on {
-            let _ = flags.retain_portable()?;
+        let typed = self.typed_flags(config);
+        match Self::endpoint(config, name) {
+            Some(here) if !typed.on.is_empty() => Ok(typed.applied_on(&here, "")?.0),
+            _ => {
+                let mut flags = typed.flags;
+                flags.retain_portable()?;
+                Ok(flags)
+            }
         }
-        Ok(flags)
+    }
+
+    /// The command-line flags with the endpoint they were typed for: the one
+    /// the host pinned when it started, else that of `profile` or the config's
+    /// default. The router's admission and a chat's utility targets derive
+    /// with them as a terminal session does with its own.
+    pub(crate) fn typed_flags(&self, config: &Config) -> TypedFlags {
+        let mut typed = self.flags.clone();
+        if typed.on.is_empty() {
+            let started = self.profile.as_deref().unwrap_or(&config.default_profile);
+            typed.on = Self::endpoint(config, started).unwrap_or_default();
+        }
+        typed
+    }
+
+    fn endpoint(config: &Config, name: &str) -> Option<String> {
+        config
+            .profiles
+            .get(name)
+            .map(|profile| builder_config::endpoint_id(name, profile))
     }
 }
 
@@ -206,7 +157,7 @@ struct SnapshotUsage {
 struct Snapshot {
     phase: Phase,
     /// Transport completion is separate from evidence-backed task completion.
-    task_outcome: Option<crate::agent::completion::Outcome>,
+    task_outcome: Option<builder_app::agent::completion::Outcome>,
     /// Approval mode this run was started with.
     approval_mode: Option<&'static str>,
     /// The operation currently represented by this run. The browser combines
@@ -355,13 +306,15 @@ impl RemoteControl {
         );
         HeaderValue::from_str(&options.origin).context("Invalid origin")?;
         let config = Config::load(&options.config_home)?;
-        let gate =
-            builder_core::config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
-        let (stack, _) =
-            crate::agent::startup::open_stack(&config, &gate, options.profile.as_deref())?;
+        let gate = builder_config::Gate::read(&options.workspace, &config.trusted_workspaces)?;
+        let (stack, _) = builder_app::bootstrap::startup::open_stack(
+            &config,
+            &gate,
+            options.profile.as_deref(),
+        )?;
         // Pinned here: a later change of `default_profile` in config.toml must
         // not move the command-line overrides to another profile.
-        options.started_on = Some(stack.name().to_owned());
+        options.flags.on = stack.endpoint_id();
         let resolved = stack.resolve(
             ProfileOverrides::default(),
             &options.flags_for(&config, stack.name())?,
@@ -451,7 +404,7 @@ impl Drop for RemoteControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::config::{Profile, ReasoningHistory, Stack};
+    use builder_config::{Profile, ReasoningHistory, Stack};
 
     fn options(profile: Option<&str>, assignments: &[&str]) -> RemoteOptions {
         let mut overrides = ProfileOverrides::default();
@@ -468,11 +421,13 @@ mod tests {
             config_home: PathBuf::new(),
             workspace: PathBuf::new(),
             profile: profile.map(str::to_owned),
-            overrides,
+            flags: TypedFlags {
+                flags: overrides,
+                ..Default::default()
+            },
             approval: ApprovalMode::Ask,
             max_rounds: None,
             origin: "http://127.0.0.1:1".into(),
-            started_on: None,
         }
     }
 
@@ -529,59 +484,10 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_host_does_not_send_utility_calls_to_another_profile() {
-        let mut config = config();
-        config.profiles.get_mut("local").unwrap().routing.small =
-            Some(builder_core::config::RoleTarget::parse("cloud/").unwrap());
-        let utility = |host: &RemoteOptions| {
-            let stack = Stack::open(&config, &[], Some("local")).unwrap();
-            let running = effective(host, &config, "local");
-            let inputs = SessionInputs::read(&SessionInputs::fixed(
-                &ProfileOverrides::default(),
-                &host.flags_for(&config, "local").unwrap(),
-            ));
-            host.utility_target(&stack, &config, &running, &inputs)
-                .unwrap()
-                .map(|profile| profile.model)
-        };
-        assert_eq!(utility(&options(None, &[])).as_deref(), Some("cloud-model"));
-        assert_eq!(
-            utility(&options(Some("cloud"), &[])).as_deref(),
-            Some("cloud-model")
-        );
-        assert_eq!(utility(&options(Some("local"), &[])), None);
-    }
-
-    #[test]
-    fn a_pinned_host_does_not_send_memory_extraction_to_another_profile() {
-        let mut config = config();
-        config.memory.extraction_profile = Some("cloud".into());
-        let extraction = |host: &RemoteOptions| {
-            let stack = Stack::open(&config, &[], Some("local")).unwrap();
-            let inputs = SessionInputs::read(&SessionInputs::fixed(
-                &ProfileOverrides::default(),
-                &host.flags_for(&config, "local").unwrap(),
-            ));
-            host.extraction_target(&stack, &config, &inputs)
-                .unwrap()
-                .map(|profile| profile.model)
-        };
-        assert_eq!(
-            extraction(&options(None, &[])).as_deref(),
-            Some("cloud-model")
-        );
-        assert_eq!(
-            extraction(&options(Some("cloud"), &[])).as_deref(),
-            Some("cloud-model")
-        );
-        assert_eq!(extraction(&options(Some("local"), &[])), None);
-    }
-
-    #[test]
     fn an_unset_role_is_a_chat_setting_that_hides_the_one_in_config_toml() {
         let mut config = config();
         config.profiles.get_mut("local").unwrap().routing.planner =
-            Some(builder_core::config::RoleTarget::parse("cloud/").unwrap());
+            Some(builder_config::RoleTarget::parse("cloud/").unwrap());
         let host = options(None, &[]);
         let stack = Stack::open(&config, &[], Some("local")).unwrap();
         let planner = |overrides: &ProfileOverrides| {
@@ -612,7 +518,7 @@ mod tests {
         let mut config = config();
         let mut host = options(None, &["model=local-override"]);
         // Pinned once, as `RemoteControl::new` does.
-        host.started_on = Some("local".into());
+        host.flags.on = builder_config::endpoint_id("local", &config.profiles["local"]);
         assert_eq!(effective(&host, &config, "local").model, "local-override");
         // config.toml now names another default: the flags still belong to the
         // profile the host started on, and the new default is not given them.
@@ -620,8 +526,25 @@ mod tests {
         assert_eq!(effective(&host, &config, "local").model, "local-override");
         assert_eq!(effective(&host, &config, "cloud").model, "cloud-model");
         // Unpinned, they would have followed the default.
-        host.started_on = None;
+        host.flags.on.clear();
         assert_eq!(effective(&host, &config, "cloud").model, "local-override");
+    }
+
+    #[test]
+    fn a_profile_config_toml_moved_to_another_server_loses_the_endpoint_flags() {
+        let mut config = config();
+        let mut host = options(None, &["model=local-override", "stream=false"]);
+        host.flags.on = builder_config::endpoint_id("local", &config.profiles["local"]);
+        let typed_for = config.profiles["local"].base_url.clone();
+        // Another editor points `local` at another server: the model typed for
+        // the old one does not follow it there, how to drive models still does.
+        config.profiles.get_mut("local").unwrap().base_url = "http://127.0.0.1:11/v1".into();
+        let moved = effective(&host, &config, "local");
+        assert_eq!(moved.model, config.profiles["local"].model);
+        assert!(!moved.stream);
+        // Pointed back, the flags apply again.
+        config.profiles.get_mut("local").unwrap().base_url = typed_for;
+        assert_eq!(effective(&host, &config, "local").model, "local-override");
     }
 
     #[test]

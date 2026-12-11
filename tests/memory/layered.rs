@@ -1,12 +1,12 @@
 //! State/provenance tests, deliberately separate from model selection accuracy.
 use anyhow::Result;
-use builder::agent::{Agent, ApprovalMode, estimate_tokens};
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Message, Role},
-    store::Store,
-};
+use builder_app::agent::{Agent, ApprovalMode, estimate_tokens};
+use builder_config::Profile;
+use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::research::ResearchRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository, TurnRepository};
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -212,7 +212,7 @@ async fn invalid_extraction_does_not_install_partial_memory_or_summary() -> Resu
 #[tokio::test]
 #[ignore = "real endpoint; requires BUILDER_LIVE_CONFIG_HOME"]
 async fn live_repeated_memory_correction_retrieval_and_abstention() -> Result<()> {
-    use builder_core::config::Config;
+    use builder_config::Config;
     use builder_provider::Endpoint;
     use std::path::Path;
     let config = Config::load(Path::new(&std::env::var("BUILDER_LIVE_CONFIG_HOME")?))?;
@@ -407,7 +407,7 @@ async fn a_marker_in_the_verbatim_checkpoint_tail_is_not_internal_memory() -> Re
 #[tokio::test]
 #[ignore = "real endpoint; requires BUILDER_LIVE_CONFIG_HOME"]
 async fn live_history_tools_accept_parameterized_operations() -> Result<()> {
-    use builder_core::config::Config;
+    use builder_config::Config;
     use builder_provider::Endpoint;
     use std::path::Path;
     let config = Config::load(Path::new(&std::env::var("BUILDER_LIVE_CONFIG_HOME")?))?;

@@ -6,7 +6,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_core::config::{CompletionOptions, Config, Profile};
+use builder_config::{CompletionOptions, Config, Profile, SessionProfileRepository};
+use builder_core::domain::session::SessionRepository;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::time::Duration;
@@ -700,7 +701,7 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
         Some(0.85),
     );
     let mut config = Config::load(home.path()).unwrap();
-    config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+    config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
         workspace.path().canonicalize().unwrap(),
     )];
     config.save(home.path()).unwrap();
@@ -814,7 +815,7 @@ async fn retries_cold_swap_429_and_503_before_succeeding() {
 
 /// Save `assignments` as the session's own overrides, as `/set` does.
 fn save_session_overrides(home: &std::path::Path, session: &str, assignments: &[&str]) {
-    let mut overrides = builder_core::config::ProfileOverrides::default();
+    let mut overrides = builder_config::ProfileOverrides::default();
     overrides
         .apply_assignments(
             &assignments
@@ -823,7 +824,7 @@ fn save_session_overrides(home: &std::path::Path, session: &str, assignments: &[
                 .collect::<Vec<String>>(),
         )
         .unwrap();
-    let mut store = builder_core::store::Store::open(home).unwrap();
+    let mut store = builder_store::Store::open(home).unwrap();
     let profile = store
         .sessions()
         .unwrap()
@@ -870,11 +871,11 @@ async fn session_overrides_persist_and_flags_do_not() {
         "stderr:\n{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let store = builder_core::store::Store::open(home.path()).unwrap();
+    let store = builder_store::Store::open(home.path()).unwrap();
     let session_id = store.sessions().unwrap()[0].id.clone();
     assert!(
         store
-            .session_overrides(&session_id, &builder_core::config::Profile::default())
+            .session_overrides(&session_id, &builder_config::Profile::default())
             .unwrap()
             .0
             .is_empty(),
@@ -942,13 +943,13 @@ async fn session_overrides_persist_and_flags_do_not() {
         assert_eq!(req["temperature"], temperature, "turn {idx}: {req}");
     }
     drop(guard);
-    let (saved, _) = builder_core::store::Store::open(home.path())
+    let (saved, _) = builder_store::Store::open(home.path())
         .unwrap()
-        .session_overrides(&session_id, &builder_core::config::Profile::default())
+        .session_overrides(&session_id, &builder_config::Profile::default())
         .unwrap();
     assert_eq!(
         saved.get("temperature"),
-        Some(builder_core::config::OverrideAction::Set("0.25".into())),
+        Some(builder_config::OverrideAction::Set("0.25".into())),
         "the flag on the third turn was not saved"
     );
 }
@@ -969,7 +970,7 @@ async fn resume_drops_a_saved_override_that_no_longer_validates_and_keeps_the_re
     );
     let first = run_cli(home.path(), workspace.path(), &["run", "first turn"]).await;
     assert!(first.status.success());
-    let store = builder_core::store::Store::open(home.path()).unwrap();
+    let store = builder_store::Store::open(home.path()).unwrap();
     let session_id = store.sessions().unwrap()[0].id.clone();
     drop(store);
     save_session_overrides(home.path(), &session_id, &["temperature=0.25"]);

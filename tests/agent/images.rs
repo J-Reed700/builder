@@ -2,9 +2,12 @@
 //! with an HTTP error body, the agent retries once with text markers, and a
 //! lost or oversized picture never fails the request.
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
-use builder::agent::{Agent, AgentEvent, ApprovalMode};
-use builder_core::{config::Profile, domain::image::ImageRef, store::Store};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode};
+use builder_config::Profile;
+use builder_core::domain::image::ImageRef;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::Endpoint;
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -100,7 +103,7 @@ impl Session {
         self.agent
             .submit_with_images(&mut self.store, text, images)?;
         let (notices, sizes) = (&mut self.notices, &mut self.sizes);
-        let mut approve = |_: &builder::agent::Approval<'_>| true;
+        let mut approve = |_: &builder_app::agent::Approval<'_>| true;
         self.agent
             .run(
                 &mut self.store,

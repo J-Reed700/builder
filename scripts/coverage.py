@@ -59,7 +59,7 @@ def main():
         report = json.loads((output / "coverage.json").read_text())
         required = ["src/commands/remote.rs"]
         if os.name != "nt":
-            required.append("src/input/screen.rs")
+            required.append("src/terminal/input/screen.rs")
         for suffix in required:
             matches = [file for data in report["data"] for file in data["files"] if Path(file["filename"]).as_posix().endswith(suffix)]
             if not matches or not all(file["summary"]["lines"]["covered"] > 0 for file in matches):
