@@ -184,6 +184,9 @@ fn repository() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q", "-b", "main"]);
+    // The review's own `git worktree add` reads the repository's settings:
+    // keep Windows from checking files out with CRLF endings.
+    git(root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("lib.rs"), "pub fn old() {}\n").unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-q", "-m", "base"]);
@@ -262,7 +265,10 @@ fn a_pull_request_is_measured_from_its_base_as_origin_has_it_now() {
         &["push", "-q", "origin", "main", "feature:refs/pull/7/head"],
     );
     let reviewer = tempfile::tempdir().unwrap();
-    git(reviewer.path(), &["clone", "-q", url, "."]);
+    git(
+        reviewer.path(),
+        &["clone", "-q", "-c", "core.autocrlf=false", url, "."],
+    );
     // After the reviewer's last fetch, main moves on and the pull request
     // merges it in: the reviewer's origin/main is now stale.
     std::fs::write(author.join("other.rs"), "pub fn merged() {}\n").unwrap();
