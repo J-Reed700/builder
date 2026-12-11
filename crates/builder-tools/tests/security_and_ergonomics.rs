@@ -1,9 +1,13 @@
 //! End-to-end integration tests for Wave 1–3 security hardening, frontier
 //! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
 
-use builder_config::{Gate, TrustedWorkspace};
+use builder_config::Gate;
+#[cfg(unix)]
+use builder_config::TrustedWorkspace;
+#[cfg(unix)]
+use builder_tools::security::env;
 use builder_tools::{
-    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions, security::env,
+    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions,
     security::redact,
 };
 

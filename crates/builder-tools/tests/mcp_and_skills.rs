@@ -1,7 +1,8 @@
+#[cfg(unix)]
+use builder_tools::{Action, Workspace, extensions::mcp::McpClient};
 use builder_tools::{
-    Action, Workspace,
     extensions::mcp::{
-        McpClient, McpConfig, McpManager, McpServerConfig, McpToolSpec, is_mcp_tool_name,
+        McpConfig, McpManager, McpServerConfig, McpToolSpec, is_mcp_tool_name,
         parse_namespaced_tool,
     },
     extensions::skills::{MAX_SKILL_FILE_BYTES, SkillRegistry, SkillScope},
@@ -856,6 +857,7 @@ fn skill_discovery_precedence_catalog_and_on_demand_loading() {
 #[test]
 fn skill_discovery_rejects_oversized_and_symlink_escapes() {
     let ws = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
     let outside = tempfile::tempdir().unwrap();
 
     // Valid skill.
