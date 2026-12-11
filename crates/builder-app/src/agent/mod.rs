@@ -19,6 +19,7 @@ pub mod request_notes;
 pub mod routing;
 mod run;
 pub mod subagent;
+pub mod subagent_manager;
 pub mod undo;
 pub mod worktree;
 
@@ -35,6 +36,7 @@ use builder_core::domain::{
     session::{
         FileCheckpointRepository, JournalRepository, Reopen, SessionRepository, TurnRepository,
     },
+    subagent::SubagentRepository,
     usage::UsageRepository,
 };
 use builder_provider::{Endpoint, Provider};
@@ -48,6 +50,12 @@ pub use routing::{
     MacroPhase, MacroPhaseRouter, RoleResolved, RoleRow, RoleTable, RoundSignal, RouteProposal,
     RouteTransition, TransitionReason, changes_trust_boundary, switch_kind,
 };
+use std::sync::Arc;
+pub use subagent_manager::{
+    FAILED_PANEL_RETENTION, SubagentApprovalRequest, SubagentCompletion, SubagentManager,
+    SubagentSnapshot, format_activity as format_subagent_activity,
+    format_completion_prompt as format_subagent_completion_prompt,
+};
 
 /// Every repository an agent run reaches: its session records, journal, model
 /// attempts and tool runs, turns and file checkpoints, a second handle for a
@@ -56,6 +64,7 @@ pub use routing::{
 /// Implemented by any type that implements them all.
 pub trait Repositories:
     SessionRepository
+    + SubagentRepository
     + JournalRepository
     + ExecutionRepository
     + TurnRepository
@@ -66,11 +75,14 @@ pub trait Repositories:
     + MemoryRepository
     + ResearchRepository
     + CodeIndexRepository
+    + Send
+    + 'static
 {
 }
 
 impl<T> Repositories for T where
     T: SessionRepository
+        + SubagentRepository
         + JournalRepository
         + ExecutionRepository
         + TurnRepository
@@ -81,6 +93,8 @@ impl<T> Repositories for T where
         + MemoryRepository
         + ResearchRepository
         + CodeIndexRepository
+        + Send
+        + 'static
 {
 }
 
@@ -119,6 +133,11 @@ pub struct RunOptions<'a> {
     /// does, so the flag that pins the phase and the one that refuses tools
     /// cannot disagree. A run without a router has no plan mode.
     pub router: Option<&'a mut MacroPhaseRouter>,
+    /// Optional background/foreground subagent manager. When supplied by an
+    /// interactive or remote frontend, subagents run on independent tasks,
+    /// report live context/token metrics, route approvals to the user, and
+    /// coordinate `llama-gate` model switches.
+    pub subagents: Option<Arc<SubagentManager>>,
 }
 
 /// Explicit settings remain a cap; automatic mode uses advertised capacity.
@@ -377,8 +396,39 @@ impl<P: Provider> Agent<P> {
     /// cost a model load for nothing. The provider's own switcher decides
     /// whether a host swap is needed at all.
     pub async fn apply_transition(&mut self, transition: &RouteTransition) -> Result<()> {
+        self.apply_transition_gated(transition, None, &mut |_| {})
+            .await
+    }
+
+    /// Carry out a router transition while waiting for any running subagents on
+    /// the same endpoint to finish before requesting a `llama-gate` model swap,
+    /// so in-flight subagents are never evicted mid-request.
+    pub async fn apply_transition_gated(
+        &mut self,
+        transition: &RouteTransition,
+        subagents: Option<&SubagentManager>,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<()> {
         let profile = transition.resulting_profile(&self.profile);
         profile.validate()?;
+        let _switch_guard = if transition.same_endpoint {
+            if let Some(manager) = subagents {
+                let endpoint_key = self.profile.endpoint_key();
+                let active = manager.active_on_endpoint(&endpoint_key);
+                if active > 0 {
+                    emit(AgentEvent::SubagentNotice(format!(
+                        "Waiting for {active} running subagent{} before switching model to {}…",
+                        if active == 1 { "" } else { "s" },
+                        transition.to_model
+                    )));
+                }
+                Some(manager.acquire_endpoint_switch_guard(&endpoint_key).await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if transition.same_endpoint {
             let _ = self.provider.switch_model(&transition.to_model).await?;
         }

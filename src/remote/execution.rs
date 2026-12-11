@@ -53,6 +53,8 @@ pub(super) fn router() -> Router<Arc<Shared>> {
 }
 
 async fn status(State(shared): State<Arc<Shared>>) -> Response {
+    super::subagents::drain_approvals(&shared);
+    super::subagents::dispatch_completions(&shared);
     let registry = shared.registry.lock().unwrap();
     let states: Vec<Value> = registry
         .order
@@ -64,6 +66,24 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         .last()
         .cloned()
         .unwrap_or_else(|| json!(Snapshot::default()));
+    let subagents = shared.subagents.panel_snapshots(None);
+    let subagent_version = shared.subagents.version();
+    let subagent_approvals: Vec<Value> = {
+        let map = shared.subagent_approvals.lock().unwrap();
+        map.values()
+            .map(|p| {
+                serde_json::to_value(super::subagents::SubagentApprovalView {
+                    id: &p.id,
+                    session_id: &p.parent_id,
+                    subagent_description: &p.subagent_description,
+                    tool: &p.tool,
+                    description: &p.description,
+                    ask_reason: p.ask_reason.as_deref(),
+                })
+                .unwrap()
+            })
+            .collect()
+    };
     Json(json!({
         "workspace": shared.options.workspace,
         "root": shared.options.workspace,
@@ -72,9 +92,35 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
         "approval_locked": shared.options.approval == ApprovalMode::ReadOnly,
         "state": latest,
         "states": states,
+        "subagents": subagents,
+        "subagent_version": subagent_version,
+        "subagent_approvals": subagent_approvals,
         "max_concurrent_runs": MAX_RUNS
     }))
     .into_response()
+}
+
+pub(super) async fn trigger_background_followup(
+    shared: Arc<Shared>,
+    session_id: String,
+    prompt: String,
+) -> Response {
+    start(
+        State(shared),
+        Json(RunRequest {
+            request_id: Uuid::new_v4().to_string(),
+            session: Some(session_id),
+            operation: RunAction::Message { prompt },
+            profile: None,
+            workspace: None,
+            approval: None,
+            attachments: Vec::new(),
+            model: None,
+            overrides: None,
+            plan_mode: false,
+        }),
+    )
+    .await
 }
 fn approval_name(mode: ApprovalMode) -> &'static str {
     match mode {
@@ -751,7 +797,17 @@ async fn drive_run(
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
             else {
                 let router = (request.plan_mode || router.is_active()).then_some(&mut router);
-                agent.run_with_options(&mut store, &mut emit, &mut approve, RunOptions { router }).await
+                agent
+                    .run_with_options(
+                        &mut store,
+                        &mut emit,
+                        &mut approve,
+                        RunOptions {
+                            router,
+                            subagents: Some(Arc::clone(&shared.subagents)),
+                        },
+                    )
+                    .await
             }
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
@@ -974,6 +1030,7 @@ fn event_update(run: &Run, event: AgentEvent) {
                     crate::presentation::subagent_activity(&activity)
                 ),
                 AgentEvent::SubagentProgress { .. } => return,
+                AgentEvent::SubagentNotice(message) => message,
                 AgentEvent::TodosUpdated(list) => {
                     state.todos = Some(list);
                     return;
@@ -1121,6 +1178,11 @@ async fn approval(
     State(shared): State<Arc<Shared>>,
     Json(request): Json<ApprovalReply>,
 ) -> Response {
+    if let Some(response) =
+        super::subagents::try_answer_approval(&shared, &request.approval_id, request.allow)
+    {
+        return response;
+    }
     let Some(run) = find_run(&shared, &request.run_id) else {
         return problem(StatusCode::CONFLICT, "This run is no longer current");
     };

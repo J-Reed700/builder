@@ -1,12 +1,12 @@
 use super::{
     TerminalSession,
     maintenance::{MemoryTask, reap_memory_task, start_memory_task, stop_memory_task},
-    permissions::{PermissionPolicy, TerminalPolicy},
+    permissions::{PermissionPolicy, TerminalPolicy, prompt_subagent_approval},
 };
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, pending},
+    agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, SubagentManager, pending},
     session,
 };
 use builder_config::PermissionsConfig;
@@ -15,6 +15,7 @@ use builder_core::domain::session::JournalRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::Action;
+use std::sync::Arc;
 
 pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
@@ -22,11 +23,20 @@ pub(super) async fn drive_foreground(
     interactive: bool,
     state: &mut session::Session,
     memory_task: &mut Option<MemoryTask>,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     stop_memory_task(memory_task).await;
     let switches_before = state.router.profile_switches();
     let (router, permissions) = (&mut state.router, &mut state.permissions);
-    let result = drive_with_options(agent, store, interactive, permissions, Some(router)).await;
+    let result = drive_with_options(
+        agent,
+        store,
+        interactive,
+        permissions,
+        Some(router),
+        subagents,
+    )
+    .await;
     state.sync_after_run(agent, store, switches_before).await;
     state.tell();
     reap_memory_task(memory_task);
@@ -49,7 +59,7 @@ pub(crate) async fn drive(
     router: Option<&mut MacroPhaseRouter>,
 ) -> Result<()> {
     let mut permissions = PermissionPolicy::from_config(permissions_config);
-    drive_with_options(agent, store, interactive, &mut permissions, router).await
+    drive_with_options(agent, store, interactive, &mut permissions, router, None).await
 }
 
 async fn drive_with_options(
@@ -58,6 +68,7 @@ async fn drive_with_options(
     interactive: bool,
     permissions: &mut PermissionPolicy,
     router: Option<&mut MacroPhaseRouter>,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     let renderer = std::cell::RefCell::new(ui::Renderer::new(interactive));
     // The approval callback and the event callback both need the policy; they
@@ -85,14 +96,30 @@ async fn drive_with_options(
                 |permissions, action| permissions.authorize_interactive(approval_mode, action),
             )
         };
-        let task = agent.run_with_options(store, &mut emit, &mut approve, RunOptions { router });
+        let subagents_for_poll = subagents.clone();
+        let parent_session = agent.session.clone();
+        let task = agent.run_with_options(
+            store,
+            &mut emit,
+            &mut approve,
+            RunOptions { router, subagents },
+        );
         tokio::pin!(task);
         let mut frames = tokio::time::interval(std::time::Duration::from_millis(16));
         frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 result = &mut task => break result,
-                _ = frames.tick(), if interactive => renderer.borrow_mut().flush(),
+                _ = frames.tick(), if interactive => {
+                    renderer.borrow_mut().flush();
+                    if let Some(manager) = &subagents_for_poll
+                        && let Some(req) = manager.take_approval(Some(&parent_session))
+                    {
+                        renderer.borrow_mut().finish();
+                        let allowed = prompt_subagent_approval(&req);
+                        let _ = req.reply.send(allowed);
+                    }
+                }
                 signal = tokio::signal::ctrl_c() => {
                     signal?;
                     interrupted = true;

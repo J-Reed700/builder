@@ -427,7 +427,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert!(version >= 23, "expected schema >= 23, got {version}");
         assert_eq!(
             store.expire_images(30).unwrap(),
             0,

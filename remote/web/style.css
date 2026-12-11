@@ -616,3 +616,58 @@ dialog.wide { width: min(740px, 94%); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+#subagents-panel {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 6px 10px;
+}
+#subagents-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.subagent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.subagent-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.subagent-desc {
+  font-weight: 600;
+}
+.subagent-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+.subagent-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.subagent-row.status-failed .subagent-desc,
+.subagent-row.status-stopped .subagent-desc {
+  color: var(--danger);
+}
+#subagent-messages {
+  max-height: 55vh;
+  overflow-y: auto;
+  padding: 8px 0;
+}
+#subagent-message-form {
+  margin-top: 8px;
+  gap: 8px;
+}
+#subagent-message-input {
+  flex: 1;
+}

@@ -1,10 +1,11 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode, Repositories,
+    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
     },
     subagent::WorktreeSubagentRequest,
+    subagent_manager::SpawnSubagentRequest,
     subagent_slots, usage,
 };
 use anyhow::{Result, bail, ensure};
@@ -12,12 +13,14 @@ use builder_core::{
     domain::execution::{ExecutionRepository, ToolOutcome, ToolRunState},
     domain::protocol::{Role, ToolCall},
     domain::session::{FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput},
+    domain::subagent::{SubagentIsolation, SubagentMode},
 };
 use builder_provider::Provider;
 use builder_tools::{
     Action, FileMutationRecord, Risk, Workspace,
     security::permission_rules::{UserApproval, Verdict},
 };
+use std::sync::Arc;
 
 impl<P: Provider> Agent<P> {
     pub(super) async fn recover_tools(
@@ -27,6 +30,7 @@ impl<P: Provider> Agent<P> {
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
         plan_mode: bool,
         no_progress_since: usize,
+        subagents: Option<&Arc<SubagentManager>>,
     ) -> Result<()> {
         // An interrupted side-effect-free call (an inspection or a subagent)
         // changed nothing, so it closes as a retryable failure, never as an
@@ -162,11 +166,12 @@ impl<P: Provider> Agent<P> {
                 .first()
                 .is_some_and(|entry| self.side_effect_free(&entry.action))
             {
-                self.execute_side_effect_free(store, &admitted, emit).await
+                self.execute_side_effect_free(store, &admitted, emit, subagents)
+                    .await
             } else {
                 let mut results = Vec::with_capacity(admitted.len());
                 for entry in &admitted {
-                    results.push(self.execute(store, entry, emit, approve).await);
+                    results.push(self.execute(store, entry, emit, approve, subagents).await);
                 }
                 results
             };
@@ -477,11 +482,113 @@ impl<P: Provider> Agent<P> {
 
     /// Run claimed side-effect-free calls together. Inspections use blocking
     /// threads; subagents share the model through a bounded number of slots.
+    /// Spawn a subagent through `SubagentManager` (either immediately in the
+    /// background, or in the foreground with Ctrl+B detach support). Returns
+    /// `Ok(None)` when the provider does not support background cloning (e.g.
+    /// unit-test doubles), allowing the caller to fall back to in-turn execution.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_managed_subagent(
+        &self,
+        store: &impl Repositories,
+        manager: &Arc<SubagentManager>,
+        call: &ToolCall,
+        description: &str,
+        prompt: &str,
+        isolation: SubagentIsolation,
+        apply_patch: bool,
+        model: Option<&str>,
+        background: Option<bool>,
+        capacity: Option<usize>,
+    ) -> Result<Option<(String, ToolOutcome)>> {
+        let child_profile = match model.map(str::trim) {
+            Some(m) if !m.is_empty() && m != self.profile.model => {
+                self.profile.effective_for_model(m)
+            }
+            _ => self.profile.clone(),
+        };
+        let Some(provider) = self.provider.background_provider(&child_profile)? else {
+            return Ok(None);
+        };
+        let mode = if background.unwrap_or_else(|| manager.background_by_default()) {
+            SubagentMode::Background
+        } else {
+            SubagentMode::Foreground
+        };
+        let child_store = store.reopen()?;
+        let (session_id, fg_rx, mut detach_rx) = manager.spawn_subagent(
+            child_store,
+            SpawnSubagentRequest {
+                parent_session: self.session.clone(),
+                call_id: call.id.clone(),
+                description: description.to_owned(),
+                prompt: prompt.to_owned(),
+                isolation,
+                apply_patch,
+                mode,
+                profile: self.profile.clone(),
+                requested_model: model.map(str::to_owned),
+                workspace: self.workspace.clone(),
+                provider,
+                parallel_capacity: capacity,
+            },
+        )?;
+        let short_id = &session_id[..8.min(session_id.len())];
+        if mode == SubagentMode::Background {
+            return Ok(Some((
+                format!(
+                    "Subagent started in background · {} · session {short_id}. Its report will be delivered automatically when it finishes. You can continue working.",
+                    description.trim()
+                ),
+                ToolOutcome::Succeeded,
+            )));
+        }
+        let Some(fg_rx) = fg_rx else {
+            return Ok(Some((
+                format!(
+                    "Subagent started in background · {} · session {short_id}.",
+                    description.trim()
+                ),
+                ToolOutcome::Succeeded,
+            )));
+        };
+        let detached = async {
+            if *detach_rx.borrow() {
+                return;
+            }
+            while detach_rx.changed().await.is_ok() {
+                if *detach_rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            res = fg_rx => match res {
+                Ok(done) => Ok(Some((done.output, done.outcome))),
+                Err(_) => Ok(Some((
+                    format!(
+                        "Subagent moved to background · {} · session {short_id}. Its report will be delivered automatically when it finishes.",
+                        description.trim()
+                    ),
+                    ToolOutcome::Succeeded,
+                ))),
+            },
+            _ = detached => Ok(Some((
+                format!(
+                    "Subagent moved to background · {} · session {short_id}. Its report will be delivered automatically when it finishes.",
+                    description.trim()
+                ),
+                ToolOutcome::Succeeded,
+            ))),
+        }
+    }
+
     async fn execute_side_effect_free(
         &self,
         store: &impl Repositories,
         admitted: &[Admitted<'_>],
         emit: &mut dyn FnMut(AgentEvent),
+        subagents: Option<&Arc<SubagentManager>>,
     ) -> Vec<(String, ToolOutcome)> {
         let emit = std::cell::RefCell::new(emit);
         let capacity = if admitted
@@ -496,6 +603,35 @@ impl<P: Provider> Agent<P> {
         let runs = admitted.iter().map(|entry| async {
             if let Some(reason) = &entry.refusal {
                 return (reason.clone(), ToolOutcome::Failed);
+            }
+            if let Ok(Action::Subagent {
+                description,
+                prompt,
+                model,
+                background,
+                ..
+            }) = &entry.action
+                && let Some(manager) = subagents
+            {
+                match self
+                    .dispatch_managed_subagent(
+                        store,
+                        manager,
+                        entry.call,
+                        description,
+                        prompt,
+                        SubagentIsolation::ReadOnly,
+                        false,
+                        model.as_deref(),
+                        *background,
+                        capacity,
+                    )
+                    .await
+                {
+                    Ok(Some(res)) => return res,
+                    Ok(None) => {}
+                    Err(error) => return (format!("ERROR: {error:#}"), ToolOutcome::Failed),
+                }
             }
             let result = match &entry.action {
                 Ok(Action::Subagent {
@@ -520,8 +656,8 @@ impl<P: Provider> Agent<P> {
                 Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
                 Ok(action) => {
                     let workspace = self.workspace.clone();
-                    let action = action.clone();
-                    tokio::task::spawn_blocking(move || workspace.inspect(&action))
+                    let cloned = action.clone();
+                    tokio::task::spawn_blocking(move || workspace.inspect(&cloned))
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|result| result)
@@ -544,6 +680,7 @@ impl<P: Provider> Agent<P> {
         entry: &Admitted<'_>,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
+        subagents: Option<&Arc<SubagentManager>>,
     ) -> (String, ToolOutcome) {
         if let Some(reason) = &entry.refusal {
             return (reason.clone(), ToolOutcome::Failed);
@@ -654,6 +791,7 @@ impl<P: Provider> Agent<P> {
                 isolation,
                 apply_patch,
                 model,
+                background,
             } => {
                 if !self.profile.pipeline.subagents {
                     Err(anyhow::anyhow!(
@@ -670,26 +808,53 @@ impl<P: Provider> Agent<P> {
                     {
                         self.workspace.set_protected_backups(referenced);
                     }
-                    let emit_cell = std::cell::RefCell::new(emit);
-                    match self
-                        .delegate_worktree(
+                    let managed = if let Some(manager) = subagents {
+                        let capacity = self.provider.parallel_capacity().await;
+                        self.dispatch_managed_subagent(
                             store,
+                            manager,
                             entry.call,
-                            WorktreeSubagentRequest {
-                                description,
-                                prompt,
-                                apply_patch: *apply_patch,
-                                model: model.as_deref(),
-                            },
-                            &emit_cell,
+                            description,
+                            prompt,
+                            SubagentIsolation::Worktree,
+                            *apply_patch,
+                            model.as_deref(),
+                            *background,
+                            capacity,
                         )
                         .await
-                    {
-                        Ok(outcome) => {
-                            worktree_outcome = outcome.outcome;
-                            Ok(outcome.report)
+                    } else {
+                        Ok(None)
+                    };
+                    match managed {
+                        Ok(Some((report, outcome))) => {
+                            worktree_outcome = outcome;
+                            Ok(report)
                         }
                         Err(error) => Err(error),
+                        Ok(None) => {
+                            let emit_cell = std::cell::RefCell::new(emit);
+                            match self
+                                .delegate_worktree(
+                                    store,
+                                    entry.call,
+                                    WorktreeSubagentRequest {
+                                        description,
+                                        prompt,
+                                        apply_patch: *apply_patch,
+                                        model: model.as_deref(),
+                                    },
+                                    &emit_cell,
+                                )
+                                .await
+                            {
+                                Ok(outcome) => {
+                                    worktree_outcome = outcome.outcome;
+                                    Ok(outcome.report)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
                     }
                 }
             }

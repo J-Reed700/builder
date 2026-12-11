@@ -52,11 +52,15 @@ export function controls() {
 }
 // The card says what each choice grants, in the host's own words, as visible text.
 function renderApproval(approval) {
-  $('approval').hidden = !approval;
-  if (!approval) return;
-  $('action').textContent = approval.description;
-  $('allow-grant').hidden = !approval.grant;
-  if (approval.grant) $('allow-grant').textContent = `Allow ${approval.grant.label} for this chat`;
+  const activeApproval = approval || app.subagentApprovals.find(a => a.session_id === app.selected);
+  $('approval').hidden = !activeApproval;
+  if (!activeApproval) return;
+  const source = $('approval-source');
+  source.hidden = !activeApproval.subagent_description;
+  source.textContent = activeApproval.subagent_description ? `Subagent: ${activeApproval.subagent_description}` : '';
+  $('action').textContent = activeApproval.description;
+  $('allow-grant').hidden = !activeApproval.grant;
+  if (activeApproval.grant) $('allow-grant').textContent = `Allow ${activeApproval.grant.label} for this chat`;
 }
 let todoKey = '';
 function todoBoard(s) {

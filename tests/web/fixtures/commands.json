@@ -79,6 +79,11 @@
       "name": "/attach",
       "summary": "Attach a file from this workspace",
       "usage": "/attach PATH"
+    },
+    {
+      "name": "/tasks",
+      "summary": "List running and finished subagents and inspect their transcripts",
+      "usage": "/tasks"
     }
   ]
 }
