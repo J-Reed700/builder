@@ -358,3 +358,12 @@ fn no_program_is_in_two_of_the_kind_tables() {
     assert!(runs_other_commands("uv") && runs_other_commands("tmux"));
     assert!(!runs_other_commands("git"));
 }
+
+/// Elsewhere a Git for Windows command's name is free for an alias, which a
+/// rule for the command it runs could not see through.
+#[test]
+fn a_git_for_windows_command_is_a_known_subcommand_only_on_windows() {
+    for name in GIT_FOR_WINDOWS_SUBCOMMANDS {
+        assert_eq!(is_git_subcommand(name), cfg!(windows), "{name}");
+    }
+}
