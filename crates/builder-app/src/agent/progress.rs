@@ -253,6 +253,7 @@ impl FocusStage {
                     | Action::ShellLogs { .. }
                     | Action::ShellStop { .. }
                     | Action::TodoWrite { .. }
+                    | Action::ReviewReport { .. }
                     | Action::Research {
                         request: Request::Plan { .. }
                             | Request::Verify { .. }

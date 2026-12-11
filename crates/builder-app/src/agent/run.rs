@@ -98,6 +98,8 @@ struct LoopState {
     round: Option<(usize, Counters)>,
     verification_recoveries: usize,
     conclusion_rejections: usize,
+    /// Final answers a `/review` sent back for having no accepted report.
+    review_answers_rejected: usize,
 }
 
 /// What a run derives from the agent's profile and keeps for its rounds.
@@ -126,6 +128,9 @@ impl RunSetup {
             None
         };
         let mut definitions = build_static_tool_definitions(&agent.profile, agent.memory.is_some());
+        if agent.profile.tools && agent.review.is_some() {
+            definitions.push(builder_tools::review_definition());
+        }
         if agent.profile.tools && include_phase_handoff {
             definitions.push(builder_tools::phase_handoff_definition());
         }
@@ -231,7 +236,7 @@ impl<P: Provider> Agent<P> {
             Some(router) => {
                 let mode = Mode {
                     plan: router.plan_mode(),
-                    review: router.reviewing(),
+                    review: router.reviewing() || self.review.is_some(),
                 };
                 (
                     Access::Routed {
@@ -241,7 +246,13 @@ impl<P: Provider> Agent<P> {
                     mode,
                 )
             }
-            None => (Access::Fixed(self), Mode::default()),
+            None => (
+                Access::Fixed(self),
+                Mode {
+                    review: self.review.is_some(),
+                    ..Mode::default()
+                },
+            ),
         };
         run_loop(
             access,
@@ -272,7 +283,10 @@ impl<P: Provider> Agent<P> {
             approve,
             budget_end,
             allowance,
-            Mode::default(),
+            Mode {
+                review: self.review.is_some(),
+                ..Mode::default()
+            },
             None,
             None,
         )
@@ -554,6 +568,39 @@ async fn run_loop<P: Provider>(
         }
 
         let remaining = access.agent().max_rounds.map(|cap| cap - round);
+        // A review that still owes its report ends with that report, also
+        // when the run is out of exploration: such a round keeps the tools
+        // offered (definitions never change within a setup) and asks for
+        // review_report instead of withholding them for a prose answer the
+        // review gate would only send back.
+        let owes_report = access.agent().review.is_some()
+            && !crate::review::report::standing(&history, &outcomes).1;
+        let report_now = round_plan.force_conclusion && owes_report;
+        if report_now {
+            round_plan.guidance = Some(Message::text(
+                Role::System,
+                "Runtime progress check: the review is out of exploration. Do not read or search further. Call review_report now with the evidence you have: settle every item you could not check as not_checked with a note saying why, and report only findings the calls you made show.",
+            ));
+            round_plan.continuation = None;
+            // Not a tool-free conclusion: the report is a tool call.
+            round_plan.force_conclusion = false;
+        } else if owes_report && state.review_answers_rejected > 0 {
+            // The rejected answer left the journal as it was: without this
+            // the request would be the one that produced it.
+            let note = Message::text(
+                Role::System,
+                format!(
+                    "Sent back {} time{}: a final answer does not end a review. Call review_report.",
+                    state.review_answers_rejected,
+                    if state.review_answers_rejected == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ),
+            );
+            round_plan.guidance = combine_guidance(Some(note), round_plan.guidance.take());
+        }
         let workflow_guidance = workflow
             .as_ref()
             .filter(|wf| !wf.is_finished())
@@ -1155,7 +1202,14 @@ fn handle_model_response<P: Provider>(
         store.finish_attempt(attempt, AttemptOutcome::Failed, "Reused tool call ID")?;
         bail!("Model reused a previous tool call ID; refusing ambiguous execution");
     }
+    // A review out of exploration may still file its report.
+    let only_report = agent.review.is_some()
+        && message
+            .tool_calls
+            .iter()
+            .all(|call| call.function.name == builder_tools::REVIEW_TOOL);
     if !message.tool_calls.is_empty()
+        && !only_report
         && round_plan.no_progress_calls >= round_plan.max_no_progress_calls
     {
         store.finish_attempt(
@@ -1202,6 +1256,36 @@ fn handle_model_response<P: Provider>(
             );
             return Ok(ResponseOutcome::Continue);
         }
+    }
+    if message.tool_calls.is_empty()
+        && agent.profile.tools
+        && agent.review.is_some()
+        && !crate::review::report::standing(
+            &store.history_messages(&agent.session)?,
+            &store.tool_outcomes(&agent.session)?,
+        )
+        .1
+    {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            &format!(
+                "Review gate rejected final answer before an accepted review_report: {}",
+                serde_json::to_string(&message)?
+            ),
+        )?;
+        state.verification_recoveries += 1;
+        state.review_answers_rejected += 1;
+        emit(AgentEvent::MemoryNotice(
+            "The review ends with review_report: settle every checklist item and cite the calls behind each finding."
+                .into(),
+        ));
+        ensure!(
+            state.verification_recoveries <= agent.profile.pipeline.completion_retries,
+            "The review still has no accepted review_report after {} corrective rounds. Session is pending; run /review again to restart it.",
+            agent.profile.pipeline.completion_retries
+        );
+        return Ok(ResponseOutcome::Continue);
     }
     if round_plan.force_conclusion
         && let Some(content) = message.content.clone()
