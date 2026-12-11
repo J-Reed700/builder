@@ -42,6 +42,8 @@ struct ScriptedState {
     output_limit_on_calls: Vec<usize>,
     /// After a profile switch the capacity probe never answers.
     hang_capacity_after_switch: bool,
+    /// Notified when the capacity probe starts to hang.
+    hung: Arc<tokio::sync::Notify>,
 }
 
 struct RecordingProvider {
@@ -74,11 +76,13 @@ impl Provider for RecordingProvider {
     }
 
     async fn parallel_capacity(&self) -> Option<usize> {
-        let hang = {
+        let hung = {
             let state = self.state.lock().unwrap();
-            state.hang_capacity_after_switch && !state.switch_profile_calls.is_empty()
+            (state.hang_capacity_after_switch && !state.switch_profile_calls.is_empty())
+                .then(|| Arc::clone(&state.hung))
         };
-        if hang {
+        if let Some(hung) = hung {
+            hung.notify_one();
             std::future::pending::<()>().await;
         }
         None
@@ -1849,14 +1853,18 @@ async fn a_run_cancelled_after_its_switch_leaves_the_router_with_the_agent() {
         ],
     );
     // Once the agent has switched, the probe that follows never answers: the
-    // run is cancelled there, as Ctrl-C does.
-    fixture.state.lock().unwrap().hang_capacity_after_switch = true;
-    let cancelled = tokio::time::timeout(
-        std::time::Duration::from_millis(300),
-        fixture.run(&mut router),
-    )
-    .await;
-    assert!(cancelled.is_err(), "the run was cancelled mid-switch");
+    // run is cancelled there, as Ctrl-C does. It waits for the hang and not a
+    // fixed time, which a slow machine spends before the switch.
+    let hung = {
+        let mut state = fixture.state.lock().unwrap();
+        state.hang_capacity_after_switch = true;
+        Arc::clone(&state.hung)
+    };
+    let finished = tokio::select! {
+        result = fixture.run(&mut router) => Some(result),
+        () = hung.notified() => None,
+    };
+    assert!(finished.is_none(), "the run was cancelled mid-switch");
     assert_eq!(fixture.agent.profile.model, "qwen4-35b-a3b");
     assert_eq!(router.active_model(), "qwen4-35b-a3b");
     assert_eq!(router.phase(), MacroPhase::Implement);
