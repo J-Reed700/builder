@@ -1,7 +1,7 @@
 mod compaction;
 mod cost;
 mod driver;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "../../../tests/support/mod.rs"]
 mod gate_support;
 mod images;

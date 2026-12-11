@@ -106,7 +106,7 @@ impl HostPaths {
     pub(super) fn of(options: &RemoteOptions) -> Self {
         let spellings = |path: &Path| {
             let mut spellings = vec![path.to_string_lossy().into_owned()];
-            if let Ok(canonical) = path.canonicalize() {
+            if let Ok(canonical) = dunce::canonicalize(path) {
                 spellings.push(canonical.to_string_lossy().into_owned());
             }
             spellings
@@ -213,7 +213,7 @@ mod tests {
         })
         .unwrap();
         let shared = control.shared.clone();
-        let canonical = workspace.canonicalize().unwrap();
+        let canonical = dunce::canonicalize(&workspace).unwrap();
         let failing = move || {
             let message = format!("could not read {}/src/lib.rs", canonical.display());
             async move { ApiError::internal(message) }

@@ -1,7 +1,11 @@
 use builder_app::agent::mcp_bridge::ExtensionRuntime;
+#[cfg(unix)]
 use builder_core::domain::execution::ExecutionRepository;
+#[cfg(unix)]
 use builder_core::domain::session::{JournalRepository, SessionRepository};
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use std::fs;
 
 /// The workspace's `.builder/mcp.json` as the trust gate hands it on: read for

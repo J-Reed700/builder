@@ -22,7 +22,13 @@ pub const REVISION: &str = "5f1b8cd78bc4fb444dd171e59b18f3a3af89a079";
 pub const DIMENSIONS: usize = 384;
 pub const FINGERPRINT: &str =
     "local:minilm-l6-v2:5f1b8cd78bc4fb444dd171e59b18f3a3af89a079:mean:256:384:v1";
-const FILES: &[(&str, u64, &str)] = &[
+/// Where the pinned assets are downloaded from: `{SOURCE}/{REVISION}/{name}`.
+const SOURCE: &str = "https://huggingface.co/Qdrant/all-MiniLM-L6-v2-onnx/resolve";
+
+/// A model file: its name, its size in bytes and its SHA-256.
+type Asset = (&'static str, u64, &'static str);
+
+const FILES: &[Asset] = &[
     (
         "model.onnx",
         90387630,
@@ -51,7 +57,12 @@ const FILES: &[(&str, u64, &str)] = &[
 ];
 
 fn checked_file(root: &Path, name: &str) -> Result<Vec<u8>> {
-    let (_, size, hash) = FILES
+    checked_asset(FILES, root, name)
+}
+
+/// The bytes of `name` under `root`, once its size and digest match `files`.
+fn checked_asset(files: &[Asset], root: &Path, name: &str) -> Result<Vec<u8>> {
+    let (_, size, hash) = files
         .iter()
         .find(|(file, _, _)| *file == name)
         .context("Unknown model asset")?;
@@ -73,18 +84,21 @@ fn checked_file(root: &Path, name: &str) -> Result<Vec<u8>> {
 /// Download only pinned public model assets, without using chat/API credentials.
 /// Every file is validated before atomic replacement. Cancellation removes temp files.
 pub async fn install(root: &Path) -> Result<()> {
+    install_from(root, &format!("{SOURCE}/{REVISION}"), FILES).await
+}
+
+/// [`install`] from `base`, which serves each of `files` at `{base}/{name}`.
+async fn install_from(root: &Path, base: &str, files: &[Asset]) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .build()?;
-    for (name, size, hash) in FILES {
-        if checked_file(root, name).is_ok() {
+    for (name, size, hash) in files {
+        if checked_asset(files, root, name).is_ok() {
             continue;
         }
-        let url = format!(
-            "https://huggingface.co/Qdrant/all-MiniLM-L6-v2-onnx/resolve/{REVISION}/{name}"
-        );
+        let url = format!("{base}/{name}");
         let response = client.get(url).send().await?.error_for_status()?;
         let mut bytes = Vec::new();
         let mut stream = response.bytes_stream();
@@ -192,3 +206,6 @@ impl Embedder for LocalEmbedding {
         Box::pin(LocalEmbedding::embed_batch(self, texts.to_vec()))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -4,7 +4,7 @@
   "crates/builder-app": 80,
   "crates/builder-config": 94,
   "crates/builder-core": 94,
-  "crates/builder-embedding": 40,
+  "crates/builder-embedding": 70,
   "crates/builder-gateway": 78,
   "crates/builder-provider": 90,
   "crates/builder-remote-protocol": 100,

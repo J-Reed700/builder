@@ -250,6 +250,13 @@ pub(super) const GIT_SUBCOMMANDS: &[&str] = &[
     "write-tree",
 ];
 
+/// The subcommands only Git for Windows provides. Git ignores an alias that
+/// shadows a command it has, so on Windows these are never aliases; elsewhere
+/// they are free for one (`alias.update = push --force`), so they count only
+/// on Windows.
+pub(super) const GIT_FOR_WINDOWS_SUBCOMMANDS: &[&str] =
+    &["credential-wincred", "gui.tcl", "survey", "update"];
+
 /// Builtins that run text or a file the line does not contain.
 pub(super) const OPAQUE_BUILTINS: &[&str] = &["eval", "source", "."];
 

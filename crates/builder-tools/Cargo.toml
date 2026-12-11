@@ -12,6 +12,7 @@ workspace = true
 anyhow = "1"
 builder-config = { path = "../builder-config" }
 builder-core = { path = "../builder-core" }
+dunce = "1"
 url = "2"
 tempfile = "3"
 fs2 = "0.4"

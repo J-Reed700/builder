@@ -293,10 +293,8 @@ pub struct RemoteControl {
 }
 impl RemoteControl {
     pub fn new(mut options: RemoteOptions) -> Result<Self> {
-        options.workspace = options
-            .workspace
-            .canonicalize()
-            .context("Workspace does not exist")?;
+        options.workspace =
+            dunce::canonicalize(&options.workspace).context("Workspace does not exist")?;
         ensure!(options.workspace.is_dir(), "Workspace must be a directory");
         ensure!(
             options.origin.starts_with("http://") || options.origin.starts_with("https://"),

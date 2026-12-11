@@ -1,0 +1,493 @@
+//! Swap-minimizing macro-phase model/profile orchestration.
+//!
+//! Single-GPU setups (e.g. `Qwen4-27B ↔ Qwen4-35B-A3B` behind `llama-gate`) pay
+//! ~50–125s per model load, so per-round ping-ponging destroys throughput and
+//! KV-cache reuse. [`MacroPhaseRouter`] enforces macro-phase stickiness:
+//!
+//! 1. **Plan / Analyze (`MacroPhase::Plan`)**: stays on `routing.planner` while
+//!    inspecting, planning, or while interactive `/plan` mode is active.
+//! 2. **Single Swap → Implement (`MacroPhase::Implement`)**: transitions once
+//!    to `routing.implementer` (or the profile's default model) when entering
+//!    implementation and stays sticky for the entire edit/test loop.
+//! 3. **Optional Cloud Escalation (`MacroPhase::Review`)**: switches to
+//!    `routing.reviewer` (typically a different cloud profile such as
+//!    `profiles.claude`), which never touches the local server's loaded model,
+//!    either explicitly via `/escalate` or automatically on repeated stall
+//!    recovery when `escalate_on_stall = true`.
+//!
+//! # Policy: a phase's target is resolved when the phase starts
+//!
+//! The router resolves a role to a profile and model once per phase, when the
+//! phase is entered (the first round, a phase change, `/plan`, `/escalate`,
+//! stall escalation) and never again while it lasts. Whatever the user or a
+//! stall escalation chose inside a phase therefore stands until the phase
+//! changes: `/model` and `/profile` in Implement, `/escalate` and stall
+//! escalation in plan mode. A configuration error is likewise met once, at the
+//! entry, and not on every round; a reviewer that cannot be resolved when a
+//! stall asks for it is reported as a notice and not retried, instead of ending
+//! the run.
+//!
+//! An explicit `/model` or `/profile` counts as entering the phase the user is
+//! in: the router applies no role until the next phase starts, which a
+//! `/clear` also does. `/profile X` therefore stays on `X`'s own model even
+//! when `X` configures a planner, and `X`'s roles take over from the first
+//! phase change.
+//!
+//! # Propose, apply, commit
+//!
+//! A decision never changes the router. [`MacroPhaseRouter::propose_round`],
+//! [`MacroPhaseRouter::propose_plan_mode`] and
+//! [`MacroPhaseRouter::propose_escalation`] are pure and return a
+//! [`RouteProposal`]. The caller applies its [`RouteTransition`] to the agent,
+//! and only when that succeeded calls [`MacroPhaseRouter::commit`]. A failed
+//! switch leaves the router exactly as it was, so the next round proposes it
+//! again instead of believing it happened. The explicit syncs
+//! (`sync_external_*`, `reset_for_new_conversation`) change the router too, and
+//! every change advances a generation: a proposal computed before one is stale
+//! and `commit` refuses it, rather than reverting what happened since.
+
+mod propose;
+mod sync;
+mod table;
+
+pub use table::{RoleResolved, RoleRow, RoleTable};
+
+use anyhow::{Result, ensure};
+use builder_config::{Admission, Api, Profile, ProfileOverrides, RoleRouting};
+use builder_core::domain::research::Phase;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// High-level execution phase for swap-minimizing multi-model routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroPhase {
+    Plan,
+    Implement,
+    Review,
+}
+
+impl MacroPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Implement => "implement",
+            Self::Review => "review",
+        }
+    }
+}
+
+impl std::fmt::Display for MacroPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Why a [`RouteTransition`] was triggered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionReason {
+    PlanModeEntered,
+    PlanModeExited,
+    PlanningStarted,
+    ImplementationEntered,
+    StallEscalation,
+    ManualEscalation,
+    Failover,
+}
+
+impl TransitionReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlanModeEntered => "entered /plan mode",
+            Self::PlanModeExited => "exited /plan mode",
+            Self::PlanningStarted => "planning phase",
+            Self::ImplementationEntered => "implementation phase",
+            Self::StallEscalation => "repeated stall recovery",
+            Self::ManualEscalation => "manual /escalate",
+            Self::Failover => "provider kept failing (failover)",
+        }
+    }
+}
+
+/// What a switch is, for the user: a model swap on the endpoint in use (which
+/// a gate may answer by loading the other model) or a move to another profile.
+pub fn switch_kind(same_endpoint: bool) -> &'static str {
+    if same_endpoint {
+        "model swap"
+    } else {
+        "profile switch"
+    }
+}
+
+/// Whether a switch moves the session to another server, which ends what was
+/// granted or set for the one it leaves (session approvals, runtime
+/// overrides). The one rule behind every such end, whichever path made the
+/// switch: a run's route transition, `/plan`, `/escalate` or `/profile`, and
+/// the session's catching up with where a run ended
+/// ([`MacroPhaseRouter::on_active_endpoint`] answers the question for these).
+pub fn changes_trust_boundary(same_endpoint: bool) -> bool {
+    !same_endpoint
+}
+
+/// Concrete resolved profile/model target for a macro phase.
+#[derive(Debug, Clone)]
+pub struct ResolvedTarget {
+    pub profile_name: String,
+    pub profile: Profile,
+    /// True when targeting a different profile or endpoint (for example a local
+    /// model to a cloud API) rather than another model on the active endpoint.
+    pub is_cross_profile: bool,
+}
+
+/// A concrete model or profile switch requested by [`MacroPhaseRouter`].
+#[derive(Debug, Clone)]
+pub struct RouteTransition {
+    pub from_phase: MacroPhase,
+    pub to_phase: MacroPhase,
+    pub from_profile: String,
+    pub from_model: String,
+    pub to_profile: String,
+    pub to_model: String,
+    pub target_profile: Profile,
+    /// True when only the model changes on the endpoint already in use, which
+    /// a model gate may answer by loading the other model. False when the
+    /// agent moves to another profile or endpoint.
+    pub same_endpoint: bool,
+    pub reason: TransitionReason,
+}
+
+impl RouteTransition {
+    /// The profile a session standing on `current` runs after this transition:
+    /// the same endpoint keeps `current` and swaps its model, another endpoint
+    /// takes the target profile whole. The terminal's [`Agent::apply_transition`]
+    /// and the remote `escalate` both read the rule here.
+    ///
+    /// [`Agent::apply_transition`]: crate::agent::Agent::apply_transition
+    pub fn resulting_profile(&self, current: &Profile) -> Profile {
+        if self.same_endpoint {
+            Profile {
+                model: self.to_model.clone(),
+                ..current.clone()
+            }
+        } else {
+            self.target_profile.clone()
+        }
+    }
+}
+
+/// Durable round signals inspected by [`MacroPhaseRouter::propose_round`].
+#[derive(Debug, Clone)]
+pub struct RoundSignal {
+    pub tool_phase: Phase,
+    pub has_todo_list: bool,
+    /// Number of consecutive progress-stall recovery rounds in this run.
+    pub stall_recoveries: usize,
+    /// Number of consecutive tool-failure recovery rounds in this run.
+    pub failure_recoveries: usize,
+}
+
+impl Default for RoundSignal {
+    fn default() -> Self {
+        Self {
+            tool_phase: Phase::Locate,
+            has_todo_list: false,
+            stall_recoveries: 0,
+            failure_recoveries: 0,
+        }
+    }
+}
+
+/// The part of the router that a decision can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    phase: MacroPhase,
+    plan_mode: bool,
+    /// On the reviewer, by `/escalate` or a stall: no further auto escalation
+    /// until the phase changes.
+    escalated: bool,
+    /// The current phase's target has been resolved and applied, or the user
+    /// chose one explicitly. Until then the next round resolves it.
+    entered: bool,
+    /// A stall escalation was refused and the user has been told, so the
+    /// notice is not repeated while the same stall lasts. Cleared when a round
+    /// is no longer stalled.
+    refusal_told: bool,
+}
+
+/// A profile name and model: what failover calls one place to run, and the
+/// key under which it remembers the ones that failed.
+type Target = (String, String);
+
+/// What the router would do, to apply to the agent and then
+/// [`commit`](MacroPhaseRouter::commit). Holds no reference to the router.
+#[derive(Debug, Clone)]
+pub struct RouteProposal {
+    next: Standing,
+    transition: Option<RouteTransition>,
+    /// Why a requested escalation was not made, to tell the user.
+    notice: Option<String>,
+    /// The profile and model a failover leaves, which commit marks
+    /// unavailable.
+    failed: Option<Target>,
+    /// The router's generation when this was computed.
+    generation: u64,
+}
+
+impl RouteProposal {
+    /// Add `notice` to what the proposal already says (a refusal), never
+    /// replacing it.
+    fn with_notice(mut self, notice: Option<String>) -> Self {
+        self.notice = match (self.notice.take(), notice) {
+            (Some(said), Some(more)) => Some(format!("{said}\n{more}")),
+            (said, more) => said.or(more),
+        };
+        self
+    }
+
+    /// A problem to report that did not stop the proposal, such as a stall
+    /// escalation to a reviewer that could not be resolved.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// The switch to apply before committing, if the proposal needs one. A
+    /// proposal without one may still advance the phase.
+    pub fn transition(&self) -> Option<&RouteTransition> {
+        self.transition.as_ref()
+    }
+}
+
+/// Pure, transport-neutral state machine for swap-minimizing macro-phase routing.
+#[derive(Debug, Clone)]
+pub struct MacroPhaseRouter {
+    home_profile_name: String,
+    home_profile: Profile,
+    available_profiles: BTreeMap<String, Profile>,
+    active_profile_name: String,
+    active_model: String,
+    active_base_url: String,
+    active_api: Api,
+    standing: Standing,
+    /// Advanced by every change to the router, so a proposal computed before
+    /// one can be recognized as stale.
+    generation: u64,
+    model_swaps: usize,
+    profile_switches: usize,
+    /// Targets that exhausted their retries on a transient failure. The
+    /// session does not return to them, so they are skipped as a failover
+    /// target and as a role's target, until the user picks a profile
+    /// explicitly.
+    unavailable: BTreeSet<Target>,
+    /// The journal length at which a stall escalation handed the conversation
+    /// to the reviewer; the no-progress budget counts from there. Kept here,
+    /// not in a run, because the session stays on the reviewer when a run is
+    /// interrupted and `/retry` starts another.
+    stall_handoff: usize,
+    /// Whether a session may start on a target at all (see
+    /// [`Self::with_admission`]); every move the router proposes passes it.
+    admission: Option<Admission>,
+}
+
+impl MacroPhaseRouter {
+    pub fn new(
+        home_profile_name: String,
+        home_profile: Profile,
+        available_profiles: BTreeMap<String, Profile>,
+    ) -> Self {
+        let active_model = home_profile.model.clone();
+        let active_base_url = home_profile.base_url.clone();
+        let active_api = home_profile.api;
+        Self {
+            active_profile_name: home_profile_name.clone(),
+            home_profile_name,
+            standing: Standing {
+                phase: Self::starting_phase(&home_profile, false),
+                plan_mode: false,
+                escalated: false,
+                entered: false,
+                refusal_told: false,
+            },
+            home_profile,
+            available_profiles,
+            active_model,
+            active_base_url,
+            active_api,
+            generation: 0,
+            model_swaps: 0,
+            profile_switches: 0,
+            unavailable: BTreeSet::new(),
+            stall_handoff: 0,
+            admission: None,
+        }
+    }
+
+    /// Never propose a move that `admission` refuses: a target the session
+    /// would refuse to start on (a reference that does not resolve) is skipped, so the
+    /// agent is never moved where the session cannot follow. A fallback chain
+    /// goes on to its next target; a phase's role stays where it is and the
+    /// proposal's notice says why; an explicit `/escalate` is an error naming
+    /// the reason. Without it every resolvable target is admitted.
+    #[must_use]
+    pub fn with_admission(mut self, admission: Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Replace the admission, when the session's config or stack changed.
+    pub fn set_admission(&mut self, admission: Admission) {
+        self.admission = Some(admission);
+    }
+
+    fn admitted(&self, target: &ResolvedTarget) -> Result<()> {
+        match &self.admission {
+            Some(admit) => admit.check(
+                &target.profile_name,
+                &target.profile,
+                !target.is_cross_profile,
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// A router for a session that began on the model the user chose
+    /// (`--model`, a saved override on resume), when `overrides` hold one;
+    /// `effective_model` is what the agent started on. That choice stands
+    /// until the phase changes, like any later one, so the first round does
+    /// not route away from it.
+    #[must_use]
+    pub fn starting_on_chosen_model(
+        mut self,
+        overrides: &ProfileOverrides,
+        effective_model: &str,
+    ) -> Self {
+        if overrides.get("model").is_some() {
+            self.sync_external_model(effective_model.to_owned());
+        }
+        self
+    }
+
+    /// Where a conversation on `profile` begins: planning when a planner is
+    /// configured or `/plan` is on, otherwise implementing.
+    fn starting_phase(profile: &Profile, plan_mode: bool) -> MacroPhase {
+        if plan_mode || profile.routing.planner.is_some() {
+            MacroPhase::Plan
+        } else {
+            MacroPhase::Implement
+        }
+    }
+
+    pub fn routing(&self) -> &RoleRouting {
+        &self.home_profile.routing
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.home_profile.routing.is_configured()
+    }
+
+    /// Whether the profile this router serves names fallback targets.
+    pub fn has_fallback(&self) -> bool {
+        !self.home_profile.fallback.is_empty()
+    }
+
+    /// Whether a run needs this router at all: it routes phases or it can
+    /// fail over.
+    pub fn is_active(&self) -> bool {
+        self.is_configured() || self.has_fallback()
+    }
+
+    pub fn phase(&self) -> MacroPhase {
+        self.standing.phase
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.standing.plan_mode
+    }
+
+    pub fn active_profile_name(&self) -> &str {
+        &self.active_profile_name
+    }
+
+    /// Whether the agent is on another profile than the session's own, which
+    /// a role's target put it on: the agent's profile is that one's, not what
+    /// the session's base and overrides build.
+    pub fn is_away_from_home(&self) -> bool {
+        self.active_profile_name != self.home_profile_name
+    }
+
+    pub fn active_model(&self) -> &str {
+        &self.active_model
+    }
+
+    /// The model the session's own profile runs, which is not the active
+    /// model while a role's target has the agent on another profile.
+    pub fn home_model(&self) -> &str {
+        &self.home_profile.model
+    }
+
+    /// Switches of model on the endpoint already in use.
+    pub fn model_swaps(&self) -> usize {
+        self.model_swaps
+    }
+
+    /// Switches to another profile or endpoint.
+    pub fn profile_switches(&self) -> usize {
+        self.profile_switches
+    }
+
+    /// The journal length from which the no-progress budget counts: where a
+    /// stall escalation handed the conversation over, or `0`.
+    pub fn stall_handoff(&self) -> usize {
+        self.stall_handoff
+    }
+
+    /// Record that a stall escalation has just handed the conversation, whose
+    /// journal is `journal_len` messages long, to the reviewer.
+    pub fn record_stall_handoff(&mut self, journal_len: usize) {
+        self.stall_handoff = journal_len;
+    }
+
+    /// Apply a proposal after its transition (if any) was applied to the
+    /// agent. A decision takes effect only through this, besides the explicit
+    /// `sync_external_*` and `reset_for_new_conversation`.
+    ///
+    /// # Errors
+    /// A proposal computed before another change to the router is stale; it is
+    /// refused and the router is left as it is.
+    pub fn commit(&mut self, proposal: RouteProposal) -> Result<()> {
+        ensure!(
+            proposal.generation == self.generation,
+            "The routing state changed while its switch was being applied; the stale decision was dropped"
+        );
+        self.generation += 1;
+        self.standing = proposal.next;
+        self.unavailable.extend(proposal.failed);
+        let Some(transition) = proposal.transition else {
+            return Ok(());
+        };
+        if transition.same_endpoint {
+            self.model_swaps += 1;
+        } else {
+            self.profile_switches += 1;
+        }
+        let target = &transition.target_profile;
+        self.active_profile_name = transition.to_profile;
+        self.active_model = transition.to_model;
+        self.active_base_url = target.base_url.clone();
+        self.active_api = target.api;
+        Ok(())
+    }
+
+    /// Whether `profile`, named `name`, is on the endpoint the agent is on:
+    /// the same profile name, server URL and protocol. The `same_endpoint` of a
+    /// switch to it.
+    pub fn on_active_endpoint(&self, name: &str, profile: &Profile) -> bool {
+        !self.is_cross_profile(name, &profile.base_url, profile.api)
+    }
+
+    fn is_cross_profile(&self, profile_name: &str, base_url: &str, api: Api) -> bool {
+        profile_name != self.active_profile_name
+            || base_url != self.active_base_url
+            || api != self.active_api
+    }
+}
+
+#[cfg(test)]
+mod tests;

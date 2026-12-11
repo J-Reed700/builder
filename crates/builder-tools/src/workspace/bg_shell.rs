@@ -306,6 +306,7 @@ impl BgShellManager {
         let err_task = tokio::spawn(pump_lines(stderr, logs_err));
 
         // Supervise child lifecycle and tear down process group on stop.
+        #[cfg(unix)]
         let supervised = Arc::clone(&job);
         tokio::spawn(async move {
             tokio::select! {
