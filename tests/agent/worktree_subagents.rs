@@ -6,8 +6,11 @@ use builder_app::agent::{
     worktree::{IsolatedWorktree, WorktreeManager},
 };
 use builder_config::{Profile, SessionRuntimeConfig};
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{
+    FileCheckpointRepository, JournalRepository, SessionRepository,
+};
 use builder_provider::{Event, Provider};
 use builder_store::{Store, ToolOutcome};
 use builder_tools::Workspace;

@@ -7,6 +7,7 @@
 
 use builder_app::agent::{Agent, ApprovalMode, SYSTEM};
 use builder_config::{Gate, PermissionsConfig, Profile};
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::SessionRepository;
 use builder_provider::{Event, Provider};

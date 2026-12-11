@@ -1,7 +1,8 @@
 use builder_app::agent::completion::{Outcome, assess};
 use builder_config::PipelineSettings;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_store::{Store, ToolOutcome};
 use builder_tools::Workspace;
 

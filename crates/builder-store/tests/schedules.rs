@@ -1,7 +1,7 @@
 use builder_core::domain::schedule::{
     Access, Cadence, Definition, RunStatus, ScheduleRepository, ScheduleState,
 };
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_store::Store;
 use chrono::DateTime;
 fn timestamp(value: &str) -> i64 {

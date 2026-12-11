@@ -4,7 +4,7 @@ use builder_app::agent::{Agent, ApprovalMode, estimate_tokens};
 use builder_config::Profile;
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::research::ResearchRepository;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository, TurnRepository};
 use builder_provider::{Event, Provider};
 use builder_store::Store;
 use builder_tools::Workspace;

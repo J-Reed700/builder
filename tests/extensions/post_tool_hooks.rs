@@ -7,8 +7,9 @@ use builder_app::{
     memory::MemoryRuntime,
 };
 use builder_config::{Gate, PermissionsConfig, Profile};
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Event, Provider};
 use builder_store::Store;
 use builder_tools::{HookRunner, Workspace, WorkspacePolicy};

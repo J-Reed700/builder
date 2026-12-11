@@ -37,7 +37,7 @@ use builder_app::{
 };
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
 use builder_core::domain::protocol::{Message, Role};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, TurnRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use console::style;
@@ -827,6 +827,7 @@ pub(crate) fn submit_prepared<P: builder_provider::Provider>(
 mod tests {
     use super::*;
     use builder_config::Profile;
+    use builder_core::domain::session::SessionRepository;
 
     /// The names the REPL's dispatch `match` handles, read from its own source.
     fn dispatched_commands() -> std::collections::BTreeSet<String> {

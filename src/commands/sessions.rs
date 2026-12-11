@@ -1,6 +1,6 @@
 use anyhow::Result;
 use builder::{presentation, terminal::ui};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_store::Store;
 
 pub(crate) fn list(store: &Store) -> Result<()> {
@@ -40,6 +40,7 @@ fn render_export(store: &Store, id: &str, json: bool) -> Result<String> {
 mod tests {
     use super::*;
     use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+    use builder_core::domain::session::JournalRepository;
 
     #[test]
     fn render_export_supports_json_and_sanitized_markdown() {

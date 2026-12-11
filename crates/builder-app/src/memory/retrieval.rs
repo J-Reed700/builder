@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use builder_core::{
     domain::memory::{Memory, MemoryRepository, cosine},
     domain::protocol::{Message, Role},
-    domain::session::SessionRepository,
+    domain::session::JournalRepository,
 };
 use builder_tools::Workspace;
 use serde_json::{Value, json};
@@ -184,7 +184,7 @@ impl MemoryRuntime {
     }
     pub async fn packet(
         &self,
-        store: &(impl MemoryRepository + SessionRepository),
+        store: &(impl MemoryRepository + JournalRepository),
         session: &str,
         workspace: &Workspace,
     ) -> Result<Message> {
@@ -196,7 +196,7 @@ impl MemoryRuntime {
     /// is unfinished, an extracted next-action proposal would compete with it.
     pub async fn packet_with_todos(
         &self,
-        store: &(impl MemoryRepository + SessionRepository),
+        store: &(impl MemoryRepository + JournalRepository),
         session: &str,
         workspace: &Workspace,
         todos: bool,

@@ -284,6 +284,7 @@ fn load(path: &Path) -> Result<ImageRef> {
 mod tests {
     use super::*;
     use builder_core::domain::image::ImageRepository;
+    use builder_core::domain::session::JournalRepository;
     use builder_core::domain::session::SessionRepository;
     use builder_store::Store;
 

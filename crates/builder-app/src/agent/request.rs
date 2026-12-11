@@ -1,15 +1,19 @@
 //! Build a bounded request without changing original conversation messages.
 use super::calibration::RequestSize;
 use super::{
-    Agent, AgentEvent, Repositories, estimate_history_text_tokens, estimate_image_tokens,
-    estimate_tokens,
+    Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, ensure};
 use builder_core::{
-    domain::execution::ToolOutcome,
+    domain::code_index::CodeIndexRepository,
+    domain::execution::{ExecutionRepository, ToolOutcome},
+    domain::image::ImageRepository,
+    domain::memory::MemoryRepository,
     domain::protocol::{Message, Role},
-    domain::research::Phase,
+    domain::research::{Phase, ResearchRepository},
+    domain::session::JournalRepository,
+    domain::usage::UsageRepository,
 };
 use builder_provider::Provider;
 use serde_json::Value;
@@ -94,7 +98,15 @@ impl<P: Provider> Agent<P> {
 
     pub(super) async fn prepare_request(
         &self,
-        store: &mut impl Repositories,
+        store: &mut (
+                 impl JournalRepository
+                 + ExecutionRepository
+                 + UsageRepository
+                 + ImageRepository
+                 + MemoryRepository
+                 + ResearchRepository
+                 + CodeIndexRepository
+             ),
         context: RequestContext<'_>,
         output_budget: usize,
         emit: &mut dyn FnMut(AgentEvent),

@@ -8,11 +8,12 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::{Profile, ProfileOverrides, SessionProfileRepository};
 use builder_core::domain::{
-    execution::{AttemptOutcome, ToolOutcome, ToolRunState},
+    execution::{AttemptOutcome, ExecutionRepository, ToolOutcome, ToolRunState},
     protocol::{Message, Role},
     session::{
-        ChatSession, HistoryEntry, HistoryPage, RewindOutcome, Session, SessionLocks,
-        SessionRepository, TurnFileCheckpoint, TurnFileCheckpointInput,
+        ChatListRepository, ChatSession, FileCheckpointRepository, HistoryEntry, HistoryPage,
+        JournalRepository, Reopen, RewindOutcome, Session, SessionLocks, SessionRepository,
+        TurnFileCheckpoint, TurnFileCheckpointInput, TurnRepository,
     },
     todo::List,
 };
@@ -431,60 +432,15 @@ impl SessionRepository for Store {
             |r| r.get(0),
         )?)
     }
+}
 
+impl Reopen for Store {
     fn reopen(&self) -> Result<Self> {
         Self::open(&self.home)
     }
+}
 
-    fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage> {
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
-        let mut stmt = self.conn.prepare(
-            "SELECT seq,active,CASE WHEN length(CAST(body AS BLOB))<=8388608 THEN body ELSE NULL END FROM messages WHERE session_id=?1 AND seq<?2 AND (active=1 OR ?3) ORDER BY seq DESC LIMIT 26",
-        )?;
-        let mut rows = stmt.query(params![id, before, include_archived])?;
-        let mut entries = Vec::new();
-        let mut bytes = 0;
-        let mut more = false;
-        while let Some(row) = rows.next()? {
-            if entries.len() == 25 {
-                more = true;
-                break;
-            }
-            let body: Option<String> = row.get(2)?;
-            let body = body.context(
-                "A transcript message exceeds the 8 MiB browser limit; inspect it locally",
-            )?;
-            if bytes + body.len() > MAX_BYTES {
-                more = true;
-                break;
-            }
-            bytes += body.len();
-            let message: Message = serde_json::from_str(&body)?;
-            let mut image_markers = BTreeMap::new();
-            for (at, image) in message.images.iter().enumerate() {
-                if !self.image_stored(&image.hash)? {
-                    image_markers.insert(at, image.unavailable_marker());
-                }
-            }
-            entries.push(HistoryEntry {
-                seq: row.get(0)?,
-                active: row.get(1)?,
-                message,
-                image_markers,
-            });
-        }
-        let next_before = if more {
-            entries.last().map(|entry| entry.seq)
-        } else {
-            None
-        };
-        entries.reverse();
-        Ok(HistoryPage {
-            entries,
-            next_before,
-        })
-    }
-
+impl ChatListRepository for Store {
     fn chat_archived(&self, id: &str) -> Result<bool> {
         Ok(self
             .conn
@@ -538,6 +494,57 @@ impl SessionRepository for Store {
         self.session(id)?;
         self.conn.execute("INSERT INTO chat_metadata(session_id,archived) VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET archived=excluded.archived",params![id,archived])?;
         Ok(())
+    }
+}
+
+impl JournalRepository for Store {
+    fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage> {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,active,CASE WHEN length(CAST(body AS BLOB))<=8388608 THEN body ELSE NULL END FROM messages WHERE session_id=?1 AND seq<?2 AND (active=1 OR ?3) ORDER BY seq DESC LIMIT 26",
+        )?;
+        let mut rows = stmt.query(params![id, before, include_archived])?;
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            if entries.len() == 25 {
+                more = true;
+                break;
+            }
+            let body: Option<String> = row.get(2)?;
+            let body = body.context(
+                "A transcript message exceeds the 8 MiB browser limit; inspect it locally",
+            )?;
+            if bytes + body.len() > MAX_BYTES {
+                more = true;
+                break;
+            }
+            bytes += body.len();
+            let message: Message = serde_json::from_str(&body)?;
+            let mut image_markers = BTreeMap::new();
+            for (at, image) in message.images.iter().enumerate() {
+                if !self.image_stored(&image.hash)? {
+                    image_markers.insert(at, image.unavailable_marker());
+                }
+            }
+            entries.push(HistoryEntry {
+                seq: row.get(0)?,
+                active: row.get(1)?,
+                message,
+                image_markers,
+            });
+        }
+        let next_before = if more {
+            entries.last().map(|entry| entry.seq)
+        } else {
+            None
+        };
+        entries.reverse();
+        Ok(HistoryPage {
+            entries,
+            next_before,
+        })
     }
 
     fn chat_tip(&self, id: &str) -> Result<i64> {
@@ -625,25 +632,6 @@ impl SessionRepository for Store {
         Ok(self.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user'",[session],|r|r.get(0))?)
     }
 
-    fn used_call_ids(&self, id: &str) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT json_extract(call.value, '$.id') FROM messages AS message,
-             json_each(message.body, '$.tool_calls') AS call WHERE message.session_id=?1",
-        )?;
-        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn reused_call_ids(&self, id: &str) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT json_extract(call.value, '$.id') FROM messages AS message,
-             json_each(message.body, '$.tool_calls') AS call WHERE message.session_id=?1
-             GROUP BY json_extract(call.value, '$.id') HAVING COUNT(*) > 1",
-        )?;
-        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     fn tool_result_seqs(&self, id: &str) -> Result<HashMap<String, i64>> {
         let mut stmt = self.conn.prepare(
             "SELECT json_extract(body, '$.tool_call_id'), seq
@@ -675,6 +663,27 @@ impl SessionRepository for Store {
             &self.history_messages(session)?,
             &self.tool_outcomes(session)?,
         ))
+    }
+}
+
+impl ExecutionRepository for Store {
+    fn used_call_ids(&self, id: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(call.value, '$.id') FROM messages AS message,
+             json_each(message.body, '$.tool_calls') AS call WHERE message.session_id=?1",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn reused_call_ids(&self, id: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(call.value, '$.id') FROM messages AS message,
+             json_each(message.body, '$.tool_calls') AS call WHERE message.session_id=?1
+             GROUP BY json_extract(call.value, '$.id') HAVING COUNT(*) > 1",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn interrupt_attempts(&mut self, id: &str) -> Result<()> {
@@ -847,7 +856,9 @@ impl SessionRepository for Store {
         })
         .collect()
     }
+}
 
+impl TurnRepository for Store {
     fn interrupt_turn(&mut self, id: &str, next: Option<&str>) -> Result<usize> {
         self.interrupt_with(
             id,
@@ -1027,6 +1038,25 @@ impl SessionRepository for Store {
             .optional()?)
     }
 
+    fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64> {
+        let active = self.active_user_turn_seqs(session_id)?;
+        ensure_turn_count(turns, active.len())?;
+        Ok(active[active.len() - turns])
+    }
+
+    fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq FROM messages
+             WHERE session_id=?1 AND active=1
+               AND json_extract(body, '$.role')='user'
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+impl FileCheckpointRepository for Store {
     fn record_turn_file_checkpoint(&mut self, input: &TurnFileCheckpointInput<'_>) -> Result<bool> {
         let tx = self.journal_transaction()?;
         let already_exists: bool = tx.query_row(
@@ -1119,22 +1149,5 @@ impl SessionRepository for Store {
         )?;
         let rows = stmt.query_map([workspace_str.as_ref()], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
-    }
-
-    fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64> {
-        let active = self.active_user_turn_seqs(session_id)?;
-        ensure_turn_count(turns, active.len())?;
-        Ok(active[active.len() - turns])
-    }
-
-    fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq FROM messages
-             WHERE session_id=?1 AND active=1
-               AND json_extract(body, '$.role')='user'
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([session_id], |r| r.get::<_, i64>(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }

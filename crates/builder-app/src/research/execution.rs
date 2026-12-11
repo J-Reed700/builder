@@ -9,7 +9,7 @@ use builder_config::PipelineSettings;
 use builder_core::domain::{
     protocol::{Message, Role},
     research::{Request, ResearchRepository},
-    session::SessionRepository,
+    session::JournalRepository,
 };
 use builder_provider::Provider;
 use builder_tools::{
@@ -28,7 +28,7 @@ fn text_bound(text: &str, max: usize) -> Result<()> {
 }
 pub async fn execute<P: Provider>(
     provider: &P,
-    store: &(impl ResearchRepository + SessionRepository),
+    store: &(impl ResearchRepository + JournalRepository),
     session: &str,
     workspace: &Workspace,
     request: &Request,
@@ -47,7 +47,7 @@ pub async fn execute<P: Provider>(
 }
 pub async fn execute_with_settings<P: Provider>(
     provider: &P,
-    store: &(impl ResearchRepository + SessionRepository),
+    store: &(impl ResearchRepository + JournalRepository),
     session: &str,
     workspace: &Workspace,
     request: &Request,

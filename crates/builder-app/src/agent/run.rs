@@ -17,9 +17,10 @@ use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_config::{Profile, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::{
-    execution::{AttemptOutcome, ToolOutcome},
+    execution::{AttemptOutcome, ExecutionRepository, ToolOutcome},
     protocol::{Message, Role, ToolCall},
-    research::Phase,
+    research::{Phase, ResearchRepository},
+    session::JournalRepository,
     todo::List as TodoList,
 };
 use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
@@ -884,7 +885,7 @@ struct Response<'a> {
 
 fn handle_model_response<P: Provider>(
     agent: &Agent<P>,
-    store: &mut impl Repositories,
+    store: &mut (impl JournalRepository + ExecutionRepository + ResearchRepository),
     response: Response,
     state: &mut LoopState,
     emit: &mut dyn FnMut(AgentEvent),

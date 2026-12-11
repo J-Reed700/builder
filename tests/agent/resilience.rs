@@ -1,8 +1,11 @@
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
 use builder_app::agent::{Agent, ApprovalMode, pending};
 use builder_config::Profile;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Message, Role};
-use builder_core::domain::session::{SessionLocks, SessionRepository};
+use builder_core::domain::session::{
+    JournalRepository, SessionLocks, SessionRepository, TurnRepository,
+};
 use builder_provider::{Endpoint, Event, Provider, SseDecoder};
 use builder_store::{Store, ToolOutcome, ToolRunState};
 use builder_tools::Workspace;

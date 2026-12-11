@@ -9,7 +9,7 @@ use builder_app::agent::RoleTable;
 use builder_config::{
     Config, Gate, Profile, ProfileOverrides, Resolved, SessionInputs, Stack, describe_override,
 };
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{ChatListRepository, JournalRepository};
 use builder_store::{Session, Store};
 use serde_json::{Value, json};
 use std::path::Path;

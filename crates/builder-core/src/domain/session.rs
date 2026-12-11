@@ -1,13 +1,13 @@
 //! A session and its journal: the session record and the pages that list it,
-//! the messages and tool runs of the conversation, cancellation and rewind,
-//! the file checkpoints that back `/undo`, and the child sessions of
-//! subagents. [`SessionRepository`] is the port the application reaches them
-//! through.
-use crate::domain::{
-    execution::{AttemptOutcome, ToolOutcome, ToolRunState},
-    protocol::Message,
-    todo::List,
-};
+//! the messages of the conversation, cancellation and rewind, the file
+//! checkpoints that back `/undo`, and the child sessions of subagents. The
+//! application reaches them through one port per concern:
+//! [`SessionRepository`] for the records, [`ChatListRepository`] for the
+//! remote chat list, [`JournalRepository`] for the messages,
+//! [`TurnRepository`] for cutting turns short or taking them back, and
+//! [`FileCheckpointRepository`] for `/undo`. Tool runs and model attempts have
+//! their own port, [`ExecutionRepository`](super::execution::ExecutionRepository).
+use crate::domain::{protocol::Message, todo::List};
 use anyhow::Result;
 use serde::Serialize;
 use std::{
@@ -104,9 +104,17 @@ pub trait SessionLocks {
     fn lock(&self, id: &str) -> Result<Self::Guard>;
 }
 
-/// Sessions and their journals. Original rows are never deleted: compaction,
-/// rewind and clearing archive them, and every write that belongs to a turn
-/// commits with it or not at all.
+/// Another handle on the same data, for work that runs beside the one that
+/// holds this handle. Port writes take `&mut self`, so a subagent's child
+/// session, which writes while its parent's run holds the parent's handle,
+/// needs a handle of its own.
+pub trait Reopen: Sized {
+    /// A new handle on the same data, independent of this one.
+    fn reopen(&self) -> Result<Self>;
+}
+
+/// Session records: starting, finding and listing sessions, a subagent's
+/// child sessions among them.
 pub trait SessionRepository {
     /// Start a session in `workspace` with `system` as its first message and
     /// return its ID.
@@ -139,15 +147,11 @@ pub trait SessionRepository {
     ) -> Result<String>;
     /// Whether `session` is a subagent's child session.
     fn is_subagent(&self, session: &str) -> Result<bool>;
-    /// A second connection to the same journal, for work that runs beside
-    /// this one, such as a subagent's child session.
-    fn reopen(&self) -> Result<Self>
-    where
-        Self: Sized;
+}
 
-    /// Return up to 25 original rows, newest page first, with explicit pagination.
-    /// Compaction never hides originals; `include_archived` also includes rewound rows.
-    fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage>;
+/// The remote chat list: the chats a workspace has, their titles, and which
+/// are archived.
+pub trait ChatListRepository {
     /// Whether the chat `id` was archived from the remote chat list.
     fn chat_archived(&self, id: &str) -> Result<bool>;
     /// Up to 50 chats in `workspace` from `offset`, newest first: the archived
@@ -172,11 +176,20 @@ pub trait SessionRepository {
     fn rename_chat(&mut self, id: &str, title: &str) -> Result<()>;
     /// Move the chat `id` into or out of the archived list.
     fn archive_chat(&mut self, id: &str, archived: bool) -> Result<()>;
+}
+
+/// A session's journal: the messages it keeps, the context the model is sent,
+/// compaction checkpoints, and what was saved with a turn. Original rows are
+/// never deleted: compaction, rewind and clearing archive them, and every
+/// write that belongs to a turn commits with it or not at all.
+pub trait JournalRepository {
+    /// Return up to 25 original rows, newest page first, with explicit pagination.
+    /// Compaction never hides originals; `include_archived` also includes rewound rows.
+    fn history_page(&self, id: &str, before: i64, include_archived: bool) -> Result<HistoryPage>;
     /// The sequence number of the chat's newest active message, 0 when empty.
     fn chat_tip(&self, id: &str) -> Result<i64>;
     /// Whether the chat's newest active message still awaits an answer.
     fn chat_pending(&self, id: &str) -> Result<bool>;
-
     /// The context the model is sent: the active checkpoint followed by the
     /// active messages after it, or every active message when there is none.
     fn messages(&self, id: &str) -> Result<Vec<Message>>;
@@ -196,11 +209,6 @@ pub trait SessionRepository {
     fn user_sources(&self, id: &str) -> Result<Vec<(i64, Message)>>;
     /// The sequence number of the latest active user message, 0 when none.
     fn latest_user_seq(&self, session: &str) -> Result<i64>;
-    /// Call IDs stay reserved even when their turn has been rewound.
-    fn used_call_ids(&self, id: &str) -> Result<HashSet<String>>;
-    /// IDs with more than one durable tool-call occurrence, including calls in
-    /// rewound turns. A resumed batch must never borrow another call's result.
-    fn reused_call_ids(&self, id: &str) -> Result<HashSet<String>>;
     /// Map `tool_call_id -> message seq` for active tool results so deterministic
     /// micro-compaction can emit exact `history_read(seq=..., offset=0)` pointers.
     fn tool_result_seqs(&self, id: &str) -> Result<HashMap<String, i64>>;
@@ -212,51 +220,16 @@ pub trait SessionRepository {
     fn turn_context(&self, session: &str) -> Result<Option<String>>;
     /// The agent's to-do list as the active journal last wrote it.
     fn todos(&self, session: &str) -> Result<Option<List>>;
+}
 
-    /// Mark a dropped model future in the audit without changing retry context.
-    fn interrupt_attempts(&mut self, id: &str) -> Result<()>;
-    /// Record that a model request started and return its attempt ID.
-    fn begin_attempt(&mut self, id: &str) -> Result<i64>;
-    /// Record how the attempt `attempt` ended.
-    fn finish_attempt(&mut self, attempt: i64, status: AttemptOutcome, detail: &str) -> Result<()>;
-    /// Claim before executing. An existing claim is never executed automatically.
-    fn claim_tool(&mut self, session: &str, call: &str) -> Result<bool>;
-    /// Claim a call the executor guarantees has no side effects. If it is
-    /// interrupted, it closes as a retryable failure rather than uncertain.
-    fn claim_side_effect_free_tool(&mut self, session: &str, call: &str) -> Result<bool>;
-    /// Close a side-effect-free claim that never recorded a result. Returns
-    /// false, changing nothing, for any other claim state.
-    fn close_interrupted_side_effect_free_tool(
-        &mut self,
-        session: &str,
-        call: &str,
-    ) -> Result<bool>;
-    /// Whether the call has been claimed, and whether it finished.
-    fn tool_run_state(&self, session: &str, call: &str) -> Result<ToolRunState>;
-    /// The saved result of the call, if it has one.
-    fn tool_result(&self, session: &str, call: &str) -> Result<Option<String>>;
-    /// Restore a result omitted by a malformed legacy context projection.
-    /// This never claims or executes the tool. A finished run missing its
-    /// atomic result is conservatively repaired as uncertain.
-    fn restore_finished_tool_message(&mut self, session: &str, call: &str) -> Result<bool>;
-    /// Result and conversation message become durable in the same transaction.
-    fn complete_tool(&mut self, session: &str, call: &str, result: &str) -> Result<()>;
-    /// [`Self::complete_tool`] with the typed outcome of the call.
-    fn complete_tool_with_outcome(
-        &mut self,
-        session: &str,
-        call: &str,
-        result: &str,
-        outcome: ToolOutcome,
-    ) -> Result<()>;
-    /// The typed outcome of every call that recorded one, by call ID.
-    fn tool_outcomes(&self, session: &str) -> Result<HashMap<String, ToolOutcome>>;
-
+/// Turns cut short or taken back: interrupting, rewinding and clearing,
+/// which archive rows rather than delete them, and the draft a rewind leaves.
+pub trait TurnRepository {
     /// Close pending calls without executing them, and optionally commit a new
     /// instruction in the same transaction. Claimed calls remain uncertain.
     fn interrupt_turn(&mut self, id: &str, next: Option<&str>) -> Result<usize>;
     /// [`Self::interrupt_turn`] for a new instruction that comes with request
-    /// context (see [`Self::turn_context`]), committed with it or not at all.
+    /// context (see [`JournalRepository::turn_context`]), committed with it or not at all.
     /// `context` is meaningful only with `next`.
     fn interrupt_turn_with_context(
         &mut self,
@@ -301,7 +274,16 @@ pub trait SessionRepository {
     fn clear(&mut self, id: &str) -> Result<usize>;
     /// The prompt a rewind left for the user to edit, if any.
     fn composer_draft(&self, id: &str) -> Result<Option<String>>;
+    /// Sequence ID of the oldest of the last `turns` active user turns: the
+    /// `min_turn_id` that `rewind_turns` would archive from.
+    fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64>;
+    /// Return active user message `seq` IDs for `session_id` in ascending order.
+    fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>>;
+}
 
+/// The files each turn changed, recorded so that `/undo` and rewinding can
+/// put them back.
+pub trait FileCheckpointRepository {
     /// Record a file mutation against `(session_id, turn_id, path)`.
     ///
     /// Preserves the *earliest* pre-turn state (`existed`, `backup_path`,
@@ -328,9 +310,4 @@ pub trait SessionRepository {
     /// Return all backup paths still referenced by active turn checkpoints for
     /// sessions targeting `workspace`, so backup pruning never evicts them.
     fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>>;
-    /// Sequence ID of the oldest of the last `turns` active user turns: the
-    /// `min_turn_id` that `rewind_turns` would archive from.
-    fn rewind_cutoff_seq(&self, session_id: &str, turns: usize) -> Result<i64>;
-    /// Return active user message `seq` IDs for `session_id` in ascending order.
-    fn active_user_turn_seqs(&self, session_id: &str) -> Result<Vec<i64>>;
 }

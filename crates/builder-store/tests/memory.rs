@@ -1,8 +1,9 @@
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::domain::{
+    execution::ExecutionRepository,
     memory::{Memory, MemoryKind, TaskState, cosine},
     protocol::{Message, Role},
+    session::{JournalRepository, SessionRepository, TurnRepository},
 };
 use builder_store::Store;
 

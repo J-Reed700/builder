@@ -6,10 +6,11 @@ use builder_app::{
 use builder_config::Profile;
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::research::ResearchRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::domain::{
+    execution::ExecutionRepository,
     protocol::{Function, Message, Role, ToolCall},
     research::{Artifact, Phase, Request, Selector},
+    session::{JournalRepository, SessionRepository, TurnRepository},
 };
 use builder_provider::{Event, Provider};
 use builder_store::Store;

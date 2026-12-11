@@ -5,7 +5,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode};
 use builder_config::Profile;
 use builder_core::domain::image::ImageRef;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::Workspace;

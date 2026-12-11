@@ -3,9 +3,10 @@
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_config::Profile;
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::domain::{
+    execution::ExecutionRepository,
     protocol::{Function, Message, Role, ToolCall},
+    session::{JournalRepository, SessionRepository, TurnRepository},
     todo::Status,
 };
 use builder_provider::{Event, Provider};
