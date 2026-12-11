@@ -500,19 +500,42 @@ impl<P: Provider> Agent<P> {
         background: Option<bool>,
         capacity: Option<usize>,
     ) -> Result<Option<(String, ToolOutcome)>> {
-        let child_profile = match model.map(str::trim) {
-            Some(m) if !m.is_empty() && m != self.profile.model => {
-                self.profile.effective_for_model(m)
-            }
-            _ => self.profile.clone(),
-        };
-        let Some(provider) = self.provider.background_provider(&child_profile)? else {
-            return Ok(None);
-        };
         let mode = if background.unwrap_or_else(|| manager.background_by_default()) {
             SubagentMode::Background
         } else {
             SubagentMode::Foreground
+        };
+        let requested_model = match model.map(str::trim) {
+            Some(m) if !m.is_empty() => m.to_owned(),
+            _ => self.profile.model.clone(),
+        };
+        let endpoint_key = self.profile.endpoint_key();
+        let gate = self.provider.gate_status().await;
+        let gate_active = gate.is_some() || manager.is_endpoint_gate_managed(&endpoint_key);
+        let gate_loaded = gate.as_ref().and_then(|g| g.active_model.as_deref());
+        // Foreground subagents that explicitly request a different model on a
+        // llama-gate endpoint with no other active subagents fall back to the
+        // in-turn `with_child_model` path, which swaps and swaps back cleanly.
+        if mode == SubagentMode::Foreground
+            && gate_active
+            && requested_model != self.profile.model
+            && manager.active_on_endpoint(&endpoint_key) == 0
+        {
+            return Ok(None);
+        }
+        let resolved = manager.resolve_subagent_model(
+            &endpoint_key,
+            &requested_model,
+            gate.is_some(),
+            gate_loaded,
+        );
+        let child_profile = if resolved.model != self.profile.model {
+            self.profile.effective_for_model(&resolved.model)
+        } else {
+            self.profile.clone()
+        };
+        let Some(provider) = self.provider.background_provider(&child_profile)? else {
+            return Ok(None);
         };
         let child_store = store.reopen()?;
         let (session_id, fg_rx, mut detach_rx) = manager.spawn_subagent(
@@ -526,17 +549,28 @@ impl<P: Provider> Agent<P> {
                 apply_patch,
                 mode,
                 profile: self.profile.clone(),
-                requested_model: model.map(str::to_owned),
+                requested_model: Some(resolved.model.clone()),
                 workspace: self.workspace.clone(),
                 provider,
                 parallel_capacity: capacity,
+                gate_active,
             },
         )?;
         let short_id = &session_id[..8.min(session_id.len())];
+        let pin_note = resolved
+            .pinned_from
+            .as_deref()
+            .map(|orig| {
+                format!(
+                    " (running on loaded model {} instead of {orig} to avoid reloading llama-gate)",
+                    resolved.model
+                )
+            })
+            .unwrap_or_default();
         if mode == SubagentMode::Background {
             return Ok(Some((
                 format!(
-                    "Subagent started in background · {} · session {short_id}. Its report will be delivered automatically when it finishes. You can continue working.",
+                    "Subagent started in background · {} · session {short_id}{pin_note}. Its report will be delivered automatically when it finishes. You can continue working.",
                     description.trim()
                 ),
                 ToolOutcome::Succeeded,
@@ -545,7 +579,7 @@ impl<P: Provider> Agent<P> {
         let Some(fg_rx) = fg_rx else {
             return Ok(Some((
                 format!(
-                    "Subagent started in background · {} · session {short_id}.",
+                    "Subagent started in background · {} · session {short_id}{pin_note}.",
                     description.trim()
                 ),
                 ToolOutcome::Succeeded,
@@ -565,12 +599,19 @@ impl<P: Provider> Agent<P> {
         tokio::select! {
             res = fg_rx => match res {
                 Ok(done) => Ok(Some((done.output, done.outcome))),
-                Err(_) => Ok(Some((
+                Err(_) if *detach_rx.borrow() => Ok(Some((
                     format!(
                         "Subagent moved to background · {} · session {short_id}. Its report will be delivered automatically when it finishes.",
                         description.trim()
                     ),
                     ToolOutcome::Succeeded,
+                ))),
+                Err(_) => Ok(Some((
+                    format!(
+                        "ERROR: Subagent worker terminated unexpectedly without a report · {} · session {short_id}.",
+                        description.trim()
+                    ),
+                    ToolOutcome::Failed,
                 ))),
             },
             _ = detached => Ok(Some((

@@ -9,7 +9,7 @@ use builder::terminal::input::{
         TaskEntry, TasksOutcome, TranscriptOutcome, TranscriptView, browse_tasks, view_transcript,
     },
 };
-use builder_app::agent::{Agent, SubagentManager, SubagentSnapshot};
+use builder_app::agent::{Agent, FollowupSubagentRequest, SubagentManager, SubagentSnapshot};
 use builder_core::domain::{
     protocol::Role,
     session::{JournalRepository, Reopen},
@@ -165,7 +165,7 @@ pub(super) fn handle_tasks_command(
     match browse_tasks(&entries, plain)? {
         TasksOutcome::Close => Ok(()),
         TasksOutcome::Stop(id) => {
-            if subagents.stop(&id) {
+            if subagents.stop(&agent.session, &id) {
                 println!("\n  Stopped subagent.");
             }
             Ok(())
@@ -268,7 +268,7 @@ pub(super) fn inspect_subagent_transcript(
     match view_transcript(&view, plain)? {
         TranscriptOutcome::Close => Ok(()),
         TranscriptOutcome::Stop(id) => {
-            if subagents.stop(&id) {
+            if subagents.stop(&agent.session, &id) {
                 println!("\n  Stopped subagent.");
             }
             Ok(())
@@ -277,17 +277,34 @@ pub(super) fn inspect_subagent_transcript(
             session_id,
             message,
         } => {
-            if let Some(provider) = agent.provider.background_provider(&agent.profile)? {
+            let endpoint_key = agent.profile.endpoint_key();
+            let gate_active = subagents.is_endpoint_gate_managed(&endpoint_key);
+            let resolved = subagents.resolve_subagent_model(
+                &endpoint_key,
+                &agent.profile.model,
+                gate_active,
+                None,
+            );
+            let profile = if resolved.model != agent.profile.model {
+                agent.profile.effective_for_model(&resolved.model)
+            } else {
+                agent.profile.clone()
+            };
+            if let Some(provider) = agent.provider.background_provider(&profile)? {
                 let child_store = store.reopen()?;
                 subagents.send_followup_message(
                     child_store,
-                    agent.session.clone(),
-                    session_id,
-                    description,
-                    message,
-                    agent.profile.clone(),
-                    agent.workspace.clone(),
-                    provider,
+                    FollowupSubagentRequest {
+                        parent_session: agent.session.clone(),
+                        child_session: session_id,
+                        description,
+                        message,
+                        profile,
+                        workspace: agent.workspace.clone(),
+                        provider,
+                        parallel_capacity: None,
+                        gate_active,
+                    },
                 )?;
                 println!("\n  Sent follow-up message to subagent (running in background).");
             }

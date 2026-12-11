@@ -887,3 +887,467 @@ async fn advertised_four_slots_run_four_subagents_together() {
     f.run(&agent).await.0.unwrap();
     assert_eq!(agent.provider.child_requests().len(), 4);
 }
+
+#[derive(Clone)]
+struct ManagedChildScript {
+    steps: std::sync::Arc<Mutex<std::collections::VecDeque<ManagedChildStep>>>,
+    models_seen: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+type ManagedChildStep = Box<dyn Fn(&[Message]) -> anyhow::Result<Message> + Send + Sync>;
+
+struct ManagedChildDyn {
+    model: String,
+    script: ManagedChildScript,
+}
+
+impl Provider for ManagedChildDyn {
+    async fn context_capacity_for(&self, _model: &str) -> Option<usize> {
+        Some(131_072)
+    }
+
+    async fn complete(
+        &self,
+        messages: &[Message],
+        _tools: &[Value],
+        emit: &mut dyn FnMut(Event),
+    ) -> anyhow::Result<Message> {
+        self.script
+            .models_seen
+            .lock()
+            .unwrap()
+            .push(self.model.clone());
+        emit(Event::Usage(Usage {
+            prompt_tokens: Some(150),
+            completion_tokens: Some(50),
+            ..Usage::default()
+        }));
+        let step = self
+            .script
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Box::new(|_| Ok(Message::text(Role::Assistant, "done"))));
+        step(messages)
+    }
+}
+
+struct ManagedProvider {
+    parent_steps: Mutex<std::collections::VecDeque<Message>>,
+    child_script: ManagedChildScript,
+    gate_model: Mutex<Option<String>>,
+    switches: Mutex<Vec<String>>,
+}
+
+impl ManagedProvider {
+    fn new(
+        parent_steps: Vec<Message>,
+        child_steps: Vec<ManagedChildStep>,
+        gate_model: Option<&str>,
+    ) -> Self {
+        Self {
+            parent_steps: Mutex::new(parent_steps.into()),
+            child_script: ManagedChildScript {
+                steps: std::sync::Arc::new(Mutex::new(child_steps.into())),
+                models_seen: std::sync::Arc::new(Mutex::new(Vec::new())),
+            },
+            gate_model: Mutex::new(gate_model.map(str::to_owned)),
+            switches: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Provider for ManagedProvider {
+    async fn parallel_capacity(&self) -> Option<usize> {
+        Some(4)
+    }
+
+    async fn gate_status(&self) -> Option<builder_provider::GateStatus> {
+        self.gate_model
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|active_model| builder_provider::GateStatus {
+                active_model: Some(active_model),
+                switching_to: None,
+                switcher_models: vec!["planner-model".into(), "implementer-model".into()],
+                per_slot_context: Some(131_072),
+                total_slots: Some(4),
+                backend_aliases: Vec::new(),
+            })
+    }
+
+    async fn switch_model(&self, model: &str) -> anyhow::Result<bool> {
+        let mut gate = self.gate_model.lock().unwrap();
+        if gate.is_some() {
+            *gate = Some(model.to_owned());
+            self.switches.lock().unwrap().push(model.to_owned());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn background_provider(
+        &self,
+        profile: &Profile,
+    ) -> anyhow::Result<Option<Box<dyn builder_provider::DynProvider + Send + Sync>>> {
+        Ok(Some(Box::new(ManagedChildDyn {
+            model: profile.model.clone(),
+            script: self.child_script.clone(),
+        })))
+    }
+
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[Value],
+        _emit: &mut dyn FnMut(Event),
+    ) -> anyhow::Result<Message> {
+        Ok(self
+            .parent_steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Message::text(Role::Assistant, "Parent finished.")))
+    }
+}
+
+#[tokio::test]
+async fn managed_background_subagent_returns_immediately_and_queues_completion_report() {
+    use builder_app::agent::{RunOptions, SubagentManager};
+    use builder_core::domain::subagent::{SubagentRepository, SubagentStatus};
+
+    let mut f = Fixture::new();
+    std::fs::write(f.root.path().join("notes.txt"), "secret-finding-42\n").unwrap();
+
+    let manager = SubagentManager::new(true);
+    let provider = ManagedProvider::new(
+        vec![
+            calls(&[(
+                "bg-1",
+                "subagent",
+                json!({
+                    "description": "read notes",
+                    "prompt": "inspect notes.txt",
+                    "background": true
+                }),
+            )]),
+            Message::text(Role::Assistant, "Continuing while background agent works."),
+        ],
+        vec![
+            Box::new(|_| Ok(calls(&[("r1", "read_file", json!({"path": "notes.txt"}))]))),
+            Box::new(|msgs| {
+                let saw_file = msgs.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("secret-finding-42"))
+                });
+                assert!(saw_file, "child should have read notes.txt");
+                Ok(Message::text(
+                    Role::Assistant,
+                    "Found secret-finding-42 in notes.txt.",
+                ))
+            }),
+        ],
+        None,
+    );
+
+    let mut agent = Agent::new(
+        provider,
+        Profile::default(),
+        Workspace::unenforced(f.root.path()).unwrap(),
+        f.session.clone(),
+        ApprovalMode::Trust,
+        None,
+    );
+    agent
+        .run_with_options(
+            &mut f.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: None,
+                subagents: Some(std::sync::Arc::clone(&manager)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let tool_out = f.store.tool_result(&f.session, "bg-1").unwrap().unwrap();
+    assert!(
+        tool_out.contains("Subagent started in background"),
+        "expected immediate background launch reply, got: {tool_out}"
+    );
+
+    // Wait for the background worker to finish and enqueue its completion.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !manager.has_pending_completions(Some(&f.session)) && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let completions = manager.take_completions(Some(&f.session));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].status, SubagentStatus::Completed);
+    assert_eq!(completions[0].actions, 1);
+    assert!(completions[0].report.contains("secret-finding-42"));
+
+    let persisted = f.store.list_subagents(&f.session).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].status, SubagentStatus::Completed);
+}
+
+#[tokio::test]
+async fn managed_foreground_subagent_crash_reports_failure_not_backgrounded() {
+    use builder_app::agent::{RunOptions, SubagentManager};
+
+    let mut f = Fixture::new();
+    let manager = SubagentManager::new(false);
+    let provider = ManagedProvider::new(
+        vec![
+            calls(&[(
+                "fg-crash",
+                "subagent",
+                json!({
+                    "description": "crashing task",
+                    "prompt": "trigger panic",
+                    "background": false
+                }),
+            )]),
+            Message::text(Role::Assistant, "Observed subagent failure."),
+        ],
+        vec![Box::new(|_| panic!("boom in foreground subagent"))],
+        None,
+    );
+
+    let mut agent = Agent::new(
+        provider,
+        Profile::default(),
+        Workspace::unenforced(f.root.path()).unwrap(),
+        f.session.clone(),
+        ApprovalMode::Trust,
+        None,
+    );
+    agent
+        .run_with_options(
+            &mut f.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: None,
+                subagents: Some(std::sync::Arc::clone(&manager)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let tool_out = f
+        .store
+        .tool_result(&f.session, "fg-crash")
+        .unwrap()
+        .unwrap();
+    assert!(
+        tool_out.contains("boom in foreground subagent"),
+        "expected crash error, got: {tool_out}"
+    );
+    assert!(
+        !tool_out.contains("moved to background"),
+        "crashed foreground subagent must never report moved to background: {tool_out}"
+    );
+    assert_eq!(
+        f.store.tool_outcomes(&f.session).unwrap().get("fg-crash"),
+        Some(&ToolOutcome::Failed)
+    );
+    assert_eq!(manager.active_count(Some(&f.session)), 0);
+}
+
+#[tokio::test]
+async fn managed_gate_model_switch_defers_while_subagent_runs_and_pins_subsequent_subagents() {
+    use builder_app::agent::{
+        MacroPhase, RouteTransition, RunOptions, SubagentManager, TransitionReason,
+    };
+    use std::sync::{Arc, Barrier};
+
+    let mut f = Fixture::new();
+    let manager = SubagentManager::new(true);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+
+    let profile = Profile {
+        model: "planner-model".into(),
+        base_url: "http://127.0.0.1:8099/v1".into(),
+        ..Profile::default()
+    };
+
+    let provider = ManagedProvider::new(
+        vec![
+            // Round 1: launch background subagent on planner-model
+            calls(&[(
+                "bg-plan",
+                "subagent",
+                json!({
+                    "description": "scan repo",
+                    "prompt": "inspect code",
+                    "background": true
+                }),
+            )]),
+            Message::text(Role::Assistant, "Waiting on plan."),
+        ],
+        vec![
+            Box::new(move |_| {
+                entered_c.wait();
+                release_c.wait();
+                Ok(Message::text(Role::Assistant, "Plan scan complete."))
+            }),
+            Box::new(|_| Ok(Message::text(Role::Assistant, "Second scan complete."))),
+        ],
+        Some("planner-model"),
+    );
+
+    let mut agent = Agent::new(
+        provider,
+        profile.clone(),
+        Workspace::unenforced(f.root.path()).unwrap(),
+        f.session.clone(),
+        ApprovalMode::Trust,
+        None,
+    );
+    agent
+        .run_with_options(
+            &mut f.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: None,
+                subagents: Some(Arc::clone(&manager)),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait until the background subagent is definitely running on planner-model.
+    entered.wait();
+
+    // Attempt a routed same-endpoint switch to implementer-model while subagent runs.
+    let transition = RouteTransition {
+        from_phase: MacroPhase::Plan,
+        to_phase: MacroPhase::Implement,
+        from_profile: "local".into(),
+        to_profile: "local".into(),
+        from_model: "planner-model".into(),
+        to_model: "implementer-model".into(),
+        same_endpoint: true,
+        target_profile: {
+            let mut p = profile.clone();
+            p.model = "implementer-model".into();
+            p
+        },
+        reason: TransitionReason::ImplementationEntered,
+    };
+    let mut notices = Vec::new();
+    let applied = tokio::time::timeout(
+        Duration::from_millis(500),
+        agent.apply_transition_gated(&transition, Some(&manager), &mut |ev| {
+            if let AgentEvent::SubagentNotice(msg) = ev {
+                notices.push(msg);
+            }
+        }),
+    )
+    .await
+    .expect("routed switch must defer immediately instead of hanging")
+    .unwrap();
+    assert!(!applied, "switch must defer while planner subagent runs");
+    assert!(
+        notices.iter().any(|n| n.contains("Deferring model switch")),
+        "expected deferral notice, got: {notices:?}"
+    );
+    assert!(
+        agent.provider.switches.lock().unwrap().is_empty(),
+        "must not invoke switch_model while subagent is running"
+    );
+
+    // Let the planner subagent finish.
+    release.wait();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while manager.active_count(Some(&f.session)) > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Now the same transition succeeds and pins implementer-model on this gate endpoint.
+    let applied = agent
+        .apply_transition_gated(&transition, Some(&manager), &mut |_| {})
+        .await
+        .unwrap();
+    assert!(applied);
+    assert_eq!(
+        *agent.provider.switches.lock().unwrap(),
+        vec!["implementer-model".to_owned()]
+    );
+
+    // A newly spawned background subagent requesting planner-model must be pinned
+    // to implementer-model so it never reloads llama-gate back!
+    let _ = manager.take_completions(Some(&f.session));
+    agent.submit(&mut f.store, "spawn another check").unwrap();
+    agent
+        .provider
+        .parent_steps
+        .lock()
+        .unwrap()
+        .push_back(calls(&[(
+            "bg-after",
+            "subagent",
+            json!({
+                "description": "post-switch check",
+                "prompt": "check",
+                "model": "planner-model",
+                "background": true
+            }),
+        )]));
+    agent
+        .provider
+        .parent_steps
+        .lock()
+        .unwrap()
+        .push_back(Message::text(Role::Assistant, "Done."));
+    agent
+        .run_with_options(
+            &mut f.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: None,
+                subagents: Some(Arc::clone(&manager)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let after_out = f
+        .store
+        .tool_result(&f.session, "bg-after")
+        .unwrap()
+        .unwrap();
+    assert!(
+        after_out.contains("running on loaded model implementer-model instead of planner-model"),
+        "expected pinning note in tool output, got: {after_out}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !manager.has_pending_completions(Some(&f.session)) && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let models_seen = agent
+        .provider
+        .child_script
+        .models_seen
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        models_seen.last().map(String::as_str),
+        Some("implementer-model")
+    );
+}

@@ -161,8 +161,10 @@ pub(crate) async fn run(
     loop {
         reap_memory_task(&mut memory_task);
         if let Some(req) = subagents.take_approval(Some(&agent.session)) {
-            let allowed = prompt_subagent_approval(&req);
-            let _ = req.reply.send(allowed);
+            if !req.is_cancelled() {
+                let allowed = prompt_subagent_approval(&req);
+                let _ = req.respond(allowed);
+            }
             continue;
         }
         let messages = store.messages(&agent.session)?;
@@ -192,9 +194,11 @@ pub(crate) async fn run(
         let prompt = match input {
             builder::terminal::input::Input::Submit(prompt) => prompt,
             builder::terminal::input::Input::SubagentApproval => {
-                if let Some(req) = subagents.take_approval(Some(&agent.session)) {
+                if let Some(req) = subagents.take_approval(Some(&agent.session))
+                    && !req.is_cancelled()
+                {
                     let allowed = prompt_subagent_approval(&req);
-                    let _ = req.reply.send(allowed);
+                    let _ = req.respond(allowed);
                 }
                 continue;
             }
@@ -239,7 +243,7 @@ pub(crate) async fn run(
                 continue;
             }
             builder::terminal::input::Input::StopSubagent(call_id) => {
-                if subagents.stop(&call_id) {
+                if subagents.stop(&agent.session, &call_id) {
                     println!("\n  Stopped subagent.");
                 }
                 continue;
