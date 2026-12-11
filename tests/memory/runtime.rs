@@ -142,7 +142,7 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
 }
 
 #[tokio::test]
-async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_evidence() {
+async fn automatic_extraction_persists_findings_and_task_and_corrects_invented_evidence() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
     let workspace = Workspace::unenforced(home.path()).unwrap();
@@ -171,32 +171,23 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
                 (&window(32768), &mut |_| {})
             )
             .await
-            .is_err()
+            .unwrap()
     );
+    // The invented citation is named and corrected in the same extraction.
+    let requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let correction = requests[1].last().unwrap().content.clone().unwrap();
     assert!(
+        correction.contains("findings[0]: cite at least one call_id from eligible_evidence"),
+        "{correction}"
+    );
+    assert_eq!(
         store
             .memory_list(&MemoryRuntime::scope(&workspace))
             .unwrap()
-            .is_empty()
+            .len(),
+        1
     );
-    // The failed batch is not committed and the cursor does not advance, so a
-    // fresh runtime (restart) reconsiders the same evidence instead of
-    // permanently skipping it.
-    let memory = MemoryRuntime::lexical();
-    assert!(
-        memory
-            .extract(
-                &provider,
-                &mut store,
-                &session,
-                &workspace,
-                true,
-                (&window(32768), &mut |_| {})
-            )
-            .await
-            .unwrap()
-    );
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
     read(&mut store, &session, &workspace, "read1_fresh").await;
     *provider.replies.lock().unwrap() = vec![response("read1_fresh")];
     // A later idle pass (fresh runtime) extracts the new evidence batch.
@@ -232,7 +223,7 @@ async fn automatic_extraction_persists_findings_and_task_and_rejects_invented_ev
 }
 
 #[tokio::test]
-async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
+async fn unreadable_extraction_output_is_corrected_then_retried_later() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "{\"shield_chance\":0.025}").unwrap();
     let workspace = Workspace::unenforced(home.path()).unwrap();
@@ -248,6 +239,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
     );
     let provider = Replies {
         replies: Mutex::new(vec![
+            Message::text(Role::Assistant, "Here is a summary of the session."),
             Message::text(Role::Assistant, "Here is a summary of the session."),
             Message::text(Role::Assistant, fenced),
         ]),
@@ -274,6 +266,8 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
             .is_empty()
     );
     assert!(store.memory_task(&session).unwrap().is_none());
+    // One correction was asked for; a reply it did not change ends the try.
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
     // After a restart the same batch is reconsidered, and prose-wrapped JSON
     // is recovered instead of discarded.
     let memory = MemoryRuntime::lexical();
@@ -290,7 +284,7 @@ async fn malformed_extraction_output_is_not_saved_and_is_recovered_on_retry() {
             .await
             .unwrap()
     );
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
     assert_eq!(
         store.memory_task(&session).unwrap().unwrap().next_action,
         "change shield chance"
@@ -947,7 +941,7 @@ async fn local_semantic_vectors_persist_and_retrieve_offline() {
 }
 
 #[tokio::test]
-async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_retries() {
+async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_corrects() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("rates.json"), "shield_chance is 0.025").unwrap();
     let workspace = Workspace::unenforced(home.path()).unwrap();
@@ -975,17 +969,11 @@ async fn idle_extraction_finds_a_single_read_behind_long_non_read_history_and_re
         requests: Mutex::new(vec![]),
     };
     let memory = MemoryRuntime::lexical();
-    assert!(
-        memory
-            .maintain(&provider, &mut store, &session, &workspace, &window(32768))
-            .await
-            .is_err()
-    );
-    assert_eq!(store.memory_extraction_cursor(&session).unwrap(), 0);
     memory
         .maintain(&provider, &mut store, &session, &workspace, &window(32768))
         .await
         .unwrap();
+    assert_ne!(store.memory_extraction_cursor(&session).unwrap(), 0);
     assert_eq!(
         store
             .memory_list(&MemoryRuntime::scope(&workspace))
