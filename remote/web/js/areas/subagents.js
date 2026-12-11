@@ -1,0 +1,142 @@
+// Live subagent panel below the composer, /tasks modal, and child transcript viewer.
+import { api } from '../core/api.js';
+import { $, button, card, el, empty, error, fmtTokens, notice, tag } from '../core/dom.js';
+import { prose } from '../core/markdown.js';
+import { app } from '../core/state.js';
+
+let currentChild = null;
+
+export function formatContext(used, windowSize) {
+  if (windowSize > 0) return `${fmtTokens(used)}/${fmtTokens(windowSize)}`;
+  return used > 0 ? fmtTokens(used) : '';
+}
+
+export function formatElapsed(ms) {
+  const secs = Math.floor(ms / 1000);
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
+}
+
+function isActive(status) {
+  return status === 'running' || status === 'waiting_approval';
+}
+
+function rowMeta(item) {
+  const parts = [];
+  if (item.activity) parts.push(item.activity);
+  parts.push(`${item.actions} ${item.actions === 1 ? 'action' : 'actions'}`);
+  const ctx = formatContext(item.context_used, item.context_window);
+  if (ctx) parts.push(ctx);
+  if (item.elapsed_ms > 0) parts.push(formatElapsed(item.elapsed_ms));
+  return parts.join(' · ');
+}
+
+export function renderSubagents() {
+  const panel = $('subagents-panel'), list = $('subagents-list');
+  const rows = app.subagents.filter(s => !app.selected || s.parent_id === app.selected);
+  panel.hidden = !rows.length;
+  if (!rows.length) { list.replaceChildren(); return; }
+  list.replaceChildren(...rows.map(item => {
+    const row = el('div', `subagent-row status-${item.status}`);
+    const info = el('div', 'subagent-info');
+    info.append(
+      el('strong', 'subagent-desc', item.description),
+      el('span', 'subagent-meta', rowMeta(item)),
+    );
+    const actions = el('div', 'subagent-actions');
+    actions.append(button('Inspect', () => openSubagentTranscript(item.session_id, item), 'quiet'));
+    if (isActive(item.status)) {
+      actions.append(button('Stop', () => stopSubagent(item.parent_id, item.call_id), 'quiet danger'));
+    }
+    row.append(info, actions);
+    return row;
+  }));
+}
+
+async function stopSubagent(parentId, subagentId) {
+  try {
+    await api(`sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/stop`, {});
+    notice('Stop requested for subagent.');
+  } catch (e) { error(e.message); }
+}
+
+export async function openTasks() {
+  if (!app.selected) { notice('Open a chat to view its subagent tasks.'); return; }
+  $('tasks-dialog').showModal();
+  await loadTasks();
+}
+
+async function loadTasks() {
+  const list = $('tasks-list');
+  list.replaceChildren(empty('Loading subagent tasks…'));
+  try {
+    const { subagents } = await api(`sessions/${encodeURIComponent(app.selected)}/subagents`);
+    if (!subagents.length) { list.replaceChildren(empty('No subagent tasks in this chat yet.')); return; }
+    list.replaceChildren(...subagents.map(item => {
+      const tags = [tag(item.status.replace('_', ' ')), ...(item.model ? [tag(item.model)] : []), tag(rowMeta(item))];
+      const actions = [button('Transcript', () => { $('tasks-dialog').close(); openSubagentTranscript(item.session_id, item); }, 'quiet')];
+      if (isActive(item.status)) {
+        actions.push(button('Stop', async () => { await stopSubagent(app.selected, item.call_id); await loadTasks(); }, 'quiet danger'));
+      }
+      return card(item.description, tags, actions, item.error || item.summary || '');
+    }));
+  } catch (e) { error(e.message); list.replaceChildren(empty('Could not load tasks.')); }
+}
+
+export async function openSubagentTranscript(sessionId, meta) {
+  currentChild = { sessionId, meta };
+  $('subagent-title').textContent = meta.description;
+  $('subagent-meta').textContent = [meta.status.replace('_', ' '), meta.model, rowMeta(meta)].filter(Boolean).join(' · ');
+  $('subagent-stop').hidden = !isActive(meta.status);
+  $('subagent-dialog').showModal();
+  await loadTranscript();
+}
+
+async function loadTranscript() {
+  if (!currentChild) return;
+  const body = $('subagent-messages');
+  body.replaceChildren(empty('Loading transcript…'));
+  try {
+    const page = await api(`sessions/${encodeURIComponent(currentChild.sessionId)}/messages`);
+    const items = page.entries.filter(e => e.message.role !== 'system');
+    if (!items.length) { body.replaceChildren(empty('No messages recorded yet.')); return; }
+    body.replaceChildren(...items.map(entry => {
+      const msg = entry.message;
+      const block = el('article', `message ${msg.role}`);
+      block.append(el('div', 'role', msg.role));
+      if (msg.content) block.append(prose(msg.content));
+      if (msg.tool_calls?.length) {
+        block.append(el('pre', 'tool-calls', msg.tool_calls.map(c => `${c.function.name}(${c.function.arguments})`).join('\n')));
+      }
+      return block;
+    }));
+  } catch (e) { error(e.message); body.replaceChildren(empty('Could not load transcript.')); }
+}
+
+export function resetSubagents() {
+  currentChild = null;
+  $('subagents-panel').hidden = true;
+  $('subagents-list').replaceChildren();
+}
+
+$('tasks-close').onclick = () => $('tasks-dialog').close();
+$('tasks-refresh').onclick = () => loadTasks();
+$('subagent-close').onclick = () => { currentChild = null; $('subagent-dialog').close(); };
+$('subagent-refresh').onclick = () => loadTranscript();
+$('subagent-stop').onclick = async () => {
+  if (!currentChild || !app.selected) return;
+  await stopSubagent(app.selected, currentChild.meta.call_id);
+  $('subagent-stop').hidden = true;
+};
+$('subagent-message-form').onsubmit = async event => {
+  event.preventDefault();
+  if (!currentChild || !app.selected) return;
+  const input = $('subagent-message-input'), message = input.value.trim();
+  if (!message) return;
+  input.disabled = true;
+  try {
+    await api(`sessions/${encodeURIComponent(app.selected)}/subagents/${encodeURIComponent(currentChild.sessionId)}/message`, { message });
+    input.value = '';
+    notice('Follow-up sent to subagent.');
+  } catch (e) { error(e.message); }
+  finally { input.disabled = false; }
+};

@@ -8,6 +8,7 @@ import { metadata, openSession, renderSessions, resetSessions, sessions } from '
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
 import { clearCommands, loadCommands } from './shell.js';
+import { renderSubagents, resetSubagents } from './subagents.js';
 import { active, app, state } from '../core/state.js';
 import { history } from './transcript.js';
 
@@ -60,14 +61,16 @@ export async function refresh() {
   polling = true;
   try {
     const result = await api('status'); if (!app.token) return;
-    app.states = result.states; $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
+    app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || [];
+    $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
     applyApprovalCeiling(result);
     const current = state().approval_mode || $('approval-mode').value;
     $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
     $('permission').setAttribute('data-mode', current);
-    controls(); renderSessions();
+    controls(); renderSessions(); renderSubagents();
     const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
-    const quiet = allKey === runsKey && !app.states.some(s => active(s) || s.phase === 'maintaining');
+    const activeSubagents = app.subagents.some(sa => sa.status === 'running' || sa.status === 'waiting_approval');
+    const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
     idleSteps = quiet ? idleSteps + 1 : 0;
     if (allKey !== runsKey) { runsKey = allKey; await sessions(); }
     const s = state(), key = [s.run_id, s.phase, s.notices?.length, s.transcript_version, app.selected].join('|');
@@ -101,14 +104,14 @@ async function connect(value, remember) {
     error(e.message);
   }
 }
-const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dialog', 'file-dialog', 'settings-dialog', 'memory-dialog', 'schedules-dialog', 'doctor-dialog'];
+const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dialog', 'file-dialog', 'settings-dialog', 'memory-dialog', 'schedules-dialog', 'doctor-dialog', 'tasks-dialog', 'subagent-dialog'];
 $('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
   app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
-  resetFiles(); resetModels(); $('model').replaceChildren();
+  resetFiles(); resetModels(); resetSubagents(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
-  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
+  app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;
   $('messages').replaceChildren(); $('sessions').replaceChildren(); $('prompt').value = ''; $('error').hidden = true; $('toast').hidden = true;
 };

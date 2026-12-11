@@ -265,6 +265,13 @@ pub const COMMANDS: &[Command] = &[
         "/image PATH",
         false,
     ),
+    row(
+        "/tasks",
+        Session,
+        "List running and finished subagents and inspect their transcripts",
+        "/tasks",
+        true,
+    ),
     row("/exit", Session, "Save and leave", "/exit", false),
 ];
 

@@ -177,7 +177,10 @@ where
             store,
             &mut |_| {},
             &mut |_| false,
-            crate::agent::RunOptions { router },
+            crate::agent::RunOptions {
+                router,
+                subagents: None,
+            },
         )
         .await?;
     ensure!(

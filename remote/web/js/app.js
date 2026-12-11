@@ -10,6 +10,7 @@ import './areas/schedules.js';
 import './areas/sessions.js';
 import './areas/settings.js';
 import './areas/shell.js';
+import './areas/subagents.js';
 import './areas/transcript.js';
 
 initialize(maybeSendQueued);

@@ -17,6 +17,9 @@ use builder_core::domain::{
     session::{
         FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput, TurnRepository,
     },
+    subagent::{
+        SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentStartMeta, SubagentStatus,
+    },
     usage::UsageRepository,
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
@@ -35,10 +38,10 @@ pub const WORKTREE_SYSTEM: &str = "You are a Builder worktree subagent. The main
 
 /// Tools a read-only subagent may see. Its read-only approval mode independently
 /// denies anything else a model might still request.
-const INSPECTION_TOOLS: [&str; 4] = ["list_files", "read_file", "search", "code_search"];
+pub(super) const INSPECTION_TOOLS: [&str; 4] = ["list_files", "read_file", "search", "code_search"];
 /// Tools a worktree-isolated subagent may see inside its temporary git worktree.
 /// Background daemons, memory writes, todos, and nested subagents are excluded.
-const WORKTREE_TOOLS: [&str; 9] = [
+pub(super) const WORKTREE_TOOLS: [&str; 9] = [
     "list_files",
     "read_file",
     "search",
@@ -49,13 +52,13 @@ const WORKTREE_TOOLS: [&str; 9] = [
     "apply_patch",
     "shell",
 ];
-const MAX_REPORT_BYTES: usize = 16 * 1024;
+pub(super) const MAX_REPORT_BYTES: usize = 16 * 1024;
 const MAX_WORKTREE_DIFF_BYTES: usize = 12 * 1024;
-const MAX_WORKTREE_REPORT_BYTES: usize = 24 * 1024;
+pub(super) const MAX_WORKTREE_REPORT_BYTES: usize = 24 * 1024;
 /// Exploration is a subagent's whole job, so its focus guard starts later
 /// than the parent's and ends in a tool-free report.
-const FOCUS_CALLS: usize = 40;
-const FOCUS_RECOVERY_CALLS: usize = 16;
+pub(super) const FOCUS_CALLS: usize = 40;
+pub(super) const FOCUS_RECOVERY_CALLS: usize = 16;
 const CONCLUDE: &str = "[Builder runtime, not a new request] Stop investigating: tools are no longer available. Write your final report now from what you already found. Answer the delegated question as far as the evidence allows, cite paths with line numbers, and state what remains unknown.";
 /// Longest request summary in an evidence report.
 const EVIDENCE_REQUEST_BYTES: usize = 200;
@@ -67,17 +70,39 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 /// reading a prompt or summarizing context between two tool calls, so those
 /// phases are reported too. Requests made while the child compacts its own
 /// context count as compaction, not as rounds.
-#[derive(Default)]
-struct Progress {
-    actions: usize,
-    rounds: usize,
+pub(super) struct Progress {
+    pub(super) actions: usize,
+    pub(super) rounds: usize,
+    pub(super) context_used: usize,
+    pub(super) total_tokens: u64,
     compacting: Option<f64>,
     last: Option<(Discriminant<SubagentActivity>, Instant)>,
 }
 
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Progress {
-    fn observe(&mut self, event: AgentEvent, now: Instant) -> Option<SubagentActivity> {
+    pub(super) fn new() -> Self {
+        Self {
+            actions: 0,
+            rounds: 0,
+            context_used: 0,
+            total_tokens: 0,
+            compacting: None,
+            last: None,
+        }
+    }
+
+    pub(super) fn observe(&mut self, event: AgentEvent, now: Instant) -> Option<SubagentActivity> {
         let activity = match event {
+            AgentEvent::PromptSize { tokens } => {
+                self.context_used = tokens;
+                return None;
+            }
             AgentEvent::ToolFinished { name, detail, .. } => {
                 self.actions += 1;
                 SubagentActivity::Tool { name, detail }
@@ -119,7 +144,13 @@ impl Progress {
                     SubagentActivity::Preparing
                 }
                 (None, Event::Delta(_)) => SubagentActivity::Writing,
-                (None, Event::Usage(_)) => return None,
+                (None, Event::Usage(usage)) => {
+                    self.total_tokens = self
+                        .total_tokens
+                        .saturating_add(usage.prompt_tokens.unwrap_or(0))
+                        .saturating_add(usage.completion_tokens.unwrap_or(0));
+                    return None;
+                }
             },
             _ => return None,
         };
@@ -352,6 +383,21 @@ impl<P: Provider> Agent<P> {
         self.with_child_model(requested_model, async |profile| {
             let mut child_store = store.reopen()?;
             let session = child_store.create_subagent(&self.session, &call.id, &title, system)?;
+            let isolation = if approval == ApprovalMode::Trust {
+                SubagentIsolation::Worktree
+            } else {
+                SubagentIsolation::ReadOnly
+            };
+            let _ = child_store.record_subagent_start(
+                &session,
+                &SubagentStartMeta {
+                    description: progress_label.as_str(),
+                    model: &profile.model,
+                    isolation,
+                    mode: SubagentMode::Foreground,
+                    context_window: Some(profile.context_tokens),
+                },
+            );
             self.seed_calibration(
                 &mut child_store,
                 &session,
@@ -376,17 +422,26 @@ impl<P: Provider> Agent<P> {
                 None,
             );
 
+            let context_window = child.effective_context().await;
+            let started_at = Instant::now();
             let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
-            let mut progress = Progress::default();
+            let mut progress = Progress::new();
             let reporting = Cell::new(false);
+            let model_name = profile.model.clone();
             let mut forward = |event: AgentEvent| {
                 if let Some(activity) = progress.observe(event, Instant::now()) {
                     (emit.borrow_mut())(AgentEvent::SubagentProgress {
                         call_id: call.id.clone(),
+                        session_id: Some(session.clone()),
                         description: progress_label.clone(),
+                        model: model_name.clone(),
                         actions: progress.actions,
                         round: progress.rounds,
                         reporting: reporting.get(),
+                        context_used: progress.context_used,
+                        context_window: Some(context_window),
+                        total_tokens: progress.total_tokens,
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
                         activity,
                     });
                 }
@@ -418,6 +473,30 @@ impl<P: Provider> Agent<P> {
                     .await
                     .with_context(|| format!("its run had stopped: {stopped:#}")),
             };
+            let (status, summary_str, error_str) = match &written {
+                Ok(text) => (
+                    SubagentStatus::Completed,
+                    text.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(str::to_owned),
+                    None,
+                ),
+                Err(err) => (SubagentStatus::Failed, None, Some(format!("{err:#}"))),
+            };
+            let _ = child_store.finish_subagent(
+                &session,
+                &SubagentFinishMeta {
+                    status,
+                    actions: progress.actions,
+                    context_used: progress.context_used,
+                    context_window: Some(context_window),
+                    total_tokens: progress.total_tokens,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    summary: summary_str.as_deref(),
+                    error: error_str.as_deref(),
+                },
+            );
             Ok(ChildRun {
                 written,
                 calls: progress.actions,
@@ -610,38 +689,7 @@ impl<P: Provider> Agent<P> {
         store: &mut (impl JournalRepository + FileCheckpointRepository),
         worktree: &IsolatedWorktree,
     ) -> ApplyOutcome {
-        let refuse = |reason: String| ApplyOutcome {
-            error: Some(anyhow::anyhow!(
-                "no undo records can be saved ({reason}), so nothing was applied"
-            )),
-            ..ApplyOutcome::default()
-        };
-        // Tools only run in answer to a user message, so this is not expected.
-        let turn_id = match store.latest_user_seq(&self.session) {
-            Ok(turn_id) if turn_id > 0 => turn_id,
-            Ok(_) => return refuse("the session has no user turn".into()),
-            Err(error) => return refuse(format!("{error:#}")),
-        };
-        let mut record = |checkpoint: &WorktreeFileCheckpoint| -> Result<()> {
-            store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
-                session_id: &self.session,
-                turn_id,
-                path: &checkpoint.path,
-                existed: checkpoint.existed,
-                backup_path: checkpoint.backup_path.as_deref(),
-                before_sha256: checkpoint.before_sha256.as_deref(),
-                after_sha256: checkpoint.after_sha256.as_deref(),
-            })?;
-            // The backup is referenced now, so no prune may take it.
-            let referenced = store.referenced_backup_paths_for_workspace(self.workspace.root())?;
-            self.workspace.set_protected_backups(referenced);
-            Ok(())
-        };
-        let outcome = worktree.apply_to_parent(&self.workspace, &mut record).await;
-        if let Ok(referenced) = store.referenced_backup_paths_for_workspace(self.workspace.root()) {
-            let _ = self.workspace.prune_backups(&referenced);
-        }
-        outcome
+        apply_worktree_changes(&self.workspace, &self.session, store, worktree).await
     }
 
     /// The tool-free request for the child's report, after its tool rounds,
@@ -650,7 +698,7 @@ impl<P: Provider> Agent<P> {
     /// and, like a normal round, retries a response cut off by the output
     /// limit once with more room: a reasoning model can spend the whole
     /// allowance before it writes anything.
-    async fn report(
+    pub(super) async fn report(
         &self,
         store: &mut (impl JournalRepository + ExecutionRepository + TurnRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
@@ -711,7 +759,47 @@ impl<P: Provider> Agent<P> {
     }
 }
 
-fn validate_subagent_inputs(description: &str, prompt: &str) -> Result<()> {
+pub(super) async fn apply_worktree_changes(
+    parent_workspace: &builder_tools::Workspace,
+    parent_session: &str,
+    store: &mut (impl JournalRepository + FileCheckpointRepository),
+    worktree: &IsolatedWorktree,
+) -> ApplyOutcome {
+    let refuse = |reason: String| ApplyOutcome {
+        error: Some(anyhow::anyhow!(
+            "no undo records can be saved ({reason}), so nothing was applied"
+        )),
+        ..ApplyOutcome::default()
+    };
+    let turn_id = match store.latest_user_seq(parent_session) {
+        Ok(turn_id) if turn_id > 0 => turn_id,
+        Ok(_) => return refuse("the session has no user turn".into()),
+        Err(error) => return refuse(format!("{error:#}")),
+    };
+    let mut record = |checkpoint: &WorktreeFileCheckpoint| -> Result<()> {
+        store.record_turn_file_checkpoint(&TurnFileCheckpointInput {
+            session_id: parent_session,
+            turn_id,
+            path: &checkpoint.path,
+            existed: checkpoint.existed,
+            backup_path: checkpoint.backup_path.as_deref(),
+            before_sha256: checkpoint.before_sha256.as_deref(),
+            after_sha256: checkpoint.after_sha256.as_deref(),
+        })?;
+        let referenced = store.referenced_backup_paths_for_workspace(parent_workspace.root())?;
+        parent_workspace.set_protected_backups(referenced);
+        Ok(())
+    };
+    let outcome = worktree
+        .apply_to_parent(parent_workspace, &mut record)
+        .await;
+    if let Ok(referenced) = store.referenced_backup_paths_for_workspace(parent_workspace.root()) {
+        let _ = parent_workspace.prune_backups(&referenced);
+    }
+    outcome
+}
+
+pub(super) fn validate_subagent_inputs(description: &str, prompt: &str) -> Result<()> {
     ensure!(
         !description.trim().is_empty() && !prompt.trim().is_empty(),
         "A subagent needs a description and a prompt"
@@ -725,21 +813,21 @@ fn validate_subagent_inputs(description: &str, prompt: &str) -> Result<()> {
 }
 
 /// Everything a worktree subagent's result tells the parent.
-struct WorktreeReport<'a> {
-    header_prefix: &'a str,
-    description: &'a str,
-    calls: usize,
-    session: &'a str,
-    summary: &'a str,
-    changed_files: &'a [ChangedFile],
-    diff: &'a str,
+pub(super) struct WorktreeReport<'a> {
+    pub(super) header_prefix: &'a str,
+    pub(super) description: &'a str,
+    pub(super) calls: usize,
+    pub(super) session: &'a str,
+    pub(super) summary: &'a str,
+    pub(super) changed_files: &'a [ChangedFile],
+    pub(super) diff: &'a str,
     /// What happened to the parent workspace; see [`describe_apply`].
-    apply: String,
-    warnings: &'a [String],
+    pub(super) apply: String,
+    pub(super) warnings: &'a [String],
 }
 
 impl WorktreeReport<'_> {
-    fn render(&self) -> String {
+    pub(super) fn render(&self) -> String {
         let mut out = format!(
             "{} · {} · worktree · {} tool calls · session {}\n\n{}\n\n---\nWorktree changes:\n",
             self.header_prefix,
@@ -777,7 +865,11 @@ impl WorktreeReport<'_> {
 
 /// One line saying what an apply did to the parent workspace, including what
 /// a refusal or failure left unapplied.
-fn describe_apply(requested: bool, changed: &[ChangedFile], apply: &ApplyOutcome) -> String {
+pub(super) fn describe_apply(
+    requested: bool,
+    changed: &[ChangedFile],
+    apply: &ApplyOutcome,
+) -> String {
     if let Some(error) = &apply.error {
         return if apply.applied.is_empty() {
             format!(
@@ -819,7 +911,7 @@ fn clip_diff(text: &str, limit: usize) -> String {
 }
 
 /// The child's own answer, when its run ended with one.
-fn final_answer(messages: &[Message]) -> Option<String> {
+pub(super) fn final_answer(messages: &[Message]) -> Option<String> {
     messages
         .last()
         .filter(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
@@ -830,7 +922,7 @@ fn final_answer(messages: &[Message]) -> Option<String> {
 /// What the parent receives when no report could be written. Reads become a
 /// list of paths, since their content can be read again; the size limit goes
 /// to what searches and listings found, which is what the subagent learned.
-fn evidence(
+pub(super) fn evidence(
     description: &str,
     session: &str,
     calls: usize,
@@ -943,7 +1035,7 @@ fn clip_line(text: &str, limit: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub(super) fn clip(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
