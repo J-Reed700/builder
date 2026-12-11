@@ -507,6 +507,7 @@ for line in sys.stdin:
             &mut |_| true,
             RunOptions {
                 router: Some(&mut plan_router),
+                subagents: None,
             },
         )
         .await
@@ -877,6 +878,7 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
             &mut |_| true,
             RunOptions {
                 router: Some(&mut router),
+                subagents: None,
             },
         )
         .await

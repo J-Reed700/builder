@@ -161,6 +161,10 @@ pub fn definitions_with_pipeline_and_phase(
                     "type": "string",
                     "minLength": 1,
                     "description": "Optional model override for this subagent; omit to inherit the parent model"
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Run in the background without blocking the main turn (its report arrives automatically when done). Omit to use the session default; set false to wait for the result before continuing"
                 }
             }),
             &["description", "prompt"],

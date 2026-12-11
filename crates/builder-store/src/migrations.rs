@@ -6,7 +6,7 @@ use rusqlite::{Connection, TransactionBehavior};
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version <= 23,
+        version <= 24,
         "Session database was created by a newer Builder version; upgrade Builder"
     );
     if version < 22 {
@@ -31,7 +31,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // connection waited for the writer lock.
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 23,
+            version <= 24,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
@@ -190,11 +190,25 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             .context("Authoritative journal is busy while applying a schema migration")?;
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 23,
+            version <= 24,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         if version < 23 {
             images::add_last_used(&tx)?;
+        }
+        tx.commit()?;
+    }
+    if version < 24 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Authoritative journal is busy while applying a schema migration")?;
+        version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= 24,
+            "Session database was created by a newer Builder version; upgrade Builder"
+        );
+        if version < 24 {
+            sessions::add_subagent_metadata(&tx)?;
         }
         tx.commit()?;
     }

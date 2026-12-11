@@ -11,5 +11,6 @@ pub mod protocol;
 pub mod research;
 pub mod schedule;
 pub mod session;
+pub mod subagent;
 pub mod todo;
 pub mod usage;
