@@ -215,7 +215,7 @@ max_output_tokens = 1024
             mark = len(terminal.output)
             terminal.send("/")
             terminal.expect("› /help", mark)
-            terminal.expect("/settings", mark)
+            terminal.expect("/cost", mark)
             mark = len(terminal.output)
             terminal.send("\x1b[B")
             terminal.expect("› /status", mark)

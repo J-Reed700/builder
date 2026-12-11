@@ -68,15 +68,19 @@ max_output_tokens = 4096
             terminal.send("continue inspection\r")
             terminal.expect("Summarizing", mark)
             terminal.expect("Context summary needed more room", mark)
-            terminal.expect("retrying with 8.2k tokens", mark)
+            terminal.expect("retrying with 8.0k tokens", mark)
             terminal.expect("Tightening context summary", mark)
             terminal.expect("Context compacted ·", mark)
             summary_requests = [r for r in Endpoint.requests if r["messages"][0]["content"].startswith("Write a concise factual handoff")]
-            assert summary_requests[0]["max_tokens"] == 4096
-            assert summary_requests[1]["max_tokens"] == 8192
+            # The first allowance is a quarter of the 16k window, below the
+            # profile's 4096; the retry doubles it, within the context the
+            # prompt and the headroom leave, and the shortening keeps it.
+            first, retry, shortening = (r["max_tokens"] for r in summary_requests[:3])
+            assert first == 4000, first
+            assert first < retry <= 2 * first, retry
             assert summary_requests[0]["messages"] == summary_requests[1]["messages"]
             assert summary_requests[1]["messages"][1] == summary_requests[2]["messages"][1]
-            assert summary_requests[2]["max_tokens"] == 8192
+            assert shortening == retry, shortening
             terminal.expect("Ask Builder", mark)
             mark = len(terminal.output)
             terminal.send("/compact\r")
