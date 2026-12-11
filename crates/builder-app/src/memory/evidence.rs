@@ -55,7 +55,10 @@ impl MemoryRuntime {
     }
 
     /// Resolve a finding's cited evidence IDs across all eligible extraction
-    /// channels (`read_file`, `user:<seq>` corrections, and resolved `shell` runs).
+    /// channels (`read_file`, `user:<seq>` corrections, and resolved `shell`
+    /// runs). An ID that is not eligible, or whose source is no longer active
+    /// or has changed, supports nothing and is skipped; only a store failure is
+    /// an error.
     pub(super) fn resolve_extraction_evidence(
         &self,
         store: &dyn MemoryRepository,
@@ -64,31 +67,25 @@ impl MemoryRuntime {
         ids: &[String],
         eligible_map: &HashMap<String, Evidence>,
     ) -> Result<Vec<Evidence>> {
-        ensure!(
-            !ids.is_empty() && ids.len() <= 8,
-            "Findings need 1–8 eligible evidence IDs"
-        );
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let candidate = eligible_map
-                .get(id)
-                .context("Extractor cited evidence outside the eligible batch")?;
+            let Some(candidate) = eligible_map.get(id) else {
+                continue;
+            };
             match candidate.kind {
                 EvidenceKind::FileRead => {
                     let reads = store.memory_source_reads(session, 0, Some(id), 1)?;
-                    let (seq, result, call) = reads.first().context(
-                        "Evidence is not an active durable source read; read the relevant range again",
-                    )?;
-                    out.push(Self::source_evidence(
-                        session, workspace, *seq, result, call,
-                    )?);
+                    if let Some((seq, result, call)) = reads.first()
+                        && let Ok(evidence) =
+                            Self::source_evidence(session, workspace, *seq, result, call)
+                    {
+                        out.push(evidence);
+                    }
                 }
                 EvidenceKind::UserCorrection | EvidenceKind::ShellResolution => {
-                    ensure!(
-                        store.memory_event_active(&candidate.session, candidate.seq)?,
-                        "Cited episodic evidence is no longer active"
-                    );
-                    out.push(candidate.clone());
+                    if store.memory_event_active(&candidate.session, candidate.seq)? {
+                        out.push(candidate.clone());
+                    }
                 }
             }
         }

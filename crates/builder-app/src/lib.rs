@@ -12,3 +12,4 @@ pub mod research;
 pub mod retrieval;
 pub mod scheduling;
 pub mod session;
+pub mod structured;
