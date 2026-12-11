@@ -2,6 +2,7 @@
 //! reads, explicit user corrections, and resolved shell failure→fix sequences.
 use super::{MemoryRuntime, bounded, consolidation::normalized_tokens};
 use crate::agent::usage;
+use crate::structured::{self, Answer, Entries, Problem};
 use anyhow::{Context, Result, ensure};
 use builder_config::Profile;
 use builder_core::domain::{
@@ -11,7 +12,8 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::{Workspace, security::redact};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -21,6 +23,86 @@ use std::{
 /// extractor so it updates or skips existing knowledge instead of creating duplicates.
 pub const EXTRACTION_EXISTING_NOTES_LIMIT: usize = 24;
 const MAX_EXTRACTED_FINDINGS: usize = 5;
+/// Every request of one extraction, corrections included, ends within this.
+const EXTRACTION_DEADLINE: Duration = Duration::from_secs(180);
+
+/// The extractor's answer. `findings` is its product, so a reply without it
+/// is asked for it rather than read as "nothing found"; the task state is
+/// optional, and absent keeps the one saved before.
+#[derive(Debug, Deserialize)]
+struct Extraction {
+    findings: Entries<Finding>,
+    #[serde(default)]
+    next_action: Option<String>,
+    #[serde(default)]
+    questions: Entries<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Finding {
+    key: String,
+    text: String,
+    #[serde(default, deserialize_with = "structured::nullable")]
+    evidence_call_ids: Vec<String>,
+}
+
+impl Answer for Extraction {
+    fn set_aside(&self) -> Vec<Problem> {
+        let mut problems = self.findings.problems("findings");
+        problems.extend(self.questions.problems("questions"));
+        problems
+    }
+}
+
+/// Why `finding` cannot be stored, in words a correction can act on.
+fn refusal(finding: &Finding, eligible: &HashMap<String, Evidence>) -> Option<&'static str> {
+    if finding.key.is_empty() || finding.key.len() > 100 {
+        Some("key must be 1–100 bytes")
+    } else if finding.text.is_empty() || finding.text.len() > 1200 {
+        Some("text must be 1–1200 bytes")
+    } else if redact::contains_secret(&finding.text) {
+        Some("text contains a secret; leave it out")
+    } else if !finding
+        .evidence_call_ids
+        .iter()
+        .any(|id| eligible.contains_key(id))
+    {
+        Some("cite at least one call_id from eligible_evidence")
+    } else {
+        None
+    }
+}
+
+/// The findings that can be stored, each with the index the reply gave it,
+/// and the problems of those that cannot. A key repeated by a later finding
+/// is that finding's problem.
+fn sorted<'a>(
+    extraction: &'a Extraction,
+    eligible: &HashMap<String, Evidence>,
+) -> (Vec<&'a Finding>, Vec<Problem>) {
+    let mut keys = HashSet::new();
+    let mut storable = Vec::new();
+    let mut problems = Vec::new();
+    for (index, finding) in extraction.findings.indexed().take(MAX_EXTRACTED_FINDINGS) {
+        let refused = refusal(finding, eligible).or_else(|| {
+            (!keys.insert(finding.key.as_str())).then_some("repeats an earlier finding's key")
+        });
+        match refused {
+            Some(reason) => problems.push(Problem::new(format!("findings[{index}]"), reason)),
+            None => storable.push(finding),
+        }
+    }
+    (storable, problems)
+}
+
+/// `text` cut to at most `max` bytes, at a character boundary.
+fn clipped(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
 
 impl MemoryRuntime {
     /// Extraction has a small JSON budget, which hidden reasoning would consume
@@ -256,70 +338,67 @@ impl MemoryRuntime {
             crate::agent::estimate_tokens(&request) + 2048 <= profile.context_tokens,
             "Extraction input exceeds profile context budget; deferred"
         );
+        let call = structured::Call {
+            messages: &request,
+            output_tokens: 2048,
+            output_ceiling: profile
+                .context_tokens
+                .saturating_sub(crate::agent::estimate_tokens(&request))
+                .clamp(2048, 4096),
+            context_tokens: profile.context_tokens,
+        };
         let mut tally = usage::Tally::default();
-        let result = tokio::time::timeout(
-            Duration::from_secs(90),
-            provider.complete_json(&request, 2048, &mut |event| {
-                tally.observe(&event);
-                emit(event);
-            }),
+        let reply = tokio::time::timeout(
+            EXTRACTION_DEADLINE,
+            structured::ask::<Extraction, _>(
+                provider,
+                call,
+                |extraction| sorted(extraction, &eligible_map).1,
+                &mut |event| {
+                    tally.observe(&event);
+                    emit(event);
+                },
+            ),
         )
         .await;
         usage::record_usage(store, session, profile, tally)?;
-        let message = match result {
-            Ok(Ok(message)) => message,
+        let extraction = match reply {
+            Ok(Ok(answered)) => answered.answer,
             Ok(Err(error)) => {
                 return Err(error).context("Memory extraction failed; source history retained");
             }
             Err(_) => anyhow::bail!(
-                "Memory extraction exceeded its 90-second idle deadline; source history retained"
+                "Memory extraction exceeded its {}-second deadline; source history retained",
+                EXTRACTION_DEADLINE.as_secs()
             ),
         };
-        ensure!(
-            message.tool_calls.is_empty(),
-            "Memory extraction returned tool calls; discarded"
-        );
-        let content = message.content.as_deref().unwrap_or("");
-        let value: Value = json_object(content).with_context(|| {
-            format!(
-                "Memory extractor returned no JSON object with findings ({} bytes of prose); source history retained",
-                content.len()
-            )
-        })?;
-        let findings = value["findings"].as_array().context("Missing findings")?;
-        ensure!(
-            findings.len() <= MAX_EXTRACTED_FINDINGS,
-            "Too many extracted findings"
-        );
-        // Validate the whole batch before mutating any memory.
+        // Store the findings that passed their checks; the source history keeps
+        // whatever the rest were about.
         let mut prepared = Vec::new();
-        let mut keys = HashSet::new();
-        for finding in findings {
-            let key = finding["key"].as_str().context("Missing memory key")?;
-            ensure!(keys.insert(key), "Duplicate extracted memory key");
-            let text = finding["text"].as_str().context("Missing memory text")?;
-            ensure!(
-                key.len() <= 100 && !key.is_empty() && text.len() <= 1200 && !text.is_empty(),
-                "Invalid extracted finding size"
-            );
-            ensure!(
-                !redact::contains_secret(text),
-                "Extracted finding contains a secret; discarded"
-            );
-            let ids: Vec<String> = serde_json::from_value(finding["evidence_call_ids"].clone())?;
-            let resolved =
+        for finding in sorted(&extraction, &eligible_map).0 {
+            let ids: Vec<String> = finding
+                .evidence_call_ids
+                .iter()
+                .filter(|id| eligible_map.contains_key(*id))
+                .take(8)
+                .cloned()
+                .collect();
+            let evidence =
                 self.resolve_extraction_evidence(store, session, workspace, &ids, &eligible_map)?;
-            prepared.push((key.to_string(), text.to_string(), resolved));
+            if !evidence.is_empty() {
+                prepared.push((finding.key.clone(), finding.text.clone(), evidence));
+            }
         }
-        let next = value["next_action"]
-            .as_str()
-            .context("Missing next action")?
-            .to_string();
-        let questions: Vec<String> = serde_json::from_value(value["questions"].clone())?;
-        ensure!(
-            next.len() <= 1200 && questions.len() <= 8 && questions.iter().all(|q| q.len() <= 400),
-            "Invalid extracted task state"
-        );
+        let questions: Vec<String> = extraction
+            .questions
+            .iter()
+            .take(8)
+            .map(|question| clipped(question, 400))
+            .collect();
+        let next = match extraction.next_action {
+            Some(next) => Some(clipped(&next, 1200)),
+            None => store.memory_task(session)?.map(|task| task.next_action),
+        };
         let scope = Self::scope(workspace);
         let verified_now = chrono::Utc::now().to_rfc3339();
         for (key, text, evidence) in prepared {
@@ -362,14 +441,16 @@ impl MemoryRuntime {
                 },
             )?;
         }
-        store.memory_save_task(
-            session,
-            &TaskState {
-                next_action: next,
-                questions,
-                source_seq: through,
-            },
-        )?;
+        if let Some(next_action) = next {
+            store.memory_save_task(
+                session,
+                &TaskState {
+                    next_action,
+                    questions,
+                    source_seq: through,
+                },
+            )?;
+        }
         store.memory_extraction_done(session, through)?;
         Ok(true)
     }
@@ -451,83 +532,4 @@ fn rank_existing_notes_for_batch(
         .take(limit)
         .map(|(_, _, memory)| memory)
         .collect())
-}
-
-/// Recover the extraction object from a response that is not bare JSON.
-/// Local chat templates routinely wrap an answer in Markdown fences, a
-/// reasoning block, or a sentence of prose, and discarding those responses
-/// loses a valid extraction. Quotes and escapes are tracked so a brace inside
-/// a finding cannot close the object early; candidate starts are bounded.
-fn json_object(text: &str) -> Option<Value> {
-    text.match_indices('{')
-        .take(16)
-        .filter_map(|(start, _)| {
-            let mut depth = 0usize;
-            let mut string = false;
-            let mut escape = false;
-            for (offset, byte) in text.bytes().enumerate().skip(start) {
-                if string {
-                    match byte {
-                        _ if escape => escape = false,
-                        b'\\' => escape = true,
-                        b'"' => string = false,
-                        _ => {}
-                    }
-                    continue;
-                }
-                match byte {
-                    b'"' => string = true,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return serde_json::from_str::<Value>(&text[start..=offset]).ok();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        })
-        .find(|value| value.get("findings").is_some())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::json_object;
-    #[test]
-    fn recovers_extraction_from_non_bare_json() {
-        // Every shape a local chat template has produced instead of bare JSON.
-        // Discarding these loses a valid extraction, which is the failure the
-        // user sees as "Memory extractor must return JSON".
-        let object = r#"{"findings":[{"key":"a","text":"b","evidence_call_ids":["c"]}],"next_action":"d","questions":[]}"#;
-        for response in [
-            object.to_owned(),
-            format!("```json\n{object}\n```"),
-            format!("Here is the extraction:\n\n{object}\n"),
-            format!("<think>The user wants {{findings}} so I will emit it.</think>\n{object}"),
-            format!("```\n{object}\n```\nThat covers the reusable findings."),
-        ] {
-            let value = json_object(&response)
-                .unwrap_or_else(|| panic!("no object recovered from {response:?}"));
-            assert_eq!(value["findings"][0]["key"], "a");
-            assert_eq!(value["next_action"], "d");
-        }
-    }
-
-    #[test]
-    fn braces_inside_finding_text_do_not_close_the_object() {
-        let response = r#"prose {"findings":[{"key":"k","text":"use {} and \"quotes\"","evidence_call_ids":["c"]}],"next_action":"n","questions":[]}"#;
-        let value = json_object(response).expect("balanced object");
-        assert_eq!(value["findings"][0]["text"], "use {} and \"quotes\"");
-    }
-
-    #[test]
-    fn prose_without_findings_is_not_accepted() {
-        // A refusal or an unrelated object must stay a failure, not become an
-        // empty extraction that advances the cursor as if it had succeeded.
-        assert!(json_object("I could not extract anything useful.").is_none());
-        assert!(json_object(r#"{"error":"no findings"}"#).is_none());
-        assert!(json_object(r#"{"findings":[{"key":"a"#).is_none());
-    }
 }
