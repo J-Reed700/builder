@@ -3043,7 +3043,7 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
 }
 
 #[tokio::test]
-async fn compaction_output_limit_retries_once_then_continues_or_preserves_originals() {
+async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_uncompacted() {
     for succeeds in [true, false] {
         // Reasoning-only output can exhaust the generation budget without
         // producing a usable handoff. Provisional tool calls must not escape.
@@ -3064,6 +3064,7 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             replies.push(text_reply("Task continued after compaction."));
         } else {
             replies.push(incomplete);
+            replies.push(text_reply("Task continued without a checkpoint."));
         }
         let server = server(replies).await;
         let home = tempfile::tempdir().unwrap();
@@ -3096,20 +3097,23 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
             .unwrap();
         let original = store.messages(&session).unwrap();
         let mut recoveries = vec![];
+        let mut notices = vec![];
         let result = agent
             .run(
                 &mut store,
-                &mut |event| {
-                    if let builder_app::agent::AgentEvent::OutputRecovery { budget } = event {
-                        recoveries.push(budget);
+                &mut |event| match event {
+                    builder_app::agent::AgentEvent::OutputRecovery { budget } => {
+                        recoveries.push(budget)
                     }
+                    builder_app::agent::AgentEvent::MemoryNotice(note) => notices.push(note),
+                    _ => {}
                 },
                 &mut |_| panic!("compaction cannot execute tools"),
             )
             .await;
         assert_eq!(recoveries, vec![16384]);
         let requests = server.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), if succeeds { 3 } else { 2 });
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[0]["max_tokens"], 8192);
         assert_eq!(requests[1]["max_tokens"], 16384);
         let mut first = requests[0].clone();
@@ -3125,26 +3129,30 @@ async fn compaction_output_limit_retries_once_then_continues_or_preserves_origin
                     <= 81920
             );
         }
+        result.unwrap();
+        assert!(!pending(&store.messages(&session).unwrap()));
+        assert!(
+            !serde_json::to_string(&requests[2])
+                .unwrap()
+                .contains("discard this incomplete")
+        );
+        assert_eq!(
+            &store.history_messages(&session).unwrap()[..original.len()],
+            original
+        );
+        let failed = notices
+            .iter()
+            .filter(|note| note.starts_with("Context checkpoint failed"))
+            .count();
         if succeeds {
-            result.unwrap();
-            assert!(!pending(&store.messages(&session).unwrap()));
-            assert!(
-                !serde_json::to_string(&requests[2])
-                    .unwrap()
-                    .contains("discard this incomplete")
-            );
+            assert_eq!(failed, 0, "{notices:?}");
+        } else {
+            // The run goes on with the original, uncompacted context.
+            assert_eq!(failed, 1, "{notices:?}");
             assert_eq!(
-                &store.history_messages(&session).unwrap()[..original.len()],
+                &store.messages(&session).unwrap()[..original.len()],
                 original
             );
-        } else {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Compaction failed")
-            );
-            assert_eq!(store.messages(&session).unwrap(), original);
             assert!(store.archived_messages(&session).unwrap().is_empty());
         }
     }
@@ -4666,7 +4674,12 @@ async fn a_calibration_that_cannot_be_saved_does_not_lose_the_response() {
 
 #[tokio::test]
 async fn a_model_switch_ignores_the_previous_models_count() {
-    let server = server(vec![text_reply_with_usage("noted", FIRST_REPORT)]).await;
+    let server = server(vec![
+        text_reply_with_usage("noted", FIRST_REPORT),
+        text_reply("Handoff: the first message was noted."),
+        text_reply("continued"),
+    ])
+    .await;
     let profile = calibration_profile(&server);
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -4674,23 +4687,34 @@ async fn a_model_switch_ignores_the_previous_models_count() {
     let mut switched = profile.clone();
     switched.model = "another-model".into();
     let agent = session_agent(&switched, home.path(), &session, 2);
+    // Measured before the run, which goes on to save a reply.
+    let raw = raw_tokens(&store, &session);
     let mut triggered = None;
-    let error = agent
+    let mut notices = vec![];
+    agent
         .run(
             &mut store,
-            &mut |event| {
-                if let builder_app::agent::AgentEvent::AutoCompact { conversation, .. } = event {
-                    triggered = Some(conversation);
+            &mut |event| match event {
+                builder_app::agent::AgentEvent::AutoCompact { conversation, .. } => {
+                    triggered = Some(conversation)
                 }
+                builder_app::agent::AgentEvent::MemoryNotice(note) => notices.push(note),
+                _ => {}
             },
             &mut |_| true,
         )
         .await
-        .expect_err("the first message alone is too large to summarize");
-    assert!(format!("{error:#}").contains("cannot fit"), "{error:#}");
+        .expect("an oversized message is left to the handoff, not fatal");
+    // Memory upkeep skips the oversized first message instead of failing.
+    assert!(
+        notices
+            .iter()
+            .any(|note| note.starts_with("User memory not updated")),
+        "{notices:?}"
+    );
     assert_eq!(
         triggered,
-        Some(raw_tokens(&store, &session)),
+        Some(raw),
         "uncalibrated, the compaction trigger counts the raw estimate"
     );
 }

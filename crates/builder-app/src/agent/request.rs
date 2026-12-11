@@ -17,7 +17,7 @@ use builder_core::{
 };
 use builder_provider::Provider;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 pub(super) struct RequestContext<'a> {
     pub messages: Vec<Message>,
@@ -276,7 +276,13 @@ impl<P: Provider> Agent<P> {
                 )));
             }
             let size = counted(&messages, &block);
-            if size.total() + output_budget >= threshold {
+            // Past the threshold the request may still fit the window. Then a
+            // failed checkpoint is not fatal: the run goes on with this
+            // context, and after one failure the next try waits until the
+            // request no longer fits, rather than summarizing again every round.
+            let fits = size.total() + output_budget <= effective_context_tokens;
+            let deferred = fits && self.checkpoint_failed.load(Ordering::Relaxed);
+            if size.total() + output_budget >= threshold && !deferred {
                 emit(AgentEvent::AutoCompact {
                     conversation: size.conversation,
                     overhead: size.overhead,
@@ -284,10 +290,23 @@ impl<P: Provider> Agent<P> {
                     threshold,
                     context_tokens: effective_context_tokens,
                 });
-                self.checkpoint_context(store, emit, effective_context_tokens)
-                    .await?;
-                messages = store.messages(&self.session)?;
-                self.load_images(store, &mut messages, emit)?;
+                match self
+                    .checkpoint_context(store, emit, effective_context_tokens)
+                    .await
+                {
+                    Ok(_) => {
+                        self.checkpoint_failed.store(false, Ordering::Relaxed);
+                        messages = store.messages(&self.session)?;
+                        self.load_images(store, &mut messages, emit)?;
+                    }
+                    Err(error) if fits => {
+                        self.checkpoint_failed.store(true, Ordering::Relaxed);
+                        emit(AgentEvent::MemoryNotice(format!(
+                            "Context checkpoint failed ({error:#}); continuing with the current context and retrying once it no longer fits"
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         // Optional packets are omitted in this order until the request fits or
