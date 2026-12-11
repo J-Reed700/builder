@@ -344,7 +344,7 @@ impl Host {
             config
                 .trusted_workspaces
                 .push(builder_config::TrustedWorkspace::Path(
-                    workspace.path().canonicalize().unwrap(),
+                    dunce::canonicalize(workspace.path()).unwrap(),
                 ));
         }
         config.save(home.path()).unwrap();
@@ -1612,7 +1612,7 @@ async fn a_fixed_host_runs_a_chat_saved_on_another_profile_on_its_own() {
     config.save(host.home.path()).unwrap();
 
     let mut store = Store::open(host.home.path()).unwrap();
-    let workspace = host.workspace.path().canonicalize().unwrap();
+    let workspace = dunce::canonicalize(host.workspace.path()).unwrap();
     let id = store.create("hi", &local, &workspace, "system").unwrap();
     let mut saved = builder_config::ProfileOverrides::default();
     saved
@@ -2371,7 +2371,7 @@ async fn schedules_pause_resume_and_delete_and_a_read_only_host_refuses_every_ch
             &builder_core::domain::schedule::Definition {
                 name: "n".into(),
                 prompt: "p".into(),
-                workspace: read_only.workspace.path().canonicalize().unwrap(),
+                workspace: dunce::canonicalize(read_only.workspace.path()).unwrap(),
                 profile: "local".into(),
                 cadence: builder_core::domain::schedule::Cadence::Every { seconds: 3600 },
                 access: builder_core::domain::schedule::Access::ReadOnly,
@@ -2443,7 +2443,7 @@ async fn schedules_in_other_folders_are_listed_by_folder_and_outside_the_root_ar
             &builder_core::domain::schedule::Definition {
                 name: "n".into(),
                 prompt: "p".into(),
-                workspace: outside.path().canonicalize().unwrap(),
+                workspace: dunce::canonicalize(outside.path()).unwrap(),
                 profile: "local".into(),
                 cadence: builder_core::domain::schedule::Cadence::Every { seconds: 3600 },
                 access: builder_core::domain::schedule::Access::ReadOnly,
@@ -3489,7 +3489,7 @@ async fn an_untrusted_workspaces_mcp_servers_are_not_spawned_by_a_remote_run() {
         if trusted {
             let mut config = Config::load(host.home.path()).unwrap();
             config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-                host.workspace.path().canonicalize().unwrap(),
+                dunce::canonicalize(host.workspace.path()).unwrap(),
             )];
             config.save(host.home.path()).unwrap();
         }
@@ -3659,8 +3659,10 @@ fn stable(host: &Host, value: &Value) -> Value {
         } else {
             "<home>"
         };
-        for candidate in [path.canonicalize().unwrap(), path.to_path_buf()] {
-            text = text.replace(candidate.to_str().unwrap(), label);
+        for candidate in [dunce::canonicalize(path).unwrap(), path.to_path_buf()] {
+            // As JSON writes it: Windows' `\` separators come out doubled.
+            let quoted = serde_json::to_string(candidate.to_str().unwrap()).unwrap();
+            text = text.replace(&quoted[1..quoted.len() - 1], label);
         }
     }
     let mut ids: Vec<String> = Vec::new();
@@ -3834,7 +3836,7 @@ fn local_schedule(host: &Host, access: builder_core::domain::schedule::Access) -
             &Definition {
                 name: "n".into(),
                 prompt: "p".into(),
-                workspace: host.workspace.path().canonicalize().unwrap(),
+                workspace: dunce::canonicalize(host.workspace.path()).unwrap(),
                 profile: "local".into(),
                 cadence: Cadence::Every { seconds: 3600 },
                 access,
@@ -3931,7 +3933,7 @@ async fn schedules_have_a_total_cap_beside_the_per_folder_one_and_a_request_id_n
                 &Definition {
                     name: "n".into(),
                     prompt: "p".into(),
-                    workspace: folder.canonicalize().unwrap(),
+                    workspace: dunce::canonicalize(&folder).unwrap(),
                     profile: "local".into(),
                     cadence: Cadence::Every { seconds: 3600 },
                     access: Access::ReadOnly,
@@ -4283,7 +4285,7 @@ async fn every_error_is_json_with_one_status_for_a_missing_chat_and_no_host_path
         .chain([&diagnostics])
     {
         for private in [host.home.path(), host.workspace.path()] {
-            for path in [private.to_path_buf(), private.canonicalize().unwrap()] {
+            for path in [private.to_path_buf(), dunce::canonicalize(private).unwrap()] {
                 assert!(
                     !text.contains(path.to_str().unwrap()),
                     "{text} names {}",

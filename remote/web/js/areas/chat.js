@@ -54,10 +54,12 @@ $('prompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComp
 $('retry').onclick = () => run({ action: 'retry' });
 $('pause').onclick = guard(async () => { await api('pause', { run_id: state().run_id }); await refresh(); });
 async function approve(allow, scope) {
-  const s = state(); if (!s.approval) return;
+  const s = state(), subApproval = app.subagentApprovals.find(a => a.session_id === app.selected);
+  const target = s.approval || subApproval;
+  if (!target) return;
   const buttons = ['allow', 'deny', 'allow-grant'];
   buttons.forEach(id => { $(id).disabled = true; });
-  try { await api('approval', { run_id: s.run_id, approval_id: s.approval.id, allow, ...(allow ? { scope } : {}) }); await refresh(); }
+  try { await api('approval', { run_id: s.run_id || '', approval_id: target.id, allow, ...(allow && s.approval ? { scope } : {}) }); await refresh(); }
   catch (e) { error(e.message); }
   finally { buttons.forEach(id => { $(id).disabled = false; }); }
 }

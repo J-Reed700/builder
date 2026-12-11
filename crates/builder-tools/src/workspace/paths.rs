@@ -17,7 +17,7 @@ impl Workspace {
     pub fn resolve(&self, relative: &str) -> Result<PathBuf> {
         let path = self.root.join(relative);
         let resolved = if path.exists() {
-            path.canonicalize()?
+            dunce::canonicalize(&path)?
         } else {
             // Do not permit a dangling symlink to redirect a future write.
             ensure!(
@@ -92,7 +92,7 @@ pub(super) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
             Component::CurDir => {}
             other => {
                 let next = canonical.join(other);
-                canonical = next.canonicalize().unwrap_or(next);
+                canonical = dunce::canonicalize(&next).unwrap_or(next);
             }
         }
     }
@@ -122,7 +122,7 @@ fn resolve_nonexistent_path(root: &Path, path: &Path) -> Result<PathBuf> {
             .to_path_buf();
     }
 
-    let mut canonical = cursor.canonicalize()?;
+    let mut canonical = dunce::canonicalize(&cursor)?;
     ensure!(canonical.starts_with(root), "Path escapes the workspace");
 
     for part in missing_tail.into_iter().rev() {
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn a_bare_relative_path_is_made_absolute_against_the_current_directory() {
-        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let cwd = dunce::canonicalize(std::env::current_dir().unwrap()).unwrap();
         assert_eq!(
             canonicalize_existing_prefix(Path::new("no-such-dir/inner")),
             cwd.join("no-such-dir/inner")
@@ -169,7 +169,7 @@ mod tests {
     #[test]
     fn parent_components_after_the_first_missing_one_are_resolved() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
         assert_eq!(
             canonicalize_existing_prefix(&dir.path().join("missing/../c")),
             base.join("c")

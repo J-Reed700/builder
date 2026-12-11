@@ -8,6 +8,7 @@ import { openMemory } from './memories.js';
 import { openSchedules } from './schedules.js';
 import { openSession } from './sessions.js';
 import { escalate, openSettings } from './settings.js';
+import { openTasks } from './subagents.js';
 import { app } from '../core/state.js';
 import { setInspector } from '../core/inspector.js';
 
@@ -22,7 +23,7 @@ const COMMAND_ACTIONS = {
   '/status': () => setInspector(true), '/todo': () => setInspector(true),
   '/model': () => openSettings(), '/profile': () => openSettings(), '/routing': () => openSettings(),
   '/plan': () => press('plan-toggle'), '/escalate': () => escalate(),
-  '/schedule': () => openSchedules(), '/memory': () => openMemory(),
+  '/schedule': () => openSchedules(), '/memory': () => openMemory(), '/tasks': () => openTasks(),
   '/clear': () => openSession(null), '/retry': () => press('retry'),
   '/compact': () => press('compact'), '/cancel': () => press('cancel-turn'),
   '/undo': () => press('undo'), '/rewind': () => press('rewind'), '/attach': () => press('attach-open'),

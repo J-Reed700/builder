@@ -15,6 +15,10 @@ use builder_core::domain::{
         JournalRepository, Reopen, RewindOutcome, Session, SessionLocks, SessionRepository,
         TurnFileCheckpoint, TurnFileCheckpointInput, TurnRepository,
     },
+    subagent::{
+        SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRecord, SubagentRepository,
+        SubagentStartMeta, SubagentStatus,
+    },
     todo::List,
 };
 use fs2::FileExt;
@@ -31,6 +35,41 @@ pub(super) const SUBAGENTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS subagent_s
     parent_id TEXT NOT NULL REFERENCES sessions(id),
     call_id TEXT NOT NULL,
     UNIQUE(parent_id, call_id));";
+
+/// Schema v24: enrich `subagent_sessions` with durable task metadata so `/tasks`
+/// and the web UI can show running and finished subagents across restarts.
+pub(super) fn add_subagent_metadata(tx: &Transaction<'_>) -> Result<()> {
+    let columns = [
+        ("description", "TEXT NOT NULL DEFAULT ''"),
+        ("model", "TEXT NOT NULL DEFAULT ''"),
+        ("isolation", "TEXT NOT NULL DEFAULT 'readonly'"),
+        ("mode", "TEXT NOT NULL DEFAULT 'foreground'"),
+        ("status", "TEXT NOT NULL DEFAULT 'completed'"),
+        ("actions", "INTEGER NOT NULL DEFAULT 0"),
+        ("context_used", "INTEGER NOT NULL DEFAULT 0"),
+        ("context_window", "INTEGER"),
+        ("total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("started_at", "TEXT NOT NULL DEFAULT ''"),
+        ("finished_at", "TEXT"),
+        ("elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("summary", "TEXT"),
+        ("error", "TEXT"),
+    ];
+    for (name, spec) in columns {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('subagent_sessions') WHERE name=?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE subagent_sessions ADD COLUMN {name} {spec};"
+            ))?;
+        }
+    }
+    tx.execute_batch("PRAGMA user_version=24;")?;
+    Ok(())
+}
 
 /// Turn-linked file checkpoints backing `/undo` and file-restoring `/rewind`.
 /// Only the earliest pre-turn state per `(session_id, turn_id, path)` is kept
@@ -245,9 +284,7 @@ impl Store {
         ensure!(search.len() <= 256, "Chat search must be at most 256 bytes");
         // Session creation stores canonical paths. Preserve lookup of archived
         // sessions when their workspace has since been removed.
-        let workspace = workspace
-            .canonicalize()
-            .unwrap_or_else(|_| workspace.to_path_buf());
+        let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         // Prefix match by path component, without LIKE escaping concerns. Stored
         // paths are canonical, so the boundary is the platform separator: a
         // chat under `C:\root\apps` follows `C:\root` with `\`, never `/`.
@@ -345,9 +382,8 @@ impl SessionRepository for Store {
         workspace: &Path,
         system: &str,
     ) -> Result<String> {
-        let workspace = workspace
-            .canonicalize()
-            .context("Session workspace does not exist")?;
+        let workspace =
+            dunce::canonicalize(workspace).context("Session workspace does not exist")?;
         ensure!(workspace.is_dir(), "Session workspace must be a directory");
         let tx = self.journal_transaction()?;
         let id = insert_session(&tx, title, profile, &workspace, system)?;
@@ -416,9 +452,11 @@ impl SessionRepository for Store {
         )?;
         ensure!(!nested, "A subagent cannot start another subagent");
         let id = insert_session(&tx, title, &profile, &PathBuf::from(workspace), system)?;
+        let started = now();
         tx.execute(
-            "INSERT INTO subagent_sessions VALUES (?1,?2,?3)",
-            params![id, parent, call_id],
+            "INSERT INTO subagent_sessions (session_id, parent_id, call_id, description, status, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, parent, call_id, title, SubagentStatus::Running.as_str(), started],
         )
         .context("This tool call already started a subagent")?;
         tx.commit()?;
@@ -431,6 +469,133 @@ impl SessionRepository for Store {
             [session],
             |r| r.get(0),
         )?)
+    }
+}
+
+fn subagent_record_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRecord> {
+    let isolation: String = r.get(5)?;
+    let mode: String = r.get(6)?;
+    let status: String = r.get(7)?;
+    let actions: i64 = r.get(8)?;
+    let context_used: i64 = r.get(9)?;
+    let context_window: Option<i64> = r.get(10)?;
+    let total_tokens: i64 = r.get(11)?;
+    let elapsed_ms: i64 = r.get(14)?;
+    Ok(SubagentRecord {
+        session_id: r.get(0)?,
+        parent_id: r.get(1)?,
+        call_id: r.get(2)?,
+        description: r.get(3)?,
+        model: r.get(4)?,
+        isolation: SubagentIsolation::parse(&isolation),
+        mode: SubagentMode::parse(&mode),
+        status: SubagentStatus::parse(&status),
+        actions: usize::try_from(actions).unwrap_or(0),
+        context_used: usize::try_from(context_used).unwrap_or(0),
+        context_window: context_window.and_then(|v| usize::try_from(v).ok()),
+        total_tokens: u64::try_from(total_tokens).unwrap_or(0),
+        started_at: r.get(12)?,
+        finished_at: r.get(13)?,
+        elapsed_ms: u64::try_from(elapsed_ms).unwrap_or(0),
+        summary: r.get(15)?,
+        error: r.get(16)?,
+    })
+}
+
+const SUBAGENT_SELECT: &str = "SELECT
+    sa.session_id,
+    sa.parent_id,
+    sa.call_id,
+    CASE WHEN sa.description = '' THEN s.title ELSE sa.description END,
+    sa.model,
+    sa.isolation,
+    sa.mode,
+    sa.status,
+    sa.actions,
+    sa.context_used,
+    sa.context_window,
+    sa.total_tokens,
+    CASE WHEN sa.started_at = '' THEN s.updated_at ELSE sa.started_at END,
+    sa.finished_at,
+    sa.elapsed_ms,
+    sa.summary,
+    sa.error
+ FROM subagent_sessions sa
+ JOIN sessions s ON s.id = sa.session_id";
+
+impl SubagentRepository for Store {
+    fn list_subagents(&self, parent: &str) -> Result<Vec<SubagentRecord>> {
+        let sql = format!("{SUBAGENT_SELECT} WHERE sa.parent_id=?1 ORDER BY sa.rowid DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([parent], subagent_record_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn subagent(&self, session_id: &str) -> Result<Option<SubagentRecord>> {
+        let sql = format!("{SUBAGENT_SELECT} WHERE sa.session_id=?1");
+        Ok(self
+            .conn
+            .query_row(&sql, [session_id], subagent_record_row)
+            .optional()?)
+    }
+
+    fn record_subagent_start(
+        &mut self,
+        session_id: &str,
+        meta: &SubagentStartMeta<'_>,
+    ) -> Result<()> {
+        let tx = self.journal_transaction()?;
+        tx.execute(
+            "UPDATE subagent_sessions
+             SET description=?2, model=?3, isolation=?4, mode=?5, status=?6, context_window=?7
+             WHERE session_id=?1",
+            params![
+                session_id,
+                meta.description,
+                meta.model,
+                meta.isolation.as_str(),
+                meta.mode.as_str(),
+                SubagentStatus::Running.as_str(),
+                meta.context_window.and_then(|v| i64::try_from(v).ok()),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn update_subagent_mode(&mut self, session_id: &str, mode: SubagentMode) -> Result<()> {
+        let tx = self.journal_transaction()?;
+        tx.execute(
+            "UPDATE subagent_sessions SET mode=?2 WHERE session_id=?1",
+            params![session_id, mode.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn finish_subagent(&mut self, session_id: &str, meta: &SubagentFinishMeta<'_>) -> Result<()> {
+        let tx = self.journal_transaction()?;
+        let finished = now();
+        tx.execute(
+            "UPDATE subagent_sessions
+             SET status=?2, actions=?3, context_used=?4, context_window=?5,
+                 total_tokens=?6, finished_at=?7, elapsed_ms=?8, summary=?9, error=?10
+             WHERE session_id=?1",
+            params![
+                session_id,
+                meta.status.as_str(),
+                i64::try_from(meta.actions).unwrap_or(i64::MAX),
+                i64::try_from(meta.context_used).unwrap_or(i64::MAX),
+                meta.context_window.and_then(|v| i64::try_from(v).ok()),
+                i64::try_from(meta.total_tokens).unwrap_or(i64::MAX),
+                finished,
+                i64::try_from(meta.elapsed_ms).unwrap_or(i64::MAX),
+                meta.summary,
+                meta.error,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -1137,9 +1302,7 @@ impl FileCheckpointRepository for Store {
     }
 
     fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>> {
-        let canonical = workspace
-            .canonicalize()
-            .unwrap_or_else(|_| workspace.to_path_buf());
+        let canonical = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         let workspace_str = canonical.to_string_lossy();
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT c.backup_path

@@ -179,8 +179,7 @@ impl WorktreeManager {
     /// Validate that `workspace_root` lies inside a git work tree with a valid
     /// `HEAD` commit and return a manager scoped to that repository.
     pub fn new(workspace_root: &Path) -> Result<Self> {
-        let canonical = workspace_root
-            .canonicalize()
+        let canonical = dunce::canonicalize(workspace_root)
             .map_err(WorktreeError::Io)
             .with_context(|| format!("Workspace {} does not exist", workspace_root.display()))?;
         let (repo_root, _) = validate_git_repo(&canonical)?;
@@ -275,9 +274,8 @@ impl IsolatedWorktree {
             .into());
         }
 
-        let canonical_worktree = worktree_path
-            .canonicalize()
-            .unwrap_or_else(|_| worktree_path.clone());
+        let canonical_worktree =
+            dunce::canonicalize(&worktree_path).unwrap_or_else(|_| worktree_path.clone());
 
         Ok(Self {
             id,
@@ -615,7 +613,7 @@ impl IsolatedWorktree {
             }
             Err(err) => return Err(WorktreeError::Io(err).into()),
         };
-        if parent_bytes != baseline.stdout {
+        if parent_bytes != baseline.stdout && !self.cleans_to_baseline(path)? {
             return Err(WorktreeError::ParentDrift {
                 path: path.into(),
                 reason: "parent file has uncommitted modifications".into(),
@@ -623,6 +621,25 @@ impl IsolatedWorktree {
             .into());
         }
         Ok(())
+    }
+
+    /// Whether git, applying the checkout's line-ending and filter settings,
+    /// would store the parent file as the baseline blob. Under `core.autocrlf`
+    /// a clean Windows checkout holds CRLF while the blob holds LF.
+    fn cleans_to_baseline(&self, path: &str) -> Result<bool> {
+        let hash = |args: &[&str]| -> Result<Option<String>> {
+            let out = git_command(&self.repo_root)
+                .args(args)
+                .output()
+                .map_err(WorktreeError::Io)?;
+            Ok(out
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+        };
+        let stored = hash(&["hash-object", "--", path])?;
+        let baseline = hash(&["rev-parse", &format!("{}:{path}", self.base_commit)])?;
+        Ok(stored.is_some() && stored == baseline)
     }
 
     /// Apply one validated change to the parent and return its undo record.
@@ -823,9 +840,7 @@ fn validate_git_repo(path: &Path) -> Result<(PathBuf, String)> {
     if root_str.is_empty() {
         return Err(WorktreeError::NotAGitRepository(path.to_path_buf()).into());
     }
-    let repo_root = PathBuf::from(root_str)
-        .canonicalize()
-        .map_err(WorktreeError::Io)?;
+    let repo_root = dunce::canonicalize(Path::new(&root_str)).map_err(WorktreeError::Io)?;
 
     let base_commit = resolve_head(&repo_root)?;
     Ok((repo_root, base_commit))
@@ -1104,7 +1119,11 @@ mod tests {
             wt_path = wt.path().to_path_buf();
             assert!(wt_path.exists());
             assert!(
-                wt_path.starts_with(repo.path().canonicalize().unwrap().join(WORKTREES_REL_DIR))
+                wt_path.starts_with(
+                    dunce::canonicalize(repo.path())
+                        .unwrap()
+                        .join(WORKTREES_REL_DIR)
+                )
             );
 
             // Modify tracked file, add untracked file, delete tracked file,

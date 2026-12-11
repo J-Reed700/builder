@@ -59,11 +59,14 @@ impl Screen {
         status: &str,
         hint: &str,
         menu: &[String],
+        panel_lines: &[String],
+        panel_focused: bool,
     ) -> io::Result<()> {
         let (width, height) = terminal::size()?;
         self.width = width.clamp(1, 100);
         self.content_width = content_width(width, height);
-        self.rows = height.saturating_sub(1).clamp(1, 8);
+        let extra_panel = panel_lines.len().min(6) as u16;
+        self.rows = height.saturating_sub(1).clamp(1, 8 + extra_panel);
         let (lines, target_row, target_column) = if width < 24 || height < 7 {
             let content_width = self.content_width;
             let layout = Layout::new(buffer, content_width);
@@ -97,11 +100,15 @@ impl Screen {
         } else {
             let content_width = self.content_width;
             let layout = Layout::new(buffer, content_width);
-            let menu_rows = menu.len().min((self.rows as usize).saturating_sub(5));
-            let visible = layout
-                .lines
+            let panel_rows = panel_lines.len().min(6);
+            let menu_rows = menu
                 .len()
-                .min((self.rows as usize).saturating_sub(4 + menu_rows).max(1));
+                .min((self.rows as usize).saturating_sub(5 + panel_rows));
+            let visible = layout.lines.len().min(
+                (self.rows as usize)
+                    .saturating_sub(4 + menu_rows + panel_rows)
+                    .max(1),
+            );
             let offset = layout.cursor.0.saturating_sub(visible - 1);
             let border_width = self.width.saturating_sub(6) as usize;
             let mut lines = vec![format!(
@@ -168,6 +175,9 @@ impl Screen {
                     }
                 ));
             }
+            for row in panel_lines.iter().take(panel_rows) {
+                lines.push(row.clone());
+            }
             lines.push(format!(
                 "  {}",
                 paint_hint(&clip(&safe(hint), self.width.saturating_sub(4) as usize))
@@ -206,12 +216,11 @@ impl Screen {
         if up > 0 {
             queue!(out, cursor::MoveUp(up))?;
         }
-        queue!(
-            out,
-            cursor::MoveToColumn(target_column),
-            cursor::Show,
-            terminal::EndSynchronizedUpdate
-        )?;
+        queue!(out, cursor::MoveToColumn(target_column))?;
+        if !panel_focused {
+            queue!(out, cursor::Show)?;
+        }
+        queue!(out, terminal::EndSynchronizedUpdate)?;
         out.flush()
     }
 }

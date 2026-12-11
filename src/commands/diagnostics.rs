@@ -129,17 +129,33 @@ fn terminal_line(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What `builder models` and `builder doctor` look at.
+pub(crate) struct Diagnosis<'a> {
+    /// `doctor` runs the checks and the probes; `models` only lists.
+    pub(crate) doctor: bool,
+    /// Why the profile's references do not resolve, if they do not.
+    pub(crate) references: Option<&'a anyhow::Error>,
+    pub(crate) home: &'a Path,
+    pub(crate) config_home: &'a Path,
+    pub(crate) gate: &'a Gate,
+    pub(crate) stack: &'a Stack,
+    pub(crate) resolved: &'a Resolved,
+}
+
 pub(crate) async fn run(
-    doctor: bool,
-    references: Option<&anyhow::Error>,
-    home: &Path,
-    config_home: &Path,
-    gate: &Gate,
-    (stack, resolved): (&Stack, &Resolved),
+    diagnosis: Diagnosis<'_>,
     provider: &Endpoint,
     store: &mut Store,
 ) -> Result<()> {
+    let Diagnosis {
+        doctor,
+        references,
+        home,
+        config_home,
+        gate,
+        stack,
+        resolved,
+    } = diagnosis;
     let (profile_name, profile) = (stack.name(), &resolved.profile);
     if doctor {
         let workspace = Workspace::open(

@@ -1,7 +1,11 @@
 use builder_app::agent::mcp_bridge::ExtensionRuntime;
+#[cfg(unix)]
 use builder_core::domain::execution::ExecutionRepository;
+#[cfg(unix)]
 use builder_core::domain::session::{JournalRepository, SessionRepository};
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use std::fs;
 
 /// The workspace's `.builder/mcp.json` as the trust gate hands it on: read for
@@ -507,6 +511,7 @@ for line in sys.stdin:
             &mut |_| true,
             RunOptions {
                 router: Some(&mut plan_router),
+                subagents: None,
             },
         )
         .await
@@ -877,6 +882,7 @@ async fn plan_mode_refuses_a_write_before_any_hook_runs_for_it() {
             &mut |_| true,
             RunOptions {
                 router: Some(&mut router),
+                subagents: None,
             },
         )
         .await

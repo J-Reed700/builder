@@ -193,6 +193,7 @@
 </section>
 <section id="approval" hidden>
 <div class="eyebrow">YOUR APPROVAL IS REQUIRED</div>
+<div id="approval-source" class="muted" hidden></div>
 <h2>Allow this action on your host?</h2>
 <pre id="action">
 </pre>
@@ -254,6 +255,10 @@
 </button>
 </div>
 </form>
+<section id="subagents-panel" aria-label="Running subagents" hidden>
+<div id="subagents-list">
+</div>
+</section>
 <p class="hint">
 <span class="desktop-only">Enter to send · Shift + Enter for a new line. </span>While context is compacting, Send queues this message until the summary is saved. Runs continue when you close this tab.</p>
 </footer>
@@ -428,6 +433,38 @@ Escalate to the reviewer when a run stalls</label>
 </div>
 <div id="doctor-body" class="cards">
 </div>
+</dialog>
+<dialog id="tasks-dialog" aria-labelledby="tasks-title" class="wide">
+<div class="dialog-head">
+<h2 id="tasks-title">Subagent tasks</h2>
+<div class="row">
+<button id="tasks-refresh" class="quiet" type="button">Refresh</button>
+<button id="tasks-close" class="quiet" type="button" aria-label="Close">✕</button>
+</div>
+</div>
+<div id="tasks-list" class="cards">
+</div>
+</dialog>
+<dialog id="subagent-dialog" aria-labelledby="subagent-title" class="wide">
+<div class="dialog-head">
+<div>
+<h2 id="subagent-title">Subagent transcript</h2>
+<div id="subagent-meta" class="muted">
+</div>
+</div>
+<div class="row">
+<button id="subagent-stop" class="quiet danger" type="button" hidden>Stop</button>
+<button id="subagent-refresh" class="quiet" type="button">Refresh</button>
+<button id="subagent-close" class="quiet" type="button" aria-label="Close">✕</button>
+</div>
+</div>
+<div id="subagent-messages" class="stack">
+</div>
+<form id="subagent-message-form" class="row">
+<label for="subagent-message-input" class="sr-only">Message subagent</label>
+<input id="subagent-message-input" placeholder="Send a follow-up message to this subagent…" maxlength="4000">
+<button type="submit">Send</button>
+</form>
 </dialog>
 <div id="error" role="alert" hidden>
 </div>

@@ -8,7 +8,7 @@ use builder_core::domain::session::SessionRepository;
 fn config(trusted: Option<&std::path::Path>) -> Config {
     Config {
         trusted_workspaces: trusted
-            .map(|p| vec![TrustedWorkspace::Path(p.canonicalize().unwrap())])
+            .map(|p| vec![TrustedWorkspace::Path(dunce::canonicalize(p).unwrap())])
             .unwrap_or_default(),
         ..Config::default()
     }

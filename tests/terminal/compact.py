@@ -62,32 +62,36 @@ max_output_tokens = 4096
             terminal.expect("Ask Builder", terminal.output.find(b"automatic at 75%"))
             mark = len(terminal.output)
             terminal.send("inspect source\r")
-            terminal.expect("evidence evidence", mark)
-            terminal.expect("Ask Builder", mark)
+            after = terminal.expect("evidence evidence", mark)
+            terminal.expect("Ask Builder", after)
             mark = len(terminal.output)
             terminal.send("continue inspection\r")
             terminal.expect("Summarizing", mark)
             terminal.expect("Context summary needed more room", mark)
-            terminal.expect("retrying with 8.2k tokens", mark)
+            terminal.expect("retrying with 8.0k tokens", mark)
             terminal.expect("Tightening context summary", mark)
-            terminal.expect("Context compacted ·", mark)
+            after = terminal.expect("Context compacted ·", mark)
             summary_requests = [r for r in Endpoint.requests if r["messages"][0]["content"].startswith("Write a concise factual handoff")]
-            assert summary_requests[0]["max_tokens"] == 4096
-            assert summary_requests[1]["max_tokens"] == 8192
+            # The first allowance is a quarter of the 16k window, below the
+            # profile's 4096; the retry doubles it, within the context the
+            # prompt and the headroom leave, and the shortening keeps it.
+            first, retry, shortening = (r["max_tokens"] for r in summary_requests[:3])
+            assert first == 4000, first
+            assert first < retry <= 2 * first, retry
             assert summary_requests[0]["messages"] == summary_requests[1]["messages"]
             assert summary_requests[1]["messages"][1] == summary_requests[2]["messages"][1]
-            assert summary_requests[2]["max_tokens"] == 8192
-            terminal.expect("Ask Builder", mark)
+            assert shortening == retry, shortening
+            terminal.expect("Ask Builder", after)
             mark = len(terminal.output)
             terminal.send("/compact\r")
-            terminal.expect("Context compacted ·", mark)
-            terminal.expect("Ask Builder", mark)
+            after = terminal.expect("Context compacted ·", mark)
+            terminal.expect("Ask Builder", after)
             assert Endpoint.normal == 2, "Manual compaction executed the task"
             mark = len(terminal.output)
             terminal.send("/history archived\r")
             terminal.expect("inspect source", mark)
-            terminal.expect("evidence evidence", mark)
-            terminal.expect("Ask Builder", mark)
+            after = terminal.expect("evidence evidence", mark)
+            terminal.expect("Ask Builder", after)
             terminal.send("/exit\r")
             terminal.expect("Saved. Continue with", mark)
             terminal.close()
@@ -96,8 +100,8 @@ max_output_tokens = 4096
             terminal.expect("Ask Builder")
             mark = len(terminal.output)
             terminal.send("finish now\r")
-            terminal.expect("Task completed.", mark)
-            terminal.expect("Ask Builder", mark)
+            after = terminal.expect("Task completed.", mark)
+            terminal.expect("Ask Builder", after)
             context = Endpoint.requests[-1]["messages"]
             assert any("Compacted handoff" in (m.get("content") or "") for m in context)
             assert context[-1]["content"] == "finish now"

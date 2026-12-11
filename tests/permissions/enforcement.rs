@@ -230,7 +230,8 @@ async fn a_hook_that_allows_does_not_lift_a_deny() {
 #[tokio::test]
 async fn a_hook_that_blocks_still_blocks_an_allowed_command() {
     let hooks = HookRunner::from_toml(
-        "[[pre_tool_use]]\nname = \"object\"\ncommand = \"echo no >&2; exit 2\"\n",
+        // `&&` and not `;`, which Windows' `cmd` does not know.
+        "[[pre_tool_use]]\nname = \"object\"\ncommand = \"echo no>&2&& exit 2\"\n",
     )
     .unwrap();
     let outcome = run(
