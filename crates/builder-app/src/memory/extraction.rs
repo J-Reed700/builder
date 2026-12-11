@@ -42,7 +42,7 @@ struct Extraction {
 struct Finding {
     key: String,
     text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "structured::nullable")]
     evidence_call_ids: Vec<String>,
 }
 

@@ -34,7 +34,7 @@ enum Verdict {
 #[derive(Debug, Deserialize)]
 struct Review {
     verdict: Verdict,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "structured::nullable")]
     reason: String,
 }
 
