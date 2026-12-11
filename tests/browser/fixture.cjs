@@ -120,6 +120,12 @@ async function send(page, prompt) {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
 }
 async function finished(page) { await expect(page.locator('#phase')).toHaveText('Answer saved'); }
+// The approval card sits in the transcript, and the pending call renders above
+// it a moment after it shows: a click before then lands where the card was.
+async function decide(page, name) {
+  await expect(page.locator('#messages')).toContainText('write_file');
+  await page.getByRole('button', { name, exact: true }).click();
+}
 async function drawer(page) {
   const menu = page.getByRole('button', { name: '☰ Chats' });
   if (await menu.isVisible()) await menu.click();
@@ -128,4 +134,4 @@ async function option(page, name) {
   await page.getByText('Conversation options', { exact: true }).click();
   await page.getByRole('button', { name, exact: true }).click();
 }
-module.exports = { test, expect, answer, write, login, send, finished, drawer, option };
+module.exports = { test, expect, answer, write, login, send, finished, decide, drawer, option };
