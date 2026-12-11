@@ -1,15 +1,13 @@
-//! Explicit, durable context checkpoints and zero-LLM deterministic micro-compaction.
-//! No tools execute while summarizing.
+//! Explicit, durable context checkpoints. No tools execute while summarizing.
+//! Deterministic outbound micro-compaction lives in `super::micro_compact`.
 
 mod checkpoint;
-mod micro;
 mod progress;
 mod working_set;
 
 #[cfg(test)]
-pub use micro::micro_compact_messages;
-pub use micro::{
-    MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, MicroCompactStats,
+use super::micro_compact::{
+    MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, micro_compact_messages,
     micro_compact_messages_with_seqs,
 };
 

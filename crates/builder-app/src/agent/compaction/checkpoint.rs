@@ -2,7 +2,7 @@
 //! front of it, how a summary request is built and its handoff checked, and how
 //! the new context is put together.
 
-use super::micro::ResultKind;
+use crate::agent::micro_compact::ResultKind;
 use crate::agent::{CONTEXT_HEADROOM, estimate_history_tokens, estimate_tokens, pending};
 use anyhow::{Result, ensure};
 use builder_config::Profile;

@@ -12,8 +12,10 @@ mod guard;
 mod images;
 pub mod instructions;
 pub mod mcp_bridge;
+mod micro_compact;
 pub mod permissions;
 mod progress;
+mod read_dedup;
 mod request;
 pub mod request_notes;
 pub mod routing;
@@ -41,11 +43,12 @@ use builder_core::domain::{
 };
 use builder_provider::{Endpoint, Provider};
 use builder_tools::Workspace;
-pub use compaction::{
-    MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS, MicroCompactStats,
+pub use events::{AgentEvent, SubagentActivity, SummaryStage};
+pub use micro_compact::{
+    ActiveTurnProtection, CompactionBudget, MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS,
+    MicroCompactPolicy, MicroCompactStats, micro_compact_messages_with_policy,
     micro_compact_messages_with_seqs,
 };
-pub use events::{AgentEvent, SubagentActivity, SummaryStage};
 pub use routing::{
     MacroPhase, MacroPhaseRouter, RoleResolved, RoleRow, RoleTable, RoundSignal, RouteProposal,
     RouteTransition, TransitionReason, changes_trust_boundary, switch_kind,

@@ -11,7 +11,7 @@ use super::{
 use anyhow::{Result, bail, ensure};
 use builder_core::{
     domain::execution::{ExecutionRepository, ToolOutcome, ToolRunState},
-    domain::protocol::{Role, ToolCall},
+    domain::protocol::{Message, Role, ToolCall},
     domain::session::{FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput},
     domain::subagent::{SubagentIsolation, SubagentMode},
 };
@@ -151,9 +151,10 @@ impl<P: Provider> Agent<P> {
                 self.profile.pipeline.tool_calls_per_response
             );
         }
+        let mut read_deduper = BatchReadDeduper::new(&messages, self.offers_history_read());
         let mut next = 0;
         while next < unresolved.len() {
-            let mut admitted = self.admit(
+            let (mut admitted, outcomes) = self.admit(
                 store,
                 &unresolved[next..],
                 plan_mode,
@@ -162,12 +163,21 @@ impl<P: Provider> Agent<P> {
             )?;
             next += admitted.len();
             self.gate_with_hooks(&mut admitted).await;
-            let results = if admitted
+            let mut results = if admitted
                 .first()
                 .is_some_and(|entry| self.side_effect_free(&entry.action))
             {
-                self.execute_side_effect_free(store, &admitted, emit, subagents)
-                    .await
+                let mut results = self
+                    .execute_side_effect_free(store, &admitted, emit, subagents)
+                    .await;
+                read_deduper.apply_to_batch(
+                    store,
+                    &self.session,
+                    &outcomes,
+                    &admitted,
+                    &mut results,
+                );
+                results
             } else {
                 let mut results = Vec::with_capacity(admitted.len());
                 for entry in &admitted {
@@ -176,7 +186,14 @@ impl<P: Provider> Agent<P> {
                 results
             };
             self.post_hooks(&mut admitted, &results).await;
-            for (entry, (result, outcome)) in admitted.into_iter().zip(results) {
+            for (entry, (result, outcome)) in admitted.into_iter().zip(results.drain(..)) {
+                if outcome == ToolOutcome::Changed
+                    && let Ok(action) = &entry.action
+                    && action.is_file_mutation()
+                    && let Some(path) = action.target_path()
+                {
+                    read_deduper.record_mutation(path);
+                }
                 self.commit(store, entry, result, outcome, emit)?;
             }
             // Approval callbacks and bounded file tools can complete synchronously.
@@ -320,7 +337,10 @@ impl<P: Provider> Agent<P> {
         plan_mode: bool,
         no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<Vec<Admitted<'a>>> {
+    ) -> Result<(
+        Vec<Admitted<'a>>,
+        std::collections::HashMap<String, ToolOutcome>,
+    )> {
         let history = store.history_messages(&self.session)?;
         let outcomes = store.tool_outcomes(&self.session)?;
         let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
@@ -359,14 +379,17 @@ impl<P: Provider> Agent<P> {
                         name: call.function.name.clone(),
                         detail: detail.clone(),
                     });
-                    return Ok(vec![Admitted {
-                        call,
-                        action,
-                        detail,
-                        refusal: Some(refusal(&violation)),
-                        asked: None,
-                        feedback: None,
-                    }]);
+                    return Ok((
+                        vec![Admitted {
+                            call,
+                            action,
+                            detail,
+                            refusal: Some(refusal(&violation)),
+                            asked: None,
+                            feedback: None,
+                        }],
+                        outcomes,
+                    ));
                 }
             }
             let claimed = if side_effect_free {
@@ -408,7 +431,7 @@ impl<P: Provider> Agent<P> {
                 feedback: None,
             });
         }
-        Ok(admitted)
+        Ok((admitted, outcomes))
     }
 
     /// The refusals decided before any hook runs, so a call that was never going
@@ -1180,6 +1203,94 @@ fn refusal(violation: &ToolGuardViolation<'_>) -> String {
     }
 }
 
+/// Lazy, zero-extra-history-load deduplicator scoped to a single `recover_tools`
+/// pass. Reuses the `messages` already loaded at entry and the `outcomes`
+/// already loaded by `admit`, indexing the active turn at most once and
+/// querying `tool_result_seqs` only if a duplicate is actually hit.
+struct BatchReadDeduper<'a> {
+    messages: &'a [Message],
+    index: Option<super::read_dedup::TurnReadIndex>,
+    pending_mutations: Vec<String>,
+    tool_seqs: Option<std::collections::HashMap<String, i64>>,
+    offers_history_read: bool,
+}
+
+impl<'a> BatchReadDeduper<'a> {
+    fn new(messages: &'a [Message], offers_history_read: bool) -> Self {
+        Self {
+            messages,
+            index: None,
+            pending_mutations: Vec::new(),
+            tool_seqs: None,
+            offers_history_read,
+        }
+    }
+
+    fn record_mutation(&mut self, path: &str) {
+        if let Some(index) = self.index.as_mut() {
+            index.record_mutation(path);
+        } else {
+            self.pending_mutations.push(path.to_owned());
+        }
+    }
+
+    fn apply_to_batch(
+        &mut self,
+        store: &impl Repositories,
+        session: &str,
+        outcomes: &std::collections::HashMap<String, ToolOutcome>,
+        admitted: &[Admitted<'_>],
+        results: &mut [(String, ToolOutcome)],
+    ) {
+        let has_succeeded_read =
+            admitted
+                .iter()
+                .zip(results.iter())
+                .any(|(entry, (_, outcome))| {
+                    entry.refusal.is_none()
+                        && *outcome == ToolOutcome::Succeeded
+                        && matches!(&entry.action, Ok(Action::ReadFile { .. }))
+                });
+        if !has_succeeded_read {
+            return;
+        }
+        let index = self.index.get_or_insert_with(|| {
+            let mut idx = super::read_dedup::TurnReadIndex::from_messages(self.messages, outcomes);
+            for path in self.pending_mutations.drain(..) {
+                idx.record_mutation(&path);
+            }
+            idx
+        });
+
+        for (entry, (result, outcome)) in admitted.iter().zip(results.iter_mut()) {
+            if entry.refusal.is_some() || *outcome != ToolOutcome::Succeeded {
+                continue;
+            }
+            let Ok(Action::ReadFile { path, .. }) = &entry.action else {
+                continue;
+            };
+            if result.len() >= super::read_dedup::READ_DEDUP_MIN_BYTES
+                && let Some(hit) = index.find_duplicate(path, result)
+            {
+                let earlier_seq = if self.offers_history_read {
+                    let seqs = self
+                        .tool_seqs
+                        .get_or_insert_with(|| store.tool_result_seqs(session).unwrap_or_default());
+                    seqs.get(&hit.earlier_call_id).copied()
+                } else {
+                    None
+                };
+                let pointer = hit.format_pointer(earlier_seq);
+                if pointer.len() < result.len() {
+                    *result = pointer;
+                    continue;
+                }
+            }
+            index.record_read(&entry.call.id, path, result);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,7 +1347,7 @@ mod tests {
             call("c", "search", json!({"query": "q"})),
         ];
         let refs: Vec<&ToolCall> = calls.iter().collect();
-        let admitted = agent
+        let (admitted, _) = agent
             .admit(&mut store, &refs, false, 0, &mut |_| {})
             .unwrap();
         assert_eq!(admitted.len(), 3, "one group, not three rounds");
