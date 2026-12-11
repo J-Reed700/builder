@@ -814,9 +814,9 @@ async fn drive_run(
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
     store.interrupt_attempts(&session)?;
-    let task_outcome =
+    let assessment =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
-            Some(builder_app::agent::completion::assess(
+            Some(builder_app::agent::completion::assess_in_detail(
                 &store,
                 &session,
                 &agent.workspace,
@@ -825,6 +825,7 @@ async fn drive_run(
         } else {
             None
         };
+    let task_outcome = assessment.as_ref().map(|assessment| assessment.outcome);
     let (phase, error) = match &result {
         None => (Phase::Paused, None),
         Some(Ok(())) if task_outcome.is_some_and(|outcome| outcome.requires_attention()) => (
@@ -841,6 +842,9 @@ async fn drive_run(
     {
         let mut state = run.snapshot.lock().unwrap();
         state.task_outcome = task_outcome;
+        if let Some(note) = assessment.as_ref().and_then(|assessment| assessment.note()) {
+            push_notice(&mut state, note);
+        }
         state.approval = None;
         state.reply = None;
         state.compacting = false;
