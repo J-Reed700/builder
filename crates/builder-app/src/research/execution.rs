@@ -4,6 +4,7 @@ use super::{
     retrieval::{recall, status_with_settings},
     scope,
 };
+use crate::structured::{self, Answer, Problem};
 use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
@@ -16,8 +17,28 @@ use builder_tools::{
     Workspace,
     code::research::{self as execution, Snapshot},
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::HashSet;
+
+/// Whether the checks substantiate the request.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    Adequate,
+    NeedsWork,
+}
+
+/// An independent review of the checks' coverage. The verdict is its
+/// product; a missing reason is asked for, but never voids a verdict.
+#[derive(Debug, Deserialize)]
+struct Review {
+    verdict: Verdict,
+    #[serde(default)]
+    reason: String,
+}
+
+impl Answer for Review {}
 
 fn text_bound(text: &str, max: usize) -> Result<()> {
     ensure!(
@@ -106,22 +127,16 @@ pub async fn execute_with_settings<P: Provider>(
                         .to_string(),
                 ),
             ];
-            let assessment = analyze(provider, &messages, context_tokens, settings).await?;
-            let review: Value =
-                serde_json::from_str(&assessment).context("Review must be valid JSON")?;
-            ensure!(
-                matches!(review["verdict"].as_str(), Some("adequate" | "needs_work")),
-                "Invalid review verdict"
-            );
-            text_bound(
-                review["reason"].as_str().context("Review lacks reason")?,
-                2000,
-            )?;
+            let review = review(provider, &messages, context_tokens, settings).await?;
+            let reason = match review.reason.trim() {
+                "" => "The reviewer gave no reason.".to_owned(),
+                reason => execution::clip(reason, 2000),
+            };
             ensure!(
                 Snapshot::capture_with_settings(workspace, settings)?.hash == snapshot.hash,
                 "Source changed during review; recheck before reviewing"
             );
-            json!({"verdict":review["verdict"],"reason":review["reason"],"snapshot":snapshot.summary(),"verification_ids":verification_ids,"meaning":"Independent model assessment of coverage, not measured proof"})
+            json!({"verdict":review.verdict,"reason":reason,"snapshot":snapshot.summary(),"verification_ids":verification_ids,"meaning":"Independent model assessment of coverage, not measured proof"})
         }
         Request::Finish {
             outcome,
@@ -357,6 +372,47 @@ pub async fn execute_with_settings<P: Provider>(
     );
     Ok(output)
 }
+/// Asks for a review within an analysis's bounds. Its corrections share one
+/// deadline, as long as one request per correction.
+async fn review<P: Provider>(
+    provider: &P,
+    messages: &[Message],
+    context: usize,
+    settings: &PipelineSettings,
+) -> Result<Review> {
+    let output = settings.analysis_output_tokens;
+    let prompt = crate::agent::estimate_tokens(messages);
+    ensure!(
+        prompt + output <= context,
+        "Review exceeds configured context; review fewer checks"
+    );
+    let call = structured::Call {
+        messages,
+        output_tokens: output,
+        output_ceiling: (output * 2).min(context - prompt),
+        context_tokens: context,
+    };
+    let deadline = settings.analysis_timeout_secs * (1 + structured::CORRECTIONS as u64);
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(deadline),
+        structured::ask::<Review, _>(
+            provider,
+            call,
+            |review| match review.reason.trim() {
+                "" => vec![Problem::new(
+                    "reason",
+                    "required: the specific evidence and missing checks",
+                )],
+                _ => Vec::new(),
+            },
+            &mut |_| {},
+        ),
+    )
+    .await
+    .context("Review deadline exceeded")??;
+    Ok(answered.answer)
+}
+
 async fn analyze<P: Provider>(
     provider: &P,
     messages: &[Message],
