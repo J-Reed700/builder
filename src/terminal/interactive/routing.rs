@@ -534,4 +534,48 @@ mod tests {
         assert!(stored.profiles["local"].routing.reviewer.is_some());
         assert_eq!(stored.profiles["cloud"].model, "cloud-2");
     }
+
+    /// The `/routing` help row must stay in step with the handler: every form
+    /// the row documents runs through the real handler, and a role outside the
+    /// handler's grammar is refused rather than silently accepted.
+    #[tokio::test]
+    async fn the_help_row_documents_every_form_the_handler_accepts() {
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == "/routing")
+            .expect("the /routing row is in the command table");
+        let terms: Vec<&str> = row.options.iter().map(|option| option.term).collect();
+        // Every form the handler's grammar accepts is documented in the row.
+        for documented in [
+            "role target",
+            "role unset",
+            "stall on|off",
+            "cycles N",
+            "reset",
+            "save",
+        ] {
+            assert!(
+                terms.contains(&documented),
+                "/routing help omits {documented:?}"
+            );
+        }
+        let mut f = fixture();
+        // Every documented form runs through the real handler.
+        for args in [
+            "",
+            "planner cloud/",
+            "planner unset",
+            "stall on",
+            "stall off",
+            "cycles 3",
+            "reset",
+            "save",
+        ] {
+            run(&mut f, args)
+                .await
+                .unwrap_or_else(|error| panic!("`/routing {args}` was rejected: {error}"));
+        }
+        // A role outside the handler's grammar is refused.
+        assert!(run(&mut f, "nonsense cloud/").await.is_err());
+    }
 }

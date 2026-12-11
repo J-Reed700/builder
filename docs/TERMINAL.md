@@ -142,7 +142,10 @@ Validate keyboard interaction, cancellation, persistence and live policy with
 grouped rows whose labels share one column so values line up, with long values
 wrapped under their own column. `/status` shows context usage as a proportion bar
 next to the exact token counts. Both stay legible without color, and `NO_COLOR`
-keeps the same columns.
+keeps the same columns. `/help <command>` (or `<command> help`) opens the same
+kind of panel for one command: a usage line, what it does, and every option it
+takes with its description, all generated from the shared command table the
+menu, the palette and `GET /api/commands` use.
 
 ### Assistant answers
 

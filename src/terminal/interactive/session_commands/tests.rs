@@ -79,6 +79,10 @@ fn session_with_reviewer() -> Session {
     let mut config = Config::default();
     config.profiles.insert("local".into(), local.clone());
     config.profiles.insert("cloud".into(), cloud);
+    // The REPL reads profiles from disk, and handlers that refresh from disk
+    // (like `/escalate`) replace the router's profile list with the file's;
+    // keep the fixture's config on disk so both views agree.
+    config.save(home.path()).unwrap();
     let state = crate::interactive::session_for_tests(
         home.path(),
         config,
@@ -1859,4 +1863,67 @@ async fn utility_calls_that_cannot_be_routed_move_the_agent_back_and_restore_the
     assert!(state.permissions.session_summary().is_some());
     let reopened = Store::open(_home.path()).unwrap();
     assert_eq!(reopened.resolve(&agent.session).unwrap().profile, "local");
+}
+
+/// The `/plan` and `/escalate` help rows must stay in step with their
+/// handlers: every form the row documents runs through the real handler,
+/// and a form the handler refuses is refused rather than accepted silently.
+#[tokio::test]
+async fn the_help_rows_for_plan_and_escalate_run_through_the_real_handlers() {
+    for (name, documented) in [
+        ("/plan", vec!["on", "off", "execute [--auto]", "status"]),
+        ("/escalate", vec!["profile"]),
+    ] {
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == name)
+            .unwrap_or_else(|| panic!("the {name} row is in the command table"));
+        let terms: Vec<&str> = row.options.iter().map(|option| option.term).collect();
+        for term in &documented {
+            assert!(terms.contains(term), "{name} help omits {term:?}");
+        }
+    }
+    let Session {
+        mut agent,
+        mut store,
+        mut state,
+        _home,
+    } = session_with_reviewer();
+    // Every form of `/plan` the row documents runs, including the
+    // no-argument toggle and the `execute` synonym for `off`.
+    for arg in ["", "on", "status", "off", "execute"] {
+        super::modes::handle_plan_command(arg, &mut agent, &mut store, &mut state)
+            .await
+            .unwrap_or_else(|error| panic!("`/plan {arg}` was rejected: {error}"));
+    }
+    // A plan argument the handler refuses: its own rejection message names
+    // exactly the forms the row documents.
+    let Err(error) =
+        super::modes::handle_plan_command("nonsense", &mut agent, &mut store, &mut state).await
+    else {
+        panic!("`/plan nonsense` was accepted");
+    };
+    assert!(
+        format!("{error:#}").contains("Usage: /plan [on|off|execute [--auto"),
+        "{error:#}"
+    );
+    // The escalate handler's usage message names exactly the forms the row
+    // documents: no argument (the routing reviewer) or one named profile.
+    let error = super::modes::handle_escalate_command("a b", &mut agent, &mut store, &mut state)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Usage: /escalate [profile]"));
+    // The success path of the documented forms: no argument escalates to the
+    // configured routing reviewer, and naming the profile the session landed
+    // on is the no-op ("already on the reviewer") rather than an error. The
+    // handler refreshes from disk; the fixture keeps its config there.
+    super::modes::handle_escalate_command("", &mut agent, &mut store, &mut state)
+        .await
+        .unwrap_or_else(|error| panic!("`/escalate` was rejected: {error}"));
+    assert_eq!(state.profile_name, "cloud");
+    assert_eq!(agent.profile.model, "cloud-model");
+    super::modes::handle_escalate_command("cloud", &mut agent, &mut store, &mut state)
+        .await
+        .unwrap_or_else(|error| panic!("`/escalate cloud` on the reviewer was rejected: {error}"));
+    assert_eq!(state.profile_name, "cloud");
 }
