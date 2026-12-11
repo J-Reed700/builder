@@ -1,7 +1,7 @@
 //! Typed research operations and bounded independent model analysis.
 use super::{
     evidence::{current_procedures, identifier, lookup, observations, verification_fresh},
-    retrieval::{recall, status_with_settings},
+    retrieval::{current_work, recall, status_with_settings},
     scope,
 };
 use crate::structured::{self, Answer, Problem};
@@ -93,10 +93,12 @@ pub async fn execute_with_settings<P: Provider>(
                 text_bound(criterion, 600)?;
                 ensure!(seen.insert(criterion), "Duplicate criterion");
             }
-            ensure!(
-                store.research_plan(session)?.is_none(),
-                "Acceptance criteria already recorded; a new user instruction is required to replace them"
-            );
+            if let Some(workflow) = store.research_workflow(session)? {
+                ensure!(
+                    store.latest_user_seq(session)? > workflow.turn,
+                    "Acceptance criteria already recorded; a new user instruction is required to replace them"
+                );
+            }
             json!({"criteria":criteria,"state":"planned_not_completed"})
         }
         Request::Review { verification_ids } => {
@@ -115,7 +117,9 @@ pub async fn execute_with_settings<P: Provider>(
                 evidence.push(json!({"id":identifier(proof),"criterion":proof.result["criterion"],"command":proof.result["command"],"output":execution::clip(proof.result["output"].as_str().unwrap_or(""),1500),"observations":observations(proof)?}));
             }
             let state = status_with_settings(store, session, workspace, settings)?;
-            let user = store.evidence_page(session, store.latest_user_seq(session)?, 0)?;
+            // The request the workflow answers, not a later "continue".
+            let (_, since) = current_work(store, session)?;
+            let user = store.evidence_page(session, since, 0)?;
             let messages = [
                 Message::text(
                     Role::System,

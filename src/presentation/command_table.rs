@@ -1,6 +1,8 @@
 //! The one table of slash commands. The interactive `/help` panel, the
-//! composer's `/` menu and the remote web palette (`GET /api/commands`) are all
-//! generated from it, so a command is named, described and scoped in one place.
+//! composer's `/` menu, the per-command help panels (`/help <name>` and
+//! `<command> help`) and the remote web palette (`GET /api/commands`) are all
+//! generated from it, so a command is named, described and scoped in one
+//! place.
 //!
 //! Adding a command to the REPL means adding a row here; a test in the binary
 //! fails when the REPL dispatches a name this table does not list.
@@ -33,6 +35,15 @@ impl Group {
     }
 }
 
+/// One documented argument or flag of a command, as shown by its help panel.
+#[derive(Debug, Clone, Copy)]
+pub struct ArgOption {
+    /// How the argument is written, e.g. `archived` or `--keep-files`.
+    pub term: &'static str,
+    /// What it does, in one line.
+    pub description: &'static str,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Command {
     /// The slash name, e.g. `/model`.
@@ -44,6 +55,9 @@ pub struct Command {
     pub usage: &'static str,
     /// Whether the remote web client can run it.
     pub remote: bool,
+    /// The arguments and flags the command accepts, in the order they are
+    /// introduced. Empty when the command takes no arguments.
+    pub options: &'static [ArgOption],
 }
 
 impl Command {
@@ -69,6 +83,7 @@ const fn row(
     summary: &'static str,
     usage: &'static str,
     remote: bool,
+    options: &'static [ArgOption],
 ) -> Command {
     Command {
         name,
@@ -76,7 +91,12 @@ const fn row(
         summary,
         usage,
         remote,
+        options,
     }
+}
+
+const fn opt(term: &'static str, description: &'static str) -> ArgOption {
+    ArgOption { term, description }
 }
 
 use Group::{Configuration, Context, Conversation, Session};
@@ -87,8 +107,12 @@ pub const COMMANDS: &[Command] = &[
         "/help",
         Session,
         "Keyboard shortcuts and commands",
-        "/help",
+        "/help [command]",
         false,
+        &[opt(
+            "command",
+            "Show the full options of that command instead of this panel",
+        )],
     ),
     row(
         "/status",
@@ -96,6 +120,7 @@ pub const COMMANDS: &[Command] = &[
         "Context usage and session details",
         "/status",
         true,
+        &[],
     ),
     row(
         "/cost",
@@ -103,6 +128,7 @@ pub const COMMANDS: &[Command] = &[
         "What this session has used of each model: calls and tokens",
         "/cost",
         false,
+        &[],
     ),
     row(
         "/settings",
@@ -110,6 +136,7 @@ pub const COMMANDS: &[Command] = &[
         "Pipeline features and budgets",
         "/settings",
         false,
+        &[],
     ),
     row(
         "/model",
@@ -117,6 +144,19 @@ pub const COMMANDS: &[Command] = &[
         "Switch model or view server models",
         "/model [name]",
         true,
+        &[
+            opt(
+                "name",
+                "A model ID or alias; with no name, a picker menu opens",
+            ),
+            opt(
+                "--no-switch|--lazy",
+                "Accept the pick without switching immediately",
+            ),
+            opt("--save", "Persist the choice to config.toml"),
+            opt("reset", "Drop the model override (alone)"),
+            opt("save", "Write the current model to config.toml (alone)"),
+        ],
     ),
     row(
         "/profile",
@@ -124,6 +164,10 @@ pub const COMMANDS: &[Command] = &[
         "List or switch profiles mid-session",
         "/profile [name]",
         true,
+        &[opt(
+            "name",
+            "Switch to that profile; with no name, list them",
+        )],
     ),
     row(
         "/connect",
@@ -131,6 +175,10 @@ pub const COMMANDS: &[Command] = &[
         "Add a profile from a built-in provider preset",
         "/connect [preset] [name]",
         false,
+        &[
+            opt("preset", "A built-in provider preset; with none, list them"),
+            opt("name", "Name for the new profile"),
+        ],
     ),
     row(
         "/effort",
@@ -138,6 +186,13 @@ pub const COMMANDS: &[Command] = &[
         "Show or set the reasoning effort",
         "/effort [level|unset]",
         false,
+        &[
+            opt(
+                "level",
+                "none|minimal|low|medium|high|xhigh|max; with none, show current",
+            ),
+            opt("unset", "Clear the override (auto does the same)"),
+        ],
     ),
     row(
         "/approval",
@@ -145,13 +200,26 @@ pub const COMMANDS: &[Command] = &[
         "Show or change the approval mode",
         "/approval [ask|read-only|trust]",
         false,
+        &[
+            opt(
+                "ask",
+                "Ask before edits and commands; with none, show current",
+            ),
+            opt("read-only", "Allow reads only"),
+            opt("trust", "Run without approval prompts"),
+        ],
     ),
     row(
         "/plan",
         Configuration,
-        "Toggle plan mode (inspect and design without edits)",
-        "/plan [on|off|execute]",
+        "Toggle plan mode (or run `/plan execute --auto` for automated implement/review)",
+        "/plan [on|off|execute [--auto]|status]",
         true,
+        &[
+            opt("on", "Turn plan mode on"),
+            opt("off", "Turn plan mode off (execute does the same)"),
+            opt("status", "Show whether plan mode is on; with none, toggle"),
+        ],
     ),
     row(
         "/escalate",
@@ -159,13 +227,27 @@ pub const COMMANDS: &[Command] = &[
         "Escalate to the reviewer profile",
         "/escalate",
         true,
+        &[],
     ),
     row(
         "/routing",
         Configuration,
         "Choose the model or profile for each role (planner, implementer, reviewer, small)",
-        "/routing [role target|role unset|stall on|off|reset|save]",
+        "/routing [role target|role unset|stall on|off|cycles N|reset|save]",
         true,
+        &[
+            opt(
+                "role target",
+                "Route a role (planner, implementer, reviewer, small) to a model or profile",
+            ),
+            opt("role unset", "Remove that role's override"),
+            opt(
+                "stall on|off",
+                "Escalate to the reviewer when a turn stalls",
+            ),
+            opt("reset", "Drop all routing overrides"),
+            opt("save", "Write the overrides to config.toml"),
+        ],
     ),
     row(
         "/set",
@@ -173,6 +255,18 @@ pub const COMMANDS: &[Command] = &[
         "Override profile, sampling, or pipeline settings",
         "/set [key=value]",
         false,
+        &[
+            opt(
+                "key=value",
+                "Override one setting (e.g. model=ID, completion=auto)",
+            ),
+            opt("save", "Persist session overrides to config.toml"),
+            opt(
+                "reset [KEY ...]",
+                "Drop all overrides, or only the named keys",
+            ),
+            opt("unset KEY ...", "Drop the named overrides"),
+        ],
     ),
     row(
         "/schedule",
@@ -180,6 +274,18 @@ pub const COMMANDS: &[Command] = &[
         "Persistent automations and execution history",
         "/schedule",
         true,
+        &[
+            opt(
+                "add",
+                "Create one; --every, --at, --in or --cron sets the cadence",
+            ),
+            opt("list", "List automations; the default with no argument"),
+            opt(
+                "show|pause|resume|delete|run ID",
+                "Manage or run one automation",
+            ),
+            opt("history ID", "Show its execution history (--limit N)"),
+        ],
     ),
     row(
         "/memory",
@@ -187,6 +293,10 @@ pub const COMMANDS: &[Command] = &[
         "Local memory settings and model setup",
         "/memory",
         true,
+        &[opt(
+            "none",
+            "Open the memory manager menu (status, list, get, search, remember, forget, pin, unpin, consolidate, browse)",
+        )],
     ),
     row(
         "/trust",
@@ -194,6 +304,7 @@ pub const COMMANDS: &[Command] = &[
         "Trust this workspace's hooks, MCP servers and settings",
         "/trust",
         false,
+        &[],
     ),
     row(
         "/history",
@@ -201,6 +312,10 @@ pub const COMMANDS: &[Command] = &[
         "Show the saved conversation",
         "/history [archived]",
         false,
+        &[opt(
+            "archived",
+            "Show cleared, rewound and checkpointed messages instead of the active ones",
+        )],
     ),
     row(
         "/todo",
@@ -208,6 +323,7 @@ pub const COMMANDS: &[Command] = &[
         "Show the agent's current todo list",
         "/todo",
         true,
+        &[],
     ),
     row(
         "/retry",
@@ -215,6 +331,7 @@ pub const COMMANDS: &[Command] = &[
         "Continue an unfinished turn",
         "/retry",
         true,
+        &[],
     ),
     row(
         "/compact",
@@ -222,6 +339,7 @@ pub const COMMANDS: &[Command] = &[
         "Summarize context; preserve original history",
         "/compact",
         true,
+        &[],
     ),
     row(
         "/cancel",
@@ -229,6 +347,7 @@ pub const COMMANDS: &[Command] = &[
         "Cancel pending work and keep the conversation",
         "/cancel",
         true,
+        &[],
     ),
     row(
         "/undo",
@@ -236,6 +355,10 @@ pub const COMMANDS: &[Command] = &[
         "Undo the last turn(s) and restore workspace files",
         "/undo [N]",
         true,
+        &[opt(
+            "N",
+            "How many turns to undo (a positive integer; default 1)",
+        )],
     ),
     row(
         "/rewind",
@@ -243,6 +366,10 @@ pub const COMMANDS: &[Command] = &[
         "Edit the previous message and restore its files (--keep-files to keep)",
         "/rewind [--keep-files]",
         true,
+        &[opt(
+            "--keep-files",
+            "Keep the workspace files the rewound turn changed",
+        )],
     ),
     row(
         "/clear",
@@ -250,6 +377,7 @@ pub const COMMANDS: &[Command] = &[
         "Start a fresh conversation; archive the current one",
         "/clear",
         true,
+        &[],
     ),
     row(
         "/attach",
@@ -257,13 +385,18 @@ pub const COMMANDS: &[Command] = &[
         "Attach a file from this workspace",
         "/attach PATH",
         true,
+        &[opt("PATH", "A file in the workspace; its content is sent")],
     ),
     row(
         "/image",
         Conversation,
         "Send a picture (PNG, JPEG, GIF, WebP) to the model; a dragged-in image path is attached too",
-        "/image PATH",
+        "/image PATH [message]",
         false,
+        &[
+            opt("PATH", "An image file"),
+            opt("message", "Optional message to send with the image"),
+        ],
     ),
     row(
         "/review",
@@ -271,6 +404,17 @@ pub const COMMANDS: &[Command] = &[
         "Review a pull request, branch or the uncommitted changes against the checklist; `lesson TEXT` adds to it",
         "/review [PR|URL|BRANCH|lesson TEXT]",
         false,
+        &[
+            opt("PR", "A pull request number such as 37 or #37, or its URL"),
+            opt(
+                "BRANCH",
+                "A branch, tag or commit, reviewed against the default branch",
+            ),
+            opt(
+                "lesson TEXT",
+                "Add TEXT to this project's checklist (.builder/review.md)",
+            ),
+        ],
     ),
     row(
         "/tasks",
@@ -278,8 +422,9 @@ pub const COMMANDS: &[Command] = &[
         "List running and finished subagents and inspect their transcripts",
         "/tasks",
         true,
+        &[],
     ),
-    row("/exit", Session, "Save and leave", "/exit", false),
+    row("/exit", Session, "Save and leave", "/exit", false, &[]),
 ];
 
 /// Slash names the REPL accepts besides the table's own. They run the command
@@ -323,6 +468,29 @@ mod tests {
             assert!(find(alias).is_none(), "{alias} is an alias, not a row");
             assert!(find(target).is_some(), "{alias} aliases a missing {target}");
         }
+    }
+
+    #[test]
+    fn options_are_well_formed_unique_terms_with_descriptions() {
+        for command in COMMANDS {
+            let mut seen = BTreeSet::new();
+            for option in command.options {
+                assert!(
+                    !option.term.is_empty() && !option.description.is_empty(),
+                    "{} documents an empty option",
+                    command.name
+                );
+                assert!(
+                    seen.insert(option.term),
+                    "{} documents {term:?} twice",
+                    command.name,
+                    term = option.term,
+                );
+            }
+        }
+        // Commands with no options keep an empty list, not a stale one.
+        assert!(find("/clear").unwrap().options.is_empty());
+        assert!(!find("/undo").unwrap().options.is_empty());
     }
 
     #[test]

@@ -180,6 +180,7 @@ where
             crate::agent::RunOptions {
                 router,
                 subagents: None,
+                workflow: None,
             },
         )
         .await?;

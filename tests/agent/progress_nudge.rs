@@ -198,6 +198,7 @@ impl Fixture {
                 RunOptions {
                     router,
                     subagents: None,
+                    workflow: None,
                 },
             )
             .await

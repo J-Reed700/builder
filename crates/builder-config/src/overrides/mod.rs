@@ -56,6 +56,7 @@ pub struct ProfilePatch {
     pub routing_reviewer: Option<FieldPatch<RoleTarget>>,
     pub routing_small: Option<FieldPatch<RoleTarget>>,
     pub routing_escalate_on_stall: Option<bool>,
+    pub routing_max_review_cycles: Option<u8>,
     pub temperature: Option<FieldPatch<f64>>,
     pub top_p: Option<FieldPatch<f64>>,
     pub top_k: Option<FieldPatch<u32>>,
@@ -278,12 +279,13 @@ pub const ROUTING_ROLES: [&str; 4] = ["planner", "implementer", "reviewer", "sma
 /// Every `routing.*` key. A remote client may set them despite their
 /// Destination scope: the one explicit exception in
 /// [`ProfileOverrides::is_remotely_settable`].
-pub const ROUTING_KEYS: [&str; 5] = [
+pub const ROUTING_KEYS: [&str; 6] = [
     "routing.planner",
     "routing.implementer",
     "routing.reviewer",
     "routing.small",
     "routing.escalate_on_stall",
+    "routing.max_review_cycles",
 ];
 
 impl ProfileOverrides {
@@ -1164,6 +1166,7 @@ mod tests {
             ("routing.reviewer", true),
             ("routing.small", true),
             ("routing.escalate_on_stall", true),
+            ("routing.max_review_cycles", true),
             ("completion.temperature", true),
             ("completion.top_p", true),
             ("completion.top_k", true),

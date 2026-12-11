@@ -14,7 +14,7 @@ use builder_provider::Endpoint;
 use builder_store::Store;
 use std::io::{self, IsTerminal, Write};
 
-const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|stall on|off|reset|save] (roles: planner, implementer, reviewer, small)";
+const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
 
 fn key_of(role: &str) -> Result<String> {
     let role = role.to_ascii_lowercase();
@@ -68,6 +68,10 @@ pub(super) async fn handle_routing_command(
         ["stall", flag @ ("on" | "off")] => {
             let value = if *flag == "on" { "true" } else { "false" };
             let set = [format!("routing.escalate_on_stall={value}")];
+            apply(&set, &[], agent, store, state).await
+        }
+        ["cycles", value] => {
+            let set = [format!("routing.max_review_cycles={value}")];
             apply(&set, &[], agent, store, state).await
         }
         [role, "unset"] => apply(&[], &[key_of(role)?], agent, store, state).await,
@@ -151,10 +155,16 @@ fn print_table(state: &session::Session) {
         }
     }
     println!(
-        "    {:<12} {}{}\n",
+        "    {:<12} {}{}",
         "stall",
         if table.escalate_on_stall { "on" } else { "off" },
         origin("routing.escalate_on_stall")
+    );
+    println!(
+        "    {:<12} {}{}\n",
+        "cycles",
+        table.max_review_cycles,
+        origin("routing.max_review_cycles")
     );
 }
 
@@ -197,13 +207,21 @@ async fn pick(
     state: &mut session::Session,
 ) -> Result<()> {
     let answer = prompt(
-        "  Change which role? 1 planner, 2 implementer, 3 reviewer, 4 small, 5 stall (enter to leave): ",
+        "  Change which role? 1 planner, 2 implementer, 3 reviewer, 4 small, 5 stall, 6 cycles (enter to leave): ",
     )?;
     let key = match answer.as_str() {
         "" => return Ok(()),
         "5" | "stall" => {
             let on = state.router.role_table().escalate_on_stall;
             let set = [format!("routing.escalate_on_stall={}", !on)];
+            return apply(&set, &[], agent, store, state).await;
+        }
+        "6" | "cycles" => {
+            let val = prompt("  Max automated review cycles (1..=10, enter to cancel): ")?;
+            if val.is_empty() {
+                return Ok(());
+            }
+            let set = [format!("routing.max_review_cycles={val}")];
             return apply(&set, &[], agent, store, state).await;
         }
         number => match number

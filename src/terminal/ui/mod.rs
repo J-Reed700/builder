@@ -12,7 +12,7 @@ pub mod todo;
 pub use crate::presentation::nudge_line;
 use builder_tools::Action;
 use console::style;
-pub use help::help;
+pub use help::{command_detail, find_for_help, help};
 pub use renderer::Renderer;
 use std::io::{self, IsTerminal, Write};
 

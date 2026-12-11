@@ -9,7 +9,7 @@ use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::{
     execution::ExecutionRepository,
     protocol::{Function, Message, Role, ToolCall},
-    research::{Artifact, Phase, Request, Selector},
+    research::{Artifact, Completion, Phase, Request, Selector},
     session::{JournalRepository, SessionRepository, TurnRepository},
 };
 use builder_provider::{Event, Provider};
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 struct NoModel;
 
 #[tokio::test]
-async fn finish_guidance_requires_an_active_plan_and_resets_on_followup() {
+async fn finish_guidance_follows_an_open_plan_until_it_is_finished() {
     let mut f = Fixture::new();
     let packet = research::packet(&f.store, &f.session, &f.workspace, false).unwrap();
     assert!(
@@ -44,6 +44,26 @@ async fn finish_guidance_requires_an_active_plan_and_resets_on_followup() {
             .unwrap()
             .contains("Before the final answer, record finish")
     );
+    // A resumed session goes on with "continue": the plan stays open.
+    f.store
+        .append(&f.session, &Message::text(Role::User, "continue"))
+        .unwrap();
+    let packet = research::packet(&f.store, &f.session, &f.workspace, false)
+        .unwrap()
+        .content
+        .unwrap();
+    assert!(packet.contains("Before the final answer, record finish"));
+    assert!(packet.contains("answers an earlier user message"));
+    // A finish closes it once the user moves on.
+    f.run(
+        "finish",
+        Request::Finish {
+            outcome: Completion::Unverified,
+            explanation: "Stopped before the contract check.".into(),
+        },
+    )
+    .await
+    .unwrap();
     f.store
         .append(
             &f.session,
@@ -57,6 +77,41 @@ async fn finish_guidance_requires_an_active_plan_and_resets_on_followup() {
             .unwrap()
             .contains("A research finish call is not required")
     );
+}
+
+#[tokio::test]
+async fn checks_still_count_after_a_follow_up_and_a_new_message_may_replace_the_plan() {
+    let mut f = Fixture::new();
+    f.run(
+        "plan",
+        Request::Plan {
+            criteria: vec!["Response contract regression".into()],
+        },
+    )
+    .await
+    .unwrap();
+    f.run("proof", verify("test -f consumer.rs")).await.unwrap();
+    f.store
+        .append(&f.session, &Message::text(Role::User, "continue"))
+        .unwrap();
+    let status = research::status(&f.store, &f.session, &f.workspace).unwrap();
+    assert_eq!(status["workflow_active"], true);
+    assert_eq!(status["plan_answers_earlier_message"], true);
+    assert_eq!(status["checks"][0]["fresh_passing"], true);
+    assert_eq!(status["missing_criteria"], json!([]));
+    // A message since the plan allows a new one, which starts its own work.
+    f.run(
+        "replace",
+        Request::Plan {
+            criteria: vec!["easier criterion".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let status = research::status(&f.store, &f.session, &f.workspace).unwrap();
+    assert_eq!(status["criteria"], json!(["easier criterion"]));
+    assert_eq!(status["plan_answers_earlier_message"], false);
+    assert_eq!(status["missing_criteria"], json!(["easier criterion"]));
 }
 
 impl Provider for NoModel {
