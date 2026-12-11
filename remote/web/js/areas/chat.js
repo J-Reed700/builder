@@ -30,6 +30,7 @@ export async function run(action) {
   const runBody = {
     request_id, session: id, profile: id ? null : $('profile').value, workspace: id ? null : app.newFolder,
     approval: $('approval-mode').value, operation: action,
+    ...(!id && app.newModel ? { model: app.newModel } : {}),
     ...(app.planMode ? { plan_mode: true } : {}),
     ...(sendsMessage && app.attachments.length ? { attachments: [...app.attachments] } : {}),
   };

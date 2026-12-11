@@ -790,3 +790,58 @@ describe('role routing in the settings dialog', () => {
     expect(text('routing-roles')).toContain("Refused: routes to unknown profile 'clod'");
   });
 });
+
+describe('composer live model picker and theme toggle', () => {
+  test('populates live models for new chats, resyncs on profile change, and sends chosen model on run', async () => {
+    app = await boot({ chats: [] });
+    route('/api/models', { profile: 'local', models: [{ id: 'fixture', context_window: 32768 }, { id: 'qwen4-35b', context_window: 131072 }] });
+    await app.login();
+    expect(app.calls.findLast(c => c.path === '/api/models').query.get('profile')).toBe('local');
+    expect([...app.get('model').options].map(o => o.value)).toEqual(['fixture', 'qwen4-35b']);
+    expect(app.get('model').value).toBe('fixture');
+    await app.change('model', 'qwen4-35b');
+    route('/api/run', { session: 'one' }, 202, 'POST');
+    await app.type('prompt', 'hello'); await app.submit('composer');
+    expect(post('/api/run').model).toBe('qwen4-35b');
+    await app.click('new');
+    route('/api/models', { profile: 'other', models: [{ id: 'other-live', context_window: 65536 }] });
+    await app.change('profile', 'other');
+    expect(app.calls.findLast(c => c.path === '/api/models').query.get('profile')).toBe('other');
+    expect(app.get('model').value).toBe('other-live');
+  });
+
+  test('switches model on an open chat via set_overrides and falls back cleanly on catalog failure', async () => {
+    await ready();
+    route('/api/models', { profile: 'local', models: [{ id: 'qwen3', context_window: 32768 }, { id: 'qwen4', context_window: 131072 }] });
+    await app.open();
+    route('/api/sessions/one', {}, 200, 'POST');
+    await app.change('model', 'qwen4');
+    expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', model: 'qwen4' });
+    expect(text('toast')).toBe('Model switched to qwen4.');
+    // Failing catalog keeps fallback model and ignores stale errors after a newer sync.
+    const lateErr = deferred(), lateOk = deferred();
+    app.override(c => c.path === '/api/models', () => lateErr.promise);
+    await app.click('new');
+    app.override(c => c.path === '/api/models', () => lateOk.promise);
+    await app.change('profile', 'other');
+    lateErr.reject(new Error('stale')); await app.flush();
+    app.override(c => c.path === '/api/models', () => response({ error: 'offline' }, 502));
+    await app.change('profile', 'local');
+    lateOk.resolve(response({ profile: 'other', models: [{ id: 'late-id' }] })); await app.flush();
+    expect(app.get('model').value).toBe('fixture');
+  });
+
+  test('theme toggle switches light and dark, persists preference, and restores on boot', async () => {
+    app = await boot({ theme: 'light' });
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(app.get('theme-toggle').textContent).toBe('☾');
+    expect(app.get('theme-toggle').getAttribute('aria-pressed')).toBe('true');
+    await app.click('theme-toggle');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(app.get('theme-toggle').textContent).toBe('☀');
+    expect(localStorage.getItem('builder-remote-theme')).toBe('dark');
+    await app.click('theme-toggle');
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(localStorage.getItem('builder-remote-theme')).toBe('light');
+  });
+});

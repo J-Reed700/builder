@@ -106,4 +106,18 @@ if (typeof matchMedia === 'function') matchMedia('(min-width: 561px)').addEventL
 });
 $('menu').onclick = () => setDrawer(true); $('drawer-close').onclick = () => setDrawer(false);
 
+const THEME_KEY = 'builder-remote-theme';
+function applyTheme(theme) {
+  const light = theme === 'light';
+  document.documentElement.dataset.theme = light ? 'light' : 'dark';
+  $('theme-toggle').textContent = light ? '☾' : '☀';
+  $('theme-toggle').setAttribute('aria-pressed', String(light));
+}
+try { const saved = localStorage.getItem(THEME_KEY); if (saved === 'light') applyTheme('light'); } catch { /* Storage disabled. */ }
+$('theme-toggle').onclick = () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  applyTheme(next);
+  try { localStorage.setItem(THEME_KEY, next); } catch { /* Storage disabled. */ }
+};
+
 export function clearCommands() { commands = []; }
