@@ -2,7 +2,7 @@
 //! and edited, and current source for the files the work is on, sized to the
 //! room the checkpoint frees.
 
-use super::micro::{ResultKind, parse_returned_line_range};
+use crate::agent::micro_compact::{ResultKind, parse_returned_line_range, parse_source_hash};
 use crate::agent::{CONTEXT_HEADROOM, estimate_tokens};
 use builder_core::domain::{
     execution::ToolOutcome,
@@ -203,11 +203,7 @@ pub(super) fn working_reads(
             continue;
         };
         // Only trust the tool's header, never a source line resembling metadata.
-        let Some(hash) = text
-            .lines()
-            .nth(1)
-            .and_then(|line| line.strip_prefix("Source-SHA256: "))
-        else {
+        let Some(hash) = parse_source_hash(text) else {
             continue;
         };
         let current = hashes
