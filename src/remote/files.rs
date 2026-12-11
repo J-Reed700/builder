@@ -275,7 +275,9 @@ impl Policy {
         let metadata = std::fs::metadata(&resolved).ok()?;
         if metadata.is_dir() {
             Some((EntryKind::Dir, None))
-        } else if metadata.is_file() && !has_other_links(&metadata) {
+        } else if metadata.is_file()
+            && !has_other_links(&metadata, || std::fs::File::open(&resolved))
+        {
             Some((EntryKind::File, Some(metadata.len())))
         } else {
             None
@@ -288,7 +290,7 @@ impl Policy {
         let (resolved, inside) = self.resolve(relative)?;
         // Never a pipe, never a link.
         let (file, metadata) = regular_file::open(&resolved)?;
-        if has_other_links(&metadata) {
+        if has_other_links(&metadata, || file.try_clone()) {
             return Err(FileError::Forbidden(format!(
                 "'{}' has more than one hard link, so it may be a file from elsewhere",
                 show(&inside)
@@ -453,16 +455,32 @@ fn decide<T>(matched: &ignore::Match<T>) -> Option<bool> {
 }
 
 /// Whether the file has other names: a hard link can bring in a file from
-/// outside the folder that `canonicalize` cannot see through.
-fn has_other_links(metadata: &std::fs::Metadata) -> bool {
+/// outside the folder that `canonicalize` cannot see through. Unix counts the
+/// names in `metadata`, so a listed file, which may be a pipe, is not opened.
+/// Windows keeps the count with an open handle, which `file` gives; it has no
+/// pipes among files.
+fn has_other_links(
+    metadata: &std::fs::Metadata,
+    file: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = file;
         metadata.nlink() > 1
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = metadata;
+        match file().and_then(|file| winapi_util::file::information(&file)) {
+            Ok(info) => info.number_of_links() > 1,
+            // A count that cannot be read may hide another name.
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (metadata, file);
         false
     }
 }
