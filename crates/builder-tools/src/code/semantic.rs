@@ -863,6 +863,7 @@ mod tests {
     }
 
     /// A scripted stdio language server plus the logs it writes.
+    #[cfg(unix)]
     struct MockLsp {
         _dir: tempfile::TempDir,
         script: PathBuf,
@@ -873,6 +874,7 @@ mod tests {
         stall_shutdown: PathBuf,
     }
 
+    #[cfg(unix)]
     fn write_mock_lsp() -> MockLsp {
         let dir = tempfile::tempdir().unwrap();
         let spawn_log = dir.path().join("spawns.log");
@@ -940,10 +942,12 @@ while True:
         }
     }
 
+    #[cfg(unix)]
     fn spawn_count(mock: &MockLsp) -> usize {
         std::fs::read_to_string(&mock.spawn_log).map_or(0, |log| log.lines().count())
     }
 
+    #[cfg(unix)]
     fn definition_request(mock: &MockLsp) -> builder_core::domain::research::Request {
         builder_core::domain::research::Request::Semantic {
             server: "python3".into(),
