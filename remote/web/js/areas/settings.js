@@ -1,7 +1,7 @@
 // Model and session settings: overrides, profile switch, escalation and role routing.
 import { api } from '../core/api.js';
 import { $, button, card, el, empty, error, guard, notice, status, tag } from '../core/dom.js';
-import { loadModels } from './models.js';
+import { loadModels, syncComposerModels } from './models.js';
 import { metadata, sessions } from './sessions.js';
 import { setDrawer } from '../core/drawer.js';
 import { app } from '../core/state.js';
@@ -80,6 +80,7 @@ export async function escalate() {
   try {
     const result = await api(`sessions/${app.selected}`, { action: 'escalate' });
     await Promise.all([metadata(), sessions()]);
+    syncComposerModels();
     notice(`Escalated to ${result.profile} (${result.model})${result.overrides_cleared ? '; this chat\'s overrides were cleared.' : '.'}`);
     if ($('settings-dialog').open) { renderSettings(); await loadModels(useModel); await loadRouting(); }
   } catch (e) { error(e.message); }
@@ -88,7 +89,7 @@ $('settings-open').onclick = () => openSettings();
 $('settings-close').onclick = () => $('settings-dialog').close();
 $('switch-profile').onclick = guard(async () => {
   const result = await api(`sessions/${app.selected}`, { action: 'switch_profile', profile: $('settings-profile').value });
-  app.info = result; await Promise.all([metadata(), sessions()]); renderSettings(); await loadModels(useModel); await loadRouting();
+  app.info = result; await Promise.all([metadata(), sessions()]); syncComposerModels(); renderSettings(); await loadModels(useModel); await loadRouting();
   status('settings-status', `Switched to ${$('settings-profile').value}. Overrides and approval grants were cleared.`);
 });
 $('escalate-btn').onclick = () => escalate();

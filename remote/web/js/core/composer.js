@@ -38,9 +38,11 @@ export function controls() {
   $('compact').disabled ||= !!archived || !!app.info?.pending;
   $('archive-chat').textContent = archived ? 'Restore chat' : 'Archive';
   $('profile').disabled = !!app.selected || pending;
+  $('model').disabled = pending || busy() || !!archived;
   $('folder').disabled = !!app.selected || pending;
   $('folder').textContent = folderLabel(app.selected ? (app.info ? app.info.folder : '…') : app.newFolder); $('folder').title = app.selected ? 'Saved chats keep their folder' : 'Choose the folder this chat works in';
   if (app.info?.profile) $('profile').value = app.info.profile;
+  if (app.info?.model && [...$('model').options].some(o => o.value === app.info.model)) $('model').value = app.info.model;
   $('plan-toggle').setAttribute('aria-pressed', String(app.planMode));
   $('plan-banner').hidden = !app.planMode;
   $('attach-open').disabled = pending || !!archived;

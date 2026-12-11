@@ -31,6 +31,7 @@ async function boot(options = {}) {
   document.documentElement.innerHTML = html;
   localStorage.clear();
   if (options.remembered) localStorage.setItem('builder-remote-token', options.remembered);
+  if (options.theme) localStorage.setItem('builder-remote-theme', options.theme);
   const listeners = [];
   const add = document.addEventListener.bind(document);
   jest.spyOn(document, 'addEventListener').mockImplementation((...args) => {
@@ -80,6 +81,7 @@ async function boot(options = {}) {
     if (detail && method === 'GET') return response(details.get(detail[1]));
     if (/^\/api\/sessions\/[^/]+\/routing$/.test(url.pathname)) return response(structuredClone(options.routing ?? fixture('routing')));
     if (url.pathname === '/api/commands') return response(fixture('commands'));
+    if (url.pathname === '/api/models') return response(fixture('models'));
     if (url.pathname === '/api/folders') return response({ path: '', parent: null, folders: ['src', 'docs'], limited: false });
     throw new Error(`Unexpected ${method} ${url.pathname}`);
   });
