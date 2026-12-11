@@ -5,12 +5,12 @@
 
 use super::{
     driver::drive_foreground,
-    maintenance::{MemoryTask, stop_memory_task},
+    maintenance::{MemoryTask, start_memory_task, stop_memory_task},
 };
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_app::{
-    agent::{Agent, SubagentManager, pending},
+    agent::{Agent, pending},
     review::{self, Brief, checklist, derive, intake},
     session,
 };
@@ -18,7 +18,6 @@ use builder_core::domain::session::{JournalRepository, TurnRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use console::style;
-use std::sync::Arc;
 
 /// The diff the review's request carries, at most; the model reads the
 /// rest from the checkout.
@@ -30,7 +29,6 @@ pub(super) async fn handle_review_command(
     store: &mut Store,
     state: &mut session::Session,
     memory_task: &mut Option<MemoryTask>,
-    subagents: &Arc<SubagentManager>,
 ) -> Result<()> {
     let arguments = arguments.trim();
     if let Some(lesson) = lesson(arguments) {
@@ -93,30 +91,41 @@ pub(super) async fn handle_review_command(
     let saved = review::enter(agent, brief, checkout.as_deref())?;
     let result = match agent.submit(store, &prompt) {
         Ok(()) => {
-            drive_foreground(
-                agent,
-                store,
-                true,
-                state,
-                memory_task,
-                Some(Arc::clone(subagents)),
-            )
-            .await
+            // No subagent manager: a managed subagent may go on in the
+            // background, past the checkout this review removes when it
+            // ends. Without one each subagent runs inside the turn.
+            drive_foreground(agent, store, true, state, memory_task, None).await
         }
         Err(error) => Err(error),
     };
     review::leave(agent, saved);
     // Dropping the intake removes the review's checkout.
+    let had_checkout = gathered.worktree.is_some();
     drop(gathered);
     // A review paused or stopped before its end must not go on as an
-    // ordinary turn: its tools would read this checkout, not the change.
+    // ordinary turn: with a checkout of its own, its tools would read the
+    // user's checkout, not the change.
     if pending(&store.messages(&agent.session)?) {
         store.interrupt_turn(&agent.session, None)?;
+        let command = if arguments.is_empty() {
+            "/review".to_owned()
+        } else {
+            format!("/review {arguments}")
+        };
         eprintln!(
-            "{} The review stopped before its report, and its checkout is removed. Run /review {} again to restart it.",
+            "{} The review stopped before its report{}. Run {} again to restart it.",
             style("!").yellow(),
-            ui::safe(arguments)
+            if had_checkout {
+                ", and its checkout is removed"
+            } else {
+                ""
+            },
+            ui::safe(&command)
         );
+    }
+    if memory_task.is_none() {
+        *memory_task =
+            start_memory_task(agent, &state.home, &state.config, state.extraction_target());
     }
     result
 }

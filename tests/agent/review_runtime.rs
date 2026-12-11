@@ -1,8 +1,9 @@
 //! A `/review` run ends only with an accepted `review_report`: the tool is
 //! offered only then, every request lists the calls the report may cite, a
 //! final answer before the report is sent back, a report citing calls the
-//! review never made is sent back, and each finding is checked against the
-//! output it cites before the report is accepted.
+//! review never made is sent back, each finding is checked against the
+//! output it cites before the report is accepted, and file writes are
+//! refused whatever the approval mode.
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_app::review::{Brief, HEADER, Item, Source};
 use builder_config::Profile;
@@ -90,6 +91,11 @@ async fn a_review_ends_only_with_a_report_whose_findings_its_own_calls_show() {
     };
     let replies = vec![
         call("s1", "search", json!({"query":"updated_at"})),
+        call(
+            "w1",
+            "write_file",
+            json!({"path":"picker.rs","content":"let shown = local(updated_at);\n"}),
+        ),
         Message::text(Role::Assistant, "Looks fine to me."),
         call("bad", builder_tools::REVIEW_TOOL, report("invented")),
         call("good", builder_tools::REVIEW_TOOL, report("s1")),
@@ -148,6 +154,16 @@ async fn a_review_ends_only_with_a_report_whose_findings_its_own_calls_show() {
             .and_then(|message| message.content.clone())
             .unwrap()
     };
+    // Trusted approvals, and still no write.
+    assert!(
+        result("w1").contains("BLOCKED (code review)"),
+        "{}",
+        result("w1")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("picker.rs")).unwrap(),
+        "let shown = updated_at; // UTC\n"
+    );
     assert!(
         result("bad").contains("not calls this review made: invented"),
         "{}",
@@ -186,8 +202,20 @@ async fn a_review_ends_only_with_a_report_whose_findings_its_own_calls_show() {
         "{}",
         packet(&requests[1].0)
     );
+    // The request after the rejected answer says it was sent back; without
+    // that it would repeat the request that produced the answer.
+    let sent_back = |messages: &[Message]| {
+        messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("Sent back 1 time"))
+        })
+    };
+    assert!(!sent_back(&requests[2].0));
+    assert!(sent_back(&requests[3].0));
     // The second check reads the finding and its evidence alone, without tools.
-    let (check, check_tools) = &requests[4];
+    let (check, check_tools) = &requests[5];
     assert!(check_tools.is_empty());
     assert_eq!(check.len(), 2);
     assert!(
@@ -198,9 +226,9 @@ async fn a_review_ends_only_with_a_report_whose_findings_its_own_calls_show() {
             .contains("[call s1] search")
     );
     assert!(
-        packet(&requests[5].0).contains("was accepted"),
+        packet(&requests[6].0).contains("was accepted"),
         "{}",
-        packet(&requests[5].0)
+        packet(&requests[6].0)
     );
 }
 
@@ -240,4 +268,81 @@ async fn without_a_review_the_report_is_not_offered() {
             .unwrap_or_default()
             .contains("Code review in progress")
     }));
+}
+
+#[tokio::test]
+async fn a_review_out_of_exploration_still_files_its_report() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("picker.rs"), "let shown = updated_at;\n").unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let workspace = Workspace::unenforced(root.path()).unwrap();
+    let session = store
+        .create("review", "test", workspace.root(), SYSTEM)
+        .unwrap();
+    store
+        .append(
+            &session,
+            &Message::text(Role::User, format!("{HEADER} branch picker")),
+        )
+        .unwrap();
+    let read = |id: &str| call(id, "read_file", json!({"path":"picker.rs"}));
+    let mut profile = Profile::default();
+    profile.pipeline.progress_check_calls = 1;
+    profile.pipeline.progress_recovery_rounds = 1;
+    let mut agent = Agent::new(
+        Replies {
+            replies: Mutex::new(vec![
+                read("r1"),
+                read("r2"),
+                call(
+                    "report",
+                    builder_tools::REVIEW_TOOL,
+                    json!({
+                        "summary": "Nothing wrong.",
+                        "items": [{"id":"B1","status":"checked","evidence_call_ids":["r1"]}],
+                        "findings": []
+                    }),
+                ),
+                Message::text(Role::Assistant, "No findings."),
+            ]),
+            requests: Mutex::new(vec![]),
+        },
+        profile,
+        workspace,
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(10),
+    );
+    agent.review = Some(Brief {
+        label: "branch picker".into(),
+        items: Item::numbered(Source::Builtin, ["claims".to_owned()]),
+    });
+    agent
+        .run(&mut store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    // The repeated read used up exploration. The next round asked for the
+    // report rather than a tool-free answer, and the report was filed.
+    let requests = agent.provider.requests.lock().unwrap();
+    assert!(
+        requests[2].0.iter().any(|message| message
+            .content
+            .as_deref()
+            .is_some_and(|text| text.contains("the review is out of exploration"))),
+        "the forced round asks for review_report"
+    );
+    let outcomes = store.tool_outcomes(&session).unwrap();
+    assert_eq!(outcomes["report"], ToolOutcome::Succeeded);
+    assert_eq!(
+        store
+            .history_messages(&session)
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("No findings.")
+    );
 }
