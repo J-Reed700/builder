@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(plain.first(), Some(&"model"));
         assert_eq!(plain.last(), Some(&"api_key_env"));
         assert_eq!(routing.first(), Some(&"routing.planner"));
-        assert_eq!(routing.last(), Some(&"routing.escalate_on_stall"));
+        assert_eq!(routing.last(), Some(&"routing.max_review_cycles"));
         assert!(plain.iter().all(|key| !key.contains('.')));
         assert_eq!(sampling.first(), Some(&"completion.temperature"));
         assert_eq!(sampling.last(), Some(&"completion.stop"));

@@ -239,17 +239,21 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
     agent.submit(&mut store, "Update hello.txt").unwrap();
 
     let mut routed_events = Vec::new();
-    let mut emit = |event: AgentEvent| {
-        if let AgentEvent::PhaseRouted {
+    let mut loading = Vec::new();
+    let mut emit = |event: AgentEvent| match event {
+        AgentEvent::PhaseRouted {
             phase,
             profile,
             model,
             same_endpoint,
             ..
-        } = event
-        {
-            routed_events.push((phase, profile, model, same_endpoint));
+        } => routed_events.push((phase, profile, model, same_endpoint)),
+        // Said before the host loads the model, while the run is quiet.
+        AgentEvent::MemoryNotice(text) if text.starts_with("Loading ") => {
+            assert!(routed_events.is_empty(), "the load is announced first");
+            loading.push(text);
         }
+        _ => {}
     };
     let mut approve = |_: &builder_app::agent::Approval<'_>| true;
 
@@ -280,6 +284,12 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         ]
     );
     assert_eq!(recorded.switch_model_calls, vec!["qwen4-35b-a3b"]);
+    assert_eq!(
+        loading,
+        [
+            "Loading qwen4-35b-a3b for the implement phase (a todo list or a change started implementation)…"
+        ]
+    );
     // The host swaps its model, then the agent adopts the profile through the
     // same validated swap every profile change uses.
     assert_eq!(recorded.switch_profile_calls, vec!["qwen4-35b-a3b"]);

@@ -104,6 +104,9 @@ pub(crate) async fn run(
         &agent.session,
         approval_label(agent.approval),
     );
+    if let Some(line) = session_routing(state.overrides()) {
+        eprintln!("  {}", style(ui::safe(&line)).dim());
+    }
     let existing = store.messages(&agent.session)?;
     if existing.len() > 1 {
         eprintln!(
@@ -854,6 +857,28 @@ async fn handle_settings_command(
     Ok(())
 }
 
+/// The routing roles a session set for itself (`/routing`, `/set routing.*`),
+/// for the banner: they are saved with the session and swap models when its
+/// phase changes, and nothing else on screen says they are in force.
+fn session_routing(overrides: &builder_config::ProfileOverrides) -> Option<String> {
+    let roles = overrides
+        .iter()
+        .filter_map(|(key, action)| {
+            let role = key.strip_prefix("routing.")?.to_owned();
+            Some(match action {
+                builder_config::OverrideAction::Set(value) => format!("{role} {value}"),
+                builder_config::OverrideAction::Unset => format!("{role} unset"),
+            })
+        })
+        .collect::<Vec<_>>();
+    (!roles.is_empty()).then(|| {
+        format!(
+            "Routing set in this session: {} (/routing shows it, /routing reset drops it)",
+            roles.join(" · ")
+        )
+    })
+}
+
 fn restored_answer(messages: &[Message]) -> Option<&str> {
     if pending(messages) {
         return None;
@@ -978,6 +1003,28 @@ mod tests {
     use super::*;
     use builder_config::Profile;
     use builder_core::domain::session::SessionRepository;
+
+    #[test]
+    fn the_banner_names_the_routing_roles_a_session_set() {
+        let mut overrides = builder_config::ProfileOverrides::default();
+        assert_eq!(session_routing(&overrides), None);
+        overrides
+            .apply_assignments(&["model=qwen3.8-27b".into()])
+            .unwrap();
+        assert_eq!(session_routing(&overrides), None, "only routing is named");
+        overrides
+            .apply_assignments(&[
+                "routing.planner=qwen3.8-27b".into(),
+                "routing.implementer=qwen4-35b-a3b".into(),
+            ])
+            .unwrap();
+        let line = session_routing(&overrides).unwrap();
+        assert!(
+            line.contains("implementer qwen4-35b-a3b · planner qwen3.8-27b")
+                && line.contains("/routing reset"),
+            "{line}"
+        );
+    }
 
     /// The names the REPL's dispatch `match` handles, read from its own source.
     fn dispatched_commands() -> std::collections::BTreeSet<String> {
