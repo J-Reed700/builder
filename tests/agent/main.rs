@@ -15,6 +15,8 @@ mod parallel_tools;
 mod progress_nudge;
 mod prompt_cache;
 mod resilience;
+mod review_eval;
+mod review_runtime;
 mod routing_and_modes;
 mod scheduler;
 mod server_capacity;

@@ -266,6 +266,13 @@ pub const COMMANDS: &[Command] = &[
         false,
     ),
     row(
+        "/review",
+        Conversation,
+        "Review a pull request, branch or the uncommitted changes against the checklist; `lesson TEXT` adds to it",
+        "/review [PR|URL|BRANCH|lesson TEXT]",
+        false,
+    ),
+    row(
         "/tasks",
         Session,
         "List running and finished subagents and inspect their transcripts",

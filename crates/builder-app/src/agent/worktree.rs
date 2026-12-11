@@ -200,7 +200,7 @@ impl WorktreeManager {
 
     /// Create a fresh detached [`IsolatedWorktree`] under `.builder/worktrees/<uuid>`.
     pub fn create(&self) -> Result<IsolatedWorktree> {
-        IsolatedWorktree::create_with_rel(&self.repo_root, &self.workspace_rel)
+        IsolatedWorktree::create_with_rel(&self.repo_root, &self.workspace_rel, None)
     }
 
     /// Run `git worktree prune` against the repository to clear any stale metadata.
@@ -244,8 +244,31 @@ impl IsolatedWorktree {
         manager.create()
     }
 
-    fn create_with_rel(repo_root: &Path, workspace_rel: &Path) -> Result<Self> {
-        let (canonical_repo, base_commit) = validate_git_repo(repo_root)?;
+    /// Like [`Self::create`], but checked out at `commit` (any revision git
+    /// resolves to a commit the repository already has) instead of `HEAD`.
+    pub fn create_at(workspace_root: &Path, commit: &str) -> Result<Self> {
+        let manager = WorktreeManager::new(workspace_root)?;
+        Self::create_with_rel(&manager.repo_root, &manager.workspace_rel, Some(commit))
+    }
+
+    fn create_with_rel(
+        repo_root: &Path,
+        workspace_rel: &Path,
+        commit: Option<&str>,
+    ) -> Result<Self> {
+        let (canonical_repo, head) = validate_git_repo(repo_root)?;
+        let base_commit = match commit {
+            None => head,
+            Some(revision) => {
+                let spec = format!("{revision}^{{commit}}");
+                let out = run_git_checked(
+                    &canonical_repo,
+                    &["rev-parse", "--verify", "--quiet", &spec],
+                    &format!("git rev-parse --verify {spec}"),
+                )?;
+                String::from_utf8_lossy(&out).trim().to_owned()
+            }
+        };
         let id = Uuid::new_v4().to_string();
         let worktrees_dir = canonical_repo.join(WORKTREES_REL_DIR);
         fs::create_dir_all(&worktrees_dir).map_err(WorktreeError::Io)?;

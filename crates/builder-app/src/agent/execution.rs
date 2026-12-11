@@ -846,6 +846,48 @@ impl<P: Provider> Agent<P> {
                 )
                 .await
             }
+            Action::ReviewReport {
+                summary,
+                items,
+                findings,
+            } => match &self.review {
+                None => Err(anyhow::anyhow!(
+                    "review_report is only available while /review runs"
+                )),
+                Some(brief) => {
+                    let metered = usage::Metered::new(&self.provider);
+                    let result = async {
+                        let history = store.history_messages(&self.session)?;
+                        let outcomes = store.tool_outcomes(&self.session)?;
+                        crate::review::report::submit(
+                            &metered,
+                            crate::review::report::Room {
+                                context_tokens: self.effective_context().await,
+                                settings: &self.profile.pipeline,
+                            },
+                            brief,
+                            &history,
+                            &outcomes,
+                            crate::review::report::Report {
+                                summary,
+                                items,
+                                findings,
+                            },
+                        )
+                        .await
+                    }
+                    .await;
+                    match usage::record_usage(
+                        store,
+                        &self.session,
+                        &self.profile,
+                        metered.into_tally(),
+                    ) {
+                        Ok(()) => result,
+                        Err(error) => result.and(Err(error)),
+                    }
+                }
+            },
             Action::TodoWrite { .. } if !self.profile.pipeline.todos => Err(anyhow::anyhow!(
                 "The todo list is disabled by pipeline configuration"
             )),
