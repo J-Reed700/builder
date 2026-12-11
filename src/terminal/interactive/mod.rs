@@ -19,7 +19,7 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    driver::drive_foreground,
+    driver::{drive_foreground, drive_foreground_with_workflow},
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
@@ -380,8 +380,26 @@ pub(crate) async fn run(
             command if command == "/plan" || command.starts_with("/plan ") => {
                 stop_memory_task(&mut memory_task).await;
                 let arg_str = command.strip_prefix("/plan").unwrap_or("");
-                if let Err(error) = handle_plan_command(arg_str, agent, store, &mut state).await {
-                    report(&error);
+                match handle_plan_command(arg_str, agent, store, &mut state).await {
+                    Ok(Some(auto)) => {
+                        if let Err(error) = agent.submit(store, &auto.prompt) {
+                            report(&error);
+                        } else if let Err(error) = drive_foreground_with_workflow(
+                            agent,
+                            store,
+                            true,
+                            &mut state,
+                            &mut memory_task,
+                            Some(std::sync::Arc::clone(&subagents)),
+                            Some(auto.workflow),
+                        )
+                        .await
+                        {
+                            report(&error);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => report(&error),
                 }
             }
             command if command == "/escalate" || command.starts_with("/escalate ") => {

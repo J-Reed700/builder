@@ -730,6 +730,9 @@ impl Workspace {
             Action::ReadSkill { .. } | Action::McpTool { .. } => {
                 bail!("Extension tools require the application runtime")
             }
+            Action::PhaseHandoff { .. } => {
+                bail!("Phase handoff tools require the agent runtime")
+            }
         };
         Ok(truncate(output, MAX_OUTPUT))
     }

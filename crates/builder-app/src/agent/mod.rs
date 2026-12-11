@@ -23,6 +23,7 @@ mod run;
 pub mod subagent;
 pub mod subagent_manager;
 pub mod undo;
+pub mod workflow;
 pub mod worktree;
 
 use allowance::fit_output;
@@ -59,6 +60,9 @@ pub use subagent_manager::{
     SubagentApprovalRequest, SubagentCompletion, SubagentManager, SubagentSnapshot,
     format_activity as format_subagent_activity,
     format_completion_prompt as format_subagent_completion_prompt,
+};
+pub use workflow::{
+    AutomatedPlanWorkflow, REVIEW_MODE_WRITE_REFUSAL, WorkflowDecision, WorkflowStage,
 };
 
 /// Every repository an agent run reaches: its session records, journal, model
@@ -142,6 +146,9 @@ pub struct RunOptions<'a> {
     /// report live context/token metrics, route approvals to the user, and
     /// coordinate `llama-gate` model switches.
     pub subagents: Option<Arc<SubagentManager>>,
+    /// Optional automated Implement <-> Review workflow state machine armed by
+    /// `/plan execute --auto`.
+    pub workflow: Option<AutomatedPlanWorkflow>,
 }
 
 /// Explicit settings remain a cap; automatic mode uses advertised capacity.

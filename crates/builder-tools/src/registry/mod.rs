@@ -5,7 +5,8 @@ pub(crate) mod display;
 pub(crate) mod memory;
 
 use crate::{
-    MAX_EDITS, MAX_PATCH_EDITS, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
+    MAX_EDITS, MAX_PATCH_EDITS, PHASE_HANDOFF_TOOL, SUBAGENT_DESCRIPTION_BYTES,
+    SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
 };
 use builder_config::PipelineSettings;
 use serde_json::{Value, json};
@@ -179,6 +180,30 @@ pub fn definitions_with_pipeline_and_phase(
         ));
     }
     tools
+}
+
+/// Tool definition for `phase_handoff`, offered only during automated
+/// `/plan execute --auto` Implement <-> Review runs so normal chats pay zero
+/// schema overhead.
+pub fn phase_handoff_definition() -> Value {
+    schema(
+        PHASE_HANDOFF_TOOL,
+        "Signal completion of the current automated workflow stage and hand off to the next stage. During implementation, call with outcome=\"ready_for_review\" once changes are implemented and verified (or \"blocked\" if user input is required). During review, call with outcome=\"approved\" if everything is clean, \"needs_changes\" with concrete actionable findings in summary to send back to the implementer, or \"blocked\" if user clarification is needed.",
+        json!({
+            "outcome": {
+                "type": "string",
+                "enum": ["ready_for_review", "approved", "needs_changes", "blocked"],
+                "description": "Stage outcome: ready_for_review (implementer -> reviewer), approved (reviewer accepts), needs_changes (reviewer -> implementer rework), or blocked (needs user input)"
+            },
+            "summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8192,
+                "description": "Concise handoff summary: what was implemented/verified, concrete review findings to fix, or what is blocking progress"
+            }
+        }),
+        &["outcome", "summary"],
+    )
 }
 
 pub(crate) fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {

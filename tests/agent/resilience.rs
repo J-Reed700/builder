@@ -5114,6 +5114,7 @@ async fn a_route_transition_starts_the_new_model_uncalibrated_with_its_own_allow
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
+                workflow: None,
             },
         )
         .await

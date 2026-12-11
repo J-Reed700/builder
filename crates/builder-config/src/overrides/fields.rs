@@ -304,6 +304,36 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
             }
         },
     },
+    FieldSpec {
+        key: "routing.max_review_cycles",
+        alias: None,
+        description: "Maximum automated Implement <-> Review cycles for /plan execute --auto (1..=10)",
+        scope: Scope::Destination,
+        group: Group::Routing,
+        parse_into: |patch, raw| {
+            let val = parse_int::<u8>("routing.max_review_cycles", raw)?;
+            patch.routing_max_review_cycles = Some(val);
+            Ok(OverrideAction::Set(val.to_string()))
+        },
+        unset: None,
+        reset: |patch| patch.routing_max_review_cycles.take().is_some(),
+        apply: |patch, p| {
+            if let Some(v) = patch.routing_max_review_cycles {
+                p.routing.max_review_cycles = v;
+            }
+        },
+        describe: |p| p.routing.max_review_cycles.to_string(),
+        format_patch: |patch| {
+            patch
+                .routing_max_review_cycles
+                .map(|v| OverrideAction::Set(v.to_string()))
+        },
+        merge: |dst, src| {
+            if src.routing_max_review_cycles.is_some() {
+                dst.routing_max_review_cycles = src.routing_max_review_cycles;
+            }
+        },
+    },
     completion_spec!("completion.temperature", "temperature", Model, "Sampling temperature (0.0..=2.0, or auto/unset/none; alias: temperature)", temperature, parse_finite_f64),
     completion_spec!("completion.top_p", "top_p", Model, "Nucleus sampling top_p (0.0..=1.0, or auto/unset/none; alias: top_p)", top_p, parse_finite_f64),
     completion_spec!("completion.top_k", "top_k", Model, "Top-K sampling integer (or auto/unset/none; alias: top_k)", top_k, parse_int::<u32>),
