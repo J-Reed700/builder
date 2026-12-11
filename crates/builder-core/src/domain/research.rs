@@ -149,6 +149,16 @@ pub struct Record {
     pub request: Request,
     pub result: serde_json::Value,
 }
+
+/// An open research workflow: its acceptance plan and the user message the
+/// plan answers. The workflow's checks, review and finish are the records
+/// after that message, whatever was said since.
+#[derive(Debug, Clone)]
+pub struct Workflow {
+    pub plan: Record,
+    /// The sequence number of the user message the plan answers.
+    pub turn: i64,
+}
 impl Request {
     pub fn operation(&self) -> &'static str {
         match self {
@@ -206,7 +216,9 @@ pub trait ResearchRepository {
     fn research_candidate_attempts(&self, session: &str) -> Result<usize>;
     /// The first 1000 characters of the latest user message, empty when none.
     fn research_user_query(&self, session: &str) -> Result<String>;
-    /// Acceptance plans cannot disappear when the working retrieval window fills.
-    /// This bounded lookup consults the authoritative current-turn journal directly.
-    fn research_plan(&self, session: &str) -> Result<Option<Record>>;
+    /// The session's open research workflow, read from the journal directly
+    /// so it cannot leave the retrieval window. It stays open across later
+    /// user messages, such as a "continue" after a resume, until a finish
+    /// closes it and the user has moved on; a newer plan replaces it.
+    fn research_workflow(&self, session: &str) -> Result<Option<Workflow>>;
 }
