@@ -1617,6 +1617,33 @@ async fn an_escalation_to_another_profile_routes_utility_calls_to_its_small_targ
 }
 
 #[tokio::test]
+async fn escalating_again_on_the_reviewer_finds_it_already_there() {
+    let Session {
+        mut agent,
+        mut store,
+        mut state,
+        _home,
+    } = session_with_reviewer();
+    let proposal = state.router.propose_escalation(None).unwrap();
+    let moved = carry_out(&mut agent, &mut store, &mut state, proposal)
+        .await
+        .unwrap();
+    assert!(moved.is_some());
+    assert_eq!(state.profile_name, "cloud");
+    // The reviewer's own profile has no roles; the session's reviewer stands.
+    let again = state
+        .router
+        .propose_escalation(None)
+        .expect("the reviewer role survives the move to the reviewer");
+    let moved = carry_out(&mut agent, &mut store, &mut state, again)
+        .await
+        .unwrap();
+    assert!(moved.is_none(), "already on the reviewer: nothing moves");
+    assert_eq!(state.profile_name, "cloud");
+    assert_eq!(agent.profile.model, "cloud-model");
+}
+
+#[tokio::test]
 async fn a_projects_pipeline_and_aliases_survive_profile_switches_from_the_gates_bytes() {
     use super::super::overrides::handle_model_command;
     let Session {
