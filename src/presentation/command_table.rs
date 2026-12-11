@@ -447,6 +447,24 @@ pub const COMMANDS: &[Command] = &[
         ],
     ),
     row(
+        "/review",
+        Conversation,
+        "Review a pull request, branch or the uncommitted changes against the checklist; `lesson TEXT` adds to it",
+        "/review [PR|URL|BRANCH|lesson TEXT]",
+        false,
+        &[
+            opt("PR", "A pull request number such as 37 or #37, or its URL"),
+            opt(
+                "BRANCH",
+                "A branch, tag or commit, reviewed against the default branch",
+            ),
+            opt(
+                "lesson TEXT",
+                "Add TEXT to this project's checklist (.builder/review.md)",
+            ),
+        ],
+    ),
+    row(
         "/tasks",
         Session,
         "List running and finished subagents and inspect their transcripts",

@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod memory;
 pub mod research;
 pub mod retrieval;
+pub mod review;
 pub mod scheduling;
 pub mod session;
 pub mod structured;

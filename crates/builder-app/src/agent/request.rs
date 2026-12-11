@@ -50,6 +50,9 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 struct RuntimeBlock {
     plan_notice: Option<Message>,
     guidance: Option<Message>,
+    /// The `/review` under way: its checklist ids and the calls it may cite.
+    /// Never omitted: the report cannot be written without it.
+    review_packet: Option<Message>,
     /// Files the user attached to this turn; see `SessionRepository::turn_context`.
     attachment_packet: Option<Message>,
     instruction_packet: Option<Message>,
@@ -67,6 +70,7 @@ impl RuntimeBlock {
         let text: Vec<&str> = [
             &self.plan_notice,
             &self.guidance,
+            &self.review_packet,
             &self.attachment_packet,
             &self.instruction_packet,
             &self.skill_catalog_packet,
@@ -199,9 +203,14 @@ impl<P: Provider> Agent<P> {
         let attachment_packet = store
             .turn_context(&self.session)?
             .map(|text| Message::text(Role::System, text));
+        let review_packet = self
+            .review
+            .as_ref()
+            .map(|brief| crate::review::report::packet(brief, journal, outcomes));
         let mut block = RuntimeBlock {
             plan_notice,
             guidance,
+            review_packet,
             attachment_packet,
             instruction_packet,
             skill_catalog_packet,

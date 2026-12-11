@@ -69,7 +69,7 @@ Configure `auto_compact = false` to disable automatic summaries, or `compact_at_
 
 Output limits are separate from context limits. On a `length` finish, Builder discards the incomplete result and retries once with up to twice the output budget (capped at 65,536 and available context). It never executes partial tool calls. If the larger response also hits its limit, the turn remains saved for a new instruction or `/retry`.
 
-Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/routing`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/image PATH`, `/exit`. Press `/` for the same list with descriptions. `/help <command>` (or `<command> help`, e.g. `/model help`) shows one command's definition: what it does, and each option it can take and what the option does.
+Inside a conversation: `/help`, `/status`, `/cost`, `/settings`, `/model`, `/profile`, `/connect`, `/effort`, `/approval`, `/plan`, `/escalate`, `/routing`, `/set`, `/schedule`, `/memory`, `/trust`, `/history`, `/history archived`, `/todo`, `/retry`, `/compact`, `/cancel`, `/undo [N]`, `/rewind [--keep-files]`, `/clear`, `/attach PATH`, `/image PATH`, `/review [PR|BRANCH]`, `/exit`. Press `/` for the same list with descriptions. `/help <command>` (or `<command> help`, e.g. `/model help`) shows one command's definition: what it does, and each option it can take and what the option does.
 
 During a response, **Ctrl+C pauses the agent and returns to the composer**. Send a new message to add context or change direction; completed messages and tool results remain in context, incomplete model output is discarded, and queued tools from the interrupted turn are cancelled. `/retry` instead continues from the saved context. Opening an unfinished session with `builder resume` now waits for your instruction rather than restarting the model automatically.
 
@@ -93,6 +93,10 @@ Pictures go to the model with your message. In the interactive composer, drag an
 - If the model cannot see images, the server refuses the request. Builder then sends it again once with each image replaced by `[image omitted: <name> - this model does not accept images]`, tells you, and keeps sending markers for that model and server for the rest of the session. A refusal about size or the number of images is an ordinary error and does not switch images off. Summaries made by `/compact` carry the markers, never the pictures.
 - `/rewind` and `/undo` name the pictures of every message they go back past, since the restored draft is text.
 - If the model itself calls `read_file` on an image it is told that the file is an image it cannot read as text, and that you can attach it.
+
+### Reviewing a change
+
+`/review 37` reviews pull request #37; `/review BRANCH` reviews a branch, and plain `/review` reviews your uncommitted changes. Builder fetches the change and checks it out under `.builder/worktrees/`, never touching your checkout. It gives the model a numbered checklist: built-in items, the bullets of `.builder/review.md`, and one item for each new command, flag, setting or public function in the diff. The review must end with a report that settles every item and cites, for each finding, the calls whose output shows it. Each finding is then checked against that output in a fresh context, and what the output does not show is sent back. `/review lesson "TEXT"` adds to the project's checklist. See [REVIEW.md](REVIEW.md).
 
 ## Instructions and rules
 
