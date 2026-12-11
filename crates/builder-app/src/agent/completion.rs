@@ -188,7 +188,15 @@ pub fn assess_in_detail(
                         object.remove("timeout_secs");
                     }
                     arguments.sort_all_objects();
-                    (call.function.name.clone(), arguments.to_string())
+                    // A review report sent back is settled by the next one,
+                    // whatever it says, as an accepted report replaces the
+                    // one before.
+                    let key = if call.function.name == builder_tools::REVIEW_TOOL {
+                        String::new()
+                    } else {
+                        arguments.to_string()
+                    };
+                    (call.function.name.clone(), key)
                 }
             };
             let label = label(&call.function.name, action.as_ref());

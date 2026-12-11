@@ -109,6 +109,24 @@ cargo test --test memory layered::live_history_tools_accept_parameterized_operat
 
 It deliberately uses a handwritten checkpoint with an omitted fact and requires real parameterized `history_search` and `history_read` calls plus the exact answer. This is a tool/schema diagnostic, not a compaction accuracy test. The offline schema tests require operation-first property order after serialization, correct enabled-operation filtering, and rejection of missing or cross-operation fields. Both transport and semantic failures remain failures in live reports; failed runs are not replaced or overwritten by reruns.
 
+## Code review evaluation
+
+`tests/agent/review_eval.rs` runs [`/review`](REVIEW.md) with a real model on pull requests in this repository whose problems are known, because earlier reviews of them have already been checked by hand:
+
+| Pull request | Must find | Must not claim |
+| --- | --- | --- |
+| #37 | The resume picker shows `updated_at` in UTC, not local time; help lookup hardcodes aliases instead of using `ALIASES` | `q` does not cancel the menus (it does) |
+| #40 | — | A call runs twice (it does not) |
+
+The grader reads only the findings of the accepted report, not the checklist notes. Each case passes when its findings name every real problem and none of the false claims, matched by keywords. The grader's own test runs with the normal suite.
+
+```sh
+BUILDER_LIVE_CONFIG_HOME='/path/to/builder/config-directory' \
+cargo test --test agent review_eval -- --ignored --nocapture
+```
+
+The run fetches each pull request from `origin`, so it needs network access, and checks it out under this repository's `.builder/worktrees/`, removing the checkout afterwards. The model's tools work in that checkout. Shell commands are approved only if they read: `rg`, `grep`, `cat`, `sed -n`, `git diff/log/show/grep/blame` and similar, piped only into other readers. Edits are denied. Memory is off. `BUILDER_EVAL_CASE=37` runs one pull request. `BUILDER_EVAL_REVIEW_ROUNDS` (default 80) caps rounds, `BUILDER_EVAL_TIMEOUT_SECS` (default 3600) caps wall-clock time per review, and `BUILDER_EVAL_REQUEST_TIMEOUT_SECS` (default 300) caps each request. The report of each review is printed. When a review misses something, add the case here and the lesson to the checklist (`/review lesson`), then run the eval again.
+
 ## Grading and reports
 
 No LLM judge can award a pass. The grader parses complete JSON structures and compares every key/value, allowing formatting differences. It also requires the requested final JSON answer, a successful agent return, a non-pending session, and read-back of both files after their last successful mutation. A timeout, round-limit stop, partial edit, missing verification, unsupported answer, or disallowed action request fails the trial. A model's assertion that it finished cannot override these checks.

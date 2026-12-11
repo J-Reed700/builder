@@ -65,7 +65,10 @@ pub(super) async fn drive_foreground_with_workflow(
     state.sync_after_run(agent, store, switches_before).await;
     state.tell();
     reap_memory_task(memory_task);
+    // A `/review` runs in a checkout it removes when it ends: background
+    // upkeep starts again once the session is back in the user's checkout.
     if memory_task.is_none()
+        && agent.review.is_none()
         && store
             .messages(&agent.session)
             .is_ok_and(|messages| !pending(&messages))
