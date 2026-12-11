@@ -222,7 +222,7 @@ fn project_files_load_in_precedence_order_and_missing_ones_are_skipped() {
         .into_iter()
         .map(|file| {
             file.path
-                .strip_prefix(root.path().canonicalize().unwrap())
+                .strip_prefix(dunce::canonicalize(root.path()).unwrap())
                 .unwrap()
                 .to_owned()
         })
@@ -931,7 +931,7 @@ fn an_invalid_project_file_names_the_file_and_quotes_at_most_the_bad_value() {
     .unwrap();
     let error = format!(
         "{:#}",
-        project(&dir.path().canonicalize().unwrap()).unwrap_err()
+        project(&dunce::canonicalize(dir.path()).unwrap()).unwrap_err()
     );
     assert!(error.contains(".builder.toml"), "{error}");
     // The documented behavior: the offending value, not the other lines.

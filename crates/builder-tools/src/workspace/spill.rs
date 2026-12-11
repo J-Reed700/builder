@@ -150,8 +150,8 @@ pub(crate) fn resolve_spill_read(workspace_root: &Path, relative: &str) -> Resul
             "Tool output artifact cannot be a symlink"
         );
     }
-    let canonical = candidate.canonicalize()?;
-    let canonical_dir = spill_dir.canonicalize()?;
+    let canonical = dunce::canonicalize(&candidate)?;
+    let canonical_dir = dunce::canonicalize(&spill_dir)?;
     ensure!(
         canonical.starts_with(&canonical_dir),
         "Tool output artifact escapes spill directory"

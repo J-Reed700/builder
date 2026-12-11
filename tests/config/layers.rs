@@ -71,7 +71,7 @@ impl Env {
     fn trust_workspace(&self) {
         let mut config = Config::load(self.home.path()).unwrap();
         config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-            self.workspace.path().canonicalize().unwrap(),
+            dunce::canonicalize(self.workspace.path()).unwrap(),
         )];
         config.save(self.home.path()).unwrap();
     }
@@ -136,7 +136,10 @@ fn a_trusted_workspace_applies_its_settings_and_names_where_each_came_from() {
     let out = env.ok(&["config", "show", "--effective"]);
     assert!(out.contains("Effective profile 'cloud'"), "{out}");
     assert!(out.contains("subagents = false"), "{out}");
-    let source = format!("project file {}", file.canonicalize().unwrap().display());
+    let source = format!(
+        "project file {}",
+        dunce::canonicalize(&file).unwrap().display()
+    );
     for key in [
         "default_profile",
         "pipeline.subagents",

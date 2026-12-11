@@ -24,7 +24,7 @@ pub fn render(
     if let Some(home) = explicit_home {
         arguments.extend([
             "--home".into(),
-            home.canonicalize()?
+            dunce::canonicalize(home)?
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("Home path must be UTF-8"))?
                 .to_owned(),

@@ -137,8 +137,8 @@ pub fn validate_backup_path(workspace_root: &Path, backup_rel: &str) -> Result<P
             "Backup file cannot be a symlink"
         );
         ensure!(meta.is_file(), "Backup path is not a regular file");
-        let canonical_dir = backups_dir.canonicalize()?;
-        let canonical_file = candidate.canonicalize()?;
+        let canonical_dir = dunce::canonicalize(&backups_dir)?;
+        let canonical_file = dunce::canonicalize(&candidate)?;
         ensure!(
             canonical_file.starts_with(&canonical_dir),
             "Backup file escapes backup directory"
@@ -288,7 +288,7 @@ mod tests {
         let valid = write_fake_backup(&dir, "abc-123", b"hello");
 
         let resolved = validate_backup_path(temp.path(), ".builder/backups/abc-123").unwrap();
-        assert_eq!(resolved, valid.canonicalize().unwrap());
+        assert_eq!(resolved, dunce::canonicalize(&valid).unwrap());
 
         assert!(validate_backup_path(temp.path(), ".builder/backups/../write.lock").is_err());
         assert!(validate_backup_path(temp.path(), "/etc/passwd").is_err());

@@ -11,7 +11,7 @@ fn definition(home: &std::path::Path) -> Definition {
     Definition {
         name: "Build monitor".into(),
         prompt: "Inspect recent failures".into(),
-        workspace: home.canonicalize().unwrap(),
+        workspace: dunce::canonicalize(home).unwrap(),
         profile: "local".into(),
         cadence: Cadence::Every { seconds: 60 },
         access: Access::ReadOnly,

@@ -1,0 +1,7 @@
+# On Windows the standard canonicalize returns \\?\C:\... paths, which git
+# refuses, users then see, and which never equal the same path without the prefix.
+disallowed-methods = [
+  { path = "std::path::Path::canonicalize", reason = "use dunce::canonicalize, which gives the plain path on Windows" },
+  { path = "std::fs::canonicalize", reason = "use dunce::canonicalize, which gives the plain path on Windows" },
+  { path = "tokio::fs::canonicalize", reason = "use dunce::canonicalize, which gives the plain path on Windows" },
+]
