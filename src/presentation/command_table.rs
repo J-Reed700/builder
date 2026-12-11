@@ -142,7 +142,7 @@ pub const COMMANDS: &[Command] = &[
         "/model",
         Configuration,
         "Switch model or view server models",
-        "/model [name]",
+        "/model [name] [--no-switch|--lazy] [--save] | reset | save",
         true,
         &[
             opt(
@@ -218,16 +218,23 @@ pub const COMMANDS: &[Command] = &[
         &[
             opt("on", "Turn plan mode on"),
             opt("off", "Turn plan mode off (execute does the same)"),
+            opt(
+                "execute [--auto]",
+                "Leave plan mode; --auto runs the implement/review cycles (--max-cycles N, instructions)",
+            ),
             opt("status", "Show whether plan mode is on; with none, toggle"),
         ],
     ),
     row(
         "/escalate",
         Configuration,
-        "Escalate to the reviewer profile",
-        "/escalate",
+        "Escalate to the reviewer profile, or one by name",
+        "/escalate [profile]",
         true,
-        &[],
+        &[opt(
+            "profile",
+            "Switch to that profile; with none, the routing reviewer",
+        )],
     ),
     row(
         "/routing",
@@ -245,6 +252,10 @@ pub const COMMANDS: &[Command] = &[
                 "stall on|off",
                 "Escalate to the reviewer when a turn stalls",
             ),
+            opt(
+                "cycles N",
+                "Most implement/review cycles for /plan execute --auto",
+            ),
             opt("reset", "Drop all routing overrides"),
             opt("save", "Write the overrides to config.toml"),
         ],
@@ -253,7 +264,7 @@ pub const COMMANDS: &[Command] = &[
         "/set",
         Configuration,
         "Override profile, sampling, or pipeline settings",
-        "/set [key=value]",
+        "/set [key=value] | save | reset [KEY ...] | unset KEY ...",
         false,
         &[
             opt(
@@ -272,31 +283,68 @@ pub const COMMANDS: &[Command] = &[
         "/schedule",
         Configuration,
         "Persistent automations and execution history",
-        "/schedule",
+        "/schedule [--json] [add|list|show|pause|resume|delete|run|history]",
         true,
         &[
             opt(
                 "add",
-                "Create one; --every, --at, --in or --cron sets the cadence",
+                "Create one; --every, --at, --in or --cron sets the cadence, --name, --timezone, --allow-writes and --timeout tune it",
             ),
             opt("list", "List automations; the default with no argument"),
+            opt("show ID", "Inspect one automation and its recent runs"),
+            opt("pause ID", "Pause its future occurrences"),
+            opt("resume ID", "Resume its future occurrences"),
+            opt("delete ID", "Cancel future occurrences; history remains"),
+            opt("run ID", "Queue one execution now"),
             opt(
-                "show|pause|resume|delete|run ID",
-                "Manage or run one automation",
+                "history ID",
+                "Show its execution history (--limit N, 1–100)",
             ),
-            opt("history ID", "Show its execution history (--limit N)"),
+            opt("--json", "Emit structured records for scripts"),
         ],
     ),
     row(
         "/memory",
         Configuration,
-        "Local memory settings and model setup",
-        "/memory",
+        "Local memory settings, stored notes and the memory manager",
+        "/memory [status|list|get|search|remember|forget|pin|unpin|consolidate|browse]",
         true,
-        &[opt(
-            "none",
-            "Open the memory manager menu (status, list, get, search, remember, forget, pin, unpin, consolidate, browse)",
-        )],
+        &[
+            opt(
+                "status",
+                "Show memory settings and note counts; with no argument, a settings menu opens",
+            ),
+            opt(
+                "list [--user]",
+                "List stored notes; --user for the user's own preferences",
+            ),
+            opt(
+                "get KEY",
+                "Show one memory and its revision history (--revision N, --user)",
+            ),
+            opt("search QUERY", "Search memories"),
+            opt(
+                "remember KEY TEXT",
+                "Save a preference; the same key revises it",
+            ),
+            opt(
+                "forget KEY",
+                "Remove a memory from retrieval, retaining audit history; --user names a preference",
+            ),
+            opt(
+                "pin KEY",
+                "Keep a memory through consolidation and decay (--user)",
+            ),
+            opt(
+                "unpin KEY",
+                "Let a pinned memory consolidate and decay again (--user)",
+            ),
+            opt(
+                "consolidate",
+                "Merge near-duplicate notes and prune stale ones; pins are kept",
+            ),
+            opt("browse", "Open the interactive memory manager menu"),
+        ],
     ),
     row(
         "/trust",
@@ -473,6 +521,29 @@ mod tests {
         // Commands with no options keep an empty list, not a stale one.
         assert!(find("/clear").unwrap().options.is_empty());
         assert!(!find("/undo").unwrap().options.is_empty());
+    }
+
+    #[test]
+    fn usage_mentions_every_documented_option() {
+        // The lead word of each option's term (before a space or `|`) must
+        // appear in the row's usage or summary, so the usage line and the
+        // option list cannot drift apart.
+        for command in COMMANDS {
+            let documented = format!("{} {}", command.usage, command.summary);
+            for option in command.options {
+                let lead = option
+                    .term
+                    .split(|c: char| c.is_whitespace() || c == '|')
+                    .next()
+                    .unwrap_or(option.term);
+                assert!(
+                    documented.contains(lead),
+                    "{} documents {term:?} but neither its usage nor summary mentions {lead:?}",
+                    command.name,
+                    term = option.term,
+                );
+            }
+        }
     }
 
     #[test]

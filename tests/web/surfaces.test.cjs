@@ -48,6 +48,38 @@ describe('command palette', () => {
     expect(text('palette-list')).toContain('Host diagnostics');
   });
 
+  test('palette entries list the options the host documents for a command', async () => {
+    await ready();
+    const model = fixture('commands').commands.find(c => c.name === '/model');
+    expect(model.options.length).toBeGreaterThan(0);
+    await app.click('palette-open');
+    await app.type('palette-input', model.usage);
+    const button = app.get('palette-list').querySelector('button');
+    expect(button.textContent).toContain(model.options.map(o => o.term).join(' · '));
+    // The full list, with what each option does, is the entry's title.
+    expect(button.title).toBe(model.options.map(o => `${o.term} — ${o.description}`).join('\n'));
+    // Options are searchable too: a flag alone finds the command.
+    await app.type('palette-input', '--keep-files');
+    expect(app.get('palette-list').querySelector('button').textContent).toContain('/rewind');
+  });
+
+  test('an older host that documents no options still lists the command', async () => {
+    app = await boot();
+    // One entry without the key at all, one with an empty list: both render.
+    app.override(c => c.path === '/api/commands', () => response({ commands: [{ name: '/model', summary: 'Switch model or view server models', usage: '/model [name]' }, { name: '/clear', summary: 'Clear the conversation', usage: '/clear', options: [] }] }));
+    await app.login(); await app.open();
+    await app.click('palette-open');
+    await app.type('palette-input', '/model');
+    const button = app.get('palette-list').querySelector('button');
+    expect(button.textContent).toContain('/model [name]');
+    expect(button.textContent).toContain('Switch model or view server models');
+    expect(button.title).toBe('');
+    await app.type('palette-input', '/clear');
+    const cleared = app.get('palette-list').querySelector('button');
+    expect(cleared.textContent).toContain('/clear');
+    expect(cleared.title).toBe('');
+  });
+
   test('keyboard: ctrl+k toggles, arrows move, enter runs, hidden app ignores it', async () => {
     app = await boot();
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }));

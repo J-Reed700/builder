@@ -1,5 +1,5 @@
 use super::panel;
-use crate::presentation::command_table::{self, COMMANDS, Command, Group};
+use crate::presentation::command_table::{self, ALIASES, COMMANDS, Command, Group};
 
 /// The `/help` panel: commands grouped by what they do, then the editing keys.
 /// The commands come from the one command table, which also feeds the
@@ -88,13 +88,12 @@ pub fn find_for_help(name: &str) -> Option<&'static Command> {
     } else {
         format!("/{name}")
     };
-    let target = if prefixed == "/quit" {
-        "/exit"
-    } else if prefixed == "/pipeline" {
-        "/settings"
-    } else {
-        &prefixed
-    };
+    // The table's alias list is the one source for alias names, so a new
+    // alias is resolved by help without touching this function.
+    let target = ALIASES
+        .iter()
+        .find_map(|(alias, target)| (*alias == prefixed).then_some(*target))
+        .unwrap_or(prefixed.as_str());
     command_table::find(target)
 }
 
