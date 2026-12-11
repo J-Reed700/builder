@@ -3,6 +3,13 @@ use super::*;
 use crate::trust::Gate;
 use crate::{ModelSettings, OverrideAction};
 
+/// Whether `message` names `relative`, written with `/` or with the
+/// platform's separator (`\` on Windows).
+fn names(message: &str, relative: &str) -> bool {
+    message.contains(relative)
+        || message.contains(&relative.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
 /// [`load_project`] for a workspace trusted by path.
 fn project(root: &Path) -> Result<Vec<ProjectFile>> {
     let trusted = [TrustedWorkspace::Path(root.to_owned())];
@@ -107,7 +114,7 @@ fn every_key_outside_the_allow_list_is_refused_naming_it_and_the_file() {
             std::fs::write(root.path().join(relative), snippet).unwrap();
             let message = format!("{:#}", project(root.path()).unwrap_err());
             assert!(
-                message.contains(&format!("`{key}`")) && message.contains(relative),
+                message.contains(&format!("`{key}`")) && names(&message, relative),
                 "{relative}: {snippet:?} gave {message}"
             );
             // The file's text is not echoed back.
@@ -177,7 +184,7 @@ fn a_project_permission_entry_that_can_never_match_is_refused() {
             .unwrap();
             let message = format!("{:#}", project(root.path()).unwrap_err());
             assert!(
-                message.contains(&format!("permissions.{field}")) && message.contains(relative),
+                message.contains(&format!("permissions.{field}")) && names(&message, relative),
                 "{relative} {field}: {message}"
             );
             std::fs::remove_file(root.path().join(relative)).unwrap();
