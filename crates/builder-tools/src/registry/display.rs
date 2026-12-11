@@ -49,6 +49,11 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
             file => format!("{} · {file}", field("name")),
         },
         "memory_search" => field("query").to_owned(),
+        crate::REVIEW_TOOL => format!(
+            "{} items · {} findings",
+            args["items"].as_array().map_or(0, Vec::len),
+            args["findings"].as_array().map_or(0, Vec::len)
+        ),
         "memory_get" | "memory_upsert" | "memory_forget" => field("key").to_owned(),
         builder_core::domain::todo::TOOL => {
             match serde_json::from_value::<builder_core::domain::todo::List>(args["todos"].clone())

@@ -623,6 +623,7 @@ impl Workspace {
                 return self.inspect_enforced(action);
             }
             Action::Subagent { .. } => bail!("Subagents require the application runtime"),
+            Action::ReviewReport { .. } => bail!("review_report requires the application runtime"),
             Action::Research { .. }
             | Action::CodeSearch { .. }
             | Action::MemorySearch { .. }

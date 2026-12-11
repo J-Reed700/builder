@@ -111,6 +111,16 @@ pub enum Action {
         #[serde(default)]
         file: Option<String>,
     },
+    /// The report a `/review` ends with. Entries stay JSON so the runtime can
+    /// name each malformed one instead of refusing the whole call.
+    ReviewReport {
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        items: Vec<Value>,
+        #[serde(default)]
+        findings: Vec<Value>,
+    },
     McpTool {
         name: String,
         arguments: Value,
@@ -129,6 +139,8 @@ pub struct Replacement {
 
 pub const MAX_EDITS: usize = 50;
 pub const SUBAGENT_TOOL: &str = "subagent";
+/// The tool a `/review` ends with, offered only during one.
+pub const REVIEW_TOOL: &str = "review_report";
 /// First header field of a subagent result that carries its gathered
 /// evidence because the model did not write a report.
 pub const SUBAGENT_EVIDENCE: &str = "Subagent evidence";
@@ -185,6 +197,7 @@ impl Action {
             Self::ShellLogs { .. } => "shell_logs",
             Self::ShellStop { .. } => "shell_stop",
             Self::ReadSkill { .. } => "read_skill",
+            Self::ReviewReport { .. } => REVIEW_TOOL,
             Self::McpTool { name, .. } => name.as_str(),
         }
     }
@@ -371,6 +384,13 @@ impl Action {
                 Some(file) => format!("skill · {name} · {file}"),
                 None => format!("skill · {name}"),
             },
+            Self::ReviewReport {
+                items, findings, ..
+            } => format!(
+                "review report · {} items, {} findings",
+                items.len(),
+                findings.len()
+            ),
             Self::McpTool { name, arguments } => format!("mcp · {name}\n{arguments}"),
         }
     }

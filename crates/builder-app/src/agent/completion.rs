@@ -96,10 +96,14 @@ pub fn assess(
                     object.remove("timeout_secs");
                 }
                 arguments.sort_all_objects();
-                latest.insert(
-                    (call.function.name.clone(), arguments.to_string()),
-                    (outcome, position),
-                );
+                // A review report sent back is settled by the next one, whatever
+                // it says, as an accepted report replaces the one before.
+                let key = if call.function.name == builder_tools::REVIEW_TOOL {
+                    String::new()
+                } else {
+                    arguments.to_string()
+                };
+                latest.insert((call.function.name.clone(), key), (outcome, position));
             }
         }
     }

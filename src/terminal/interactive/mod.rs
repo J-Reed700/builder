@@ -9,6 +9,7 @@ mod maintenance;
 mod model_menu;
 mod overrides;
 mod permissions;
+mod review;
 mod routing;
 mod session_commands;
 mod tasks;
@@ -564,6 +565,21 @@ pub(crate) async fn run(
                         }
                     }
                     Err(error) => report(&error),
+                }
+            }
+            command if command == "/review" || command.starts_with("/review ") => {
+                let arguments = command.strip_prefix("/review").unwrap_or("");
+                if let Err(error) = review::handle_review_command(
+                    arguments,
+                    agent,
+                    store,
+                    &mut state,
+                    &mut memory_task,
+                    &subagents,
+                )
+                .await
+                {
+                    report(&error);
                 }
             }
             command if command == "/image" || command.starts_with("/image ") => {

@@ -5,7 +5,8 @@ pub(crate) mod display;
 pub(crate) mod memory;
 
 use crate::{
-    MAX_EDITS, MAX_PATCH_EDITS, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
+    MAX_EDITS, MAX_PATCH_EDITS, REVIEW_TOOL, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES,
+    SUBAGENT_TOOL,
 };
 use builder_config::PipelineSettings;
 use serde_json::{Value, json};
@@ -179,6 +180,32 @@ pub fn definitions_with_pipeline_and_phase(
         ));
     }
     tools
+}
+
+/// The `review_report` tool, offered only while a `/review` runs.
+pub fn review_definition() -> Value {
+    let ids = json!({"type":"array","items":{"type":"string"},"maxItems":8});
+    schema(
+        REVIEW_TOOL,
+        "End the code review with its report. Settle every checklist item by id: checked (evidence_call_ids of the calls that checked it), not_applicable or not_checked (note says why). State each finding with the evidence_call_ids of the calls whose output shows it: Builder rejects ids this review did not make, then checks each finding against only the output it cites and sends back what that output does not show. Call it again with the whole corrected report when it is sent back. Once accepted, give the user the report it returns.",
+        json!({
+            "summary":{"type":"string","minLength":1,"description":"The verdict in a sentence or two"},
+            "items":{"type":"array","items":{"type":"object","properties":{
+                "id":{"type":"string","description":"Checklist id, such as B1"},
+                "status":{"type":"string","enum":["checked","not_applicable","not_checked"]},
+                "evidence_call_ids":ids,
+                "note":{"type":"string"}
+            },"required":["id","status"],"additionalProperties":false}},
+            "findings":{"type":"array","items":{"type":"object","properties":{
+                "title":{"type":"string","minLength":1},
+                "severity":{"type":"string","enum":["blocker","major","minor","nit"]},
+                "claim":{"type":"string","minLength":1,"description":"What is wrong, exactly as the evidence shows it"},
+                "location":{"type":"string","description":"path:line"},
+                "evidence_call_ids":ids
+            },"required":["title","severity","claim","evidence_call_ids"],"additionalProperties":false}}
+        }),
+        &["summary", "items", "findings"],
+    )
 }
 
 pub(crate) fn schema(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {

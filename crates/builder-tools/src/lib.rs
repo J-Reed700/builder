@@ -11,13 +11,15 @@ pub mod security;
 
 pub use extensions::hooks::{HookConfig, HookContext, HookRunner, PostToolOutput, PreToolDecision};
 pub use registry::action::{
-    Action, MAX_EDITS, Replacement, Risk, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_EVIDENCE,
-    SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
+    Action, MAX_EDITS, REVIEW_TOOL, Replacement, Risk, SUBAGENT_DESCRIPTION_BYTES,
+    SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
 };
 pub use registry::display::{call_summary, result_note};
 pub use registry::memory::definitions as memory_definitions;
 pub(crate) use registry::schema;
-pub use registry::{definitions, definitions_with_pipeline, definitions_with_pipeline_and_phase};
+pub use registry::{
+    definitions, definitions_with_pipeline, definitions_with_pipeline_and_phase, review_definition,
+};
 pub use security::sandbox::SandboxPolicy;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,

@@ -124,6 +124,9 @@ impl RunSetup {
             None
         };
         let mut definitions = build_static_tool_definitions(&agent.profile, agent.memory.is_some());
+        if agent.profile.tools && agent.review.is_some() {
+            definitions.push(builder_tools::review_definition());
+        }
         if agent.profile.tools
             && let Some(extensions) = &agent.extensions
         {
@@ -226,7 +229,7 @@ impl<P: Provider> Agent<P> {
             Some(router) => {
                 let mode = Mode {
                     plan: router.plan_mode(),
-                    review: router.reviewing(),
+                    review: router.reviewing() || self.review.is_some(),
                 };
                 (
                     Access::Routed {
@@ -236,7 +239,13 @@ impl<P: Provider> Agent<P> {
                     mode,
                 )
             }
-            None => (Access::Fixed(self), Mode::default()),
+            None => (
+                Access::Fixed(self),
+                Mode {
+                    review: self.review.is_some(),
+                    ..Mode::default()
+                },
+            ),
         };
         run_loop(
             access,
@@ -266,7 +275,10 @@ impl<P: Provider> Agent<P> {
             approve,
             budget_end,
             allowance,
-            Mode::default(),
+            Mode {
+                review: self.review.is_some(),
+                ..Mode::default()
+            },
             None,
         )
         .await
@@ -1095,6 +1107,35 @@ fn handle_model_response<P: Provider>(
             );
             return Ok(ResponseOutcome::Continue);
         }
+    }
+    if message.tool_calls.is_empty()
+        && agent.profile.tools
+        && agent.review.is_some()
+        && !crate::review::report::standing(
+            &store.history_messages(&agent.session)?,
+            &store.tool_outcomes(&agent.session)?,
+        )
+        .1
+    {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            &format!(
+                "Review gate rejected final answer before an accepted review_report: {}",
+                serde_json::to_string(&message)?
+            ),
+        )?;
+        state.verification_recoveries += 1;
+        emit(AgentEvent::MemoryNotice(
+            "The review ends with review_report: settle every checklist item and cite the calls behind each finding."
+                .into(),
+        ));
+        ensure!(
+            state.verification_recoveries <= agent.profile.pipeline.completion_retries,
+            "The review still has no accepted review_report after {} corrective rounds. Session is pending; run /review again to restart it.",
+            agent.profile.pipeline.completion_retries
+        );
+        return Ok(ResponseOutcome::Continue);
     }
     if round_plan.force_conclusion
         && let Some(content) = message.content.clone()
