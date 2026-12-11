@@ -613,7 +613,7 @@ impl IsolatedWorktree {
             }
             Err(err) => return Err(WorktreeError::Io(err).into()),
         };
-        if parent_bytes != baseline.stdout {
+        if parent_bytes != baseline.stdout && !self.cleans_to_baseline(path)? {
             return Err(WorktreeError::ParentDrift {
                 path: path.into(),
                 reason: "parent file has uncommitted modifications".into(),
@@ -621,6 +621,25 @@ impl IsolatedWorktree {
             .into());
         }
         Ok(())
+    }
+
+    /// Whether git, applying the checkout's line-ending and filter settings,
+    /// would store the parent file as the baseline blob. Under `core.autocrlf`
+    /// a clean Windows checkout holds CRLF while the blob holds LF.
+    fn cleans_to_baseline(&self, path: &str) -> Result<bool> {
+        let hash = |args: &[&str]| -> Result<Option<String>> {
+            let out = git_command(&self.repo_root)
+                .args(args)
+                .output()
+                .map_err(WorktreeError::Io)?;
+            Ok(out
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+        };
+        let stored = hash(&["hash-object", "--", path])?;
+        let baseline = hash(&["rev-parse", &format!("{}:{path}", self.base_commit)])?;
+        Ok(stored.is_some() && stored == baseline)
     }
 
     /// Apply one validated change to the parent and return its undo record.
