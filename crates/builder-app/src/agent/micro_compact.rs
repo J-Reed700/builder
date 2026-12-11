@@ -9,13 +9,19 @@
 //!    file that returned all of their lines).
 //! 2. **Prior-turn bulky outputs** (tool outputs before the active user turn
 //!    whose body exceeds `bulky_bytes`, excluding live covers of collapsed reads).
-//! 3. **Active-turn bulky outputs** (only when `ActiveTurnProtection::None` is
-//!    explicitly requested; under `PreserveActiveTurnEvidence`, live evidence
-//!    gathered during the current user turn is kept verbatim so multi-round
-//!    reviews and investigations never lose source context and loop re-reading.
-//!    When an active turn genuinely outgrows the window, the outbound request
-//!    stays above the compaction threshold so full LLM checkpoint compaction
-//!    summarizes findings cleanly instead of truncating them blindly).
+//! 3. **Active-turn bulky non-read outputs** (aged command logs, diffs, or
+//!    search dumps outside `recent_rounds` inside the active user turn). Folded
+//!    oldest-first ONLY if tiers 1–2 did not meet the token budget, so long
+//!    single-message runs (such as subagents or multi-round CI fixes) shed old
+//!    command noise before hitting lossy full LLM checkpoint compaction.
+//! 4. **Active-turn bulky reads** (`read_file` outputs inside the active user
+//!    turn). Protected verbatim under `PreserveActiveTurnReads` so multi-round
+//!    reviews and investigations never lose inspected source lines and enter a
+//!    re-read loop; only evicted when `ActiveTurnProtection::None` is explicitly
+//!    requested. When live active-turn reads themselves outgrow the window, the
+//!    outbound request stays above the compaction threshold so full LLM
+//!    checkpoint compaction summarizes findings cleanly instead of blindly
+//!    truncating source context.
 use crate::agent::estimate_tokens;
 use builder_core::domain::{
     execution::ToolOutcome,
@@ -64,10 +70,12 @@ pub enum ActiveTurnProtection {
     /// Treat active-turn outputs identically to prior turns once outside
     /// `recent_rounds`.
     None,
-    /// Never fold non-superseded tool outputs from the active user turn.
-    /// Superseded reads are still collapsed because newer evidence already
-    /// replaced them.
-    PreserveActiveTurnEvidence,
+    /// Keep non-superseded active-turn `read_file` outputs verbatim so
+    /// multi-round reviews and investigations never lose source lines and loop
+    /// re-reading. Aged active-turn non-read outputs (command logs, diffs,
+    /// large searches outside `recent_rounds`) may still be folded oldest-first
+    /// as a last resort before triggering lossy full LLM checkpoint compaction.
+    PreserveActiveTurnReads,
 }
 
 /// Policy controlling a single deterministic micro-compaction pass.
@@ -79,20 +87,20 @@ pub struct MicroCompactPolicy {
     pub bulky_bytes: usize,
     /// Stopping condition for token shedding.
     pub budget: CompactionBudget,
-    /// Whether non-superseded evidence in the active user turn is protected.
+    /// Whether non-superseded reads in the active user turn are protected.
     pub active_turn: ActiveTurnProtection,
 }
 
 impl MicroCompactPolicy {
     /// Standard policy for outbound request preparation: shed only enough
     /// tokens oldest-first to restore headroom below the compaction threshold,
-    /// while keeping active-turn evidence verbatim.
+    /// while keeping active-turn `read_file` evidence verbatim.
     pub fn outbound(target_shed_tokens: usize) -> Self {
         Self {
             recent_rounds: MICRO_COMPACT_RECENT_ROUNDS,
             bulky_bytes: MICRO_COMPACT_BULKY_BYTES,
             budget: CompactionBudget::TargetShedTokens(target_shed_tokens),
-            active_turn: ActiveTurnProtection::PreserveActiveTurnEvidence,
+            active_turn: ActiveTurnProtection::PreserveActiveTurnReads,
         }
     }
 
@@ -156,7 +164,8 @@ pub fn outbound_target_tokens(effective_context_tokens: usize, compact_at_percen
 enum EvictionTier {
     SupersededRead,
     PriorTurnBulkyOutput,
-    ActiveTurnBulkyOutput,
+    ActiveTurnBulkyNonRead,
+    ActiveTurnBulkyRead,
 }
 
 struct EvictionCandidate {
@@ -284,6 +293,7 @@ fn plan_evictions(
         .collect();
 
     let (reads, mutations) = collect_read_and_mutation_events(messages, &calls, outcomes);
+    let read_indices: HashSet<usize> = reads.iter().map(|r| r.msg_idx).collect();
     let (superseded, covers) = find_superseded_read_indices(&reads, &mutations);
     let (round_of, total_rounds) = assign_assistant_rounds(messages);
     let current_turn_start = messages
@@ -326,10 +336,15 @@ fn plan_evictions(
         }
 
         let in_active_turn = idx >= current_turn_start;
+        let is_read = read_indices.contains(&idx);
         let tier = if in_active_turn {
-            match policy.active_turn {
-                ActiveTurnProtection::PreserveActiveTurnEvidence => continue,
-                ActiveTurnProtection::None => EvictionTier::ActiveTurnBulkyOutput,
+            match (policy.active_turn, is_read) {
+                (ActiveTurnProtection::PreserveActiveTurnReads, true) => continue,
+                (ActiveTurnProtection::PreserveActiveTurnReads, false) => {
+                    EvictionTier::ActiveTurnBulkyNonRead
+                }
+                (ActiveTurnProtection::None, false) => EvictionTier::ActiveTurnBulkyNonRead,
+                (ActiveTurnProtection::None, true) => EvictionTier::ActiveTurnBulkyRead,
             }
         } else {
             EvictionTier::PriorTurnBulkyOutput
@@ -376,7 +391,9 @@ fn apply_evictions(
         shed_tokens = shed_tokens.saturating_add(before_msg.saturating_sub(after_msg));
         match candidate.tier {
             EvictionTier::SupersededRead => stats.superseded_reads += 1,
-            EvictionTier::PriorTurnBulkyOutput | EvictionTier::ActiveTurnBulkyOutput => {
+            EvictionTier::PriorTurnBulkyOutput
+            | EvictionTier::ActiveTurnBulkyNonRead
+            | EvictionTier::ActiveTurnBulkyRead => {
                 stats.folded_outputs += 1;
             }
         }
@@ -670,7 +687,7 @@ mod tests {
                 recent_rounds: 2,
                 bulky_bytes: 1024,
                 budget: CompactionBudget::TargetShedTokens(3_000),
-                active_turn: ActiveTurnProtection::PreserveActiveTurnEvidence,
+                active_turn: ActiveTurnProtection::PreserveActiveTurnReads,
             },
         );
         assert_eq!(stats.folded_outputs, 1);
@@ -724,7 +741,7 @@ mod tests {
                 recent_rounds: 1,
                 bulky_bytes: 1024,
                 budget: CompactionBudget::TargetShedTokens(1_500),
-                active_turn: ActiveTurnProtection::PreserveActiveTurnEvidence,
+                active_turn: ActiveTurnProtection::PreserveActiveTurnReads,
             },
         );
         assert_eq!(stats.superseded_reads, 1);
@@ -734,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn active_turn_evidence_is_never_folded_during_multi_round_review() {
+    fn active_turn_reads_stay_verbatim_while_aged_non_reads_fold_as_last_resort() {
         let mut messages = vec![Message::text(Role::User, "prior turn")];
         let prior_log = "old-output\n".repeat(400);
         round(
@@ -744,7 +761,7 @@ mod tests {
             json!({}),
             prior_log.clone(),
         );
-        // Active review turn: git diff + 6 rounds of read_file calls (> recent_rounds=4).
+        // Active review turn: bulky command output + 6 rounds of read_file calls (> recent_rounds=4).
         messages.push(Message::text(Role::User, "review pls"));
         let diff_out = "+pub fn reviewed_change() {}\n".repeat(300);
         round(
@@ -781,20 +798,36 @@ mod tests {
         }
 
         let outcomes = stored_outcomes(&messages);
-        let (out, stats) = micro_compact_messages_with_policy(
+
+        // When prior-turn eviction alone satisfies the budget, active-turn diff
+        // and reads ALL stay verbatim (tier 2 runs strictly before tier 3).
+        let (out_modest, stats_modest) = micro_compact_messages_with_policy(
+            &messages,
+            &HashMap::new(),
+            &outcomes,
+            MicroCompactPolicy::outbound(1_500),
+        );
+        assert_eq!(stats_modest.folded_outputs, 1);
+        assert!(result(&out_modest, "prior").contains(FOLD_MARKER));
+        assert_eq!(result(&out_modest, "diff"), diff_out.as_str());
+        assert_eq!(result(&out_modest, "r1"), file_a.as_str());
+        assert_eq!(result(&out_modest, "r2"), file_b.as_str());
+
+        // When a larger budget is needed (as on a long single-message run),
+        // tier 3 folds the aged active-turn command/diff output before hitting
+        // lossy LLM checkpoint compaction, while active-turn read_file outputs
+        // remain 100% verbatim.
+        let (out_large, stats_large) = micro_compact_messages_with_policy(
             &messages,
             &HashMap::new(),
             &outcomes,
             MicroCompactPolicy::outbound(50_000),
         );
-        // Prior turn output is folded, while ALL non-superseded active-turn
-        // evidence (git diff, r1, r2) remains 100% verbatim so the reviewer
-        // never loses its diff or inspected files and enters a re-read loop.
-        assert_eq!(stats.folded_outputs, 1);
-        assert!(result(&out, "prior").contains(FOLD_MARKER));
-        assert_eq!(result(&out, "diff"), diff_out.as_str());
-        assert_eq!(result(&out, "r1"), file_a.as_str());
-        assert_eq!(result(&out, "r2"), file_b.as_str());
+        assert_eq!(stats_large.folded_outputs, 2);
+        assert!(result(&out_large, "prior").contains(FOLD_MARKER));
+        assert!(result(&out_large, "diff").contains(FOLD_MARKER));
+        assert_eq!(result(&out_large, "r1"), file_a.as_str());
+        assert_eq!(result(&out_large, "r2"), file_b.as_str());
     }
 
     #[test]

@@ -2,13 +2,17 @@
 //! active user turn.
 //!
 //! Because outbound micro-compaction protects non-superseded active-turn reads
-//! (`ActiveTurnProtection::PreserveActiveTurnEvidence`), any earlier read in
-//! the active turn that has not been superseded or invalidated by a mutation is
+//! (`ActiveTurnProtection::PreserveActiveTurnReads`), any earlier read in the
+//! active turn that has not been superseded or invalidated by a mutation is
 //! guaranteed to remain verbatim in the outbound prompt. When a fresh disk read
 //! returns lines that are already verbatim in the active turn for the exact
 //! same file content (`Source-SHA256` match, or exact byte match when no header
 //! hash is present), replacing the redundant body with a short pointer stops
 //! re-read loops and avoids duplicating kilobytes into context.
+//!
+//! [`TurnReadIndex`] builds a lightweight per-path index once from the messages
+//! already loaded for a tool batch and updates incrementally as reads and edits
+//! commit, avoiding repeated SQLite history queries on every `read_file`.
 use super::micro_compact::{
     normalize_tool_path, original_pointer, parse_returned_line_range, parse_source_hash,
 };
@@ -24,6 +28,58 @@ use std::collections::HashMap;
 /// large as the content itself.
 pub(super) const READ_DEDUP_MIN_BYTES: usize = 1024;
 
+/// Compact metadata for one live verbatim `read_file` result in the active turn.
+#[derive(Debug, Clone)]
+struct IndexedRead {
+    call_id: String,
+    source_hash: Option<String>,
+    returned_range: Option<(usize, usize)>,
+    has_midline_cut: bool,
+    /// Only retained when `source_hash` is absent (non-standard or synthetic
+    /// read output), so normal hashed reads hold zero copies of file text.
+    fallback_content: Option<String>,
+}
+
+impl IndexedRead {
+    fn from_output(call_id: &str, content: &str) -> Self {
+        let source_hash = parse_source_hash(content).map(str::to_owned);
+        let returned_range = parse_returned_line_range(content);
+        let has_midline_cut = content.contains("was cut at …");
+        let fallback_content = source_hash.is_none().then(|| content.to_owned());
+        Self {
+            call_id: call_id.to_owned(),
+            source_hash,
+            returned_range,
+            has_midline_cut,
+            fallback_content,
+        }
+    }
+
+    fn covers(
+        &self,
+        fresh_content: &str,
+        fresh_hash: Option<&str>,
+        fresh_range: Option<(usize, usize)>,
+    ) -> bool {
+        if let Some(fallback) = self.fallback_content.as_deref() {
+            return fallback == fresh_content;
+        }
+        let (Some(earlier_hash), Some(fresh_hash), Some((fresh_start, fresh_end))) =
+            (self.source_hash.as_deref(), fresh_hash, fresh_range)
+        else {
+            return false;
+        };
+        if earlier_hash != fresh_hash || self.has_midline_cut {
+            return false;
+        }
+        matches!(
+            self.returned_range,
+            Some((earlier_start, earlier_end))
+                if earlier_start <= fresh_start && earlier_end >= fresh_end
+        )
+    }
+}
+
 /// A verified earlier read in the active user turn that already holds every
 /// line of a freshly read file slice verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,13 +88,12 @@ pub(super) struct DuplicateRead {
     pub(super) requested_range: Option<(usize, usize)>,
     pub(super) earlier_range: Option<(usize, usize)>,
     pub(super) earlier_call_id: String,
-    pub(super) earlier_seq: Option<i64>,
 }
 
 impl DuplicateRead {
     /// Format a concise pointer instructing the model to use the verbatim lines
     /// already present earlier in the active turn.
-    pub(super) fn format_pointer(&self) -> String {
+    pub(super) fn format_pointer(&self, earlier_seq: Option<i64>) -> String {
         let range_note = match (self.requested_range, self.earlier_range) {
             (Some((rs, re)), Some((es, ee))) if es == rs && ee == re => {
                 format!(" (lines {rs}-{re})")
@@ -50,7 +105,7 @@ impl DuplicateRead {
             (None, Some((es, ee))) => format!(" (lines {es}-{ee})"),
             (None, None) => String::new(),
         };
-        let retrieval = match self.earlier_seq {
+        let retrieval = match earlier_seq {
             Some(seq) => format!(
                 " Use the verbatim lines already above in this turn (or {}); do not re-read unchanged lines.",
                 original_pointer(Some(seq))
@@ -67,138 +122,126 @@ impl DuplicateRead {
     }
 }
 
-/// Inspect the active user turn in `messages` for an earlier verbatim
-/// `read_file` result that already covers `fresh_content` for `path`, and
-/// return a shorter pointer string when one exists.
+/// Per-path index of live verbatim `read_file` results in the active user turn.
 ///
 /// Safety guarantees:
-/// - Never matches reads from **prior** user turns (which micro-compaction may
+/// - Never indexes reads from **prior** user turns (which micro-compaction may
 ///   fold in the outbound prompt).
-/// - Stops scanning immediately on any `Changed` file mutation targeting
-///   `path`.
-/// - Compares the freshly read `Source-SHA256` from disk against the earlier
-///   read's `Source-SHA256` so external changes (e.g. via shell commands or an
-///   outside editor) always return the fresh text verbatim.
-/// - Scans newest-first so if an earlier narrow read was superseded by a wider
-///   read in the same turn, the pointer always references the newest live copy.
-pub(super) fn deduplicate_current_turn_read(
+/// - Clears all indexed reads for a path on any `Changed` file mutation
+///   targeting that path.
+/// - Compares the freshly read `Source-SHA256` from disk against the indexed
+///   `Source-SHA256` so external changes (e.g. via shell commands or an outside
+///   editor) always miss and return the fresh text verbatim.
+/// - Matches newest-first per path so if an earlier narrow read was superseded
+///   by a wider read in the same turn, the pointer always references the newest
+///   live copy.
+#[derive(Debug, Default)]
+pub(super) struct TurnReadIndex {
+    by_path: HashMap<String, Vec<IndexedRead>>,
+}
+
+impl TurnReadIndex {
+    /// Build the index once from the already-loaded active session messages and
+    /// tool outcomes.
+    pub(super) fn from_messages(
+        messages: &[Message],
+        outcomes: &HashMap<String, ToolOutcome>,
+    ) -> Self {
+        let current_turn_start = messages
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .unwrap_or(0);
+        let turn_messages = &messages[current_turn_start..];
+        let calls: HashMap<&str, &ToolCall> = turn_messages
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+
+        let mut index = Self::default();
+        for msg in turn_messages {
+            if msg.role != Role::Tool {
+                continue;
+            }
+            let Some(call_id) = msg.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some(call) = calls.get(call_id) else {
+                continue;
+            };
+            let Ok(action) = Action::from_call(call) else {
+                continue;
+            };
+
+            if action.is_file_mutation()
+                && outcomes.get(call_id) == Some(&ToolOutcome::Changed)
+                && let Some(path) = action.target_path()
+            {
+                index.record_mutation(path);
+                continue;
+            }
+
+            if let Action::ReadFile { path, .. } = action
+                && outcomes.get(call_id) == Some(&ToolOutcome::Succeeded)
+                && let Some(content) = msg.content.as_deref()
+            {
+                index.record_read(call_id, &path, content);
+            }
+        }
+        index
+    }
+
+    /// Record a freshly returned verbatim `read_file` output in the active turn.
+    pub(super) fn record_read(&mut self, call_id: &str, path: &str, content: &str) {
+        self.by_path
+            .entry(normalize_tool_path(path))
+            .or_default()
+            .push(IndexedRead::from_output(call_id, content));
+    }
+
+    /// Invalidate all indexed reads for `path` after a `Changed` file mutation.
+    pub(super) fn record_mutation(&mut self, path: &str) {
+        self.by_path.remove(&normalize_tool_path(path));
+    }
+
+    /// Look up the newest active-turn verbatim read covering `fresh_content`.
+    pub(super) fn find_duplicate(&self, path: &str, fresh_content: &str) -> Option<DuplicateRead> {
+        if fresh_content.len() < READ_DEDUP_MIN_BYTES {
+            return None;
+        }
+        let entries = self.by_path.get(&normalize_tool_path(path))?;
+        let fresh_hash = parse_source_hash(fresh_content);
+        let fresh_range = parse_returned_line_range(fresh_content);
+
+        // Scan newest-first so a later wider read takes precedence over an
+        // older narrow read that micro-compaction might collapse as superseded.
+        for entry in entries.iter().rev() {
+            if entry.covers(fresh_content, fresh_hash, fresh_range) {
+                return Some(DuplicateRead {
+                    path: path.to_owned(),
+                    requested_range: fresh_range,
+                    earlier_range: entry.returned_range,
+                    earlier_call_id: entry.call_id.clone(),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// One-shot convenience wrapper used in tests.
+#[cfg(test)]
+fn deduplicate_current_turn_read(
     messages: &[Message],
     outcomes: &HashMap<String, ToolOutcome>,
     tool_seqs: &HashMap<String, i64>,
     path: &str,
     fresh_content: &str,
 ) -> Option<String> {
-    let duplicate =
-        find_current_turn_duplicate(messages, outcomes, tool_seqs, path, fresh_content)?;
-    let pointer = duplicate.format_pointer();
+    let index = TurnReadIndex::from_messages(messages, outcomes);
+    let duplicate = index.find_duplicate(path, fresh_content)?;
+    let pointer = duplicate.format_pointer(tool_seqs.get(&duplicate.earlier_call_id).copied());
     (pointer.len() < fresh_content.len()).then_some(pointer)
-}
-
-pub(super) fn find_current_turn_duplicate(
-    messages: &[Message],
-    outcomes: &HashMap<String, ToolOutcome>,
-    tool_seqs: &HashMap<String, i64>,
-    path: &str,
-    fresh_content: &str,
-) -> Option<DuplicateRead> {
-    if fresh_content.len() < READ_DEDUP_MIN_BYTES {
-        return None;
-    }
-    let current_turn_start = messages
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .unwrap_or(0);
-    let turn_messages = &messages[current_turn_start..];
-    let norm_target = normalize_tool_path(path);
-    let fresh_hash = parse_source_hash(fresh_content);
-    let fresh_range = parse_returned_line_range(fresh_content);
-
-    let calls: HashMap<&str, &ToolCall> = turn_messages
-        .iter()
-        .flat_map(|m| &m.tool_calls)
-        .map(|c| (c.id.as_str(), c))
-        .collect();
-
-    // Scan newest-first within the active turn so a later edit stops the search
-    // immediately and a later wider read takes precedence over an older narrow
-    // read that micro-compaction might collapse as superseded.
-    for msg in turn_messages.iter().rev() {
-        if msg.role != Role::Tool {
-            continue;
-        }
-        let Some(call_id) = msg.tool_call_id.as_deref() else {
-            continue;
-        };
-        let Some(call) = calls.get(call_id) else {
-            continue;
-        };
-        let Ok(action) = Action::from_call(call) else {
-            continue;
-        };
-
-        if action.is_file_mutation()
-            && outcomes.get(call_id) == Some(&ToolOutcome::Changed)
-            && action
-                .target_path()
-                .is_some_and(|p| normalize_tool_path(p) == norm_target)
-        {
-            return None;
-        }
-
-        let Action::ReadFile {
-            path: earlier_path, ..
-        } = action
-        else {
-            continue;
-        };
-        if normalize_tool_path(&earlier_path) != norm_target
-            || outcomes.get(call_id) != Some(&ToolOutcome::Succeeded)
-        {
-            continue;
-        }
-        let Some(earlier_content) = msg.content.as_deref() else {
-            continue;
-        };
-
-        if earlier_covers_fresh(earlier_content, fresh_content, fresh_hash, fresh_range) {
-            return Some(DuplicateRead {
-                path: path.to_owned(),
-                requested_range: fresh_range,
-                earlier_range: parse_returned_line_range(earlier_content),
-                earlier_call_id: call_id.to_owned(),
-                earlier_seq: tool_seqs.get(call_id).copied(),
-            });
-        }
-    }
-
-    None
-}
-
-fn earlier_covers_fresh(
-    earlier_content: &str,
-    fresh_content: &str,
-    fresh_hash: Option<&str>,
-    fresh_range: Option<(usize, usize)>,
-) -> bool {
-    if earlier_content == fresh_content {
-        return true;
-    }
-    let (Some(fresh_hash), Some((fresh_start, fresh_end))) = (fresh_hash, fresh_range) else {
-        return false;
-    };
-    if parse_source_hash(earlier_content) != Some(fresh_hash) {
-        return false;
-    }
-    // A single minified/generated line cut mid-line by the output budget is not
-    // exact source, so never treat it as covering another read.
-    if earlier_content.contains("was cut at …") {
-        return false;
-    }
-    matches!(
-        parse_returned_line_range(earlier_content),
-        Some((earlier_start, earlier_end))
-            if earlier_start <= fresh_start && earlier_end >= fresh_end
-    )
 }
 
 #[cfg(test)]
@@ -368,12 +411,36 @@ mod tests {
             numbered_file("src/a.rs", "hash-v1", 1, 120),
         );
         let outcomes = outcomes_for(&messages);
-        let seqs = HashMap::from([("r_narrow".to_owned(), 10i64), ("r_wide".to_owned(), 20i64)]);
+        let index = TurnReadIndex::from_messages(&messages, &outcomes);
         let sub = numbered_file("src/a.rs", "hash-v1", 15, 55);
-        let dup = find_current_turn_duplicate(&messages, &outcomes, &seqs, "src/a.rs", &sub)
+        let dup = index
+            .find_duplicate("src/a.rs", &sub)
             .expect("should match");
         assert_eq!(dup.earlier_call_id, "r_wide");
-        assert_eq!(dup.earlier_seq, Some(20));
         assert_eq!(dup.earlier_range, Some((1, 120)));
+        assert!(dup.format_pointer(Some(20)).contains("\"seq\":20"));
+    }
+
+    #[test]
+    fn incremental_index_tracks_same_batch_reads_and_invalidates_on_mutation() {
+        let messages = vec![Message::text(Role::User, "inspect")];
+        let mut index = TurnReadIndex::from_messages(&messages, &HashMap::new());
+        let wide = numbered_file("src/a.rs", "hash-v1", 1, 100);
+        let sub = numbered_file("src/a.rs", "hash-v1", 20, 60);
+
+        assert!(index.find_duplicate("src/a.rs", &wide).is_none());
+        index.record_read("batch-r1", "src/a.rs", &wide);
+
+        let dup = index
+            .find_duplicate("./src/a.rs", &sub)
+            .expect("second read in same batch should match first");
+        assert_eq!(dup.earlier_call_id, "batch-r1");
+        assert_eq!(dup.earlier_range, Some((1, 100)));
+
+        index.record_mutation("src/a.rs");
+        assert!(
+            index.find_duplicate("src/a.rs", &sub).is_none(),
+            "mutation must clear prior indexed reads for that path"
+        );
     }
 }
