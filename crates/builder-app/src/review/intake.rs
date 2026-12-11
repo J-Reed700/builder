@@ -142,15 +142,20 @@ fn pull_request(root: &Path, number: u64) -> Result<Intake> {
     )
     .with_context(|| format!("Could not fetch pull request #{number} from origin"))?;
     let head = commit(root, "FETCH_HEAD")?;
-    let base_ref = match base_branch {
-        Some(branch) => {
-            git(root, &["fetch", "--no-tags", "--quiet", "origin", &branch])
-                .with_context(|| format!("Could not fetch {branch} from origin"))?;
-            format!("origin/{branch}")
-        }
-        None => default_branch(root)?,
+    // The base as origin has it now, read from FETCH_HEAD: a remote-tracking
+    // ref may be stale, or not updated by this fetch at all (a single-branch
+    // clone, a custom refspec), and a stale base puts commits already merged
+    // into the diff.
+    let branch = match base_branch {
+        Some(branch) => branch,
+        None => default_branch(root)?
+            .trim_start_matches("origin/")
+            .to_owned(),
     };
-    let base = git(root, &["merge-base", &base_ref, &head])?
+    git(root, &["fetch", "--no-tags", "--quiet", "origin", &branch])
+        .with_context(|| format!("Could not fetch {branch} from origin"))?;
+    let base_tip = commit(root, "FETCH_HEAD")?;
+    let base = git(root, &["merge-base", &base_tip, &head])?
         .trim()
         .to_owned();
     checked_out(root, format!("pull request #{number}"), base, head)

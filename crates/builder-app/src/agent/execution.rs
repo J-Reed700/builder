@@ -39,10 +39,23 @@ pub(super) struct ToolRunPolicy<'a> {
     pub workflow: Option<&'a AutomatedPlanWorkflow>,
 }
 
+/// What a write is told while a `/review` runs.
+const CODE_REVIEW_WRITE_REFUSAL: &str = "BLOCKED (code review): a /review reads and judges the change and never edits files. Report what should change as a finding in review_report.";
+
 impl ToolRunPolicy<'_> {
-    fn review_blocks_writes(&self) -> bool {
-        self.workflow
+    /// The refusal a file write meets this round, if writes are blocked:
+    /// during a `/review` (`code_review`) or an automated workflow's review.
+    fn write_refusal(&self, code_review: bool) -> Option<&'static str> {
+        if code_review {
+            Some(CODE_REVIEW_WRITE_REFUSAL)
+        } else if self
+            .workflow
             .is_some_and(AutomatedPlanWorkflow::blocks_writes)
+        {
+            Some(super::REVIEW_MODE_WRITE_REFUSAL)
+        } else {
+            None
+        }
     }
 }
 
@@ -181,7 +194,9 @@ impl<P: Provider> Agent<P> {
                 store,
                 &unresolved[next..],
                 policy.plan_mode,
-                policy.review_blocks_writes(),
+                // A `/review` judges the change and never edits it, here or
+                // in the checkout it reads, whatever the approval mode.
+                policy.write_refusal(self.review.is_some()),
                 policy.no_progress_since,
                 emit,
             )?;
@@ -364,7 +379,7 @@ impl<P: Provider> Agent<P> {
         store: &mut (impl JournalRepository + ExecutionRepository),
         calls: &[&'a ToolCall],
         plan_mode: bool,
-        review_blocks_writes: bool,
+        write_refusal: Option<&'static str>,
         no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<(
@@ -449,7 +464,7 @@ impl<P: Provider> Agent<P> {
                 detail: detail.clone(),
             });
             let (refusal, asked) = match &action {
-                Ok(action) => self.admission(action, plan_mode, review_blocks_writes),
+                Ok(action) => self.admission(action, plan_mode, write_refusal),
                 Err(_) => (None, None),
             };
             admitted.push(Admitted {
@@ -496,7 +511,7 @@ impl<P: Provider> Agent<P> {
         &self,
         action: &Action,
         plan_mode: bool,
-        review_blocks_writes: bool,
+        write_refusal: Option<&'static str>,
     ) -> (Option<String>, Option<String>) {
         let verdict = self.workspace.permissions().verdict(action);
         if let Verdict::Deny(reason) = verdict {
@@ -509,7 +524,7 @@ impl<P: Provider> Agent<P> {
         }
         let refusal = if plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
             Some(super::PLAN_MODE_REFUSAL.to_owned())
-        } else if review_blocks_writes
+        } else if let Some(refusal) = write_refusal
             && (action.risk() == Risk::Write
                 || matches!(
                     action,
@@ -519,7 +534,7 @@ impl<P: Provider> Agent<P> {
                     }
                 ))
         {
-            Some(super::REVIEW_MODE_WRITE_REFUSAL.to_owned())
+            Some(refusal.to_owned())
         } else {
             None
         };
@@ -1461,7 +1476,7 @@ mod tests {
         ];
         let refs: Vec<&ToolCall> = calls.iter().collect();
         let (admitted, _) = agent
-            .admit(&mut store, &refs, false, false, 0, &mut |_| {})
+            .admit(&mut store, &refs, false, None, 0, &mut |_| {})
             .unwrap();
         assert_eq!(admitted.len(), 3, "one group, not three rounds");
         // Interrupted before it finished, it changed nothing, so it closes as a

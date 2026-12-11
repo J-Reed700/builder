@@ -183,14 +183,16 @@ enum Status {
     NotChecked,
 }
 
+/// Entries are read leniently: a `null` reads as empty and an extra key is
+/// ignored, since local models send both, and a report sent back for them
+/// would spend a correction on nothing that matters.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ItemStatus {
     id: String,
     status: Status,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "structured::nullable")]
     evidence_call_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "structured::nullable")]
     note: String,
 }
 
@@ -204,14 +206,25 @@ enum Severity {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Finding {
+    #[serde(default, deserialize_with = "structured::nullable")]
     title: String,
     severity: Severity,
+    #[serde(default, deserialize_with = "structured::nullable")]
     claim: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "structured::nullable")]
     location: String,
+    #[serde(default, deserialize_with = "structured::nullable")]
     evidence_call_ids: Vec<String>,
+}
+
+/// Ids trimmed, each kept once, in the order given.
+fn distinct(ids: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    ids.retain_mut(|id| {
+        *id = id.trim().to_owned();
+        seen.insert(id.clone())
+    });
 }
 
 /// What the second check said of one finding.
@@ -331,13 +344,14 @@ fn read_items<'a>(
     let mut statuses = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let path = format!("items[{index}]");
-        let status = match serde_json::from_value::<ItemStatus>(entry.clone()) {
+        let mut status = match serde_json::from_value::<ItemStatus>(entry.clone()) {
             Ok(status) => status,
             Err(error) => {
                 problems.push(Problem::new(&path, format!("unreadable: {error}")));
                 continue;
             }
         };
+        distinct(&mut status.evidence_call_ids);
         let Some(item) = brief.item(&status.id) else {
             problems.push(Problem::new(
                 format!("{path}.id"),
@@ -394,13 +408,14 @@ fn read_findings(
     let mut findings = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let path = format!("findings[{index}]");
-        let finding = match serde_json::from_value::<Finding>(entry.clone()) {
+        let mut finding = match serde_json::from_value::<Finding>(entry.clone()) {
             Ok(finding) => finding,
             Err(error) => {
                 problems.push(Problem::new(&path, format!("unreadable: {error}")));
                 continue;
             }
         };
+        distinct(&mut finding.evidence_call_ids);
         let before = problems.len();
         for (field, text) in [("title", &finding.title), ("claim", &finding.claim)] {
             if text.trim().is_empty() {
@@ -552,12 +567,21 @@ fn render(
     }
     for (number, index) in order.into_iter().enumerate() {
         let finding = &findings[index].1;
-        let check = match &checks[index] {
-            Check::Supported(reason) => format!("confirmed: {reason}"),
-            Check::Unsupported(reason) => {
-                format!("UNCONFIRMED, the cited output does not show it: {reason}")
+        let given = |reason: &str| {
+            let reason = reason.trim();
+            if reason.is_empty() {
+                "no reason given".to_owned()
+            } else {
+                reason.to_owned()
             }
-            Check::NotRun(why) => format!("not checked: {why}"),
+        };
+        let check = match &checks[index] {
+            Check::Supported(reason) => format!("confirmed: {}", given(reason)),
+            Check::Unsupported(reason) => format!(
+                "UNCONFIRMED, the cited output does not show it: {}",
+                given(reason)
+            ),
+            Check::NotRun(why) => format!("not checked: {}", given(why)),
         };
         let location = finding.location.trim();
         out.push_str(&format!(

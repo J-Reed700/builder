@@ -250,6 +250,46 @@ fn a_branch_is_reviewed_in_its_own_checkout_and_the_users_is_never_touched() {
 }
 
 #[test]
+fn a_pull_request_is_measured_from_its_base_as_origin_has_it_now() {
+    let origin = tempfile::tempdir().unwrap();
+    let url = origin.path().to_str().unwrap();
+    git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let author = repository();
+    let author = author.path();
+    git(author, &["remote", "add", "origin", url]);
+    git(
+        author,
+        &["push", "-q", "origin", "main", "feature:refs/pull/7/head"],
+    );
+    let reviewer = tempfile::tempdir().unwrap();
+    git(reviewer.path(), &["clone", "-q", url, "."]);
+    // After the reviewer's last fetch, main moves on and the pull request
+    // merges it in: the reviewer's origin/main is now stale.
+    std::fs::write(author.join("other.rs"), "pub fn merged() {}\n").unwrap();
+    git(author, &["add", "."]);
+    git(author, &["commit", "-q", "-m", "merged elsewhere"]);
+    git(author, &["switch", "-q", "feature"]);
+    git(author, &["merge", "-q", "--no-edit", "main"]);
+    git(
+        author,
+        &["push", "-q", "origin", "main", "feature:refs/pull/7/head"],
+    );
+
+    let gathered = intake::prepare(reviewer.path(), &intake::Target::PullRequest(7)).unwrap();
+    assert!(
+        gathered.diff.contains("pub fn added()"),
+        "{}",
+        gathered.diff
+    );
+    assert!(
+        !gathered.diff.contains("merged()"),
+        "main's own commits are not the pull request's: {}",
+        gathered.diff
+    );
+    assert!(gathered.worktree.is_some());
+}
+
+#[test]
 fn the_working_changes_are_reviewed_in_place_and_nothing_is_an_error() {
     let dir = repository();
     let root = dir.path();
@@ -508,11 +548,12 @@ async fn a_settled_report_whose_findings_check_out_is_accepted() {
         &outcomes,
         report::Report {
             summary: "One real problem.",
+            // As local models send them: nulls, an extra key, an id twice.
             items: &[
-                json!({"id":"b1","status":"checked","evidence_call_ids":["r1"]}),
-                json!({"id":"B2","status":"not_applicable","note":"nothing displayed"}),
+                json!({"id":"b1","status":"checked","evidence_call_ids":["r1"," r1"],"note":null}),
+                json!({"id":"B2","status":"not_applicable","note":"nothing displayed","evidence_call_ids":null}),
             ],
-            findings: &[utc_finding()],
+            findings: &[json!({"title":"Picker shows UTC","severity":"major","claim":"The picker prints updated_at as stored, in UTC","location":"src/picker.rs:1","evidence_call_ids":["r1","r1"],"suggestion":"format in local time"})],
         },
     )
     .await

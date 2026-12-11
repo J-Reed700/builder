@@ -614,7 +614,6 @@ pub(crate) async fn run(
                     store,
                     &mut state,
                     &mut memory_task,
-                    &subagents,
                 )
                 .await
                 {
