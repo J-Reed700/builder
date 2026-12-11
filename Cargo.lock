@@ -255,6 +255,7 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+ "winapi-util",
 ]
 
 [[package]]

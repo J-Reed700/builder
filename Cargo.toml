@@ -72,6 +72,10 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 chrono = "0.4"
 
+# The hard-link count of an open file, which Windows keeps with its handle.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
