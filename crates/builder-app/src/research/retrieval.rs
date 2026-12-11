@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
     protocol::{Message, Role},
-    research::{Record, Request, ResearchRepository},
+    research::{Record, Request, ResearchRepository, Workflow},
     session::JournalRepository,
 };
 use builder_tools::{
@@ -24,6 +24,21 @@ pub fn status(
 ) -> Result<Value> {
     status_with_settings(store, session, workspace, &PipelineSettings::default())
 }
+/// The open workflow, and the sequence number after which research records
+/// belong to the current work: the user message the workflow's plan answers,
+/// or, with no workflow open, the latest user message.
+pub(super) fn current_work(
+    store: &(impl ResearchRepository + JournalRepository),
+    session: &str,
+) -> Result<(Option<Workflow>, i64)> {
+    let workflow = store.research_workflow(session)?;
+    let since = match &workflow {
+        Some(workflow) => workflow.turn,
+        None => store.latest_user_seq(session)?,
+    };
+    Ok((workflow, since))
+}
+
 pub fn status_with_settings(
     store: &(impl ResearchRepository + JournalRepository),
     session: &str,
@@ -31,10 +46,14 @@ pub fn status_with_settings(
     settings: &PipelineSettings,
 ) -> Result<Value> {
     let records = store.research_records_limited(&scope(workspace), settings.retrieval_records)?;
-    let latest = store.latest_user_seq(session)?;
+    let (workflow, since) = current_work(store, session)?;
+    let earlier = match &workflow {
+        Some(workflow) => store.latest_user_seq(session)? > workflow.turn,
+        None => false,
+    };
     let current = records
         .iter()
-        .filter(|r| r.session == session && r.seq > latest)
+        .filter(|r| r.session == session && r.seq > since)
         .collect::<Vec<_>>();
     let snapshot = if current
         .iter()
@@ -45,8 +64,7 @@ pub fn status_with_settings(
         None
     };
     let hash = snapshot.as_ref().map(|s| s.hash.as_str());
-    let durable_plan = store.research_plan(session)?;
-    let plan = durable_plan.as_ref();
+    let plan = workflow.as_ref().map(|workflow| &workflow.plan);
     let criteria = plan
         .and_then(|r| match &r.request {
             Request::Plan { criteria } => Some(criteria.clone()),
@@ -86,7 +104,7 @@ pub fn status_with_settings(
         _ => false,
     });
     Ok(
-        json!({"workflow_active":plan.is_some(),"completion_gate_enabled":plan.is_some()&&settings.enabled&&settings.planning&&settings.completion_gate,"review_required":settings.review,"criteria":criteria,"missing_criteria":missing,"checks":checks,"independent_review_fresh":review_fresh,"ready_to_finish_verified":ready,"finish_valid":finish_valid,"outcome":finished.map(|r|r.result["outcome"].clone()),"meaning":"A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. Changed or unavailable evidence requires another check or an explicit unverified/blocked finish."}),
+        json!({"workflow_active":plan.is_some(),"plan_answers_earlier_message":earlier,"completion_gate_enabled":plan.is_some()&&settings.enabled&&settings.planning&&settings.completion_gate,"review_required":settings.review,"criteria":criteria,"missing_criteria":missing,"checks":checks,"independent_review_fresh":review_fresh,"ready_to_finish_verified":ready,"finish_valid":finish_valid,"outcome":finished.map(|r|r.result["outcome"].clone()),"meaning":"A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. Changed or unavailable evidence requires another check or an explicit unverified/blocked finish."}),
     )
 }
 
@@ -112,10 +130,10 @@ pub fn packet_with_settings(
     settings: &PipelineSettings,
 ) -> Result<Message> {
     let records = store.research_records_limited(&scope(workspace), settings.retrieval_records)?;
-    let latest = store.latest_user_seq(session)?;
+    let (_, since) = current_work(store, session)?;
     let phase = records
         .iter()
-        .filter(|r| r.session == session && r.seq > latest)
+        .filter(|r| r.session == session && r.seq > since)
         .find_map(|r| match &r.request {
             Request::Recall { phase, .. } => Some(phase.clone()),
             Request::Verify { .. } | Request::CandidateApply { .. } => {
@@ -174,6 +192,9 @@ pub fn packet_with_settings_for_phase(
         if workflow_active && settings.review && settings.verification {
             guidance
                 .push("Request an independent review of passing checks before a verified finish.");
+        }
+        if workflow_active && state["plan_answers_earlier_message"] == true {
+            guidance.push("The acceptance plan answers an earlier user message and stays open until finished, with its checks and review. Keep working toward it when the latest message continues that task, such as \"continue\" after a resume; when it asks for something else, finish the plan honestly or record a new plan for the new request.");
         }
         if workflow_active && settings.completion_gate && settings.planning {
             guidance.push("Before the final answer, record finish as verified, unverified, or blocked. An honest unverified/blocked outcome is available when checks cannot establish correctness.");

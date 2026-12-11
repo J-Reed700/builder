@@ -71,7 +71,11 @@ impl<P: Provider> Agent<P> {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
         let context_tokens = self.effective_context().await;
-        self.checkpoint_context(store, emit, context_tokens).await
+        let compacted = self.checkpoint_context(store, emit, context_tokens).await?;
+        // A checkpoint that works again ends the wait after a failed one.
+        self.checkpoint_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(compacted)
     }
 
     /// Checkpoint against a window of `context_tokens`: what the server

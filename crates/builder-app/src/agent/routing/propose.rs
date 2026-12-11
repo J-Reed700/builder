@@ -23,6 +23,7 @@ impl MacroPhaseRouter {
                 phase: MacroPhase::Plan,
                 plan_mode: true,
                 escalated: false,
+                reviewing: false,
                 entered: true,
                 refusal_told: false,
             };
@@ -33,6 +34,7 @@ impl MacroPhaseRouter {
         if standing.phase == MacroPhase::Implement && standing.entered {
             let next = Standing {
                 plan_mode: false,
+                reviewing: false,
                 ..standing
             };
             return Ok(self.proposal(next, None, TransitionReason::PlanModeExited));
@@ -41,6 +43,7 @@ impl MacroPhaseRouter {
             phase: MacroPhase::Implement,
             plan_mode: false,
             escalated: false,
+            reviewing: false,
             entered: true,
             refusal_told: false,
         };
@@ -60,6 +63,8 @@ impl MacroPhaseRouter {
             phase,
             plan_mode: false,
             escalated: phase == MacroPhase::Review,
+            // An automated phase handoff is not a user-requested review.
+            reviewing: false,
             entered: true,
             refusal_told: false,
         };
@@ -92,6 +97,7 @@ impl MacroPhaseRouter {
         let next = Standing {
             phase: MacroPhase::Review,
             escalated: true,
+            reviewing: true,
             entered: true,
             ..self.standing
         };
