@@ -276,6 +276,17 @@ pub(crate) async fn run(
         if line.is_empty() {
             continue;
         }
+        // `<command> help` shows a command's options instead of running it.
+        // Only a known command with `help` as its sole argument is
+        // intercepted, so ordinary prompts are never touched.
+        if line.starts_with('/')
+            && let Some((name, rest)) = line.split_once(char::is_whitespace)
+            && rest.trim().eq_ignore_ascii_case("help")
+            && let Some(command) = ui::find_for_help(name)
+        {
+            println!("\n{}", ui::command_detail(command, ui::panel::width()));
+            continue;
+        }
         if compaction_task.is_some() {
             println!("\n  Message queued until context compaction finishes.");
             match wait_for_compaction(&mut compaction_task).await {
@@ -294,7 +305,17 @@ pub(crate) async fn run(
                     report(&error);
                 }
             }
-            "/help" => println!("\n{}", ui::help(ui::panel::width())),
+            command if command == "/help" || command.starts_with("/help ") => {
+                match command.strip_prefix("/help").unwrap_or("").trim() {
+                    "" => println!("\n{}", ui::help(ui::panel::width())),
+                    name => match ui::find_for_help(name) {
+                        Some(command) => {
+                            println!("\n{}", ui::command_detail(command, ui::panel::width()))
+                        }
+                        None => println!("Unknown command {name:?}. Type /help for the full list."),
+                    },
+                }
+            }
             command if command == "/schedule" || command.starts_with("/schedule ") => {
                 let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
                     crate::commands::schedules::handle(

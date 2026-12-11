@@ -1,5 +1,5 @@
 use super::panel;
-use crate::presentation::command_table::{COMMANDS, Group};
+use crate::presentation::command_table::{self, COMMANDS, Command, Group};
 
 /// The `/help` panel: commands grouped by what they do, then the editing keys.
 /// The commands come from the one command table, which also feeds the
@@ -15,6 +15,9 @@ pub fn help(width: usize) -> String {
                 .map(|command| panel::field(command.usage, command.summary)),
         );
     }
+    rows.push(panel::note(
+        "For a command's full options, run /help <command> or append help to any command.",
+    ));
     rows.extend([
         panel::section("Editing"),
         panel::field("enter", "Send the message"),
@@ -59,10 +62,74 @@ pub fn help(width: usize) -> String {
     )
 }
 
+/// The `/help <name>` panel: what a command does and what each of its
+/// arguments and flags does. Generated from the same table as the main panel.
+pub fn command_detail(command: &Command, width: usize) -> String {
+    let mut rows = vec![panel::field("What it does", command.summary)];
+    if command.options.is_empty() {
+        rows.push(panel::field("Arguments", "Takes no arguments."));
+    } else {
+        for option in command.options {
+            rows.push(panel::field(option.term, option.description));
+        }
+    }
+    panel::render(command.name, command.usage, &rows, width)
+}
+
+/// Resolve a command name for `/help <name>` or `<command> help`. Accepts the
+/// slash-prefixed name, the bare word, and the table's aliases.
+pub fn find_for_help(name: &str) -> Option<&'static Command> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let prefixed = if name.starts_with('/') {
+        name.to_owned()
+    } else {
+        format!("/{name}")
+    };
+    let target = if prefixed == "/quit" {
+        "/exit"
+    } else if prefixed == "/pipeline" {
+        "/settings"
+    } else {
+        &prefixed
+    };
+    command_table::find(target)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::help;
-    use crate::presentation::command_table::COMMANDS;
+    use super::{command_detail, find_for_help, help};
+    use crate::presentation::command_table::{COMMANDS, find};
+
+    #[test]
+    fn detail_panels_list_every_documented_option() {
+        for command in COMMANDS {
+            // Wide enough that no summary, usage or description wraps, so the
+            // single-line checks below read the panel as one flat document.
+            let panel = console::strip_ansi_codes(&command_detail(command, 500)).into_owned();
+            assert!(panel.contains(command.summary), "{panel}");
+            assert!(panel.contains(command.usage), "{panel}");
+            for option in command.options {
+                assert!(panel.contains(option.term), "{panel}");
+                assert!(panel.contains(option.description), "{panel}");
+            }
+        }
+        let empty =
+            console::strip_ansi_codes(&command_detail(find("/clear").unwrap(), 500)).into_owned();
+        assert!(empty.contains("Takes no arguments"), "{empty}");
+    }
+
+    #[test]
+    fn help_resolves_bare_words_and_aliases() {
+        assert!(find_for_help("help").is_some());
+        assert!(find_for_help("/help").is_some());
+        assert_eq!(find_for_help("quit").unwrap().name, "/exit");
+        assert_eq!(find_for_help("pipeline").unwrap().name, "/settings");
+        assert!(find_for_help("nosuchcommand").is_none());
+        assert!(find_for_help("").is_none());
+    }
 
     #[test]
     fn help_is_generated_from_the_command_table() {

@@ -1,7 +1,8 @@
-use anyhow::Result;
-use builder::{presentation, terminal::ui};
-use builder_core::domain::session::{JournalRepository, SessionRepository};
+use anyhow::{Result, bail};
+use builder::{presentation, terminal::input, terminal::ui};
+use builder_core::domain::session::{JournalRepository, Session, SessionRepository};
 use builder_store::Store;
+use std::io::{self, IsTerminal};
 
 pub(crate) fn list(store: &Store) -> Result<()> {
     let sessions = store.sessions()?;
@@ -13,6 +14,20 @@ pub(crate) fn list(store: &Store) -> Result<()> {
         println!("{}", ui::safe(&presentation::format_session_row(session)));
     }
     Ok(())
+}
+
+/// The chat a bare `builder resume` reopens. A person at a terminal picks it
+/// from a list; without one (a script, a pipe) it is the most recent, as
+/// before. `None` when the user cancelled the list.
+pub(crate) fn pick(store: &Store, plain: bool) -> Result<Option<Session>> {
+    let mut sessions = store.sessions()?;
+    if sessions.is_empty() {
+        bail!("No saved sessions");
+    }
+    if sessions.len() == 1 || !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Ok(Some(sessions.swap_remove(0)));
+    }
+    Ok(input::sessions::choose(&sessions, plain)?.map(|index| sessions.swap_remove(index)))
 }
 
 pub(crate) fn export(store: &Store, id: &str, json: bool) -> Result<()> {
