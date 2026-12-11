@@ -168,7 +168,14 @@ impl Session {
         }
         self.router
             .sync_external_endpoint(&agent.profile.base_url, agent.profile.api);
-        self.router.sync_external_routing(&agent.profile.routing);
+        // The router keeps the roles of the session's own profile. After a
+        // move routing made to another profile (an escalation to the
+        // reviewer), the agent is rebuilt on that profile, whose roles are
+        // not the session's: taking them would drop the reviewer the move
+        // came from, and a second /escalate would find none.
+        if !self.router.is_away_from_home() {
+            self.router.sync_external_routing(&agent.profile.routing);
+        }
         Ok(())
     }
 
