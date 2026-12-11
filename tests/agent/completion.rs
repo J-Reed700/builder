@@ -180,6 +180,85 @@ fn only_a_failed_check_or_an_edit_never_redone_fails_the_task() {
 }
 
 #[test]
+fn a_call_rerun_with_only_its_options_changed_is_a_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let session = store.create("test", "local", dir.path(), "system").unwrap();
+    let settings = PipelineSettings::default();
+    store
+        .append(&session, &Message::text(Role::User, "find it"))
+        .unwrap();
+    let failed_calls = |store: &Store| {
+        assess_in_detail(store, &session, &workspace, &settings)
+            .unwrap()
+            .failed_calls
+    };
+
+    // A search refused for its options, then rerun with valid ones.
+    let search = |context_lines: usize| serde_json::json!({"query": "fn refresh_config_from_disk", "context_lines": context_lines});
+    record(
+        &mut store,
+        &session,
+        "too_wide",
+        "search",
+        search(12),
+        (
+            "ERROR: context_lines must be at most 10",
+            ToolOutcome::Failed,
+        ),
+    );
+    assert_eq!(failed_calls(&store), ["search"]);
+    record(
+        &mut store,
+        &session,
+        "narrowed",
+        "search",
+        search(10),
+        ("28 lines", ToolOutcome::Succeeded),
+    );
+    assert!(failed_calls(&store).is_empty());
+
+    // A read whose range ran past the end, then read again whole.
+    record(
+        &mut store,
+        &session,
+        "past_end",
+        "read_file",
+        serde_json::json!({"path": "a.rs", "start_line": 900, "end_line": 950}),
+        ("ERROR: start_line is past the end", ToolOutcome::Failed),
+    );
+    record(
+        &mut store,
+        &session,
+        "whole",
+        "read_file",
+        serde_json::json!({"path": "a.rs"}),
+        ("fn a() {}", ToolOutcome::Succeeded),
+    );
+    assert!(failed_calls(&store).is_empty());
+
+    // A different query is a different call, and its failure stands.
+    record(
+        &mut store,
+        &session,
+        "other",
+        "search",
+        serde_json::json!({"query": "(", "regex": true}),
+        ("ERROR: Invalid search regex", ToolOutcome::Failed),
+    );
+    record(
+        &mut store,
+        &session,
+        "unrelated",
+        "search",
+        serde_json::json!({"query": "fn other"}),
+        ("3 lines", ToolOutcome::Succeeded),
+    );
+    assert_eq!(failed_calls(&store), ["search"]);
+}
+
+#[test]
 fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
