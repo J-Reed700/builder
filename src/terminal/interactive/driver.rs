@@ -6,7 +6,10 @@ use super::{
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
 use builder_app::{
-    agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, SubagentManager, pending},
+    agent::{
+        Agent, AgentEvent, Approval, AutomatedPlanWorkflow, MacroPhaseRouter, RunOptions,
+        SubagentManager, pending,
+    },
     session,
 };
 use builder_config::PermissionsConfig;
@@ -25,6 +28,27 @@ pub(super) async fn drive_foreground(
     memory_task: &mut Option<MemoryTask>,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
+    drive_foreground_with_workflow(
+        agent,
+        store,
+        interactive,
+        state,
+        memory_task,
+        subagents,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn drive_foreground_with_workflow(
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    interactive: bool,
+    state: &mut session::Session,
+    memory_task: &mut Option<MemoryTask>,
+    subagents: Option<Arc<SubagentManager>>,
+    workflow: Option<AutomatedPlanWorkflow>,
+) -> Result<()> {
     stop_memory_task(memory_task).await;
     let switches_before = state.router.profile_switches();
     let (router, permissions) = (&mut state.router, &mut state.permissions);
@@ -35,6 +59,7 @@ pub(super) async fn drive_foreground(
         permissions,
         Some(router),
         subagents,
+        workflow,
     )
     .await;
     state.sync_after_run(agent, store, switches_before).await;
@@ -59,7 +84,16 @@ pub(crate) async fn drive(
     router: Option<&mut MacroPhaseRouter>,
 ) -> Result<()> {
     let mut permissions = PermissionPolicy::from_config(permissions_config);
-    drive_with_options(agent, store, interactive, &mut permissions, router, None).await
+    drive_with_options(
+        agent,
+        store,
+        interactive,
+        &mut permissions,
+        router,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn drive_with_options(
@@ -69,6 +103,7 @@ async fn drive_with_options(
     permissions: &mut PermissionPolicy,
     router: Option<&mut MacroPhaseRouter>,
     subagents: Option<Arc<SubagentManager>>,
+    workflow: Option<AutomatedPlanWorkflow>,
 ) -> Result<()> {
     let renderer = std::cell::RefCell::new(ui::Renderer::new(interactive));
     // The approval callback and the event callback both need the policy; they
@@ -102,7 +137,11 @@ async fn drive_with_options(
             store,
             &mut emit,
             &mut approve,
-            RunOptions { router, subagents },
+            RunOptions {
+                router,
+                subagents,
+                workflow,
+            },
         );
         tokio::pin!(task);
         let mut frames = tokio::time::interval(std::time::Duration::from_millis(16));

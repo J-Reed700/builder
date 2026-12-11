@@ -261,6 +261,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
+                workflow: None,
             },
         )
         .await
@@ -410,6 +411,7 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
+                workflow: None,
             },
         )
         .await
@@ -551,6 +553,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
+                workflow: None,
             },
         )
         .await
@@ -620,6 +623,7 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
+                workflow: None,
             },
         )
         .await
@@ -1471,6 +1475,7 @@ impl RoutedFixture {
                 RunOptions {
                     router: Some(router),
                     subagents: None,
+                    workflow: None,
                 },
             )
             .await?;
@@ -1874,4 +1879,157 @@ async fn a_run_cancelled_after_its_switch_leaves_the_router_with_the_agent() {
     assert_eq!(router.active_model(), "qwen4-35b-a3b");
     assert_eq!(router.phase(), MacroPhase::Implement);
     assert_eq!(router.model_swaps(), 1);
+}
+
+#[tokio::test]
+async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_reviewer_writes() {
+    use builder_app::agent::{
+        AutomatedPlanWorkflow, REVIEW_MODE_WRITE_REFUSAL, TransitionReason, pending,
+    };
+    use builder_core::domain::execution::ExecutionRepository;
+
+    let mut local = routed_local_profile();
+    local.model = "qwen4-35b-a3b".into();
+    let profiles = routed_profiles(&local);
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
+    // Start in Implement phase on implementer model (as after `/plan execute --auto`).
+    let exit_plan = router.propose_plan_mode(false).unwrap();
+    router.commit(exit_plan).unwrap();
+    assert_eq!(router.phase(), MacroPhase::Implement);
+
+    let mut fixture = routed_fixture(
+        local,
+        vec![
+            // Cycle 1 — Implementer writes file, then signals ready_for_review.
+            tool_call_msg(
+                "w1",
+                "write_file",
+                json!({"path": "out.txt", "content": "hello"}),
+            ),
+            tool_call_msg(
+                "h1",
+                "phase_handoff",
+                json!({"outcome": "ready_for_review", "summary": "Created out.txt"}),
+            ),
+            // Cycle 1 — Reviewer tries to write (must be blocked!), reads file,
+            // runs a verification command (allowed), then requests changes.
+            tool_call_msg(
+                "rev-write",
+                "write_file",
+                json!({"path": "out.txt", "content": "reviewer-edit"}),
+            ),
+            tool_call_msg("rev-read", "read_file", json!({"path": "out.txt"})),
+            tool_call_msg("rev-shell", "shell", json!({"command": "echo verified"})),
+            tool_call_msg(
+                "h2",
+                "phase_handoff",
+                json!({"outcome": "needs_changes", "summary": "Add trailing newline to out.txt"}),
+            ),
+            // Cycle 2 — Implementer applies fix and hands back to reviewer.
+            tool_call_msg(
+                "w2",
+                "write_file",
+                json!({"path": "out.txt", "content": "hello\n"}),
+            ),
+            tool_call_msg(
+                "h3",
+                "phase_handoff",
+                json!({"outcome": "ready_for_review", "summary": "Added trailing newline"}),
+            ),
+            // Cycle 2 — Reviewer approves.
+            tool_call_msg(
+                "h4",
+                "phase_handoff",
+                json!({"outcome": "approved", "summary": "Clean and verified."}),
+            ),
+        ],
+    );
+
+    let mut events = Vec::new();
+    fixture
+        .agent
+        .run_with_options(
+            &mut fixture.store,
+            &mut |event| events.push(event),
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+                subagents: None,
+                workflow: Some(AutomatedPlanWorkflow::new(3, true)),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Reviewer's write attempt was mechanically refused, while its read & shell ran.
+    let blocked_out = fixture
+        .store
+        .tool_result(&fixture.agent.session, "rev-write")
+        .unwrap()
+        .unwrap();
+    assert_eq!(blocked_out, REVIEW_MODE_WRITE_REFUSAL);
+    let shell_out = fixture
+        .store
+        .tool_result(&fixture.agent.session, "rev-shell")
+        .unwrap()
+        .unwrap();
+    assert!(
+        shell_out.contains("verified"),
+        "shell should run in review: {shell_out}"
+    );
+
+    // Final file reflects implementer's cycle 2 fix, never reviewer's blocked edit.
+    assert_eq!(
+        std::fs::read_to_string(fixture.agent.workspace.root().join("out.txt")).unwrap(),
+        "hello\n"
+    );
+
+    // Verify exact model switches: Implement -> Review -> Implement -> Review.
+    let routed: Vec<(MacroPhase, String, TransitionReason)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::PhaseRouted {
+                phase,
+                model,
+                reason,
+                ..
+            } => Some((*phase, model.clone(), *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        routed,
+        vec![
+            (
+                MacroPhase::Review,
+                "claude-sonnet-4-5".to_owned(),
+                TransitionReason::AutoReviewStarted,
+            ),
+            (
+                MacroPhase::Implement,
+                "qwen4-35b-a3b".to_owned(),
+                TransitionReason::ReviewReworkRequested,
+            ),
+            (
+                MacroPhase::Review,
+                "claude-sonnet-4-5".to_owned(),
+                TransitionReason::AutoReviewStarted,
+            ),
+        ]
+    );
+
+    // Workflow finished cleanly and session is no longer pending.
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AgentEvent::WorkflowStageChanged { stage, cycle: 2, max_cycles: 3, .. }
+            if stage == "done"
+    )));
+    let messages = fixture.store.messages(&fixture.agent.session).unwrap();
+    assert!(!pending(&messages));
+    assert!(
+        messages
+            .last()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.contains("approved by reviewer (cycle 2/3)"))
+    );
 }

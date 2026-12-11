@@ -807,6 +807,7 @@ async fn drive_run(
                         RunOptions {
                             router,
                             subagents: Some(Arc::clone(&shared.subagents)),
+                            workflow: None,
                         },
                     )
                     .await
@@ -1020,6 +1021,12 @@ fn event_update(run: &Run, event: AgentEvent) {
                     let kind = builder_app::agent::switch_kind(same_endpoint);
                     format!("Macro-phase [{phase}] → {profile} · {model} ({kind})")
                 }
+                AgentEvent::WorkflowStageChanged {
+                    stage,
+                    cycle,
+                    max_cycles,
+                    detail,
+                } => format!("Workflow [{stage} {cycle}/{max_cycles}] · {detail}"),
                 // Finished calls only: streamed phases would push every other
                 // notice out of the bounded list.
                 AgentEvent::SubagentProgress {
