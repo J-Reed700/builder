@@ -127,6 +127,7 @@ pub fn runs_other_commands(program: &str) -> bool {
 /// Whether `name` is a subcommand git itself provides.
 pub fn is_git_subcommand(name: &str) -> bool {
     GIT_SUBCOMMANDS.contains(&name)
+        || (cfg!(windows) && GIT_FOR_WINDOWS_SUBCOMMANDS.contains(&name))
 }
 
 /// Whether `program` is a command-line tool whose subcommand follows its global

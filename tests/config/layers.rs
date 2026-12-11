@@ -6,6 +6,13 @@ use std::{
     process::{Command, Output},
 };
 
+/// Whether `message` names `relative`, written with `/` or with the
+/// platform's separator (`\` on Windows).
+fn names(message: &str, relative: &str) -> bool {
+    message.contains(relative)
+        || message.contains(&relative.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
 struct Env {
     home: tempfile::TempDir,
     workspace: tempfile::TempDir,
@@ -71,7 +78,7 @@ impl Env {
     fn trust_workspace(&self) {
         let mut config = Config::load(self.home.path()).unwrap();
         config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-            self.workspace.path().canonicalize().unwrap(),
+            dunce::canonicalize(self.workspace.path()).unwrap(),
         )];
         config.save(self.home.path()).unwrap();
     }
@@ -136,7 +143,10 @@ fn a_trusted_workspace_applies_its_settings_and_names_where_each_came_from() {
     let out = env.ok(&["config", "show", "--effective"]);
     assert!(out.contains("Effective profile 'cloud'"), "{out}");
     assert!(out.contains("subagents = false"), "{out}");
-    let source = format!("project file {}", file.canonicalize().unwrap().display());
+    let source = format!(
+        "project file {}",
+        dunce::canonicalize(&file).unwrap().display()
+    );
     for key in [
         "default_profile",
         "pipeline.subagents",
@@ -206,7 +216,7 @@ fn a_trusted_project_file_outside_the_allow_list_is_an_error_naming_the_key_and_
         for args in [&["config", "show", "--effective"][..], &["run", "hello"]] {
             let err = env.fails(args);
             assert!(
-                err.contains(key) && err.contains(relative),
+                err.contains(key) && names(&err, relative),
                 "{args:?} / {snippet}: {err}"
             );
         }
@@ -214,9 +224,7 @@ fn a_trusted_project_file_outside_the_allow_list_is_an_error_naming_the_key_and_
         // (this endpoint is unreachable, so it ends with that failure as well).
         let report = String::from_utf8_lossy(&env.run(&["doctor"]).stdout).into_owned();
         assert!(
-            report.contains("project settings")
-                && report.contains(key)
-                && report.contains(relative),
+            report.contains("project settings") && report.contains(key) && names(&report, relative),
             "doctor / {snippet}: {report}"
         );
         std::fs::remove_file(env.workspace.path().join(relative)).unwrap();

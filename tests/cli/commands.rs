@@ -223,7 +223,7 @@ async fn doctor_prints_the_effective_profile_with_origins_and_no_credentials() {
         .headers
         .insert("X-Org".into(), Secret::Literal("org-doctor-secret".into()));
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
@@ -1229,7 +1229,7 @@ async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_promp
     assert!(
         system.contains(&format!(
             "Workspace: {}",
-            workspace.path().canonicalize().unwrap().display()
+            dunce::canonicalize(workspace.path()).unwrap().display()
         )),
         "{system}"
     );
@@ -1773,7 +1773,7 @@ async fn doctor_and_models_still_work_when_a_trusted_projects_file_is_broken() {
     save_config(home.path(), &server.url, true);
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     // A key a project may never set, as after a `git pull` of a hostile commit.
@@ -1832,7 +1832,7 @@ async fn model_text_through_a_project_alias_says_where_it_went_and_pick_model_ex
         },
     );
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
@@ -1885,7 +1885,7 @@ async fn an_error_that_is_not_the_projects_is_not_labelled_as_one() {
     save_config(home.path(), &server.url, true);
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
@@ -1937,7 +1937,7 @@ async fn an_alias_that_moves_the_profile_leaves_the_endpoint_flags_behind() {
     two_profiles(home.path(), &server.url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
@@ -2000,7 +2000,7 @@ async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable
     two_profiles(home.path(), &server.url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     // `qwen3:8b` is served by `local` but named nowhere in the config.
@@ -2024,7 +2024,7 @@ async fn an_id_the_active_server_serves_beats_a_project_alias_and_an_unreachable
     );
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     let output = builder(home.path(), workspace.path(), &args).await;
@@ -2068,7 +2068,7 @@ async fn a_server_that_never_answers_delays_a_session_start_briefly_and_config_c
     two_profiles(home.path(), &url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(
@@ -2157,7 +2157,7 @@ async fn a_project_alias_that_is_a_command_word_or_has_a_slash_is_skipped_with_a
     two_profiles(home.path(), &server.url, "https://other.example/v1");
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(

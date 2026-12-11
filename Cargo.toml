@@ -37,6 +37,7 @@ builder-store = { path = "crates/builder-store" }
 builder-tools = { path = "crates/builder-tools" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+dunce = "1"
 shell-words = "1"
 console = "0.16"
 indicatif = "0.18"
@@ -70,6 +71,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 chrono = "0.4"
+
+# The hard-link count of an open file, which Windows keeps with its handle.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [profile.release]
 lto = "thin"

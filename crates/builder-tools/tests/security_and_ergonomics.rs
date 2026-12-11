@@ -2,8 +2,10 @@
 //! tooling ergonomics, spill-to-disk, background shell daemons, and hooks.
 
 use builder_config::{Gate, TrustedWorkspace};
+#[cfg(unix)]
+use builder_tools::security::env;
 use builder_tools::{
-    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions, security::env,
+    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions,
     security::redact,
 };
 
@@ -615,7 +617,6 @@ fn pinned(dir: &std::path::Path) -> TrustedWorkspace {
 }
 
 /// A workspace opened with the gate read for `dir` against `trusted`.
-#[cfg(unix)]
 fn open_with(
     dir: &std::path::Path,
     trusted: &[TrustedWorkspace],
@@ -918,7 +919,7 @@ async fn user_hooks_load_from_the_resolved_config_directory_and_children_inherit
     let workspace = open_with(workspace_dir.path(), &[], config_dir.path());
     assert_eq!(
         workspace.config_dir(),
-        config_dir.path().canonicalize().unwrap()
+        dunce::canonicalize(config_dir.path()).unwrap()
     );
     let blocked = workspace
         .execute(&Action::Shell {

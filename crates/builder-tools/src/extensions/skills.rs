@@ -299,7 +299,7 @@ impl SkillRegistry {
         );
 
         // The listing is advisory by now: re-check the file itself before reading.
-        let canonical_dir = meta.skill_dir.canonicalize()?;
+        let canonical_dir = dunce::canonicalize(&meta.skill_dir)?;
         let path = canonical_dir.join(file);
         let link_meta = std::fs::symlink_metadata(&path)?;
         ensure!(
@@ -307,7 +307,7 @@ impl SkillRegistry {
             "Companion file is not a regular file"
         );
         ensure!(
-            path.canonicalize()?.starts_with(&canonical_dir),
+            dunce::canonicalize(&path)?.starts_with(&canonical_dir),
             "Companion file escapes skill directory"
         );
         let raw = read_validated_utf8(&path, &link_meta, MAX_SKILL_FILE_BYTES)?;
@@ -369,7 +369,7 @@ impl SkillRegistry {
             Err(_) => return,
         }
 
-        let Ok(canonical_root) = skills_root.canonicalize() else {
+        let Ok(canonical_root) = dunce::canonicalize(skills_root) else {
             return;
         };
         let Ok(entries) = std::fs::read_dir(&canonical_root) else {
@@ -807,7 +807,7 @@ fn verify_skill_entry_within_root(
         !dir_meta.file_type().is_symlink(),
         "Rejected symlinked skill directory"
     );
-    let canonical_dir = skill_dir.canonicalize()?;
+    let canonical_dir = dunce::canonicalize(skill_dir)?;
     ensure!(
         canonical_dir.starts_with(canonical_root),
         "Skill directory escapes skills root"
@@ -835,8 +835,8 @@ fn verify_skill_file_safe(skill_dir: &Path, skill_file: &Path) -> Result<std::fs
         "SKILL.md exceeds {MAX_SKILL_FILE_BYTES}-byte size limit"
     );
 
-    let canonical_dir = skill_dir.canonicalize()?;
-    let canonical_file = skill_file.canonicalize()?;
+    let canonical_dir = dunce::canonicalize(skill_dir)?;
+    let canonical_file = dunce::canonicalize(skill_file)?;
     ensure!(
         canonical_file.starts_with(&canonical_dir),
         "SKILL.md escapes skill directory"
@@ -895,7 +895,7 @@ fn read_validated_utf8(
 }
 
 fn list_companion_files(skill_dir: &Path) -> Vec<String> {
-    let Ok(canonical_skill_dir) = skill_dir.canonicalize() else {
+    let Ok(canonical_skill_dir) = dunce::canonicalize(skill_dir) else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -935,7 +935,7 @@ fn walk_companion_dir(canonical_skill_dir: &Path, dir: &Path, depth: usize, out:
         if meta.file_type().is_symlink() {
             continue;
         }
-        let Ok(canonical) = path.canonicalize() else {
+        let Ok(canonical) = dunce::canonicalize(&path) else {
             continue;
         };
         if !canonical.starts_with(canonical_skill_dir) {
@@ -957,14 +957,14 @@ fn format_display_path(
     scope: SkillScope,
 ) -> String {
     if let Some(ws) = workspace_root
-        && let Ok(canonical_ws) = ws.canonicalize()
+        && let Ok(canonical_ws) = dunce::canonicalize(ws)
         && let Ok(rel) = skill_file.strip_prefix(&canonical_ws)
     {
         return rel.to_string_lossy().replace('\\', "/");
     }
     if scope == SkillScope::UserGlobal
         && let Some(home) = std::env::var_os("HOME")
-        && let Ok(canonical_home) = PathBuf::from(home).canonicalize()
+        && let Ok(canonical_home) = dunce::canonicalize(PathBuf::from(home))
         && let Ok(rel) = skill_file.strip_prefix(&canonical_home)
     {
         return format!("~/{}", rel.to_string_lossy().replace('\\', "/"));

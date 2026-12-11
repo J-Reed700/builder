@@ -1,12 +1,114 @@
-//! A profile's own rules: validation, endpoint identity, redaction, per-model
-//! settings, and how typed model text and aliases resolve to a profile and model.
+//! A profile: its settings and its own rules: validation, endpoint identity,
+//! redaction, per-model settings, and how typed model text and aliases resolve
+//! to a profile and model.
 
 use super::{
-    Config, ModelRole, ModelSettings, Profile, ReasoningHistory, RoleTarget, Secret, all_presets,
-    host, secret,
+    Api, CompletionOptions, Config, ModelRole, ModelSettings, PipelineSettings, ReasoningEffort,
+    ReasoningHistory, RoleRouting, RoleTarget, Secret, TransportOptions, all_presets, host, secret,
 };
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profile {
+    pub pipeline: PipelineSettings,
+    /// Wire protocol spoken by `base_url`. See [`Api`].
+    #[serde(skip_serializing_if = "Api::is_default")]
+    pub api: Api,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<Secret>,
+    pub headers: BTreeMap<String, Secret>,
+    /// Request headers whose values come from environment variables, as
+    /// `header name = variable name` (`X-Tenant = "TENANT_ID"`). Like
+    /// `headers`, they are sent on every request; unlike a literal header the
+    /// value never appears in the file. Only the user's own config may set
+    /// them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_headers: BTreeMap<String, String>,
+    pub roles: Vec<ModelRole>,
+    /// Optional swap-minimizing macro-phase model/profile routing
+    /// (`planner` → single swap → `implementer`, plus optional cloud `reviewer`).
+    #[serde(default, skip_serializing_if = "RoleRouting::is_empty")]
+    pub routing: RoleRouting,
+    /// Profiles (and models) to move to, in order, when this one keeps failing
+    /// transiently. Read only from the user's own config.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<RoleTarget>,
+    pub completion: CompletionOptions,
+    pub extra_body: BTreeMap<String, serde_json::Value>,
+    /// Per-model tuning, keyed by model id and applied over the profile
+    /// whenever that model is selected. See [`Profile::effective_for_model`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelSettings>,
+    /// How much hidden reasoning the model may spend. `None` leaves the
+    /// model's own default; each API translates a level its own way. See
+    /// [`ReasoningEffort`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// HTTP proxy and extra CA certificate for this profile's requests.
+    #[serde(skip_serializing_if = "TransportOptions::is_empty")]
+    pub transport: TransportOptions,
+    pub stream: bool,
+    /// Ask streamed Chat Completions responses (`api = "openai"`) to include
+    /// token usage (`stream_options.include_usage`), which calibrates the
+    /// context budget. Set false for servers that reject `stream_options`.
+    /// The other APIs always report usage in the stream and have no such
+    /// switch, so this does not apply to them. Turning it off leaves the
+    /// estimate uncalibrated at the conservative byte count (about twice the
+    /// real prompt), so automatic compaction starts earlier.
+    pub stream_usage: bool,
+    pub tools: bool,
+    pub context_tokens: usize,
+    pub max_output_tokens: usize,
+    pub auto_compact: bool,
+    pub compact_at_percent: u8,
+    pub max_attempts: u32,
+    pub connect_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    /// Whether earlier-turn reasoning is sent back with the history. See
+    /// [`ReasoningHistory`].
+    pub reasoning_history: ReasoningHistory,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            pipeline: PipelineSettings::default(),
+            api: Api::default(),
+            base_url: "http://localhost:11434/v1".into(),
+            model: "qwen3:8b".into(),
+            api_key_env: None,
+            api_key: None,
+            headers: BTreeMap::new(),
+            env_headers: BTreeMap::new(),
+            roles: vec![ModelRole::Chat],
+            routing: RoleRouting::default(),
+            fallback: Vec::new(),
+            completion: CompletionOptions::default(),
+            extra_body: BTreeMap::new(),
+            models: BTreeMap::new(),
+            reasoning_effort: None,
+            transport: TransportOptions::default(),
+            stream: true,
+            stream_usage: true,
+            tools: true,
+            context_tokens: 65536,
+            max_output_tokens: 16384,
+            auto_compact: true,
+            compact_at_percent: 75,
+            max_attempts: 5,
+            connect_timeout_secs: 10,
+            idle_timeout_secs: 300,
+            request_timeout_secs: 900,
+            reasoning_history: ReasoningHistory::Strip,
+        }
+    }
+}
 
 impl Profile {
     /// Whether the endpoint is on this machine or its own network.

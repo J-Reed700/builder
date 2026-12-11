@@ -17,6 +17,7 @@ test-support = []
 builder-core = { path = "../builder-core" }
 anyhow = "1"
 directories = "6"
+dunce = "1"
 fs2 = "0.4"
 url = "2"
 serde = { version = "1", features = ["derive"] }
