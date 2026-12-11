@@ -1,5 +1,6 @@
 use builder_app::agent::mcp_bridge::ExtensionRuntime;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use serde_json::json;
 use std::fs;
 

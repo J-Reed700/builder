@@ -6,8 +6,12 @@ use builder_app::{
     memory::MemoryRuntime,
 };
 use builder_config::Config;
-use builder_core::domain::session::SessionRepository;
-use builder_core::domain::{protocol::Message, research::Request};
+use builder_core::domain::{
+    execution::ExecutionRepository,
+    protocol::Message,
+    research::Request,
+    session::{JournalRepository, SessionRepository},
+};
 use builder_provider::{Endpoint, Event, Provider};
 use builder_store::Store;
 use builder_tools::{Action, Workspace};

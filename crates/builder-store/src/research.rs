@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use builder_core::domain::{
     protocol::Message,
     research::{Record, Request, ResearchRepository},
-    session::SessionRepository,
+    session::JournalRepository,
 };
 use rusqlite::params;
 

@@ -1,5 +1,5 @@
 use builder_core::domain::protocol::{Message, Role};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_store::Store;
 
 #[test]

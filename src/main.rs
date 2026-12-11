@@ -12,7 +12,7 @@ use builder::{
 };
 use builder_app::agent::Agent;
 use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
-use builder_core::domain::session::{SessionLocks, SessionRepository};
+use builder_core::domain::session::{JournalRepository, SessionLocks, SessionRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};

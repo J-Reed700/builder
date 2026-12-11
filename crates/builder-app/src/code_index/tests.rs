@@ -4,7 +4,7 @@ use builder_config::PipelineSettings;
 use builder_core::domain::{
     code_index::CodeIndexRepository,
     protocol::{Message, Role},
-    session::SessionRepository,
+    session::{JournalRepository, SessionRepository},
 };
 use builder_store::Store;
 use builder_tools::Workspace;

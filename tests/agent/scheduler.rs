@@ -1,9 +1,10 @@
 use axum::{Json, Router, routing::post};
 use builder_config::Config;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::schedule::{
     Access, Cadence, Definition, RunStatus, ScheduleRepository, ScheduleState,
 };
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::JournalRepository;
 use builder_store::Store;
 use serde_json::{Value, json};
 use std::{

@@ -1,7 +1,11 @@
 use builder_config::SessionProfileRepository;
 use builder_core::domain::code_index::CodeIndexRepository;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::image::{ImageRef, ImageRepository};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{
+    ChatListRepository, FileCheckpointRepository, JournalRepository, Reopen, SessionRepository,
+    TurnRepository,
+};
 use builder_core::domain::usage::UsageRepository;
 use builder_store::{Store, ToolRunState, UsageSample};
 

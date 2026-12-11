@@ -24,8 +24,12 @@
 //! checkpoint describes, so the error names the offending file instead.
 
 use anyhow::{Context, Result, ensure};
-use builder_core::domain::session::SessionRepository;
-use builder_core::{domain::memory::digest, domain::session::TurnFileCheckpoint};
+use builder_core::{
+    domain::memory::digest,
+    domain::session::{
+        FileCheckpointRepository, JournalRepository, TurnFileCheckpoint, TurnRepository,
+    },
+};
 use builder_tools::{Workspace, validate_backup_path};
 use std::collections::BTreeMap;
 
@@ -136,7 +140,7 @@ impl<'a> UndoManager<'a> {
     /// fails the whole call with an error naming it.
     pub fn restore_to_turn(
         &self,
-        store: &dyn SessionRepository,
+        store: &dyn FileCheckpointRepository,
         session_id: &str,
         min_turn_id: i64,
     ) -> Result<FileRestoreReport> {
@@ -278,7 +282,7 @@ impl<'a> UndoManager<'a> {
     /// Those of [`Self::undo_turns`] for a file that cannot be restored safely.
     pub fn files_to_restore(
         &self,
-        store: &dyn SessionRepository,
+        store: &(impl FileCheckpointRepository + TurnRepository),
         session_id: &str,
         turns: usize,
     ) -> Result<Vec<String>> {
@@ -303,7 +307,7 @@ impl<'a> UndoManager<'a> {
     /// 3. Prunes newly unreferenced backups in `.builder/backups/`.
     pub fn undo_turns(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut (impl JournalRepository + TurnRepository + FileCheckpointRepository),
         session_id: &str,
         turns: usize,
         restore_files: bool,

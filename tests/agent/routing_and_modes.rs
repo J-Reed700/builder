@@ -16,7 +16,7 @@ use builder_config::{
     Config, PermissionsConfig, Profile, RoleRouting, RoleTarget, SessionRuntimeConfig, ToolChoice,
 };
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Endpoint, Event, Provider};
 use builder_store::Store;
 use builder_tools::Workspace;

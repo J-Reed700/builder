@@ -3,7 +3,7 @@
 use builder_app::agent::{Agent, ApprovalMode};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::protocol::{Message, Role, Usage};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_core::domain::usage::UsageRepository;
 use builder_provider::{Event, Provider};
 use builder_store::Store;

@@ -27,11 +27,14 @@ use anyhow::{Result, ensure};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::{
     code_index::CodeIndexRepository,
+    execution::ExecutionRepository,
     image::ImageRepository,
     memory::MemoryRepository,
     protocol::{Message, Role},
     research::ResearchRepository,
-    session::SessionRepository,
+    session::{
+        FileCheckpointRepository, JournalRepository, Reopen, SessionRepository, TurnRepository,
+    },
     usage::UsageRepository,
 };
 use builder_provider::{Endpoint, Provider};
@@ -46,12 +49,18 @@ pub use routing::{
     RouteTransition, TransitionReason, changes_trust_boundary, switch_kind,
 };
 
-/// Every repository an agent run reaches: its session journal, usage samples
-/// and ledger, and image bytes, and the memory, research and code index that
-/// its tools and request packets read and write. Implemented by any type
-/// that implements them all.
+/// Every repository an agent run reaches: its session records, journal, model
+/// attempts and tool runs, turns and file checkpoints, a second handle for a
+/// subagent, usage samples and ledger, and image bytes, and the memory,
+/// research and code index that its tools and request packets read and write.
+/// Implemented by any type that implements them all.
 pub trait Repositories:
     SessionRepository
+    + JournalRepository
+    + ExecutionRepository
+    + TurnRepository
+    + FileCheckpointRepository
+    + Reopen
     + UsageRepository
     + ImageRepository
     + MemoryRepository
@@ -62,6 +71,11 @@ pub trait Repositories:
 
 impl<T> Repositories for T where
     T: SessionRepository
+        + JournalRepository
+        + ExecutionRepository
+        + TurnRepository
+        + FileCheckpointRepository
+        + Reopen
         + UsageRepository
         + ImageRepository
         + MemoryRepository
@@ -281,7 +295,7 @@ impl<P: Provider> Agent<P> {
         })
     }
 
-    pub fn submit(&self, store: &mut dyn SessionRepository, prompt: &str) -> Result<()> {
+    pub fn submit(&self, store: &mut dyn TurnRepository, prompt: &str) -> Result<()> {
         self.submit_with_context(store, prompt, None)
     }
 
@@ -291,7 +305,7 @@ impl<P: Provider> Agent<P> {
     /// (see [`SessionRepository::turn_context`]).
     pub fn submit_with_context(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut dyn TurnRepository,
         prompt: &str,
         context: Option<&str>,
     ) -> Result<()> {
@@ -302,7 +316,7 @@ impl<P: Provider> Agent<P> {
     /// ([`ImageRef::attach`](builder_core::domain::image::ImageRef::attach)); they are stored with the message.
     pub fn submit_with_images(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut dyn TurnRepository,
         prompt: &str,
         images: Vec<builder_core::domain::image::ImageRef>,
     ) -> Result<()> {
@@ -312,7 +326,7 @@ impl<P: Provider> Agent<P> {
     /// Both: pictures and request context for this turn.
     pub fn submit_with_images_and_context(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut dyn TurnRepository,
         prompt: &str,
         images: Vec<builder_core::domain::image::ImageRef>,
         context: Option<&str>,

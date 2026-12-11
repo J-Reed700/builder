@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use builder::terminal::ui;
 use builder_app::agent::{Agent, AgentEvent};
 use builder_config::Config;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 
@@ -201,6 +201,8 @@ mod tests {
     use builder_app::agent::{ApprovalMode, SummaryStage};
     use builder_config::Profile;
     use builder_core::domain::protocol::{Message, Role};
+    use builder_core::domain::session::JournalRepository;
+    use builder_core::domain::session::SessionRepository;
     use builder_tools::Workspace;
     use serde_json::{Value, json};
     use std::time::Duration;

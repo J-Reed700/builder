@@ -3,8 +3,9 @@
 use anyhow::{Result, ensure};
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM, pending};
 use builder_config::Config;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository, TurnRepository};
 use builder_provider::{Endpoint, Event};
 use builder_store::Store;
 use builder_tools::{Action, Workspace};

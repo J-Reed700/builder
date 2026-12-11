@@ -21,10 +21,11 @@ use builder_app::{
 };
 use builder_config::{Api, Profile};
 use builder_core::domain::memory::MemoryRepository;
-use builder_core::domain::session::SessionRepository;
 use builder_core::domain::{
+    execution::ExecutionRepository,
     memory::{Evidence, EvidenceKind, Memory, MemoryKind, digest},
     protocol::{Function, Message, Role, ToolCall},
+    session::{JournalRepository, SessionRepository},
 };
 use builder_provider::{Endpoint, Event, Provider};
 use builder_store::Store;

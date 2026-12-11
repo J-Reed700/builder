@@ -153,6 +153,7 @@ impl ImageRepository for Store {
 mod tests {
     use super::*;
     use builder_core::domain::protocol::Role;
+    use builder_core::domain::session::JournalRepository;
     use builder_core::domain::session::SessionRepository;
 
     /// Attach `data` and send it: the picture is stored by the append of the

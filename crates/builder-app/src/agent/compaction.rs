@@ -8,9 +8,9 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use builder_config::Profile;
 use builder_core::domain::{
-    execution::{AttemptOutcome, ToolOutcome},
+    execution::{AttemptOutcome, ExecutionRepository, ToolOutcome},
     protocol::{Message, Role, ToolCall},
-    session::SessionRepository,
+    session::JournalRepository,
     usage::UsageRepository,
 };
 use builder_provider::{Event, OutputLimit, Provider};
@@ -985,7 +985,7 @@ struct FragmentSummaryParams<'a> {
 impl<P: Provider> Agent<P> {
     pub async fn compact(
         &self,
-        store: &mut (impl SessionRepository + UsageRepository),
+        store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
         let context_tokens = self.effective_context().await;
@@ -996,7 +996,7 @@ impl<P: Provider> Agent<P> {
     /// offers now, which a run has already resolved for its round.
     pub(super) async fn checkpoint_context(
         &self,
-        store: &mut (impl SessionRepository + UsageRepository),
+        store: &mut (impl JournalRepository + ExecutionRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
         context_tokens: usize,
     ) -> Result<bool> {
@@ -1143,7 +1143,7 @@ impl<P: Provider> Agent<P> {
     #[allow(clippy::too_many_arguments)]
     async fn summarize_older_messages(
         &self,
-        store: &mut (impl SessionRepository + UsageRepository),
+        store: &mut (impl ExecutionRepository + UsageRepository),
         older: &[Message],
         latest_user_text: &str,
         initial_budget: usize,
@@ -1207,7 +1207,7 @@ impl<P: Provider> Agent<P> {
 
     async fn summarize_fragment(
         &self,
-        store: &mut (impl SessionRepository + UsageRepository),
+        store: &mut (impl ExecutionRepository + UsageRepository),
         mut request: Vec<Message>,
         params: FragmentSummaryParams<'_>,
         emit: &mut dyn FnMut(AgentEvent),
@@ -1319,7 +1319,9 @@ impl<P: Provider> Agent<P> {
 mod tests {
     use super::{SummaryProgress, expected_handoff, handoff_limit, working_budget};
     use crate::agent::{AgentEvent, SummaryStage};
+    use builder_core::domain::execution::ExecutionRepository;
     use builder_core::domain::research::ResearchRepository;
+    use builder_core::domain::session::JournalRepository;
     use builder_core::domain::session::SessionRepository;
     use builder_store::ToolOutcome;
     use std::collections::HashMap;

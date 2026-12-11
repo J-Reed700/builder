@@ -3,7 +3,7 @@
 use builder_app::agent::{Agent, ApprovalMode, ContextFit};
 use builder_config::Profile;
 use builder_core::domain::protocol::Message;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Event, Provider};
 use builder_tools::Workspace;
 use serde_json::Value;

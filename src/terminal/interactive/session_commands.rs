@@ -20,7 +20,7 @@ use builder_app::{
     },
     session::{self, ApplyTransition},
 };
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::JournalRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use std::{future::Future, pin::Pin};
@@ -710,6 +710,10 @@ mod tests {
     };
     use builder_config::{RoleRouting, RoleTarget};
     use builder_core::domain::protocol::{Message, Role};
+    use builder_core::domain::session::FileCheckpointRepository;
+    use builder_core::domain::session::JournalRepository;
+    use builder_core::domain::session::SessionRepository;
+    use builder_core::domain::session::TurnRepository;
     use builder_tools::Workspace;
 
     struct Session {

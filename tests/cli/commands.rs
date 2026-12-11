@@ -7,7 +7,7 @@ use axum::{
 };
 use builder_config::{Config, EmbeddingBackend, Profile, Secret};
 use builder_core::domain::protocol::{Message, Role};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_store::Store;
 use serde_json::{Value, json};
 use std::{path::Path, process::Output, time::Duration};

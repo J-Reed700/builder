@@ -2,8 +2,9 @@
 //! the only thing the parent's context receives.
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_config::Profile;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall, Usage};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Event, Provider};
 use builder_store::{Store, ToolOutcome};
 use builder_tools::{Action, Workspace};

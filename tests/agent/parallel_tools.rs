@@ -2,8 +2,9 @@
 //! and reported in call order; interrupting them never creates uncertainty.
 use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
 use builder_config::Profile;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::session::{JournalRepository, SessionRepository, TurnRepository};
 use builder_provider::{Event, Provider};
 use builder_store::{INTERRUPTED_SIDE_EFFECT_FREE, Store, ToolOutcome};
 use builder_tools::Workspace;

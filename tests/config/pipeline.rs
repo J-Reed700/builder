@@ -3,10 +3,11 @@ use builder_app::{
     research,
 };
 use builder_config::{Config, PipelineSettings, Profile};
-use builder_core::domain::session::SessionRepository;
 use builder_core::domain::{
+    execution::ExecutionRepository,
     protocol::{Function, Message, Role, ToolCall},
     research::{Artifact, Completion, Request, Selector},
+    session::{JournalRepository, SessionRepository},
 };
 use builder_provider::{Event, Provider};
 use builder_store::Store;

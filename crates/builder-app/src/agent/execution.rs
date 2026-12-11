@@ -9,9 +9,9 @@ use super::{
 };
 use anyhow::{Result, bail, ensure};
 use builder_core::{
-    domain::execution::{ToolOutcome, ToolRunState},
+    domain::execution::{ExecutionRepository, ToolOutcome, ToolRunState},
     domain::protocol::{Role, ToolCall},
-    domain::session::{SessionRepository, TurnFileCheckpointInput},
+    domain::session::{FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput},
 };
 use builder_provider::Provider;
 use builder_tools::{
@@ -246,7 +246,7 @@ impl<P: Provider> Agent<P> {
     /// the model can adapt instead of the run ending.
     pub(super) fn refuse_call(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut dyn ExecutionRepository,
         call: &ToolCall,
         reason: String,
         emit: &mut dyn FnMut(AgentEvent),
@@ -310,7 +310,7 @@ impl<P: Provider> Agent<P> {
     /// whichever way the call arrived (a new response or a resumed batch).
     fn admit<'a>(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut (impl JournalRepository + ExecutionRepository),
         calls: &[&'a ToolCall],
         plan_mode: bool,
         no_progress_since: usize,
@@ -776,7 +776,7 @@ impl<P: Provider> Agent<P> {
     /// `/undo` will not cover, so a failure to record is never silent.
     fn record_checkpoints<'a>(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut (impl JournalRepository + FileCheckpointRepository),
         edits: impl Iterator<Item = FileEdit<'a>>,
     ) -> Option<String> {
         let edits: Vec<_> = edits.collect();
@@ -820,7 +820,7 @@ impl<P: Provider> Agent<P> {
     /// Durably record one result, in call order, then report it.
     fn commit(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut dyn ExecutionRepository,
         entry: Admitted<'_>,
         result: String,
         outcome: ToolOutcome,

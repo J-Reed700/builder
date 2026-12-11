@@ -8,11 +8,14 @@ use axum::{
 use builder::remote::{RemoteControl, RemoteOptions};
 use builder_app::agent::ApprovalMode;
 use builder_config::{Config, Profile, SessionProfileRepository};
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::image::ImageRepository;
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::schedule::ScheduleRepository;
-use builder_core::domain::session::{SessionLocks, SessionRepository};
+use builder_core::domain::session::{
+    JournalRepository, SessionLocks, SessionRepository, TurnRepository,
+};
 use builder_store::{Store, ToolRunState};
 use serde_json::{Value, json};
 use std::{
@@ -1758,9 +1761,11 @@ fn assert_fixture(name: &str, actual: &Value) {
 // ---- memory ----
 
 mod memory_routes {
+
     use super::*;
     use builder_app::memory::MemoryRuntime;
     use builder_core::domain::memory::{Memory, MemoryKind};
+    use builder_core::domain::session::JournalRepository;
     use builder_tools::Workspace;
 
     fn scope(host: &Host) -> String {

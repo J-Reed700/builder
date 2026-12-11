@@ -10,7 +10,8 @@ use builder_app::{
     session,
 };
 use builder_config::PermissionsConfig;
-use builder_core::domain::session::SessionRepository;
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::session::JournalRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::Action;

@@ -12,9 +12,11 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::{
-    execution::{AttemptOutcome, ToolOutcome},
+    execution::{AttemptOutcome, ExecutionRepository, ToolOutcome},
     protocol::{Message, Role, ToolCall},
-    session::{SessionRepository, TurnFileCheckpointInput},
+    session::{
+        FileCheckpointRepository, JournalRepository, TurnFileCheckpointInput, TurnRepository,
+    },
     usage::UsageRepository,
 };
 use builder_provider::{Activity, DynProvider, Event, Provider};
@@ -605,7 +607,7 @@ impl<P: Provider> Agent<P> {
     /// crash or failure leaves behind.
     async fn apply_worktree(
         &self,
-        store: &mut dyn SessionRepository,
+        store: &mut (impl JournalRepository + FileCheckpointRepository),
         worktree: &IsolatedWorktree,
     ) -> ApplyOutcome {
         let refuse = |reason: String| ApplyOutcome {
@@ -650,7 +652,7 @@ impl<P: Provider> Agent<P> {
     /// allowance before it writes anything.
     async fn report(
         &self,
-        store: &mut (impl SessionRepository + UsageRepository),
+        store: &mut (impl JournalRepository + ExecutionRepository + TurnRepository + UsageRepository),
         emit: &mut dyn FnMut(AgentEvent),
         allowance: &mut OutputAllowance,
     ) -> Result<String> {
@@ -1278,6 +1280,7 @@ mod child_model_tests {
     use super::*;
     use builder_config::ModelSettings;
     use builder_core::domain::protocol::Function;
+    use builder_core::domain::session::SessionRepository;
     use builder_store::Store;
     use std::sync::Mutex;
 
