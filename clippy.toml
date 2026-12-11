@@ -3,5 +3,7 @@
 disallowed-methods = [
   { path = "std::path::Path::canonicalize", reason = "use dunce::canonicalize, which gives the plain path on Windows" },
   { path = "std::fs::canonicalize", reason = "use dunce::canonicalize, which gives the plain path on Windows" },
-  { path = "tokio::fs::canonicalize", reason = "use dunce::canonicalize, which gives the plain path on Windows" },
+  # A crate linted alone may build tokio without its fs feature, and the path
+  # then names nothing; that is no reason to warn.
+  { path = "tokio::fs::canonicalize", allow-invalid = true, reason = "use dunce::canonicalize, which gives the plain path on Windows" },
 ]
