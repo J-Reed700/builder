@@ -40,7 +40,7 @@ Input history lasts for the current process. Submitted conversations remain dura
 | `builder run "Explain this repository"` | One task; final answer on stdout, status on stderr |
 | `cat task.txt \| builder run -` | Read a task from stdin |
 | `builder sessions` | List saved sessions |
-| `builder resume` | Resume the most recently updated session |
+| `builder resume` | Pick a saved session from a list, newest first (the most recent when not at a terminal) |
 | `builder resume 5e20a117` | Resume by unique ID prefix |
 | `builder run --session 5e20a117 "Now add tests"` | Continue a session in a script |
 | `builder export 5e20a117 --json` | Export full messages and tool calls |
