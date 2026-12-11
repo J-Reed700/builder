@@ -1,4 +1,4 @@
-use builder_app::agent::completion::{Outcome, assess};
+use builder_app::agent::completion::{Assessment, Outcome, assess, assess_in_detail};
 use builder_config::PipelineSettings;
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
@@ -21,6 +21,162 @@ fn call(store: &mut Store, session: &str, id: &str, command: &str, outcome: Tool
     store
         .complete_tool_with_outcome(session, id, "tool output", outcome)
         .unwrap();
+}
+
+/// Record a completed call of any tool with the result it returned.
+fn record(
+    store: &mut Store,
+    session: &str,
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+    (result, outcome): (&str, ToolOutcome),
+) {
+    let mut message = Message::text(Role::Assistant, "");
+    message.tool_calls.push(ToolCall {
+        id: id.into(),
+        kind: "function".into(),
+        function: Function {
+            name: name.into(),
+            arguments: arguments.to_string(),
+        },
+    });
+    store.append(session, &message).unwrap();
+    store.claim_tool(session, id).unwrap();
+    store
+        .complete_tool_with_outcome(session, id, result, outcome)
+        .unwrap();
+    store
+        .append(session, &Message::text(Role::Assistant, "done"))
+        .unwrap();
+}
+
+#[test]
+fn only_a_failed_check_or_an_edit_never_redone_fails_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let session = store.create("test", "local", dir.path(), "system").unwrap();
+    let settings = PipelineSettings::default();
+    store
+        .append(&session, &Message::text(Role::User, "fix it"))
+        .unwrap();
+    let outcome = |store: &Store| assess(store, &session, &workspace, &settings).unwrap();
+
+    // An edit that failed fails the task until the file is changed again,
+    // whatever the next edit's arguments.
+    let edit = |old: &str| serde_json::json!({"path": "a.txt", "old": old, "new": "b"});
+    record(
+        &mut store,
+        &session,
+        "edit_failed",
+        "edit_file",
+        edit("stale"),
+        ("ERROR: old text not found", ToolOutcome::Failed),
+    );
+    assert_eq!(outcome(&store), Outcome::Failed);
+    record(
+        &mut store,
+        &session,
+        "edit_redone",
+        "edit_file",
+        edit("current"),
+        ("edited", ToolOutcome::Changed),
+    );
+    assert_eq!(outcome(&store), Outcome::Unverified);
+
+    // A recorded check that failed fails it until the same check passes.
+    let verify = serde_json::json!({"request": {"operation": "verify", "criterion": "c", "command": "cargo test", "dependencies": []}});
+    record(
+        &mut store,
+        &session,
+        "check_failed",
+        "research",
+        verify.clone(),
+        (r#"{"passed":false}"#, ToolOutcome::Succeeded),
+    );
+    assert_eq!(outcome(&store), Outcome::Failed);
+    record(
+        &mut store,
+        &session,
+        "check_passed",
+        "research",
+        verify,
+        (r#"{"passed":true}"#, ToolOutcome::Succeeded),
+    );
+    assert_eq!(outcome(&store), Outcome::Unverified);
+
+    // So does a review that asks for more work.
+    let review = serde_json::json!({"request": {"operation": "review", "verification_ids": ["check_passed"]}});
+    record(
+        &mut store,
+        &session,
+        "review",
+        "research",
+        review.clone(),
+        (r#"{"verdict":"needs_work"}"#, ToolOutcome::Succeeded),
+    );
+    assert_eq!(outcome(&store), Outcome::Failed);
+    record(
+        &mut store,
+        &session,
+        "review_again",
+        "research",
+        review,
+        (r#"{"verdict":"approved"}"#, ToolOutcome::Succeeded),
+    );
+    assert_eq!(outcome(&store), Outcome::Unverified);
+
+    // A failed read or command is named, not judged: an investigation that
+    // hit a dead end and routed around it has not failed.
+    record(
+        &mut store,
+        &session,
+        "missing",
+        "read_file",
+        serde_json::json!({"path": "missing.txt"}),
+        ("ERROR: not found", ToolOutcome::Failed),
+    );
+    record(
+        &mut store,
+        &session,
+        "no_match",
+        "shell",
+        serde_json::json!({"command": "grep -rn needle src\nexit 1"}),
+        ("Command exited with status 1", ToolOutcome::Failed),
+    );
+    record(
+        &mut store,
+        &session,
+        "busy",
+        "shell",
+        serde_json::json!({"command": "git worktree add /tmp/pr pr-40"}),
+        ("fatal: already used", ToolOutcome::Failed),
+    );
+    record(
+        &mut store,
+        &session,
+        "detached",
+        "shell",
+        serde_json::json!({"command": "git worktree add --detach /tmp/pr f797477"}),
+        ("Preparing worktree", ToolOutcome::Succeeded),
+    );
+    let assessment = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(assessment.outcome, Outcome::Unverified);
+    assert_eq!(
+        assessment.failed_calls,
+        [
+            "read_file missing.txt",
+            "grep -rn needle src",
+            "git worktree add /tmp/pr pr-40"
+        ]
+    );
+    assert_eq!(
+        assessment.note().as_deref(),
+        Some(
+            "3 calls failed and were not rerun successfully: `read_file missing.txt`, `grep -rn needle src`, `git worktree add /tmp/pr pr-40`"
+        )
+    );
 }
 
 #[test]
@@ -50,9 +206,20 @@ fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
             &Message::text(Role::Assistant, "Everything passed!"),
         )
         .unwrap();
+    // The prose does not make it verified, and the failed command is named.
+    // A command's exit status is not a recorded check, so it is said, not
+    // judged: a search that finds nothing exits nonzero too.
+    let failing = Assessment {
+        outcome: Outcome::Unverified,
+        failed_calls: vec!["cargo test".into()],
+    };
     assert_eq!(
-        assess(&store, &session, &workspace, &settings).unwrap(),
-        Outcome::Failed
+        assess_in_detail(&store, &session, &workspace, &settings).unwrap(),
+        failing
+    );
+    assert_eq!(
+        failing.note().as_deref(),
+        Some("1 call failed and was not rerun successfully: `cargo test`")
     );
     call(
         &mut store,
@@ -65,8 +232,9 @@ fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
         .append(&session, &Message::text(Role::Assistant, "done"))
         .unwrap();
     assert_eq!(
-        assess(&store, &session, &workspace, &settings).unwrap(),
-        Outcome::Failed
+        assess_in_detail(&store, &session, &workspace, &settings).unwrap(),
+        failing,
+        "another command does not answer the failure"
     );
     call(
         &mut store,
@@ -78,10 +246,10 @@ fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
     store
         .append(&session, &Message::text(Role::Assistant, "done"))
         .unwrap();
-    assert_eq!(
-        assess(&store, &session, &workspace, &settings).unwrap(),
-        Outcome::Unverified
-    );
+    let recovered = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(recovered.outcome, Outcome::Unverified);
+    assert!(recovered.failed_calls.is_empty());
+    assert_eq!(recovered.note(), None);
     call(
         &mut store,
         &session,
@@ -269,8 +437,12 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
         .append(&session, &Message::text(Role::Assistant, "done"))
         .unwrap();
     assert_eq!(
-        assess(&store, &session, &workspace, &settings).unwrap(),
-        Outcome::Failed
+        assess_in_detail(&store, &session, &workspace, &settings).unwrap(),
+        Assessment {
+            outcome: Outcome::Unverified,
+            failed_calls: vec!["failed final check".into()],
+        },
+        "a failure after the finish keeps it from counting as verified"
     );
     call(
         &mut store,

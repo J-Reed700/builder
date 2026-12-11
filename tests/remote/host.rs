@@ -561,7 +561,7 @@ async fn denial_and_read_only_mode_never_mutate_files() {
 }
 
 #[tokio::test]
-async fn task_outcome_distinguishes_unverified_answers_and_failed_commands() {
+async fn task_outcome_is_unverified_for_a_plain_answer_and_names_a_failed_command() {
     let ordinary = Host::new(vec![answer("A plain answer")], ApprovalMode::Trust).await;
     ordinary.start(None).await;
     let state = ordinary.phase(&["complete"]).await;
@@ -578,8 +578,19 @@ async fn task_outcome_distinguishes_unverified_answers_and_failed_commands() {
     )
     .await;
     failed.start(None).await;
-    let state = failed.phase(&["failed"]).await;
-    assert_eq!(state["task_outcome"], "failed");
+    // Someone reads the web view, so a failed command is named there, not
+    // judged: a search that finds nothing exits nonzero too. A schedule,
+    // which nobody watches, still pauses on it.
+    let state = failed.phase(&["complete"]).await;
+    assert_eq!(state["task_outcome"], "unverified");
+    let notices = state["notices"].as_array().unwrap();
+    assert!(
+        notices.iter().any(|notice| notice
+            .as_str()
+            .unwrap()
+            .starts_with("1 call failed and was not rerun successfully: `echo diagnostic")),
+        "{notices:?}"
+    );
 }
 
 #[tokio::test]

@@ -152,6 +152,13 @@ effects may already have happened. An identical timed-out command is not replaye
 under a new call ID or a longer timeout. Inspect the workspace before authorizing
 another attempt. Noninteractive runs exit nonzero for unresolved failures, denied
 actions, or uncertain execution, even if the model's final answer says it is done.
+An interactive session, where you read the answer, reports the task failed only
+for a recorded research check that failed, a review that asked for more work, or
+an edit that failed and was never redone. Any other call that failed and was not
+rerun successfully, such as a command that exited nonzero, is named after the
+answer instead: an investigation that hit a dead end, such as a search that found
+nothing, has not failed. Record a command as a research check when its failure
+should fail the task.
 A plain answer without verification remains unverified, not proof of success.
 `doctor` also exits nonzero when required configured capabilities fail its probes.
 
