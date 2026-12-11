@@ -1,5 +1,7 @@
 use builder_app::agent::mcp_bridge::ExtensionRuntime;
+#[cfg(unix)]
 use builder_core::domain::execution::ExecutionRepository;
+#[cfg(unix)]
 use builder_core::domain::session::{JournalRepository, SessionRepository};
 #[cfg(unix)]
 use serde_json::json;
