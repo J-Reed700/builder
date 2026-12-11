@@ -1,4 +1,4 @@
-use builder::input::buffer::{Buffer, MAX_INPUT_BYTES};
+use builder::terminal::input::buffer::{Buffer, MAX_INPUT_BYTES};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[test]

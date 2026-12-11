@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use builder_core::config::Profile;
+use builder_config::Profile;
 use builder_provider::{Endpoint, Provider};
 use std::{
     collections::HashMap,
@@ -40,7 +40,7 @@ async fn capacity_probe_preserves_proxy_prefix_auth_and_model_and_caches_results
     };
     profile.headers.insert(
         "authorization".into(),
-        builder_core::config::Secret::Literal("Bearer test-key".into()),
+        builder_config::Secret::Literal("Bearer test-key".into()),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let provider = Endpoint::new(profile).unwrap();

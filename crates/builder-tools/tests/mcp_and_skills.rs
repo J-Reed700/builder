@@ -288,11 +288,11 @@ while True:
 
 /// `.builder/mcp.json` of `dir` as the trust gate honors it for a workspace
 /// trusted by path.
-fn trusted_mcp(dir: &Path) -> builder_core::config::Gated {
-    let trusted = [builder_core::config::TrustedWorkspace::Path(dir.to_owned())];
-    builder_core::config::Gate::read(dir, &trusted)
+fn trusted_mcp(dir: &Path) -> builder_config::Gated {
+    let trusted = [builder_config::TrustedWorkspace::Path(dir.to_owned())];
+    builder_config::Gate::read(dir, &trusted)
         .unwrap()
-        .honored(builder_core::config::trust::MCP_FILE)
+        .honored(builder_config::trust::MCP_FILE)
         .clone()
 }
 

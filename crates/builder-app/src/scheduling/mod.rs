@@ -1,0 +1,230 @@
+//! Local automation execution. The journal owns scheduling state, a process
+//! lifetime lock owns dispatch, and the ordinary agent owns tool semantics.
+use crate::{
+    agent::{Agent, ApprovalMode, Repositories, pending},
+    memory::MemoryRuntime,
+};
+use anyhow::{Context, Result, ensure};
+use builder_config::{Config, ProfileOverrides, SessionInputs, TypedFlags};
+use builder_core::domain::{
+    markers::SCHEDULED_PROMPT_HEADER,
+    schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
+    session::SessionLocks,
+};
+use builder_provider::Endpoint;
+use builder_tools::{Workspace, WorkspacePolicy};
+use std::{path::Path, time::Duration};
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// One worker deliberately serializes scheduled work across workspaces. Scale
+/// only when workspace ownership and model capacity can be enforced together.
+///
+/// `store` is the journal of the home `home` names, which the caller opened;
+/// `safe` makes a schedule's name and a run's detail safe to print: the
+/// caller's terminal sanitizer, since this layer has no terminal of its own.
+pub async fn serve<S>(
+    store: &mut S,
+    home: &Path,
+    config_home: &Path,
+    once: bool,
+    safe: fn(&str) -> String,
+) -> Result<()>
+where
+    S: Repositories + ScheduleRepository + SessionLocks,
+{
+    let owner = store.scheduler_lock()?;
+    let recovered = store.schedule_recover(&owner, now())?;
+    eprintln!(
+        "Scheduler ready · {} · {recovered} interrupted runs paused",
+        home.display()
+    );
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        if let Some((schedule, run)) = store.schedule_claim(&owner, now())? {
+            eprintln!(
+                "Running {} · {}",
+                &run.id[..8],
+                safe(&schedule.definition.name)
+            );
+            let outcome = {
+                let task = execute(store, config_home, &schedule, &run);
+                tokio::pin!(task);
+                tokio::select! {
+                    biased;
+                    signal = &mut shutdown => { signal?; None },
+                    result = tokio::time::timeout(Duration::from_secs(schedule.definition.timeout_seconds), &mut task) => {
+                        Some(match result {
+                            Ok(result) => result,
+                            Err(_) => Err(anyhow::anyhow!("Run exceeded its deadline; inspect the session before retrying")),
+                        })
+                    }
+                }
+            };
+            // Drop the agent future before recording interruption, so tools no
+            // longer own subprocesses when the journal reports the terminal state.
+            if let Some(session) = store.schedule_run(&run.id)?.session_id {
+                store.interrupt_attempts(&session)?;
+            }
+            let (status, detail) = match &outcome {
+                None => (
+                    RunStatus::Interrupted,
+                    "Runner stopped; inspect the saved session before retrying".to_owned(),
+                ),
+                Some(Err(error)) => (RunStatus::Failed, format!("{error:#}")),
+                Some(Ok((status, detail))) => (*status, detail.clone()),
+            };
+            store.schedule_finish(&run.id, status, &detail, now())?;
+            eprintln!("{} · {:?} · {}", &run.id[..8], status, safe(&detail));
+            if outcome.is_none() || once {
+                return Ok(());
+            }
+        } else if once {
+            return Ok(());
+        }
+        tokio::select! {
+            signal = &mut shutdown => { signal?; return Ok(()); },
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+}
+async fn execute<S>(
+    store: &mut S,
+    config_home: &Path,
+    schedule: &Schedule,
+    run: &Run,
+) -> Result<(RunStatus, String)>
+where
+    S: Repositories + ScheduleRepository + SessionLocks,
+{
+    let definition = &schedule.definition;
+    let config = Config::load(config_home)?;
+    // The one read of the workspace's gated files for this run: the project
+    // settings, hooks and MCP servers all come from it.
+    let gate = builder_config::Gate::read(&definition.workspace, &config.trusted_workspaces)?;
+    let (stack, resolved) = crate::bootstrap::startup::start_profile(
+        &config,
+        &gate,
+        Some(&definition.profile),
+        &ProfileOverrides::default(),
+    )?;
+    let profile = resolved.profile;
+    ensure!(
+        profile.supports_chat(),
+        "Scheduled profile must support chat"
+    );
+    let workspace = Workspace::open(
+        &definition.workspace,
+        &gate,
+        config_home,
+        WorkspacePolicy::of(stack.config()),
+    )?;
+    // What an unattended run ignored or could not load, kept in its history.
+    let notices = workspace.notices();
+    let system = crate::bootstrap::startup::system_prompt(
+        &stack,
+        workspace.root(),
+        config_home,
+        Some(
+            "This is an unattended scheduled task. Follow only the saved instruction within its permissions. Do not assume a human is watching or invent additional recurring work.",
+        ),
+    );
+    let session = store.create(
+        &definition.name,
+        &definition.profile,
+        workspace.root(),
+        &system,
+    )?;
+    store.schedule_attach_session(&run.id, &session)?;
+    let _guard = store.lock(&session)?;
+    let small = profile.resolve_small(&definition.profile, &config.profiles)?;
+    let mut agent = Agent::new(
+        Endpoint::new(profile.clone())?,
+        profile,
+        workspace,
+        session,
+        match definition.access {
+            Access::ReadOnly => ApprovalMode::ReadOnly,
+            Access::Trust => ApprovalMode::Trust,
+        },
+        None,
+    )
+    .with_memory(MemoryRuntime::from_config(&config)?);
+    agent.route_utility_to(small)?;
+    agent.submit(
+        store,
+        &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
+    )?;
+    // A scheduled run has no overrides and no flags of its own.
+    let mut router = crate::session::router_for(
+        &definition.profile,
+        &agent.profile,
+        stack.config(),
+        &ProfileOverrides::default(),
+        crate::session::targets::admission(
+            &stack,
+            &config,
+            SessionInputs::shared(&ProfileOverrides::default(), TypedFlags::default()),
+            None,
+        ),
+    );
+    let router = router.is_active().then_some(&mut router);
+    agent
+        .run_with_options(
+            store,
+            &mut |_| {},
+            &mut |_| false,
+            crate::agent::RunOptions { router },
+        )
+        .await?;
+    ensure!(
+        !pending(&store.messages(&agent.session)?),
+        "Agent stopped with unfinished work; inspect the session"
+    );
+    let outcome = crate::agent::completion::assess(
+        store,
+        &agent.session,
+        &agent.workspace,
+        &agent.profile.pipeline,
+    )?;
+    let status = match outcome {
+        crate::agent::completion::Outcome::Verified => RunStatus::Succeeded,
+        crate::agent::completion::Outcome::Unverified => RunStatus::Unverified,
+        crate::agent::completion::Outcome::Failed => RunStatus::Failed,
+        _ => RunStatus::Blocked,
+    };
+    Ok((
+        status,
+        format!(
+            "Task outcome: {outcome:?}. Session {}{}{}",
+            agent.session,
+            if matches!(status, RunStatus::Succeeded | RunStatus::Unverified) {
+                ""
+            } else {
+                ". Schedule paused; inspect the recorded evidence before resuming."
+            },
+            notices
+                .iter()
+                .map(|notice| format!(" Notice: {notice}"))
+                .collect::<String>()
+        ),
+    ))
+}
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.context("Could not listen for Ctrl-C"),
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .context("Could not listen for Ctrl-C")
+}

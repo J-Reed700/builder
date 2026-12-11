@@ -1,5 +1,6 @@
 //! Durable schedules and occurrences. Time calculation is pure; execution belongs
 //! to the application. No model or terminal dependency crosses this boundary.
+//! [`ScheduleRepository`] is the port the application keeps them through.
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -153,7 +154,7 @@ pub enum RunStatus {
     Cancelled,
 }
 impl RunStatus {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
@@ -364,6 +365,81 @@ pub fn format_cadence(cadence: &Cadence) -> String {
             timezone,
         } => format!("{expression} · {timezone}"),
     }
+}
+
+/// What [`ScheduleRepository::schedule_create_once`] did.
+#[derive(Debug)]
+pub enum RequestedSchedule {
+    Created(Schedule),
+    /// The request had been made before; this is the schedule it created.
+    Existing(Schedule),
+    /// The workspace already holds this many schedules.
+    AtLimit(usize),
+    /// All workspaces together already hold this many schedules.
+    AtTotalLimit(usize),
+}
+
+/// Schedules and their runs. A run is claimed by the one scheduler process
+/// that owns the home; times are Unix seconds supplied by the caller.
+pub trait ScheduleRepository {
+    /// Proof that the caller is the one scheduler process of this home.
+    type Owner;
+
+    /// Become the one scheduler process of this home, or fail when another
+    /// process is. The owner keeps that until it is dropped.
+    fn scheduler_lock(&self) -> Result<Self::Owner>;
+
+    /// Save a new active schedule, first due by its cadence after `now`.
+    fn schedule_create(&mut self, definition: &Definition, now: i64) -> Result<Schedule>;
+    /// Create a schedule for a client that may repeat the request, such as
+    /// one behind a gateway that never replays a write and so cannot know
+    /// whether a lost reply meant success. `request_id` is remembered durably
+    /// with the schedule it made: asking again returns that schedule and
+    /// creates nothing, even after a restart and even if the schedule has
+    /// since been paused or deleted. A workspace that already has
+    /// `max_per_workspace` schedules (deleted ones excluded) gets no more, and
+    /// neither does a store that already holds `max_total` in all.
+    fn schedule_create_once(
+        &mut self,
+        definition: &Definition,
+        now: i64,
+        request_id: &str,
+        max_per_workspace: usize,
+        max_total: usize,
+    ) -> Result<RequestedSchedule>;
+    /// Every schedule that is not deleted, soonest due first.
+    fn schedules(&self) -> Result<Vec<Schedule>>;
+    /// The schedule with the complete ID `id`, deleted or not.
+    fn schedule_get(&self, id: &str) -> Result<Schedule>;
+    /// The one schedule whose ID starts with `prefix`.
+    fn schedule_resolve(&self, prefix: &str) -> Result<Schedule>;
+    /// Pause/delete cancel queued work, but never misrepresent an active run as stopped.
+    fn schedule_pause(&mut self, id: &str, delete: bool, now: i64) -> Result<()>;
+    /// Make the schedule active again, next due by its cadence after `now`.
+    /// Refused for a deleted schedule or while one of its runs is queued or
+    /// running.
+    fn schedule_resume(&mut self, id: &str, now: i64) -> Result<()>;
+    /// Queue a manual run of the schedule and return the run's ID.
+    fn schedule_enqueue(&mut self, id: &str, now: i64) -> Result<String>;
+    /// Caller owns the daemon lock. Claim and cadence advancement are atomic.
+    fn schedule_claim(&mut self, owner: &Self::Owner, now: i64) -> Result<Option<(Schedule, Run)>>;
+    /// Record the session a claimed run executes in.
+    fn schedule_attach_session(&mut self, run: &str, session: &str) -> Result<()>;
+    /// Record how a running run ended. A run that did not succeed pauses its
+    /// schedule; a successful one skips the ticks it overran.
+    fn schedule_finish(
+        &mut self,
+        run: &str,
+        status: RunStatus,
+        detail: &str,
+        now: i64,
+    ) -> Result<()>;
+    /// Only the new exclusive runner can recover abandoned claims. No replay.
+    fn schedule_recover(&mut self, owner: &Self::Owner, now: i64) -> Result<usize>;
+    /// The run with the complete ID `id`.
+    fn schedule_run(&self, id: &str) -> Result<Run>;
+    /// The schedule's newest `limit` runs, newest first.
+    fn schedule_runs(&self, id: &str, limit: usize) -> Result<Vec<Run>>;
 }
 
 #[cfg(test)]

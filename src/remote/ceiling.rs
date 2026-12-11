@@ -12,11 +12,11 @@
 //! Under `read-only` they stay available.
 
 use super::auth::problem;
-use crate::agent::ApprovalMode;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use builder_app::agent::ApprovalMode;
 use builder_core::domain::schedule::Access;
 use std::fmt;
 

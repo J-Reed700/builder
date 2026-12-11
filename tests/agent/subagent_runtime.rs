@@ -1,12 +1,12 @@
 //! Subagents: parallel, read-only, durable child sessions whose reports are
 //! the only thing the parent's context receives.
-use builder::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
-use builder_core::{
-    config::Profile,
-    domain::protocol::{Function, Message, Role, ToolCall, Usage},
-    store::{Store, ToolOutcome},
-};
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
+use builder_config::Profile;
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall, Usage};
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Event, Provider};
+use builder_store::{Store, ToolOutcome};
 use builder_tools::{Action, Workspace};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
@@ -130,7 +130,7 @@ impl Provider for Router {
             return Err(builder_provider::OutputLimit.into());
         }
         if let (false, Some((share, of))) = (child, self.parent_usage) {
-            let raw = builder::agent::estimate_tokens(messages)
+            let raw = builder_app::agent::estimate_tokens(messages)
                 + serde_json::to_vec(tools).unwrap().len() / 2;
             emit(Event::Usage(Usage {
                 prompt_tokens: Some((raw * share / of) as u64),
@@ -574,8 +574,8 @@ async fn a_subagent_starts_from_the_parents_prompt_calibration() {
     // its estimate, and the parent's measurement carries over to the child
     // (whose conversation is shorter than the parent's), so the child's first
     // request is about half of `raw` and fits with room to spare.
-    let raw = builder::agent::estimate_tokens(&[
-        Message::text(Role::System, builder::agent::subagent::SYSTEM),
+    let raw = builder_app::agent::estimate_tokens(&[
+        Message::text(Role::System, builder_app::agent::subagent::SYSTEM),
         Message::text(Role::User, prompt),
     ]);
     let (context_tokens, compact_at_percent) = (20_000, 20);

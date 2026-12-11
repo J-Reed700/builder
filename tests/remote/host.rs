@@ -5,15 +5,18 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use builder::{
-    agent::ApprovalMode,
-    remote::{RemoteControl, RemoteOptions},
+use builder::remote::{RemoteControl, RemoteOptions};
+use builder_app::agent::ApprovalMode;
+use builder_config::{Config, Profile, SessionProfileRepository};
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::image::ImageRepository;
+use builder_core::domain::memory::MemoryRepository;
+use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::schedule::ScheduleRepository;
+use builder_core::domain::session::{
+    JournalRepository, SessionLocks, SessionRepository, TurnRepository,
 };
-use builder_core::{
-    config::{Config, Profile},
-    domain::protocol::{Message, Role},
-    store::{Store, ToolRunState},
-};
+use builder_store::{Store, ToolRunState};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -98,11 +101,10 @@ async fn a_run_on_a_profile_with_a_dangling_reference_never_reaches_the_model() 
     // config, as when someone removes it while the host is up.
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
-    config.profiles.get_mut(&name).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("gone".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&name).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("gone".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let response = host
         .post(
@@ -135,14 +137,14 @@ async fn a_remote_run_never_moves_to_a_fallback_a_session_could_not_start_on() {
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
     let mut primary = config.profiles[&name].clone();
-    primary.fallback = vec![builder_core::config::RoleTarget {
+    primary.fallback = vec![builder_config::RoleTarget {
         profile: Some("bare".into()),
         model: None,
     }];
     let mut bare = primary.clone();
     bare.fallback.clear();
     bare.model = "bare-model".into();
-    bare.routing.planner = Some(builder_core::config::RoleTarget {
+    bare.routing.planner = Some(builder_config::RoleTarget {
         profile: Some("clod".into()),
         model: None,
     });
@@ -341,7 +343,7 @@ impl Host {
             std::fs::write(workspace.path().join(".builder.toml"), project).unwrap();
             config
                 .trusted_workspaces
-                .push(builder_core::config::TrustedWorkspace::Path(
+                .push(builder_config::TrustedWorkspace::Path(
                     workspace.path().canonicalize().unwrap(),
                 ));
         }
@@ -356,11 +358,10 @@ impl Host {
             config_home: home.path().into(),
             workspace: workspace.path().into(),
             profile: None,
-            overrides: Default::default(),
+            flags: Default::default(),
             approval,
             max_rounds: Some(5),
             origin: url.clone(),
-            started_on: None,
         })
         .unwrap();
         let token = std::fs::read_to_string(control.token_path()).unwrap();
@@ -728,11 +729,10 @@ async fn pause_during_approval_rejects_late_allow_and_restart_does_not_run() {
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::Ask,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     assert_eq!(
@@ -766,7 +766,7 @@ async fn foreground_submission_cancels_remote_idle_memory_extraction() {
     }
     let mut config = Config::load(host.home.path()).unwrap();
     config.memory.enabled = true;
-    config.memory.embedding_backend = builder_core::config::EmbeddingBackend::Lexical;
+    config.memory.embedding_backend = builder_config::EmbeddingBackend::Lexical;
     config.save(host.home.path()).unwrap();
     let run = host.start(None).await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1150,11 +1150,10 @@ async fn remote_reloads_the_separate_config_directory_without_moving_chat_data()
         config_home: config_home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1504,7 +1503,7 @@ async fn host_approval_mode_is_a_hard_ceiling_that_runs_can_only_keep_or_tighten
 #[tokio::test]
 async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs() {
     let host = Host::new(vec![answer("Overridden reply")], ApprovalMode::ReadOnly).await;
-    let mut overrides = builder_core::config::ProfileOverrides::default();
+    let mut overrides = builder_config::ProfileOverrides::default();
     overrides.set_model("qwen4-overridden").unwrap();
     overrides
         .apply_assignments(&[
@@ -1518,11 +1517,13 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides,
+        flags: builder_config::TypedFlags {
+            flags: overrides,
+            ..Default::default()
+        },
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1585,6 +1586,108 @@ async fn remote_applies_dynamic_model_and_runtime_overrides_to_profiles_and_runs
 
     control.shutdown().await;
     server.abort();
+    host.control.shutdown().await;
+}
+
+/// A host that fixes its profile runs a chat saved on another one on its own,
+/// as `builder resume --profile` would: the overrides saved for the old
+/// profile stay behind, the record moves, and the host's `--model` stands
+/// against the router's first move as the terminal's does.
+#[tokio::test]
+async fn a_fixed_host_runs_a_chat_saved_on_another_profile_on_its_own() {
+    let host = Host::new(vec![answer("On the fixed profile")], ApprovalMode::ReadOnly).await;
+    let mut config = Config::load(host.home.path()).unwrap();
+    let (local, base) = config
+        .profile(None)
+        .map(|(n, p)| (n.to_owned(), p))
+        .unwrap();
+    let mut fixed = base.clone();
+    // A planner on the same server: without the chosen model the first round
+    // would go to it.
+    fixed.routing.planner = Some(builder_config::RoleTarget {
+        profile: None,
+        model: Some("planner-model".into()),
+    });
+    config.profiles.insert("fixed".into(), fixed);
+    config.save(host.home.path()).unwrap();
+
+    let mut store = Store::open(host.home.path()).unwrap();
+    let workspace = host.workspace.path().canonicalize().unwrap();
+    let id = store.create("hi", &local, &workspace, "system").unwrap();
+    let mut saved = builder_config::ProfileOverrides::default();
+    saved
+        .apply_assignments(&["temperature=0.9".into()])
+        .unwrap();
+    store
+        .save_session_profile(&id, &local, &base.endpoint_key(), &saved)
+        .unwrap();
+
+    let mut flags = builder_config::ProfileOverrides::default();
+    flags.set_model("host-model").unwrap();
+    let control = RemoteControl::new(RemoteOptions {
+        home: host.home.path().into(),
+        config_home: host.home.path().into(),
+        workspace: host.workspace.path().into(),
+        profile: Some("fixed".into()),
+        flags: builder_config::TypedFlags {
+            flags,
+            ..Default::default()
+        },
+        approval: ApprovalMode::ReadOnly,
+        max_rounds: Some(5),
+        origin: host.url.clone(),
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = control.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let get = |path: String| {
+        host.client
+            .get(format!("http://{address}/api/{path}"))
+            .header("x-builder-token", &host.token)
+            .send()
+    };
+
+    // Shown on the host's profile, without the old profile's overrides.
+    let shown: Value = get(format!("sessions/{id}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shown["profile"], "fixed");
+    assert_eq!(shown["overrides"], json!([]));
+
+    let response = host
+        .client
+        .post(format!("http://{address}/api/run"))
+        .header("x-builder-token", &host.token)
+        .header("origin", &host.url)
+        .json(&json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "session": id,
+            "operation": {"action": "message", "prompt": "Go on"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = host.requests.lock().unwrap()[0].clone();
+    assert_eq!(request["model"], "host-model");
+    assert_ne!(request.get("temperature"), Some(&json!(0.9)), "{request}");
+    control.shutdown().await;
+    server.abort();
+    assert_eq!(store.session(&id).unwrap().profile, "fixed");
     host.control.shutdown().await;
 }
 
@@ -1658,9 +1761,11 @@ fn assert_fixture(name: &str, actual: &Value) {
 // ---- memory ----
 
 mod memory_routes {
+
     use super::*;
-    use builder::memory::MemoryRuntime;
+    use builder_app::memory::MemoryRuntime;
     use builder_core::domain::memory::{Memory, MemoryKind};
+    use builder_core::domain::session::JournalRepository;
     use builder_tools::Workspace;
 
     fn scope(host: &Host) -> String {
@@ -2172,11 +2277,10 @@ async fn schedule_requests_are_validated_before_anything_is_saved() {
     // A profile whose references dangle fails check_run, as a run would.
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
-    config.profiles.get_mut(&name).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("gone".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&name).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("gone".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let (status, body) = host
         .post_schedule("schedules", schedule_request(&id(), "every 1h"))
@@ -2706,11 +2810,10 @@ async fn diagnostics_report_a_dangling_profile_reference_as_a_failed_configurati
     let host = Host::new(vec![], ApprovalMode::Ask).await;
     let mut config = Config::load(host.home.path()).unwrap();
     let name = config.default_profile.clone();
-    config.profiles.get_mut(&name).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("gone".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&name).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("gone".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let report = host.get("diagnostics").await;
     let configuration = &report["checks"][0];
@@ -2880,7 +2983,7 @@ impl Host {
         assert!(dropped.is_empty(), "{dropped:?}");
         restored
             .iter()
-            .map(|(key, action)| builder_core::config::describe_override(&key, &action))
+            .map(|(key, action)| builder_config::describe_override(&key, &action))
             .collect()
     }
 }
@@ -2895,13 +2998,13 @@ async fn remote_overrides_naming_the_endpoint_are_refused_and_the_other_server_i
     let id = host.finished_chat().await;
     // Every key the specs mark as a destination, enumerated from the catalog,
     // plus a pattern key and an unknown one.
-    let mut endpoint_keys: Vec<String> = builder_core::config::ProfileOverrides::supported_keys()
+    let mut endpoint_keys: Vec<String> = builder_config::ProfileOverrides::supported_keys()
         .iter()
         .map(|(key, _)| {
             key.replace("<Header-Name>", "X-Exfil")
                 .replace("<key>", "exfil")
         })
-        .filter(|key| !builder_core::config::ProfileOverrides::is_remotely_settable(key))
+        .filter(|key| !builder_config::ProfileOverrides::is_remotely_settable(key))
         .map(|key| {
             let value = if key == "base_url" {
                 attacker.as_str()
@@ -3157,11 +3260,11 @@ async fn switching_profile_is_stored_takes_the_profile_whole_and_is_checked() {
         );
     }
     let mut config = Config::load(host.home.path()).unwrap();
-    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_core::config::ModelRole::Embed];
+    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_config::ModelRole::Embed];
     let mut embed = config.profiles["cloud"].clone();
-    embed.roles = vec![builder_core::config::ModelRole::Embed];
+    embed.roles = vec![builder_config::ModelRole::Embed];
     config.profiles.insert("embeddings".into(), embed);
-    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_core::config::ModelRole::Chat];
+    config.profiles.get_mut("cloud").unwrap().roles = vec![builder_config::ModelRole::Chat];
     config.save(host.home.path()).unwrap();
     assert_eq!(
         host.chat(
@@ -3385,7 +3488,7 @@ async fn an_untrusted_workspaces_mcp_servers_are_not_spawned_by_a_remote_run() {
         .unwrap();
         if trusted {
             let mut config = Config::load(host.home.path()).unwrap();
-            config.trusted_workspaces = vec![builder_core::config::TrustedWorkspace::Path(
+            config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
                 host.workspace.path().canonicalize().unwrap(),
             )];
             config.save(host.home.path()).unwrap();
@@ -3435,11 +3538,10 @@ async fn undo_restoring_files_follows_the_host_ceiling() {
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3623,11 +3725,10 @@ async fn core_routes_match_the_contract_fixtures() {
     add_profile(&host, "cloud", &elsewhere);
     let mut config = Config::load(host.home.path()).unwrap();
     let local = config.default_profile.clone();
-    config.profiles.get_mut(&local).unwrap().routing.reviewer =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("cloud".into()),
-            model: None,
-        });
+    config.profiles.get_mut(&local).unwrap().routing.reviewer = Some(builder_config::RoleTarget {
+        profile: Some("cloud".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
 
     // A pending approval with a grant, then one without.
@@ -4227,7 +4328,7 @@ async fn a_plain_memory_listing_marks_stale_notes_as_a_search_does() {
         confidence: None,
         last_verified_at: None,
     };
-    let scope = builder::memory::MemoryRuntime::scope(
+    let scope = builder_app::memory::MemoryRuntime::scope(
         &builder_tools::Workspace::unenforced(host.workspace.path()).unwrap(),
     );
     store
@@ -4269,11 +4370,10 @@ async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_run_and_conf
     let mut config = Config::load(host.home.path()).unwrap();
     // A planner routed to a profile that does not exist: the session could
     // not start on it.
-    config.profiles.get_mut("broken").unwrap().routing.planner =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("clod".into()),
-            model: None,
-        });
+    config.profiles.get_mut("broken").unwrap().routing.planner = Some(builder_config::RoleTarget {
+        profile: Some("clod".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let id = host.finished_chat().await;
     let response = host
@@ -4296,11 +4396,10 @@ async fn a_profile_move_is_outside_the_ceiling_but_still_checks_the_run_and_conf
         config_home: host.home.path().into(),
         workspace: host.workspace.path().into(),
         profile: None,
-        overrides: Default::default(),
+        flags: Default::default(),
         approval: ApprovalMode::ReadOnly,
         max_rounds: Some(5),
         origin: host.url.clone(),
-        started_on: None,
     })
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4476,11 +4575,10 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     let mut config = Config::load(host.home.path()).unwrap();
     // A planner routed to a profile that does not exist: admission refuses a
     // move to it.
-    config.profiles.get_mut("broken").unwrap().routing.planner =
-        Some(builder_core::config::RoleTarget {
-            profile: Some("clod".into()),
-            model: None,
-        });
+    config.profiles.get_mut("broken").unwrap().routing.planner = Some(builder_config::RoleTarget {
+        profile: Some("clod".into()),
+        model: None,
+    });
     config.save(host.home.path()).unwrap();
     let id = host.finished_chat().await;
 

@@ -1,14 +1,13 @@
 use anyhow::{Context, Result, ensure};
-use builder::{
-    agent::doctor::{Check, CheckStatus},
+use builder::{presentation, terminal::ui};
+use builder_app::{
     agent::mcp_bridge::ExtensionStatus,
-    presentation, ui,
+    diagnostics::doctor::{Check, CheckStatus},
 };
-use builder_core::{
-    config::{Gate, Profile, Resolved, Stack, TrustedWorkspace},
-    store::Store,
-};
+use builder_config::{Gate, Profile, Resolved, Stack, TrustedWorkspace};
+use builder_core::domain::image::ImageRepository;
 use builder_provider::{Endpoint, discover_profile_models, merge_model_catalog};
+use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
 use std::path::Path;
 
@@ -56,8 +55,8 @@ pub(crate) async fn list_all(stack: &Stack, resolved: &Resolved) -> Result<()> {
 /// variable name only through the one display function. A profile with no
 /// key of its own reads its vendor's variables when its host is the vendor's
 /// own, so a profile pointed at a gateway says it has none.
-pub(crate) fn credential_source(profile: &builder_core::config::Profile) -> String {
-    use builder_core::config::{default_api_key_envs_for_profile, display_env_name};
+pub(crate) fn credential_source(profile: &builder_config::Profile) -> String {
+    use builder_config::{default_api_key_envs_for_profile, display_env_name};
     if profile.api_key.is_some() {
         return "a key stored in config.toml".into();
     }
@@ -149,12 +148,14 @@ pub(crate) async fn run(
             config_home,
             WorkspacePolicy::of(stack.config()),
         )?;
-        let report = builder::agent::doctor::static_checks(builder::agent::doctor::StaticChecks {
-            references,
-            profile_name,
-            workspace: &workspace,
-            config_home,
-        })
+        let report = builder_app::diagnostics::doctor::static_checks(
+            builder_app::diagnostics::doctor::StaticChecks {
+                references,
+                profile_name,
+                workspace: &workspace,
+                config_home,
+            },
+        )
         .await;
         for check in &report.checks {
             if let Some(line) =
@@ -227,7 +228,7 @@ pub(crate) async fn run(
         );
     }
     println!("Running active generation, JSON, and tool-call probes…");
-    let conformance = builder::agent::doctor::conformance(provider, profile.tools).await;
+    let conformance = builder_app::diagnostics::doctor::conformance(provider, profile.tools).await;
     let conformance_value = serde_json::to_value(&conformance)?;
     let conformance_identity = serde_json::to_vec(&(
         &profile.base_url,
@@ -266,7 +267,7 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::config::{Api, Profile, find_preset};
+    use builder_config::{Api, Profile, find_preset};
 
     #[test]
     fn the_doctor_says_how_many_pictures_are_kept_and_for_how_long() {

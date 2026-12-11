@@ -10,7 +10,7 @@ use crate::{
     protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, bail, ensure};
-use builder_core::config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
+use builder_config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ pub(super) fn encode(
         outbound.splice(..leading, [system]);
     }
     // Earlier-turn reasoning stays transcript-only unless the profile asks
-    // for it; see `builder_core::config::ReasoningHistory`.
+    // for it; see `builder_config::ReasoningHistory`.
     let send_reasoning = runtime.sends_reasoning();
     let mut wire = Vec::with_capacity(outbound.len());
     for message in &outbound {
@@ -1143,7 +1143,7 @@ mod tests {
 
     fn effort_body(
         model: &str,
-        effort: Option<builder_core::config::ReasoningEffort>,
+        effort: Option<builder_config::ReasoningEffort>,
         llama_cpp: bool,
         customize: impl FnOnce(&mut SessionRuntimeConfig),
     ) -> Value {
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn reasoning_effort_is_sent_only_when_the_user_set_one() {
-        use builder_core::config::ReasoningEffort::{High, Max, None as Off};
+        use builder_config::ReasoningEffort::{High, Max, None as Off};
         assert!(
             effort_body("gpt-5.1", None, false, |_| {})
                 .get("reasoning_effort")
@@ -1204,7 +1204,7 @@ mod tests {
 
     #[test]
     fn none_on_llama_cpp_flips_the_chat_template_instead() {
-        use builder_core::config::ReasoningEffort::None as Off;
+        use builder_config::ReasoningEffort::None as Off;
         let body = effort_body("qwen3", Some(Off), true, |_| {});
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert!(body.get("reasoning_effort").is_none());
@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn sampling_is_dropped_for_openai_reasoning_families_and_kept_for_every_other_model() {
-        use builder_core::config::ReasoningEffort::{High, None as Off};
+        use builder_config::ReasoningEffort::{High, None as Off};
         let loaded = |runtime: &mut SessionRuntimeConfig| {
             runtime.completion.min_p = Some(0.05);
             runtime.completion.presence_penalty = Some(0.5);
@@ -1271,7 +1271,7 @@ mod tests {
 
     #[test]
     fn a_derived_request_never_sends_reasoning_effort() {
-        use builder_core::config::ReasoningEffort::High;
+        use builder_config::ReasoningEffort::High;
         let runtime = SessionRuntimeConfig::from(&Profile {
             reasoning_effort: Some(High),
             ..Profile::default()

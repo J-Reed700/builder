@@ -2,16 +2,16 @@
 //! come first, `PreToolUse` runs before the user is asked, and `PostToolUse`
 //! runs once for every tool family and reaches the model.
 
-use builder::{
+use builder_app::{
     agent::{Agent, ApprovalMode, SYSTEM},
     memory::MemoryRuntime,
 };
-use builder_core::{
-    config::{Gate, PermissionsConfig, Profile},
-    domain::protocol::{Function, Message, Role, ToolCall},
-    store::Store,
-};
+use builder_config::{Gate, PermissionsConfig, Profile};
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Event, Provider};
+use builder_store::Store;
 use builder_tools::{HookRunner, Workspace, WorkspacePolicy};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command, sync::Mutex};
@@ -181,17 +181,17 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
             log.display()
         )));
     let source_hash = workspace.source_hash("contract.json").unwrap();
-    let mcp = builder::agent::mcp_bridge::ExtensionRuntime::load(
+    let mcp = builder_app::agent::mcp_bridge::ExtensionRuntime::load(
         Some(home.path()),
         work.path(),
         &Gate::read(
             work.path(),
-            &[builder_core::config::TrustedWorkspace::Path(
+            &[builder_config::TrustedWorkspace::Path(
                 work.path().to_owned(),
             )],
         )
         .unwrap()
-        .honored(builder_core::config::trust::MCP_FILE)
+        .honored(builder_config::trust::MCP_FILE)
         .clone(),
     )
     .unwrap();
@@ -374,7 +374,7 @@ async fn run_once(
     .run(
         &mut store,
         &mut |_| {},
-        &mut |_: &builder::agent::Approval<'_>| {
+        &mut |_: &builder_app::agent::Approval<'_>| {
             let mut text = fs::read_to_string(&asked_log).unwrap_or_default();
             text.push_str("asked\n");
             fs::write(&asked_log, text).unwrap();

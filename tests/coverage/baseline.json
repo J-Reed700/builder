@@ -1,10 +1,13 @@
 {
   "workspace": 84,
   "src": 80,
+  "crates/builder-app": 80,
+  "crates/builder-config": 94,
   "crates/builder-core": 94,
   "crates/builder-embedding": 40,
   "crates/builder-gateway": 78,
   "crates/builder-provider": 90,
   "crates/builder-remote-protocol": 100,
+  "crates/builder-store": 94,
   "crates/builder-tools": 90
 }

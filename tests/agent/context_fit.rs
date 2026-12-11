@@ -1,7 +1,9 @@
 //! The profile's context window is a ceiling: a server that reports a
 //! smaller per-request window lowers it for the session, nothing raises it.
-use builder::agent::{Agent, ApprovalMode, ContextFit};
-use builder_core::{config::Profile, domain::protocol::Message};
+use builder_app::agent::{Agent, ApprovalMode, ContextFit};
+use builder_config::Profile;
+use builder_core::domain::protocol::Message;
+use builder_core::domain::session::{JournalRepository, SessionRepository};
 use builder_provider::{Event, Provider};
 use builder_tools::Workspace;
 use serde_json::Value;
@@ -118,8 +120,8 @@ fn transition(
     to_model: &str,
     same_endpoint: bool,
     target: Profile,
-) -> builder::agent::RouteTransition {
-    use builder::agent::{MacroPhase, RouteTransition, TransitionReason};
+) -> builder_app::agent::RouteTransition {
+    use builder_app::agent::{MacroPhase, RouteTransition, TransitionReason};
     RouteTransition {
         from_phase: MacroPhase::Plan,
         to_phase: MacroPhase::Implement,
@@ -310,8 +312,8 @@ fn windowed(
     capacity: usize,
     profile: Profile,
     home: &std::path::Path,
-) -> (Agent<Window>, builder_core::store::Store) {
-    let mut store = builder_core::store::Store::open(home).unwrap();
+) -> (Agent<Window>, builder_store::Store) {
+    let mut store = builder_store::Store::open(home).unwrap();
     let session = store.create("window", "local", home, "system").unwrap();
     let agent = Agent::new(
         Window::new(capacity),
@@ -376,7 +378,7 @@ async fn compaction_sizes_its_requests_to_the_servers_window_not_the_configured_
     let requests = agent.provider.requests.lock().unwrap();
     assert!(requests.len() > 1, "the history needs several fragments");
     for (messages, budget) in requests.iter() {
-        let size = builder::agent::estimate_tokens(messages) + budget;
+        let size = builder_app::agent::estimate_tokens(messages) + budget;
         assert!(
             size <= SERVER,
             "request of {size} tokens in a {SERVER} window"

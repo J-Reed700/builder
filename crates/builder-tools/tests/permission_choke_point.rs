@@ -3,11 +3,8 @@
 //! candidate_test, a worktree child, `shell_bg`) cannot run a command they
 //! refuse. Each test runs `touch <marker>`: harmless, and its effect is visible.
 
-use builder_core::{
-    config::{Gate, PermissionsConfig},
-    domain::memory::digest,
-    domain::research::Patch,
-};
+use builder_config::{Gate, PermissionsConfig};
+use builder_core::domain::{memory::digest, research::Patch};
 use builder_tools::{
     Action, Workspace, WorkspacePolicy, code::research, security::permission_rules::UserApproval,
 };

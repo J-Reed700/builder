@@ -1,9 +1,11 @@
 use axum::{Json, Router, routing::post};
-use builder_core::{
-    config::Config,
-    domain::schedule::{Access, Cadence, Definition, RunStatus, ScheduleState},
-    store::Store,
+use builder_config::Config;
+use builder_core::domain::execution::ExecutionRepository;
+use builder_core::domain::schedule::{
+    Access, Cadence, Definition, RunStatus, ScheduleRepository, ScheduleState,
 };
+use builder_core::domain::session::JournalRepository;
+use builder_store::Store;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -49,7 +51,16 @@ fn cli(home: &Path, args: &[&str]) -> std::process::Output {
 async fn serve_once(home: &Path) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match builder::scheduler::serve(home, home, true).await {
+        let mut store = Store::open(home)?;
+        match builder_app::scheduling::serve(
+            &mut store,
+            home,
+            home,
+            true,
+            builder::terminal::ui::safe,
+        )
+        .await
+        {
             Ok(()) => return Ok(()),
             Err(error)
                 if format!("{error:#}")
@@ -73,29 +84,6 @@ async fn assert_scheduler_idle(store: &Store) {
     assert!(!store.scheduler_running().unwrap());
 }
 
-#[test]
-fn shell_and_slash_commands_share_validation_and_preserve_prompt() {
-    use builder::scheduler::commands::{ScheduleCommand, parse_slash};
-    let parsed =
-        parse_slash("/schedule every 90m Don't edit files; say \"hello\" --allow-writes").unwrap();
-    let Some(ScheduleCommand::Add(add)) = parsed.command else {
-        panic!("expected add")
-    };
-    assert_eq!(add.every.as_deref(), Some("90m"));
-    assert_eq!(add.prompt, "Don't edit files; say \"hello\" --allow-writes");
-    assert!(!add.allow_writes);
-    assert!(parse_slash("/schedule add --every 1h --in 2h 'test'").is_err());
-    assert!(parse_slash("/schedule add 'test'").is_err());
-    assert!(
-        parse_slash(
-            "/schedule add --cron '0 9 * * MON-FRI' --timezone America/Chicago 'Review changes'"
-        )
-        .is_ok()
-    );
-    assert!(parse_slash("/schedule").unwrap().command.is_none());
-    assert!(parse_slash("/scheduleevil").is_err());
-    assert!(parse_slash("/schedule every   5m   Inspect files").is_ok());
-}
 #[test]
 fn cli_creates_inspects_pauses_and_retains_history_without_model_connection() {
     let home = tempfile::tempdir().unwrap();
@@ -190,11 +178,11 @@ async fn runner_uses_saved_profile_workspace_instruction_and_fresh_sessions() {
     .unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let schedule = store
-        .schedule_create(&definition(home.path()), builder::scheduler::now())
+        .schedule_create(&definition(home.path()), builder_app::scheduling::now())
         .unwrap();
     for _ in 0..2 {
         store
-            .schedule_enqueue(&schedule.id, builder::scheduler::now())
+            .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
             .unwrap();
         serve_once(home.path()).await.unwrap();
     }
@@ -219,10 +207,10 @@ async fn the_saved_instruction_is_marked_so_it_never_becomes_a_correction() {
     definition.prompt = "Always run cargo fmt before finishing the task".into();
     let mut store = Store::open(home.path()).unwrap();
     let schedule = store
-        .schedule_create(&definition, builder::scheduler::now())
+        .schedule_create(&definition, builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     serve_once(home.path()).await.unwrap();
     let runs = store.schedule_runs(&schedule.id, 10).unwrap();
@@ -253,10 +241,10 @@ async fn unattended_readonly_never_executes_mutation_and_pauses_blocked_job() {
     let (home, _, server) = fixture(vec![reply]).await;
     let mut store = Store::open(home.path()).unwrap();
     let schedule = store
-        .schedule_create(&definition(home.path()), builder::scheduler::now())
+        .schedule_create(&definition(home.path()), builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     serve_once(home.path()).await.unwrap();
     assert!(!home.path().join("should-not-exist.txt").exists());
@@ -280,10 +268,10 @@ async fn nonzero_shell_exit_cannot_be_reported_as_schedule_success() {
     let mut definition = definition(home.path());
     definition.access = Access::Trust;
     let schedule = store
-        .schedule_create(&definition, builder::scheduler::now())
+        .schedule_create(&definition, builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     serve_once(home.path()).await.unwrap();
     let runs = store.schedule_runs(&schedule.id, 10).unwrap();
@@ -292,7 +280,7 @@ async fn nonzero_shell_exit_cannot_be_reported_as_schedule_success() {
         store
             .tool_outcomes(runs[0].session_id.as_deref().unwrap())
             .unwrap()["check"],
-        builder_core::store::ToolOutcome::Failed
+        builder_store::ToolOutcome::Failed
     );
     assert!(matches!(
         store.schedule_get(&schedule.id).unwrap().state,
@@ -323,26 +311,8 @@ async fn configuration_failure_is_durable_and_does_not_poison_other_jobs() {
     server.abort();
 }
 #[test]
-fn service_templates_escape_arguments_without_executing_or_installing() {
-    use builder::scheduler::service::{ServiceFormat, render};
+fn daemon_prints_a_service_definition_without_installing_it() {
     let home = tempfile::tempdir().unwrap();
-    let systemd = render(
-        ServiceFormat::Systemd,
-        Path::new("/opt/My App/$builder%/builder"),
-        Some(home.path()),
-        home.path(),
-    )
-    .unwrap();
-    assert!(systemd.contains("\"/opt/My App/$$builder%%/builder\""));
-    let launchd = render(
-        ServiceFormat::Launchd,
-        Path::new("/opt/a&b/builder"),
-        None,
-        home.path(),
-    )
-    .unwrap();
-    assert!(launchd.contains("/opt/a&amp;b/builder"));
-    assert!(!launchd.contains("--home"));
     let output = cli(home.path(), &["daemon", "--service", "launchd"]);
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout).unwrap().contains("<plist"));
@@ -370,10 +340,10 @@ async fn deadline_cancels_generation_and_pauses_without_replaying() {
     let mut def = definition(home.path());
     def.timeout_seconds = 1;
     let schedule = store
-        .schedule_create(&def, builder::scheduler::now())
+        .schedule_create(&def, builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), serve_once(home.path()))
         .await
@@ -409,10 +379,10 @@ async fn sigterm_stops_an_active_daemon_and_records_interruption() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut store = Store::open(home.path()).unwrap();
     let schedule = store
-        .schedule_create(&definition(home.path()), builder::scheduler::now())
+        .schedule_create(&definition(home.path()), builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"))
         .arg("--home")
@@ -472,7 +442,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
             let mut config = Config::load(home.path()).unwrap();
             config
                 .trusted_workspaces
-                .push(builder_core::config::TrustedWorkspace::Path(
+                .push(builder_config::TrustedWorkspace::Path(
                     home.path().canonicalize().unwrap(),
                 ));
             config.save(home.path()).unwrap();
@@ -481,10 +451,10 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
         let mut definition = definition(home.path());
         definition.access = Access::Trust;
         let schedule = store
-            .schedule_create(&definition, builder::scheduler::now())
+            .schedule_create(&definition, builder_app::scheduling::now())
             .unwrap();
         store
-            .schedule_enqueue(&schedule.id, builder::scheduler::now())
+            .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
             .unwrap();
         serve_once(home.path()).await.unwrap();
         server.abort();
@@ -512,10 +482,10 @@ async fn a_scheduled_run_records_what_it_ignored_in_an_untrusted_workspace() {
     .unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let schedule = store
-        .schedule_create(&definition(home.path()), builder::scheduler::now())
+        .schedule_create(&definition(home.path()), builder_app::scheduling::now())
         .unwrap();
     store
-        .schedule_enqueue(&schedule.id, builder::scheduler::now())
+        .schedule_enqueue(&schedule.id, builder_app::scheduling::now())
         .unwrap();
     serve_once(home.path()).await.unwrap();
     server.abort();

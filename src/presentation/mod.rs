@@ -2,9 +2,10 @@
 //! CLI, and remote adapters, and the one table of slash commands they list. No
 //! terminal ANSI codes, HTTP calls, or runtime state belong here.
 pub mod command_table;
-use crate::agent::SubagentActivity;
-use builder_core::{domain::protocol::Message, store::Session};
+use builder_app::agent::SubagentActivity;
+use builder_core::domain::protocol::Message;
 use builder_provider::{GateStatus, ModelEntry};
+use builder_store::Session;
 
 /// What a subagent is doing, as a lowercase phrase.
 pub fn subagent_activity(activity: &SubagentActivity) -> String {

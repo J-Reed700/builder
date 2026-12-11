@@ -399,7 +399,7 @@ impl LspPool {
         &self,
         workspace: &Workspace,
         request: &builder_core::domain::research::Request,
-        settings: &builder_core::config::PipelineSettings,
+        settings: &builder_config::PipelineSettings,
     ) -> Result<Value> {
         settings.validate()?;
         let builder_core::domain::research::Request::Semantic {
@@ -750,7 +750,7 @@ pub async fn query(
     query_with_settings(
         workspace,
         &request,
-        &builder_core::config::PipelineSettings::default(),
+        &builder_config::PipelineSettings::default(),
     )
     .await
 }
@@ -758,7 +758,7 @@ pub async fn query(
 pub async fn query_with_settings(
     workspace: &Workspace,
     request: &builder_core::domain::research::Request,
-    settings: &builder_core::config::PipelineSettings,
+    settings: &builder_config::PipelineSettings,
 ) -> Result<Value> {
     global_pool()
         .query_with_settings(workspace, request, settings)
@@ -966,7 +966,7 @@ while True:
 
         let workspace = Workspace::unenforced(dir.path()).unwrap();
         let pool = LspPool::new(Duration::from_secs(60), 4);
-        let settings = builder_core::config::PipelineSettings::default();
+        let settings = builder_config::PipelineSettings::default();
         let req = definition_request(&mock);
 
         // Call 1: spawns server, sends initialize + didOpen + definition.
@@ -1032,7 +1032,7 @@ while True:
         let mock = write_mock_lsp();
         let workspace = Workspace::unenforced(dir.path()).unwrap();
         let pool = LspPool::new(Duration::from_millis(100), 4);
-        let settings = builder_core::config::PipelineSettings::default();
+        let settings = builder_config::PipelineSettings::default();
         let req = definition_request(&mock);
 
         pool.query_with_settings(&workspace, &req, &settings)
@@ -1099,7 +1099,7 @@ while True:
         let mock = write_mock_lsp();
         let workspace = Workspace::unenforced(dir.path()).unwrap();
         let pool = LspPool::new(Duration::from_millis(50), 4);
-        let settings = builder_core::config::PipelineSettings::default();
+        let settings = builder_config::PipelineSettings::default();
 
         pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
             .await

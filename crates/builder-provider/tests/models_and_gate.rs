@@ -1,4 +1,4 @@
-use builder_core::config::{Api, Profile, Secret};
+use builder_config::{Api, Profile, Secret};
 use builder_provider::{Endpoint, Provider};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -628,7 +628,7 @@ async fn a_swap_goes_through_the_profiles_proxy_like_any_other_request() {
         base_url: "http://gate.invalid/v1".into(),
         idle_timeout_secs: 1,
         request_timeout_secs: 5,
-        transport: builder_core::config::TransportOptions {
+        transport: builder_config::TransportOptions {
             proxy_url: Some(format!("http://{proxy}")),
             ca_cert_path: None,
         },

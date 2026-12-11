@@ -1,11 +1,6 @@
-//! Builder application services and adapters. See ARCHITECTURE.md for dependency rules.
-pub mod agent;
-pub mod code_index;
-pub mod input;
-pub mod memory;
+//! Builder's frontends: the terminal, the remote host and the presentation they
+//! share. The application they drive is `builder_app`; see ARCHITECTURE.md for
+//! the dependency rules.
 pub mod presentation;
 pub mod remote;
-pub mod research;
-pub mod retrieval;
-pub mod scheduler;
-pub mod ui;
+pub mod terminal;

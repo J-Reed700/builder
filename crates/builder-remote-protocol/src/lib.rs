@@ -342,6 +342,26 @@ mod tests {
         );
     }
 
+    /// `js/core/` holds the leaves the areas share, so a leaf imports only
+    /// other leaves (ARCHITECTURE.md).
+    #[test]
+    fn a_core_leaf_imports_only_other_leaves() {
+        for (path, _, body) in WEB_CLIENT
+            .iter()
+            .filter(|(path, ..)| path.starts_with("/js/core/"))
+        {
+            let outside: Vec<String> = imports(path, body)
+                .into_iter()
+                .filter(|imported| !imported.starts_with("/js/core/"))
+                .collect();
+            assert_eq!(
+                outside,
+                Vec::<String>::new(),
+                "{path} imports outside js/core/"
+            );
+        }
+    }
+
     #[test]
     fn the_web_client_imports_form_no_cycle() {
         let graph = WEB_CLIENT
@@ -349,11 +369,7 @@ mod tests {
             .filter(|(path, ..)| path.ends_with(".js"))
             .map(|(path, _, body)| ((*path).to_owned(), imports(path, body)))
             .collect();
-        if let Some(found) = cycle(&graph) {
-            panic!(
-                "the web client's modules import each other in a cycle: {}",
-                found.join(" -> ")
-            );
-        }
+        // On failure the assertion shows the modules along the cycle.
+        assert_eq!(cycle(&graph), None);
     }
 }

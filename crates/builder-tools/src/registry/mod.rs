@@ -7,7 +7,7 @@ pub(crate) mod memory;
 use crate::{
     MAX_EDITS, MAX_PATCH_EDITS, SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
 };
-use builder_core::config::PipelineSettings;
+use builder_config::PipelineSettings;
 use serde_json::{Value, json};
 
 pub fn definitions() -> Vec<Value> {

@@ -4,12 +4,13 @@
 //! write them under the session lock.
 
 use super::{RemoteOptions, error::ApiError};
-use crate::agent::{MacroPhaseRouter, RoleTable};
 use anyhow::Result;
-use builder_core::{
-    config::{Config, Gate, Profile, ProfileOverrides, SessionInputs, Stack, describe_override},
-    store::{Session, Store},
+use builder_app::agent::RoleTable;
+use builder_config::{
+    Config, Gate, Profile, ProfileOverrides, Resolved, SessionInputs, Stack, describe_override,
 };
+use builder_core::domain::session::{ChatListRepository, JournalRepository};
+use builder_store::{Session, Store};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -31,7 +32,7 @@ impl ChatProfile {
 
     /// The stack for a chat in `workspace` on the configured profile `name`.
     pub(super) fn open(config: &Config, gate: &Gate, name: Option<&str>) -> Result<Stack> {
-        Ok(crate::agent::startup::open_stack(config, gate, name)?.0)
+        Ok(builder_app::bootstrap::startup::open_stack(config, gate, name)?.0)
     }
 
     /// The profile `name` names, or the default when it names none. A chat
@@ -46,13 +47,16 @@ impl ChatProfile {
         name: Option<&str>,
     ) -> Result<Self> {
         let stack = Self::open(config, gate, name)?;
-        // Entries the profile can no longer take are dropped on restore, as
-        // they are in the terminal.
+        // Entries the profile can no longer take are dropped on restore, and
+        // so are endpoint-bound ones saved for another server, as they are
+        // when the terminal resumes.
         let overrides = match saved {
-            Some((store, session)) => store.session_overrides(session, stack.base())?.0,
+            Some((store, session)) => {
+                builder_app::bootstrap::startup::saved_overrides(store, session, &stack)?.0
+            }
             None => ProfileOverrides::default(),
         };
-        let effective = Self::effective(options, &stack, &overrides)?;
+        let effective = Self::resolved(options, &stack, &overrides)?.profile;
         Ok(Self {
             stack,
             overrides,
@@ -60,13 +64,16 @@ impl ChatProfile {
         })
     }
 
-    pub(super) fn effective(
+    /// The chat on `stack` with its stored `overrides`, the project's values
+    /// and the host's flags for that profile: the profile it runs, and the
+    /// overrides that make it, which the router reads a chosen model from.
+    pub(super) fn resolved(
         options: &RemoteOptions,
         stack: &Stack,
         overrides: &ProfileOverrides,
-    ) -> Result<Profile> {
+    ) -> Result<Resolved> {
         let flags = options.flags_for(stack.config(), stack.name())?;
-        Ok(stack.resolve(overrides.clone(), &flags)?.profile)
+        stack.resolve(overrides.clone(), &flags)
     }
 }
 
@@ -243,8 +250,9 @@ pub(super) fn edit_overrides(
         next.set_model(model)
             .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     }
-    let running = ChatProfile::effective(options, stack, &next)
-        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+    let running = ChatProfile::resolved(options, stack, &next)
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
+        .profile;
     config
         .check_run(profile, &running)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
@@ -254,8 +262,9 @@ pub(super) fn edit_overrides(
 }
 
 /// The roles of a chat as its router would use them: the router's own table,
-/// whose refusals are [`Stack::admission`]'s, the check every move the router
-/// proposes passes. Nothing here restates those rules.
+/// whose refusals are the admission every move the router proposes passes
+/// ([`builder_app::session::targets::admission`]). Nothing here restates those
+/// rules.
 pub(super) fn role_table(
     options: &RemoteOptions,
     user: &Config,
@@ -263,12 +272,19 @@ pub(super) fn role_table(
     overrides: &ProfileOverrides,
 ) -> Result<RoleTable, ApiError> {
     let name = stack.name();
-    let running = ChatProfile::effective(options, stack, overrides)
+    let running = ChatProfile::resolved(options, stack, overrides)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-    let inputs = SessionInputs::fixed(overrides, &options.flags_for(user, name)?);
-    let router = MacroPhaseRouter::new(name.to_owned(), running, user.profiles.clone())
-        .with_admission(options.admission(stack, user, inputs));
-    Ok(router.role_table())
+    let inputs = SessionInputs::shared(overrides, options.typed_flags(user));
+    let admission =
+        builder_app::session::targets::admission(stack, user, inputs, options.profile.as_deref());
+    Ok(builder_app::session::router_for(
+        name,
+        &running.profile,
+        user,
+        &running.overrides,
+        admission,
+    )
+    .role_table())
 }
 
 /// A role target this edit sets must be one the router would adopt. One it
@@ -374,7 +390,8 @@ pub(super) fn overrides_json(overrides: &ProfileOverrides) -> Vec<Value> {
         .collect()
 }
 
-/// The chat's state from the store, as `GET /api/sessions/{id}` returns it.
+/// The chat's state from the store, as `GET /api/sessions/{id}` returns it,
+/// on the profile it runs on at this host ([`RemoteOptions::chat_profile`]).
 /// A profile that no longer resolves is reported in `profile_error` and not
 /// shown as a valid blank.
 pub(super) fn view(
@@ -385,10 +402,11 @@ pub(super) fn view(
 ) -> Result<Value> {
     let archived = store.chat_archived(&session.id)?;
     let tip = store.chat_tip(&session.id)?;
+    let profile = options.chat_profile(session);
     let mut value = json!({
         "id": session.id,
         "title": session.title,
-        "profile": session.profile,
+        "profile": profile,
         "model": null,
         "overrides": [],
         "archived": archived,
@@ -400,7 +418,7 @@ pub(super) fn view(
             config,
             Some((store, &session.id)),
             &gate,
-            Some(&session.profile),
+            Some(profile),
         )
     }) {
         Ok(chat) => {

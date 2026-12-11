@@ -1,14 +1,13 @@
 //! Failover: after a profile's own retries run out on a transient failure, a
 //! run continues on the next of the profile's configured `fallback` targets.
-use builder::agent::{
+use builder_app::agent::{
     Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, TransitionReason,
 };
-use builder_core::{
-    config::{Profile, RoleTarget, SessionRuntimeConfig},
-    domain::protocol::{Message, Role},
-    store::Store,
-};
+use builder_config::{Profile, RoleTarget, SessionRuntimeConfig};
+use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::session::SessionRepository;
 use builder_provider::{Event, Provider, TransientFailure};
+use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::Value;
 use std::{
@@ -278,7 +277,7 @@ async fn a_chain_the_session_would_refuse_says_why_next_to_the_original_failure(
         vec![Step::Transient, Step::Reply("done")],
     );
     f.router
-        .set_admission(builder_core::config::Admission::new(|name, _, _| {
+        .set_admission(builder_config::Admission::new(|name, _, _| {
             anyhow::bail!("'{name}' routes to a profile that does not exist")
         }));
     let (result, _) = f.run().await;

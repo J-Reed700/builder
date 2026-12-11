@@ -1,7 +1,7 @@
 //! Images a user sends to the model: the reference a message carries, format
 //! detection from the bytes, the size caps and the token estimate. The bytes
 //! themselves live in the session store as content-addressed blobs.
-use crate::config::Api;
+use super::protocol::Api;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, io::Cursor, io::Read, path::Path, sync::Arc};
@@ -483,8 +483,60 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// The stored bytes of pictures, kept once each by content hash. The bytes
+/// are stored with the message that first carries them; the journal holds
+/// only the reference.
+pub trait ImageRepository {
+    /// The bytes behind a reference, checked against its length and SHA-256.
+    /// `None` when the blob is missing (expired, or never stored) or does not
+    /// match: the caller sends the image's text marker instead, so one lost
+    /// blob never fails a request. A blob that is sent and was last used over
+    /// a day ago is marked used now.
+    fn image_data(&self, image: &ImageRef) -> anyhow::Result<Option<Vec<u8>>>;
+    /// How many distinct images the store holds.
+    fn image_count(&self) -> anyhow::Result<usize>;
+    /// The number of stored images and the bytes they take.
+    fn image_usage(&self) -> anyhow::Result<(usize, u64)>;
+    /// Delete the images not used for `days` days and return how many went;
+    /// 0 days keeps everything. Time since last use is the only rule: no
+    /// message is read. When anything went, the freed space is given back so
+    /// the bytes leave the store's files. Called once per process start by the
+    /// code that knows the user's setting.
+    fn expire_images(&mut self, days: u32) -> anyhow::Result<usize>;
+    /// Delete the images last used before the Unix time `cutoff`, then give
+    /// their space back as [`Self::expire_images`] does.
+    fn expire_images_unused_since(&mut self, cutoff: i64) -> anyhow::Result<usize>;
+}
+
+/// Pictures for tests, here and in the store's: behind `test-support` so a
+/// test elsewhere can draw the same screenshot-like image.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
+    use std::io::Cursor;
+
+    /// Blocks, thin lines and a dithered gradient, like a screenshot of an
+    /// app: sharp edges and a little noise, so shrinking it really saves bytes.
+    pub fn screenshot(width: u32, height: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, y| {
+            let block = ((x / 40) + (y / 30)) % 5;
+            let line = y % 16 == 0 && x % 200 < 150;
+            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).rotate_left(7) % 4;
+            let v = if line { 20 } else { 120 + block as u8 * 10 };
+            let slope = ((x + y) / 24 % 64) as u8;
+            image::Rgb([v + slope, v / 2 + noise as u8 * 2, 200 - slope])
+        })
+    }
+
+    pub fn encode(picture: &image::RgbImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        picture.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::fixtures::{encode, screenshot};
     use super::*;
 
     /// A 1x1... header-only PNG of the given size (the pixel data is absent).
@@ -751,25 +803,6 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("limited")
         );
-    }
-
-    /// Blocks, thin lines and a dithered gradient, like a screenshot of an
-    /// app: sharp edges and a little noise, so shrinking it really saves bytes.
-    pub(crate) fn screenshot(width: u32, height: u32) -> image::RgbImage {
-        image::RgbImage::from_fn(width, height, |x, y| {
-            let block = ((x / 40) + (y / 30)) % 5;
-            let line = y % 16 == 0 && x % 200 < 150;
-            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).rotate_left(7) % 4;
-            let v = if line { 20 } else { 120 + block as u8 * 10 };
-            let slope = ((x + y) / 24 % 64) as u8;
-            image::Rgb([v + slope, v / 2 + noise as u8 * 2, 200 - slope])
-        })
-    }
-
-    pub(crate) fn encode(picture: &image::RgbImage, format: image::ImageFormat) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        picture.write_to(&mut out, format).unwrap();
-        out.into_inner()
     }
 
     fn size_of(data: &[u8]) -> (u32, u32) {
