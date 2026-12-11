@@ -112,8 +112,9 @@ pub fn assess_in_detail(
         });
     }
     // Full history survives automatic compaction; old turns cannot poison a
-    // new instruction. A call run again with the same arguments, or a file
-    // edited again, replaces what its earlier attempt said.
+    // new instruction. A call run again with the same arguments, apart from
+    // options that only shape how it runs or what it shows, or a file edited
+    // again, replaces what its earlier attempt said.
     let history = store.history_messages(session)?;
     let outcomes = store.tool_outcomes(session)?;
     let start = history
@@ -182,10 +183,10 @@ pub fn assess_in_detail(
                     let mut arguments =
                         serde_json::from_str::<serde_json::Value>(&call.function.arguments)
                             .unwrap_or(serde_json::Value::Null);
-                    if call.function.name == "shell"
-                        && let Some(object) = arguments.as_object_mut()
-                    {
-                        object.remove("timeout_secs");
+                    if let Some(object) = arguments.as_object_mut() {
+                        for option in shaping_options(&call.function.name) {
+                            object.remove(*option);
+                        }
                     }
                     arguments.sort_all_objects();
                     // A review report sent back is settled by the next one,
@@ -249,6 +250,20 @@ pub fn assess_in_detail(
 
 /// A failed call as the user would recognize it: a command by its first line,
 /// a file tool by its path, a research step by its operation.
+/// Arguments that shape how a call runs or what it shows, not what it is
+/// for. A call rerun with only these changed is the same call run again: a
+/// search refused for its `context_lines` and rerun with fewer, or a read
+/// whose line range ran past the end and was read again whole.
+fn shaping_options(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "shell" => &["timeout_secs"],
+        "search" => &["context_lines", "regex", "case_insensitive"],
+        "read_file" => &["start_line", "end_line"],
+        "code_search" => &["limit"],
+        _ => &[],
+    }
+}
+
 fn label(name: &str, action: Option<&builder_tools::Action>) -> String {
     const LIMIT: usize = 80;
     let detail = match action {
