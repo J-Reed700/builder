@@ -188,16 +188,27 @@ where
         !pending(&store.messages(&agent.session)?),
         "Agent stopped with unfinished work; inspect the session"
     );
-    let outcome = crate::agent::completion::assess(
+    let assessment = crate::agent::completion::assess_in_detail(
         store,
         &agent.session,
         &agent.workspace,
         &agent.profile.pipeline,
     )?;
+    let outcome = assessment.outcome;
+    let notices = notices
+        .iter()
+        .cloned()
+        .chain(assessment.note())
+        .collect::<Vec<_>>();
     let status = match outcome {
         crate::agent::completion::Outcome::Verified => RunStatus::Succeeded,
-        crate::agent::completion::Outcome::Unverified => RunStatus::Unverified,
-        crate::agent::completion::Outcome::Failed => RunStatus::Failed,
+        // Nobody reads an unattended run's note: a failed call it did not
+        // rerun stops the schedule for inspection.
+        crate::agent::completion::Outcome::Unverified if !assessment.requires_attention(false) => {
+            RunStatus::Unverified
+        }
+        crate::agent::completion::Outcome::Unverified
+        | crate::agent::completion::Outcome::Failed => RunStatus::Failed,
         _ => RunStatus::Blocked,
     };
     Ok((
