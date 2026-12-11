@@ -3823,7 +3823,13 @@ async fn the_command_list_is_the_remote_subset_of_the_table_and_matches_its_fixt
     for command in value["commands"].as_array().unwrap() {
         let mut keys: Vec<_> = command.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["name", "summary", "usage"]);
+        assert_eq!(keys, ["name", "options", "summary", "usage"]);
+        // Each option documents a term and what it does.
+        for option in command["options"].as_array().unwrap() {
+            let mut keys: Vec<_> = option.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["description", "term"]);
+        }
     }
     // The route sits behind the same token check as every other route.
     let anonymous = host

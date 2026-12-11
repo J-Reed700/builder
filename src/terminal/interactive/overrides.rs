@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(plain.first(), Some(&"model"));
         assert_eq!(plain.last(), Some(&"api_key_env"));
         assert_eq!(routing.first(), Some(&"routing.planner"));
-        assert_eq!(routing.last(), Some(&"routing.escalate_on_stall"));
+        assert_eq!(routing.last(), Some(&"routing.max_review_cycles"));
         assert!(plain.iter().all(|key| !key.contains('.')));
         assert_eq!(sampling.first(), Some(&"completion.temperature"));
         assert_eq!(sampling.last(), Some(&"completion.stop"));
@@ -1079,5 +1079,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notice, None);
+    }
+
+    /// The `/effort` help row must stay in step with `parse_effort`: every
+    /// level the parser accepts is documented in the row, and the row's other
+    /// documented forms (`unset`, the no-argument show) parse the same way.
+    #[test]
+    fn the_help_row_documents_every_effort_level_the_parser_accepts() {
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == "/effort")
+            .expect("the /effort row is in the command table");
+        let level = row
+            .options
+            .iter()
+            .find(|option| option.term == "level")
+            .expect("the level option is documented");
+        for effort in ReasoningEffort::ALL {
+            assert!(
+                level.description.contains(effort.as_str()),
+                "`/effort` help omits level {}",
+                effort.as_str()
+            );
+            assert!(matches!(
+                parse_effort(effort.as_str()),
+                Ok(EffortRequest::Set(_))
+            ));
+        }
+        // The row's other documented forms parse as documented.
+        assert!(matches!(parse_effort(""), Ok(EffortRequest::Show)));
+        assert!(matches!(parse_effort("unset"), Ok(EffortRequest::Unset)));
+        // The `auto` synonym the parser accepts for `unset` is documented.
+        assert!(
+            row.options
+                .iter()
+                .any(|option| option.term == "unset" && option.description.contains("auto"))
+        );
+        // A level the parser refuses is not documented.
+        assert!(parse_effort("extreme").is_err());
+    }
+
+    /// The `/set` help row must stay in step with `handle_set_command`: every
+    /// form the row documents runs through the real handler, and the forms it
+    /// refuses name exactly what the row documents.
+    #[tokio::test]
+    async fn the_help_row_for_set_runs_through_the_real_handler() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("s", "local", home.path(), "system").unwrap();
+        let mut state = crate::interactive::session_for_tests(
+            home.path(),
+            Config::default(),
+            "local",
+            ProfileOverrides::default(),
+        );
+        let base = state.stack.base().clone();
+        let mut agent = Agent::new(
+            Endpoint::new(base.clone()).unwrap(),
+            base,
+            builder_tools::Workspace::unenforced(home.path()).unwrap(),
+            session,
+            builder_app::agent::ApprovalMode::ReadOnly,
+            None,
+        );
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == "/set")
+            .expect("the /set row is in the command table");
+        // The row documents each form by its leading word; `reset` and `unset`
+        // carry their arguments in the term (`reset [KEY ...]`).
+        let documents = |word: &str| {
+            row.options
+                .iter()
+                .any(|option| option.term == word || option.term.starts_with(word))
+        };
+        for word in ["key=value", "save", "reset", "unset"] {
+            assert!(documents(word), "`/set` help omits {word:?}");
+        }
+        // The assignment the row documents lands as an override.
+        handle_set_command("temperature=0.2", &mut agent, &mut store, &mut state)
+            .await
+            .expect("`/set temperature=0.2` should run");
+        assert!(state.overrides().get("temperature").is_some());
+        // The refused forms name exactly what the row documents.
+        for (bad_args, expected) in [
+            ("save extra", "Usage: /set save"),
+            ("unset", "Usage: /set unset <KEY> [KEY2 ...]"),
+        ] {
+            let error = handle_set_command(bad_args, &mut agent, &mut store, &mut state)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "`/set {bad_args}`: {error}"
+            );
+        }
+        // `save` persists the override and clears it; a following bare `reset`
+        // then finds nothing active and says so rather than failing.
+        handle_set_command("save", &mut agent, &mut store, &mut state)
+            .await
+            .expect("`/set save` should run");
+        assert!(state.overrides().get("temperature").is_none());
+        handle_set_command("reset", &mut agent, &mut store, &mut state)
+            .await
+            .expect("`/set reset` with nothing active should run");
     }
 }

@@ -39,9 +39,18 @@ function buildPaletteEntries(query) {
   ];
   if (!app.selected) local.push({ label: 'Choose workspace folder', detail: 'Workspace', run: () => browse(app.newFolder) });
   if (app.selected && app.info && !app.info.archived) local.push({ label: 'Export transcript', detail: 'Chat', run: () => $('export').click() });
-  const fromHost = commands.map(c => ({ label: c.usage, detail: c.summary, run: COMMAND_ACTIONS[c.name] || (() => notice(`${c.name} is only available in the terminal.`)) }));
+  // An older host has no options; the palette works the same without them.
+  const fromHost = commands.map(c => {
+    const options = Array.isArray(c.options) ? c.options : [];
+    const entry = { label: c.usage, detail: c.summary, run: COMMAND_ACTIONS[c.name] || (() => notice(`${c.name} is only available in the terminal.`)) };
+    if (options.length) {
+      entry.hint = options.map(o => o.term).filter(Boolean).join(' · ');
+      entry.title = options.map(o => `${o.term} — ${o.description}`).join('\n');
+    }
+    return entry;
+  });
   const chats = app.sessionItems.map(s => ({ label: s.title, detail: folderLabel(s.folder), run: () => openSession(s.id, s.title) }));
-  return [...fromHost, ...local, ...chats].filter(entry => !q || entry.label.toLowerCase().includes(q) || entry.detail.toLowerCase().includes(q));
+  return [...fromHost, ...local, ...chats].filter(entry => !q || entry.label.toLowerCase().includes(q) || entry.detail.toLowerCase().includes(q) || (entry.hint || '').toLowerCase().includes(q));
 }
 function renderPalette() {
   paletteItems = buildPaletteEntries($('palette-input').value);
@@ -50,7 +59,8 @@ function renderPalette() {
   paletteItems.forEach((entry, index) => {
     const button = el('button', 'palette-item');
     button.type = 'button'; button.setAttribute('role', 'option'); button.setAttribute('aria-selected', String(index === paletteIndex));
-    button.append(el('span', '', entry.label), el('small', '', entry.detail));
+    if (entry.title) button.title = entry.title;
+    button.append(el('span', '', entry.label), el('small', '', entry.hint ? `${entry.hint} — ${entry.detail}` : entry.detail));
     button.onclick = () => runPaletteEntry(entry);
     fragment.append(button);
   });

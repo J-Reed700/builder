@@ -363,4 +363,65 @@ mod tests {
         assert!(parse_slash("/scheduleevil").is_err());
         assert!(parse_slash("/schedule every   5m   Inspect files").is_ok());
     }
+
+    /// The `/schedule` help row must stay in step with the grammar this REPL
+    /// and the shell share: every documented subcommand parses, every
+    /// documented `add` flag is accepted, and an undocumented flag is refused
+    /// rather than silently ignored.
+    #[test]
+    fn the_help_row_documents_exactly_what_the_parser_accepts() {
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == "/schedule")
+            .expect("the /schedule row is in the command table");
+        let terms: Vec<String> = row
+            .options
+            .iter()
+            .map(|option| option.term.split_whitespace().next().unwrap().to_owned())
+            .collect();
+        // Every documented term is a real subcommand, and every subcommand is documented.
+        for verb in [
+            "add", "list", "show", "pause", "resume", "delete", "run", "history",
+        ] {
+            assert!(
+                terms.contains(&verb.to_owned()),
+                "/schedule help omits {verb}"
+            );
+        }
+        assert_eq!(
+            terms.len(),
+            9,
+            "the --json flag is the ninth documented term"
+        );
+        // Each subcommand parses, in the shape the row documents.
+        for sample in [
+            "/schedule",
+            "/schedule --json list",
+            "/schedule add --every 1h 'task'",
+            "/schedule add --at 2025-01-01T00:00:00Z 'task'",
+            "/schedule add --in 20m 'task'",
+            "/schedule add --cron '0 9 * * MON-FRI' --timezone America/Chicago 'task'",
+            "/schedule show id",
+            "/schedule pause id",
+            "/schedule resume id",
+            "/schedule delete id",
+            "/schedule run id",
+            "/schedule history id --limit 5",
+        ] {
+            parse_slash(sample)
+                .unwrap_or_else(|error| panic!("`{sample}` does not parse: {error}"));
+        }
+        // Every `add` flag the row names is accepted by the parser.
+        for flag in [
+            "--name nightly",
+            "--allow-writes",
+            "--timeout 600",
+            "--timezone UTC",
+        ] {
+            parse_slash(&format!("/schedule add --every 1h {flag} 'task'"))
+                .unwrap_or_else(|error| panic!("add flag {flag} does not parse: {error}"));
+        }
+        // A flag the row does not document is refused, not ignored.
+        assert!(parse_slash("/schedule add --every 1h --nonsense 'task'").is_err());
+    }
 }
