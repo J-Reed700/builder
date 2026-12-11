@@ -1,0 +1,4 @@
+# Check text out with LF on every platform: the contract fixtures and other
+# committed text are compared byte for byte, and Git for Windows would
+# otherwise write CRLF.
+* text=auto eol=lf
