@@ -5,10 +5,11 @@
 //! meaning:
 //!
 //! - The object is found wherever the reply put it: bare, in a Markdown fence,
-//!   or after a sentence of prose.
+//!   or after a sentence of prose. Closed `<think>` blocks are left out.
 //! - The answer's type is its schema. A field with a default (`Option`, or
 //!   `#[serde(default)]`) is optional, and its absence means empty; any other
-//!   field is required. Unknown fields are ignored.
+//!   field is required. Unknown fields are ignored. An optional field that
+//!   models also fill with `null` says `deserialize_with = "nullable"`.
 //! - A list of independent entries is [`Entries`]: an entry that does not
 //!   read is set aside with its reason, and the others stand.
 //!
@@ -17,19 +18,23 @@
 //! reply with a problem (no object, a required field missing or malformed, an
 //! entry set aside, or a refusal from the caller's check) gets a correction
 //! turn that names each problem by its JSON path and asks again only for the
-//! properties concerned, which are merged into the answer so far. Corrections
-//! stop once the answer reads cleanly, after [`CORRECTIONS`], or when one
-//! changes nothing. A shape that still does not read is [`Unusable`]; entries
-//! still set aside are reported with the answer, which stands without them.
-//! A failure to send (an outage, a cancellation) is returned as it is: it says
-//! nothing about the answer.
+//! properties concerned; only those are taken from its reply. Corrections stop
+//! once the answer reads cleanly, after [`CORRECTIONS`], when one changes
+//! nothing, or when the window cannot hold one. A shape that still does not
+//! read is [`Unusable`]; entries still set aside are reported with the answer,
+//! which stands without them. A failure to send (an outage, a cancellation)
+//! says nothing about the answer: it is returned as it is, unless an earlier
+//! reply already gave a usable answer, which is returned instead.
 
-use std::{collections::BTreeSet, fmt};
+use std::{borrow::Cow, collections::BTreeSet, fmt};
 
 use anyhow::Result;
 use builder_core::domain::protocol::{Message, Role};
 use builder_provider::{Event, OutputLimit, Provider};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeOwned, Error as _},
+};
 use serde_json::Value;
 
 use crate::agent::estimate_tokens;
@@ -40,8 +45,9 @@ pub const CORRECTIONS: usize = 2;
 /// Problems one correction names, at most; the rest wait for the next.
 const NAMED: usize = 20;
 
-/// Opening candidates the reader tries when the reply is not bare JSON.
-const CANDIDATES: usize = 16;
+/// Openings the reader tries when the reply is not bare JSON. An opening
+/// inside an object that parsed is not counted.
+const CANDIDATES: usize = 64;
 
 /// One thing wrong with an answer, located by its JSON path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,33 +154,40 @@ pub async fn ask<T: Answer, P: Provider>(
         if round == CORRECTIONS || problems == asked {
             return usable.ok_or_else(|| Unusable { problems }.into());
         }
-        let (messages, whole) = correction(call, value.as_ref(), &text, &problems);
-        text = match send(provider, call, &messages, emit).await {
+        let Some(correction) = correction(call, value.as_ref(), &text, &problems) else {
+            return usable.ok_or_else(|| Unusable { problems }.into());
+        };
+        text = match send(provider, call, &correction.messages, emit).await {
             Ok(text) => text,
             Err(error) => return usable.ok_or(error),
         };
-        value = merged(value, document(&text), whole);
+        value = merged(value, document(&text), correction.asked.as_ref());
         asked = problems;
     }
     unreachable!("the last round returns")
 }
 
-/// One request, sent once more with twice the room if it is cut off.
+/// One request, sent once more with twice the room if it is cut off, within
+/// the ceiling and the room `messages` leave in the window.
 async fn send<P: Provider>(
     provider: &P,
     call: Call<'_>,
     messages: &[Message],
     emit: &mut dyn FnMut(Event),
 ) -> Result<String> {
+    let larger = call
+        .output_tokens
+        .saturating_mul(2)
+        .min(call.output_ceiling)
+        .min(
+            call.context_tokens
+                .saturating_sub(estimate_tokens(messages)),
+        );
     let reply = match provider
         .complete_json(messages, call.output_tokens, emit)
         .await
     {
-        Err(error) if error.is::<OutputLimit>() && call.output_tokens < call.output_ceiling => {
-            let larger = call
-                .output_tokens
-                .saturating_mul(2)
-                .min(call.output_ceiling);
+        Err(error) if error.is::<OutputLimit>() && larger > call.output_tokens => {
             provider.complete_json(messages, larger, emit).await?
         }
         reply => reply?,
@@ -228,16 +241,28 @@ fn join(outer: &str, inner: &str) -> String {
     }
 }
 
-/// The conversation that corrects `problems`, and whether it asks for the
-/// whole answer. It continues the call with the answer so far when the window
-/// holds it, and otherwise restates the task with the problems alone.
+/// A correction turn: the conversation that asks it, and the properties it
+/// asks for, or `None` when it asks for the whole answer.
+struct Correction {
+    messages: Vec<Message>,
+    asked: Option<BTreeSet<String>>,
+}
+
+/// The correction of `problems`. It continues the call with the answer so far
+/// when there is one to show and the window holds it; otherwise it restates
+/// the task, adding the problems to its closing user message, and asks for the
+/// whole answer. `None` when not even that fits.
 fn correction(
     call: Call<'_>,
     value: Option<&Value>,
     text: &str,
     problems: &[Problem],
-) -> (Vec<Message>, bool) {
-    let properties: BTreeSet<&str> = problems.iter().filter_map(Problem::property).collect();
+) -> Option<Correction> {
+    let properties: BTreeSet<String> = problems
+        .iter()
+        .filter_map(Problem::property)
+        .map(str::to_owned)
+        .collect();
     let partial = value.is_some() && problems.iter().all(|p| p.property().is_some());
     let named = problems
         .iter()
@@ -260,50 +285,123 @@ fn correction(
         };
         format!("That answer could not be used:\n{named}\n{request} Return only JSON.")
     };
-    let shown = value.map_or_else(|| text.to_owned(), Value::to_string);
-    let mut continued = call.messages.to_vec();
-    continued.push(Message::text(Role::Assistant, shown));
-    continued.push(Message::text(Role::User, ask(!partial)));
-    if estimate_tokens(&continued) + call.output_tokens <= call.context_tokens {
-        return (continued, !partial);
+    let fits = |messages: &[Message]| {
+        estimate_tokens(messages) + call.output_tokens <= call.context_tokens
+    };
+    let shown = value.map_or_else(|| text.trim().to_owned(), Value::to_string);
+    if !shown.is_empty() {
+        let mut continued = call.messages.to_vec();
+        continued.push(Message::text(Role::Assistant, shown));
+        continued.push(Message::text(Role::User, ask(!partial)));
+        if fits(&continued) {
+            return Some(Correction {
+                messages: continued,
+                asked: partial.then_some(properties),
+            });
+        }
     }
     let mut restated = call.messages.to_vec();
-    restated.push(Message::text(Role::User, ask(true)));
-    (restated, true)
+    match restated.last_mut() {
+        Some(last) if last.role == Role::User => {
+            let task = last.content.take().unwrap_or_default();
+            last.content = Some(format!("{task}\n\n{}", ask(true)));
+        }
+        _ => restated.push(Message::text(Role::User, ask(true))),
+    }
+    fits(&restated).then_some(Correction {
+        messages: restated,
+        asked: None,
+    })
 }
 
-/// The answer after a correction: `reply` in place of the whole when the
-/// correction asked for the whole, and otherwise its properties over the
-/// answer so far.
-fn merged(so_far: Option<Value>, reply: Option<Value>, whole: bool) -> Option<Value> {
-    match (so_far, reply) {
-        (Some(Value::Object(mut so_far)), Some(Value::Object(reply))) if !whole => {
-            so_far.extend(reply);
+/// The answer after a correction. One that asked for the whole answer takes
+/// `reply` whole. One that asked for some properties takes only those from
+/// `reply`, and any it lacked so far: models often echo the whole schema with
+/// empty placeholders, which must not wipe what already stood.
+fn merged(
+    so_far: Option<Value>,
+    reply: Option<Value>,
+    asked: Option<&BTreeSet<String>>,
+) -> Option<Value> {
+    match (so_far, reply, asked) {
+        (Some(Value::Object(mut so_far)), Some(Value::Object(reply)), Some(asked)) => {
+            for (key, value) in reply {
+                if asked.contains(&key) || !so_far.contains_key(&key) {
+                    so_far.insert(key, value);
+                }
+            }
             Some(Value::Object(so_far))
         }
-        (so_far, None) => so_far,
-        (_, reply) => reply,
+        (so_far, None, _) => so_far,
+        (_, reply, _) => reply,
     }
 }
 
 /// The JSON object in a reply: the reply itself, or the largest object that
 /// parses among the first [`CANDIDATES`] openings, which finds one inside a
-/// fence or after prose. Strings and escapes are tracked, so a brace inside a
-/// value cannot close the object early.
+/// fence or after prose. Closed `<think>` blocks are left out first, since
+/// reasoning models discuss JSON there. Strings and escapes are tracked, so a
+/// brace inside a value cannot close the object early.
 pub fn document(text: &str) -> Option<Value> {
+    let text = without_reasoning(text);
     let text = text.trim();
     if let Ok(value @ Value::Object(_)) = serde_json::from_str(text) {
         return Some(value);
     }
-    text.match_indices('{')
-        .take(CANDIDATES)
-        .filter_map(|(start, _)| balanced(text, start))
-        .filter_map(|span| match serde_json::from_str(span) {
-            Ok(value @ Value::Object(_)) => Some((span.len(), value)),
-            _ => None,
-        })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, value)| value)
+    let mut best: Option<(usize, Value)> = None;
+    let mut from = 0;
+    for _ in 0..CANDIDATES {
+        let Some(start) = text[from..].find('{').map(|offset| from + offset) else {
+            break;
+        };
+        let parsed = balanced(text, start).and_then(|span| {
+            serde_json::from_str::<Value>(span)
+                .ok()
+                .filter(Value::is_object)
+                .map(|value| (span.len(), value))
+        });
+        match parsed {
+            Some((len, value)) => {
+                if best.as_ref().is_none_or(|(longest, _)| len > *longest) {
+                    best = Some((len, value));
+                }
+                from = start + len;
+            }
+            None => from = start + 1,
+        }
+    }
+    best.map(|(_, value)| value)
+}
+
+/// `text` without its closed `<think>…</think>` blocks.
+fn without_reasoning(text: &str) -> Cow<'_, str> {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(OPEN) {
+        let Some(close) = rest[open..].find(CLOSE) else {
+            break;
+        };
+        kept.push_str(&rest[..open]);
+        rest = &rest[open + close + CLOSE.len()..];
+    }
+    if rest.len() == text.len() {
+        return Cow::Borrowed(text);
+    }
+    kept.push_str(rest);
+    Cow::Owned(kept)
+}
+
+/// For an optional field that models also fill with `null`:
+/// `#[serde(default, deserialize_with = "structured::nullable")]` reads
+/// `null` as the field's default, as it reads absence.
+pub fn nullable<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The balanced `{…}` opening at byte `start`, if it closes.
@@ -337,9 +435,11 @@ fn balanced(text: &str, start: usize) -> Option<&str> {
 }
 
 /// A list of independent entries, read one at a time: an entry that does not
-/// read is set aside with its reason, and the others stand. `null` is empty
-/// and a lone value is a list of one. Absence is empty only where the field
-/// says `#[serde(default)]`, as for any optional field.
+/// read is set aside with its reason, and the others stand. `null` is empty,
+/// and a lone value that reads as an entry is a list of one; any other value
+/// is a malformed field, so `"findings": "none"` cannot pass as an empty list.
+/// Absence is empty only where the field says `#[serde(default)]`, as for any
+/// optional field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entries<T> {
     /// The entries that read, each with its index in the reply's list.
@@ -399,7 +499,10 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Entries<T> {
         let values = match Value::deserialize(deserializer)? {
             Value::Null => Vec::new(),
             Value::Array(values) => values,
-            value => vec![value],
+            value => match decode::<T>(&value) {
+                Ok(item) => return Ok(Self::from(vec![item])),
+                Err(_) => return Err(D::Error::custom("expected a list of entries")),
+            },
         };
         let mut entries = Self::default();
         for (index, value) in values.iter().enumerate() {

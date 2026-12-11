@@ -207,20 +207,90 @@ async fn a_cut_off_reply_is_sent_once_more_with_twice_the_room() {
 
 #[tokio::test]
 async fn a_correction_that_does_not_fit_restates_the_task() {
-    let provider = Scripted::new(&[Some(r#"{"retire":[]}"#), Some(r#"{"add":[]}"#)]);
+    // Showing this long first answer again would overflow the window.
+    let first = json!({"retire": [{"seq": 1, "quote": "x".repeat(4000)}]}).to_string();
+    let provider = Scripted::new(&[Some(&first), Some(r#"{"add":[]}"#)]);
     let messages = task();
     let call = Call {
         messages: &messages,
         output_tokens: 100,
         output_ceiling: 100,
-        context_tokens: estimate_tokens(&messages) + 120,
+        context_tokens: estimate_tokens(&messages) + 400,
     };
     ask::<Update, _>(&provider, call, none, &mut |_| {})
         .await
         .unwrap();
     let requests = provider.requests();
-    assert_eq!(requests[1].0.len(), 3, "the answer so far is left out");
-    assert!(last_ask(&provider).contains("whole JSON object"));
+    // The answer so far is left out, and the problems join the task's own
+    // user message: strict chat templates refuse two user turns in a row.
+    assert_eq!(requests[1].0.len(), 2);
+    assert_eq!(requests[1].0[1].role, Role::User);
+    let ask = last_ask(&provider);
+    assert!(
+        ask.starts_with("sources\n\n") && ask.contains("whole JSON object"),
+        "{ask}"
+    );
+}
+
+#[tokio::test]
+async fn a_correction_the_window_cannot_hold_is_not_sent() {
+    let provider = Scripted::new(&[Some(r#"{"retire":[]}"#)]);
+    let messages = task();
+    let call = Call {
+        messages: &messages,
+        output_tokens: 100,
+        output_ceiling: 100,
+        context_tokens: estimate_tokens(&messages) + 100,
+    };
+    let error = ask::<Update, _>(&provider, call, none, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.is::<Unusable>());
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_partial_correction_takes_only_what_it_asked_for() {
+    // The model echoes the whole schema with empty placeholders.
+    let provider = Scripted::new(&[
+        Some(r#"{"add":[{"seq":1,"quote":"kept"}],"retire":[{"seq":2}],"note":"kept"}"#),
+        Some(r#"{"add":[],"retire":[{"seq":2,"quote":"fixed"}],"note":""}"#),
+    ]);
+    let answered = run(&provider, none).await.unwrap();
+    assert_eq!(answered.answer.add.iter().next().unwrap().quote, "kept");
+    assert_eq!(answered.answer.retire.iter().next().unwrap().quote, "fixed");
+    assert_eq!(answered.answer.note.as_deref(), Some("kept"));
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_not_shown_back_as_an_empty_turn() {
+    let provider = Scripted::new(&[Some("  "), Some(r#"{"add":[]}"#)]);
+    run(&provider, none).await.unwrap();
+    let requests = provider.requests();
+    assert!(requests[1].0.iter().all(|message| {
+        message
+            .content
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    }));
+    assert_eq!(requests[1].0.len(), 2);
+}
+
+#[tokio::test]
+async fn a_larger_retry_stays_within_the_window() {
+    let provider = Scripted::new(&[None, Some(r#"{"add":[]}"#)]);
+    let messages = task();
+    let call = Call {
+        messages: &messages,
+        output_tokens: 100,
+        output_ceiling: 400,
+        context_tokens: estimate_tokens(&messages) + 150,
+    };
+    ask::<Update, _>(&provider, call, none, &mut |_| {})
+        .await
+        .unwrap();
+    let rooms: Vec<_> = provider.requests().iter().map(|(_, room)| *room).collect();
+    assert_eq!(rooms, vec![100, 150]);
 }
 
 #[test]
@@ -237,6 +307,15 @@ fn the_document_is_found_wherever_the_reply_put_it() {
         assert_eq!(value["findings"][0]["text"], "use {} and \"quotes\"");
         assert_eq!(value["next_action"], "d");
     }
+    // Reasoning is left out, and braces inside a parsed object use no candidates.
+    let thinking = format!(
+        "<think>The input was {{\"findings\":[{{\"key\":\"a much longer quoted example\",\"text\":\"x\"}}]}} {}</think>{{\"findings\":[]}}",
+        "{} ".repeat(20)
+    );
+    assert_eq!(document(&thinking), Some(json!({"findings": []})));
+    let answer = json!({"findings": [{"key": "k", "text": "t".repeat(200)}]});
+    let braces = format!("{{\"code\":\"{}\"}} then {answer}", "{".repeat(100));
+    assert_eq!(document(&braces), Some(answer));
     assert!(document("I could not extract anything useful.").is_none());
     assert!(document(r#"{"findings":[{"key":"a"#).is_none());
 }
@@ -254,4 +333,18 @@ fn entries_read_one_at_a_time() {
     assert_eq!(lone.len(), 1);
     let null: Entries<Pin> = serde_json::from_value(Value::Null).unwrap();
     assert!(null.is_empty());
+    // A scalar is a malformed field, not an empty list.
+    let error = decode::<Update>(&json!({"add": "none"})).unwrap_err();
+    assert_eq!(error.path, "add");
+}
+
+#[test]
+fn a_nullable_field_reads_null_as_absent() {
+    #[derive(Debug, Deserialize)]
+    struct Review {
+        #[serde(default, deserialize_with = "nullable")]
+        reason: String,
+    }
+    let review: Review = serde_json::from_value(json!({"reason": null})).unwrap();
+    assert_eq!(review.reason, "");
 }

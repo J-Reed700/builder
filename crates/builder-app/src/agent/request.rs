@@ -240,6 +240,12 @@ impl<P: Provider> Agent<P> {
         let threshold =
             effective_context_tokens * usize::from(self.profile.compact_at_percent) / 100;
         let current_size = counted(&messages, &block);
+        // Below the threshold no checkpoint is due, so one that failed earlier
+        // is tried again as soon as the request next crosses it, whatever
+        // brought it down: a manual /compact, /undo, a larger model.
+        if current_size.total() + output_budget < threshold {
+            self.checkpoint_failed.store(false, Ordering::Relaxed);
+        }
         if self.profile.auto_compact && current_size.total() + output_budget >= threshold {
             // Budget-aware, oldest-first micro-compaction: shed only enough
             // tokens to restore headroom below the threshold while preserving
