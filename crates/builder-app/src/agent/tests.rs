@@ -795,7 +795,7 @@ fn a_first_read_of_a_skill_is_new_evidence_like_any_other_inspection() {
 }
 
 #[test]
-fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading() {
+fn focus_stages_offer_edits_shell_plan_updates_and_research_checks_and_reads_only_while_reading() {
     let decode = |name: &str, arguments: serde_json::Value| {
         builder_tools::Action::from_call(&ToolCall {
             id: "c".into(),
@@ -826,6 +826,26 @@ fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading(
         ("shell_logs", serde_json::json!({"id":"j"})),
         ("shell_stop", serde_json::json!({"id":"j"})),
         ("todo_write", serde_json::json!({"todos":[]})),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"plan","criteria":["c"]}}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"verify","criterion":"c","command":"cargo test","dependencies":[]}}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"review","verification_ids":["v"]}}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"finish","outcome":"verified","explanation":"e"}}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"status"}}),
+        ),
     ] {
         let action = decode(tool, arguments);
         assert!(FocusStage::Read.offers(&action), "{tool}");
@@ -844,7 +864,11 @@ fn focus_stages_offer_edits_shell_and_plan_updates_and_reads_only_while_reading(
         ),
         (
             "research",
-            serde_json::json!({"request":{"operation":"status"}}),
+            serde_json::json!({"request":{"operation":"symbols","query":"q"}}),
+        ),
+        (
+            "research",
+            serde_json::json!({"request":{"operation":"history_search","query":"q","include_archived":false}}),
         ),
         ("memory_search", serde_json::json!({"query":"q"})),
     ] {
@@ -1035,7 +1059,7 @@ fn progress_nudge_points_at_the_current_step_when_edits_are_allowed() {
         check: 12,
         todos: Some(&list),
         planning: true,
-        can_edit: true,
+        edits_expected: true,
         reads: &reads,
     });
     assert!(
@@ -1066,7 +1090,7 @@ fn progress_nudge_asks_for_a_plan_and_gets_firmer_at_twice_the_check() {
             check: 12,
             todos,
             planning: true,
-            can_edit: true,
+            edits_expected: true,
             reads: &reads,
         })
     };
@@ -1093,13 +1117,13 @@ fn progress_nudge_asks_for_a_plan_and_gets_firmer_at_twice_the_check() {
 fn progress_nudge_without_planning_or_edits_recommends_the_smallest_change_or_an_answer() {
     let reads = empty_log();
     let list = todo_list(&[("fix parser", Status::InProgress)]);
-    let nudge = |planning, can_edit, todos| {
+    let nudge = |planning, edits_expected, todos| {
         progress_nudge(&Nudge {
             calls: 30,
             check: 12,
             todos,
             planning,
-            can_edit,
+            edits_expected,
             reads: &reads,
         })
     };
@@ -1142,7 +1166,7 @@ fn edit_focus_text_follows_the_stage_and_a_failed_edit() {
         "{read}"
     );
     assert!(
-        read.contains("Search and subagents are paused until a file changes."),
+        read.contains("Search, subagents and research inspection are paused until a file changes."),
         "{read}"
     );
     assert_eq!(
@@ -1151,7 +1175,7 @@ fn edit_focus_text_follows_the_stage_and_a_failed_edit() {
         "a failed edit changes nothing while reads are offered"
     );
     let edit = text(FocusStage::Edit, false);
-    assert!(edit.contains("Only edits, todo_write and shell are available until a file changes. Make the next real change"), "{edit}");
+    assert!(edit.contains("Only edits, todo_write, shell and research checks (plan, verify, review, finish, status) are available until a file changes. Make the next real change"), "{edit}");
     assert!(!edit.contains("read_file is back"), "{edit}");
     let rebuild = text(FocusStage::Edit, true);
     assert!(
