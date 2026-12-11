@@ -125,31 +125,55 @@ fn manifest(package: &str) -> toml::Value {
     toml::from_str(&fs::read_to_string(root().join(package).join("Cargo.toml")).unwrap()).unwrap()
 }
 
+/// The packages a crate depends on outside its tests.
+fn production_dependencies(manifest: &toml::Value) -> Vec<String> {
+    manifest_dependencies(manifest)
+        .into_iter()
+        .filter(|(kind, _)| kind != "dev-dependencies")
+        .map(|(_, package)| package)
+        .collect()
+}
+
 #[test]
 fn domain_values_do_not_depend_on_storage_or_adapters() {
-    for module in [
-        "protocol",
-        "execution",
-        "memory",
-        "code_index",
-        "research",
-        "schedule",
-        "session",
-        "todo",
-        "usage",
-    ] {
-        assert_boundaries(
-            &root().join(format!("crates/builder-core/src/domain/{module}.rs")),
-            &[
-                &["rusqlite"],
-                &["builder_store"],
-                &["reqwest"],
-                &["tokio"],
-                &["console"],
-                &["crossterm"],
-                &["axum"],
-            ],
+    // The domain is the whole of builder-core. With none of these in its
+    // manifest, no file in it, a new one included, can name them: the
+    // compiler holds the line, as for builder-app. Its tests may use them.
+    let adapters = [
+        "rusqlite",
+        "tokio",
+        "reqwest",
+        "axum",
+        "clap",
+        "console",
+        "crossterm",
+    ];
+    for package in production_dependencies(&manifest("crates/builder-core")) {
+        assert!(
+            !adapters.contains(&package.as_str()) && !package.starts_with("builder"),
+            "builder-core must not depend on {package}"
         );
+    }
+}
+
+#[test]
+fn only_the_store_depends_on_sqlite() {
+    // Storage sits behind the domain's repository traits, carried out by
+    // builder-store alone. Tests elsewhere may open a database to check one.
+    let mut manifests = vec![("builder".to_owned(), manifest("."))];
+    for entry in fs::read_dir(root().join("crates")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let crate_manifest = manifest(&format!("crates/{name}"));
+        manifests.push((name, crate_manifest));
+    }
+    for (name, manifest) in &manifests {
+        if name != "builder-store" {
+            assert!(
+                !production_dependencies(manifest).contains(&"rusqlite".to_owned()),
+                "{name} must reach storage through builder-store"
+            );
+        }
     }
 }
 
@@ -169,22 +193,14 @@ fn application_policy_does_not_depend_on_ui_or_remote_adapters() {
         "crossterm",
         "indicatif",
     ];
+    // Not even in its tests: with none of them in its manifest, no file in it
+    // can name them.
     for (_, package) in manifest_dependencies(&manifest("crates/builder-app")) {
         assert!(
             !frontends.contains(&package.as_str()),
             "builder-app must not depend on {package}"
         );
     }
-    assert_boundaries(
-        &root().join("crates/builder-app/src"),
-        &[
-            &["console"],
-            &["crossterm"],
-            &["indicatif"],
-            &["axum"],
-            &["builder_gateway"],
-        ],
-    );
     assert_boundaries(
         &root().join("src/remote"),
         &[
@@ -231,10 +247,12 @@ fn workspace_dependencies_follow_the_inward_rule() {
         let allowed: &[&str] = match name {
             "builder-core" | "builder-remote-protocol" => &[],
             "builder-config" => &["builder-core"],
-            "builder-store" => &["builder-core", "builder-config"],
-            "builder-provider" | "builder-tools" | "builder-embedding" => {
+            "builder-store" | "builder-provider" | "builder-tools" => {
                 &["builder-core", "builder-config"]
             }
+            // Embedding needs no configuration: the application hands it the
+            // model's directory.
+            "builder-embedding" => &["builder-core"],
             // The application reaches storage only through the domain's
             // repository traits; the frontends open the store and hand it in.
             // With no normal dependency on builder-store, production code in
