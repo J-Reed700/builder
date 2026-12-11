@@ -3660,7 +3660,9 @@ fn stable(host: &Host, value: &Value) -> Value {
             "<home>"
         };
         for candidate in [dunce::canonicalize(path).unwrap(), path.to_path_buf()] {
-            text = text.replace(candidate.to_str().unwrap(), label);
+            // As JSON writes it: Windows' `\` separators come out doubled.
+            let quoted = serde_json::to_string(candidate.to_str().unwrap()).unwrap();
+            text = text.replace(&quoted[1..quoted.len() - 1], label);
         }
     }
     let mut ids: Vec<String> = Vec::new();
