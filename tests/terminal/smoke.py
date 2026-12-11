@@ -83,6 +83,8 @@ class Terminal:
             if time.monotonic() > deadline:
                 raise AssertionError(f"Timed out waiting for {text!r}: {self.output[-1500:]!r}")
             self.drain()
+        # Where the text ends, so a wait for what must come after it starts there.
+        return self.output.index(needle, start) + len(needle)
 
     def expect_row(self, label, value, start=0, timeout=8):
         """Wait for a menu row: a label and its value, separated by padding."""
@@ -198,9 +200,9 @@ max_output_tokens = 1024
             terminal.expect("Waiting on a ~", mark)
             terminal.expect("Thinking", mark)
             terminal.expect("receiving now", mark)
-            terminal.expect("Terminal paste verified.", mark)
+            after = terminal.expect("Terminal paste verified.", mark)
             assert b"internal test reasoning" not in terminal.output
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Builder", after)
             assert Endpoint.requests[0]["messages"][-1]["content"] == paste + " explain", "Paste bytes or whitespace changed"
 
             mark = len(terminal.output)
@@ -226,15 +228,15 @@ max_output_tokens = 1024
             assert len(Endpoint.requests) == 1, "Browsing commands contacted the model"
             terminal.send("\x15")
             terminal.send("/sta\t\r")
-            terminal.expect("tool schemas are counted separately", mark)
-            terminal.expect("Ask Builder", mark)
+            after = terminal.expect("tool schemas are counted separately", mark)
+            terminal.expect("Ask Builder", after)
             # /clear wipes the visible screen, not just the stored context.
             mark = len(terminal.output)
             terminal.send("/clear\r")
-            terminal.expect("Conversation cleared", mark)
+            after = terminal.expect("Conversation cleared", mark)
             assert b"\x1b[2J" in terminal.output[mark:], \
                 "/clear did not clear the visible screen"
-            terminal.expect("Ask Builder", mark)
+            terminal.expect("Ask Builder", after)
             mark = len(terminal.output)
             terminal.send("\x04")
             terminal.expect("Saved. Continue with", mark)
