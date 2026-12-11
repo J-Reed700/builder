@@ -48,6 +48,25 @@ impl MacroPhaseRouter {
         Ok(self.proposal(next, target, TransitionReason::PlanModeExited))
     }
 
+    /// Transition to `phase` as part of an automated `/plan execute --auto`
+    /// Implement <-> Review handoff. Reuses the router's own role resolution
+    /// and admission rules.
+    pub fn propose_workflow_phase(
+        &self,
+        phase: MacroPhase,
+        reason: TransitionReason,
+    ) -> Result<RouteProposal> {
+        let next = Standing {
+            phase,
+            plan_mode: false,
+            escalated: phase == MacroPhase::Review,
+            entered: true,
+            refusal_told: false,
+        };
+        let target = self.resolve_role(phase)?;
+        Ok(self.proposal(next, target, reason))
+    }
+
     /// Explicitly escalate to the configured `reviewer` role (or an explicitly
     /// named profile). The proposal has no transition when the agent is already on the target.
     pub fn propose_escalation(&self, explicit_profile: Option<&str>) -> Result<RouteProposal> {

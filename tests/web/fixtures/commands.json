@@ -17,8 +17,8 @@
     },
     {
       "name": "/plan",
-      "summary": "Toggle plan mode (inspect and design without edits)",
-      "usage": "/plan [on|off|execute]"
+      "summary": "Toggle plan mode (or run `/plan execute --auto` for automated implement/review)",
+      "usage": "/plan [on|off|execute [--auto]|status]"
     },
     {
       "name": "/escalate",
@@ -28,7 +28,7 @@
     {
       "name": "/routing",
       "summary": "Choose the model or profile for each role (planner, implementer, reviewer, small)",
-      "usage": "/routing [role target|role unset|stall on|off|reset|save]"
+      "usage": "/routing [role target|role unset|stall on|off|cycles N|reset|save]"
     },
     {
       "name": "/schedule",

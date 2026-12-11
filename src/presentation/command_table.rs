@@ -149,8 +149,8 @@ pub const COMMANDS: &[Command] = &[
     row(
         "/plan",
         Configuration,
-        "Toggle plan mode (inspect and design without edits)",
-        "/plan [on|off|execute]",
+        "Toggle plan mode (or run `/plan execute --auto` for automated implement/review)",
+        "/plan [on|off|execute [--auto]|status]",
         true,
     ),
     row(
@@ -164,7 +164,7 @@ pub const COMMANDS: &[Command] = &[
         "/routing",
         Configuration,
         "Choose the model or profile for each role (planner, implementer, reviewer, small)",
-        "/routing [role target|role unset|stall on|off|reset|save]",
+        "/routing [role target|role unset|stall on|off|cycles N|reset|save]",
         true,
     ),
     row(

@@ -28,6 +28,7 @@ pub struct RoleResolved {
 pub struct RoleTable {
     pub rows: Vec<RoleRow>,
     pub escalate_on_stall: bool,
+    pub max_review_cycles: u8,
 }
 
 impl MacroPhaseRouter {
@@ -74,6 +75,7 @@ impl MacroPhaseRouter {
         RoleTable {
             rows,
             escalate_on_stall: routing.escalate_on_stall,
+            max_review_cycles: routing.max_review_cycles,
         }
     }
 }

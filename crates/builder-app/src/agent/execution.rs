@@ -1,5 +1,5 @@
 use super::{
-    Agent, AgentEvent, ApprovalMode, Repositories, SubagentManager,
+    Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, Repositories, SubagentManager,
     guard::{
         ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
@@ -17,10 +17,34 @@ use builder_core::{
 };
 use builder_provider::Provider;
 use builder_tools::{
-    Action, FileMutationRecord, Risk, Workspace,
+    Action, FileMutationRecord, PhaseHandoffOutcome, Risk, Workspace,
     security::permission_rules::{UserApproval, Verdict},
 };
 use std::sync::Arc;
+
+/// Validated `phase_handoff` call captured during tool execution so `run_loop`
+/// can advance the automated workflow cleanly after committing tool results.
+#[derive(Debug, Clone)]
+pub(super) struct WorkflowHandoffSignal {
+    pub outcome: PhaseHandoffOutcome,
+    pub summary: String,
+}
+
+/// Per-round execution policy passed to [`Agent::recover_tools`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct ToolRunPolicy<'a> {
+    pub plan_mode: bool,
+    pub no_progress_since: usize,
+    pub subagents: Option<&'a Arc<SubagentManager>>,
+    pub workflow: Option<&'a AutomatedPlanWorkflow>,
+}
+
+impl ToolRunPolicy<'_> {
+    fn review_blocks_writes(&self) -> bool {
+        self.workflow
+            .is_some_and(AutomatedPlanWorkflow::blocks_writes)
+    }
+}
 
 impl<P: Provider> Agent<P> {
     pub(super) async fn recover_tools(
@@ -28,10 +52,8 @@ impl<P: Provider> Agent<P> {
         store: &mut impl Repositories,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
-        plan_mode: bool,
-        no_progress_since: usize,
-        subagents: Option<&Arc<SubagentManager>>,
-    ) -> Result<()> {
+        policy: ToolRunPolicy<'_>,
+    ) -> Result<Option<WorkflowHandoffSignal>> {
         // An interrupted side-effect-free call (an inspection or a subagent)
         // changed nothing, so it closes as a retryable failure, never as an
         // uncertain outcome that would pause the session.
@@ -49,7 +71,7 @@ impl<P: Provider> Agent<P> {
             .iter()
             .rposition(|message| message.role == Role::Assistant)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let assistant = &messages[assistant_index];
         // A durable started claim outranks every saved-message validation error:
@@ -139,7 +161,7 @@ impl<P: Provider> Agent<P> {
             }
             // The current projection now contains the durable results. Do not
             // process the stale unresolved list from before the repair.
-            return Ok(());
+            return Ok(None);
         }
 
         if !unresolved.is_empty()
@@ -152,13 +174,15 @@ impl<P: Provider> Agent<P> {
             );
         }
         let mut read_deduper = BatchReadDeduper::new(&messages, self.offers_history_read());
+        let mut handoff_signal: Option<WorkflowHandoffSignal> = None;
         let mut next = 0;
         while next < unresolved.len() {
             let (mut admitted, outcomes) = self.admit(
                 store,
                 &unresolved[next..],
-                plan_mode,
-                no_progress_since,
+                policy.plan_mode,
+                policy.review_blocks_writes(),
+                policy.no_progress_since,
                 emit,
             )?;
             next += admitted.len();
@@ -168,7 +192,7 @@ impl<P: Provider> Agent<P> {
                 .is_some_and(|entry| self.side_effect_free(&entry.action))
             {
                 let mut results = self
-                    .execute_side_effect_free(store, &admitted, emit, subagents)
+                    .execute_side_effect_free(store, &admitted, emit, policy.subagents)
                     .await;
                 read_deduper.apply_to_batch(
                     store,
@@ -181,7 +205,12 @@ impl<P: Provider> Agent<P> {
             } else {
                 let mut results = Vec::with_capacity(admitted.len());
                 for entry in &admitted {
-                    results.push(self.execute(store, entry, emit, approve, subagents).await);
+                    let (text, outcome, signal) =
+                        self.execute(store, entry, emit, approve, policy).await;
+                    if signal.is_some() {
+                        handoff_signal = signal;
+                    }
+                    results.push((text, outcome));
                 }
                 results
             };
@@ -201,7 +230,7 @@ impl<P: Provider> Agent<P> {
             // model request, after these results are safely committed.
             tokio::task::yield_now().await;
         }
-        Ok(())
+        Ok(handoff_signal)
     }
 
     /// Run the `PreToolUse` hooks for every admitted call. This is the one
@@ -335,6 +364,7 @@ impl<P: Provider> Agent<P> {
         store: &mut (impl JournalRepository + ExecutionRepository),
         calls: &[&'a ToolCall],
         plan_mode: bool,
+        review_blocks_writes: bool,
         no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<(
@@ -419,7 +449,7 @@ impl<P: Provider> Agent<P> {
                 detail: detail.clone(),
             });
             let (refusal, asked) = match &action {
-                Ok(action) => self.admission(action, plan_mode),
+                Ok(action) => self.admission(action, plan_mode, review_blocks_writes),
                 Err(_) => (None, None),
             };
             admitted.push(Admitted {
@@ -462,7 +492,12 @@ impl<P: Provider> Agent<P> {
     /// The workspace judges a shell command again where it runs, which is the
     /// check no caller can skip; this one lets the call be refused or asked
     /// about before that.
-    fn admission(&self, action: &Action, plan_mode: bool) -> (Option<String>, Option<String>) {
+    fn admission(
+        &self,
+        action: &Action,
+        plan_mode: bool,
+        review_blocks_writes: bool,
+    ) -> (Option<String>, Option<String>) {
         let verdict = self.workspace.permissions().verdict(action);
         if let Verdict::Deny(reason) = verdict {
             return (
@@ -472,8 +507,22 @@ impl<P: Provider> Agent<P> {
                 None,
             );
         }
-        let refusal = (plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute))
-            .then(|| super::PLAN_MODE_REFUSAL.to_owned());
+        let refusal = if plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
+            Some(super::PLAN_MODE_REFUSAL.to_owned())
+        } else if review_blocks_writes
+            && (action.risk() == Risk::Write
+                || matches!(
+                    action,
+                    Action::Subagent {
+                        apply_patch: true,
+                        ..
+                    }
+                ))
+        {
+            Some(super::REVIEW_MODE_WRITE_REFUSAL.to_owned())
+        } else {
+            None
+        };
         let asked = match verdict {
             Verdict::Ask(reason) => Some(reason),
             _ => None,
@@ -744,10 +793,10 @@ impl<P: Provider> Agent<P> {
         entry: &Admitted<'_>,
         emit: &mut dyn FnMut(AgentEvent),
         approve: &mut dyn FnMut(&Approval<'_>) -> bool,
-        subagents: Option<&Arc<SubagentManager>>,
-    ) -> (String, ToolOutcome) {
+        policy: ToolRunPolicy<'_>,
+    ) -> (String, ToolOutcome, Option<WorkflowHandoffSignal>) {
         if let Some(reason) = &entry.refusal {
-            return (reason.clone(), ToolOutcome::Failed);
+            return (reason.clone(), ToolOutcome::Failed, None);
         }
         let action = match &entry.action {
             Ok(action) => action,
@@ -755,6 +804,7 @@ impl<P: Provider> Agent<P> {
                 return (
                     format!("ERROR: Invalid tool request: {error}"),
                     ToolOutcome::Failed,
+                    None,
                 );
             }
         };
@@ -779,6 +829,7 @@ impl<P: Provider> Agent<P> {
             return (
                 format!("DENIED: The user did not authorize this tool{why}. Do not repeat it."),
                 ToolOutcome::Denied,
+                None,
             );
         }
         // A configured ask that was answered yes is what the workspace checks
@@ -798,6 +849,7 @@ impl<P: Provider> Agent<P> {
             self.workspace.set_protected_backups(referenced);
         }
         let mut worktree_outcome = ToolOutcome::Succeeded;
+        let mut handoff_signal: Option<WorkflowHandoffSignal> = None;
         let execution = match action {
             Action::Research { request } => {
                 if self.memory.is_none()
@@ -872,7 +924,7 @@ impl<P: Provider> Agent<P> {
                     {
                         self.workspace.set_protected_backups(referenced);
                     }
-                    let managed = if let Some(manager) = subagents {
+                    let managed = if let Some(manager) = policy.subagents {
                         let capacity = self.provider.parallel_capacity().await;
                         self.dispatch_managed_subagent(
                             store,
@@ -948,6 +1000,24 @@ impl<P: Provider> Agent<P> {
                     .await
             }
             Action::ReadSkill { name, file } => self.read_skill(name, file.as_deref()),
+            Action::PhaseHandoff { outcome, summary } => match policy.workflow {
+                Some(workflow) => match workflow.validate_handoff(*outcome, summary) {
+                    Ok(()) => {
+                        handoff_signal = Some(WorkflowHandoffSignal {
+                            outcome: *outcome,
+                            summary: summary.clone(),
+                        });
+                        Ok(format!(
+                            "Recorded phase_handoff ({}). Processing stage transition…",
+                            outcome.as_str()
+                        ))
+                    }
+                    Err(reason) => Err(anyhow::anyhow!("{reason}")),
+                },
+                None => Err(anyhow::anyhow!(
+                    "phase_handoff is only available during an automated /plan execute --auto run."
+                )),
+            },
             Action::McpTool { name, arguments } => match &self.extensions {
                 Some(extensions) => extensions.dispatch_mcp_tool(name, arguments.clone()).await,
                 None => Err(anyhow::anyhow!("No MCP servers are configured")),
@@ -981,7 +1051,7 @@ impl<P: Provider> Agent<P> {
                         outcome = ToolOutcome::Changed;
                     }
                 }
-                (with_warnings(result, &warnings), outcome)
+                (with_warnings(result, &warnings), outcome, handoff_signal)
             }
             Err(error) => {
                 let outcome = match error.downcast_ref::<builder_tools::ShellFailure>() {
@@ -995,6 +1065,7 @@ impl<P: Provider> Agent<P> {
                 (
                     with_warnings(format!("ERROR: {error:#}"), &warnings),
                     outcome,
+                    None,
                 )
             }
         }
@@ -1348,7 +1419,7 @@ mod tests {
         ];
         let refs: Vec<&ToolCall> = calls.iter().collect();
         let (admitted, _) = agent
-            .admit(&mut store, &refs, false, 0, &mut |_| {})
+            .admit(&mut store, &refs, false, false, 0, &mut |_| {})
             .unwrap();
         assert_eq!(admitted.len(), 3, "one group, not three rounds");
         // Interrupted before it finished, it changed nothing, so it closes as a

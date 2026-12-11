@@ -99,6 +99,14 @@ pub enum AgentEvent {
         same_endpoint: bool,
         reason: super::TransitionReason,
     },
+    /// Automated `/plan execute --auto` Implement <-> Review workflow advanced
+    /// or completed.
+    WorkflowStageChanged {
+        stage: String,
+        cycle: u8,
+        max_cycles: u8,
+        detail: String,
+    },
     /// What a running subagent is doing now. Streamed model data is reported
     /// at most about once a second; finished tool calls always are.
     SubagentProgress {

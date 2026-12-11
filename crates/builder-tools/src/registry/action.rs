@@ -111,10 +111,36 @@ pub enum Action {
         #[serde(default)]
         file: Option<String>,
     },
+    PhaseHandoff {
+        outcome: PhaseHandoffOutcome,
+        summary: String,
+    },
     McpTool {
         name: String,
         arguments: Value,
     },
+}
+
+/// Outcome signaled by the model when calling `phase_handoff` during an
+/// automated `/plan execute --auto` Implement <-> Review workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseHandoffOutcome {
+    ReadyForReview,
+    Approved,
+    NeedsChanges,
+    Blocked,
+}
+
+impl PhaseHandoffOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyForReview => "ready_for_review",
+            Self::Approved => "approved",
+            Self::NeedsChanges => "needs_changes",
+            Self::Blocked => "blocked",
+        }
+    }
 }
 
 /// One exact-text replacement within a `multi_edit`.
@@ -129,6 +155,7 @@ pub struct Replacement {
 
 pub const MAX_EDITS: usize = 50;
 pub const SUBAGENT_TOOL: &str = "subagent";
+pub const PHASE_HANDOFF_TOOL: &str = "phase_handoff";
 /// First header field of a subagent result that carries its gathered
 /// evidence because the model did not write a report.
 pub const SUBAGENT_EVIDENCE: &str = "Subagent evidence";
@@ -185,6 +212,7 @@ impl Action {
             Self::ShellLogs { .. } => "shell_logs",
             Self::ShellStop { .. } => "shell_stop",
             Self::ReadSkill { .. } => "read_skill",
+            Self::PhaseHandoff { .. } => PHASE_HANDOFF_TOOL,
             Self::McpTool { name, .. } => name.as_str(),
         }
     }
@@ -371,6 +399,9 @@ impl Action {
                 Some(file) => format!("skill · {name} · {file}"),
                 None => format!("skill · {name}"),
             },
+            Self::PhaseHandoff { outcome, summary } => {
+                format!("phase handoff · {} · {summary}", outcome.as_str())
+            }
             Self::McpTool { name, arguments } => format!("mcp · {name}\n{arguments}"),
         }
     }
