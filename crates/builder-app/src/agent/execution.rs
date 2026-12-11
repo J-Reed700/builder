@@ -520,11 +520,21 @@ impl<P: Provider> Agent<P> {
                 Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
                 Ok(action) => {
                     let workspace = self.workspace.clone();
-                    let action = action.clone();
-                    tokio::task::spawn_blocking(move || workspace.inspect(&action))
+                    let cloned = action.clone();
+                    let inspected = tokio::task::spawn_blocking(move || workspace.inspect(&cloned))
                         .await
                         .map_err(anyhow::Error::from)
-                        .and_then(|result| result)
+                        .and_then(|result| result);
+                    match (action, inspected) {
+                        (Action::ReadFile { path, .. }, Ok(content))
+                            if content.len() >= super::read_dedup::READ_DEDUP_MIN_BYTES =>
+                        {
+                            Ok(self
+                                .deduplicate_read_result(store, path, &content)
+                                .unwrap_or(content))
+                        }
+                        (_, other) => other,
+                    }
                 }
                 Err(error) => Err(anyhow::anyhow!("Invalid tool request: {error}")),
             };
@@ -534,6 +544,28 @@ impl<P: Provider> Agent<P> {
             }
         });
         futures_util::future::join_all(runs).await
+    }
+
+    fn deduplicate_read_result(
+        &self,
+        store: &impl Repositories,
+        path: &str,
+        fresh_content: &str,
+    ) -> Option<String> {
+        let messages = store.messages(&self.session).ok()?;
+        let outcomes = store.tool_outcomes(&self.session).ok()?;
+        let tool_seqs = if self.offers_history_read() {
+            store.tool_result_seqs(&self.session).ok()?
+        } else {
+            std::collections::HashMap::new()
+        };
+        super::read_dedup::deduplicate_current_turn_read(
+            &messages,
+            &outcomes,
+            &tool_seqs,
+            path,
+            fresh_content,
+        )
     }
 
     /// Execute one claimed call that may change the workspace or needs the
