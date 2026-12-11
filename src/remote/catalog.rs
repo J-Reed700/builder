@@ -268,9 +268,10 @@ async fn profiles(State(shared): State<Arc<Shared>>) -> Response {
 #[serde(deny_unknown_fields)]
 struct ModelsQuery {
     session: Option<String>,
+    profile: Option<String>,
 }
-/// The model catalog of one profile's server: the chat's, or the host's
-/// starting profile. No other server is asked.
+/// The model catalog of one profile's server: the chat's, an explicit profile's,
+/// or the host's starting profile. No other server is asked.
 async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQuery>) -> Response {
     let prepared = tokio::task::spawn_blocking({
         let shared = shared.clone();
@@ -291,6 +292,7 @@ async fn models(State(shared): State<Arc<Shared>>, Query(query): Query<ModelsQue
                     None => options
                         .profile
                         .clone()
+                        .or_else(|| query.profile.clone().filter(|p| !p.trim().is_empty()))
                         .unwrap_or_else(|| config.default_profile.clone()),
                 })
             })?;

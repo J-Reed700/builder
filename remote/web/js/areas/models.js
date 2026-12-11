@@ -1,13 +1,51 @@
-// The model catalog of the chat's profile.
+// The model catalog of the chat's profile, powering both the composer picker and the settings dialog.
 import { api } from '../core/api.js';
-import { $, button, card, empty, fmtTokens, guard, tag } from '../core/dom.js';
+import { $, button, card, el, empty, fmtTokens, guard, notice, tag } from '../core/dom.js';
 import { app } from '../core/state.js';
 
-let modelsVersion = 0;
+let modelsVersion = 0, composerVersion = 0;
+
+function modelsPath() {
+  if (app.selected) return `models?session=${encodeURIComponent(app.selected)}`;
+  const profile = $('profile').value;
+  return profile ? `models?profile=${encodeURIComponent(profile)}` : 'models';
+}
+
+function renderComposerOptions(ids, activeId) {
+  const select = $('model'), unique = [];
+  for (const id of ids) if (id && !unique.includes(id)) unique.push(id);
+  if (activeId && !unique.includes(activeId)) unique.unshift(activeId);
+  select.replaceChildren(...unique.map(id => { const o = el('option', '', id); o.value = id; return o; }));
+  if (activeId) select.value = activeId;
+}
+
+export async function syncComposerModels() {
+  const version = ++composerVersion;
+  const fallback = app.info?.model || app.newModel || $('profile').selectedOptions?.[0]?.dataset?.model || '';
+  try {
+    const data = await api(modelsPath());
+    if (version !== composerVersion) return;
+    const ids = data.models.map(m => m.id);
+    const preferred = app.selected ? app.info?.model : (app.newModel || (ids.includes(fallback) ? fallback : ''));
+    renderComposerOptions(ids, preferred || ids[0] || fallback);
+  } catch {
+    if (version !== composerVersion) return;
+    renderComposerOptions(fallback ? [fallback] : [], fallback);
+  }
+}
+
+$('model').onchange = guard(async () => {
+  const chosen = $('model').value;
+  if (!app.selected) { app.newModel = chosen; return; }
+  await api(`sessions/${app.selected}`, { action: 'set_overrides', model: chosen });
+  if (app.info) app.info.model = chosen;
+  notice(`Model switched to ${chosen}.`);
+});
+
 // `choose` sets the chosen model on the chat; the settings dialog, which owns the overrides, passes it.
 export async function loadModels(choose) {
   const version = ++modelsVersion;
-  const data = await api('models' + (app.selected ? `?session=${encodeURIComponent(app.selected)}` : ''));
+  const data = await api(modelsPath());
   if (version !== modelsVersion) return;
   $('models-meta').textContent = app.selected ? `Profile ${data.profile} · active model ${app.info?.model ?? '…'}` : `Profile ${data.profile} (open a chat to choose its model)`;
   const rows = data.models.map(m => {
@@ -19,4 +57,4 @@ export async function loadModels(choose) {
   $('models-list').replaceChildren(...(rows.length ? rows : [empty('The profile reports no models.')]));
 }
 
-export function resetModels() { modelsVersion++; }
+export function resetModels() { modelsVersion++; composerVersion++; }

@@ -4,6 +4,7 @@ import { controls, drafts, saveDraft } from '../core/composer.js';
 import { $, el, error, guard } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { renderAttachments } from './files.js';
+import { syncComposerModels } from './models.js';
 import { active, app, draftKey, phaseLabel } from '../core/state.js';
 import { history, renderMessages, scrollToEnd } from './transcript.js';
 
@@ -39,7 +40,7 @@ export async function openSession(id, title) {
   if (!saveDraft()) return;
   setDrawer(false);
   $('chat-tools').open = false;
-  app.selected = id; app.epoch++; app.info = null; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
+  app.selected = id; app.epoch++; app.info = null; app.newModel = ''; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
   $('prompt').value = drafts.get(draftKey()) || ''; $('title').textContent = title || 'New conversation';
   renderMessages(); renderSessions();
   try {
@@ -49,6 +50,7 @@ export async function openSession(id, title) {
       if (app.info?.draft_too_large) error('The saved composer draft exceeds the browser limit. Recover it on the host CLI.');
       scrollToEnd();
     }
+    syncComposerModels();
   } catch (e) { error(e.message); }
   if (!id) $('prompt').focus();
 }
