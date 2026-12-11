@@ -92,7 +92,7 @@ impl RuntimeBlock {
 impl<P: Provider> Agent<P> {
     /// Whether the model is offered `research` `history_read`, the one way to
     /// page back an original that a compacted prompt no longer carries.
-    fn offers_history_read(&self) -> bool {
+    pub(super) fn offers_history_read(&self) -> bool {
         self.profile.tools && self.profile.pipeline.operation_enabled("history_read")
     }
 
@@ -239,24 +239,31 @@ impl<P: Provider> Agent<P> {
             |messages: &[Message], block: &RuntimeBlock| calibration.count(raw(messages, block));
         let threshold =
             effective_context_tokens * usize::from(self.profile.compact_at_percent) / 100;
-        if self.profile.auto_compact
-            && counted(&messages, &block).total() + output_budget >= threshold
-        {
-            // Cheap, zero-LLM deterministic micro-compaction first: collapse
-            // superseded file reads and fold aged bulky tool outputs in the
-            // outbound projection while keeping the SQLite journal lossless.
-            // Name the exact `history_read` call only when the model has it.
+        let current_size = counted(&messages, &block);
+        if self.profile.auto_compact && current_size.total() + output_budget >= threshold {
+            // Budget-aware, oldest-first micro-compaction: shed only enough
+            // tokens to restore headroom below the threshold while preserving
+            // active-turn evidence verbatim. If the active turn itself still
+            // exceeds `threshold`, fall through to full LLM checkpoint
+            // compaction below.
+            let target = super::micro_compact::outbound_target_tokens(
+                effective_context_tokens,
+                self.profile.compact_at_percent,
+            );
+            let calibrated_excess = (current_size.total() + output_budget).saturating_sub(target);
+            let raw_to_shed = calibration
+                .raw_reduction_for(raw(&messages, &block).conversation, calibrated_excess)
+                .max(1);
             let tool_seqs = if self.offers_history_read() {
                 store.tool_result_seqs(&self.session)?
             } else {
                 HashMap::new()
             };
-            let (micro_messages, stats) = super::compaction::micro_compact_messages_with_seqs(
+            let (micro_messages, stats) = super::micro_compact::micro_compact_messages_with_policy(
                 &messages,
                 &tool_seqs,
                 outcomes,
-                super::compaction::MICRO_COMPACT_RECENT_ROUNDS,
-                super::compaction::MICRO_COMPACT_BULKY_BYTES,
+                super::micro_compact::MicroCompactPolicy::outbound(raw_to_shed),
             );
             if stats.changed() && stats.after_tokens < stats.before_tokens {
                 messages = micro_messages;

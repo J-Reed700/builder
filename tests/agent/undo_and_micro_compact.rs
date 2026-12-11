@@ -416,3 +416,182 @@ async fn micro_compaction_scenario(research: bool) {
             .contains("verbose cargo test output line for round one padding")
     );
 }
+
+#[tokio::test]
+async fn active_turn_evidence_triggers_real_checkpoint_instead_of_folding_live_reads() {
+    // 1st server response is the LLM compaction handoff; 2nd is the final review.
+    let server = start_mock_server(vec![
+        text_response(
+            "Factual handoff: inspected handlers.rs and routes.rs; ready to write review.",
+        ),
+        text_response("Here is the complete review."),
+    ])
+    .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create(
+            "active-turn-checkpoint",
+            "local",
+            workspace_dir.path(),
+            "system prompt",
+        )
+        .unwrap();
+
+    // Window 16_000, threshold 75% = 12_000 tokens.
+    let profile = test_profile(&server.url, 16_000);
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        Workspace::unenforced(workspace_dir.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(3),
+    );
+
+    // Single active user turn containing 6 rounds of bulky reads (> recent_rounds=4).
+    store
+        .append(&session, &Message::text(Role::User, "review pls"))
+        .unwrap();
+    let big_read = |path: &str| {
+        let mut out = format!(
+            "File: \"{path}\" · 12000 bytes\nSource-SHA256: deadbeef\nLine format: number|source.\n"
+        );
+        for line in 1..=140 {
+            out.push_str(&format!(
+                "{line:>5}|pub fn reviewed_symbol_{line}() {{ let payload = \"padding-{line:04}\"; }}\n"
+            ));
+        }
+        out
+    };
+    for i in 1..=6 {
+        let id = format!("read_{i}");
+        let path = format!("src/file_{i}.rs");
+        store
+            .append(
+                &session,
+                &assistant_tool_call(&id, "read_file", json!({"path": path})),
+            )
+            .unwrap();
+        store.claim_tool(&session, &id).unwrap();
+        store
+            .complete_tool_with_outcome(&session, &id, &big_read(&path), ToolOutcome::Succeeded)
+            .unwrap();
+    }
+
+    let mut saw_auto_compact = false;
+    let mut saw_compacted = false;
+    let mut saw_micro_notice = false;
+    agent
+        .run(
+            &mut store,
+            &mut |event| match event {
+                AgentEvent::AutoCompact { .. } => saw_auto_compact = true,
+                AgentEvent::Compacted { .. } => saw_compacted = true,
+                AgentEvent::MemoryNotice(note) if note.contains("Micro-compacted") => {
+                    saw_micro_notice = true;
+                }
+                _ => {}
+            },
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        !saw_micro_notice,
+        "micro-compaction must not silently fold non-superseded active-turn reads"
+    );
+    assert!(
+        saw_auto_compact && saw_compacted,
+        "when active-turn evidence genuinely exceeds the threshold, full LLM checkpoint compaction must run"
+    );
+}
+
+#[tokio::test]
+async fn agent_deduplicates_unchanged_subrange_reread_in_the_same_turn() {
+    let server = start_mock_server(vec![
+        tool_calls_response(&[(
+            "r_wide",
+            "read_file",
+            json!({"path": "handlers.rs", "start_line": 1, "end_line": 80}),
+        )]),
+        tool_calls_response(&[(
+            "r_sub",
+            "read_file",
+            json!({"path": "handlers.rs", "start_line": 20, "end_line": 60}),
+        )]),
+        tool_calls_response(&[(
+            "e_change",
+            "edit_file",
+            json!({
+                "path": "handlers.rs",
+                "old": "pub fn handler_25() -> usize { /* payload-line-0025 */ 25 }",
+                "new": "pub fn handler_25() -> usize { /* edited-line-0025 */ 25 }"
+            }),
+        )]),
+        tool_calls_response(&[(
+            "r_after_edit",
+            "read_file",
+            json!({"path": "handlers.rs", "start_line": 20, "end_line": 60}),
+        )]),
+        text_response("Done reviewing and editing."),
+    ])
+    .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let mut source = String::new();
+    for line in 1..=80 {
+        source.push_str(&format!(
+            "pub fn handler_{line}() -> usize {{ /* payload-line-{line:04} */ {line} }}\n"
+        ));
+    }
+    std::fs::write(workspace_dir.path().join("handlers.rs"), &source).unwrap();
+
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("dedup-e2e", "local", workspace_dir.path(), "system prompt")
+        .unwrap();
+    let profile = test_profile(&server.url, 64_000);
+    let agent = Agent::new(
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
+        Workspace::unenforced(workspace_dir.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::Trust,
+        Some(10),
+    );
+
+    agent
+        .submit(&mut store, "Inspect and update handlers.rs")
+        .unwrap();
+    agent
+        .run(&mut store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    let messages = store.messages(&session).unwrap();
+    let tool_body = |id: &str| {
+        messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+            .and_then(|m| m.content.as_deref())
+            .unwrap()
+    };
+
+    assert!(tool_body("r_wide").contains("Source-SHA256:"));
+    assert!(
+        tool_body("r_sub")
+            .contains("Already in context: handlers.rs (lines 20-60, covered by lines 1-80)"),
+        "redundant sub-range re-read should return a compact pointer, got: {}",
+        tool_body("r_sub")
+    );
+    assert!(
+        tool_body("r_after_edit").contains("edited-line-0025"),
+        "read after edit must return fresh verbatim source, got: {}",
+        tool_body("r_after_edit")
+    );
+}

@@ -130,6 +130,40 @@ impl Calibration {
         .conversation
     }
 
+    /// Minimum raw conversation tokens to shed from `raw_conversation` so that
+    /// the calibrated conversation count drops by at least
+    /// `calibrated_reduction`.
+    ///
+    /// Because `conversation(raw)` is monotonically non-decreasing (with a
+    /// slope change at the anchored sample size), binary search finds the exact
+    /// minimal raw reduction across both linear regions and rounding boundaries.
+    pub(super) fn raw_reduction_for(
+        &self,
+        raw_conversation: usize,
+        calibrated_reduction: usize,
+    ) -> usize {
+        if calibrated_reduction == 0 || raw_conversation == 0 {
+            return 0;
+        }
+        let current = self.conversation(raw_conversation);
+        let goal = current.saturating_sub(calibrated_reduction);
+        if goal == 0 {
+            return raw_conversation;
+        }
+        // Invariant: `self.conversation(lo) <= goal` and `self.conversation(hi) > goal`.
+        let mut lo = 0usize;
+        let mut hi = raw_conversation;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.conversation(mid) <= goal {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        raw_conversation.saturating_sub(lo)
+    }
+
     /// The sample to save after the server reported `counted` prompt tokens
     /// for a request estimated at `raw`; `None` ignores the report.
     ///
@@ -794,5 +828,31 @@ mod tests {
             .query_row("SELECT accepted FROM usage_samples", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored, "unreadable", "nothing was saved");
+    }
+
+    #[test]
+    fn raw_reduction_for_is_the_exact_inverse_of_calibrated_conversation_count() {
+        // Uncalibrated: 1:1.
+        let uncal = Calibration(None);
+        assert_eq!(uncal.raw_reduction_for(10_000, 2_500), 2_500);
+        assert_eq!(uncal.raw_reduction_for(10_000, 0), 0);
+        assert_eq!(uncal.raw_reduction_for(10_000, 20_000), 10_000);
+
+        // Calibrated at 0.5x density up to anchor=100_000, then 1.0x above.
+        let cal = Calibration(Some(UsageSample {
+            conversation: 100_000,
+            overhead: 0,
+            accepted: 50_000,
+        }));
+        // Below anchor: shedding 5_000 calibrated requires shedding 10_000 raw.
+        let raw_shed = cal.raw_reduction_for(80_000, 5_000);
+        assert_eq!(raw_shed, 10_000);
+        assert!(cal.conversation(80_000 - raw_shed) <= cal.conversation(80_000) - 5_000);
+        assert!(cal.conversation(80_000 - raw_shed + 1) > cal.conversation(80_000) - 5_000);
+
+        // Crossing the anchor (120_000 raw = 70_000 calibrated; need to drop by 30_000 -> 40_000 cal = 80_000 raw).
+        let across_kink = cal.raw_reduction_for(120_000, 30_000);
+        assert_eq!(across_kink, 40_000);
+        assert_eq!(cal.conversation(120_000 - across_kink), 40_000);
     }
 }
