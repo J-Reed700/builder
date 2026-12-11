@@ -87,6 +87,11 @@ pub const WEB_CLIENT: &[(&str, &str, &str)] = &[
         include_str!("../../../remote/web/js/areas/shell.js"),
     ),
     (
+        "/js/areas/subagents.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../../remote/web/js/areas/subagents.js"),
+    ),
+    (
         "/js/areas/transcript.js",
         "text/javascript; charset=utf-8",
         include_str!("../../../remote/web/js/areas/transcript.js"),

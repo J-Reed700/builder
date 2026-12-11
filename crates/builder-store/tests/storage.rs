@@ -336,7 +336,7 @@ fn v11_upgrade_preserves_journal_and_archives_legacy_index_in_place() {
     assert_eq!(
         main.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        23
+        24
     );
     assert_eq!(
         main.query_row("SELECT COUNT(*) FROM code_index_state", [], |row| {
@@ -1156,7 +1156,7 @@ fn v17_upgrade_adds_usage_samples_and_keeps_conversations() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
 }
 
 /// What resuming a session does to its record: read the overrides and, when
@@ -1429,7 +1429,7 @@ fn a_version_19_journal_upgrades_with_turn_context_and_schedule_requests() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        23
+        24
     );
     db.query_row("SELECT COUNT(*) FROM schedule_requests", [], |r| {
         r.get::<_, u32>(0)

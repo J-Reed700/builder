@@ -11,7 +11,7 @@ use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionRea
 use super::usage;
 use super::{
     Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, RunOptions,
-    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
+    SubagentManager, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -27,6 +27,7 @@ use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use builder_tools::Action;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How a run ends at an explicit round cap or, for a reporting run, a full
 /// context.
@@ -242,6 +243,7 @@ impl<P: Provider> Agent<P> {
             BudgetEnd::Pause,
             &mut allowance,
             plan_mode,
+            options.subagents,
         )
         .await
     }
@@ -262,6 +264,7 @@ impl<P: Provider> Agent<P> {
             budget_end,
             allowance,
             false,
+            None,
         )
         .await
     }
@@ -278,6 +281,7 @@ async fn route_round<P: Provider>(
     proposal: RouteProposal,
     setup: &mut RunSetup,
     allowance: &mut OutputAllowance,
+    subagents: Option<&SubagentManager>,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> Result<bool> {
     let Access::Routed { agent, router } = access else {
@@ -288,7 +292,14 @@ async fn route_round<P: Provider>(
     }
     let transition = proposal.transition().cloned();
     if let Some(transition) = &transition {
-        agent.apply_transition(transition).await?;
+        let applied = agent
+            .apply_transition_gated(transition, subagents, emit)
+            .await?;
+        if !applied {
+            // Deferred while subagents run on this llama-gate endpoint: do not
+            // commit so the router re-proposes the switch once they finish.
+            return Ok(false);
+        }
     }
     router.commit(proposal)?;
     let Some(transition) = transition else {
@@ -311,6 +322,7 @@ async fn route_round<P: Provider>(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
     store: &mut impl Repositories,
@@ -319,6 +331,7 @@ async fn run_loop<P: Provider>(
     budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
     plan_mode: bool,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
@@ -343,7 +356,14 @@ async fn run_loop<P: Provider>(
         }
         access
             .agent()
-            .recover_tools(store, emit, approve, plan_mode, access.stall_handoff())
+            .recover_tools(
+                store,
+                emit,
+                approve,
+                plan_mode,
+                access.stall_handoff(),
+                subagents.as_ref(),
+            )
             .await?;
         let messages = store.messages(&access.agent().session)?;
         if !pending(&messages) {
@@ -389,7 +409,16 @@ async fn run_loop<P: Provider>(
             let stall_escalation = proposal
                 .transition()
                 .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
-            if route_round(&mut access, proposal, &mut setup, allowance, emit).await? {
+            if route_round(
+                &mut access,
+                proposal,
+                &mut setup,
+                allowance,
+                subagents.as_deref(),
+                emit,
+            )
+            .await?
+            {
                 // The round's guidance, tools and thresholds must describe the
                 // profile that will answer it. Analyze again from the counters
                 // the round began with; its events were already announced. A
@@ -587,8 +616,15 @@ async fn run_loop<P: Provider>(
                 {
                     match router.propose_fallback(&error) {
                         Ok(Some(proposal)) => {
-                            match route_round(&mut access, proposal, &mut setup, allowance, emit)
-                                .await
+                            match route_round(
+                                &mut access,
+                                proposal,
+                                &mut setup,
+                                allowance,
+                                subagents.as_deref(),
+                                emit,
+                            )
+                            .await
                             {
                                 Ok(_) => continue,
                                 Err(switch) => {
@@ -612,7 +648,14 @@ async fn run_loop<P: Provider>(
     if budget_end == BudgetEnd::Report {
         access
             .agent()
-            .recover_tools(store, emit, approve, plan_mode, access.stall_handoff())
+            .recover_tools(
+                store,
+                emit,
+                approve,
+                plan_mode,
+                access.stall_handoff(),
+                subagents.as_ref(),
+            )
             .await?;
         return Ok(());
     }

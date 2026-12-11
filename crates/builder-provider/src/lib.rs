@@ -114,6 +114,16 @@ pub trait Provider {
         self.context_capacity()
     }
 
+    /// Construct an owned, `'static` provider handle for a background subagent
+    /// that may outlive the current turn. Non-clonable test doubles return
+    /// `Ok(None)` and continue running subagents synchronously in-turn.
+    fn background_provider(
+        &self,
+        _profile: &Profile,
+    ) -> Result<Option<Box<dyn DynProvider + Send + Sync>>> {
+        Ok(None)
+    }
+
     fn complete_with_budget(
         &self,
         messages: &[Message],

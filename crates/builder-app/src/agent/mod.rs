@@ -19,6 +19,7 @@ pub mod request_notes;
 pub mod routing;
 mod run;
 pub mod subagent;
+pub mod subagent_manager;
 pub mod undo;
 pub mod worktree;
 
@@ -35,6 +36,7 @@ use builder_core::domain::{
     session::{
         FileCheckpointRepository, JournalRepository, Reopen, SessionRepository, TurnRepository,
     },
+    subagent::SubagentRepository,
     usage::UsageRepository,
 };
 use builder_provider::{Endpoint, Provider};
@@ -48,6 +50,13 @@ pub use routing::{
     MacroPhase, MacroPhaseRouter, RoleResolved, RoleRow, RoleTable, RoundSignal, RouteProposal,
     RouteTransition, TransitionReason, changes_trust_boundary, switch_kind,
 };
+use std::sync::Arc;
+pub use subagent_manager::{
+    EndpointSwitchDecision, FAILED_PANEL_RETENTION, FollowupSubagentRequest, ResolvedSubagentModel,
+    SubagentApprovalRequest, SubagentCompletion, SubagentManager, SubagentSnapshot,
+    format_activity as format_subagent_activity,
+    format_completion_prompt as format_subagent_completion_prompt,
+};
 
 /// Every repository an agent run reaches: its session records, journal, model
 /// attempts and tool runs, turns and file checkpoints, a second handle for a
@@ -56,6 +65,7 @@ pub use routing::{
 /// Implemented by any type that implements them all.
 pub trait Repositories:
     SessionRepository
+    + SubagentRepository
     + JournalRepository
     + ExecutionRepository
     + TurnRepository
@@ -66,11 +76,14 @@ pub trait Repositories:
     + MemoryRepository
     + ResearchRepository
     + CodeIndexRepository
+    + Send
+    + 'static
 {
 }
 
 impl<T> Repositories for T where
     T: SessionRepository
+        + SubagentRepository
         + JournalRepository
         + ExecutionRepository
         + TurnRepository
@@ -81,6 +94,8 @@ impl<T> Repositories for T where
         + MemoryRepository
         + ResearchRepository
         + CodeIndexRepository
+        + Send
+        + 'static
 {
 }
 
@@ -119,6 +134,11 @@ pub struct RunOptions<'a> {
     /// does, so the flag that pins the phase and the one that refuses tools
     /// cannot disagree. A run without a router has no plan mode.
     pub router: Option<&'a mut MacroPhaseRouter>,
+    /// Optional background/foreground subagent manager. When supplied by an
+    /// interactive or remote frontend, subagents run on independent tasks,
+    /// report live context/token metrics, route approvals to the user, and
+    /// coordinate `llama-gate` model switches.
+    pub subagents: Option<Arc<SubagentManager>>,
 }
 
 /// Explicit settings remain a cap; automatic mode uses advertised capacity.
@@ -377,12 +397,67 @@ impl<P: Provider> Agent<P> {
     /// cost a model load for nothing. The provider's own switcher decides
     /// whether a host swap is needed at all.
     pub async fn apply_transition(&mut self, transition: &RouteTransition) -> Result<()> {
+        let _ = self
+            .apply_transition_gated(transition, None, &mut |_| {})
+            .await?;
+        Ok(())
+    }
+
+    /// Carry out a router transition while coordinating with any running
+    /// subagents on the same `llama-gate` endpoint.
+    ///
+    /// Returns `Ok(true)` when the transition was applied, or `Ok(false)` when
+    /// it was deferred because active subagents on this single-model endpoint
+    /// are currently running on a different model (preventing both mid-turn
+    /// main-chat hangs and VRAM eviction underneath running subagents).
+    pub async fn apply_transition_gated(
+        &mut self,
+        transition: &RouteTransition,
+        subagents: Option<&SubagentManager>,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<bool> {
         let profile = transition.resulting_profile(&self.profile);
         profile.validate()?;
-        if transition.same_endpoint {
-            let _ = self.provider.switch_model(&transition.to_model).await?;
+        let mut gate_active = false;
+        let switch_permit = if transition.same_endpoint {
+            if let Some(manager) = subagents {
+                let endpoint_key = self.profile.endpoint_key();
+                let gate = self.provider.gate_status().await;
+                gate_active = gate.is_some();
+                let gate_loaded = gate.as_ref().and_then(|g| g.active_model.as_deref());
+                match manager.try_begin_endpoint_switch(
+                    &endpoint_key,
+                    &transition.to_model,
+                    gate_active,
+                    gate_loaded,
+                ) {
+                    EndpointSwitchDecision::Proceed(permit) => Some(permit),
+                    EndpointSwitchDecision::Deferred { active_count } => {
+                        emit(AgentEvent::SubagentNotice(format!(
+                            "Deferring model switch to {} while {active_count} subagent{} run on this endpoint; staying on {} for this round.",
+                            transition.to_model,
+                            if active_count == 1 { "" } else { "s" },
+                            self.profile.model
+                        )));
+                        return Ok(false);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let gate_switched = if transition.same_endpoint {
+            self.provider.switch_model(&transition.to_model).await?
+        } else {
+            false
+        };
+        self.switch_profile(profile).await?;
+        if let Some(permit) = switch_permit {
+            permit.commit(&transition.to_model, gate_active || gate_switched);
         }
-        self.switch_profile(profile).await
+        Ok(true)
     }
 }
 

@@ -42,6 +42,8 @@ struct SubagentStatus {
     actions: usize,
     round: usize,
     reporting: bool,
+    context_used: usize,
+    context_window: Option<usize>,
     activity: SubagentActivity,
 }
 
@@ -348,7 +350,10 @@ impl Renderer {
                 actions,
                 round,
                 reporting,
+                context_used,
+                context_window,
                 activity,
+                ..
             } => {
                 let live = activity.is_live();
                 self.subagents.insert(
@@ -358,6 +363,8 @@ impl Renderer {
                         actions,
                         round,
                         reporting,
+                        context_used,
+                        context_window,
                         activity,
                     },
                 );
@@ -368,6 +375,11 @@ impl Renderer {
                 if let Some(spinner) = &self.spinner {
                     spinner.set_message(self.fit(&message, 14));
                 }
+            }
+            AgentEvent::SubagentNotice(message) => {
+                self.finish_stream();
+                self.clear_spinner();
+                eprintln!("\n  {}", theme::accent(&format!("◐ {}", safe(&message))));
             }
             AgentEvent::TodosUpdated(list) => {
                 if self.interactive {
@@ -430,20 +442,36 @@ impl Renderer {
                     detail => format!("{label}  {detail} · ctrl+c cancel"),
                 }
             }
-            ([_], Some(status)) => format!(
-                "Subagent  {} · {} · {} actions · {} · ctrl+c cancel",
-                status.description,
-                subagent_round(status.round, status.reporting),
-                status.actions,
-                subagent_activity(&status.activity)
-            ),
-            (running, Some(status)) => format!(
-                "{} running ({subagents} subagents, {} actions) · {}: {} · ctrl+c cancel",
-                running.len(),
-                self.subagents.values().map(|s| s.actions).sum::<usize>(),
-                status.description,
-                subagent_activity(&status.activity)
-            ),
+            ([_], Some(status)) => {
+                let ctx = crate::terminal::input::subagents::format_context(
+                    status.context_used,
+                    status.context_window,
+                )
+                .map(|c| format!(" · {c}"))
+                .unwrap_or_default();
+                format!(
+                    "Subagent  {} · {} · {} actions{ctx} · {} · ctrl+c cancel",
+                    status.description,
+                    subagent_round(status.round, status.reporting),
+                    status.actions,
+                    subagent_activity(&status.activity)
+                )
+            }
+            (running, Some(status)) => {
+                let ctx = crate::terminal::input::subagents::format_context(
+                    status.context_used,
+                    status.context_window,
+                )
+                .map(|c| format!(" · {c}"))
+                .unwrap_or_default();
+                format!(
+                    "{} running ({subagents} subagents, {} actions) · {}: {}{ctx} · ctrl+c cancel",
+                    running.len(),
+                    self.subagents.values().map(|s| s.actions).sum::<usize>(),
+                    status.description,
+                    subagent_activity(&status.activity)
+                )
+            }
             (running, None) => format!(
                 "Running {} actions in parallel · ctrl+c cancel",
                 running.len()
@@ -1027,6 +1055,8 @@ mod event_tests {
                 actions: 3,
                 round: 2,
                 reporting: false,
+                context_used: 0,
+                context_window: None,
                 activity: SubagentActivity::Thinking,
             },
         );
@@ -1042,6 +1072,8 @@ mod event_tests {
                 actions: 5,
                 round: 1,
                 reporting: true,
+                context_used: 0,
+                context_window: None,
                 activity: SubagentActivity::Waiting,
             },
         );
@@ -1101,10 +1133,16 @@ mod event_tests {
         );
         renderer.event(AgentEvent::SubagentProgress {
             call_id: "c1".into(),
+            session_id: None,
             description: "map".into(),
+            model: "m".into(),
             actions: 1,
             round: 1,
             reporting: false,
+            context_used: 0,
+            context_window: None,
+            total_tokens: 0,
+            elapsed_ms: 0,
             activity: SubagentActivity::Reading {
                 processed: 1,
                 total: 2,
@@ -1331,10 +1369,16 @@ mod event_tests {
             },
             AgentEvent::SubagentProgress {
                 call_id: "c1".into(),
+                session_id: None,
                 description: "map".into(),
+                model: "m".into(),
                 actions: 1,
                 round: 1,
                 reporting: true,
+                context_used: 0,
+                context_window: None,
+                total_tokens: 0,
+                elapsed_ms: 0,
                 activity: SubagentActivity::Writing,
             },
             AgentEvent::TodosUpdated(List::default()),

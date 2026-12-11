@@ -814,6 +814,7 @@ mod tests {
             isolation: isolation.map(str::to_owned),
             apply_patch,
             model: None,
+            background: None,
         };
         let verify = subagent(Some("worktree"), false);
         let apply = subagent(None, true);

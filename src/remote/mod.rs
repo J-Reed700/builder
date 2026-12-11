@@ -12,12 +12,13 @@ mod files;
 mod memory;
 mod schedules;
 mod session;
+mod subagents;
 
 use self::auth::{authenticate, headers, load_token};
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::DefaultBodyLimit, http::HeaderValue, middleware, routing::get};
 use builder_app::agent::{
-    ApprovalMode,
+    ApprovalMode, SubagentManager,
     permissions::{ApprovalChoice, PermissionPolicy},
 };
 use builder_config::{Config, PermissionsConfig, ProfileOverrides, TypedFlags};
@@ -227,6 +228,10 @@ struct Shared {
     readers: Arc<Semaphore>,
     /// Memory searches in flight, which may call the embedding endpoint.
     searches: Arc<Semaphore>,
+    /// Background and foreground subagent manager shared across remote chats.
+    subagents: Arc<SubagentManager>,
+    /// Pending permission requests raised by running subagents, keyed by approval ID.
+    subagent_approvals: Mutex<HashMap<String, subagents::SubagentApprovalPending>>,
 }
 
 impl Shared {
@@ -333,6 +338,8 @@ impl RemoteControl {
                 worker: Arc::new(Semaphore::new(MAX_RUNS as usize)),
                 readers: Arc::new(Semaphore::new(16)),
                 searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
+                subagents: SubagentManager::new(true),
+                subagent_approvals: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -354,6 +361,7 @@ impl RemoteControl {
             .merge(diagnostics::router())
             .merge(files::router())
             .merge(schedules::router())
+            .merge(subagents::router())
             .layer(DefaultBodyLimit::max(128 * 1024))
             .route_layer(middleware::from_fn_with_state(
                 self.shared.clone(),
@@ -388,6 +396,7 @@ impl RemoteControl {
     }
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
+        self.shared.subagents.stop_all();
         for run in self.shared.registry.lock().unwrap().runs.values() {
             if let Some(cancel) = &run.snapshot.lock().unwrap().cancel {
                 let _ = cancel.send(true);

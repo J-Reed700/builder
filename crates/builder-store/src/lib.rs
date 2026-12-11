@@ -23,6 +23,10 @@ use std::{cell::RefCell, collections::HashMap, fs::File, path::PathBuf};
 pub use builder_core::domain::execution::{ToolOutcome, ToolRunState};
 pub use builder_core::domain::schedule::RequestedSchedule;
 pub use builder_core::domain::session::{Session, TurnFileCheckpointInput};
+pub use builder_core::domain::subagent::{
+    SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRecord, SubagentRepository,
+    SubagentStartMeta, SubagentStatus,
+};
 pub use builder_core::domain::usage::{ModelUsage, UsageSample};
 pub use schedules::SchedulerGuard;
 

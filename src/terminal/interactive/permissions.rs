@@ -56,3 +56,34 @@ fn prompt_terminal(action: &Action, grant: Option<&ShellGrant>) -> ApprovalChoic
     }
     parse_approval_choice(&answer, allow_always, grant.is_some())
 }
+
+/// Prompt the user for a permission request raised by a running subagent,
+/// naming the subagent clearly in the main session.
+pub(crate) fn prompt_subagent_approval(req: &builder_app::agent::SubagentApprovalRequest) -> bool {
+    if !io::stdin().is_terminal() {
+        return false;
+    }
+    eprintln!(
+        "\n  {} {}",
+        style("◇ approval required").yellow().bold(),
+        style(format!(
+            "(subagent: {})",
+            ui::safe(&req.subagent_description)
+        ))
+        .cyan()
+    );
+    if let Some(reason) = &req.ask_reason {
+        eprintln!("  {}", ui::safe(&format!("Asking because {reason}.")));
+    }
+    eprintln!("{}", ui::safe(&req.description));
+    eprint!("  Allow this subagent action? [y]es / [n]o [N]: ");
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(
+        parse_approval_choice(&answer, false, false),
+        ApprovalChoice::Yes
+    )
+}

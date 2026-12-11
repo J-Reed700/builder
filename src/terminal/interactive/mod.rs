@@ -11,6 +11,7 @@ mod overrides;
 mod permissions;
 mod routing;
 mod session_commands;
+mod tasks;
 
 pub(crate) use driver::drive;
 pub(crate) use model_menu::pick as pick_model;
@@ -21,18 +22,23 @@ use self::{
     driver::drive_foreground,
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
+    permissions::prompt_subagent_approval,
     routing::handle_routing_command,
     session_commands::{
         handle_approval_command, handle_connect_command, handle_escalate_command,
         handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
         print_status_panel,
     },
+    tasks::{InteractivePoll, handle_tasks_command, inspect_subagent_transcript},
 };
 use crate::commands;
 use anyhow::{Context, Result, ensure};
 use builder::terminal::ui;
 use builder_app::{
-    agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
+    agent::{
+        Agent, ApprovalMode, SubagentManager, estimate_history_tokens,
+        format_subagent_completion_prompt, pending,
+    },
     session::{self, Notice},
 };
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
@@ -119,6 +125,7 @@ pub(crate) async fn run(
     }
     let mut memory_task = None;
     let mut compaction_task = None;
+    let subagents = SubagentManager::new(true);
     if let Some(prompt) = initial_prompt {
         // The first prompt came from the command line or a pipe, so only
         // `--image` attaches; a file that cannot be used leaves it unsent, and
@@ -127,8 +134,15 @@ pub(crate) async fn run(
             .and_then(|prepared| submit_prepared(agent, store, prepared))
         {
             Ok(()) => {
-                if let Err(error) =
-                    drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+                if let Err(error) = drive_foreground(
+                    agent,
+                    store,
+                    true,
+                    &mut state,
+                    &mut memory_task,
+                    Some(std::sync::Arc::clone(&subagents)),
+                )
+                .await
                 {
                     report(&error);
                 }
@@ -146,25 +160,94 @@ pub(crate) async fn run(
         || !io::stdout().is_terminal();
     loop {
         reap_memory_task(&mut memory_task);
+        if let Some(req) = subagents.take_approval(Some(&agent.session)) {
+            if !req.is_cancelled() {
+                let allowed = prompt_subagent_approval(&req);
+                let _ = req.respond(allowed);
+            }
+            continue;
+        }
         let messages = store.messages(&agent.session)?;
-        if memory_task.is_none() && compaction_task.is_none() && !pending(&messages) {
+        if memory_task.is_none()
+            && compaction_task.is_none()
+            && subagents.active_count(Some(&agent.session)) == 0
+            && !pending(&messages)
+        {
             memory_task =
                 start_memory_task(agent, &state.home, &state.config, state.extraction_target());
         }
         let window = agent.effective_context().await;
         let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());
+        let main_context_used = estimate_history_tokens(&messages, &agent.profile);
         let input = if plain {
             editor.read_plain()?
-        } else if compaction_task.is_some() {
-            let initial_status = status.clone();
-            editor.read_with_status(&initial_status, || {
-                compaction_task.as_ref().map(CompactionTask::status)
-            })?
         } else {
-            editor.read(&status)?
+            let mut poll = InteractivePoll {
+                parent_session: agent.session.clone(),
+                main_context_used,
+                main_context_window: window,
+                compaction: compaction_task.as_ref(),
+                subagents: std::sync::Arc::clone(&subagents),
+            };
+            editor.read_interactive(&status, &mut poll)?
         };
         let prompt = match input {
             builder::terminal::input::Input::Submit(prompt) => prompt,
+            builder::terminal::input::Input::SubagentApproval => {
+                if let Some(req) = subagents.take_approval(Some(&agent.session))
+                    && !req.is_cancelled()
+                {
+                    let allowed = prompt_subagent_approval(&req);
+                    let _ = req.respond(allowed);
+                }
+                continue;
+            }
+            builder::terminal::input::Input::SubagentCompleted => {
+                let completed = subagents.take_completions(Some(&agent.session));
+                if !completed.is_empty() {
+                    stop_memory_task(&mut memory_task).await;
+                    let note = format_subagent_completion_prompt(&completed);
+                    println!(
+                        "\n  {} {}",
+                        style("◐").cyan(),
+                        style(format!(
+                            "{} background subagent{} finished — delivering report…",
+                            completed.len(),
+                            if completed.len() == 1 { "" } else { "s" }
+                        ))
+                        .dim()
+                    );
+                    if let Err(error) = agent.submit(store, &note) {
+                        report(&error);
+                    } else if let Err(error) = drive_foreground(
+                        agent,
+                        store,
+                        true,
+                        &mut state,
+                        &mut memory_task,
+                        Some(std::sync::Arc::clone(&subagents)),
+                    )
+                    .await
+                    {
+                        report(&error);
+                    }
+                }
+                continue;
+            }
+            builder::terminal::input::Input::InspectSubagent(session_id) => {
+                if let Err(error) =
+                    inspect_subagent_transcript(agent, store, &subagents, &session_id, plain)
+                {
+                    report(&error);
+                }
+                continue;
+            }
+            builder::terminal::input::Input::StopSubagent(call_id) => {
+                if subagents.stop(&agent.session, &call_id) {
+                    println!("\n  Stopped subagent.");
+                }
+                continue;
+            }
             builder::terminal::input::Input::Exit => {
                 if let Some(task) = compaction_task.as_mut() {
                     task.cancel();
@@ -206,6 +289,11 @@ pub(crate) async fn run(
         }
         match line {
             "/exit" | "/quit" => break,
+            "/tasks" => {
+                if let Err(error) = handle_tasks_command(agent, store, &subagents, plain) {
+                    report(&error);
+                }
+            }
             "/help" => println!("\n{}", ui::help(ui::panel::width())),
             command if command == "/schedule" || command.starts_with("/schedule ") => {
                 let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
@@ -427,8 +515,15 @@ pub(crate) async fn run(
                 }
             }
             "/retry" => {
-                if let Err(error) =
-                    drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+                if let Err(error) = drive_foreground(
+                    agent,
+                    store,
+                    true,
+                    &mut state,
+                    &mut memory_task,
+                    Some(std::sync::Arc::clone(&subagents)),
+                )
+                .await
                 {
                     report(&error);
                 }
@@ -458,6 +553,7 @@ pub(crate) async fn run(
                                     true,
                                     &mut state,
                                     &mut memory_task,
+                                    Some(std::sync::Arc::clone(&subagents)),
                                 )
                                 .await
                                 {
@@ -477,8 +573,15 @@ pub(crate) async fn run(
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 match sent {
                     Ok(()) => {
-                        if let Err(error) =
-                            drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+                        if let Err(error) = drive_foreground(
+                            agent,
+                            store,
+                            true,
+                            &mut state,
+                            &mut memory_task,
+                            Some(std::sync::Arc::clone(&subagents)),
+                        )
+                        .await
                         {
                             report(&error);
                         }
@@ -495,8 +598,15 @@ pub(crate) async fn run(
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 match sent {
                     Ok(()) => {
-                        if let Err(error) =
-                            drive_foreground(agent, store, true, &mut state, &mut memory_task).await
+                        if let Err(error) = drive_foreground(
+                            agent,
+                            store,
+                            true,
+                            &mut state,
+                            &mut memory_task,
+                            Some(std::sync::Arc::clone(&subagents)),
+                        )
+                        .await
                         {
                             report(&error);
                         }
@@ -506,6 +616,7 @@ pub(crate) async fn run(
             }
         }
     }
+    subagents.stop_all();
     stop_memory_task(&mut memory_task).await;
     eprintln!(
         "\n  {} builder resume {}\n",
