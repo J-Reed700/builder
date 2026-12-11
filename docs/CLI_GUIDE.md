@@ -433,6 +433,8 @@ When the profile in use keeps failing in a way another attempt could have cured 
 - With no arguments in a terminal, `/routing` offers a picker: choose the role, then a target from the model menu over your configured profiles.
 - A change leaves a model you chose standing, unless it changes the target of the role the session is in now. Setting a role target again also forgets that the target failed earlier. While a role has the session on another profile, a change is kept for the session and takes effect when it returns to its own.
 
+Roles set this way are saved with the session, and they apply again when you resume it. A resumed session lists them under its banner (`Routing set in this session: …`), because they move the session between models even though `/plan` is off. With a planner role set, a run starts in the plan phase, and a todo list or a change moves it to the implementer. On a server that hosts one model at a time, Builder says which model it is loading before the load starts, then prints `⇄ routing [phase] → …` once the switch is done.
+
 Every change is the same override `/set routing.*` makes, so there is one write path. A target naming a profile that does not exist or that admission refuses is shown with its reason and never proposed to the router.
 
 ### Utility calls: `routing.small`

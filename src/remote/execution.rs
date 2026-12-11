@@ -1023,7 +1023,7 @@ fn event_update(run: &Run, event: AgentEvent) {
                     ..
                 } => {
                     let kind = builder_app::agent::switch_kind(same_endpoint);
-                    format!("Macro-phase [{phase}] → {profile} · {model} ({kind})")
+                    format!("Routing [{phase}] → {profile} · {model} ({kind})")
                 }
                 AgentEvent::WorkflowStageChanged {
                     stage,

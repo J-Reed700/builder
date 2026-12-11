@@ -101,7 +101,7 @@ impl TransitionReason {
             Self::PlanModeEntered => "entered /plan mode",
             Self::PlanModeExited => "exited /plan mode",
             Self::PlanningStarted => "planning phase",
-            Self::ImplementationEntered => "implementation phase",
+            Self::ImplementationEntered => "a todo list or a change started implementation",
             Self::AutoReviewStarted => "automated review",
             Self::ReviewReworkRequested => "review rework",
             Self::StallEscalation => "repeated stall recovery",
