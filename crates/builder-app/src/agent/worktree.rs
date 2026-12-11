@@ -179,8 +179,7 @@ impl WorktreeManager {
     /// Validate that `workspace_root` lies inside a git work tree with a valid
     /// `HEAD` commit and return a manager scoped to that repository.
     pub fn new(workspace_root: &Path) -> Result<Self> {
-        let canonical = workspace_root
-            .canonicalize()
+        let canonical = canonical(workspace_root)
             .map_err(WorktreeError::Io)
             .with_context(|| format!("Workspace {} does not exist", workspace_root.display()))?;
         let (repo_root, _) = validate_git_repo(&canonical)?;
@@ -275,9 +274,8 @@ impl IsolatedWorktree {
             .into());
         }
 
-        let canonical_worktree = worktree_path
-            .canonicalize()
-            .unwrap_or_else(|_| worktree_path.clone());
+        let canonical_worktree =
+            canonical(&worktree_path).unwrap_or_else(|_| worktree_path.clone());
 
         Ok(Self {
             id,
@@ -803,6 +801,29 @@ fn run_git_checked(dir: &Path, args: &[&str], label: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// `path` made absolute with its links resolved, as `canonicalize` does, but
+/// without the `\\?\` prefix Windows gives the result: git cannot create a
+/// worktree under such a verbatim path.
+fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(without_verbatim_prefix)
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    // A share's `\\?\UNC\` prefix stands for `\\`, so it is kept as it is.
+    let plain = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| !rest.starts_with(r"UNC\"))
+        .map(PathBuf::from);
+    plain.unwrap_or(path)
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
 fn validate_git_repo(path: &Path) -> Result<(PathBuf, String)> {
     let inside = git_command(path)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -823,9 +844,7 @@ fn validate_git_repo(path: &Path) -> Result<(PathBuf, String)> {
     if root_str.is_empty() {
         return Err(WorktreeError::NotAGitRepository(path.to_path_buf()).into());
     }
-    let repo_root = PathBuf::from(root_str)
-        .canonicalize()
-        .map_err(WorktreeError::Io)?;
+    let repo_root = canonical(Path::new(&root_str)).map_err(WorktreeError::Io)?;
 
     let base_commit = resolve_head(&repo_root)?;
     Ok((repo_root, base_commit))
@@ -1013,6 +1032,26 @@ fn format_untracked_file_diff(path: &str, mode: &str, bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_path_loses_the_verbatim_prefix_git_rejects_but_a_share_keeps_it() {
+        use std::path::PathBuf;
+        let plain = |path: &str| super::without_verbatim_prefix(PathBuf::from(path));
+        assert_eq!(
+            plain(r"\\?\C:\repo\.builder"),
+            PathBuf::from(r"C:\repo\.builder")
+        );
+        assert_eq!(
+            plain(r"\\?\UNC\host\share"),
+            PathBuf::from(r"\\?\UNC\host\share")
+        );
+        assert_eq!(plain(r"C:\repo"), PathBuf::from(r"C:\repo"));
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = super::canonical(dir.path()).unwrap();
+        assert!(!canonical.to_string_lossy().starts_with(r"\\?\"));
+        assert!(canonical.is_absolute());
+    }
+
     #[test]
     fn every_gated_file_is_an_internal_artifact_a_worktree_never_applies() {
         for file in builder_config::trust::gated_files() {
@@ -1103,9 +1142,7 @@ mod tests {
             let wt = IsolatedWorktree::create(repo.path()).unwrap();
             wt_path = wt.path().to_path_buf();
             assert!(wt_path.exists());
-            assert!(
-                wt_path.starts_with(repo.path().canonicalize().unwrap().join(WORKTREES_REL_DIR))
-            );
+            assert!(wt_path.starts_with(canonical(repo.path()).unwrap().join(WORKTREES_REL_DIR)));
 
             // Modify tracked file, add untracked file, delete tracked file,
             // and create an internal `.builder/backups` file that must be ignored.
