@@ -572,7 +572,10 @@ mod tests {
     }
 
     fn fake_module(git: &Path, name: &str) -> PathBuf {
-        let module = git.join("modules").join(name);
+        // Joined part by part, so a slash in `name` is the platform's separator.
+        let module = name
+            .split('/')
+            .fold(git.join("modules"), |dir, part| dir.join(part));
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(module.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         module
