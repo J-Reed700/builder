@@ -36,11 +36,25 @@ struct Retirement {
     source: Quote,
     evidence: Quote,
 }
+/// An omitted list means an empty one: models often leave out `"retire": []`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
+    #[serde(default)]
     add: Vec<Quote>,
+    #[serde(default)]
     retire: Vec<Retirement>,
+}
+
+/// The update in a reply, tolerating the Markdown fence models add despite the
+/// instructions. Anything else must be exactly the JSON object.
+fn parse_update(text: &str) -> serde_json::Result<Update> {
+    let text = text.trim();
+    let unfenced = text
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(|body| body.strip_prefix("json").unwrap_or(body));
+    serde_json::from_str(unfenced.unwrap_or(text).trim())
 }
 
 fn validate_quote(quote: &Quote, sources: &[(i64, Message)]) -> Result<()> {
@@ -57,22 +71,21 @@ fn validate_quote(quote: &Quote, sources: &[(i64, Message)]) -> Result<()> {
     );
     Ok(())
 }
+/// Applies the entries that pass their checks and skips the rest: a bad
+/// retirement keeps its pin, a bad addition pins nothing. Only a result over
+/// the budget is refused, since fitting it would mean dropping restrictions.
 fn apply(memory: &Memory, update: &Update, sources: &[(i64, Message)]) -> Result<Memory> {
     let mut next = memory.clone();
     for retirement in &update.retire {
-        ensure!(
-            memory.pins.contains(&retirement.source),
-            "Retirement references an unknown pin"
-        );
-        validate_quote(&retirement.evidence, sources)?;
-        ensure!(
-            retirement.evidence.seq > retirement.source.seq
-                && retirement.evidence.seq > memory.through,
-            "Retirement requires newer user evidence"
-        );
         // Provenance and temporal ordering are mechanical checks; whether this
         // passage *means* supersession is still a model judgment, covered by evals.
-        next.pins.retain(|p| p != &retirement.source);
+        let valid = memory.pins.contains(&retirement.source)
+            && validate_quote(&retirement.evidence, sources).is_ok()
+            && retirement.evidence.seq > retirement.source.seq
+            && retirement.evidence.seq > memory.through;
+        if valid {
+            next.pins.retain(|p| p != &retirement.source);
+        }
     }
     for pin in &update.add {
         // A bundled old quote can be split when only one requirement changes.
@@ -82,8 +95,8 @@ fn apply(memory: &Memory, update: &Update, sources: &[(i64, Message)]) -> Result
                 .pins
                 .iter()
                 .any(|old| old.seq == pin.seq && old.quote.contains(&pin.quote));
-        if !from_existing {
-            validate_quote(pin, sources)?;
+        if !from_existing && validate_quote(pin, sources).is_err() {
+            continue;
         }
         // Repeated identical instructions need one pin, with the newest source.
         // Do not let repeated user reminders consume the finite active budget.
@@ -140,13 +153,19 @@ impl<P: Provider> Agent<P> {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
-        for pin in &memory.pins {
-            validate_quote(pin, &sources)?;
+        // A pin whose message was undone no longer applies, and a cursor on an
+        // undone message resumes from the last one before it.
+        memory
+            .pins
+            .retain(|pin| validate_quote(pin, &sources).is_ok());
+        if !sources.iter().any(|(seq, _)| *seq == memory.through) {
+            memory.through = sources
+                .iter()
+                .map(|(seq, _)| *seq)
+                .filter(|seq| *seq < memory.through)
+                .max()
+                .unwrap_or(0);
         }
-        ensure!(
-            memory.through == 0 || sources.iter().any(|(seq, _)| *seq == memory.through),
-            "Memory cursor refers to inactive history"
-        );
         // Whole messages only: splitting JSON strings can obscure qualifications.
         // Huge individual user messages cannot be silently truncated.
         let new_sources: Vec<_> = sources
@@ -179,16 +198,18 @@ impl<P: Provider> Agent<P> {
                     break;
                 }
             }
-            ensure!(
-                !batch.is_empty(),
-                "A user message cannot fit the bounded memory extractor; original context is intact"
-            );
+            if batch.is_empty() {
+                emit(AgentEvent::MemoryNotice(
+                    "User memory not updated: a user message is too large for the memory extractor; the handoff still covers it".to_owned(),
+                ));
+                break;
+            }
             let request = request_for(&batch);
             let attempt = store.begin_attempt(&self.session)?;
             let mut tally = usage::Tally::default();
             let reply = self
                 .provider
-                .complete_with_budget(&request, &[], budget, &mut |event| {
+                .complete_json(&request, budget, &mut |event| {
                     tally.observe(&event);
                     // Do not expose provisional memory as a user-facing answer.
                     if !matches!(event, builder_provider::Event::Delta(_)) {
@@ -208,7 +229,7 @@ impl<P: Provider> Agent<P> {
                     text.len() <= MEMORY_BYTES * 4,
                     "Memory update exceeds output budget"
                 );
-                let update: Update = serde_json::from_str(text)?;
+                let update = parse_update(text)?;
                 let next = apply(&memory, &update, &batch)?;
                 store.finish_attempt(
                     attempt,
@@ -225,9 +246,13 @@ impl<P: Provider> Agent<P> {
                 Ok(next) => memory = next,
                 Err(error) => {
                     store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
-                    return Err(
-                        error.context("User memory extraction failed; original context is intact")
-                    );
+                    // Memory is an aid to the checkpoint, never a reason to fail
+                    // it: keep the pins as they were and leave these messages
+                    // for the next checkpoint to try again.
+                    emit(AgentEvent::MemoryNotice(format!(
+                        "User memory not updated ({error:#}); the handoff still covers these messages and the next checkpoint tries them again"
+                    )));
+                    break;
                 }
             }
             memory.through = batch.last().unwrap().0;
@@ -264,6 +289,19 @@ mod tests {
         }
     }
     #[test]
+    fn an_update_may_omit_an_empty_list_or_come_fenced() {
+        let update = parse_update(r#"{"add":[{"seq":1,"quote":"use tabs"}]}"#).unwrap();
+        assert_eq!(update.add, vec![quote(1, "use tabs")]);
+        assert!(update.retire.is_empty());
+        let fenced = parse_update("```json\n{\"retire\":[]}\n```\n").unwrap();
+        assert!(fenced.add.is_empty() && fenced.retire.is_empty());
+        assert!(parse_update("```\n{}\n```").is_ok());
+        // Only the fence is forgiven: prose or unknown fields still fail.
+        assert!(parse_update("Here it is: {}").is_err());
+        assert!(parse_update(r#"{"add":[],"drop":[]}"#).is_err());
+    }
+
+    #[test]
     fn fabricated_rewound_or_non_user_sources_cannot_be_pinned() {
         for sources in [
             vec![source(2, "Do not deploy.")],
@@ -273,7 +311,12 @@ mod tests {
                 add: vec![quote(1, "Deploy now.")],
                 retire: vec![],
             };
-            assert!(apply(&Memory::default(), &update, &sources).is_err());
+            assert!(
+                apply(&Memory::default(), &update, &sources)
+                    .unwrap()
+                    .pins
+                    .is_empty()
+            );
         }
         assert!(
             validate_quote(&quote(2, "deploy"), &[source(2, "Do not deploy.")]).is_ok(),
@@ -299,7 +342,13 @@ mod tests {
                 evidence: quote(1, "Do not deploy."),
             }],
         };
-        assert!(apply(&memory, &update, &[source(1, "Do not deploy.")]).is_err());
+        assert_eq!(
+            apply(&memory, &update, &[source(1, "Do not deploy.")])
+                .unwrap()
+                .pins,
+            memory.pins,
+            "a retirement without newer evidence keeps the pin"
+        );
         update.retire[0].evidence = quote(2, "Deployment is approved now.");
         assert!(
             apply(
