@@ -126,8 +126,8 @@ impl InstructionLoader {
         let mut seen_canonical = BTreeSet::new();
         let mut total_bytes = 0usize;
 
-        let canonical_root = self.workspace_root.canonicalize().ok();
-        let root_agents_canonical = self.workspace_root.join("AGENTS.md").canonicalize().ok();
+        let canonical_root = dunce::canonicalize(&self.workspace_root).ok();
+        let root_agents_canonical = dunce::canonicalize(self.workspace_root.join("AGENTS.md")).ok();
 
         let mut candidates = Vec::new();
         if let Some(config_home) = &self.config_home {
@@ -235,7 +235,7 @@ impl InstructionLoader {
     /// system prompt and conversation KV prefix remain untouched across rounds.
     pub fn load_dynamic_for_paths(&self, touched_paths: &[String]) -> Instructions {
         let mut loaded = Instructions::default();
-        let Ok(canonical_root) = self.workspace_root.canonicalize() else {
+        let Ok(canonical_root) = dunce::canonicalize(&self.workspace_root) else {
             return loaded;
         };
         let normalized_paths: Vec<String> = touched_paths
@@ -960,7 +960,7 @@ fn match_char_class(p: &[char], start: usize, target: char) -> Option<(bool, usi
 
 fn existing_file_canonical(path: &Path) -> Result<Option<PathBuf>> {
     match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(path.canonicalize()?)),
+        Ok(meta) if meta.is_file() => Ok(Some(dunce::canonicalize(path)?)),
         Ok(_) => Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),

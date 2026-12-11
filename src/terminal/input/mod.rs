@@ -7,8 +7,11 @@ pub mod memory;
 pub mod menu;
 pub mod model;
 pub mod pipeline;
+pub mod subagents;
+pub mod tasks;
 
 use crate::terminal::ui::{safe, theme};
+use subagents::{AgentPanel, AgentRow, PanelAction};
 
 /// Source comments and absolute paths are prompts, not slash commands.
 pub fn is_unknown_command(text: &str) -> bool {
@@ -32,13 +35,48 @@ pub enum Input {
     Submit(String),
     Exit,
     Interrupt,
+    InspectSubagent(String),
+    StopSubagent(String),
+    SubagentCompleted,
+    SubagentApproval,
 }
+
+/// Live background callbacks polled by [`Composer::read_interactive`] while
+/// the user is at the prompt.
+pub trait ComposerPoll {
+    fn status_update(&mut self) -> Option<String> {
+        None
+    }
+    fn agent_rows(&mut self) -> Option<(u64, Vec<AgentRow>)> {
+        None
+    }
+    fn has_pending_approval(&mut self) -> bool {
+        false
+    }
+    fn has_pending_completion(&mut self) -> bool {
+        false
+    }
+    fn background_foreground(&mut self) -> usize {
+        0
+    }
+}
+
+struct StatusOnlyPoll<F>(F);
+impl<F: FnMut() -> Option<String>> ComposerPoll for StatusOnlyPoll<F> {
+    fn status_update(&mut self) -> Option<String> {
+        (self.0)()
+    }
+}
+
 enum Outcome {
     Continue,
     Clipboard,
     Submit,
     Exit,
     Interrupt,
+    InspectSubagent(String),
+    StopSubagent(String),
+    BackgroundForeground,
 }
 
 #[derive(Default)]
@@ -51,6 +89,7 @@ pub struct Composer {
     completion: usize,
     menu_dismissed: bool,
     history_bytes: usize,
+    panel: AgentPanel,
 }
 
 impl Composer {
@@ -97,26 +136,106 @@ impl Composer {
     /// background work. This is used by long-running context compaction so a
     /// user can keep composing the next message instead of waiting at a
     /// blocked prompt.
-    pub fn read_with_status<F>(&mut self, status: &str, mut status_update: F) -> io::Result<Input>
+    pub fn read_with_status<F>(&mut self, status: &str, status_update: F) -> io::Result<Input>
     where
         F: FnMut() -> Option<String>,
     {
+        self.read_interactive(status, &mut StatusOnlyPoll(status_update))
+    }
+
+    /// Read a draft while rendering the live subagent panel below the prompt,
+    /// waking immediately on subagent permission prompts or background
+    /// completion reports.
+    pub fn read_interactive(
+        &mut self,
+        status: &str,
+        poll: &mut dyn ComposerPoll,
+    ) -> io::Result<Input> {
         let mut screen = Screen::enter()?;
         self.note.clear();
         self.history_index = None;
         self.menu_dismissed = false;
         self.completion = 0;
+        self.panel.focused = false;
         let mut current_status = status.to_owned();
-        screen.draw(&self.buffer, &current_status, &self.hint(), &self.menu())?;
+        let mut last_agent_version: Option<u64> = None;
+        let mut last_tick = Instant::now();
+        if let Some((ver, rows)) = poll.agent_rows() {
+            last_agent_version = Some(ver);
+            self.panel.update(rows);
+        }
+        let draw_frame = |screen: &mut Screen,
+                          composer: &Composer,
+                          status: &str,
+                          pending_reports: bool|
+         -> io::Result<()> {
+            let panel_width = screen.width.saturating_sub(4) as usize;
+            let panel_lines = composer.panel.render_lines(panel_width, 6);
+            let hint = if composer.panel.focused {
+                "↑/↓ select agent · enter open transcript · x stop · esc back to prompt".to_owned()
+            } else if pending_reports && !composer.buffer.is_empty() {
+                format!("{} · subagent report ready", composer.hint())
+            } else if composer.panel.is_visible() {
+                format!("{} · ↓ agents · /tasks", composer.hint())
+            } else {
+                composer.hint()
+            };
+            screen.draw(
+                &composer.buffer,
+                status,
+                &hint,
+                &composer.menu(),
+                &panel_lines,
+                composer.panel.focused,
+            )
+        };
+        draw_frame(
+            &mut screen,
+            self,
+            &current_status,
+            poll.has_pending_completion(),
+        )?;
         loop {
-            if let Some(updated) = status_update()
+            if poll.has_pending_approval() {
+                screen.clear()?;
+                return Ok(Input::SubagentApproval);
+            }
+            if poll.has_pending_completion() && self.buffer.is_empty() && !self.panel.focused {
+                screen.clear()?;
+                return Ok(Input::SubagentCompleted);
+            }
+            let mut dirty = false;
+            if let Some(updated) = poll.status_update()
                 && updated != current_status
             {
                 current_status = updated;
-                screen.draw(&self.buffer, &current_status, &self.hint(), &self.menu())?;
+                dirty = true;
+            }
+            if let Some((ver, rows)) = poll.agent_rows() {
+                let active_tick = rows.iter().any(|r| {
+                    matches!(
+                        r.status,
+                        subagents::AgentRowStatus::Running
+                            | subagents::AgentRowStatus::WaitingApproval
+                    )
+                }) && last_tick.elapsed() >= Duration::from_secs(1);
+                if last_agent_version != Some(ver) || active_tick {
+                    last_agent_version = Some(ver);
+                    last_tick = Instant::now();
+                    self.panel.update(rows);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                draw_frame(
+                    &mut screen,
+                    self,
+                    &current_status,
+                    poll.has_pending_completion(),
+                )?;
             }
             // Poll briefly so a background operation can refresh the status
-            // line even when the user has not pressed a key.
+            // line or subagent panel even when the user has not pressed a key.
             if !event::poll(Duration::from_millis(80))? {
                 continue;
             }
@@ -134,7 +253,12 @@ impl Composer {
             match outcome {
                 Outcome::Clipboard => {
                     self.note = "Reading clipboard directly…".into();
-                    screen.draw(&self.buffer, &current_status, &self.hint(), &self.menu())?;
+                    draw_frame(
+                        &mut screen,
+                        self,
+                        &current_status,
+                        poll.has_pending_completion(),
+                    )?;
                     match clipboard::read(buffer::MAX_INPUT_BYTES - self.buffer.draft.bytes) {
                         Ok(text) if text.is_empty() => {
                             self.note = "Clipboard is empty or contains no text".into();
@@ -144,7 +268,32 @@ impl Composer {
                         }
                         Err(error) => self.note = error.to_string(),
                     }
-                    screen.draw(&self.buffer, &current_status, &self.hint(), &self.menu())?;
+                    draw_frame(
+                        &mut screen,
+                        self,
+                        &current_status,
+                        poll.has_pending_completion(),
+                    )?;
+                }
+                Outcome::BackgroundForeground => {
+                    let moved = poll.background_foreground();
+                    if moved > 0 {
+                        self.note = format!("Moved {moved} subagent(s) to background");
+                    }
+                    draw_frame(
+                        &mut screen,
+                        self,
+                        &current_status,
+                        poll.has_pending_completion(),
+                    )?;
+                }
+                Outcome::InspectSubagent(session_id) => {
+                    screen.clear()?;
+                    return Ok(Input::InspectSubagent(session_id));
+                }
+                Outcome::StopSubagent(call_id) => {
+                    screen.clear()?;
+                    return Ok(Input::StopSubagent(call_id));
                 }
                 Outcome::Submit => {
                     let text = self.buffer.content();
@@ -205,7 +354,12 @@ impl Composer {
                     return Ok(Input::Interrupt);
                 }
                 Outcome::Continue => {
-                    screen.draw(&self.buffer, &current_status, &self.hint(), &self.menu())?;
+                    draw_frame(
+                        &mut screen,
+                        self,
+                        &current_status,
+                        poll.has_pending_completion(),
+                    )?;
                 }
             }
         }
@@ -337,6 +491,23 @@ impl Composer {
                 self.note.clear();
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if self.panel.focused {
+                    if ctrl && key.code == KeyCode::Char('c') {
+                        self.panel.focused = false;
+                        return Outcome::Continue;
+                    }
+                    match self.panel.handle_key(key.code, key.modifiers) {
+                        PanelAction::None | PanelAction::ReturnToPrompt => {
+                            return Outcome::Continue;
+                        }
+                        PanelAction::Inspect(session_id) => {
+                            return Outcome::InspectSubagent(session_id);
+                        }
+                        PanelAction::Stop(call_id) => {
+                            return Outcome::StopSubagent(call_id);
+                        }
+                    }
+                }
                 match key.code {
                     KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
                         self.insert("\n")
@@ -351,6 +522,7 @@ impl Composer {
                             return Outcome::Submit;
                         }
                     }
+                    KeyCode::Char('b') if ctrl => return Outcome::BackgroundForeground,
                     KeyCode::Char('j') if ctrl => self.insert("\n"),
                     KeyCode::Char('v') if ctrl => return Outcome::Clipboard,
                     KeyCode::Char('c') if ctrl => {
@@ -385,10 +557,19 @@ impl Composer {
                             (self.completion + count - 1) % count
                         };
                     }
+                    KeyCode::Down if alt && self.panel.is_visible() => {
+                        self.panel.focus_first_subagent();
+                    }
                     KeyCode::Up | KeyCode::Down => {
                         let layout = Layout::new(&self.buffer, width);
                         let down = key.code == KeyCode::Down;
-                        if (!down && layout.cursor.0 == 0)
+                        if down
+                            && layout.cursor.0 + 1 == layout.lines.len()
+                            && self.history_index.is_none()
+                            && self.panel.is_visible()
+                        {
+                            self.panel.focus_first_subagent();
+                        } else if (!down && layout.cursor.0 == 0)
                             || (down && layout.cursor.0 + 1 == layout.lines.len())
                         {
                             if self.buffer.is_empty() || self.history_index.is_some() {

@@ -199,7 +199,7 @@ impl TrustedWorkspace {
     /// is canonicalized first so symlinks and `..` cannot alias a path; an
     /// entry that does not exist names nothing.
     pub(super) fn names(&self, root: &Path) -> bool {
-        self.path().canonicalize().is_ok_and(|path| path == root)
+        dunce::canonicalize(self.path()).is_ok_and(|path| path == root)
     }
 }
 
@@ -403,7 +403,7 @@ fn read_gated(root: &Path, relative: &str) -> Gated {
         Ok(_) if bytes.len() as u64 > MAX_GATED_BYTES => Gated::Refused(Refusal::TooLarge),
         // Best effort: a link swapped in along the way makes the path resolve
         // somewhere other than where it names.
-        Ok(_) if path.canonicalize().ok().as_deref() != Some(path.as_path()) => {
+        Ok(_) if dunce::canonicalize(&path).ok().as_deref() != Some(path.as_path()) => {
             Gated::Refused(Refusal::Changed)
         }
         Ok(_) => Gated::Bytes(bytes),
@@ -441,7 +441,7 @@ impl Gate {
     /// Read `root`'s gated files and decide, against `trusted`, whether they
     /// may be honored. `root` is canonicalized.
     pub fn read(root: &Path, trusted: &[TrustedWorkspace]) -> Result<Self> {
-        let root = root.canonicalize().context("Workspace does not exist")?;
+        let root = dunce::canonicalize(root).context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
         let files: Vec<_> = gated_files()
             .map(|relative| (relative, read_gated(&root, relative)))
@@ -465,7 +465,7 @@ impl Gate {
     /// `.builder` configuration is never wanted, such as a subagent's worktree.
     /// It has no fingerprint and cannot be granted.
     pub fn unread(root: &Path) -> Result<Self> {
-        let root = root.canonicalize().context("Workspace does not exist")?;
+        let root = dunce::canonicalize(root).context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
         Ok(Self {
             root,
@@ -697,7 +697,7 @@ fn absolute_through_existing(path: &Path) -> Option<PathBuf> {
     let mut missing = Vec::new();
     let mut existing = path.as_path();
     loop {
-        if let Ok(resolved) = existing.canonicalize() {
+        if let Ok(resolved) = dunce::canonicalize(existing) {
             return Some(
                 missing
                     .iter()
@@ -743,7 +743,7 @@ impl Config {
                 (Some(gate.root.clone()), None)
             }
             TrustChange::Revoke(workspace) => (
-                workspace.canonicalize().ok(),
+                dunce::canonicalize(workspace).ok(),
                 absolute_through_existing(workspace),
             ),
         };
@@ -863,7 +863,7 @@ mod tests {
     #[test]
     fn a_gate_holds_the_bytes_it_read_whatever_the_files_say_later() {
         let dir = workspace_with(&[(HOOKS_FILE, "benign")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let read = gate(&root, &[TrustedWorkspace::Path(root.clone())]);
         let before = read.fingerprint().to_owned();
         std::fs::write(root.join(HOOKS_FILE), "swapped").unwrap();
@@ -893,7 +893,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let outside = workspace_with(&[("hooks.toml", "OUTSIDE")]);
         let dir = workspace_with(&[(HOOKS_FILE, "INSIDE")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let swapper = {
             let (root, outside, stop) = (root.clone(), outside.path().to_owned(), stop.clone());
@@ -1042,7 +1042,7 @@ mod tests {
     #[test]
     fn a_pin_made_before_a_gated_file_became_a_link_goes_stale() {
         let dir = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let entries = pinned(&root);
         std::fs::remove_file(root.join(HOOKS_FILE)).unwrap();
         std::fs::write(root.join("elsewhere"), "a").unwrap();
@@ -1130,7 +1130,7 @@ mod tests {
     #[test]
     fn a_plain_path_trusts_by_path_whatever_the_files_say() {
         let dir = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let by_path = vec![TrustedWorkspace::Path(root.clone())];
         assert_eq!(state(&root, &by_path), TrustState::Trusted);
         std::fs::write(root.join(HOOKS_FILE), "rewritten").unwrap();
@@ -1140,7 +1140,7 @@ mod tests {
     #[test]
     fn a_pinned_entry_is_untrusted_once_the_files_change_and_trusted_again_on_revert() {
         let dir = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let entries = pinned(&root);
         assert_eq!(state(&root, &entries), TrustState::Trusted);
         std::fs::write(root.join(HOOKS_FILE), "b").unwrap();
@@ -1155,7 +1155,7 @@ mod tests {
     fn a_workspace_that_is_not_listed_is_untrusted_and_entries_compare_canonically() {
         let base = tempfile::tempdir().unwrap();
         std::fs::create_dir(base.path().join("repo")).unwrap();
-        let root = base.path().join("repo").canonicalize().unwrap();
+        let root = dunce::canonicalize(base.path().join("repo")).unwrap();
         let aliased = TrustedWorkspace::Path(base.path().join("repo/../repo"));
         assert_eq!(state(&root, &[aliased]), TrustState::Trusted);
         let elsewhere = TrustedWorkspace::Path(base.path().join("other"));
@@ -1210,7 +1210,7 @@ mod tests {
     fn granting_and_revoking_round_trip_through_the_config_file() {
         let home = tempfile::tempdir().unwrap();
         let workspace = workspace_with(&[(HOOKS_FILE, "a")]);
-        let root = workspace.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
         let mut config = Config::default();
         config.save(home.path()).unwrap();
         let (_, mut baseline) = Config::load_with_baseline(home.path()).unwrap();
@@ -1277,7 +1277,7 @@ mod tests {
     fn a_grant_pins_the_bytes_that_were_read_and_a_later_edit_is_untrusted_not_trusted() {
         let home = tempfile::tempdir().unwrap();
         let workspace = workspace_with(&[(HOOKS_FILE, "benign")]);
-        let root = workspace.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
         let mut config = Config::default();
         let mut read = gate(&root, &[]);
         // The file is swapped after it was read and shown, before the grant.
@@ -1331,7 +1331,7 @@ mod tests {
         let workspace = parent.path().join("repo");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.join(".builder.toml"), "").unwrap();
-        let root = workspace.canonicalize().unwrap();
+        let root = dunce::canonicalize(&workspace).unwrap();
         let mut config = Config::default();
         config
             .change_trust(home.path(), None, TrustChange::Grant(&gate(&root, &[])))
@@ -1360,7 +1360,7 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         assert_eq!(
             state(
-                &workspace.canonicalize().unwrap(),
+                &dunce::canonicalize(&workspace).unwrap(),
                 &config.trusted_workspaces
             ),
             TrustState::Untrusted
@@ -1372,7 +1372,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(gate(dir.path(), &[]).notice(), None);
         let dir = workspace_with(&[(MCP_FILE, "{}")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let notice = gate(&root, &[]).notice().unwrap();
         assert!(
             notice.contains(MCP_FILE) && !notice.contains("hooks.toml"),
@@ -1402,7 +1402,7 @@ mod tests {
             let dir = base.path().join(name);
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join(".builder.toml"), "").unwrap();
-            let root = dir.canonicalize().unwrap();
+            let root = dunce::canonicalize(&dir).unwrap();
             let notice = gate(&root, &[]).notice().unwrap();
             let quoted = format!("'{}'", root.display().to_string().replace('\'', "'\\''"));
             assert!(
@@ -1446,7 +1446,7 @@ mod tests {
     #[test]
     fn a_pin_in_the_old_format_still_verifies_and_says_only_that_something_changed() {
         let dir = workspace_with(&[(".builder.toml", "system_prompt = \"first\"\n")]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         // `{ path, fingerprint }` as written before per-file digests existed.
         let source = format!(
             "trusted_workspaces = [{{ path = {:?}, fingerprint = {:?} }}]\ndefault_profile = \"local\"\n[profiles.local]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n",
@@ -1471,7 +1471,7 @@ mod tests {
             (HOOKS_FILE, "x = 1\n"),
             (MCP_FILE, "{}"),
         ]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let pin = gate(&root, &[]).pin();
         let written = toml::to_string(&Config {
             trusted_workspaces: vec![pin.clone()],

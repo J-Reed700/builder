@@ -1,0 +1,411 @@
+//! Per-endpoint concurrency and `llama-gate` model-switch coordination for
+//! background and foreground subagents.
+//!
+//! Enforces three invariants:
+//! 1. **Dynamic concurrency limits**: each endpoint's slot budget updates to
+//!    the latest configured limit on every acquire rather than freezing at the
+//!    first profile's setting.
+//! 2. **Non-blocking routed switches**: on a single-model `llama-gate`
+//!    endpoint, a routed model switch defers cleanly when active subagents are
+//!    running on a different model instead of stalling the main chat
+//!    indefinitely.
+//! 3. **No background swap-back**: once a `llama-gate` endpoint is serving a
+//!    pinned model, newly spawned or follow-up background subagents stay on
+//!    that loaded model instead of reloading the server back to an older model.
+use anyhow::{Result, bail};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Notify, watch};
+
+/// Result of asking [`EndpointCoordinator`] to begin a same-endpoint model
+/// switch.
+pub enum EndpointSwitchDecision {
+    /// No conflicting subagents are running on this endpoint; proceed while
+    /// holding the returned permit.
+    Proceed(EndpointSwitchPermit),
+    /// At least one active subagent on this single-model endpoint is running
+    /// on another model. Defer the transition instead of blocking the main
+    /// chat indefinitely.
+    Deferred { active_count: usize },
+}
+
+/// Model selected for a subagent after applying endpoint pinning rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSubagentModel {
+    pub model: String,
+    /// Original requested model if it had to be pinned to the currently loaded
+    /// `llama-gate` model to avoid swapping VRAM underneath active work.
+    pub pinned_from: Option<String>,
+}
+
+struct SlotPool {
+    in_use: usize,
+    limit: usize,
+    notify: Arc<Notify>,
+}
+
+struct EndpointModelState {
+    active_models: HashMap<String, usize>,
+    pinned_model: Option<String>,
+    switching_to: Option<String>,
+    gate_managed: bool,
+    switch_done: Arc<Notify>,
+}
+
+impl EndpointModelState {
+    fn new() -> Self {
+        Self {
+            active_models: HashMap::new(),
+            pinned_model: None,
+            switching_to: None,
+            gate_managed: false,
+            switch_done: Arc::new(Notify::new()),
+        }
+    }
+
+    fn active_total(&self) -> usize {
+        self.active_models.values().sum()
+    }
+
+    fn active_other_than(&self, model: &str) -> usize {
+        let lower = model.to_ascii_lowercase();
+        self.active_models
+            .iter()
+            .filter(|(k, _)| **k != lower)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}
+
+/// Shared coordinator for per-endpoint concurrency limits and single-model
+/// `llama-gate` switch exclusion.
+pub(super) struct EndpointCoordinator {
+    slots: Arc<Mutex<HashMap<String, SlotPool>>>,
+    models: Arc<Mutex<HashMap<String, EndpointModelState>>>,
+}
+
+impl EndpointCoordinator {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: Arc::new(Mutex::new(HashMap::new())),
+            models: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Acquire a dynamic concurrency slot on `endpoint_key`, updating the
+    /// endpoint's concurrency limit to `budget.max(1)`. Returns `None` if
+    /// `cancel_rx` fires while waiting for a slot.
+    pub(super) async fn acquire_slot(
+        &self,
+        endpoint_key: &str,
+        budget: usize,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Option<EndpointSlotPermit> {
+        let limit = budget.max(1);
+        loop {
+            if *cancel_rx.borrow() {
+                return None;
+            }
+            let notify = {
+                let mut pools = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                let pool = pools
+                    .entry(endpoint_key.to_owned())
+                    .or_insert_with(|| SlotPool {
+                        in_use: 0,
+                        limit,
+                        notify: Arc::new(Notify::new()),
+                    });
+                let prev_limit = pool.limit;
+                pool.limit = limit;
+                if limit > prev_limit {
+                    pool.notify.notify_waiters();
+                }
+                if pool.in_use < pool.limit {
+                    pool.in_use += 1;
+                    return Some(EndpointSlotPermit {
+                        slots: Arc::clone(&self.slots),
+                        endpoint_key: endpoint_key.to_owned(),
+                    });
+                }
+                Arc::clone(&pool.notify)
+            };
+            let notified = notify.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = wait_cancelled(cancel_rx) => return None,
+            }
+        }
+    }
+
+    /// Wait if a switch on `endpoint_key` is currently in flight (returns
+    /// `false` if cancelled while waiting).
+    pub(super) async fn wait_for_inflight_switch(
+        &self,
+        endpoint_key: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        loop {
+            if *cancel_rx.borrow() {
+                return false;
+            }
+            let notify = {
+                let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+                match models.get(endpoint_key) {
+                    Some(state) if state.switching_to.is_some() => Arc::clone(&state.switch_done),
+                    _ => return true,
+                }
+            };
+            let notified = notify.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = wait_cancelled(cancel_rx) => return false,
+            }
+        }
+    }
+
+    pub(super) fn is_gate_managed(&self, endpoint_key: &str) -> bool {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        models
+            .get(endpoint_key)
+            .is_some_and(|state| state.gate_managed)
+    }
+
+    pub(super) fn active_on_endpoint(&self, endpoint_key: &str) -> usize {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        models
+            .get(endpoint_key)
+            .map_or(0, EndpointModelState::active_total)
+    }
+
+    /// Resolve which model a background subagent should run on for
+    /// `endpoint_key`. On a `llama-gate` endpoint, pins to the currently
+    /// loaded/pinned model so background subagents never trigger an unwanted
+    /// VRAM swap underneath the main conversation.
+    pub(super) fn resolve_subagent_model(
+        &self,
+        endpoint_key: &str,
+        requested_model: &str,
+        gate_active: bool,
+        gate_loaded_model: Option<&str>,
+    ) -> ResolvedSubagentModel {
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let state = models
+            .entry(endpoint_key.to_owned())
+            .or_insert_with(EndpointModelState::new);
+        if gate_active {
+            state.gate_managed = true;
+        }
+        if !state.gate_managed {
+            return ResolvedSubagentModel {
+                model: requested_model.to_owned(),
+                pinned_from: None,
+            };
+        }
+        let effective_loaded = state
+            .switching_to
+            .clone()
+            .or_else(|| state.pinned_model.clone())
+            .or_else(|| gate_loaded_model.map(str::to_owned));
+        if let Some(loaded) = effective_loaded {
+            if !loaded.eq_ignore_ascii_case(requested_model) {
+                return ResolvedSubagentModel {
+                    model: loaded,
+                    pinned_from: Some(requested_model.to_owned()),
+                };
+            }
+        } else {
+            state.pinned_model = Some(requested_model.to_owned());
+        }
+        ResolvedSubagentModel {
+            model: requested_model.to_owned(),
+            pinned_from: None,
+        }
+    }
+
+    /// Atomically validate and register an active subagent run on
+    /// `endpoint_key` using `model`. Closes any TOCTOU window between model
+    /// resolution and a concurrent routed switch.
+    pub(super) fn register_run(
+        &self,
+        endpoint_key: &str,
+        model: &str,
+        gate_active: bool,
+    ) -> Result<EndpointRunGuard> {
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let state = models
+            .entry(endpoint_key.to_owned())
+            .or_insert_with(EndpointModelState::new);
+        if gate_active {
+            state.gate_managed = true;
+        }
+        if state.gate_managed {
+            if let Some(target) = &state.switching_to
+                && !target.eq_ignore_ascii_case(model)
+            {
+                bail!(
+                    "Endpoint is switching to {target}; cannot start a subagent on {model} until the switch completes"
+                );
+            }
+            if let Some(pinned) = &state.pinned_model
+                && !pinned.eq_ignore_ascii_case(model)
+            {
+                bail!(
+                    "Endpoint is pinned to {pinned}; background subagents cannot reload llama-gate to {model}"
+                );
+            }
+            if state.pinned_model.is_none() {
+                state.pinned_model = Some(model.to_owned());
+            }
+        }
+        let lower = model.to_ascii_lowercase();
+        *state.active_models.entry(lower.clone()).or_insert(0) += 1;
+        Ok(EndpointRunGuard {
+            models: Arc::clone(&self.models),
+            endpoint_key: endpoint_key.to_owned(),
+            model_lower: lower,
+        })
+    }
+
+    /// Non-blocking check before a same-endpoint routed model switch.
+    ///
+    /// On a `llama-gate` endpoint, returns [`EndpointSwitchDecision::Deferred`]
+    /// immediately if any active subagent is using a different model, rather
+    /// than blocking the main chat indefinitely.
+    pub(super) fn try_begin_switch(
+        &self,
+        endpoint_key: &str,
+        to_model: &str,
+        gate_active: bool,
+        gate_loaded_model: Option<&str>,
+    ) -> EndpointSwitchDecision {
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let state = models
+            .entry(endpoint_key.to_owned())
+            .or_insert_with(EndpointModelState::new);
+        if gate_active {
+            state.gate_managed = true;
+            if state.pinned_model.is_none()
+                && let Some(loaded) = gate_loaded_model
+            {
+                state.pinned_model = Some(loaded.to_owned());
+            }
+        }
+        if !state.gate_managed {
+            return EndpointSwitchDecision::Proceed(EndpointSwitchPermit {
+                models: Arc::clone(&self.models),
+                endpoint_key: endpoint_key.to_owned(),
+                claimed_switch: false,
+                committed: false,
+            });
+        }
+        if state.switching_to.is_some() {
+            return EndpointSwitchDecision::Deferred {
+                active_count: state.active_total().max(1),
+            };
+        }
+        let conflicting = state.active_other_than(to_model);
+        if conflicting > 0 {
+            return EndpointSwitchDecision::Deferred {
+                active_count: conflicting,
+            };
+        }
+        state.switching_to = Some(to_model.to_owned());
+        EndpointSwitchDecision::Proceed(EndpointSwitchPermit {
+            models: Arc::clone(&self.models),
+            endpoint_key: endpoint_key.to_owned(),
+            claimed_switch: true,
+            committed: false,
+        })
+    }
+}
+
+/// RAII concurrency slot permit on an endpoint.
+pub(super) struct EndpointSlotPermit {
+    slots: Arc<Mutex<HashMap<String, SlotPool>>>,
+    endpoint_key: String,
+}
+
+impl Drop for EndpointSlotPermit {
+    fn drop(&mut self) {
+        let mut pools = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = pools.get_mut(&self.endpoint_key) {
+            pool.in_use = pool.in_use.saturating_sub(1);
+            pool.notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII registration of an active subagent run's model on an endpoint.
+/// Automatically unregisters on normal exit, cancellation, or worker panic.
+pub(super) struct EndpointRunGuard {
+    models: Arc<Mutex<HashMap<String, EndpointModelState>>>,
+    endpoint_key: String,
+    model_lower: String,
+}
+
+impl Drop for EndpointRunGuard {
+    fn drop(&mut self) {
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = models.get_mut(&self.endpoint_key)
+            && let Some(count) = state.active_models.get_mut(&self.model_lower)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active_models.remove(&self.model_lower);
+            }
+        }
+    }
+}
+
+/// RAII permit held while a same-endpoint model switch is executing.
+pub struct EndpointSwitchPermit {
+    models: Arc<Mutex<HashMap<String, EndpointModelState>>>,
+    endpoint_key: String,
+    claimed_switch: bool,
+    committed: bool,
+}
+
+impl EndpointSwitchPermit {
+    /// Finalize the switch and pin `model` as the loaded model when the
+    /// endpoint is managed by `llama-gate` (or when `gate_switched` is true).
+    pub fn commit(mut self, model: &str, gate_switched: bool) {
+        self.committed = true;
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = models.get_mut(&self.endpoint_key) {
+            if self.claimed_switch {
+                state.switching_to = None;
+            }
+            if gate_switched || state.gate_managed {
+                state.gate_managed = true;
+                state.pinned_model = Some(model.to_owned());
+            }
+            state.switch_done.notify_waiters();
+        }
+    }
+}
+
+impl Drop for EndpointSwitchPermit {
+    fn drop(&mut self) {
+        if self.committed || !self.claimed_switch {
+            return;
+        }
+        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = models.get_mut(&self.endpoint_key) {
+            state.switching_to = None;
+            state.switch_done.notify_waiters();
+        }
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}

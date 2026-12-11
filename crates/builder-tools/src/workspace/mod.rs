@@ -166,7 +166,7 @@ impl Workspace {
     }
 
     fn build(root: &Path, gate: &Gate, config_dir: &Path, policy: WorkspacePolicy) -> Result<Self> {
-        let root = root.canonicalize().context("Workspace does not exist")?;
+        let root = dunce::canonicalize(root).context("Workspace does not exist")?;
         ensure!(root.is_dir(), "Workspace must be a directory");
         ensure!(
             gate.root() == root,
@@ -354,7 +354,7 @@ impl Workspace {
             );
             verify_no_symlink_ancestors(&self.root, parent)?;
             std::fs::create_dir_all(parent)?;
-            let canonical_parent = parent.canonicalize()?;
+            let canonical_parent = dunce::canonicalize(parent)?;
             ensure!(
                 canonical_parent.starts_with(&self.root),
                 "Created parent directory escapes the workspace"

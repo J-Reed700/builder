@@ -32,8 +32,10 @@ max_output_tokens = 1024
             # Browse the existing slash menu, without typing a settings command.
             mark = len(terminal.output)
             terminal.send("/")
+            terminal.expect("› /help", mark)
+            terminal.send(b"\x1b[B\x1b[B\x1b[B")
             terminal.expect("Pipeline features and budgets", mark)
-            terminal.send(b"\x1b[B\x1b[B\r")
+            terminal.send(b"\r")
             terminal.expect("/settings", mark)
             terminal.send(b"\r")
             terminal.expect("Pipeline settings", mark)

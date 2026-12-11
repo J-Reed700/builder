@@ -418,13 +418,9 @@ fn are_near_duplicates(a: &ScoredRecord, b: &ScoredRecord, min_similarity: f64) 
         return true;
     }
     let min_len = a.norm_text.len().min(b.norm_text.len());
-    if min_len >= 16
+    min_len >= 16
         && (a.norm_text.contains(&b.norm_text) || b.norm_text.contains(&a.norm_text))
         && (sim >= 0.50 || share_evidence_path(&a.memory, &b.memory))
-    {
-        return true;
-    }
-    false
 }
 
 fn share_evidence_path(a: &Memory, b: &Memory) -> bool {

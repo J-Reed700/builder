@@ -81,7 +81,7 @@ impl Workspace {
                 );
                 verify_no_symlink_ancestors(&self.root, parent)?;
                 std::fs::create_dir_all(parent)?;
-                let canonical_parent = parent.canonicalize()?;
+                let canonical_parent = dunce::canonicalize(parent)?;
                 ensure!(
                     canonical_parent.starts_with(&self.root),
                     "Created parent directory escapes the workspace"

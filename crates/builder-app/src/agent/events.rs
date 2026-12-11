@@ -103,14 +103,27 @@ pub enum AgentEvent {
     /// at most about once a second; finished tool calls always are.
     SubagentProgress {
         call_id: String,
+        session_id: Option<String>,
         description: String,
+        model: String,
         actions: usize,
         /// Model rounds started.
         round: usize,
         /// Its tools are done and the model is writing its report.
         reporting: bool,
+        /// Calibrated prompt size of the subagent's latest request.
+        context_used: usize,
+        /// Effective context window of the subagent's model, when known.
+        context_window: Option<usize>,
+        /// Cumulative prompt + output tokens consumed by this subagent.
+        total_tokens: u64,
+        /// Elapsed wall-clock time since the subagent started, in milliseconds.
+        elapsed_ms: u64,
         activity: SubagentActivity,
     },
+    /// Lifecycle notice about background subagents (e.g. moved to background,
+    /// waiting for active subagents before switching models).
+    SubagentNotice(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]

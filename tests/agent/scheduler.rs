@@ -18,7 +18,7 @@ fn definition(home: &Path) -> Definition {
     Definition {
         name: "Scheduled inspection".into(),
         prompt: "Read the project and report its status".into(),
-        workspace: home.canonicalize().unwrap(),
+        workspace: dunce::canonicalize(home).unwrap(),
         profile: "local".into(),
         cadence: Cadence::Every { seconds: 60 },
         access: Access::ReadOnly,
@@ -74,10 +74,12 @@ async fn serve_once(home: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Wait briefly for any sibling test's `fork()`..`execve()` window to release an
+/// Wait for any sibling test's `fork()`..`execve()` window to release an
 /// inherited `O_CLOEXEC` `scheduler.lock` descriptor before asserting idle state.
+/// A loaded CI runner has held one past 2 s; a lock that is really kept never
+/// clears, so the wait cannot hide one.
 async fn assert_scheduler_idle(store: &Store) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while store.scheduler_running().unwrap() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -443,7 +445,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
             config
                 .trusted_workspaces
                 .push(builder_config::TrustedWorkspace::Path(
-                    home.path().canonicalize().unwrap(),
+                    dunce::canonicalize(home.path()).unwrap(),
                 ));
             config.save(home.path()).unwrap();
         }

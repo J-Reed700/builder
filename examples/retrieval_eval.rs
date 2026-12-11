@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
     let path = std::env::args_os()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("Pass a JSON case manifest"))?;
-    let path = PathBuf::from(path).canonicalize()?;
+    let path = dunce::canonicalize(PathBuf::from(path))?;
     let mut bytes = Vec::new();
     std::fs::File::open(&path)?
         .take(4 * 1024 * 1024 + 1)

@@ -87,6 +87,8 @@ pub enum Action {
         apply_patch: bool,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        background: Option<bool>,
     },
     Shell {
         command: String,
@@ -289,6 +291,7 @@ impl Action {
                 isolation,
                 apply_patch,
                 model,
+                background,
             } => {
                 let mut tags = Vec::new();
                 if isolation.as_deref() == Some("worktree") {
@@ -296,6 +299,9 @@ impl Action {
                 }
                 if *apply_patch {
                     tags.push("apply_patch".to_owned());
+                }
+                if *background == Some(true) {
+                    tags.push("background".to_owned());
                 }
                 if let Some(model) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
                     tags.push(format!("model={model}"));

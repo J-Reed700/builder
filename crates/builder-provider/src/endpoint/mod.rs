@@ -808,6 +808,13 @@ impl Provider for Endpoint {
         self.props().await.and_then(|props| props.slots)
     }
 
+    fn background_provider(
+        &self,
+        profile: &Profile,
+    ) -> Result<Option<Box<dyn crate::DynProvider + Send + Sync>>> {
+        Ok(Some(Box::new(Endpoint::new(profile.clone())?)))
+    }
+
     async fn gate_status(&self) -> Option<GateStatus> {
         Endpoint::gate_status(self).await
     }

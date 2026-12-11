@@ -74,5 +74,8 @@
       "error": null
     }
   ],
+  "subagents": [],
+  "subagent_version": 0,
+  "subagent_approvals": [],
   "max_concurrent_runs": 4
 }

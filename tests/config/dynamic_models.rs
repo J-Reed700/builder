@@ -702,7 +702,7 @@ async fn set_save_writes_only_the_session_overrides_when_project_and_flag_layers
     );
     let mut config = Config::load(home.path()).unwrap();
     config.trusted_workspaces = vec![builder_config::TrustedWorkspace::Path(
-        workspace.path().canonicalize().unwrap(),
+        dunce::canonicalize(workspace.path()).unwrap(),
     )];
     config.save(home.path()).unwrap();
     std::fs::write(

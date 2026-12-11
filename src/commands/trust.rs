@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn a_changed_workspace_says_so() {
         let dir = workspace(&[(HOOKS_FILE, HOOKS)]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let stale = [builder_config::TrustedWorkspace::Pinned {
             path: root.clone(),
             fingerprint: "old".into(),
@@ -1122,7 +1122,7 @@ mod tests {
         )
         .unwrap();
         let dir = workspace(&[(HOOKS_FILE, HOOKS)]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let mut trusted = Gate::read(
             &root,
             &[builder_config::TrustedWorkspace::Path(root.clone())],
@@ -1334,7 +1334,7 @@ mod tests {
             (".builder.toml", "system_prompt = \"first\"\n"),
             (HOOKS_FILE, HOOKS),
         ]);
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let pins = [Gate::read(&root, &[]).unwrap().pin()];
         std::fs::write(root.join(".builder.toml"), "system_prompt = \"first\"\n\n").unwrap();
         let gate = Gate::read(&root, &pins).unwrap();

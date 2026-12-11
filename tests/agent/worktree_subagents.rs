@@ -179,6 +179,9 @@ fn init_git_repo(dir: &Path) {
         );
     };
     run(&["init"]);
+    // The tests compare bytes, so the runner's own line-ending setting (Git for
+    // Windows checks text out with CRLF) must not apply.
+    run(&["config", "core.autocrlf", "false"]);
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(
         dir.join("src/lib.rs"),
@@ -228,6 +231,28 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         init_git_repo(root.path());
         Self::from_dirs(home, root)
+    }
+
+    /// A repository checked out as Git for Windows does by default: LF in the
+    /// commits, CRLF in the working files.
+    fn new_git_crlf() -> Self {
+        let f = Self::new_git();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(f.root.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["config", "core.autocrlf", "true"]);
+        fs::remove_file(f.root.path().join("src/lib.rs")).unwrap();
+        git(&["checkout", "--", "src/lib.rs"]);
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("src/lib.rs")).unwrap(),
+            "pub fn answer() -> i32 {\r\n    41\r\n}\r\n"
+        );
+        f
     }
 
     fn new_non_git() -> Self {
@@ -447,6 +472,56 @@ async fn worktree_subagent_apply_patch_applies_clean_changes_and_marks_changed()
     assert_eq!(
         f.store.tool_outcomes(&f.session).unwrap()["wt-apply"],
         ToolOutcome::Changed
+    );
+}
+
+#[tokio::test]
+async fn a_crlf_checkout_of_the_baseline_is_not_drift_and_takes_the_change() {
+    let mut f = Fixture::new_git_crlf();
+    let prompt = "Update answer() to 42.";
+    let router = WorktreeRouter::new(
+        vec![
+            calls(&[(
+                "wt-crlf",
+                "subagent",
+                json!({
+                    "description": "apply to a CRLF checkout",
+                    "prompt": prompt,
+                    "isolation": "worktree",
+                    "apply_patch": true
+                }),
+            )]),
+            Message::text(Role::Assistant, "Applied."),
+        ],
+        vec![(
+            prompt,
+            vec![
+                calls(&[("r1", "read_file", json!({"path": "src/lib.rs"}))]),
+                calls(&[(
+                    "e1",
+                    "edit_file",
+                    json!({"path": "src/lib.rs", "old": "41", "new": "42"}),
+                )]),
+                Message::text(Role::Assistant, "Done."),
+            ],
+        )],
+    );
+
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
+    agent
+        .run(&mut f.store, &mut |_| {}, &mut |_| true)
+        .await
+        .unwrap();
+
+    let report = f.store.tool_result(&f.session, "wt-crlf").unwrap().unwrap();
+    assert!(
+        report.contains("Applied to parent: yes (1 files applied to parent workspace)"),
+        "{report}"
+    );
+    // The worktree checks out as the parent does, so the line endings stay.
+    assert_eq!(
+        fs::read_to_string(f.root.path().join("src/lib.rs")).unwrap(),
+        "pub fn answer() -> i32 {\r\n    42\r\n}\r\n"
     );
 }
 
@@ -679,6 +754,7 @@ async fn plan_mode_blocks_worktree_subagents_while_allowing_readonly_subagents()
             &mut |_| true,
             RunOptions {
                 router: Some(&mut plan_router),
+                subagents: None,
             },
         )
         .await

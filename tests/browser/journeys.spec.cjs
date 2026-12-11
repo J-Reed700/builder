@@ -1,6 +1,6 @@
 const { readFile } = require('node:fs/promises');
 const { join } = require('node:path');
-const { test, expect, answer, write, login, send, finished, drawer, option } = require('./fixture.cjs');
+const { test, expect, answer, write, login, send, finished, decide, drawer, option } = require('./fixture.cjs');
 
 test('login errors recover, remembered sessions survive reload, and disconnect clears access', async ({ page, host }) => {
   await page.goto(host.url); await page.getByLabel('Host access token').fill('invalid');
@@ -40,7 +40,7 @@ for (const allow of [true, false]) {
     await expect(page.locator('#approval')).toBeVisible();
     await expect(page.locator('#action')).toContainText('result.txt');
     await expect(readFile(join(host.workspace, 'result.txt'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-    await page.getByRole('button', { name: allow ? 'Allow once' : 'Deny', exact: true }).click();
+    await decide(page, allow ? 'Allow once' : 'Deny');
     if (allow) await finished(page);
     else { await expect(page.locator('#phase')).toHaveText('Stopped · inspect history'); await expect(page.locator('#chat-error')).toContainText('Blocked'); }
     await expect(page.locator('#approval')).not.toBeVisible();
@@ -138,7 +138,7 @@ test('selected subfolder scopes a real tool write and existing chats keep that f
   await page.getByRole('button', { name: 'src/', exact: true }).click();
   await page.getByRole('button', { name: 'Use this folder', exact: true }).click();
   // The host's default --approval ceiling is ask, so the write is approved once.
-  await send(page, 'write in src'); await page.getByRole('button', { name: 'Allow once', exact: true }).click(); await finished(page);
+  await send(page, 'write in src'); await decide(page, 'Allow once'); await finished(page);
   expect(await readFile(join(host.workspace, 'src', 'scoped.txt'), 'utf8')).toBe('inside src');
   await expect(readFile(join(host.workspace, 'scoped.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(page.locator('#folder')).toBeDisabled(); await expect(page.locator('#folder')).toHaveText('src');
