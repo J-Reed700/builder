@@ -7,6 +7,7 @@ pub mod memory;
 pub mod menu;
 pub mod model;
 pub mod pipeline;
+pub mod sessions;
 pub mod subagents;
 pub mod tasks;
 

@@ -109,7 +109,8 @@ pub enum Command {
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<String>,
     },
-    /// Reopen a saved session and retry any unfinished turn.
+    /// Reopen a saved session and retry any unfinished turn. Without SESSION,
+    /// pick one from a list (the most recent when not run at a terminal).
     Resume { session: Option<String> },
     /// List durable sessions.
     Sessions,
