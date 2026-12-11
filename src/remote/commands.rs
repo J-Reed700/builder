@@ -19,6 +19,14 @@ fn commands() -> Value {
                 "name": command.name,
                 "summary": command.summary,
                 "usage": command.usage,
+                "options": command
+                    .options
+                    .iter()
+                    .map(|option| json!({
+                        "term": option.term,
+                        "description": option.description,
+                    }))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();

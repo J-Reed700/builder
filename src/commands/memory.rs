@@ -406,6 +406,60 @@ mod tests {
         home.repl("consolidate").await.unwrap();
     }
 
+    /// The `/memory` help row must stay in step with the grammar this REPL
+    /// parses: every documented subcommand parses here, and the row documents
+    /// exactly the subcommands a session runs. The CLI-only variants
+    /// (enable, disable, task, refresh, index) are absent on purpose; they
+    /// run from the command line, not from a session.
+    #[test]
+    fn the_help_row_documents_exactly_the_subcommands_this_repl_runs() {
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == "/memory")
+            .expect("the /memory row is in the command table");
+        let documented: Vec<&str> = row
+            .options
+            .iter()
+            .map(|option| option.term.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(
+            documented,
+            [
+                "status",
+                "list",
+                "get",
+                "search",
+                "remember",
+                "forget",
+                "pin",
+                "unpin",
+                "consolidate",
+                "browse"
+            ],
+            "the /memory help row and the REPL grammar drifted apart"
+        );
+        // Each documented term parses here in a session-shaped invocation.
+        for (term, sample) in [
+            ("status", "status"),
+            ("list", "list"),
+            ("get", "get a-key"),
+            ("search", "search words"),
+            ("remember", "remember a-key text"),
+            ("forget", "forget a-key"),
+            ("pin", "pin a-key"),
+            ("unpin", "unpin a-key"),
+            ("consolidate", "consolidate"),
+            ("browse", "browse"),
+        ] {
+            assert!(
+                documented.contains(&term),
+                "{term} parses in the REPL but is not documented"
+            );
+            parse_repl(sample)
+                .unwrap_or_else(|error| panic!("`/memory {sample}` does not parse: {error}"));
+        }
+    }
+
     #[test]
     fn refresh_extracts_with_the_extraction_profile_else_the_small_one_else_the_chat_profile() {
         let dir = tempfile::tempdir().unwrap();
