@@ -129,11 +129,24 @@ impl fmt::Display for RoleTarget {
     }
 }
 
+/// Default maximum Implement -> Review rework cycles during `/plan execute --auto`.
+pub const DEFAULT_MAX_REVIEW_CYCLES: u8 = 3;
+/// Upper bound on `routing.max_review_cycles`.
+pub const MAX_REVIEW_CYCLES_LIMIT: u8 = 10;
+
+fn default_max_review_cycles() -> u8 {
+    DEFAULT_MAX_REVIEW_CYCLES
+}
+
+fn is_default_max_review_cycles(value: &u8) -> bool {
+    *value == DEFAULT_MAX_REVIEW_CYCLES
+}
+
 /// Optional swap-minimizing macro-phase routing configuration for a [`Profile`].
 ///
 /// Existing configs without `[profiles.<name>.routing]` default to empty and
 /// preserve single-model behavior identically.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoleRouting {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,6 +164,26 @@ pub struct RoleRouting {
     /// leaves the local model loaded) when repeated stall recovery triggers.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub escalate_on_stall: bool,
+    /// Maximum automated Implement <-> Review cycles for `/plan execute --auto`
+    /// before returning remaining findings to the user (1..=10, default 3).
+    #[serde(
+        default = "default_max_review_cycles",
+        skip_serializing_if = "is_default_max_review_cycles"
+    )]
+    pub max_review_cycles: u8,
+}
+
+impl Default for RoleRouting {
+    fn default() -> Self {
+        Self {
+            planner: None,
+            implementer: None,
+            reviewer: None,
+            small: None,
+            escalate_on_stall: false,
+            max_review_cycles: DEFAULT_MAX_REVIEW_CYCLES,
+        }
+    }
 }
 
 impl RoleRouting {
@@ -170,6 +203,7 @@ impl RoleRouting {
             && self.reviewer.is_none()
             && self.small.is_none()
             && !self.escalate_on_stall
+            && self.max_review_cycles == DEFAULT_MAX_REVIEW_CYCLES
     }
 
     /// Whether any macro phase is routed. `small` is not a phase.
@@ -190,6 +224,10 @@ impl RoleRouting {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=MAX_REVIEW_CYCLES_LIMIT).contains(&self.max_review_cycles),
+            "routing.max_review_cycles must be between 1 and {MAX_REVIEW_CYCLES_LIMIT}"
+        );
         self.targets()
             .try_for_each(|(role, target)| target.validate(role))
     }

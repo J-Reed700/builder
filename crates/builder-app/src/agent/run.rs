@@ -1,4 +1,5 @@
 //! Model-round orchestration. Persist only complete, validated responses.
+use super::execution::ToolRunPolicy;
 use super::guard::{
     failed_tool_streak, invalid_tool_call_id, no_progress_streak, step_focus,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
@@ -9,6 +10,7 @@ use super::progress::{
 };
 use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::usage;
+use super::workflow::{AutomatedPlanWorkflow, WorkflowDecision};
 use super::{
     Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, RunOptions,
     SubagentManager, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
@@ -117,13 +119,16 @@ struct RunSetup {
 }
 
 impl RunSetup {
-    async fn build<P: Provider>(agent: &Agent<P>) -> Self {
+    async fn build<P: Provider>(agent: &Agent<P>, include_phase_handoff: bool) -> Self {
         let capacity = if agent.profile.tools && agent.profile.pipeline.subagents {
             agent.provider.parallel_capacity().await
         } else {
             None
         };
         let mut definitions = build_static_tool_definitions(&agent.profile, agent.memory.is_some());
+        if agent.profile.tools && include_phase_handoff {
+            definitions.push(builder_tools::phase_handoff_definition());
+        }
         if agent.profile.tools
             && let Some(extensions) = &agent.extensions
         {
@@ -247,6 +252,7 @@ impl<P: Provider> Agent<P> {
             &mut allowance,
             mode,
             options.subagents,
+            options.workflow,
         )
         .await
     }
@@ -268,6 +274,7 @@ impl<P: Provider> Agent<P> {
             allowance,
             Mode::default(),
             None,
+            None,
         )
         .await
     }
@@ -285,6 +292,7 @@ async fn route_round<P: Provider>(
     setup: &mut RunSetup,
     allowance: &mut OutputAllowance,
     subagents: Option<&SubagentManager>,
+    include_phase_handoff: bool,
     emit: &mut dyn FnMut(AgentEvent),
 ) -> Result<bool> {
     let Access::Routed { agent, router } = access else {
@@ -318,7 +326,7 @@ async fn route_round<P: Provider>(
     if let Some(fit) = agent.context_fit().await {
         emit(AgentEvent::MemoryNotice(fit.notice()));
     }
-    *setup = RunSetup::build(agent).await;
+    *setup = RunSetup::build(agent, include_phase_handoff).await;
     *allowance = OutputAllowance::new(agent.profile.max_output_tokens);
     let window = agent.effective_context().await;
     super::request_notes::announce(&agent.notes_shown, &agent.profile, window, emit);
@@ -345,6 +353,7 @@ async fn run_loop<P: Provider>(
     allowance: &mut OutputAllowance,
     mode: Mode,
     subagents: Option<Arc<SubagentManager>>,
+    mut workflow: Option<AutomatedPlanWorkflow>,
 ) -> Result<()> {
     if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
@@ -352,7 +361,8 @@ async fn run_loop<P: Provider>(
     if let Some(memory) = &access.agent().memory {
         memory.reset_network();
     }
-    let mut setup = RunSetup::build(access.agent()).await;
+    let include_phase_handoff = workflow.is_some();
+    let mut setup = RunSetup::build(access.agent(), include_phase_handoff).await;
     let window = access.agent().effective_context().await;
     super::request_notes::announce(
         &access.agent().notes_shown,
@@ -367,17 +377,79 @@ async fn run_loop<P: Provider>(
         if access.agent().max_rounds.is_some_and(|cap| round >= cap) {
             break;
         }
-        access
+        let handoff = access
             .agent()
             .recover_tools(
                 store,
                 emit,
                 approve,
-                mode.plan,
-                access.stall_handoff(),
-                subagents.as_ref(),
+                ToolRunPolicy {
+                    plan_mode: mode.plan,
+                    no_progress_since: access.stall_handoff(),
+                    subagents: subagents.as_ref(),
+                    workflow: workflow.as_ref(),
+                },
             )
             .await?;
+        if let (Some(signal), Some(wf)) = (handoff, workflow.as_mut()) {
+            match wf.apply_handoff(signal.outcome, signal.summary) {
+                Ok(WorkflowDecision::Transition {
+                    next_stage,
+                    phase,
+                    reason,
+                    handoff_prompt,
+                    banner,
+                    ..
+                }) => {
+                    emit(AgentEvent::WorkflowStageChanged {
+                        stage: next_stage.label().to_owned(),
+                        cycle: next_stage.cycle(),
+                        max_cycles: wf.max_review_cycles(),
+                        detail: banner,
+                    });
+                    if let Access::Routed { router, .. } = &access {
+                        let proposal = router.propose_workflow_phase(phase, reason)?;
+                        route_round(
+                            &mut access,
+                            proposal,
+                            &mut setup,
+                            allowance,
+                            subagents.as_deref(),
+                            include_phase_handoff,
+                            emit,
+                        )
+                        .await?;
+                    }
+                    store.append(
+                        &access.agent().session,
+                        &Message::text(Role::User, handoff_prompt),
+                    )?;
+                    state.counters = Counters::default();
+                    state.round = None;
+                }
+                Ok(WorkflowDecision::Finish {
+                    banner,
+                    final_message,
+                    ..
+                }) => {
+                    emit(AgentEvent::WorkflowStageChanged {
+                        stage: "done".to_owned(),
+                        cycle: wf.stage().cycle(),
+                        max_cycles: wf.max_review_cycles(),
+                        detail: banner,
+                    });
+                    emit(AgentEvent::Model(Event::Delta(final_message.clone())));
+                    store.append(
+                        &access.agent().session,
+                        &Message::text(Role::Assistant, final_message),
+                    )?;
+                    return Ok(());
+                }
+                Err(reason) => {
+                    emit(AgentEvent::MemoryNotice(reason));
+                }
+            }
+        }
         let messages = store.messages(&access.agent().session)?;
         if !pending(&messages) {
             return Ok(());
@@ -428,6 +500,7 @@ async fn run_loop<P: Provider>(
                 &mut setup,
                 allowance,
                 subagents.as_deref(),
+                include_phase_handoff,
                 emit,
             )
             .await?
@@ -481,6 +554,11 @@ async fn run_loop<P: Provider>(
         }
 
         let remaining = access.agent().max_rounds.map(|cap| cap - round);
+        let workflow_guidance = workflow
+            .as_ref()
+            .filter(|wf| !wf.is_finished())
+            .map(AutomatedPlanWorkflow::runtime_guidance);
+        let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
         let (request_messages, raw) = access
             .agent()
             .prepare_request(
@@ -493,7 +571,7 @@ async fn run_loop<P: Provider>(
                     parallel_notice: setup.parallel_notice.as_ref(),
                     remaining,
                     phase: &facts.phase,
-                    guidance: round_plan.guidance.take(),
+                    guidance,
                     continuation: round_plan.continuation.take(),
                     todo_packet: round_plan.todo_packet.take(),
                     effective_context_tokens,
@@ -591,7 +669,18 @@ async fn run_loop<P: Provider>(
                     emit,
                 )? {
                     ResponseOutcome::Continue => continue,
-                    ResponseOutcome::Done => return Ok(()),
+                    ResponseOutcome::Done => {
+                        if let Some(wf) = workflow.as_mut()
+                            && let Some(nudge) = wf.take_plain_text_nudge()
+                        {
+                            store.append(
+                                &access.agent().session,
+                                &Message::text(Role::User, nudge),
+                            )?;
+                            continue;
+                        }
+                        return Ok(());
+                    }
                     ResponseOutcome::Committed => {}
                 }
             }
@@ -635,6 +724,7 @@ async fn run_loop<P: Provider>(
                                 &mut setup,
                                 allowance,
                                 subagents.as_deref(),
+                                include_phase_handoff,
                                 emit,
                             )
                             .await
@@ -665,9 +755,12 @@ async fn run_loop<P: Provider>(
                 store,
                 emit,
                 approve,
-                mode.plan,
-                access.stall_handoff(),
-                subagents.as_ref(),
+                ToolRunPolicy {
+                    plan_mode: mode.plan,
+                    no_progress_since: access.stall_handoff(),
+                    subagents: subagents.as_ref(),
+                    workflow: workflow.as_ref(),
+                },
             )
             .await?;
         return Ok(());
@@ -676,6 +769,20 @@ async fn run_loop<P: Provider>(
         "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
         access.agent().max_rounds.unwrap_or_default()
     )
+}
+
+fn combine_guidance(workflow: Option<Message>, round: Option<Message>) -> Option<Message> {
+    match (workflow, round) {
+        (Some(w), Some(r)) => Some(Message::text(
+            Role::System,
+            format!(
+                "{}\n\n{}",
+                w.content.unwrap_or_default(),
+                r.content.unwrap_or_default()
+            ),
+        )),
+        (w, r) => w.or(r),
+    }
 }
 
 fn build_parallel_notice(profile: &Profile, capacity: Option<usize>) -> Option<Message> {

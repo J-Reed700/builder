@@ -406,6 +406,22 @@ impl Renderer {
                     ))
                 );
             }
+            AgentEvent::WorkflowStageChanged {
+                stage,
+                cycle,
+                max_cycles,
+                detail,
+            } => {
+                self.finish_stream();
+                self.clear_spinner();
+                eprintln!(
+                    "\n  {}",
+                    theme::accent(&format!(
+                        "▸ workflow [{stage} {cycle}/{max_cycles}] · {}",
+                        safe(&detail)
+                    ))
+                );
+            }
         }
     }
     /// The status line for running tools. A redraw keeps the group's elapsed
