@@ -145,10 +145,10 @@ pub(super) struct Contents {
 impl Policy {
     pub(super) fn new(options: &RemoteOptions, folder: &Path) -> Result<Self, FileError> {
         Ok(Self {
-            root: folder.canonicalize()?,
+            root: dunce::canonicalize(folder)?,
             excluded: [&options.config_home, &options.home]
                 .into_iter()
-                .filter_map(|path| path.canonicalize().ok())
+                .filter_map(|path| dunce::canonicalize(path).ok())
                 .collect(),
             global: Gitignore::global().0,
             rules: Mutex::new(HashMap::new()),
@@ -180,7 +180,7 @@ impl Policy {
         }
         refuse_hidden(&shown)?;
         let joined = self.root.join(&shown);
-        let resolved = joined.canonicalize()?;
+        let resolved = dunce::canonicalize(&joined)?;
         let inside = resolved.strip_prefix(&self.root).map_err(|_| {
             FileError::Forbidden(format!("'{}' resolves outside the folder", shown.display()))
         })?;
@@ -355,7 +355,7 @@ impl Policy {
     /// now, which is still inside the folder. Where the platform has no inode
     /// to compare (not unix), only the path is checked.
     fn verify(&self, opened: &std::fs::Metadata, resolved: &Path) -> Result<(), FileError> {
-        let now = resolved.canonicalize()?;
+        let now = dunce::canonicalize(resolved)?;
         if now != resolved || !now.starts_with(&self.root) {
             return Err(FileError::Forbidden(
                 "The path changed while it was being opened".into(),
@@ -696,7 +696,7 @@ mod tests {
 
     fn policy(dir: &Path) -> Policy {
         Policy {
-            root: dir.canonicalize().unwrap(),
+            root: dunce::canonicalize(dir).unwrap(),
             excluded: Vec::new(),
             global: Gitignore::empty(),
             rules: Mutex::new(HashMap::new()),

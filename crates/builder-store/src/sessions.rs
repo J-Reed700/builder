@@ -245,9 +245,7 @@ impl Store {
         ensure!(search.len() <= 256, "Chat search must be at most 256 bytes");
         // Session creation stores canonical paths. Preserve lookup of archived
         // sessions when their workspace has since been removed.
-        let workspace = workspace
-            .canonicalize()
-            .unwrap_or_else(|_| workspace.to_path_buf());
+        let workspace = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         // Prefix match by path component, without LIKE escaping concerns. Stored
         // paths are canonical, so the boundary is the platform separator: a
         // chat under `C:\root\apps` follows `C:\root` with `\`, never `/`.
@@ -345,9 +343,8 @@ impl SessionRepository for Store {
         workspace: &Path,
         system: &str,
     ) -> Result<String> {
-        let workspace = workspace
-            .canonicalize()
-            .context("Session workspace does not exist")?;
+        let workspace =
+            dunce::canonicalize(workspace).context("Session workspace does not exist")?;
         ensure!(workspace.is_dir(), "Session workspace must be a directory");
         let tx = self.journal_transaction()?;
         let id = insert_session(&tx, title, profile, &workspace, system)?;
@@ -1137,9 +1134,7 @@ impl FileCheckpointRepository for Store {
     }
 
     fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>> {
-        let canonical = workspace
-            .canonicalize()
-            .unwrap_or_else(|_| workspace.to_path_buf());
+        let canonical = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
         let workspace_str = canonical.to_string_lossy();
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT c.backup_path

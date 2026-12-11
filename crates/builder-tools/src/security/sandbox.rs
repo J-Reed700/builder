@@ -349,11 +349,10 @@ pub fn bwrap_args(
     command: &str,
 ) -> Result<Vec<OsString>> {
     let (hidden_dirs, hidden_files) = policy.hidden_paths();
-    let workspace = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_owned());
+    let workspace =
+        dunce::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_owned());
     for dir in &hidden_dirs {
-        let hidden = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        let hidden = dunce::canonicalize(dir).unwrap_or_else(|_| dir.clone());
         ensure!(
             !workspace.starts_with(&hidden),
             "The workspace {} is inside {}, which the shell sandbox hides because it holds credentials or Builder's configuration. Refusing to run the command; run Builder from another directory or unset BUILDER_SANDBOX.",

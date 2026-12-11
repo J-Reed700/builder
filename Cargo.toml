@@ -37,6 +37,7 @@ builder-store = { path = "crates/builder-store" }
 builder-tools = { path = "crates/builder-tools" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+dunce = "1"
 shell-words = "1"
 console = "0.16"
 indicatif = "0.18"

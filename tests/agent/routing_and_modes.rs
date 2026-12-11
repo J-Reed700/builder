@@ -1002,7 +1002,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_chat_run() {
             config
                 .trusted_workspaces
                 .push(builder_config::TrustedWorkspace::Path(
-                    ws.path().canonicalize().unwrap(),
+                    dunce::canonicalize(ws.path()).unwrap(),
                 ));
         }
         config.save(home.path()).unwrap();

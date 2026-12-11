@@ -18,7 +18,7 @@ fn definition(home: &Path) -> Definition {
     Definition {
         name: "Scheduled inspection".into(),
         prompt: "Read the project and report its status".into(),
-        workspace: home.canonicalize().unwrap(),
+        workspace: dunce::canonicalize(home).unwrap(),
         profile: "local".into(),
         cadence: Cadence::Every { seconds: 60 },
         access: Access::ReadOnly,
@@ -443,7 +443,7 @@ async fn a_trusted_projects_deny_rule_refuses_a_tool_in_a_scheduled_run() {
             config
                 .trusted_workspaces
                 .push(builder_config::TrustedWorkspace::Path(
-                    home.path().canonicalize().unwrap(),
+                    dunce::canonicalize(home.path()).unwrap(),
                 ));
             config.save(home.path()).unwrap();
         }

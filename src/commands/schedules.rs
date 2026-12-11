@@ -160,8 +160,7 @@ pub fn handle(
                         .clone()
                         .unwrap_or_else(|| add.prompt.chars().take(40).collect()),
                     prompt: add.prompt.clone(),
-                    workspace: workspace
-                        .canonicalize()
+                    workspace: dunce::canonicalize(workspace)
                         .context("Workspace does not exist")?,
                     profile,
                     cadence,
