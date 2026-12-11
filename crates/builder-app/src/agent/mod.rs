@@ -199,6 +199,9 @@ pub struct Agent<P> {
     /// The last automatic context checkpoint failed. While the request still
     /// fits the window the run continues without retrying it every round.
     pub checkpoint_failed: std::sync::atomic::AtomicBool,
+    /// The `/review` this agent is doing: it is offered `review_report`, and
+    /// its final answer waits for an accepted report. See [`crate::review`].
+    pub review: Option<crate::review::Brief>,
 }
 
 impl<P> Agent<P> {
@@ -228,6 +231,7 @@ impl<P> Agent<P> {
             notes_shown: Default::default(),
             image_refusals: Default::default(),
             checkpoint_failed: Default::default(),
+            review: None,
         }
     }
 
