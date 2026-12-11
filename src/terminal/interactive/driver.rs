@@ -173,18 +173,25 @@ async fn drive_with_options(
         store.interrupt_attempts(&agent.session)?;
     }
     result?;
-    let outcome = builder_app::agent::completion::assess(
+    let assessment = builder_app::agent::completion::assess_in_detail(
         store,
         &agent.session,
         &agent.workspace,
         &agent.profile.pipeline,
     )?;
+    let note = assessment.note();
     ensure!(
-        !outcome.requires_attention(),
-        "Task {} ended with {:?}; review the result before treating it as complete",
+        !assessment.requires_attention(interactive),
+        "Task {} ended with {:?}{}; review the result before treating it as complete",
         agent.session,
-        outcome
+        assessment.outcome,
+        note.as_deref()
+            .map(|note| format!(": {note}"))
+            .unwrap_or_default()
     );
+    if let Some(note) = note {
+        eprintln!("\n  {}", ui::theme::warning(&ui::safe(&note)));
+    }
     Ok(())
 }
 

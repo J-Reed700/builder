@@ -278,6 +278,11 @@ async fn nonzero_shell_exit_cannot_be_reported_as_schedule_success() {
     serve_once(home.path()).await.unwrap();
     let runs = store.schedule_runs(&schedule.id, 10).unwrap();
     assert_eq!(runs[0].status, RunStatus::Failed);
+    let detail = runs[0].detail.as_deref().unwrap();
+    assert!(
+        detail.contains("1 call failed and was not rerun successfully: `exit 7`"),
+        "{detail}"
+    );
     assert_eq!(
         store
             .tool_outcomes(runs[0].session_id.as_deref().unwrap())
