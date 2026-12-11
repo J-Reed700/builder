@@ -20,7 +20,7 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    driver::drive_foreground,
+    driver::{drive_foreground, drive_foreground_with_workflow},
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
@@ -277,6 +277,17 @@ pub(crate) async fn run(
         if line.is_empty() {
             continue;
         }
+        // `<command> help` shows a command's options instead of running it.
+        // Only a known command with `help` as its sole argument is
+        // intercepted, so ordinary prompts are never touched.
+        if line.starts_with('/')
+            && let Some((name, rest)) = line.split_once(char::is_whitespace)
+            && rest.trim().eq_ignore_ascii_case("help")
+            && let Some(command) = ui::find_for_help(name)
+        {
+            println!("\n{}", ui::command_detail(command, ui::panel::width()));
+            continue;
+        }
         if compaction_task.is_some() {
             println!("\n  Message queued until context compaction finishes.");
             match wait_for_compaction(&mut compaction_task).await {
@@ -295,7 +306,17 @@ pub(crate) async fn run(
                     report(&error);
                 }
             }
-            "/help" => println!("\n{}", ui::help(ui::panel::width())),
+            command if command == "/help" || command.starts_with("/help ") => {
+                match command.strip_prefix("/help").unwrap_or("").trim() {
+                    "" => println!("\n{}", ui::help(ui::panel::width())),
+                    name => match ui::find_for_help(name) {
+                        Some(command) => {
+                            println!("\n{}", ui::command_detail(command, ui::panel::width()))
+                        }
+                        None => println!("Unknown command {name:?}. Type /help for the full list."),
+                    },
+                }
+            }
             command if command == "/schedule" || command.starts_with("/schedule ") => {
                 let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
                     crate::commands::schedules::handle(
@@ -381,8 +402,26 @@ pub(crate) async fn run(
             command if command == "/plan" || command.starts_with("/plan ") => {
                 stop_memory_task(&mut memory_task).await;
                 let arg_str = command.strip_prefix("/plan").unwrap_or("");
-                if let Err(error) = handle_plan_command(arg_str, agent, store, &mut state).await {
-                    report(&error);
+                match handle_plan_command(arg_str, agent, store, &mut state).await {
+                    Ok(Some(auto)) => {
+                        if let Err(error) = agent.submit(store, &auto.prompt) {
+                            report(&error);
+                        } else if let Err(error) = drive_foreground_with_workflow(
+                            agent,
+                            store,
+                            true,
+                            &mut state,
+                            &mut memory_task,
+                            Some(std::sync::Arc::clone(&subagents)),
+                            Some(auto.workflow),
+                        )
+                        .await
+                        {
+                            report(&error);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => report(&error),
                 }
             }
             command if command == "/escalate" || command.starts_with("/escalate ") => {

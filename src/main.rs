@@ -184,11 +184,10 @@ async fn app(cli: Cli) -> Result<()> {
     let resume = match &cli.command {
         Some(Command::Resume { session }) => Some(match session {
             Some(id) => store.resolve(id)?,
-            None => store
-                .sessions()?
-                .into_iter()
-                .next()
-                .context("No saved sessions")?,
+            None => match commands::sessions::pick(&store, cli.plain)? {
+                Some(session) => session,
+                None => return Ok(()),
+            },
         }),
         Some(Command::Run {
             session: Some(id), ..

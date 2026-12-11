@@ -1,4 +1,4 @@
-use crate::{SUBAGENT_EVIDENCE, SUBAGENT_TOOL};
+use crate::{PHASE_HANDOFF_TOOL, SUBAGENT_EVIDENCE, SUBAGENT_TOOL};
 use serde_json::Value;
 
 /// One bounded, single-line description of a requested call, for status display.
@@ -47,6 +47,10 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
         "read_skill" => match field("file") {
             "" => field("name").to_owned(),
             file => format!("{} · {file}", field("name")),
+        },
+        PHASE_HANDOFF_TOOL => match (field("outcome"), field("summary")) {
+            (outcome, "") => outcome.to_owned(),
+            (outcome, summary) => format!("{outcome} · {summary}"),
         },
         "memory_search" => field("query").to_owned(),
         crate::REVIEW_TOOL => format!(

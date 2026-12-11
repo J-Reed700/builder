@@ -230,6 +230,18 @@ max_output_tokens = 1024
             terminal.send("/sta\t\r")
             after = terminal.expect("tool schemas are counted separately", mark)
             terminal.expect("Ask Builder", after)
+            # Per-command help: `<command> help` and `/help <name>` render the
+            # documented options from the command table.
+            mark = len(terminal.output)
+            terminal.send("/history help\r")
+            terminal.expect("Show the saved conversation", mark)
+            terminal.expect("archived", mark)
+            assert len(Endpoint.requests) == 1, "A help request ran the command"
+            terminal.expect("Ask Builder", mark)
+            mark = len(terminal.output)
+            terminal.send("/help /routing\r")
+            terminal.expect("planner", mark)
+            terminal.expect("Ask Builder", mark)
             # /clear wipes the visible screen, not just the stored context.
             mark = len(terminal.output)
             terminal.send("/clear\r")

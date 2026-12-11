@@ -3,10 +3,25 @@ use super::Store;
 use anyhow::{Result, ensure};
 use builder_core::domain::{
     protocol::Message,
-    research::{Record, Request, ResearchRepository},
+    research::{Record, Request, ResearchRepository, Workflow},
     session::JournalRepository,
 };
 use rusqlite::params;
+
+/// The successful research calls of session `?1`: `a` is the assistant
+/// message that made the call `c`, `t` its finished run, and `m` the tool
+/// message holding its result.
+const RESEARCH_CALLS: &str = "FROM messages a, json_each(a.body,'$.tool_calls') c
+    JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id')
+    JOIN messages m ON m.session_id=t.session_id AND json_extract(m.body,'$.tool_call_id')=t.call_id
+    WHERE a.session_id=?1 AND a.active=1 AND m.active=1 AND t.state='finished'
+    AND json_extract(a.body,'$.role')='assistant' AND json_extract(m.body,'$.role')='tool'
+    AND json_extract(c.value,'$.function.name')='research'
+    AND CASE WHEN json_valid(t.result) THEN json_extract(t.result,'$.builder_research')=1 ELSE 0 END";
+
+/// The research operation of the call `c` in [`RESEARCH_CALLS`].
+const OPERATION: &str =
+    "json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')";
 
 impl ResearchRepository for Store {
     fn research_records(&self, workspace: &str) -> Result<Vec<Record>> {
@@ -125,32 +140,49 @@ impl ResearchRepository for Store {
         Ok(self.conn.query_row("SELECT COALESCE((SELECT substr(json_extract(body,'$.content'),1,1000) FROM messages WHERE session_id=?1 AND active=1 AND json_extract(body,'$.role')='user' ORDER BY seq DESC LIMIT 1),'')",[session],|r|r.get(0))?)
     }
 
-    fn research_plan(&self, session: &str) -> Result<Option<Record>> {
+    fn research_workflow(&self, session: &str) -> Result<Option<Workflow>> {
         use rusqlite::OptionalExtension;
-        let row: Option<(i64, String, String, String)> = self.conn.query_row(
-            "SELECT m.seq,t.call_id,c.value,t.result FROM messages a,json_each(a.body,'$.tool_calls') c
-             JOIN tool_runs t ON t.session_id=a.session_id AND t.call_id=json_extract(c.value,'$.id')
-             JOIN messages m ON m.session_id=t.session_id AND json_extract(m.body,'$.tool_call_id')=t.call_id
-             WHERE a.session_id=?1 AND a.seq>?2 AND a.active=1 AND m.active=1 AND t.state='finished'
-             AND json_extract(a.body,'$.role')='assistant' AND json_extract(m.body,'$.role')='tool'
-             AND json_extract(c.value,'$.function.name')='research'
-             AND json_extract(json_extract(c.value,'$.function.arguments'),'$.request.operation')='plan'
-             AND CASE WHEN json_valid(t.result) THEN json_extract(t.result,'$.builder_research')=1 ELSE 0 END
-             ORDER BY m.seq DESC LIMIT 1",
-            params![session,self.latest_user_seq(session)?],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
-        ).optional()?;
-        row.map(|(seq, call_id, call, result)| {
-            let call: builder_core::domain::protocol::ToolCall = serde_json::from_str(&call)?;
-            let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
-            Ok(Record {
+        let plan: Option<(i64, String, String, String, i64)> = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT m.seq,t.call_id,c.value,t.result,
+                       (SELECT COALESCE(MAX(u.seq),0) FROM messages u WHERE u.session_id=?1
+                          AND u.active=1 AND json_extract(u.body,'$.role')='user' AND u.seq<a.seq)
+                     {RESEARCH_CALLS} AND {OPERATION}='plan'
+                     ORDER BY m.seq DESC LIMIT 1"
+                ),
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((seq, call_id, call, result, turn)) = plan else {
+            return Ok(None);
+        };
+        // Closed: finished, and the user has spoken since the finish.
+        let closed: bool = self.conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 {RESEARCH_CALLS} AND {OPERATION}='finish' AND m.seq>?2
+                   AND EXISTS(SELECT 1 FROM messages u WHERE u.session_id=?1 AND u.active=1
+                                AND json_extract(u.body,'$.role')='user' AND u.seq>m.seq))"
+            ),
+            params![session, seq],
+            |r| r.get(0),
+        )?;
+        if closed {
+            return Ok(None);
+        }
+        let call: builder_core::domain::protocol::ToolCall = serde_json::from_str(&call)?;
+        let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+        Ok(Some(Workflow {
+            plan: Record {
                 seq,
                 session: session.into(),
                 call_id,
                 request: serde_json::from_value(args["request"].clone())?,
                 result: serde_json::from_str(&result)?,
-            })
-        })
-        .transpose()
+            },
+            turn,
+        }))
     }
 }

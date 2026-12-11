@@ -1070,6 +1070,7 @@ async fn managed_background_subagent_returns_immediately_and_queues_completion_r
             RunOptions {
                 router: None,
                 subagents: Some(std::sync::Arc::clone(&manager)),
+                workflow: None,
             },
         )
         .await
@@ -1137,6 +1138,7 @@ async fn managed_foreground_subagent_crash_reports_failure_not_backgrounded() {
             RunOptions {
                 router: None,
                 subagents: Some(std::sync::Arc::clone(&manager)),
+                workflow: None,
             },
         )
         .await
@@ -1223,6 +1225,7 @@ async fn managed_gate_model_switch_defers_while_subagent_runs_and_pins_subsequen
             RunOptions {
                 router: None,
                 subagents: Some(Arc::clone(&manager)),
+                workflow: None,
             },
         )
         .await
@@ -1320,6 +1323,7 @@ async fn managed_gate_model_switch_defers_while_subagent_runs_and_pins_subsequen
             RunOptions {
                 router: None,
                 subagents: Some(Arc::clone(&manager)),
+                workflow: None,
             },
         )
         .await
