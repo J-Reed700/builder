@@ -124,6 +124,11 @@ fn scan(text: &str, origin: &Origin<'_>, images: &mut Vec<ImageRef>) -> String {
     out
 }
 
+/// Whether a backslash in an unquoted path escapes the next character, as
+/// macOS and Linux terminals write a dragged path with spaces in it. On
+/// Windows it separates the path's parts and is kept as typed.
+const BACKSLASH_ESCAPES: bool = cfg!(not(windows));
+
 /// Punctuation that may follow a path in prose: "see /tmp/a.png?".
 const TRAILING: [char; 9] = ['.', ',', ';', ':', '!', '?', ')', '"', '\''];
 
@@ -158,7 +163,8 @@ fn image_at(text: &str, at: usize, origin: &Origin<'_>) -> Option<(usize, usize,
 }
 
 /// How much of `raw` is the path, with trailing punctuation cut off. A
-/// character escaped with a backslash belongs to the path.
+/// character escaped with a backslash belongs to the path, where a backslash
+/// escapes.
 fn trim_trailing(raw: &str) -> usize {
     let mut end = raw.len();
     while let Some(c) = raw[..end].chars().next_back()
@@ -170,7 +176,7 @@ fn trim_trailing(raw: &str) -> usize {
             .rev()
             .take_while(|b| *b == b'\\')
             .count();
-        if slashes % 2 == 1 {
+        if BACKSLASH_ESCAPES && slashes % 2 == 1 {
             break;
         }
         end = before;
@@ -179,7 +185,7 @@ fn trim_trailing(raw: &str) -> usize {
 }
 
 /// The token at `at` and where it ends: quoted, or up to the next whitespace
-/// that is not escaped with a backslash.
+/// that is not escaped with a backslash (see [`BACKSLASH_ESCAPES`]).
 fn token_at(text: &str, at: usize) -> (usize, String) {
     let (end, path, quoted) = token_span(text, at);
     let raw = &text[path];
@@ -209,7 +215,7 @@ fn token_span(text: &str, at: usize) -> (usize, std::ops::Range<usize>, bool) {
 fn plain_end(text: &str, at: usize) -> usize {
     let mut chars = text[at..].char_indices();
     while let Some((i, c)) = chars.next() {
-        if c == '\\' {
+        if BACKSLASH_ESCAPES && c == '\\' {
             chars.next();
         } else if c.is_whitespace() {
             return at + i;
@@ -219,6 +225,9 @@ fn plain_end(text: &str, at: usize) -> usize {
 }
 
 fn unescape(token: &str) -> String {
+    if !BACKSLASH_ESCAPES {
+        return token.to_owned();
+    }
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars();
     while let Some(c) = chars.next() {
@@ -333,6 +342,7 @@ mod tests {
         format!("{}/My\\ Shot.png", f.outside.path().display())
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_dragged_path_with_escaped_spaces_outside_the_workspace_is_attached_and_keeps_its_path() {
         let mut f = fixture();
@@ -383,7 +393,7 @@ mod tests {
         std::fs::write(&plain, png()).unwrap();
         let spaced = dropped(&f);
         let quoted = format!("{}/My Shot.png", f.outside.path().display());
-        for (text, expected) in [
+        let mut cases = vec![
             (
                 format!("\"{plain}.\""),
                 format!("\"{plain} [image attached].\""),
@@ -396,11 +406,6 @@ mod tests {
                 format!("(see {plain}?)"),
                 format!("(see {plain} [image attached]?)"),
             ),
-            (format!("{spaced}."), format!("{spaced} [image attached].")),
-            (
-                format!("{spaced}?!"),
-                format!("{spaced} [image attached]?!"),
-            ),
             (
                 format!("'{quoted}'."),
                 format!("'{quoted}' [image attached]."),
@@ -409,10 +414,24 @@ mod tests {
                 format!("\"{quoted}.\""),
                 format!("\"{quoted} [image attached].\""),
             ),
-        ] {
+        ];
+        // A backslash escapes only where terminals write one (see BACKSLASH_ESCAPES).
+        if BACKSLASH_ESCAPES {
+            cases.extend([
+                (format!("{spaced}."), format!("{spaced} [image attached].")),
+                (
+                    format!("{spaced}?!"),
+                    format!("{spaced} [image attached]?!"),
+                ),
+            ]);
+        }
+        for (text, expected) in cases {
             let sent = run(&mut f, &text);
             assert_eq!(sent.images.len(), 1, "{text}");
             assert_eq!(sent.text, expected, "{text}");
+        }
+        if !BACKSLASH_ESCAPES {
+            return;
         }
         // A name that really ends in punctuation, escaped, is the path itself.
         let odd = f.outside.path().join("odd!.png");
