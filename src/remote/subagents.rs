@@ -9,7 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_app::agent::{SubagentSnapshot, format_subagent_completion_prompt};
+use builder_app::agent::{
+    FollowupSubagentRequest, SubagentApprovalRequest, SubagentSnapshot,
+    format_subagent_completion_prompt,
+};
 use builder_core::domain::{session::Reopen, subagent::SubagentRepository};
 use builder_provider::{Endpoint, Provider};
 use builder_store::Store;
@@ -20,13 +23,7 @@ use std::{collections::HashMap, sync::Arc};
 /// Pending permission request raised by a running subagent, exposed in
 /// `GET /api/status` and answered via `POST /api/approval`.
 pub(super) struct SubagentApprovalPending {
-    pub id: String,
-    pub parent_id: String,
-    pub subagent_description: String,
-    pub tool: String,
-    pub description: String,
-    pub ask_reason: Option<String>,
-    pub reply: std::sync::mpsc::SyncSender<bool>,
+    pub request: SubagentApprovalRequest,
 }
 
 #[derive(Serialize)]
@@ -53,23 +50,16 @@ pub(super) fn router() -> Router<Arc<Shared>> {
         )
 }
 
-/// Move any newly arrived subagent approval requests into `shared.subagent_approvals`
-/// so they stay visible across `/api/status` polls until answered.
+/// Prune cancelled subagent approvals and move newly arrived requests into
+/// `shared.subagent_approvals` so live prompts stay visible across `/api/status`
+/// polls until answered or cancelled.
 pub(super) fn drain_approvals(shared: &Shared) {
     let mut map = shared.subagent_approvals.lock().unwrap();
-    while let Some(req) = shared.subagents.take_approval(None) {
-        map.insert(
-            req.id.clone(),
-            SubagentApprovalPending {
-                id: req.id,
-                parent_id: req.parent_id,
-                subagent_description: req.subagent_description,
-                tool: req.tool,
-                description: req.description,
-                ask_reason: req.ask_reason,
-                reply: req.reply,
-            },
-        );
+    map.retain(|_, pending| !pending.request.is_cancelled());
+    while let Some(request) = shared.subagents.take_approval(None) {
+        if !request.is_cancelled() {
+            map.insert(request.id.clone(), SubagentApprovalPending { request });
+        }
     }
 }
 
@@ -83,9 +73,10 @@ pub(super) fn try_answer_approval(
         let mut map = shared.subagent_approvals.lock().unwrap();
         map.remove(approval_id)?
     };
-    Some(match pending.reply.try_send(allow) {
-        Ok(()) => Json(json!({"accepted": true})).into_response(),
-        Err(_) => problem(StatusCode::CONFLICT, "Approval expired"),
+    Some(if pending.request.respond(allow) {
+        Json(json!({"accepted": true})).into_response()
+    } else {
+        problem(StatusCode::CONFLICT, "Approval expired")
     })
 }
 
@@ -192,8 +183,9 @@ async fn stop_subagent(
     State(shared): State<Arc<Shared>>,
     Path((id, subagent_id)): Path<(String, String)>,
 ) -> Response {
+    let parent_id = id.clone();
     if let Err(response) = with_store(&shared, move |store, options| {
-        let _ = catalog::scoped_session(store, options, &id)
+        let _ = catalog::scoped_session(store, options, &parent_id)
             .map_err(|_| anyhow::anyhow!("No such chat"))?;
         Ok(())
     })
@@ -201,7 +193,10 @@ async fn stop_subagent(
     {
         return *response;
     }
-    let stopped = shared.subagents.stop(&subagent_id);
+    let stopped = shared.subagents.stop(&id, &subagent_id);
+    if stopped {
+        drain_approvals(&shared);
+    }
     Json(json!({ "stopped": stopped })).into_response()
 }
 
@@ -235,7 +230,22 @@ async fn message_subagent(
         );
         let config = builder_config::Config::load(&options.home)?;
         let profile_name = options.chat_profile(&parent).to_owned();
-        let (_, profile) = config.profile(Some(&profile_name))?;
+        let (_, base_profile) = config.profile(Some(&profile_name))?;
+        let endpoint_key = base_profile.endpoint_key();
+        let gate_active = shared_for_task
+            .subagents
+            .is_endpoint_gate_managed(&endpoint_key);
+        let resolved = shared_for_task.subagents.resolve_subagent_model(
+            &endpoint_key,
+            &base_profile.model,
+            gate_active,
+            None,
+        );
+        let profile = if resolved.model != base_profile.model {
+            base_profile.effective_for_model(&resolved.model)
+        } else {
+            base_profile
+        };
         let endpoint = Endpoint::new(profile.clone())?;
         let provider = endpoint
             .background_provider(&profile)?
@@ -244,13 +254,17 @@ async fn message_subagent(
         let child_store = store.reopen()?;
         shared_for_task.subagents.send_followup_message(
             child_store,
-            parent.id,
-            child.session_id,
-            child.description,
-            message,
-            profile,
-            workspace,
-            provider,
+            FollowupSubagentRequest {
+                parent_session: parent.id,
+                child_session: child.session_id,
+                description: child.description,
+                message,
+                profile,
+                workspace,
+                provider,
+                parallel_capacity: None,
+                gate_active,
+            },
         )?;
         Ok(())
     })

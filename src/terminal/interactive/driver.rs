@@ -114,10 +114,11 @@ async fn drive_with_options(
                     renderer.borrow_mut().flush();
                     if let Some(manager) = &subagents_for_poll
                         && let Some(req) = manager.take_approval(Some(&parent_session))
+                        && !req.is_cancelled()
                     {
                         renderer.borrow_mut().finish();
                         let allowed = prompt_subagent_approval(&req);
-                        let _ = req.reply.send(allowed);
+                        let _ = req.respond(allowed);
                     }
                 }
                 signal = tokio::signal::ctrl_c() => {

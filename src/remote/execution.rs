@@ -71,14 +71,16 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     let subagent_approvals: Vec<Value> = {
         let map = shared.subagent_approvals.lock().unwrap();
         map.values()
+            .filter(|p| !p.request.is_cancelled())
             .map(|p| {
+                let req = &p.request;
                 serde_json::to_value(super::subagents::SubagentApprovalView {
-                    id: &p.id,
-                    session_id: &p.parent_id,
-                    subagent_description: &p.subagent_description,
-                    tool: &p.tool,
-                    description: &p.description,
-                    ask_reason: p.ask_reason.as_deref(),
+                    id: &req.id,
+                    session_id: &req.parent_id,
+                    subagent_description: &req.subagent_description,
+                    tool: &req.tool,
+                    description: &req.description,
+                    ask_reason: req.ask_reason.as_deref(),
                 })
                 .unwrap()
             })

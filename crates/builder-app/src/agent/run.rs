@@ -292,9 +292,14 @@ async fn route_round<P: Provider>(
     }
     let transition = proposal.transition().cloned();
     if let Some(transition) = &transition {
-        agent
+        let applied = agent
             .apply_transition_gated(transition, subagents, emit)
             .await?;
+        if !applied {
+            // Deferred while subagents run on this llama-gate endpoint: do not
+            // commit so the router re-proposes the switch once they finish.
+            return Ok(false);
+        }
     }
     router.commit(proposal)?;
     let Some(transition) = transition else {

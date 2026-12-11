@@ -52,8 +52,9 @@ pub use routing::{
 };
 use std::sync::Arc;
 pub use subagent_manager::{
-    FAILED_PANEL_RETENTION, SubagentApprovalRequest, SubagentCompletion, SubagentManager,
-    SubagentSnapshot, format_activity as format_subagent_activity,
+    EndpointSwitchDecision, FAILED_PANEL_RETENTION, FollowupSubagentRequest, ResolvedSubagentModel,
+    SubagentApprovalRequest, SubagentCompletion, SubagentManager, SubagentSnapshot,
+    format_activity as format_subagent_activity,
     format_completion_prompt as format_subagent_completion_prompt,
 };
 
@@ -396,43 +397,67 @@ impl<P: Provider> Agent<P> {
     /// cost a model load for nothing. The provider's own switcher decides
     /// whether a host swap is needed at all.
     pub async fn apply_transition(&mut self, transition: &RouteTransition) -> Result<()> {
-        self.apply_transition_gated(transition, None, &mut |_| {})
-            .await
+        let _ = self
+            .apply_transition_gated(transition, None, &mut |_| {})
+            .await?;
+        Ok(())
     }
 
-    /// Carry out a router transition while waiting for any running subagents on
-    /// the same endpoint to finish before requesting a `llama-gate` model swap,
-    /// so in-flight subagents are never evicted mid-request.
+    /// Carry out a router transition while coordinating with any running
+    /// subagents on the same `llama-gate` endpoint.
+    ///
+    /// Returns `Ok(true)` when the transition was applied, or `Ok(false)` when
+    /// it was deferred because active subagents on this single-model endpoint
+    /// are currently running on a different model (preventing both mid-turn
+    /// main-chat hangs and VRAM eviction underneath running subagents).
     pub async fn apply_transition_gated(
         &mut self,
         transition: &RouteTransition,
         subagents: Option<&SubagentManager>,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let profile = transition.resulting_profile(&self.profile);
         profile.validate()?;
-        let _switch_guard = if transition.same_endpoint {
+        let mut gate_active = false;
+        let switch_permit = if transition.same_endpoint {
             if let Some(manager) = subagents {
                 let endpoint_key = self.profile.endpoint_key();
-                let active = manager.active_on_endpoint(&endpoint_key);
-                if active > 0 {
-                    emit(AgentEvent::SubagentNotice(format!(
-                        "Waiting for {active} running subagent{} before switching model to {}…",
-                        if active == 1 { "" } else { "s" },
-                        transition.to_model
-                    )));
+                let gate = self.provider.gate_status().await;
+                gate_active = gate.is_some();
+                let gate_loaded = gate.as_ref().and_then(|g| g.active_model.as_deref());
+                match manager.try_begin_endpoint_switch(
+                    &endpoint_key,
+                    &transition.to_model,
+                    gate_active,
+                    gate_loaded,
+                ) {
+                    EndpointSwitchDecision::Proceed(permit) => Some(permit),
+                    EndpointSwitchDecision::Deferred { active_count } => {
+                        emit(AgentEvent::SubagentNotice(format!(
+                            "Deferring model switch to {} while {active_count} subagent{} run on this endpoint; staying on {} for this round.",
+                            transition.to_model,
+                            if active_count == 1 { "" } else { "s" },
+                            self.profile.model
+                        )));
+                        return Ok(false);
+                    }
                 }
-                Some(manager.acquire_endpoint_switch_guard(&endpoint_key).await)
             } else {
                 None
             }
         } else {
             None
         };
-        if transition.same_endpoint {
-            let _ = self.provider.switch_model(&transition.to_model).await?;
+        let gate_switched = if transition.same_endpoint {
+            self.provider.switch_model(&transition.to_model).await?
+        } else {
+            false
+        };
+        self.switch_profile(profile).await?;
+        if let Some(permit) = switch_permit {
+            permit.commit(&transition.to_model, gate_active || gate_switched);
         }
-        self.switch_profile(profile).await
+        Ok(true)
     }
 }
 
