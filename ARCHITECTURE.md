@@ -145,11 +145,17 @@ The organization applies SOLID principles pragmatically:
 
 Avoid cross-layer convenience imports that reverse this direction. New CLI commands belong in `commands/`; interactive lifecycle work belongs in `terminal/interactive/`; provider-specific serialization stays in `builder-provider`; durable facts stay in `builder-core` and migrations in `builder-store`; and filesystem/process behavior stays in `builder-tools`.
 
-`tests/architecture/main.rs` checks the crate layers from each manifest, domain/SQL
-separation, application/storage separation (`builder-app` may use `builder-store` only in its tests), runtime/adapter separation, remote/terminal separation, input/provider/storage separation (`src/terminal/input/` cannot depend on `builder-provider`, HTTP, or SQLite), and the
-code-index/embedding boundary. It parses Rust paths and imports, including
-grouped and renamed imports; it is a regression guard, not a proof about macro
-expansion or every possible re-export. All packages inherit their version,
+`tests/architecture/main.rs` checks the crate layers from each manifest, and from
+the manifests too the rules a dependency can carry: the domain (all of
+`builder-core`) depends on no storage, runtime, HTTP, server or terminal crate;
+only `builder-store` depends on SQLite outside tests; and `builder-app` may use
+`builder-store` only in its tests and never a frontend or terminal crate. A rule a
+manifest holds is held by the compiler, for every file. Inside the root package,
+whose manifest has all of them, it parses Rust paths and imports, including
+grouped and renamed imports, for remote/terminal separation and input/provider/storage
+separation (`src/terminal/input/` cannot depend on `builder-provider`, HTTP, or
+SQLite), and in `builder-app` for the code-index/embedding boundary; that part is
+a regression guard, not a proof about macro expansion or every possible re-export. All packages inherit their version,
 edition, license, and minimum Rust version from the workspace. File length alone
 is not a reason to add a module or trait: split at a responsibility or ownership
 boundary. The detailed audit is in [docs/RUST_ARCHITECTURE_AUDIT.md](docs/RUST_ARCHITECTURE_AUDIT.md).
