@@ -21,8 +21,29 @@ use cli::{Cli, Command};
 use console::style;
 use std::io::{self, IsTerminal, Read};
 
-#[tokio::main]
-async fn main() {
+/// The stack Linux and macOS give a main thread. Windows gives it 1 MiB, which
+/// the agent's deep futures overflow in a debug build.
+const MAIN_STACK: usize = 8 * 1024 * 1024;
+
+fn main() {
+    let main = std::thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(MAIN_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("the async runtime starts")
+                .block_on(run());
+        })
+        .expect("the main thread starts");
+    if main.join().is_err() {
+        // The panic was already reported; exit as a panicking main thread does.
+        std::process::exit(101);
+    }
+}
+
+async fn run() {
     let result = app(Cli::parse()).await;
     // The warm language-server pool is a static and is never dropped.
     builder_tools::code::semantic::shutdown_global_pool().await;
