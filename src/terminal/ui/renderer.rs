@@ -402,7 +402,7 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::accent(&format!(
-                        "⇄ macro-phase [{phase}] → {profile} · {model} ({swap_note}; {reason})"
+                        "⇄ routing [{phase}] → {profile} · {model} ({swap_note}; {reason})"
                     ))
                 );
             }
