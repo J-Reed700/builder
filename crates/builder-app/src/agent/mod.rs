@@ -196,6 +196,9 @@ pub struct Agent<P> {
     pub notes_shown: request_notes::Shown,
     /// The servers and models that have refused images (see [`images`]).
     pub image_refusals: images::ImageRefusals,
+    /// The last automatic context checkpoint failed. While the request still
+    /// fits the window the run continues without retrying it every round.
+    pub checkpoint_failed: std::sync::atomic::AtomicBool,
 }
 
 impl<P> Agent<P> {
@@ -224,6 +227,7 @@ impl<P> Agent<P> {
             utility: None,
             notes_shown: Default::default(),
             image_refusals: Default::default(),
+            checkpoint_failed: Default::default(),
         }
     }
 

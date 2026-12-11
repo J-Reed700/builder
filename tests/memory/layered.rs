@@ -186,7 +186,7 @@ async fn repeated_updates_restart_retrieval_and_rewind_keep_sources_and_bound_co
     Ok(())
 }
 #[tokio::test]
-async fn invalid_extraction_does_not_install_partial_memory_or_summary() -> Result<()> {
+async fn an_invalid_extraction_pins_nothing_and_the_checkpoint_goes_ahead() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut store = Store::open(temp.path())?;
     let session = store.create("invalid", "test", temp.path(), "System.")?;
@@ -203,9 +203,21 @@ async fn invalid_extraction_does_not_install_partial_memory_or_summary() -> Resu
         ApprovalMode::ReadOnly,
         Some(1),
     );
-    assert!(agent.compact(&mut store, &mut |_| {}).await.is_err());
-    assert_eq!(store.messages(&session)?, before);
-    assert!(store.checkpoint_messages(&session)?.is_none());
+    let mut notices = Vec::new();
+    agent
+        .compact(&mut store, &mut |event| {
+            if let builder_app::agent::AgentEvent::MemoryNotice(note) = event {
+                notices.push(note);
+            }
+        })
+        .await?;
+    // The fabricated pin is skipped, not stored, and does not stop the checkpoint.
+    let checkpoint = store
+        .checkpoint_messages(&session)?
+        .expect("the checkpoint is written");
+    assert!(!serde_json::to_string(&checkpoint)?.contains("Deployment approved."));
+    assert!(notices.is_empty(), "{notices:?}");
+    assert_eq!(&store.history_messages(&session)?[..before.len()], before);
     Ok(())
 }
 
