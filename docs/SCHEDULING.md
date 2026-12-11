@@ -64,10 +64,12 @@ in history and pauses that schedule; the daemon remains available for other jobs
 History distinguishes a **succeeded** task with a fresh verified research finish
 from an **unverified** response that ended without objective completion evidence.
 Ordinary status reports can remain unverified and recur normally. Assistant prose
-alone never upgrades a run to succeeded. An unresolved tool failure marks the run
-failed; denied or uncertain execution marks it blocked. A successful retry of the
-same operation resolves its failure, but a different successful read does not.
-Failures and blocked runs pause the schedule for inspection.
+alone never upgrades a run to succeeded. Nobody watches a scheduled run, so any
+unresolved tool failure marks it failed, and the failed calls are named in its
+history; denied or uncertain execution marks it blocked. A successful retry of
+the same operation, or a later edit of the same file after a failed edit,
+resolves its failure, but a different successful read does not. Failures and
+blocked runs pause the schedule for inspection.
 
 ## Time and permissions
 
