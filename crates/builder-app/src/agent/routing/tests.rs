@@ -825,3 +825,41 @@ fn setting_a_role_target_again_forgives_its_earlier_failure() {
     router.sync_external_routing(&routing);
     assert_eq!(planner_only(&router).as_deref(), Some("qwen4-27b"));
 }
+
+#[test]
+fn plan_execute_re_resolves_implementer_when_routing_changed_in_implement_phase() {
+    let local = Profile {
+        model: "base-27b".into(),
+        ..Profile::default()
+    };
+    let profiles = BTreeMap::from([("local".to_owned(), local.clone())]);
+    let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+
+    // Enter /plan, then exit with /plan execute while routing.implementer is still unset.
+    let on = router.propose_plan_mode(true).unwrap();
+    router.commit(on).unwrap();
+    let off = router.propose_plan_mode(false).unwrap();
+    assert!(off.transition().is_none());
+    router.commit(off).unwrap();
+    assert_eq!(router.phase(), MacroPhase::Implement);
+
+    // User now configures routing.implementer via /routing.
+    let routing = with_routing(&router, |r| {
+        r.implementer = Some(RoleTarget::parse("qwen4-35b").unwrap());
+    });
+    router.sync_external_routing(&routing);
+
+    // Running /plan execute again must immediately switch to the newly configured implementer.
+    let execute = router.propose_plan_mode(false).unwrap();
+    let transition = execute
+        .transition()
+        .expect("should switch to newly configured implementer");
+    assert_eq!(transition.to_model, "qwen4-35b");
+    assert_eq!(transition.reason, TransitionReason::PlanModeExited);
+    router.commit(execute).unwrap();
+
+    // Once entered, an explicit /model choice inside Implement still stands through /plan off.
+    router.sync_external_model("manual-override".into());
+    let off_again = router.propose_plan_mode(false).unwrap();
+    assert!(off_again.transition().is_none());
+}
