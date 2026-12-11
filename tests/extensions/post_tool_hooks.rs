@@ -176,8 +176,9 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
 
     let workspace = Workspace::unenforced(work.path())
         .unwrap()
+        // `cat` and `>>` read the same to `sh` and to Windows' `cmd`.
         .with_hooks(hooks(&format!(
-            "[[post_tool_use]]\nname = \"log\"\ncommand = 'cat >> {0}; echo >> {0}'\n",
+            "[[post_tool_use]]\nname = \"log\"\ncommand = 'cat>>{0}'\n",
             log.display()
         )));
     let source_hash = workspace.source_hash("contract.json").unwrap();
@@ -303,11 +304,12 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
         "candidate_apply did not apply"
     );
 
-    let mut seen: Vec<String> = lines(&log)
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let payload: Value = serde_json::from_str(&line).unwrap();
+    // The payloads follow one another with nothing between them.
+    let log = fs::read_to_string(&log).unwrap_or_default();
+    let mut seen: Vec<String> = serde_json::Deserializer::from_str(&log)
+        .into_iter::<Value>()
+        .map(|payload| {
+            let payload = payload.unwrap();
             assert_eq!(payload["event"], "post_tool_use");
             let tool = payload["tool"].as_str().unwrap();
             match payload["arguments"]["request"]["operation"].as_str() {
@@ -388,8 +390,10 @@ async fn run_once(
 
 fn both_hooks(log: &Path, pre_status: &str) -> HookRunner {
     hooks(&format!(
-        "[[pre_tool_use]]\nname = \"pre\"\ncommand = 'echo pre >> {0}; exit {1}'\n\n\
-         [[post_tool_use]]\nname = \"post\"\nrun_on_error = true\ncommand = 'echo post >> {0}'\n",
+        // Written so `sh` and Windows' `cmd` both read it: `cmd` has no `;`
+        // and would keep the space before `>>`.
+        "[[pre_tool_use]]\nname = \"pre\"\ncommand = 'echo pre>>{0}&& exit {1}'\n\n\
+         [[post_tool_use]]\nname = \"post\"\nrun_on_error = true\ncommand = 'echo post>>{0}'\n",
         log.display(),
         pre_status
     ))
@@ -491,7 +495,7 @@ async fn post_tool_use_feedback_reaches_the_models_next_request() {
             calls(&[
                 ("ok", "read_file", json!({"path": "a.txt"})),
                 ("bad", "read_file", json!({"path": "missing.txt"})),
-                ("shell", "shell", json!({"command": "echo out; exit 3"})),
+                ("shell", "shell", json!({"command": "echo out&& exit 3"})),
             ]),
             done(),
         ]),
