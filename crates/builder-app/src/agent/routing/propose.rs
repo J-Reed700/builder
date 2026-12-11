@@ -30,7 +30,7 @@ impl MacroPhaseRouter {
             return Ok(self.proposal(next, target, TransitionReason::PlanModeEntered));
         }
         // Exiting plan mode: seamlessly transition to implementation mode!
-        if standing.phase == MacroPhase::Implement {
+        if standing.phase == MacroPhase::Implement && standing.entered {
             let next = Standing {
                 plan_mode: false,
                 ..standing
