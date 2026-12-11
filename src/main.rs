@@ -276,17 +276,16 @@ async fn app(cli: Cli) -> Result<()> {
     let typed = TypedFlags::for_stack(flags.clone(), &stack);
     if diagnosing {
         let doctor = matches!(cli.command, Some(Command::Doctor));
-        commands::diagnostics::run(
+        let diagnosis = commands::diagnostics::Diagnosis {
             doctor,
-            references.as_ref(),
-            &home,
-            &config_home,
-            &gate,
-            (&stack, &resolved),
-            &provider,
-            &mut store,
-        )
-        .await?;
+            references: references.as_ref(),
+            home: &home,
+            config_home: &config_home,
+            gate: &gate,
+            stack: &stack,
+            resolved: &resolved,
+        };
+        commands::diagnostics::run(diagnosis, &provider, &mut store).await?;
         // `doctor` prints each failure it finds; it must also say so in its
         // exit status, so a script can tell.
         ensure!(
