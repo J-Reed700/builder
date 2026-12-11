@@ -5,6 +5,8 @@ permissions:
 jobs:
   check:
     strategy:
+      # One platform's failure does not cancel the others' results.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -33,7 +35,8 @@ jobs:
       # Without dev-dependencies, so a production use of a test-only API
       # (`Config::save`, behind `test-support`) fails here and not only at release.
       - run: cargo check --workspace --locked
-      - run: cargo test --workspace --locked
+      # Every failing test binary is reported, not only the first.
+      - run: cargo test --workspace --locked --no-fail-fast
       - name: Retrieval quality gates (offline)
         run: cargo run --locked --example retrieval_eval -- eval/retrieval/cases.json
       - name: Retrieval failure exit regression
