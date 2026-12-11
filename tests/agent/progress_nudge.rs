@@ -1,7 +1,7 @@
 //! Repeated evidence consumes the progress budget, while new inspection
 //! results reset it. The trailing runtime message recommends a todo list.
-use builder_app::agent::{Agent, AgentEvent, ApprovalMode, SYSTEM};
-use builder_config::Profile;
+use builder_app::agent::{Agent, AgentEvent, ApprovalMode, MacroPhaseRouter, RunOptions, SYSTEM};
+use builder_config::{Profile, RoleRouting, RoleTarget};
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
 use builder_core::domain::session::{JournalRepository, SessionRepository};
@@ -9,6 +9,7 @@ use builder_provider::{Event, Provider};
 use builder_store::{Store, ToolOutcome};
 use builder_tools::Workspace;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 type Request = (Vec<Message>, Vec<Value>);
@@ -138,7 +139,38 @@ impl Fixture {
         approval: ApprovalMode,
         replies: Vec<Message>,
     ) -> (Vec<Request>, Vec<AgentEvent>) {
-        let agent = Agent::new(
+        self.run_routed(approval, replies, None).await
+    }
+
+    /// Run as `/escalate` leaves the session: on the reviewer, which here is
+    /// the session's own profile, so no model changes.
+    async fn run_reviewing(&mut self, replies: Vec<Message>) -> (Vec<Request>, Vec<AgentEvent>) {
+        let profile = Profile {
+            routing: RoleRouting {
+                reviewer: Some(RoleTarget {
+                    profile: Some("local".into()),
+                    model: None,
+                }),
+                ..RoleRouting::default()
+            },
+            ..Profile::default()
+        };
+        let profiles = BTreeMap::from([("local".to_owned(), profile.clone())]);
+        let mut router = MacroPhaseRouter::new("local".into(), profile, profiles);
+        let proposal = router.propose_escalation(None).unwrap();
+        router.commit(proposal).unwrap();
+        assert!(router.reviewing());
+        self.run_routed(ApprovalMode::Trust, replies, Some(&mut router))
+            .await
+    }
+
+    async fn run_routed(
+        &mut self,
+        approval: ApprovalMode,
+        replies: Vec<Message>,
+        router: Option<&mut MacroPhaseRouter>,
+    ) -> (Vec<Request>, Vec<AgentEvent>) {
+        let mut agent = Agent::new(
             Replies {
                 replies: Mutex::new(replies),
                 requests: Mutex::new(Vec::new()),
@@ -152,7 +184,7 @@ impl Fixture {
         );
         let mut events = Vec::new();
         agent
-            .run(
+            .run_with_options(
                 &mut self.store,
                 &mut |event| {
                     if matches!(
@@ -163,6 +195,10 @@ impl Fixture {
                     }
                 },
                 &mut |_| true,
+                RunOptions {
+                    router,
+                    subagents: None,
+                },
             )
             .await
             .unwrap();
@@ -513,7 +549,10 @@ async fn new_reads_do_not_hide_a_step_that_never_reaches_an_edit() {
         ),
         "{text}"
     );
-    assert!(text.contains("Search and subagents are paused"), "{text}");
+    assert!(
+        text.contains("Search, subagents and research inspection are paused"),
+        "{text}"
+    );
     assert!(
         matches!(
             events.as_slice(),
@@ -556,7 +595,7 @@ async fn at_twice_the_focus_budget_only_edits_and_plan_updates_remain() {
     );
     let text = last_text(&requests[0]);
     assert!(
-        text.contains("Only edits, todo_write and shell are available"),
+        text.contains("Only edits, todo_write, shell and research checks"),
         "{text}"
     );
     assert!(
@@ -685,6 +724,78 @@ async fn a_failed_edit_brings_reads_back_so_it_can_be_rebuilt() {
         "{refused}"
     );
     assert!(last_text(&requests[0]).contains("your last edit failed"));
+}
+
+#[tokio::test]
+async fn a_requested_review_is_never_pushed_toward_edits() {
+    // Past twice the focus budget, where an implementation would be down to
+    // edits: a review reads, searches and records checks freely.
+    let mut fixture = Fixture::new();
+    fixture.plan(1);
+    fixture.fresh_reads(40);
+    let (requests, events) = fixture
+        .run_reviewing(vec![
+            call("review_search", "search", json!({"query": "alpha"})),
+            call("review_read", "read_file", json!({"path": "a.txt"})),
+            done(),
+        ])
+        .await;
+    assert!(events.is_empty(), "{events:?}");
+    let outcomes = fixture.store.tool_outcomes(&fixture.session).unwrap();
+    assert_eq!(outcomes["review_search"], ToolOutcome::Succeeded);
+    assert_eq!(outcomes["review_read"], ToolOutcome::Succeeded);
+    for request in &requests {
+        let text = last_text(request);
+        assert!(!text.contains("without a file change"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn research_checks_stay_available_while_a_step_is_focused_on_edits() {
+    let mut fixture = Fixture::new();
+    fixture.plan(1);
+    fixture.fresh_reads(32);
+    let (_, events) = fixture
+        .run(
+            ApprovalMode::Trust,
+            vec![
+                call(
+                    "focused_status",
+                    "research",
+                    json!({"request": {"operation": "status"}}),
+                ),
+                call(
+                    "paused_symbols",
+                    "research",
+                    json!({"request": {"operation": "symbols", "query": "alpha"}}),
+                ),
+                done(),
+            ],
+        )
+        .await;
+    assert!(matches!(
+        events.as_slice(),
+        [AgentEvent::EditFocus { reads: false, .. }]
+    ));
+    let status = fixture
+        .store
+        .tool_result(&fixture.session, "focused_status")
+        .unwrap()
+        .unwrap();
+    assert!(!status.starts_with("NOT RUN"), "{status}");
+    let symbols = fixture
+        .store
+        .tool_result(&fixture.session, "paused_symbols")
+        .unwrap()
+        .unwrap();
+    assert!(
+        symbols.starts_with("NOT RUN: research is paused during edit focus"),
+        "{symbols}"
+    );
+    assert!(
+        symbols.contains("record checks, a review and the finish with research"),
+        "{symbols}"
+    );
 }
 
 #[tokio::test]

@@ -170,6 +170,56 @@ fn cloud_escalation_on_stall_performs_zero_same_endpoints() {
 }
 
 #[test]
+fn only_a_requested_review_counts_as_reviewing_and_it_ends_with_the_phase() {
+    // A stall hands a stuck implementation to the reviewer: not a review.
+    let mut stalls = router();
+    let stalled = RoundSignal {
+        tool_phase: Phase::Diagnose,
+        stall_recoveries: 2,
+        ..Default::default()
+    };
+    assert!(observe(&mut stalls, stalled).is_some());
+    assert_eq!(stalls.phase(), MacroPhase::Review);
+    assert!(!stalls.reviewing());
+
+    // `/escalate` is one, and stays one while the session is on it.
+    let mut router = router();
+    assert!(!router.reviewing());
+    let proposal = router.propose_escalation(None).unwrap();
+    router.commit(proposal).unwrap();
+    assert!(router.reviewing());
+    let busy = RoundSignal {
+        tool_phase: Phase::Implement,
+        has_todo_list: true,
+        ..Default::default()
+    };
+    assert!(observe(&mut router, busy).is_none());
+    assert!(router.reviewing());
+
+    // Leaving the phase ends it: `/plan`, a profile switch or `/clear`.
+    let proposal = router.propose_plan_mode(false).unwrap();
+    router.commit(proposal).unwrap();
+    assert!(!router.reviewing());
+    for leave in [
+        |router: &mut MacroPhaseRouter| {
+            let proposal = router.propose_plan_mode(true).unwrap();
+            router.commit(proposal).unwrap();
+        },
+        |router: &mut MacroPhaseRouter| {
+            let (_, profiles) = local_and_cloud_profiles();
+            router.sync_external_profile_switch("claude".into(), profiles["claude"].clone());
+        },
+        MacroPhaseRouter::reset_for_new_conversation,
+    ] {
+        let mut reviewed = self::router();
+        let proposal = reviewed.propose_escalation(None).unwrap();
+        reviewed.commit(proposal).unwrap();
+        leave(&mut reviewed);
+        assert!(!reviewed.reviewing());
+    }
+}
+
+#[test]
 fn plan_mode_pins_planner_and_plan_off_transitions_to_implementer() {
     let mut router = router();
 

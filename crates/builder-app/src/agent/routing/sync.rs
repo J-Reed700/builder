@@ -97,6 +97,7 @@ impl MacroPhaseRouter {
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,
+            reviewing: false,
             entered: true,
             ..self.standing
         };
@@ -123,6 +124,7 @@ impl MacroPhaseRouter {
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,
+            reviewing: false,
             entered: false,
             ..self.standing
         };

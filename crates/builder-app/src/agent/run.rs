@@ -222,18 +222,21 @@ impl<P: Provider> Agent<P> {
         options: RunOptions<'_>,
     ) -> Result<()> {
         let mut allowance = OutputAllowance::new(self.profile.max_output_tokens);
-        let (access, plan_mode) = match options.router {
+        let (access, mode) = match options.router {
             Some(router) => {
-                let plan_mode = router.plan_mode();
+                let mode = Mode {
+                    plan: router.plan_mode(),
+                    review: router.reviewing(),
+                };
                 (
                     Access::Routed {
                         agent: self,
                         router,
                     },
-                    plan_mode,
+                    mode,
                 )
             }
-            None => (Access::Fixed(self), false),
+            None => (Access::Fixed(self), Mode::default()),
         };
         run_loop(
             access,
@@ -242,7 +245,7 @@ impl<P: Provider> Agent<P> {
             approve,
             BudgetEnd::Pause,
             &mut allowance,
-            plan_mode,
+            mode,
             options.subagents,
         )
         .await
@@ -263,7 +266,7 @@ impl<P: Provider> Agent<P> {
             approve,
             budget_end,
             allowance,
-            false,
+            Mode::default(),
             None,
         )
         .await
@@ -322,6 +325,16 @@ async fn route_round<P: Provider>(
     Ok(true)
 }
 
+/// What the user has set the session to do, as the router holds it. Both
+/// stand for the whole run: `/plan` and `/escalate` are typed between runs.
+#[derive(Debug, Clone, Copy, Default)]
+struct Mode {
+    /// `/plan`: writes and shell execution are refused.
+    plan: bool,
+    /// `/escalate`: the user asked for a review of the work.
+    review: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
@@ -330,7 +343,7 @@ async fn run_loop<P: Provider>(
     approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
-    plan_mode: bool,
+    mode: Mode,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     if !pending(&store.messages(&access.agent().session)?) {
@@ -360,7 +373,7 @@ async fn run_loop<P: Provider>(
                 store,
                 emit,
                 approve,
-                plan_mode,
+                mode.plan,
                 access.stall_handoff(),
                 subagents.as_ref(),
             )
@@ -391,7 +404,7 @@ async fn run_loop<P: Provider>(
         let analysis = analyze_round(
             access.agent(),
             &facts,
-            plan_mode,
+            mode,
             round_start,
             state.conclusion_rejections,
         );
@@ -444,7 +457,7 @@ async fn run_loop<P: Provider>(
                 let reanalysis = analyze_round(
                     access.agent(),
                     &facts,
-                    plan_mode,
+                    mode,
                     counters,
                     state.conclusion_rejections,
                 );
@@ -484,7 +497,7 @@ async fn run_loop<P: Provider>(
                     continuation: round_plan.continuation.take(),
                     todo_packet: round_plan.todo_packet.take(),
                     effective_context_tokens,
-                    plan_mode,
+                    plan_mode: mode.plan,
                     reported_warnings: &mut reported_warnings,
                 },
                 allowance.tokens(),
@@ -652,7 +665,7 @@ async fn run_loop<P: Provider>(
                 store,
                 emit,
                 approve,
-                plan_mode,
+                mode.plan,
                 access.stall_handoff(),
                 subagents.as_ref(),
             )
@@ -711,7 +724,7 @@ struct Analysis {
 fn analyze_round<P>(
     agent: &Agent<P>,
     facts: &RoundFacts,
-    plan_mode: bool,
+    mode: Mode,
     mut counters: Counters,
     conclusion_rejections: usize,
 ) -> Analysis {
@@ -741,11 +754,14 @@ fn analyze_round<P>(
     }
     let todos = facts.todos.as_ref();
     let reads = ReadLog::new(history, outcomes, messages);
-    let can_edit = agent.approval != ApprovalMode::ReadOnly && !plan_mode;
+    // The guards push toward edits only where the user expects them: edits
+    // are allowed (not read-only, not plan mode) and the user has not asked
+    // for a review, which reads and judges before it changes anything.
+    let edits_expected = agent.approval != ApprovalMode::ReadOnly && !mode.plan && !mode.review;
     let step = step_focus(history, outcomes);
     let edit_focus_calls = agent.profile.pipeline.edit_focus_calls;
     let focus = todos
-        .filter(|_| can_edit && step.calls >= edit_focus_calls)
+        .filter(|_| edits_expected && step.calls >= edit_focus_calls)
         .and_then(|list| {
             let (number, item) = list.current()?;
             let stage = if step.calls >= edit_focus_calls.saturating_mul(2) {
@@ -807,7 +823,7 @@ fn analyze_round<P>(
                 planning: todos.is_none()
                     && agent.profile.tools
                     && agent.profile.pipeline.todos
-                    && can_edit,
+                    && edits_expected,
             });
         }
         force_conclusion = no_progress_calls >= max_no_progress_calls
@@ -850,7 +866,7 @@ fn analyze_round<P>(
     }
 
     let restrict_discovery = !force_conclusion && no_progress_calls >= progress_check_calls;
-    let planning = agent.profile.tools && agent.profile.pipeline.todos && can_edit;
+    let planning = agent.profile.tools && agent.profile.pipeline.todos && edits_expected;
     let continuation = if let Some(focus) = focus.as_ref().filter(|_| !force_conclusion) {
         Some(Message::text(Role::User, edit_focus(focus)))
     } else if guidance.is_some() {
@@ -862,7 +878,7 @@ fn analyze_round<P>(
                 check: progress_check_calls,
                 todos,
                 planning,
-                can_edit,
+                edits_expected,
                 reads: &reads,
             })
         } else {
@@ -1127,7 +1143,7 @@ fn disallowed_tool_reason(
                 ""
             };
             return Some(format!(
-                "NOT RUN: {name} is paused during edit focus for todo item {} of {} ({}). Make the change with edit_file, multi_edit, apply_patch or write_file, update the plan with todo_write, or run builds/tests with shell{reads_note}.",
+                "NOT RUN: {name} is paused during edit focus for todo item {} of {} ({}). Make the change with edit_file, multi_edit, apply_patch or write_file, update the plan with todo_write, run builds/tests with shell, or record checks, a review and the finish with research{reads_note}.",
                 focus.step.0, focus.step.1, focus.item
             ));
         }

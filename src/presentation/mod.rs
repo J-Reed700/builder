@@ -52,7 +52,7 @@ pub fn edit_focus_line(calls: usize, step: (usize, usize), reads: bool) -> Strin
     let paused = if reads {
         "search paused until it edits"
     } else {
-        "only edits, shell and plan updates allowed"
+        "only edits, shell, checks and plan updates allowed"
     };
     format!("{calls} actions on todo step {number} of {total} without a file change · {paused}")
 }
@@ -301,7 +301,7 @@ mod tests {
         );
         assert_eq!(
             edit_focus_line(32, (1, 1), false),
-            "32 actions on todo step 1 of 1 without a file change · only edits, shell and plan updates allowed"
+            "32 actions on todo step 1 of 1 without a file change · only edits, shell, checks and plan updates allowed"
         );
     }
 
