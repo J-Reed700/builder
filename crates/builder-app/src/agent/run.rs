@@ -303,6 +303,16 @@ async fn route_round<P: Provider>(
     }
     let transition = proposal.transition().cloned();
     if let Some(transition) = &transition {
+        // A server that hosts one model at a time loads the next before it
+        // answers, which can take minutes: say why the run went quiet.
+        if transition.same_endpoint {
+            emit(AgentEvent::MemoryNotice(format!(
+                "Loading {} for the {} phase ({})…",
+                transition.to_model,
+                transition.to_phase,
+                transition.reason.label()
+            )));
+        }
         let applied = agent
             .apply_transition_gated(transition, subagents, emit)
             .await?;
