@@ -3,7 +3,7 @@ import { api, gatewayStatus, rememberToken, savedToken } from '../core/api.js';
 import { controls, drafts, posting, queued } from '../core/composer.js';
 import { $, el, error } from '../core/dom.js';
 import { renderAttachments, resetFiles } from './files.js';
-import { resetModels } from './models.js';
+import { resetModels, syncComposerModels } from './models.js';
 import { metadata, openSession, renderSessions, resetSessions, sessions } from './sessions.js';
 import { setDrawer } from '../core/drawer.js';
 import { setInspector } from '../core/inspector.js';
@@ -87,7 +87,7 @@ async function connect(value, remember) {
     const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
     if (!app.gatewayMode) rememberToken(remember ? app.token : '');
     $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode; applyApprovalCeiling(result);
-    const options = () => profiles.profiles.map(p => { const option = el('option', '', `${p.name} · ${p.model}`); option.value = p.name; return option; });
+    const options = () => profiles.profiles.map(p => { const option = el('option', '', `${p.name} · ${p.model}`); option.value = p.name; option.dataset.model = p.model; return option; });
     $('profile').replaceChildren(...options()); $('profile').value = profiles.default_profile;
     $('settings-profile').replaceChildren(...options()); $('settings-profile').value = profiles.default_profile;
     const schedulable = options(); schedulable.unshift($('sched-profile').firstElementChild); $('sched-profile').replaceChildren(...schedulable);
@@ -103,9 +103,10 @@ async function connect(value, remember) {
 }
 const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dialog', 'file-dialog', 'settings-dialog', 'memory-dialog', 'schedules-dialog', 'doctor-dialog'];
 $('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
+$('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
-  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.planMode = false; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
-  resetFiles(); resetModels();
+  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
+  resetFiles(); resetModels(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
   app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
   $('app').hidden = true; if (app.gatewayMode) showGatewaySetup(); else $('login').hidden = false;

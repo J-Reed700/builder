@@ -3,7 +3,7 @@ export const app = {
   token: '', connection: 0, gatewayMode: false,
   selected: null, states: [], info: null, epoch: 0,
   items: [], nextBefore: null, viewLimited: false, historyKey: '', metaKey: '',
-  sessionItems: [], newFolder: '', planMode: false, attachments: [], inspectorOpen: false,
+  sessionItems: [], newFolder: '', newModel: '', planMode: false, attachments: [], inspectorOpen: false,
 };
 export const folderOf = () => app.selected ? app.info?.folder ?? '' : app.newFolder;
 export const workspaceQuery = () => folderOf() ? `workspace=${encodeURIComponent(folderOf())}` : '';
