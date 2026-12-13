@@ -20,7 +20,7 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    driver::{drive_foreground, drive_foreground_with_workflow},
+    driver::{WorkflowRun, drive_foreground, drive_foreground_with_workflow},
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
@@ -416,7 +416,7 @@ pub(crate) async fn run(
                             &mut state,
                             &mut memory_task,
                             Some(std::sync::Arc::clone(&subagents)),
-                            Some(auto.workflow),
+                            WorkflowRun::Start(auto.workflow),
                         )
                         .await
                         {
@@ -494,6 +494,7 @@ pub(crate) async fn run(
             },
             "/cancel" => {
                 stop_memory_task(&mut memory_task).await;
+                state.pending_workflow = None;
                 match store.interrupt_turn(&agent.session, None) {
                     Ok(uncertain) => {
                         println!(
@@ -510,12 +511,14 @@ pub(crate) async fn run(
             }
             command if command == "/rewind" || command.starts_with("/rewind ") => {
                 stop_memory_task(&mut memory_task).await;
+                state.pending_workflow = None;
                 if let Err(error) = handle_rewind_command(command, agent, store, &mut editor) {
                     report(&error);
                 }
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
                 stop_memory_task(&mut memory_task).await;
+                state.pending_workflow = None;
                 if let Err(error) = handle_undo_command(command, agent, store) {
                     report(&error);
                 }
@@ -558,13 +561,14 @@ pub(crate) async fn run(
                 }
             }
             "/retry" => {
-                if let Err(error) = drive_foreground(
+                if let Err(error) = drive_foreground_with_workflow(
                     agent,
                     store,
                     true,
                     &mut state,
                     &mut memory_task,
                     Some(std::sync::Arc::clone(&subagents)),
+                    WorkflowRun::Resume,
                 )
                 .await
                 {

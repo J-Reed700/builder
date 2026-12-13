@@ -1,0 +1,700 @@
+use super::*;
+use builder_core::domain::{
+    protocol::Usage,
+    session::{JournalRepository, Reopen, SessionRepository},
+    subagent::SubagentRepository,
+};
+use builder_provider::{DynProvider, Event, Provider};
+use builder_store::Store;
+use builder_tools::Workspace;
+use serde_json::Value;
+use std::sync::{Barrier, Mutex as StdMutex};
+
+type ScriptStep = Box<dyn Fn(&[Message]) -> Result<Message> + Send + Sync>;
+
+struct ScriptedDynProvider {
+    steps: StdMutex<VecDeque<ScriptStep>>,
+}
+
+impl ScriptedDynProvider {
+    fn boxed(steps: Vec<ScriptStep>) -> Box<dyn DynProvider + Send + Sync> {
+        Box::new(Self {
+            steps: StdMutex::new(steps.into()),
+        })
+    }
+
+    fn reply(text: impl Into<String>) -> Box<dyn DynProvider + Send + Sync> {
+        let text = text.into();
+        Self::boxed(vec![Box::new(move |_| {
+            Ok(Message::text(Role::Assistant, text.clone()))
+        })])
+    }
+
+    fn panicking(msg: &'static str) -> Box<dyn DynProvider + Send + Sync> {
+        Self::boxed(vec![Box::new(move |_| panic!("{msg}"))])
+    }
+}
+
+impl Provider for ScriptedDynProvider {
+    async fn context_capacity_for(&self, _model: &str) -> Option<usize> {
+        Some(131_072)
+    }
+
+    async fn complete(
+        &self,
+        messages: &[Message],
+        _tools: &[Value],
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<Message> {
+        emit(Event::Usage(Usage {
+            prompt_tokens: Some(120),
+            completion_tokens: Some(40),
+            ..Usage::default()
+        }));
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Box::new(|_| Ok(Message::text(Role::Assistant, "done"))));
+        step(messages)
+    }
+}
+
+struct HangingProvider {
+    entered: Arc<Barrier>,
+}
+
+impl Provider for HangingProvider {
+    async fn context_capacity_for(&self, _model: &str) -> Option<usize> {
+        Some(131_072)
+    }
+
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[Value],
+        _emit: &mut dyn FnMut(Event),
+    ) -> Result<Message> {
+        self.entered.wait();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(Message::text(Role::Assistant, "late"))
+    }
+}
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cond()
+}
+
+fn test_env() -> (tempfile::TempDir, Store, String, Workspace) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let parent = store
+        .create("local", "parent chat", dir.path(), "system")
+        .unwrap();
+    let ws = Workspace::unenforced(dir.path()).unwrap();
+    (dir, store, parent, ws)
+}
+
+#[test]
+fn background_slot_budget_reserves_one_slot_for_main_when_capacity_allows() {
+    let profile = Profile::default();
+    assert_eq!(
+        SubagentManager::background_slot_budget(&profile, Some(4)),
+        3
+    );
+    assert_eq!(
+        SubagentManager::background_slot_budget(&profile, Some(2)),
+        1
+    );
+    assert_eq!(
+        SubagentManager::background_slot_budget(&profile, Some(1)),
+        1
+    );
+    assert_eq!(SubagentManager::background_slot_budget(&profile, None), 3);
+}
+
+#[test]
+fn panel_snapshots_hide_completed_and_keep_recent_failures() {
+    let manager = SubagentManager::new(true);
+    let now = Instant::now();
+    {
+        let mut entries = manager.entries.lock().unwrap();
+        let make = |id: &str, status: SubagentStatus, finished_at: Option<Instant>| {
+            let (cancel, _) = watch::channel(false);
+            let (detach, _) = watch::channel(true);
+            LiveEntry {
+                snapshot: SubagentSnapshot {
+                    call_id: id.into(),
+                    session_id: format!("sess-{id}"),
+                    parent_id: "parent-1".into(),
+                    description: format!("task {id}"),
+                    model: "test-model".into(),
+                    isolation: SubagentIsolation::ReadOnly,
+                    mode: SubagentMode::Background,
+                    status,
+                    activity: "working".into(),
+                    actions: 2,
+                    round: 1,
+                    reporting: false,
+                    context_used: 1200,
+                    context_window: Some(64000),
+                    total_tokens: 1500,
+                    elapsed_ms: 1000,
+                    finished_at_epoch_ms: None,
+                    summary: None,
+                    error: None,
+                },
+                started_at: now,
+                finished_at,
+                cancel,
+                detach,
+            }
+        };
+        entries.push(make("run", SubagentStatus::Running, None));
+        entries.push(make("ok", SubagentStatus::Completed, Some(now)));
+        entries.push(make("fail-recent", SubagentStatus::Failed, Some(now)));
+        entries.push(make(
+            "fail-old",
+            SubagentStatus::Stopped,
+            now.checked_sub(Duration::from_secs(35)),
+        ));
+    }
+    let panel = manager.panel_snapshots(Some("parent-1"));
+    let ids: Vec<_> = panel.iter().map(|s| s.call_id.as_str()).collect();
+    assert_eq!(ids, vec!["run", "fail-recent"]);
+}
+
+#[test]
+fn background_all_foreground_promotes_only_active_foreground_agents() {
+    let manager = SubagentManager::new(false);
+    let (cancel, _) = watch::channel(false);
+    let (detach, detach_rx) = watch::channel(false);
+    {
+        let mut entries = manager.entries.lock().unwrap();
+        entries.push(LiveEntry {
+            snapshot: SubagentSnapshot {
+                call_id: "c1".into(),
+                session_id: "s1".into(),
+                parent_id: "p1".into(),
+                description: "explore".into(),
+                model: "m".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                mode: SubagentMode::Foreground,
+                status: SubagentStatus::Running,
+                activity: "reading".into(),
+                actions: 0,
+                round: 1,
+                reporting: false,
+                context_used: 0,
+                context_window: None,
+                total_tokens: 0,
+                elapsed_ms: 0,
+                finished_at_epoch_ms: None,
+                summary: None,
+                error: None,
+            },
+            started_at: Instant::now(),
+            finished_at: None,
+            cancel,
+            detach,
+        });
+    }
+    assert!(manager.has_foreground());
+    assert_eq!(manager.background_all_foreground(), 1);
+    assert!(!manager.has_foreground());
+    assert!(*detach_rx.borrow());
+}
+
+#[test]
+fn spawn_background_subagent_runs_persists_and_queues_completion() {
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(true);
+    let (sid, fg_rx, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-bg-1".into(),
+                description: "inspect auth".into(),
+                prompt: "check auth".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                provider: ScriptedDynProvider::reply("Auth is verified."),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(fg_rx.is_none());
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].session_id, sid);
+    assert_eq!(completions[0].status, SubagentStatus::Completed);
+    assert!(completions[0].report.contains("Auth is verified."));
+    assert_eq!(manager.active_count(Some(&parent)), 0);
+    assert!(manager.panel_snapshots(Some(&parent)).is_empty());
+
+    let persisted = store.list_subagents(&parent).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].status, SubagentStatus::Completed);
+    assert_eq!(persisted[0].summary.as_deref(), Some("Auth is verified."));
+}
+
+#[test]
+fn stop_requires_exact_parent_and_exact_id_no_prefix_or_cross_chat() {
+    let (_dir, mut store, parent_a, ws) = test_env();
+    let parent_b = store
+        .create("local", "other chat", ws.root(), "system")
+        .unwrap();
+    let manager = SubagentManager::new(true);
+    let entered = Arc::new(Barrier::new(2));
+    let entered_clone = Arc::clone(&entered);
+
+    let blocking_provider: Box<dyn DynProvider + Send + Sync> = Box::new(HangingProvider {
+        entered: entered_clone,
+    });
+
+    let (sid_a, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent_a.clone(),
+                call_id: "call-alpha".into(),
+                description: "task a".into(),
+                prompt: "work".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                provider: blocking_provider,
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    entered.wait();
+
+    // Prefix match must be refused.
+    let prefix = &sid_a[..1];
+    assert!(!manager.stop(&parent_a, prefix));
+    assert!(!manager.stop(&parent_a, "call-"));
+    assert!(!manager.stop(&parent_a, ""));
+
+    // Wrong parent chat must be refused even with exact session_id/call_id.
+    assert!(!manager.stop(&parent_b, &sid_a));
+    assert!(!manager.stop(&parent_b, "call-alpha"));
+    assert_eq!(manager.active_count(Some(&parent_a)), 1);
+
+    // Exact parent + exact ID stops ONLY that subagent.
+    assert!(manager.stop(&parent_a, &sid_a));
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.active_count(Some(&parent_a)) == 0
+    }));
+    let snap = manager.snapshots_for_parent(&parent_a);
+    assert_eq!(snap[0].status, SubagentStatus::Stopped);
+}
+
+#[test]
+fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(true);
+
+    // 1. Background crash must transition to Failed and deliver completion.
+    let (bg_sid, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-crash-bg".into(),
+                description: "boom bg".into(),
+                prompt: "crash".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws.clone(),
+                provider: ScriptedDynProvider::panicking("simulated worker panic"),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].session_id, bg_sid);
+    assert_eq!(completions[0].status, SubagentStatus::Failed);
+    assert!(completions[0].report.contains("simulated worker panic"));
+    assert_eq!(manager.active_count(Some(&parent)), 0);
+    assert_eq!(
+        manager.active_on_endpoint(&Profile::default().endpoint_key()),
+        0
+    );
+
+    // 2. Foreground crash must resolve fg_rx with ToolOutcome::Failed, NOT "moved to background".
+    let (_fg_sid, fg_rx, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-crash-fg".into(),
+                description: "boom fg".into(),
+                prompt: "crash".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Foreground,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                provider: ScriptedDynProvider::panicking("foreground panic"),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    let fg_outcome = fg_rx.unwrap().blocking_recv().unwrap();
+    assert_eq!(fg_outcome.outcome, ToolOutcome::Failed);
+    assert!(!fg_outcome.detached_to_background);
+    assert!(fg_outcome.output.contains("foreground panic"));
+}
+
+#[test]
+fn stopping_subagent_purges_queued_and_marks_taken_approval_cancelled() {
+    let manager = SubagentManager::new(true);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (detach_tx, _) = watch::channel(true);
+    {
+        let mut entries = manager.entries.lock().unwrap();
+        entries.push(LiveEntry {
+            snapshot: SubagentSnapshot {
+                call_id: "c-app".into(),
+                session_id: "s-app".into(),
+                parent_id: "p-app".into(),
+                description: "worktree task".into(),
+                model: "m".into(),
+                isolation: SubagentIsolation::Worktree,
+                mode: SubagentMode::Background,
+                status: SubagentStatus::Running,
+                activity: "working".into(),
+                actions: 0,
+                round: 1,
+                reporting: false,
+                context_used: 0,
+                context_window: None,
+                total_tokens: 0,
+                elapsed_ms: 0,
+                finished_at_epoch_ms: None,
+                summary: None,
+                error: None,
+            },
+            started_at: Instant::now(),
+            finished_at: None,
+            cancel: cancel_tx,
+            detach: detach_tx,
+        });
+    }
+
+    let mgr_thread = Arc::clone(&manager);
+    let handle = std::thread::spawn(move || {
+        let action = builder_tools::Action::Shell {
+            command: "cargo test".into(),
+            timeout_secs: None,
+        };
+        let approval = Approval {
+            action: &action,
+            ask_reason: Some("needs approval"),
+        };
+        mgr_thread.request_approval(
+            ApprovalRequestMeta {
+                call_id: "c-app",
+                session_id: "s-app",
+                parent_id: "p-app",
+                subagent_description: "worktree task",
+            },
+            &approval,
+            &cancel_rx,
+        )
+    });
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.has_pending_approval(Some("p-app"))
+    }));
+
+    // Stopping before the approval is popped purges it immediately.
+    assert!(manager.stop("p-app", "s-app"));
+    assert!(!manager.has_pending_approval(Some("p-app")));
+    assert!(manager.take_approval(Some("p-app")).is_none());
+    assert!(!handle.join().unwrap());
+
+    // Also test an already-taken approval being marked cancelled on stop.
+    let (cancel_tx2, cancel_rx2) = watch::channel(false);
+    let (detach_tx2, _) = watch::channel(true);
+    {
+        let mut entries = manager.entries.lock().unwrap();
+        entries[0].snapshot.status = SubagentStatus::Running;
+        entries[0].cancel = cancel_tx2;
+        entries[0].detach = detach_tx2;
+    }
+    let mgr_thread2 = Arc::clone(&manager);
+    let handle2 = std::thread::spawn(move || {
+        let action = builder_tools::Action::Shell {
+            command: "cargo build".into(),
+            timeout_secs: None,
+        };
+        let approval = Approval {
+            action: &action,
+            ask_reason: None,
+        };
+        mgr_thread2.request_approval(
+            ApprovalRequestMeta {
+                call_id: "c-app",
+                session_id: "s-app",
+                parent_id: "p-app",
+                subagent_description: "worktree task",
+            },
+            &approval,
+            &cancel_rx2,
+        )
+    });
+    assert!(wait_until(Duration::from_secs(2), || {
+        manager.has_pending_approval(Some("p-app"))
+    }));
+    let taken = manager.take_approval(Some("p-app")).unwrap();
+    assert!(!taken.is_cancelled());
+    assert!(manager.stop("p-app", "s-app"));
+    assert!(taken.is_cancelled());
+    assert!(!taken.respond(true));
+    assert!(!handle2.join().unwrap());
+}
+
+#[test]
+fn gate_switch_defers_without_stalling_and_pins_new_subagents_after_switch() {
+    let manager = SubagentManager::new(true);
+    let ep = "http://localhost:8080";
+
+    // Register an active subagent on planner-model on a llama-gate endpoint.
+    let run_guard = manager
+        .endpoints
+        .register_run(ep, "planner-model", true)
+        .unwrap();
+
+    // Routed switch to implementer-model MUST defer immediately (never block).
+    match manager.try_begin_endpoint_switch(ep, "implementer-model", true, Some("planner-model")) {
+        EndpointSwitchDecision::Deferred { active_count } => assert_eq!(active_count, 1),
+        EndpointSwitchDecision::Proceed(_) => panic!("expected deferral while subagent runs"),
+    }
+
+    // Once the planner subagent finishes, the switch proceeds and pins implementer-model.
+    drop(run_guard);
+    let permit = match manager.try_begin_endpoint_switch(
+        ep,
+        "implementer-model",
+        true,
+        Some("planner-model"),
+    ) {
+        EndpointSwitchDecision::Proceed(p) => p,
+        EndpointSwitchDecision::Deferred { .. } => panic!("expected switch to proceed"),
+    };
+    permit.commit("implementer-model", true);
+
+    // Any newly requested subagent for planner-model is pinned to implementer-model.
+    let resolved =
+        manager.resolve_subagent_model(ep, "planner-model", true, Some("implementer-model"));
+    assert_eq!(resolved.model, "implementer-model");
+    assert_eq!(resolved.pinned_from.as_deref(), Some("planner-model"));
+
+    // Direct raced registration for planner-model is rejected.
+    assert!(
+        manager
+            .endpoints
+            .register_run(ep, "planner-model", true)
+            .is_err()
+    );
+    // Registration on the pinned model succeeds.
+    let _ok = manager
+        .endpoints
+        .register_run(ep, "implementer-model", true)
+        .unwrap();
+}
+
+#[test]
+fn dynamic_endpoint_concurrency_limit_updates_for_later_profiles() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let manager = SubagentManager::new(true);
+        let ep = "http://localhost:8081";
+        let (_tx, mut rx1) = watch::channel(false);
+        let (_tx2, mut rx2) = watch::channel(false);
+
+        // First profile sets limit = 1.
+        let p1 = manager
+            .endpoints
+            .acquire_slot(ep, 1, &mut rx1)
+            .await
+            .unwrap();
+
+        // Second profile raises limit to 2; it must acquire immediately without waiting on p1!
+        let p2 = tokio::time::timeout(
+            Duration::from_millis(200),
+            manager.endpoints.acquire_slot(ep, 2, &mut rx2),
+        )
+        .await
+        .expect("raising limit to 2 must not stall")
+        .unwrap();
+
+        // Lowering limit back to 1 blocks a third caller until both p1 and p2 drop.
+        let (_tx3, mut rx3) = watch::channel(false);
+        let third_blocked = tokio::time::timeout(
+            Duration::from_millis(50),
+            manager.endpoints.acquire_slot(ep, 1, &mut rx3),
+        )
+        .await
+        .is_err();
+        assert!(third_blocked);
+
+        drop(p1);
+        drop(p2);
+        let _p3 = tokio::time::timeout(
+            Duration::from_millis(200),
+            manager.endpoints.acquire_slot(ep, 1, &mut rx3),
+        )
+        .await
+        .expect("slot should be available once earlier permits drop")
+        .unwrap();
+    });
+}
+
+#[test]
+fn followup_message_runs_in_background_and_delivers_report() {
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(true);
+    let (sid, _, _) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-f1".into(),
+                description: "explore".into(),
+                prompt: "first question".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws.clone(),
+                provider: ScriptedDynProvider::reply("First answer."),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let _ = manager.take_completions(Some(&parent));
+
+    manager
+        .send_followup_message(
+            store.reopen().unwrap(),
+            FollowupSubagentRequest {
+                parent_session: parent.clone(),
+                child_session: sid.clone(),
+                description: "explore".into(),
+                message: "follow up question".into(),
+                profile: Profile::default(),
+                workspace: ws,
+                provider: ScriptedDynProvider::reply("Follow-up answer."),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].session_id, sid);
+    assert_eq!(completions[0].status, SubagentStatus::Completed);
+    assert!(
+        completions[0].report.contains("Follow-up answer."),
+        "unexpected report: {:?}; messages: {:?}",
+        completions[0].report,
+        store.history_messages(&sid).unwrap()
+    );
+}
+
+#[test]
+fn foreground_detach_via_ctrl_b_delivers_report_as_background_completion() {
+    let (_dir, store, parent, ws) = test_env();
+    let manager = SubagentManager::new(false);
+    let started = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let started_c = Arc::clone(&started);
+    let release_c = Arc::clone(&release);
+
+    let provider = ScriptedDynProvider::boxed(vec![Box::new(move |_| {
+        started_c.wait();
+        release_c.wait();
+        Ok(Message::text(Role::Assistant, "Detached report ready."))
+    })]);
+
+    let (sid, _fg_rx, detach_rx) = manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-detach".into(),
+                description: "slow task".into(),
+                prompt: "go".into(),
+                isolation: SubagentIsolation::ReadOnly,
+                apply_patch: false,
+                mode: SubagentMode::Foreground,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                provider,
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+
+    started.wait();
+    assert_eq!(manager.background_all_foreground(), 1);
+    assert!(*detach_rx.borrow());
+    release.wait();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.has_pending_completions(Some(&parent))
+    }));
+    let completions = manager.take_completions(Some(&parent));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].session_id, sid);
+    assert!(completions[0].report.contains("Detached report ready."));
+}
