@@ -1956,6 +1956,7 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
     );
 
     let mut events = Vec::new();
+    let mut workflow = AutomatedPlanWorkflow::new(3, true);
     fixture
         .agent
         .run_with_options(
@@ -1965,11 +1966,12 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: Some(AutomatedPlanWorkflow::new(3, true)),
+                workflow: Some(&mut workflow),
             },
         )
         .await
         .unwrap();
+    assert!(workflow.is_finished());
 
     // Reviewer's write attempt was mechanically refused, while its read & shell ran.
     let blocked_out = fixture
@@ -2041,5 +2043,93 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
             .last()
             .and_then(|m| m.content.as_deref())
             .is_some_and(|c| c.contains("approved by reviewer (cycle 2/3)"))
+    );
+}
+
+#[tokio::test]
+async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_and_retry() {
+    use builder_app::agent::{AutomatedPlanWorkflow, WorkflowStage, pending};
+
+    let mut local = routed_local_profile();
+    local.model = "qwen4-35b-a3b".into();
+    let profiles = routed_profiles(&local);
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
+    let exit_plan = router.propose_plan_mode(false).unwrap();
+    router.commit(exit_plan).unwrap();
+
+    // First run hands off to Review (cycle 1), then stops after max_rounds=2
+    // while the reviewer is still pending (simulating a mid-review pause).
+    let mut fixture = routed_fixture(
+        local,
+        vec![
+            tool_call_msg(
+                "h1",
+                "phase_handoff",
+                json!({"outcome": "ready_for_review", "summary": "Implemented change."}),
+            ),
+            tool_call_msg("rev-read", "read_file", json!({"path": "out.txt"})),
+            tool_call_msg(
+                "h2",
+                "phase_handoff",
+                json!({"outcome": "approved", "summary": "Looks good after retry."}),
+            ),
+        ],
+    );
+    fixture.agent.max_rounds = Some(2);
+
+    let mut workflow = AutomatedPlanWorkflow::new(3, true);
+    let paused = fixture
+        .agent
+        .run_with_options(
+            &mut fixture.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+                subagents: None,
+                workflow: Some(&mut workflow),
+            },
+        )
+        .await;
+    assert!(
+        paused.is_err(),
+        "first run pauses at max_rounds=2 mid-review"
+    );
+
+    assert!(
+        !workflow.is_finished(),
+        "workflow stays active after mid-review pause"
+    );
+    assert_eq!(workflow.stage(), WorkflowStage::Reviewing { cycle: 1 });
+    assert!(workflow.blocks_writes());
+    assert!(pending(
+        &fixture.store.messages(&fixture.agent.session).unwrap()
+    ));
+
+    // Retrying with the preserved workflow finishes from Reviewing cycle 1.
+    fixture.agent.max_rounds = Some(6);
+    fixture
+        .agent
+        .run_with_options(
+            &mut fixture.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+                subagents: None,
+                workflow: Some(&mut workflow),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(workflow.is_finished());
+    let messages = fixture.store.messages(&fixture.agent.session).unwrap();
+    assert!(!pending(&messages));
+    assert!(
+        messages
+            .last()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.contains("approved by reviewer (cycle 1/3)"))
     );
 }

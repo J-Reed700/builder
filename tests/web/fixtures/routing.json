@@ -35,6 +35,7 @@
     }
   ],
   "escalate_on_stall": true,
+  "max_review_cycles": 3,
   "targets": [
     {
       "profile": "broken",
