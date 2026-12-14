@@ -434,20 +434,23 @@ mod tests {
                 "pin",
                 "unpin",
                 "consolidate",
-                "browse"
+                "browse",
+                "--user",
+                "--revision",
+                "--json"
             ],
             "the /memory help row and the REPL grammar drifted apart"
         );
-        // Each documented term parses here in a session-shaped invocation.
+        // Each documented subcommand and flag parses here in a session-shaped invocation.
         for (term, sample) in [
             ("status", "status"),
-            ("list", "list"),
-            ("get", "get a-key"),
+            ("list", "list --user --json"),
+            ("get", "get a-key --revision 1 --user"),
             ("search", "search words"),
             ("remember", "remember a-key text"),
-            ("forget", "forget a-key"),
-            ("pin", "pin a-key"),
-            ("unpin", "unpin a-key"),
+            ("forget", "forget a-key --user"),
+            ("pin", "pin a-key --user"),
+            ("unpin", "unpin a-key --user"),
             ("consolidate", "consolidate"),
             ("browse", "browse"),
         ] {

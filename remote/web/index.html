@@ -218,6 +218,7 @@
 </div>
 <div id="plan-banner" hidden>
 <span>Plan mode: runs in this tab may read but not write or run commands.</span>
+<button id="auto-execute-plan" class="quiet" type="button" title="Implement and review automatically across configured roles">Auto-execute plan</button>
 <button id="execute-plan" class="quiet" type="button">Leave plan mode</button>
 </div>
 <form id="composer">
@@ -375,6 +376,9 @@
 <label class="row" for="routing-stall">
 <input id="routing-stall" type="checkbox">
 Escalate to the reviewer when a run stalls</label>
+<label class="row" for="routing-cycles">
+Automated review cycles <input id="routing-cycles" type="number" min="1" max="10" value="3">
+</label>
 <p id="routing-status" role="status" hidden>
 </p>
 </div>
