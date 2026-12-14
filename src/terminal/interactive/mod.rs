@@ -280,15 +280,11 @@ pub(crate) async fn run(
         if line.is_empty() {
             continue;
         }
-        // `<command> help` shows a command's options instead of running it.
-        // Only a known command with `help` as its sole argument is
-        // intercepted, so ordinary prompts are never touched.
-        if line.starts_with('/')
-            && let Some((name, rest)) = line.split_once(char::is_whitespace)
-            && rest.trim().eq_ignore_ascii_case("help")
-            && let Some(command) = ui::find_for_help(name)
-        {
-            println!("\n{}", ui::command_detail(command, ui::panel::width()));
+        // Any help request (`/help`, `/help <cmd>`, `<cmd> help|--help|-h`,
+        // `<cmd> <subcmd> --help|-h`) renders immediately without queuing behind
+        // compaction or running the command.
+        if let Some(request) = ui::parse_help_request(line) {
+            print_help_request(request);
             continue;
         }
         if compaction_task.is_some() {
@@ -310,15 +306,9 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/help" || command.starts_with("/help ") => {
-                match command.strip_prefix("/help").unwrap_or("").trim() {
-                    "" => println!("\n{}", ui::help(ui::panel::width())),
-                    name => match ui::find_for_help(name) {
-                        Some(command) => {
-                            println!("\n{}", ui::command_detail(command, ui::panel::width()))
-                        }
-                        None => println!("Unknown command {name:?}. Type /help for the full list."),
-                    },
-                }
+                print_help_request(
+                    ui::parse_help_request(command).unwrap_or(ui::HelpRequest::Overview),
+                );
             }
             command if command == "/schedule" || command.starts_with("/schedule ") => {
                 let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
@@ -681,6 +671,18 @@ pub(crate) async fn run(
         &agent.session[..8]
     );
     Ok(())
+}
+
+fn print_help_request(request: ui::HelpRequest) {
+    match request {
+        ui::HelpRequest::Overview => println!("\n{}", ui::help(ui::panel::width())),
+        ui::HelpRequest::Detail(command) => {
+            println!("\n{}", ui::command_detail(command, ui::panel::width()))
+        }
+        ui::HelpRequest::Unknown(name) => {
+            println!("Unknown command {name:?}. Type /help for the full list.")
+        }
+    }
 }
 
 fn approval_label(mode: ApprovalMode) -> &'static str {
