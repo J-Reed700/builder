@@ -37,10 +37,21 @@ export function controls() {
   $('undo').disabled ||= noUserTurn;
   $('compact').disabled ||= !!archived || !!app.info?.pending;
   $('archive-chat').textContent = archived ? 'Restore chat' : 'Archive';
-  // A chat started `--approval read-only` stays read-only on every run.
+  // A chat started `--approval read-only` stays read-only on every run. The
+  // person's own choice comes back when they leave it, within the host's ceiling.
   const approvalSelect = $('approval-mode'), chatLocked = !!(app.selected && app.info?.approval_locked);
-  if (chatLocked) approvalSelect.value = 'read-only';
+  if (chatLocked) {
+    app.unlockedApproval ??= approvalSelect.value;
+    approvalSelect.value = 'read-only';
+  } else if (app.unlockedApproval !== undefined) {
+    // A choice the host no longer allows comes back as the most it allows, as
+    // the ceiling would have clamped it, not as the locked chat's read-only.
+    const choice = [...approvalSelect.options].find(option => option.value === app.unlockedApproval);
+    approvalSelect.value = choice && !choice.disabled ? choice.value : app.approvalCeiling || 'ask';
+    app.unlockedApproval = undefined;
+  }
   approvalSelect.disabled = !!app.readOnlyHost || chatLocked;
+  $('undo').textContent = app.readOnlyHost || chatLocked ? 'Undo last turn (files are not restored)' : 'Undo last turn and restore files';
   approvalSelect.title = chatLocked ? 'This chat was started with --approval read-only, so every run stays read-only' : app.approvalTitle || '';
   $('profile').disabled = !!app.selected || pending;
   $('model').disabled = pending || busy() || !!archived;

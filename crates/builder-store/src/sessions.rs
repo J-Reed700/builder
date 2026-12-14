@@ -604,7 +604,7 @@ impl SubagentRepository for Store {
              SET status=?2, actions=?3, context_used=?4, context_window=?5,
                  total_tokens=?6, finished_at=?7, elapsed_ms=?8, summary=?9, error=?10,
                  report=COALESCE(?11, report),
-                 delivered=CASE WHEN ?11 IS NULL THEN delivered ELSE 0 END
+                 delivered=CASE WHEN ?11 IS NULL THEN delivered ELSE ?12 END
              WHERE session_id=?1",
             params![
                 session_id,
@@ -617,7 +617,8 @@ impl SubagentRepository for Store {
                 i64::try_from(meta.elapsed_ms).unwrap_or(i64::MAX),
                 meta.summary,
                 meta.error,
-                meta.report,
+                meta.report.map(|report| report.text),
+                meta.report.is_some_and(|report| report.delivered),
             ],
         )?;
         tx.commit()?;
@@ -640,9 +641,8 @@ impl SubagentRepository for Store {
     }
 
     fn interrupt_subagents(&mut self, parent: &str, live: &[String]) -> Result<usize> {
-        let tx = self.journal_transaction()?;
-        let stale: Vec<String> = {
-            let mut stmt = tx.prepare(
+        let recorded: Vec<String> = {
+            let mut stmt = self.conn.prepare(
                 "SELECT session_id FROM subagent_sessions WHERE parent_id=?1 AND status IN (?2, ?3)",
             )?;
             let rows = stmt.query_map(
@@ -654,27 +654,38 @@ impl SubagentRepository for Store {
                 |r| r.get::<_, String>(0),
             )?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|id| !live.contains(id))
-                .collect()
         };
+        // A worker holds its subagent's session for as long as it runs, so a
+        // session no process holds is one nothing runs; held here until the
+        // write is done, none can start meanwhile.
+        let stale: Vec<(String, SessionGuard)> = recorded
+            .into_iter()
+            .filter(|id| !live.contains(id))
+            .filter_map(|id| self.lock(&id).ok().map(|guard| (id, guard)))
+            .collect();
+        let tx = self.journal_transaction()?;
         let finished = now();
-        for id in &stale {
-            tx.execute(
+        let mut marked = 0;
+        for (id, _) in &stale {
+            marked += tx.execute(
                 "UPDATE subagent_sessions
-                 SET status=?2, finished_at=?3, error=?4, report=?5, delivered=0
-                 WHERE session_id=?1",
+                 SET status=?2, finished_at=?3, error=?4, report=?5,
+                     delivered=CASE WHEN mode=?6 THEN 0 ELSE delivered END
+                 WHERE session_id=?1 AND status IN (?7, ?8)",
                 params![
                     id,
                     SubagentStatus::Failed.as_str(),
                     finished,
                     "Interrupted: Builder stopped before this subagent finished",
                     INTERRUPTED_REPORT,
+                    SubagentMode::Background.as_str(),
+                    SubagentStatus::Running.as_str(),
+                    SubagentStatus::WaitingApproval.as_str(),
                 ],
             )?;
         }
         tx.commit()?;
-        Ok(stale.len())
+        Ok(marked)
     }
 
     fn undelivered_reports(&self, parent: &str) -> Result<Vec<UndeliveredReport>> {
@@ -1288,6 +1299,12 @@ impl TurnRepository for Store {
         tx.execute(
             "DELETE FROM turn_file_checkpoints WHERE session_id=?1",
             [id],
+        )?;
+        // Where the routing stood and what the model had seen were the old
+        // conversation's: a restart before the next save must not resume them.
+        tx.execute(
+            "UPDATE session_state SET routing=NULL, observed=NULL, updated_at=?2 WHERE session_id=?1",
+            params![id, now()],
         )?;
         touch(&tx, id)?;
         tx.commit()?;

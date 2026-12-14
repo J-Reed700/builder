@@ -1563,6 +1563,7 @@ fn session_state_round_trips_and_belongs_to_a_session() {
     assert!(store.observed(&id).unwrap().is_empty());
 
     let routing = RoutingRecord {
+        home: Some("local".into()),
         phase: MacroPhase::Review,
         plan_mode: false,
         escalated: true,
@@ -1587,7 +1588,7 @@ fn session_state_round_trips_and_belongs_to_a_session() {
     // and a reopened store reads all three back.
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
-    assert_eq!(store.routing(&id).unwrap(), Some(routing));
+    assert_eq!(store.routing(&id).unwrap(), Some(routing.clone()));
     assert_eq!(store.approval(&id).unwrap(), Some(approval));
     assert_eq!(store.observed(&id).unwrap(), observed);
 
@@ -1596,14 +1597,24 @@ fn session_state_round_trips_and_belongs_to_a_session() {
     assert_eq!(store.approval(&id).unwrap(), Some(approval));
     assert_eq!(store.observed(&id).unwrap(), observed);
 
+    // A cleared conversation takes its routing and seen files with it; the
+    // session's approval mode stays.
+    store.save_routing(&id, &routing).unwrap();
+    store.clear(&id).unwrap();
+    assert_eq!(store.routing(&id).unwrap(), None);
+    assert!(store.observed(&id).unwrap().is_empty());
+    assert_eq!(store.approval(&id).unwrap(), Some(approval));
+
     assert!(store.save_routing("no-such-session", &routing).is_err());
     assert!(store.save_approval("no-such-session", &approval).is_err());
 }
 
 #[test]
 fn subagent_reports_wait_for_delivery_and_a_restart_interrupts_the_running() {
+    use builder_core::domain::session::SessionLocks;
     use builder_core::domain::subagent::{
-        INTERRUPTED_REPORT, SubagentFinishMeta, SubagentRepository, SubagentStatus,
+        INTERRUPTED_REPORT, SavedReport, SubagentFinishMeta, SubagentMode, SubagentRepository,
+        SubagentStartMeta, SubagentStatus,
     };
 
     let home = tempfile::tempdir().unwrap();
@@ -1620,7 +1631,33 @@ fn subagent_reports_wait_for_delivery_and_a_restart_interrupts_the_running() {
     let cut = store
         .create_subagent(&parent, "c", "cut", "system")
         .unwrap();
-    let finish = |report| SubagentFinishMeta {
+    let elsewhere = store
+        .create_subagent(&parent, "d", "elsewhere", "system")
+        .unwrap();
+    let foreground = store
+        .create_subagent(&parent, "e", "foreground", "system")
+        .unwrap();
+    for (id, mode) in [
+        (&done, SubagentMode::Background),
+        (&live, SubagentMode::Background),
+        (&cut, SubagentMode::Background),
+        (&elsewhere, SubagentMode::Background),
+        (&foreground, SubagentMode::Foreground),
+    ] {
+        store
+            .record_subagent_start(
+                id,
+                &SubagentStartMeta {
+                    description: "task",
+                    model: "m",
+                    isolation: builder_core::domain::subagent::SubagentIsolation::ReadOnly,
+                    mode,
+                    context_window: None,
+                },
+            )
+            .unwrap();
+    }
+    let finish = |report: Option<SavedReport<'static>>| SubagentFinishMeta {
         status: SubagentStatus::Completed,
         actions: 3,
         context_used: 10,
@@ -1632,10 +1669,26 @@ fn subagent_reports_wait_for_delivery_and_a_restart_interrupts_the_running() {
         report,
     };
 
-    // A saved report waits for delivery from the same write; one handed
-    // straight to a waiting call is then marked delivered.
+    // A report handed straight to a waiting call is saved delivered; one
+    // queued waits for delivery from the same write.
     store
-        .finish_subagent(&done, &finish(Some("the report")))
+        .finish_subagent(
+            &done,
+            &finish(Some(SavedReport {
+                text: "the report",
+                delivered: true,
+            })),
+        )
+        .unwrap();
+    assert!(store.undelivered_reports(&parent).unwrap().is_empty());
+    store
+        .finish_subagent(
+            &done,
+            &finish(Some(SavedReport {
+                text: "the report",
+                delivered: false,
+            })),
+        )
         .unwrap();
     assert_eq!(store.undelivered_reports(&parent).unwrap().len(), 1);
     store
@@ -1646,13 +1699,26 @@ fn subagent_reports_wait_for_delivery_and_a_restart_interrupts_the_running() {
         .set_subagents_delivered(std::slice::from_ref(&done), false)
         .unwrap();
 
-    // A restart: `live` is still run by this process, `cut` by none.
+    // A restart: `live` is still run by this process, `elsewhere` by another
+    // one (which holds its session), `cut` and `foreground` by none. The
+    // foreground one's interruption is its parent's interrupted call, so it
+    // is not delivered again.
+    let other_process = Store::open(home.path()).unwrap().lock(&elsewhere).unwrap();
     assert_eq!(
         store
             .interrupt_subagents(&parent, std::slice::from_ref(&live))
             .unwrap(),
-        1
+        2
     );
+    assert_eq!(
+        store.subagent(&foreground).unwrap().unwrap().status,
+        SubagentStatus::Failed
+    );
+    assert_eq!(
+        store.subagent(&elsewhere).unwrap().unwrap().status,
+        SubagentStatus::Running
+    );
+    drop(other_process);
     let reports = store.undelivered_reports(&parent).unwrap();
     let got: Vec<(&str, &str)> = reports
         .iter()
@@ -1673,13 +1739,22 @@ fn subagent_reports_wait_for_delivery_and_a_restart_interrupts_the_running() {
         store.subagent(&live).unwrap().unwrap().status,
         SubagentStatus::Running
     );
-    // Interrupting again finds nothing new.
+    // Once that process is gone, its subagent is interrupted too.
+    assert_eq!(
+        store
+            .interrupt_subagents(&parent, std::slice::from_ref(&live))
+            .unwrap(),
+        1
+    );
     assert_eq!(
         store
             .interrupt_subagents(&parent, std::slice::from_ref(&live))
             .unwrap(),
         0
     );
+    store
+        .set_subagents_delivered(std::slice::from_ref(&elsewhere), true)
+        .unwrap();
 
     // A finish without a report keeps the one saved, and its delivery.
     store.finish_subagent(&done, &finish(None)).unwrap();

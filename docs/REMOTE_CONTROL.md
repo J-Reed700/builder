@@ -200,7 +200,7 @@ A saved chat runs on its own profile. Sending a different `profile` for it is a 
 - `POST /api/sessions/{id}/subagents/{subagent_id}/stop` returns 200 `{"stopped": bool}`; `false` means no live subagent matched.
 - `POST /api/sessions/{id}/subagents/{subagent_id}/message` sends a follow-up message to a subagent's child session.
 
-A background subagent's report reaches its chat as a follow-up run once the chat is idle. A chat that is running keeps its reports queued; a follow-up the host refuses puts them back. A report is marked delivered only once its follow-up message is in the chat's journal, so a report that was not delivered when the host stopped, and an interruption notice for a subagent the stop cut short, are delivered the next time the chat runs or its subagents are listed.
+A background subagent's report reaches its chat as a follow-up run once the chat is idle. A chat that is running, archived, or paused on a turn (waiting for `retry`, `cancel`, `rewind` or a new message after an interruption) keeps its reports queued: a report is not the instruction a paused turn waits for. One delivery runs per chat at a time, carrying as many reports as fit one message. A follow-up refused because the chat is busy puts its reports back; one refused for good leaves them undelivered in the store. A report is marked delivered with its follow-up message, under the chat's lock, so a report that was not delivered when the host stopped, and an interruption notice for a background subagent the stop cut short, are delivered the next time the chat runs or its subagents are listed. A subagent another Builder process still runs is left running, not marked interrupted. A delivery leaves plan mode and an automated workflow as they stand.
 
 ### Remote override rule
 
@@ -238,7 +238,7 @@ The profile and overrides of a chat are stored with the chat, written and read u
 | `ask` | allowed | 409 `{"error", "needs_confirmation": true, "files": [...]}` until the request is repeated with `confirm: true`; then it restores |
 | `trust` | allowed | restores |
 
-`files` lists only the files a restore would change or delete, compared with what is on disk now. When none would change, `ask` needs no confirmation.
+`files` lists only the files a restore would change or delete, compared with what is on disk now. When none would change, `ask` needs no confirmation. A chat started `--approval read-only` (its `approval_locked` is true) is read-only on every host: undo with `restore_files` is 403 for it too.
 
 ### Approvals
 

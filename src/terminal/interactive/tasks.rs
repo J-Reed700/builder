@@ -27,6 +27,9 @@ pub(super) struct InteractivePoll<'a> {
     pub main_context_window: usize,
     pub compaction: Option<&'a CompactionTask>,
     pub subagents: Arc<SubagentManager>,
+    /// Whether a finished subagent's report may be delivered now: not while
+    /// a paused turn waits for the person, nor after a delivery failed.
+    pub deliver: bool,
 }
 
 impl ComposerPoll for InteractivePoll<'_> {
@@ -65,8 +68,10 @@ impl ComposerPoll for InteractivePoll<'_> {
     }
 
     fn has_pending_completion(&mut self) -> bool {
-        self.subagents
-            .has_pending_completions(Some(&self.parent_session))
+        self.deliver
+            && self
+                .subagents
+                .has_pending_completions(Some(&self.parent_session))
     }
 
     fn background_foreground(&mut self) -> usize {

@@ -290,7 +290,9 @@ pub trait TurnRepository {
     fn close_pending_turn(&mut self, id: &str) -> Result<usize>;
     /// Archive the whole conversation, keeping only the system message active.
     /// The session, transcript, and workspace are all preserved; every
-    /// archived message stays available through `/history archived`.
+    /// archived message stays available through `/history archived`. The
+    /// conversation's saved routing and seen files go with it; its approval
+    /// mode is the session's and stays.
     fn clear(&mut self, id: &str) -> Result<usize>;
     /// The prompt a rewind left for the user to edit, if any.
     fn composer_draft(&self, id: &str) -> Result<Option<String>>;

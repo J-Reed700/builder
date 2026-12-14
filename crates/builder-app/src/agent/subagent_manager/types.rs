@@ -10,6 +10,7 @@ use builder_provider::DynProvider;
 use builder_tools::Workspace;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -104,6 +105,30 @@ pub(super) struct LiveEntry {
     pub finished_at: Option<Instant>,
     pub cancel: watch::Sender<bool>,
     pub detach: watch::Sender<bool>,
+    /// The last run of this subagent is over, and its report is saved and
+    /// handed on (to the foreground call, or to the queue). Until then
+    /// [`SubagentManager::recover`] leaves the subagent's record alone.
+    pub settled: bool,
+}
+
+/// Reports on their way to parent sessions. A report is either queued or in
+/// flight, never both, and never twice: [`SubagentManager::recover`] reads
+/// the store's undelivered reports against this.
+#[derive(Default)]
+pub(super) struct Deliveries {
+    /// Reports waiting to be delivered, oldest first.
+    pub queue: VecDeque<SubagentCompletion>,
+    /// Subagent sessions whose report was taken for delivery and has been
+    /// neither settled ([`SubagentManager::settle`]) nor put back
+    /// ([`SubagentManager::requeue`]), with their parent's.
+    pub in_flight: HashMap<String, String>,
+}
+
+impl Deliveries {
+    pub fn holds(&self, session_id: &str) -> bool {
+        self.in_flight.contains_key(session_id)
+            || self.queue.iter().any(|item| item.session_id == session_id)
+    }
 }
 
 pub(super) struct FinalizePayload<'a> {
@@ -172,7 +197,7 @@ impl Drop for ActiveWorkerGuard {
         }
         let msg = "Subagent worker crashed unexpectedly";
         let report = format!("ERROR: {msg} · {}", self.description);
-        self.manager.finalize_in_memory(
+        self.manager.finalize_unsaved(
             FinalizePayload {
                 session_id: &self.session_id,
                 call_id: &self.call_id,

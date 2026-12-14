@@ -139,12 +139,21 @@ pub struct SubagentFinishMeta<'a> {
     pub summary: Option<&'a str>,
     pub error: Option<&'a str>,
     /// The whole report handed to the parent, kept so a report the parent has
-    /// not received yet survives a restart. Saving one marks it undelivered
-    /// in the same write, until the parent has it
+    /// not received yet survives a restart. `None` keeps the one saved and
+    /// its delivery as they were.
+    pub report: Option<SavedReport<'a>>,
+}
+
+/// A finished subagent's report as [`SubagentFinishMeta`] saves it.
+#[derive(Debug, Clone, Copy)]
+pub struct SavedReport<'a> {
+    pub text: &'a str,
+    /// The parent has it already: the foreground call waiting for it
+    /// returned it. Otherwise it is saved undelivered, in the same write,
+    /// until the parent's journal has it
     /// ([`SubagentRepository::set_subagents_delivered`]): a crash between the
-    /// two delivers it again rather than losing it. `None` keeps the one
-    /// saved and its delivery as they were.
-    pub report: Option<&'a str>,
+    /// two delivers it again rather than losing it.
+    pub delivered: bool,
 }
 
 /// What a subagent said when it finished, kept until the parent receives it.
@@ -178,11 +187,14 @@ pub trait SubagentRepository {
     /// report queued for later delivery is marked undelivered, and delivered
     /// once it is in the parent's journal.
     fn set_subagents_delivered(&mut self, session_ids: &[String], delivered: bool) -> Result<()>;
-    /// Mark `parent`'s subagents still recorded as running or waiting, except
-    /// those in `live`, as failed: no process runs them any more. Their
-    /// reports become [`INTERRUPTED_REPORT`], undelivered. The caller holds the
-    /// parent's session lock, so no other process can be running them.
-    /// Returns how many were marked.
+    /// Mark `parent`'s subagents still recorded as running or waiting as
+    /// failed when no process runs them any more: not one in `live` (this
+    /// process's), and not one whose own session another process holds
+    /// (a subagent's worker holds its session for as long as it runs). Their
+    /// reports become [`INTERRUPTED_REPORT`], undelivered for a background
+    /// subagent; a foreground one's interruption is the parent's interrupted
+    /// call, which the parent's journal already shows. Returns how many were
+    /// marked.
     fn interrupt_subagents(&mut self, parent: &str, live: &[String]) -> Result<usize>;
     /// `parent`'s finished subagents whose reports the parent has not
     /// received, oldest first.

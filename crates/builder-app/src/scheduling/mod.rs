@@ -154,6 +154,14 @@ where
     )
     .with_memory(MemoryRuntime::from_config(&config)?);
     agent.route_utility_to(small)?;
+    // The mode `builder resume` of this session starts in, saved before the
+    // run so a deadline or a shutdown that drops it does not lose it; unlocked,
+    // since the person resuming it is there to choose.
+    let approval = SessionApproval {
+        mode: agent.approval,
+        locked: false,
+    };
+    store.save_approval(&agent.session, &approval)?;
     agent.submit(
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
@@ -171,30 +179,25 @@ where
             None,
         ),
     );
-    let active = router.is_active();
     let ran = agent
         .run_with_options(
             store,
             &mut |_| {},
             &mut |_| false,
             crate::agent::RunOptions {
-                router: active.then_some(&mut router),
+                router: Some(&mut router),
                 subagents: None,
             },
         )
         .await;
-    // What `builder resume` of this session picks up: where routing stood,
-    // what the model has read, and the mode it ran in, unlocked, since the
-    // person resuming it is there to choose.
+    // What `builder resume` of this session picks up: where routing stood
+    // (also saved as it changed) and what the model has read.
     let saved = crate::session::SavedState::default().save(
         store,
         &agent.session,
         &router,
         &agent.workspace,
-        Some(SessionApproval {
-            mode: agent.approval,
-            locked: false,
-        }),
+        None,
     );
     ran?;
     saved?;

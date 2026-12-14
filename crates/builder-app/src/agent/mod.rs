@@ -38,7 +38,7 @@ use builder_core::domain::{
     research::ResearchRepository,
     routing::RoutingRepository,
     session::{
-        FileCheckpointRepository, JournalRepository, Reopen, SessionRepository,
+        FileCheckpointRepository, JournalRepository, Reopen, SessionLocks, SessionRepository,
         SessionStateRepository, TurnRepository,
     },
     subagent::SubagentRepository,
@@ -88,6 +88,7 @@ pub trait Repositories:
     + CodeIndexRepository
     + RoutingRepository
     + SessionStateRepository
+    + SessionLocks<Guard: Send + 'static>
     + Send
     + 'static
 {
@@ -108,6 +109,7 @@ impl<T> Repositories for T where
         + CodeIndexRepository
         + RoutingRepository
         + SessionStateRepository
+        + SessionLocks<Guard: Send + 'static>
         + Send
         + 'static
 {
@@ -139,6 +141,17 @@ pub const PLAN_MODE_REFUSAL: &str = concat!(
 /// implementer, which answers next, makes the change. The words it starts
 /// with mark the request durably, so routing reads it from the journal.
 pub const IMPLEMENTATION_HANDOFF_REFUSAL: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written. Implementer: make this change now, from the plan above.";
+/// What a write or a command requested after such a file change, in the same
+/// batch, is told: it may have counted on the change, which did not happen.
+pub const IMPLEMENTATION_HANDOFF_FOLLOWUP: &str = "NOT RUN: an earlier call in this batch hands the work to the implementer model, and this one came after it. Implementer: run it after making that change, if it is still needed.";
+
+/// Whether a tool result is a refusal that hands the work to the implementer
+/// ([`IMPLEMENTATION_HANDOFF_REFUSAL`], [`IMPLEMENTATION_HANDOFF_FOLLOWUP`]):
+/// a move between models, not a failure of the call.
+pub(crate) fn handed_off(result: &str) -> bool {
+    result.starts_with(IMPLEMENTATION_HANDOFF_REFUSAL)
+        || result.starts_with(IMPLEMENTATION_HANDOFF_FOLLOWUP)
+}
 /// Trailing runtime instruction injected while interactive `/plan` mode is active.
 /// Keeps system prompt and tool JSON schemas 100% static for KV prefix caching.
 pub const PLAN_MODE_NOTICE: &str = "Plan mode is active. Inspect the workspace, analyze requirements, design the approach, and present a clear, concrete plan (files to change, design decisions, and verification steps). Do NOT modify files or run mutating/executing shell commands; all write and execute tools are mechanically blocked until the user runs /plan off.";
@@ -383,10 +396,9 @@ impl<P: Provider> Agent<P> {
             .map_err(anyhow::Error::msg)?;
         let message = Message::text(Role::User, prompt).with_images(images);
         let uncertain = store.interrupt_with(&self.session, Some(message), context)?;
-        ensure!(
-            uncertain == 0,
-            "Your new message is saved. An interrupted tool has an uncertain outcome; inspect the workspace, then /retry to continue with your new instruction."
-        );
+        if uncertain > 0 {
+            return Err(SavedAwaitingInspection.into());
+        }
         Ok(())
     }
 
@@ -446,9 +458,12 @@ impl<P: Provider> Agent<P> {
         let profile = transition.resulting_profile(&self.profile);
         profile.validate()?;
         let mut gate_active = false;
-        let switch_permit = if transition.same_endpoint {
-            if let Some(manager) = subagents {
-                let endpoint_key = self.profile.endpoint_key();
+        let mut waiting = false;
+        let switch_permit = if transition.same_endpoint
+            && let Some(manager) = subagents
+        {
+            let endpoint_key = self.profile.endpoint_key();
+            loop {
                 let gate = self.provider.gate_status().await;
                 gate_active = gate.is_some();
                 let gate_loaded = gate.as_ref().and_then(|g| g.active_model.as_deref());
@@ -458,19 +473,33 @@ impl<P: Provider> Agent<P> {
                     gate_active,
                     gate_loaded,
                 ) {
-                    EndpointSwitchDecision::Proceed(permit) => Some(permit),
+                    EndpointSwitchDecision::Proceed(permit) => break Some(permit),
                     EndpointSwitchDecision::Deferred { active_count } => {
-                        emit(AgentEvent::SubagentNotice(format!(
-                            "Deferring model switch to {} while {active_count} subagent{} run on this endpoint; staying on {} for this round.",
-                            transition.to_model,
-                            if active_count == 1 { "" } else { "s" },
-                            self.profile.model
-                        )));
-                        return Ok(false);
+                        let subagents = format!(
+                            "{active_count} subagent{}",
+                            if active_count == 1 { "" } else { "s" }
+                        );
+                        if !transition.reason.must_happen() {
+                            emit(AgentEvent::SubagentNotice(format!(
+                                "Deferring model switch to {} while {subagents} run on this endpoint; staying on {} for this round.",
+                                transition.to_model, self.profile.model
+                            )));
+                            return Ok(false);
+                        }
+                        // The round cannot go on without the switch: wait
+                        // for the endpoint, said once. Cancelling the run
+                        // ends the wait.
+                        if !waiting {
+                            emit(AgentEvent::SubagentNotice(format!(
+                                "Waiting for {subagents} on this endpoint to finish before switching to {} ({}).",
+                                transition.to_model,
+                                transition.reason.label()
+                            )));
+                            waiting = true;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
                 }
-            } else {
-                None
             }
         } else {
             None
@@ -524,6 +553,23 @@ pub fn pending(messages: &[Message]) -> bool {
         .last()
         .is_some_and(|m| m.role == Role::User || m.role == Role::Tool || !m.tool_calls.is_empty())
 }
+
+/// [`Agent::submit`] saved the message but will not run the turn: an
+/// interrupted tool's outcome is uncertain, so the person inspects the
+/// workspace first. The message is in the journal, unlike any other error
+/// `submit` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedAwaitingInspection;
+
+impl std::fmt::Display for SavedAwaitingInspection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Your new message is saved. An interrupted tool has an uncertain outcome; inspect the workspace, then /retry to continue with your new instruction.",
+        )
+    }
+}
+
+impl std::error::Error for SavedAwaitingInspection {}
 
 /// Context kept free beyond the prompt and the output allowance, for the
 /// runtime block and tokenizer drift.

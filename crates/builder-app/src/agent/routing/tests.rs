@@ -1,6 +1,6 @@
 use super::*;
 use builder_config::RoleTarget;
-use builder_core::domain::routing::WorkflowRecord;
+use builder_core::domain::routing::{WorkflowRecord, WorkflowStage};
 
 fn local_and_cloud_profiles() -> (Profile, BTreeMap<String, Profile>) {
     let local = Profile {
@@ -955,12 +955,52 @@ fn a_resumed_review_takes_the_reviewer_again_and_stays() {
 }
 
 #[test]
+fn a_review_resumed_on_the_reviewers_profile_routes_with_the_roles_it_came_from() {
+    let mut first = router();
+    let proposal = first.propose_escalation(None).unwrap();
+    first.commit(proposal).unwrap();
+    let record = first.record();
+    assert_eq!(record.home.as_deref(), Some("local"));
+
+    // The routed move made the reviewer's profile the session's, so a new
+    // process starts the router there.
+    let (_, profiles) = local_and_cloud_profiles();
+    let claude = profiles["claude"].clone();
+    let mut resumed = MacroPhaseRouter::new("claude".into(), claude, profiles);
+    resumed.restore(&record);
+    assert_eq!(resumed.phase(), MacroPhase::Review);
+    assert!(resumed.reviewing());
+    assert_eq!(resumed.active_profile_name(), "claude");
+    assert!(observe(&mut resumed, implementing()).is_none());
+    assert_eq!(resumed.record(), record);
+    // `/plan` goes to the planner of the profile it came from.
+    let transition = resumed
+        .propose_plan_mode(true)
+        .unwrap()
+        .transition()
+        .cloned()
+        .expect("back to the planner");
+    assert_eq!(transition.to_profile, "local");
+    assert_eq!(transition.to_model, "qwen4-27b");
+
+    // A home config no longer has leaves the router on the session's profile.
+    let (_, mut profiles) = local_and_cloud_profiles();
+    profiles.remove("local");
+    let claude = profiles["claude"].clone();
+    let mut orphaned = MacroPhaseRouter::new("claude".into(), claude, profiles);
+    orphaned.restore(&record);
+    assert_eq!(orphaned.record().home.as_deref(), Some("claude"));
+    assert_eq!(orphaned.phase(), MacroPhase::Implement);
+}
+
+#[test]
 fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
     let (mut local, profiles) = local_and_cloud_profiles();
     local.routing.planner = None;
     local.routing.reviewer = None;
     let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
     let saved = RoutingRecord {
+        home: None,
         phase: MacroPhase::Review,
         plan_mode: false,
         escalated: true,
@@ -995,7 +1035,7 @@ fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
     router.restore(&RoutingRecord {
         phase: MacroPhase::Plan,
         workflow: None,
-        ..saved
+        ..saved.clone()
     });
     assert_eq!(router.phase(), MacroPhase::Implement);
     router.restore(&RoutingRecord {
@@ -1055,4 +1095,77 @@ fn an_automated_workflow_is_part_of_the_record_until_it_ends() {
     assert_eq!(resumed.record().workflow, record.workflow);
     resumed.end_workflow();
     assert_eq!(resumed.record().workflow, None);
+}
+
+#[test]
+fn a_workflow_stage_whose_switch_did_not_happen_is_routed_to_again() {
+    let workflow = |stage| {
+        Some(WorkflowRecord {
+            stage,
+            max_review_cycles: 2,
+            has_reviewer: true,
+        })
+    };
+    let at = |phase, escalated, stage| RoutingRecord {
+        home: Some("local".into()),
+        phase,
+        plan_mode: false,
+        escalated,
+        reviewing: false,
+        stall_handoff: 0,
+        workflow: workflow(stage),
+    };
+    let rework = WorkflowStage::Implementing { cycle: 2 };
+    let review = WorkflowStage::Reviewing { cycle: 1 };
+
+    // A plan executed by a workflow is implemented, whatever the round shows.
+    let mut router = router();
+    router.start_workflow(AutomatedPlanWorkflow::new(2, true));
+    let transition = observe(&mut router, planning(Phase::Locate)).expect("to the implementer");
+    assert_eq!(transition.to_model, "qwen4-35b-a3b");
+    assert_eq!(transition.reason, TransitionReason::ImplementationEntered);
+
+    // The implementer handed off, but the reviewer was never switched to.
+    let mut router = self::router();
+    router.restore(&at(MacroPhase::Implement, false, review));
+    let transition = observe(&mut router, implementing()).expect("to the reviewer");
+    assert_eq!(transition.to_profile, "claude");
+    assert_eq!(transition.reason, TransitionReason::AutoReviewStarted);
+    assert_eq!(router.phase(), MacroPhase::Review);
+    assert!(observe(&mut router, implementing()).is_none());
+
+    // The reviewer asked for rework, but the implementer was never switched to.
+    let mut router = self::router();
+    router.restore(&at(MacroPhase::Review, false, rework));
+    let transition = observe(&mut router, implementing()).expect("to the implementer");
+    assert_eq!(transition.to_model, "qwen4-35b-a3b");
+    assert_eq!(transition.reason, TransitionReason::ReviewReworkRequested);
+    assert_eq!(router.phase(), MacroPhase::Implement);
+
+    // A workflow whose reviewer is removed goes on implementing, and a session
+    // in its review goes back to the implementer.
+    let mut router = self::router();
+    router.restore(&at(MacroPhase::Review, false, review));
+    let mut routing = router.routing().clone();
+    routing.reviewer = None;
+    router.sync_external_routing(&routing);
+    assert_eq!(
+        router.record().workflow,
+        Some(WorkflowRecord {
+            stage: WorkflowStage::Implementing { cycle: 1 },
+            max_review_cycles: 2,
+            has_reviewer: false,
+        })
+    );
+    let transition = observe(&mut router, implementing()).expect("to the implementer");
+    assert_eq!(transition.reason, TransitionReason::ReviewReworkRequested);
+
+    // A stall escalation while implementing stands until the stage hands off.
+    let mut router = self::router();
+    router.restore(&at(MacroPhase::Review, true, rework));
+    let transition = observe(&mut router, implementing()).expect("back on the reviewer");
+    assert_eq!(transition.to_profile, "claude");
+    assert_eq!(transition.reason, TransitionReason::Resumed);
+    assert!(observe(&mut router, implementing()).is_none());
+    assert_eq!(router.phase(), MacroPhase::Review);
 }

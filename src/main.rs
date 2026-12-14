@@ -438,6 +438,11 @@ async fn app(cli: Cli) -> Result<()> {
         }),
         _ => None,
     };
+    // `--profile`, `--model p/m` or `--pick-model` took a resumed session to
+    // another profile: its routing was the old profile's, and ends.
+    let moved = resume
+        .as_ref()
+        .is_some_and(|session| session.profile != profile_name);
     let session = if let Some(session) = resume {
         session.id
     } else {
@@ -475,6 +480,9 @@ async fn app(cli: Cli) -> Result<()> {
         stack.base(),
         &session_overrides,
     )?;
+    if moved {
+        builder_core::domain::routing::RoutingRepository::forget_routing(&mut store, &session)?;
+    }
     let max_rounds = cli.max_rounds.map(usize::from);
     let extensions = match builder_app::agent::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
@@ -520,7 +528,6 @@ async fn app(cli: Cli) -> Result<()> {
             initial_prompt.as_deref().context("Missing prompt")?,
             interactive::Attach::Flags(&initial_images),
         )?;
-        interactive::submit_prepared(&agent, &mut store, prepared)?;
         let mut router = builder_app::session::router_for(
             &profile_name,
             &agent.profile,
@@ -538,15 +545,25 @@ async fn app(cli: Cli) -> Result<()> {
             &agent.workspace,
         )?;
         store.interrupt_subagents(&agent.session, &[])?;
-        let router_opt = router.is_active().then_some(&mut router);
-        let run_result = interactive::drive(
-            &mut agent,
-            &mut store,
-            false,
-            &stack.config().permissions,
-            router_opt,
-        )
-        .await;
+        // The prompt is a new instruction: a paused automated workflow ends
+        // once it is saved. Plan mode and a review stand.
+        let sent = interactive::submit_prepared(&agent, &mut store, prepared);
+        if interactive::in_journal(&sent) {
+            router.end_workflow();
+        }
+        let run_result = match sent {
+            Ok(()) => {
+                interactive::drive(
+                    &mut agent,
+                    &mut store,
+                    false,
+                    &stack.config().permissions,
+                    Some(&mut router),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         let saved_state = saved.save(
             &mut store,
             &agent.session,

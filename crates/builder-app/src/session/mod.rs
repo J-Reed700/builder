@@ -280,6 +280,7 @@ impl Session {
     pub fn reset_for_new_conversation(&mut self) {
         self.router.reset_for_new_conversation();
         self.permissions.clear_session_grants();
+        self.saved.cleared();
     }
 
     /// What the session's use cases had to say since this was last asked, in

@@ -31,6 +31,32 @@ test('rewinding an oversized prompt clears an old draft and directs recovery to 
   expect(app.get('error').textContent).toContain('rewound prompt exceeds');
 });
 
+test.each([['an empty', { draft: '' }, false], ['a missing', {}, true]])('%s rewound prompt clears the composer; only a missing one is reported as over the limit', async (_, result, reported) => {
+  await ready(); await app.type('prompt', 'old draft'); await app.click('rewind');
+  app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response(result));
+  await app.submit('manage-form');
+  expect(app.get('prompt').value).toBe('');
+  expect(app.get('error').hidden).toBe(!reported);
+  await app.open('two'); await app.open(); expect(app.get('prompt').value).toBe('');
+});
+
+test('a rewind confirmed after switching chats returns its prompt to that chat, not the open composer', async () => {
+  await ready(); await app.click('rewind'); await app.open('two'); await app.type('prompt', 'second draft');
+  app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({ draft: 'recovered' }));
+  await app.submit('manage-form');
+  expect(app.posts('/api/sessions/one')[0].body).toEqual({ action: 'rewind', expected_tip: 2 });
+  expect(app.get('title').textContent).toBe('Second chat');
+  expect(app.get('prompt').value).toBe('second draft');
+  await app.open(); expect(app.get('prompt').value).toBe('recovered');
+});
+
+test('an untitled chat renames from an empty field and exports under a generic title', async () => {
+  app = await boot({ chats: [chat('one', '')] }); await app.login(); await app.open();
+  await app.click('rename'); expect(app.get('chat-name').value).toBe(''); await app.click('dialog-cancel');
+  await app.click('export');
+  expect(JSON.parse(app.get('export-text').value).title).toBe('Builder chat');
+});
+
 test('a stale history mutation surfaces the conflict without replaying it', async () => {
   await ready(); await app.click('rewind');
   app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({ error: 'History changed' }, 409));
@@ -173,6 +199,22 @@ test('mobile drawer traps focus, Escape restores focus, and desktop resize close
   await app.click('menu'); app.mediaListeners.get('(min-width: 561px)')({ matches: true });
   expect(app.get('side').getAttribute('data-open')).toBe('false'); expect(document.activeElement).toBe(app.get('search'));
   await app.click('menu'); await app.click('drawer-close'); expect(app.get('menu').getAttribute('aria-expanded')).toBe('false');
+});
+
+test('a narrowing resize keeps the drawer open, and Tab between its middle controls is not trapped', async () => {
+  await ready();
+  jest.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}]);
+  await app.click('menu');
+  app.mediaListeners.get('(min-width: 561px)')({ matches: false });
+  expect(app.get('side').getAttribute('data-open')).toBe('true');
+  const focusable = [...app.get('drawer').querySelectorAll('button, input, select')].filter(el => !el.disabled);
+  focusable[1].focus();
+  for (const shiftKey of [false, true]) {
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, cancelable: true });
+    document.dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(focusable[1]);
+  }
 });
 
 test('chat options dismiss on Escape, outside click, action click and restore focus after a dialog', async () => {
