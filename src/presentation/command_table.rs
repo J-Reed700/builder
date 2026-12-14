@@ -273,10 +273,7 @@ pub const COMMANDS: &[Command] = &[
                 "instructions",
                 "With execute --auto: extra prompt text appended to the execution instruction",
             ),
-            opt(
-                "status",
-                "Show whether plan mode is on or off; with no argument, toggle plan mode",
-            ),
+            opt("status", "Show whether plan mode is on"),
         ],
     ),
     row(

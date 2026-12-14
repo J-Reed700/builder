@@ -1,6 +1,9 @@
 //! Current workflow projections, reference packets, and procedure recall.
 use super::{
-    evidence::{current_procedures, identifier, lookup, procedure_fresh, verification_fresh},
+    evidence::{
+        current_procedures, identifier, latest_run, lookup, objections, procedure_fresh,
+        verification_fresh,
+    },
     scope,
 };
 use anyhow::{Result, ensure};
@@ -39,6 +42,18 @@ pub(super) fn current_work(
     Ok((workflow, since))
 }
 
+/// The records in `records` that belong to the current work: `session`'s,
+/// after the sequence number `since` that [`current_work`] gives.
+pub(super) fn of_work<'a>(
+    records: &'a [Record],
+    session: &'a str,
+    since: i64,
+) -> impl Iterator<Item = &'a Record> {
+    records
+        .iter()
+        .filter(move |r| r.session == session && r.seq > since)
+}
+
 pub fn status_with_settings(
     store: &(impl ResearchRepository + JournalRepository),
     session: &str,
@@ -51,10 +66,7 @@ pub fn status_with_settings(
         Some(workflow) => store.latest_user_seq(session)? > workflow.turn,
         None => false,
     };
-    let current = records
-        .iter()
-        .filter(|r| r.session == session && r.seq > since)
-        .collect::<Vec<_>>();
+    let current = of_work(&records, session, since).collect::<Vec<_>>();
     let snapshot = if current
         .iter()
         .any(|r| matches!(r.request, Request::Verify { .. } | Request::Finish { .. }))
@@ -72,7 +84,7 @@ pub fn status_with_settings(
         })
         .unwrap_or_default();
     let mut seen = HashSet::new();
-    let checks = current.iter().filter(|r| matches!(r.request, Request::Verify{..}) && seen.insert(r.result["criterion"].to_string())).take(8).map(|r|json!({"id":identifier(r),"criterion":r.result["criterion"],"fresh_passing":verification_fresh(r,workspace,hash,&records),"recorded_passed":r.result["passed"]})).collect::<Vec<_>>();
+    let checks = current.iter().filter(|r| matches!(r.request, Request::Verify{..}) && seen.insert(r.result["criterion"].to_string())).take(8).map(|r|json!({"id":identifier(r),"criterion":r.result["criterion"],"fresh_passing":verification_fresh(r,workspace,hash,&records),"last_run_passed":latest_run(r,&records).passed()})).collect::<Vec<_>>();
     let missing = criteria
         .iter()
         .filter(|criterion| {
@@ -88,6 +100,9 @@ pub fn status_with_settings(
         r.result["verdict"]=="adequate" && hash.is_some_and(|h|r.result["snapshot"]["hash"]==h) &&
         matches!(&r.request, Request::Review{verification_ids} if checks.iter().filter(|c|criteria.iter().any(|criterion|c["criterion"]==criterion.as_str())).all(|c|verification_ids.iter().any(|id|lookup(&records,&r.session,id).is_ok_and(|proof|c["id"]==identifier(proof)))))
     });
+    let reviews_left = settings
+        .review_rounds
+        .saturating_sub(objections(current.iter().copied()).len());
     let ready = settings.verification
         && !criteria.is_empty()
         && missing.is_empty()
@@ -104,7 +119,7 @@ pub fn status_with_settings(
         _ => false,
     });
     Ok(
-        json!({"workflow_active":plan.is_some(),"plan_answers_earlier_message":earlier,"completion_gate_enabled":plan.is_some()&&settings.enabled&&settings.planning&&settings.completion_gate,"review_required":settings.review,"criteria":criteria,"missing_criteria":missing,"checks":checks,"independent_review_fresh":review_fresh,"ready_to_finish_verified":ready,"finish_valid":finish_valid,"outcome":finished.map(|r|r.result["outcome"].clone()),"meaning":"A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. Changed or unavailable evidence requires another check or an explicit unverified/blocked finish."}),
+        json!({"workflow_active":plan.is_some(),"plan_answers_earlier_message":earlier,"completion_gate_enabled":plan.is_some()&&settings.enabled&&settings.planning&&settings.completion_gate,"review_required":settings.review,"criteria":criteria,"missing_criteria":missing,"checks":checks,"independent_review_fresh":review_fresh,"review_rounds_left":reviews_left,"ready_to_finish_verified":ready,"finish_valid":finish_valid,"outcome":finished.map(|r|r.result["outcome"].clone()),"meaning":"A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. A check made stale by an edit is brought current with recheck. Unavailable evidence, or a review limit reached, requires an explicit unverified/blocked finish."}),
     )
 }
 
@@ -131,12 +146,10 @@ pub fn packet_with_settings(
 ) -> Result<Message> {
     let records = store.research_records_limited(&scope(workspace), settings.retrieval_records)?;
     let (_, since) = current_work(store, session)?;
-    let phase = records
-        .iter()
-        .filter(|r| r.session == session && r.seq > since)
+    let phase = of_work(&records, session, since)
         .find_map(|r| match &r.request {
             Request::Recall { phase, .. } => Some(phase.clone()),
-            Request::Verify { .. } | Request::CandidateApply { .. } => {
+            Request::Verify { .. } | Request::Recheck { .. } | Request::CandidateApply { .. } => {
                 Some(builder_core::domain::research::Phase::Verify)
             }
             Request::Hypothesis { .. } | Request::CandidateTest { .. } => {

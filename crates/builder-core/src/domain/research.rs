@@ -100,6 +100,10 @@ pub enum Request {
         dependencies: Vec<Artifact>,
         timeout_secs: Option<u64>,
     },
+    /// Runs a recorded check again, unchanged, against the current workspace.
+    Recheck {
+        verification_id: String,
+    },
     CandidateTest {
         hypothesis_id: String,
         criterion: String,
@@ -170,6 +174,7 @@ impl Request {
             Self::Symbols { .. } => "symbols",
             Self::Hypothesis { .. } => "hypothesis",
             Self::Verify { .. } => "verify",
+            Self::Recheck { .. } => "recheck",
             Self::CandidateTest { .. } => "candidate_test",
             Self::CandidateApply { .. } => "candidate_apply",
             Self::Learn { .. } => "learn",
@@ -180,6 +185,26 @@ impl Request {
             Self::Analyze { .. } => "analyze",
             Self::Status => "status",
         }
+    }
+
+    /// Whether the operation checks work rather than gathers source: it
+    /// measures, assesses or closes what was done.
+    pub fn is_verification(&self) -> bool {
+        matches!(
+            self,
+            Self::Verify { .. } | Self::Recheck { .. } | Self::Review { .. } | Self::Finish { .. }
+        )
+    }
+
+    /// The workflow's own steps, by [`Self::operation`] name: setting its
+    /// criteria, checking the work, and reading its status. Gathering source
+    /// is not one.
+    pub const WORKFLOW_STEPS: [&str; 6] =
+        ["plan", "verify", "recheck", "review", "finish", "status"];
+
+    /// Whether the operation is one of [`Self::WORKFLOW_STEPS`].
+    pub fn is_workflow_step(&self) -> bool {
+        Self::WORKFLOW_STEPS.contains(&self.operation())
     }
 }
 
@@ -221,4 +246,46 @@ pub trait ResearchRepository {
     /// user messages, such as a "continue" after a resume, until a finish
     /// closes it and the user has moved on; a newer plan replaces it.
     fn research_workflow(&self, session: &str) -> Result<Option<Workflow>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Completion, Request};
+
+    #[test]
+    fn workflow_steps_name_the_operations_they_admit() {
+        let steps = [
+            Request::Plan { criteria: vec![] },
+            Request::Verify {
+                hypothesis_id: None,
+                criterion: String::new(),
+                command: String::new(),
+                dependencies: vec![],
+                timeout_secs: None,
+            },
+            Request::Recheck {
+                verification_id: String::new(),
+            },
+            Request::Review {
+                verification_ids: vec![],
+            },
+            Request::Finish {
+                outcome: Completion::Unverified,
+                explanation: String::new(),
+            },
+            Request::Status,
+        ];
+        assert_eq!(
+            steps.each_ref().map(Request::operation),
+            Request::WORKFLOW_STEPS
+        );
+        assert!(steps.iter().all(Request::is_workflow_step));
+        assert!(
+            !Request::Recall {
+                query: String::new(),
+                phase: super::Phase::Verify,
+            }
+            .is_workflow_step()
+        );
+    }
 }

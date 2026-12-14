@@ -3,6 +3,7 @@
 use builder_core::{
     domain::execution::ToolOutcome,
     domain::protocol::{Message, Role},
+    domain::research::Request,
 };
 use builder_tools::Action;
 
@@ -239,12 +240,11 @@ impl FocusStage {
     /// the shell family: a build or test run must never wait on an edit,
     /// however long the step has gone, and a background run is useless
     /// without `shell_logs` to read it and `shell_stop` to end it. So do the
-    /// research workflow's own steps (plan, verify, review, finish, status):
-    /// a check is a test run, and the completion gate refuses a final answer
-    /// without a finish. Reads, search, research inspection and subagents
-    /// are what the focus pauses; `read_file` stays only at the first stage.
+    /// research workflow's own steps ([`Request::WORKFLOW_STEPS`]): a check is a test
+    /// run, and the completion gate refuses a final answer without a finish.
+    /// Reads, search, research inspection and subagents are what the focus
+    /// pauses; `read_file` stays only at the first stage.
     pub(super) fn offers(self, action: &Action) -> bool {
-        use builder_core::domain::research::Request;
         action.is_file_mutation()
             || matches!(
                 action,
@@ -254,14 +254,8 @@ impl FocusStage {
                     | Action::ShellStop { .. }
                     | Action::TodoWrite { .. }
                     | Action::ReviewReport { .. }
-                    | Action::Research {
-                        request: Request::Plan { .. }
-                            | Request::Verify { .. }
-                            | Request::Review { .. }
-                            | Request::Finish { .. }
-                            | Request::Status
-                    }
             )
+            || matches!(action, Action::Research { request } if request.is_workflow_step())
             || (self == Self::Read && matches!(action, Action::ReadFile { .. }))
     }
 }
@@ -279,6 +273,7 @@ pub(super) struct Focus<'a> {
 /// The trailing request while the tools are narrowed to the current item.
 /// The choices stay honest: make a real change, move the plan, or report.
 pub(super) fn edit_focus(focus: &Focus<'_>) -> String {
+    let steps = Request::WORKFLOW_STEPS.join(", ");
     let (number, total) = focus.step;
     let mut text = format!(
         "[Builder runtime continuation, not a new user request] Todo item {number} of {total} ({}) has taken {} tool calls without a file change.{} You have already read enough to start it; do not re-confirm signatures, call graphs or conventions you have seen.",
@@ -286,10 +281,10 @@ pub(super) fn edit_focus(focus: &Focus<'_>) -> String {
         focus.calls,
         focus.reads.summary()
     );
-    text.push_str(match (focus.stage, focus.edit_failed) {
-        (FocusStage::Edit, true) => " Only edits, todo_write, shell and research checks (plan, verify, review, finish, status) are available until a file changes, except that your last edit failed: read_file is back for this response so you can get the exact current text. Read only the range that edit needs, then retry it. Shell is for builds and tests, not for reading or searching files.",
-        (FocusStage::Edit, false) => " Only edits, todo_write, shell and research checks (plan, verify, review, finish, status) are available until a file changes. Make the next real change for this item now from the text already in context; when it lands, every tool returns. Shell is for builds and tests, not for reading or searching files.",
-        (FocusStage::Read, _) => " Search, subagents and research inspection are paused until a file changes. Make the next real change for this item now with edit_file, multi_edit, apply_patch or write_file. read_file remains only for the exact current text an edit needs: read the smallest range, then edit. Shell stays for builds and tests, not for reading or searching files, and research plan, verify, review, finish and status stay too.",
+    text.push_str(&match (focus.stage, focus.edit_failed) {
+        (FocusStage::Edit, true) => format!(" Only edits, todo_write, shell and research checks ({steps}) are available until a file changes, except that your last edit failed: read_file is back for this response so you can get the exact current text. Read only the range that edit needs, then retry it. Shell is for builds and tests, not for reading or searching files."),
+        (FocusStage::Edit, false) => format!(" Only edits, todo_write, shell and research checks ({steps}) are available until a file changes. Make the next real change for this item now from the text already in context; when it lands, every tool returns. Shell is for builds and tests, not for reading or searching files."),
+        (FocusStage::Read, _) => format!(" Search, subagents and research inspection are paused until a file changes. Make the next real change for this item now with edit_file, multi_edit, apply_patch or write_file. read_file remains only for the exact current text an edit needs: read the smallest range, then edit. Shell stays for builds and tests, not for reading or searching files, and so do research checks ({steps})."),
     });
     text.push_str(" Never make a placeholder or unrelated edit to get tools back. If this item needs no file change, mark it completed with todo_write and start the next one. If the plan is wrong or the user changed direction, rewrite it with todo_write. If you are blocked, answer without a tool call and tell the user the concrete blocker.");
     text

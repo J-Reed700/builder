@@ -22,9 +22,14 @@ pub struct LineEdit {
     /// 1-based last line to replace (inclusive). Must be `>= start_line`.
     pub end_line: usize,
     /// Replacement text for lines `start_line..=end_line` (may span multiple lines or be empty to delete).
+    /// Also read as `new`, the sibling edit tools' name for it.
+    #[serde(alias = "new")]
     pub new_text: String,
     /// Optional verification snapshot of the lines currently at `start_line..=end_line`.
-    #[serde(default)]
+    /// Also read as `old`, the sibling edit tools' name for it, and as
+    /// `old_text`, the name `new_text` suggests: models carry field names
+    /// from one edit tool to the next, and a synonym is no reason to fail.
+    #[serde(default, alias = "old", alias = "old_text")]
     pub expected_old: Option<String>,
 }
 
@@ -525,6 +530,19 @@ mod tests {
         let err = apply_unified_diff(original, bad).unwrap_err().to_string();
         assert!(err.contains("Hunk 1 of 1 failed to match"), "{err}");
         assert!(err.contains("Actual source near line 1"), "{err}");
+    }
+
+    #[test]
+    fn line_edits_read_the_field_names_of_the_sibling_edit_tools() {
+        for fields in [
+            r#"{"start_line": 1, "end_line": 1, "new": "x", "old": "y"}"#,
+            r#"{"start_line": 1, "end_line": 1, "new_text": "x", "old_text": "y"}"#,
+            r#"{"start_line": 1, "end_line": 1, "new_text": "x", "expected_old": "y"}"#,
+        ] {
+            let edit: LineEdit = serde_json::from_str(fields).unwrap();
+            assert_eq!(edit.new_text, "x");
+            assert_eq!(edit.expected_old.as_deref(), Some("y"));
+        }
     }
 
     #[test]
