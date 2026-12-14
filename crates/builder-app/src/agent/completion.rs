@@ -90,9 +90,10 @@ pub fn assess(
 /// - [`Outcome::Pending`]: calls are still waiting to run.
 /// - [`Outcome::Blocked`]: a call was denied or its outcome is uncertain, or
 ///   the research finish says blocked.
-/// - [`Outcome::Failed`]: a recorded check failed or a review asked for more
-///   work and no identical check passed since, or an edit failed and the file
-///   was not changed since. A verified finish recorded after the failure
+/// - [`Outcome::Failed`]: the newest run of a recorded check's command failed,
+///   whether a verify or a recheck ran it, or a review asked for more work and
+///   no identical review passed since, or an edit failed and the file was not
+///   changed since. A verified finish recorded after the failure
 ///   clears it.
 /// - [`Outcome::Verified`]: a valid verified research finish, and no failed
 ///   call after it.
@@ -163,10 +164,30 @@ pub fn assess_in_detail(
                 if let Some(result) = results
                     .get(call.id.as_str())
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-                    && (result["passed"] == false || result["verdict"] == "needs_work")
                 {
-                    weight = Weight::Check;
-                    outcome = ToolOutcome::Failed;
+                    // A check's command is one fact however it was run, by a
+                    // verify or a recheck: its newest run stands, so a passing
+                    // recheck redoes the failed verify it reruns. The call
+                    // itself succeeded, and is recorded as such below.
+                    if let Some(run) = crate::research::Run::of(request, &result) {
+                        let measured = if run.passed() {
+                            ToolOutcome::Succeeded
+                        } else {
+                            ToolOutcome::Failed
+                        };
+                        latest.insert(
+                            ("research check".to_owned(), run.command().to_string()),
+                            (
+                                Weight::Check,
+                                measured,
+                                position,
+                                label(&call.function.name, action.as_ref()),
+                            ),
+                        );
+                    } else if result["passed"] == false || result["verdict"] == "needs_work" {
+                        weight = Weight::Check;
+                        outcome = ToolOutcome::Failed;
+                    }
                 }
             }
             // An edit is redone by any later edit of the same file, which

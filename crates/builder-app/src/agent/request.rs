@@ -254,6 +254,7 @@ impl<P: Provider> Agent<P> {
         // brought it down: a manual /compact, /undo, a larger model.
         if current_size.total() + output_budget < threshold {
             self.checkpoint_failed.store(false, Ordering::Relaxed);
+            self.trim_reported.store(false, Ordering::Relaxed);
         }
         if self.profile.auto_compact && current_size.total() + output_budget >= threshold {
             // Budget-aware, oldest-first micro-compaction: shed only enough
@@ -280,17 +281,19 @@ impl<P: Provider> Agent<P> {
                 outcomes,
                 super::micro_compact::MicroCompactPolicy::outbound(raw_to_shed),
             );
-            if stats.changed() && stats.after_tokens < stats.before_tokens {
+            let trimmed = stats.changed() && stats.after_tokens < stats.before_tokens;
+            if trimmed {
                 messages = micro_messages;
-                emit(AgentEvent::MemoryNotice(format!(
-                    "Micro-compacted outbound context ({} -> {} est. tokens; {} superseded read(s), {} folded aged output(s); full originals remain in the saved history)",
-                    stats.before_tokens,
-                    stats.after_tokens,
-                    stats.superseded_reads,
-                    stats.folded_outputs,
-                )));
             }
             let size = counted(&messages, &block);
+            if trimmed && !self.trim_reported.swap(true, Ordering::Relaxed) {
+                emit(AgentEvent::ContextTrimmed {
+                    before: current_size.conversation,
+                    after: size.conversation,
+                    superseded_reads: stats.superseded_reads,
+                    folded_outputs: stats.folded_outputs,
+                });
+            }
             // Past the threshold the request may still fit the window. Then a
             // failed checkpoint is not fatal: the run goes on with this
             // context, and after one failure the next try waits until the

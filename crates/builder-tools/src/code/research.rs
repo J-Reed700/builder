@@ -20,14 +20,14 @@ pub fn definition() -> Value {
     let text = json!({"type":"string"});
     let strings = json!({"type":"array","items":{"type":"string"},"maxItems":8});
     let properties = json!({
-        "operation":{"type":"string","enum":["plan","review","finish","observe","symbols","semantic","hypothesis","verify","candidate_test","candidate_apply","learn","retire","recall","history_search","history_read","analyze","status"]},
+        "operation":{"type":"string","enum":["plan","review","finish","observe","symbols","semantic","hypothesis","verify","recheck","candidate_test","candidate_apply","learn","retire","recall","history_search","history_read","analyze","status"]},
         "criteria":strings,"outcome":{"type":"string","enum":["verified","unverified","blocked"]},"explanation":text,
         "artifacts":{"type":"array","items":artifact,"maxItems":8},"dependencies":{"type":"array","items":artifact,"maxItems":8},
         "server":text,"args":strings,"path":text,"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0},"feature":{"type":"string","enum":["definition","references","diagnostics"]},
         "query":text,"glob":text,"claim":text,"falsification":text,"evidence_ids":strings,"hypothesis_id":text,
         "criterion":text,"command":text,"timeout_secs":{"type":"integer","minimum":1},
         "patches":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"path":text,"source_hash":text,"old":text,"new":text},"required":["path","source_hash","old","new"],"additionalProperties":false}},
-        "candidate_id":text,"key":text,"phase":{"type":"string","enum":["locate","diagnose","implement","verify"]},
+        "candidate_id":text,"verification_id":text,"key":text,"phase":{"type":"string","enum":["locate","diagnose","implement","verify"]},
         "procedure":text,"applicability":text,"verification_ids":strings,"supersedes":text,"reason":text,
         "before_seq":{"type":"integer"},"include_archived":{"type":"boolean"},"seq":{"type":"integer"},"offset":{"type":"integer","minimum":0},"question":text
     });
@@ -43,6 +43,7 @@ pub fn definition() -> Value {
         ("semantic", "server args path line character feature", ""),
         ("hypothesis", "claim falsification evidence_ids", ""),
         ("verify", "criterion command dependencies", "hypothesis_id timeout_secs"),
+        ("recheck", "verification_id", ""),
         ("candidate_test", "hypothesis_id criterion patches command", "timeout_secs"),
         ("candidate_apply", "candidate_id", ""),
         ("learn", "key phase procedure applicability verification_ids", "supersedes"),
@@ -70,6 +71,7 @@ pub fn definition() -> Value {
             "semantic(server,args,path,line,character,feature) queries an installed stdio language server with approval; 0-based UTF-16 positions, feature definition/references/diagnostics. Bounded 20-second session, no automatic installation. ",
             "hypothesis(claim,falsification,evidence_ids) records a testable explanation from observe call IDs; ",
             "verify(criterion,command,dependencies, optional hypothesis_id,timeout_secs) runs a check with permission, captures exit status and source versions; ",
+            "recheck(verification_id) reruns one check this session recorded, unchanged, after edits; ",
             "candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs) checks an alternative in a disposable source copy; max 3 per user turn. Commands still have user permissions, not sandboxed. ",
             "candidate_apply(candidate_id) applies a passing candidate only if the entire source snapshot still matches; then verify in the real workspace. ",
             "learn(key,phase,procedure,applicability,verification_ids, optional supersedes) saves a procedure from current passing real-workspace checks, with revision by previous learn call ID; ",
@@ -494,6 +496,7 @@ pub fn definition_with_phase(settings: &PipelineSettings, phase: &Phase) -> Valu
             "semantic",
             "hypothesis",
             "verify",
+            "recheck",
             "recall",
             "history_search",
             "history_read",
@@ -507,6 +510,7 @@ pub fn definition_with_phase(settings: &PipelineSettings, phase: &Phase) -> Valu
             "semantic",
             "hypothesis",
             "verify",
+            "recheck",
             "candidate_test",
             "candidate_apply",
             "recall",
@@ -521,6 +525,7 @@ pub fn definition_with_phase(settings: &PipelineSettings, phase: &Phase) -> Valu
             "semantic",
             "hypothesis",
             "verify",
+            "recheck",
             "candidate_test",
             "candidate_apply",
             "review",
@@ -563,7 +568,8 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
             "verify"=>"verify(criterion,command,dependencies, optional hypothesis_id,timeout_secs): approved real-workspace check with source versions; match planned criterion exactly",
             "candidate_test"=>"candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs): approved disposable-copy experiment; patches have path,source_hash,old,new; commands retain user permissions",
             "candidate_apply"=>"candidate_apply(candidate_id): approved apply of passing candidate only if baseline matches; verify afterward",
-            "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof",
+            "recheck"=>"recheck(verification_id): rerun one verify check this session recorded, unchanged, on the current workspace after edits stale it; one call per stale check",
+            "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; once review_rounds needs_work verdicts are spent it returns the standing objection: finish unverified",
             "finish"=>"finish(outcome,explanation): only these two fields plus operation; no verification_ids. For an active plan, verified requires current research verify records and any configured review; shell call IDs are not research verification records",
             "learn"=>"learn(key,phase,procedure,applicability,verification_ids, optional supersedes): provisional procedure from fresh passing checks",
             "recall"=>"recall(query,phase): current procedures or stale leads; phases locate/diagnose/implement/verify",
@@ -576,6 +582,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
     }
     let limits = json!({
         "candidate_attempts":settings.candidate_attempts,
+        "review_rounds":settings.review_rounds,
         "analysis_artifacts":settings.analysis_artifacts,
         "analysis_timeout_secs":settings.analysis_timeout_secs,
         "analysis_output_tokens":settings.analysis_output_tokens,

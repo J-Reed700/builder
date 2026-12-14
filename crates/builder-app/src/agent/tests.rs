@@ -1175,7 +1175,7 @@ fn edit_focus_text_follows_the_stage_and_a_failed_edit() {
         "a failed edit changes nothing while reads are offered"
     );
     let edit = text(FocusStage::Edit, false);
-    assert!(edit.contains("Only edits, todo_write, shell and research checks (plan, verify, review, finish, status) are available until a file changes. Make the next real change"), "{edit}");
+    assert!(edit.contains("Only edits, todo_write, shell and research checks (plan, verify, recheck, review, finish, status) are available until a file changes. Make the next real change"), "{edit}");
     assert!(!edit.contains("read_file is back"), "{edit}");
     let rebuild = text(FocusStage::Edit, true);
     assert!(

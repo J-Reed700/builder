@@ -14,12 +14,47 @@ pub mod tasks;
 use crate::terminal::ui::{safe, theme};
 use subagents::{AgentPanel, AgentRow, PanelAction};
 
-/// Source comments and absolute paths are prompts, not slash commands.
-pub fn is_unknown_command(text: &str) -> bool {
-    !text.contains(char::is_whitespace)
-        && text
-            .strip_prefix('/')
-            .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic()))
+/// What to tell the user about `text`, a line no command matched, when it was
+/// meant as a command; `None` when it is a prompt. Its first word, a `/` and
+/// letters, makes it an attempt when the word stands alone, names a command
+/// (which, having matched nothing, was given arguments it does not take), or
+/// is a typo away from one. A source comment, a path, prose about `/tmp` or a
+/// multi-line paste is a prompt.
+pub fn unknown_command(text: &str) -> Option<String> {
+    use crate::presentation::command_table::{ALIASES, COMMANDS};
+    if text.contains('\n') {
+        return None;
+    }
+    // Split as the dispatch arms match, on a space.
+    let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+    let name = word.strip_prefix('/')?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    // Commands are lowercase; only an exact-case known command reached here
+    // with arguments it does not take. Wrong-case input (e.g. `/PLAN`) falls
+    // through to `nearest` below for a "Did you mean /plan?" hint.
+    if !name.chars().any(|c| c.is_ascii_uppercase())
+        && let Some(command) = crate::terminal::ui::find_for_help(word)
+    {
+        let usage = if command.usage == command.name {
+            format!("{word} takes no arguments")
+        } else {
+            format!("Usage: {}", command.usage)
+        };
+        return Some(format!("{usage} · {word} help shows its options."));
+    }
+    let alone = rest.trim().is_empty();
+    // A word followed by more text needs a closer match, since it may be prose.
+    let names = COMMANDS
+        .iter()
+        .map(|command| command.name)
+        .chain(ALIASES.iter().map(|(alias, _)| *alias));
+    match builder_tools::nearest(word, names, if alone { 2 } else { 1 }) {
+        Some(near) => Some(format!("Unknown command {word}. Did you mean {near}?")),
+        None if alone => Some(format!("Unknown command {word}. Type /help.")),
+        None => None,
+    }
 }
 use buffer::{Buffer, Draft};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};

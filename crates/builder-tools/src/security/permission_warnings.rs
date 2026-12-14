@@ -148,10 +148,7 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
             if MIXED_RISK_TOOLS.contains(&tool.as_str()) {
                 continue;
             }
-            let near = tools
-                .iter()
-                .map(|(name, ..)| name.as_str())
-                .find(|name| distance(name, &tool) <= 2);
+            let near = crate::text::nearest(&tool, tools.iter().map(|(name, ..)| name.as_str()), 2);
             warnings.push(match near {
                 Some(near) => format!(
                     "{key} entry `{entry}` names no tool, so it never matches. Did you mean `{near}`?"
@@ -165,24 +162,6 @@ pub fn permission_warnings(config: &PermissionsConfig) -> Vec<String> {
 
 fn join(names: &BTreeSet<String>) -> String {
     names.iter().cloned().collect::<Vec<_>>().join(", ")
-}
-
-/// Edit distance, for a typo hint.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.chars().enumerate() {
-        let mut previous = row[0];
-        row[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = (previous + usize::from(x != *y))
-                .min(row[j] + 1)
-                .min(above + 1);
-            previous = above;
-        }
-    }
-    row[b.len()]
 }
 
 #[cfg(test)]

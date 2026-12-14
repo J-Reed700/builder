@@ -255,6 +255,12 @@ impl Action {
         )
     }
 
+    /// Whether this action checks work rather than reads or changes it: a
+    /// research verification, recheck, review or finish.
+    pub fn is_verification(&self) -> bool {
+        matches!(self, Self::Research { request } if request.is_verification())
+    }
+
     /// Whether this action rewrites a workspace file. Every edit tool is
     /// listed here, so a new one cannot be forgotten by a caller that
     /// matches on tool names.
@@ -287,6 +293,7 @@ impl Action {
             Self::Research { request } => match request {
                 builder_core::domain::research::Request::Semantic { .. }
                 | builder_core::domain::research::Request::Verify { .. }
+                | builder_core::domain::research::Request::Recheck { .. }
                 | builder_core::domain::research::Request::CandidateTest { .. } => Risk::Execute,
                 builder_core::domain::research::Request::CandidateApply { .. }
                 | builder_core::domain::research::Request::Retire { .. } => Risk::Write,

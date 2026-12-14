@@ -1,6 +1,6 @@
 //! The todo board: the agent's ordered plan, redrawn whenever it changes.
 use super::{safe, theme};
-use builder_core::domain::todo::{List, Status};
+use builder_core::domain::todo::{Item, List, Status};
 use console::style;
 
 const INDENT: &str = "    ";
@@ -9,31 +9,74 @@ const ITEM_INDENT: &str = "      ";
 
 /// Styled board lines, each already indented, wrapped to `width` columns.
 pub fn board(list: &List, width: usize) -> Vec<String> {
+    let mut lines = vec![header(list)];
+    for item in &list.items {
+        lines.extend(item_lines(item, width));
+    }
+    lines
+}
+
+/// What moved from `previous` to `list`, as board lines. When `list` has the
+/// same items in the same order, the header and the items whose status
+/// changed, or nothing when none did; otherwise, a new plan, the whole board.
+pub fn changes(previous: Option<&List>, list: &List, width: usize) -> Vec<String> {
+    let Some(previous) = previous.filter(|previous| same_plan(previous, list)) else {
+        return board(list, width);
+    };
+    let moved = previous
+        .items
+        .iter()
+        .zip(&list.items)
+        .filter(|(old, new)| old.status != new.status)
+        .flat_map(|(_, new)| item_lines(new, width))
+        .collect::<Vec<_>>();
+    if moved.is_empty() {
+        return moved;
+    }
+    std::iter::once(header(list)).chain(moved).collect()
+}
+
+/// Whether `a` and `b` hold the same items in the same order, whatever each
+/// item's status.
+fn same_plan(a: &List, b: &List) -> bool {
+    a.items.len() == b.items.len()
+        && a.items
+            .iter()
+            .zip(&b.items)
+            .all(|(x, y)| x.content.trim() == y.content.trim())
+}
+
+fn header(list: &List) -> String {
     let total = list.items.len();
     let progress = match total {
         0 => "cleared".to_owned(),
         _ if list.is_finished() => format!("all {total} done"),
         _ => format!("{} of {total} done", list.completed()),
     };
-    let mut lines = vec![format!(
+    format!(
         "{INDENT}{}  {}",
         theme::accent("Todo"),
         theme::muted(&progress)
-    )];
+    )
+}
+
+/// One item's lines: its status marker, then its text wrapped beneath.
+fn item_lines(item: &Item, width: usize) -> Vec<String> {
     let text_width = width.saturating_sub(ITEM_INDENT.len() + 2).max(12);
-    for item in &list.items {
-        let (marker, paint): (String, fn(&str) -> String) = match item.status {
-            Status::Completed => (theme::success("✓"), done),
-            Status::InProgress => (theme::accent("▸"), active),
-            Status::Pending => (theme::muted("○"), plain),
-        };
-        let wrapped = crate::terminal::input::layout::wrap(&safe(item.content.trim()), text_width);
-        for (index, line) in wrapped.iter().enumerate() {
+    let (marker, paint): (String, fn(&str) -> String) = match item.status {
+        Status::Completed => (theme::success("✓"), done),
+        Status::InProgress => (theme::accent("▸"), active),
+        Status::Pending => (theme::muted("○"), plain),
+    };
+    let wrapped = crate::terminal::input::layout::wrap(&safe(item.content.trim()), text_width);
+    wrapped
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
             let lead = if index == 0 { &marker } else { " " };
-            lines.push(format!("{ITEM_INDENT}{lead} {}", paint(line)));
-        }
-    }
-    lines
+            format!("{ITEM_INDENT}{lead} {}", paint(line))
+        })
+        .collect()
 }
 
 fn done(text: &str) -> String {
@@ -49,7 +92,6 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::todo::Item;
 
     fn plain_lines(list: &List, width: usize) -> Vec<String> {
         board(list, width)
@@ -100,6 +142,49 @@ mod tests {
         assert!(lines.len() > 2, "{lines:?}");
         assert!(lines[2].starts_with("        "), "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("[31m")), "{lines:?}");
+    }
+
+    fn list(steps: &[(&str, Status)]) -> List {
+        List {
+            items: steps
+                .iter()
+                .map(|(content, status)| Item {
+                    content: (*content).into(),
+                    status: *status,
+                })
+                .collect(),
+        }
+    }
+
+    fn stripped(lines: Vec<String>) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| console::strip_ansi_codes(line).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_step_that_moves_shows_only_the_items_that_changed() {
+        use Status::*;
+        let before = list(&[("read", InProgress), ("edit", Pending), ("test", Pending)]);
+        let after = list(&[("read", Completed), ("edit", InProgress), ("test", Pending)]);
+        assert_eq!(
+            stripped(changes(Some(&before), &after, 80)),
+            ["    Todo  1 of 3 done", "      ✓ read", "      ▸ edit"]
+        );
+        assert!(changes(Some(&after), &after, 80).is_empty());
+    }
+
+    #[test]
+    fn a_new_plan_or_the_first_shows_the_whole_board() {
+        use Status::*;
+        let before = list(&[("read", Completed), ("edit", InProgress)]);
+        let replanned = list(&[("read", Completed), ("edit", InProgress), ("test", Pending)]);
+        assert_eq!(
+            changes(Some(&before), &replanned, 80),
+            board(&replanned, 80)
+        );
+        assert_eq!(changes(None, &before, 80), board(&before, 80));
     }
 
     #[test]

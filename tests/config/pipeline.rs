@@ -155,8 +155,14 @@ fn legacy_profiles_keep_defaults_and_all_typed_settings_validate() {
         );
     }
     assert!(toml::from_str::<Profile>("[pipeline]\nunknown=true\n").is_err());
-    let invalid: Profile = toml::from_str("[pipeline]\nanalysis_timeout_secs=0\n").unwrap();
-    assert!(invalid.validate().is_err());
+    for setting in [
+        "analysis_timeout_secs=0",
+        "review_rounds=0",
+        "review_rounds=9",
+    ] {
+        let invalid: Profile = toml::from_str(&format!("[pipeline]\n{setting}\n")).unwrap();
+        assert!(invalid.validate().is_err(), "{setting}");
+    }
     assert_eq!(defaults, PipelineSettings::default());
 }
 struct Replies {
@@ -806,7 +812,7 @@ fn research_schemas_reject_cross_operation_fields_and_require_decoder_inputs() {
         finish["required"],
         json!(["operation", "outcome", "explanation"])
     );
-    assert_eq!(variants.len(), 17);
+    assert_eq!(variants.len(), 18);
     for variant in variants {
         assert_eq!(variant["additionalProperties"], false);
         for required in variant["required"].as_array().unwrap() {
