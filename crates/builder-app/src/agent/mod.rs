@@ -202,6 +202,10 @@ pub struct Agent<P> {
     /// The `/review` this agent is doing: it is offered `review_report`, and
     /// its final answer waits for an accepted report. See [`crate::review`].
     pub review: Option<crate::review::Brief>,
+    /// Outbound trimming was reported in this stretch over the compaction
+    /// threshold. It is redone every round from the saved history, so it is
+    /// reported once until the request falls below the threshold again.
+    pub trim_reported: std::sync::atomic::AtomicBool,
 }
 
 impl<P> Agent<P> {
@@ -232,6 +236,7 @@ impl<P> Agent<P> {
             image_refusals: Default::default(),
             checkpoint_failed: Default::default(),
             review: None,
+            trim_reported: Default::default(),
         }
     }
 

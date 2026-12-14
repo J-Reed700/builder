@@ -288,8 +288,11 @@ async fn micro_compaction_scenario(research: bool) {
         .create("micro-e2e", "local", workspace_dir.path(), "system prompt")
         .unwrap();
 
-    // Budget: 16_000 tokens, threshold at 75% = 12_000 tokens.
-    let mut profile = test_profile(&server.url, 16_000);
+    // Budget: 20_000 tokens, threshold at 75% = 15_000 tokens. With research
+    // on, tool definitions alone take about 10K tokens, so the trimmed request
+    // sits clearly under the threshold rather than on a schema-sized edge,
+    // while the untrimmed one is far over it in both modes.
+    let mut profile = test_profile(&server.url, 20_000);
     profile.pipeline.enabled = research;
     let agent = Agent::new(
         Endpoint::new(profile.clone()).unwrap(),
@@ -308,7 +311,7 @@ async fn micro_compaction_scenario(research: bool) {
         .unwrap();
 
     // Seed 2 aged bulky tool rounds (~9,000 est. tokens each? Let's make ~10 KiB each = ~5K tokens each -> 10K tokens aged)
-    // plus 4 small recent rounds -> raw total > 12_000 threshold, micro-compacted total << 12_000!
+    // plus 4 small recent rounds -> raw total > 15_000 threshold, micro-compacted total well under it.
     let aged_body_1 = format!(
         "AGED_HEAD_1\n{}AGED_TAIL_1\n",
         "verbose cargo test output line for round one padding\n".repeat(260)
@@ -361,7 +364,8 @@ async fn micro_compaction_scenario(research: bool) {
                 AgentEvent::Compacted { .. } | AgentEvent::AutoCompact { .. } => {
                     full_compacted = true;
                 }
-                AgentEvent::MemoryNotice(note) if note.contains("Micro-compacted") => {
+                AgentEvent::ContextTrimmed { before, after, .. } => {
+                    assert!(after < before, "trimming reports a smaller history");
                     saw_micro_notice = true;
                 }
                 _ => {}
@@ -490,9 +494,7 @@ async fn active_turn_evidence_triggers_real_checkpoint_instead_of_folding_live_r
             &mut |event| match event {
                 AgentEvent::AutoCompact { .. } => saw_auto_compact = true,
                 AgentEvent::Compacted { .. } => saw_compacted = true,
-                AgentEvent::MemoryNotice(note) if note.contains("Micro-compacted") => {
-                    saw_micro_notice = true;
-                }
+                AgentEvent::ContextTrimmed { .. } => saw_micro_notice = true,
                 _ => {}
             },
             &mut |_| true,

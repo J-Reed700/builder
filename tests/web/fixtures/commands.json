@@ -63,7 +63,7 @@
         },
         {
           "term": "status",
-          "description": "Show whether plan mode is on; with none, toggle"
+          "description": "Show whether plan mode is on"
         }
       ]
     },

@@ -646,8 +646,8 @@ pub(crate) async fn run(
                     Err(error) => report(&error),
                 }
             }
-            _ if builder::terminal::input::is_unknown_command(line) => {
-                eprintln!("Unknown command. Type /help.")
+            _ if let Some(problem) = builder::terminal::input::unknown_command(line) => {
+                eprintln!("{problem}")
             }
             _ => {
                 stop_memory_task(&mut memory_task).await;
@@ -1049,7 +1049,7 @@ mod tests {
     fn dispatched_in(source: &str) -> std::collections::BTreeSet<String> {
         let start = source.find("match line {").expect("dispatch match");
         let end = source[start..]
-            .find("is_unknown_command(line)")
+            .find("unknown_command(line)")
             .expect("end of dispatch")
             + start;
         let mut names = std::collections::BTreeSet::new();
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn an_arm_missing_from_the_table_is_what_the_scan_would_report() {
-        let source = "match line {\n  \"/status\" => {}\n  \"/zzz-new\" | \"/zzz\" => {}\n}\nis_unknown_command(line)";
+        let source = "match line {\n  \"/status\" => {}\n  \"/zzz-new\" | \"/zzz\" => {}\n}\nunknown_command(line)";
         let dispatched = dispatched_in(source);
         assert!(dispatched.contains("/zzz"), "{dispatched:?}");
         assert!(builder::presentation::command_table::find("/zzz").is_none());

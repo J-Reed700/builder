@@ -43,6 +43,39 @@ pub(crate) fn head_tail_excerpt(text: &str, limit: usize, marker: &str) -> Strin
     format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
 }
 
+/// The candidate closest to `word` within `max` single-character edits, for a
+/// "did you mean" hint; the first of equally close ones.
+pub fn nearest<'a>(
+    word: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    max: usize,
+) -> Option<&'a str> {
+    candidates
+        .into_iter()
+        .map(|candidate| (distance(word, candidate), candidate))
+        .filter(|(edits, _)| *edits <= max)
+        .min_by_key(|(edits, _)| *edits)
+        .map(|(_, candidate)| candidate)
+}
+
+/// Levenshtein distance in characters.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (previous + usize::from(x != *y))
+                .min(row[j] + 1)
+                .min(above + 1);
+            previous = above;
+        }
+    }
+    row[b.len()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{head_tail_excerpt, truncate_bytes};

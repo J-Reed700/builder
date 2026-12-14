@@ -23,6 +23,17 @@ pub enum AgentEvent {
         threshold: usize,
         context_tokens: usize,
     },
+    /// Outbound history was trimmed to fit under the compaction threshold:
+    /// superseded reads and aged outputs were folded in the request only, and
+    /// the saved history keeps them whole. Sent once per stretch over the
+    /// threshold, with calibrated sizes like `AutoCompact`'s.
+    ContextTrimmed {
+        /// Tokens of conversation history before and after trimming.
+        before: usize,
+        after: usize,
+        superseded_reads: usize,
+        folded_outputs: usize,
+    },
     Compacting {
         before: usize,
         context_tokens: usize,

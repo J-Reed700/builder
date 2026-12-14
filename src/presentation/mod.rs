@@ -46,6 +46,40 @@ fn count(value: u64) -> String {
     }
 }
 
+/// The user-facing record of outbound context trimming. Shared with remote
+/// clients.
+pub fn context_trimmed_line(
+    before: usize,
+    after: usize,
+    superseded_reads: usize,
+    folded_outputs: usize,
+) -> String {
+    let mut shed = Vec::new();
+    if superseded_reads > 0 {
+        shed.push(plural(superseded_reads, "superseded read"));
+    }
+    if folded_outputs > 0 {
+        shed.push(plural(folded_outputs, "aged output"));
+    }
+    let mut line = format!(
+        "Trimmed context {} → {} tokens",
+        count(before as u64),
+        count(after as u64)
+    );
+    if !shed.is_empty() {
+        line.push_str(&format!(" · folded {}", shed.join(" and ")));
+    }
+    line.push_str(" · saved history keeps the originals");
+    line
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    match n {
+        1 => format!("1 {noun}"),
+        _ => format!("{n} {noun}s"),
+    }
+}
+
 /// The user-facing record of a progress nudge. Shared with remote clients.
 pub fn edit_focus_line(calls: usize, step: (usize, usize), reads: bool) -> String {
     let (number, total) = step;
