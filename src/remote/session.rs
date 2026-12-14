@@ -357,6 +357,7 @@ pub(super) fn routing_view(
         "profile": stack.name(),
         "roles": roles,
         "escalate_on_stall": table.escalate_on_stall,
+        "max_review_cycles": table.max_review_cycles,
         "targets": targets,
     }))
 }

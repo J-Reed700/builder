@@ -26,7 +26,9 @@ pub use route::{
 };
 pub use switch::{ApplyTransition, Moved, NotSwitched, Switch, switch_stored};
 
-use crate::agent::{ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
+use crate::agent::{
+    ApprovalMode, AutomatedPlanWorkflow, MacroPhaseRouter, permissions::PermissionPolicy,
+};
 use anyhow::{Context, Result};
 use builder_config::{
     Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
@@ -86,6 +88,9 @@ pub struct Session {
     /// What the session's use cases had to say since the frontend last took
     /// it ([`Self::take_notices`]).
     notices: Vec<Notice>,
+    /// Automated `/plan execute --auto` workflow preserved when a run pauses
+    /// mid-turn (e.g. `Ctrl+C`) so `/retry` resumes at the exact stage and cycle.
+    pub pending_workflow: Option<AutomatedPlanWorkflow>,
 }
 
 /// An edit of the session's overrides. Dropping it hands the result to the
@@ -162,6 +167,7 @@ impl Session {
             approval_ceiling: None,
             inputs,
             notices: Vec::new(),
+            pending_workflow: None,
         }
     }
 
@@ -240,6 +246,7 @@ impl Session {
     pub fn reset_for_new_conversation(&mut self) {
         self.router.reset_for_new_conversation();
         self.permissions.clear_session_grants();
+        self.pending_workflow = None;
     }
 
     /// What the session's use cases had to say since this was last asked, in

@@ -259,11 +259,13 @@ impl<P: Provider> Agent<P> {
             store,
             emit,
             approve,
-            BudgetEnd::Pause,
             &mut allowance,
-            mode,
-            options.subagents,
-            options.workflow,
+            LoopConfig {
+                budget_end: BudgetEnd::Pause,
+                mode,
+                subagents: options.subagents,
+                workflow: options.workflow,
+            },
         )
         .await
     }
@@ -281,14 +283,16 @@ impl<P: Provider> Agent<P> {
             store,
             emit,
             approve,
-            budget_end,
             allowance,
-            Mode {
-                review: self.review.is_some(),
-                ..Mode::default()
+            LoopConfig {
+                budget_end,
+                mode: Mode {
+                    review: self.review.is_some(),
+                    ..Mode::default()
+                },
+                subagents: None,
+                workflow: None,
             },
-            None,
-            None,
         )
         .await
     }
@@ -367,18 +371,28 @@ struct Mode {
     review: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Per-run loop configuration passed to [`run_loop`].
+struct LoopConfig<'a> {
+    budget_end: BudgetEnd,
+    mode: Mode,
+    subagents: Option<Arc<SubagentManager>>,
+    workflow: Option<&'a mut AutomatedPlanWorkflow>,
+}
+
 async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
     store: &mut impl Repositories,
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Approval<'_>) -> bool,
-    budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
-    mode: Mode,
-    subagents: Option<Arc<SubagentManager>>,
-    mut workflow: Option<AutomatedPlanWorkflow>,
+    config: LoopConfig<'_>,
 ) -> Result<()> {
+    let LoopConfig {
+        budget_end,
+        mode,
+        subagents,
+        mut workflow,
+    } = config;
     if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
     }
@@ -411,11 +425,11 @@ async fn run_loop<P: Provider>(
                     plan_mode: mode.plan,
                     no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
-                    workflow: workflow.as_ref(),
+                    workflow: workflow.as_deref(),
                 },
             )
             .await?;
-        if let (Some(signal), Some(wf)) = (handoff, workflow.as_mut()) {
+        if let (Some(signal), Some(wf)) = (handoff, workflow.as_deref_mut()) {
             match wf.apply_handoff(signal.outcome, signal.summary) {
                 Ok(WorkflowDecision::Transition {
                     next_stage,
@@ -612,7 +626,7 @@ async fn run_loop<P: Provider>(
             round_plan.guidance = combine_guidance(Some(note), round_plan.guidance.take());
         }
         let workflow_guidance = workflow
-            .as_ref()
+            .as_deref()
             .filter(|wf| !wf.is_finished())
             .map(AutomatedPlanWorkflow::runtime_guidance);
         let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
@@ -727,7 +741,7 @@ async fn run_loop<P: Provider>(
                 )? {
                     ResponseOutcome::Continue => continue,
                     ResponseOutcome::Done => {
-                        if let Some(wf) = workflow.as_mut()
+                        if let Some(wf) = workflow.as_deref_mut()
                             && let Some(nudge) = wf.take_plain_text_nudge()
                         {
                             store.append(
@@ -816,7 +830,7 @@ async fn run_loop<P: Provider>(
                     plan_mode: mode.plan,
                     no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
-                    workflow: workflow.as_ref(),
+                    workflow: workflow.as_deref(),
                 },
             )
             .await?;

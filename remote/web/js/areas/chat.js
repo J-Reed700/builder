@@ -7,7 +7,7 @@ import { openSession, renderSessions, sessions } from './sessions.js';
 import { app, busy, compacting, draftKey, state } from '../core/state.js';
 
 $('prompt').oninput = () => { const key = draftKey(); if (queued.has(key)) { if ($('prompt').value.trim()) queued.set(key, $('prompt').value); else queued.delete(key); } saveDraft(); renderSessions(); };
-export async function run(action) {
+export async function run(action, options = {}) {
   const id = app.selected, key = draftKey(), version = app.connection, request_id = requestId();
   const submittedDraft = action.action === 'message' && typeof action.prompt === 'string' ? action.prompt : $('prompt').value;
   if (posting.has(key) || app.info?.archived) return;
@@ -32,6 +32,7 @@ export async function run(action) {
     approval: $('approval-mode').value, operation: action,
     ...(!id && app.newModel ? { model: app.newModel } : {}),
     ...(app.planMode ? { plan_mode: true } : {}),
+    ...(options.auto_execute ? { auto_execute: true } : {}),
     ...(sendsMessage && app.attachments.length ? { attachments: [...app.attachments] } : {}),
   };
   try { await accepted(await api('run', runBody)); }
@@ -69,3 +70,9 @@ document.querySelectorAll('[data-prompt]').forEach(button => { button.onclick = 
 // Plan mode is a flag on each run from this tab; the host keeps no plan state.
 $('plan-toggle').onclick = () => { app.planMode = !app.planMode; controls(); };
 $('execute-plan').onclick = () => { app.planMode = false; controls(); };
+$('auto-execute-plan').onclick = () => {
+  app.planMode = false; controls();
+  const extra = $('prompt').value.trim();
+  const prompt = extra ? `Execute the approved plan cleanly and verify your changes.\n\nAdditional instructions: ${extra}` : 'Execute the approved plan cleanly and verify your changes.';
+  run({ action: 'message', prompt }, { auto_execute: true });
+};

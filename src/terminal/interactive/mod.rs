@@ -20,7 +20,7 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    driver::{drive_foreground, drive_foreground_with_workflow},
+    driver::{WorkflowRun, drive_foreground, drive_foreground_with_workflow},
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
@@ -280,15 +280,11 @@ pub(crate) async fn run(
         if line.is_empty() {
             continue;
         }
-        // `<command> help` shows a command's options instead of running it.
-        // Only a known command with `help` as its sole argument is
-        // intercepted, so ordinary prompts are never touched.
-        if line.starts_with('/')
-            && let Some((name, rest)) = line.split_once(char::is_whitespace)
-            && rest.trim().eq_ignore_ascii_case("help")
-            && let Some(command) = ui::find_for_help(name)
-        {
-            println!("\n{}", ui::command_detail(command, ui::panel::width()));
+        // Any help request (`/help`, `/help <cmd>`, `<cmd> help|--help|-h`,
+        // `<cmd> <subcmd> --help|-h`) renders immediately without queuing behind
+        // compaction or running the command.
+        if let Some(request) = ui::parse_help_request(line) {
+            print_help_request(request);
             continue;
         }
         if compaction_task.is_some() {
@@ -310,15 +306,9 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/help" || command.starts_with("/help ") => {
-                match command.strip_prefix("/help").unwrap_or("").trim() {
-                    "" => println!("\n{}", ui::help(ui::panel::width())),
-                    name => match ui::find_for_help(name) {
-                        Some(command) => {
-                            println!("\n{}", ui::command_detail(command, ui::panel::width()))
-                        }
-                        None => println!("Unknown command {name:?}. Type /help for the full list."),
-                    },
-                }
+                print_help_request(
+                    ui::parse_help_request(command).unwrap_or(ui::HelpRequest::Overview),
+                );
             }
             command if command == "/schedule" || command.starts_with("/schedule ") => {
                 let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
@@ -416,7 +406,7 @@ pub(crate) async fn run(
                             &mut state,
                             &mut memory_task,
                             Some(std::sync::Arc::clone(&subagents)),
-                            Some(auto.workflow),
+                            WorkflowRun::Start(auto.workflow),
                         )
                         .await
                         {
@@ -494,6 +484,7 @@ pub(crate) async fn run(
             },
             "/cancel" => {
                 stop_memory_task(&mut memory_task).await;
+                state.pending_workflow = None;
                 match store.interrupt_turn(&agent.session, None) {
                     Ok(uncertain) => {
                         println!(
@@ -510,12 +501,14 @@ pub(crate) async fn run(
             }
             command if command == "/rewind" || command.starts_with("/rewind ") => {
                 stop_memory_task(&mut memory_task).await;
+                state.pending_workflow = None;
                 if let Err(error) = handle_rewind_command(command, agent, store, &mut editor) {
                     report(&error);
                 }
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
                 stop_memory_task(&mut memory_task).await;
+                state.pending_workflow = None;
                 if let Err(error) = handle_undo_command(command, agent, store) {
                     report(&error);
                 }
@@ -558,13 +551,14 @@ pub(crate) async fn run(
                 }
             }
             "/retry" => {
-                if let Err(error) = drive_foreground(
+                if let Err(error) = drive_foreground_with_workflow(
                     agent,
                     store,
                     true,
                     &mut state,
                     &mut memory_task,
                     Some(std::sync::Arc::clone(&subagents)),
+                    WorkflowRun::Resume,
                 )
                 .await
                 {
@@ -681,6 +675,18 @@ pub(crate) async fn run(
         &agent.session[..8]
     );
     Ok(())
+}
+
+fn print_help_request(request: ui::HelpRequest) {
+    match request {
+        ui::HelpRequest::Overview => println!("\n{}", ui::help(ui::panel::width())),
+        ui::HelpRequest::Detail(command) => {
+            println!("\n{}", ui::command_detail(command, ui::panel::width()))
+        }
+        ui::HelpRequest::Unknown(name) => {
+            println!("Unknown command {name:?}. Type /help for the full list.")
+        }
+    }
 }
 
 fn approval_label(mode: ApprovalMode) -> &'static str {
