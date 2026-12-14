@@ -219,6 +219,25 @@ describe('plan mode and attachments', () => {
     expect(post('/api/run')).toMatchObject({ plan_mode: true, attachments: ['src/lib.rs'] });
     expect(app.get('attachments').hidden).toBe(true);
   });
+  test('auto-execute plan leaves plan mode and posts auto_execute with optional instructions', async () => {
+    await ready();
+    route('/api/run', { session: 'one' }, 202, 'POST');
+    await app.click('plan-toggle');
+    await app.click('auto-execute-plan');
+    expect(app.get('plan-banner').hidden).toBe(true);
+    expect(post('/api/run')).toMatchObject({
+      auto_execute: true,
+      operation: { action: 'message', prompt: 'Execute the approved plan cleanly and verify your changes.' },
+    });
+    expect(post('/api/run').plan_mode).toBeUndefined();
+    await app.click('plan-toggle');
+    await app.type('prompt', 'focus on tests');
+    await app.click('auto-execute-plan');
+    expect(post('/api/run')).toMatchObject({
+      auto_execute: true,
+      operation: { action: 'message', prompt: expect.stringContaining('focus on tests') },
+    });
+  });
   test('browsing folders goes down and up, scoped to the chat folder; chips can be removed', async () => {
     await ready({ chats: [chat('one', 'First chat', { folder: 'pkg' })] });
     route('/api/files', { ...fixture('files'), path: '' });
@@ -746,6 +765,7 @@ describe('role routing in the settings dialog', () => {
     expect(values[0]).toBe('');
     for (const t of routing.targets) { expect(values).toContain(`${t.profile}/`); for (const m of t.models) expect(values).toContain(`${t.profile}/${m}`); }
     expect(app.get('routing-stall').checked).toBe(routing.escalate_on_stall);
+    expect(app.get('routing-cycles').value).toBe(String(routing.max_review_cycles));
   });
   test('each dropdown is labelled by its role', async () => {
     await open();
@@ -776,6 +796,9 @@ describe('role routing in the settings dialog', () => {
     expect(text('routing-status')).toBe('reviewer is unset for this chat.');
     app.get('routing-stall').checked = false; await app.change('routing-stall', 'x');
     expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', set: ['routing.escalate_on_stall=false'] });
+    await app.change('routing-cycles', '5');
+    expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', set: ['routing.max_review_cycles=5'] });
+    expect(text('routing-status')).toBe('Automated review cycles set to 5.');
   });
   test('a session change that cannot reload the roles says so beside them and still reports the change', async () => {
     await open();

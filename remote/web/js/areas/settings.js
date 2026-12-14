@@ -34,7 +34,8 @@ function routingOptions(data, current) {
 function renderRouting() {
   // Without a stored answer there is nothing to toggle: never leave a control showing a state the host did not give.
   $('routing-stall').disabled = !routing;
-  if (!routing) { $('routing-roles').replaceChildren(); $('routing-stall').checked = false; return; }
+  $('routing-cycles').disabled = !routing;
+  if (!routing) { $('routing-roles').replaceChildren(); $('routing-stall').checked = false; $('routing-cycles').value = '3'; return; }
   const rows = routing.roles.map(role => {
     const node = el('div', 'card'), select = el('select'), label = el('label', '', role.role);
     select.id = `routing-${role.role}`; label.setAttribute('for', select.id);
@@ -49,6 +50,7 @@ function renderRouting() {
   });
   $('routing-roles').replaceChildren(...rows);
   $('routing-stall').checked = routing.escalate_on_stall;
+  $('routing-cycles').value = String(routing.max_review_cycles ?? 3);
 }
 async function loadRouting(keepStatus) {
   const version = ++routingVersion;
@@ -67,6 +69,10 @@ async function changeRouting(change, done) {
 // An unset role is a setting of this chat (`key=unset`, as `/routing <role> unset` writes it), not a return to config.toml, so what the host then shows is what was chosen.
 const setRole = (role, value) => changeRouting({ set: [`${role.key}=${value || 'unset'}`] }, value ? `${role.role} now goes to ${value}.` : `${role.role} is unset for this chat.`);
 $('routing-stall').onchange = () => changeRouting({ set: [`routing.escalate_on_stall=${$('routing-stall').checked}`] }, `Stall escalation is ${$('routing-stall').checked ? 'on' : 'off'}.`);
+$('routing-cycles').onchange = () => {
+  const n = Number($('routing-cycles').value);
+  changeRouting({ set: [`routing.max_review_cycles=${n}`] }, `Automated review cycles set to ${n}.`);
+};
 export async function openSettings() {
   // The roles on screen belong to the chat that was open before: take them away at once, and make a load still on its way for that chat unwelcome, so nothing of it can be clicked while the models load.
   setDrawer(false); $('settings-status').hidden = true; renderSettings();
