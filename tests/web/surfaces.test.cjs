@@ -7,6 +7,10 @@ async function ready(options) { app = await boot(options); await app.login(); aw
 const route = (path, value, status = 200, method = 'GET') => app.override(c => c.path === path && c.method === method, () => response(value, status));
 const post = path => app.posts(path).at(-1)?.body;
 const text = id => app.get(id).textContent;
+async function command(usage) {
+  await app.click('palette-open'); await app.type('palette-input', usage);
+  [...app.get('palette-list').querySelectorAll('button')].find(b => b.firstChild.textContent.startsWith(usage)).click(); await app.flush();
+}
 
 describe('command palette', () => {
   test('is built from GET /api/commands, not a hard-coded list', async () => {
@@ -196,6 +200,85 @@ describe('inspector', () => {
     expect(app.get('plan-banner').hidden).toBe(false);
     await app.click('execute-plan'); expect(app.get('plan-banner').hidden).toBe(true);
   });
+  test('research that runs commands reads as shell, with its operation and first text detail', async () => {
+    await ready();
+    const call = (name, args) => ({ id: name, type: 'function', function: { name, arguments: args && JSON.stringify(args) } });
+    app.messages.get('one').push(entry(3, 'assistant', '', true, { tool_calls: [
+      call('research', { request: { operation: 'verify', criterion: 7, command: '  cargo test  ' } }),
+      call('research', { request: { operation: 'recall', key: 42 } }),
+      call('research', { request: {} }),
+      call('research', { request: 'flat', query: 'top level' }),
+      call('write_file', { path: 'out.rs' }),
+      call('subagent', { description: 'Explore' }),
+      call('read_file', { path: 'a.rs', start_line: 5 }),
+      call('list_files'),
+      { id: 'n', type: 'function', function: { name: 'search', arguments: 'null' } },
+    ] }));
+    app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 3 }];
+    await app.poll(); await app.click('inspector-toggle');
+    const rows = [...app.get('inspector-activity').querySelectorAll('button')].reverse()
+      .map(b => [b.querySelector('.tool-verb').dataset.kind, b.querySelector('.tool-verb').textContent, b.querySelector('.tool-target').textContent]);
+    expect(rows).toEqual([
+      ['shell', 'research', 'verify · cargo test'], ['read', 'research', 'recall'], ['read', 'research', '?'],
+      ['read', 'research', 'top level'], ['write', 'write', 'out.rs'], ['agent', 'agent', 'Explore'],
+      ['read', 'read', 'a.rs:5'], ['read', 'list', 'list_files'], ['read', 'search', 'search'],
+    ]);
+    expect([...app.get('messages').querySelectorAll('.tool-pill')][0].textContent).toBe('researchverify · cargo test');
+  });
+  test('saved steps show when the run reports none, and a chat still loading shows none of the last chat\'s folder', async () => {
+    await ready({ chats: [chat('one', 'First chat', { folder: 'pkg' }), chat('two', 'Second chat', { folder: 'lib' })] });
+    app.details.get('one').todos = [{ content: 'Saved step', status: 'completed' }, { content: 'Next', status: 'pending' }];
+    await app.open(); await app.click('inspector-toggle');
+    expect(app.get('inspector-steps-card').hidden).toBe(false);
+    expect(text('inspector-steps-count')).toBe('1/2');
+    expect(text('inspector-steps')).toBe('Saved stepNext');
+    expect(text('inspector-meta')).toContain('Folderpkg');
+    const pending = deferred(); app.override(c => c.path === '/api/sessions/two', () => pending.promise);
+    await app.open('two');
+    expect(text('inspector-meta')).toContain('Folderworkspace root');
+    pending.resolve(response(app.details.get('two'))); await app.flush();
+    expect(text('inspector-meta')).toContain('Folderlib');
+  });
+  test('a host without profiles asks for the default catalog and shows the profile as a dash', async () => {
+    app = await boot({ chats: [], overrides: [{ match: c => c.path === '/api/profiles', handle: () => response({ default_profile: null, profiles: [] }) }] });
+    await app.login();
+    expect([...app.calls.findLast(c => c.path === '/api/models').query.keys()]).toEqual([]);
+    expect(app.get('model').value).toBe('qwen3');
+    await app.click('inspector-toggle');
+    expect(text('inspector-meta')).toContain('Profile—');
+  });
+});
+
+describe('a chat started read-only', () => {
+  const open = async () => {
+    app = await boot({ chats: [chat(), chat('two', 'Second chat')], status: { approval_ceiling: 'trust' } });
+    app.details.get('one').approval_locked = true;
+    await app.login(); await app.open('two'); await app.change('approval-mode', 'trust'); await app.open();
+  };
+  test('shows and sends read-only, and the person\'s own choice returns in an unlocked chat', async () => {
+    await open();
+    const select = app.get('approval-mode');
+    expect([select.value, select.disabled]).toEqual(['read-only', true]);
+    expect(select.title).toContain('--approval read-only');
+    expect(text('undo')).toBe('Undo last turn (files are not restored)');
+    route('/api/run', { session: 'one' }, 202, 'POST');
+    await app.type('prompt', 'look only'); await app.submit('composer');
+    expect(post('/api/run').approval).toBe('read-only');
+    expect([select.value, select.disabled]).toEqual(['read-only', true]);
+    await app.open('two');
+    expect([select.value, select.disabled, select.title]).toEqual(['trust', false, '']);
+    expect(text('undo')).toBe('Undo last turn and restore files');
+  });
+  test('a choice the host no longer allows comes back as the most it allows after a locked chat', async () => {
+    await open();
+    app.state.approval_ceiling = 'ask'; await app.poll();
+    const select = app.get('approval-mode');
+    expect(select.querySelector('option[value="trust"]').disabled).toBe(true);
+    await app.open('two');
+    expect(select.value).toBe('ask');
+    expect(select.disabled).toBe(false);
+    expect(select.title).toContain('caps permissions at ask');
+  });
 });
 
 describe('plan mode and attachments', () => {
@@ -274,6 +357,13 @@ describe('plan mode and attachments', () => {
     await app.click('attach-open'); app.get('file-list').querySelectorAll('button')[1].click(); await app.flush();
     await app.open('two'); expect(app.get('attachments').hidden).toBe(true);
   });
+  test('a cut-short listing says so; sizes read in MB, and a file of unknown size offers Attach', async () => {
+    await ready();
+    route('/api/files', { path: '', entries: [{ name: 'big.bin', kind: 'file', size: 3 * 1048576 }, { name: 'pipe', kind: 'file', size: null }], truncated: true });
+    await app.click('attach-open');
+    expect([...app.get('file-list').querySelectorAll('button')].map(b => b.textContent)).toEqual(['big.bin3.0 MB', 'pipeAttach']);
+    expect(text('file-list')).toContain('This list was cut short; not every entry is shown.');
+  });
 });
 
 describe('undo and its confirmation', () => {
@@ -317,6 +407,18 @@ describe('undo and its confirmation', () => {
     route('/api/sessions/one', { error: 'confirm', needs_confirmation: true, files: ['a'] }, 409, 'POST');
     await app.click('rewind'); await app.submit('manage-form');
     expect(text('error')).toContain('confirm');
+  });
+  test.each([['host', { status: { approval_locked: true } }], ['chat', {}]])('a read-only %s undoes the turn without asking to restore files', async (scope, options) => {
+    await ready(options);
+    if (scope === 'chat') { app.details.get('one').approval_locked = true; await app.open(); }
+    expect(text('undo')).toBe('Undo last turn (files are not restored)');
+    await app.click('undo');
+    expect(text('dialog-title')).toBe('Undo the last turn?');
+    expect(text('dialog-description')).toContain(`This ${scope} is read-only, so the files it changed are not restored.`);
+    route('/api/sessions/one', { ...fixture('undo'), restored: [] }, 200, 'POST');
+    await app.submit('manage-form');
+    expect(post('/api/sessions/one')).toEqual({ action: 'undo', expected_tip: 2, turns: 1, restore_files: false });
+    expect(text('toast')).toBe('Undid 1 turn(s); no files restored.');
   });
 });
 
@@ -399,6 +501,54 @@ describe('settings dialog', () => {
     await app.click('settings-open');
     late.resolve(response({ profile: 'stale', models: [] })); await app.flush();
     expect(text('models-meta')).not.toContain('stale');
+  });
+  test('a model chosen while the chat is still loading is sent, and the catalog says the active model is not known yet', async () => {
+    await ready({ chats: [chat(), chat('two', 'Second chat')] });
+    const pending = deferred(); app.override(c => c.path === '/api/sessions/two' && c.method === 'GET', () => pending.promise);
+    await app.open('two');
+    route('/api/sessions/two', {}, 200, 'POST'); await app.change('model', 'qwen3');
+    expect(post('/api/sessions/two')).toEqual({ action: 'set_overrides', model: 'qwen3' });
+    expect(text('toast')).toBe('Model switched to qwen3.');
+    await app.click('settings-open');
+    expect(text('models-meta')).toBe('Profile local · active model …');
+    pending.resolve(response(app.details.get('two'))); await app.flush();
+    expect(text('title')).toBe('Second chat');
+  });
+  test('escalating from the palette with the dialog closed reloads nothing in it, nor a chat left meanwhile', async () => {
+    await ready(); const pending = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => pending.promise);
+    await command('/escalate');
+    expect(post('/api/sessions/one')).toEqual({ action: 'escalate' });
+    await app.click('new');
+    const reads = () => app.calls.filter(c => c.path.startsWith('/api/sessions/one') && c.method === 'GET').length, before = reads();
+    pending.resolve(response(fixture('escalate'))); await app.flush();
+    expect(reads()).toBe(before);
+    expect(text('title')).toBe('New conversation');
+    expect(text('toast')).toContain(`Escalated to ${fixture('escalate').profile}`);
+  });
+  test('a change that finishes after the dialog closed does not reload the roles', async () => {
+    await open(); const pending = deferred();
+    app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => pending.promise);
+    await app.click('overrides-clear'); await app.click('settings-close');
+    const loads = () => app.calls.filter(c => c.path === '/api/sessions/one/routing').length, before = loads();
+    pending.resolve(response(fixture('session'))); await app.flush();
+    expect(loads()).toBe(before);
+    expect(text('settings-status')).toBe('Session overrides cleared.');
+  });
+});
+
+describe('composer model list', () => {
+  test('drops repeats and blanks, and falls back to the profile model, or to nothing, when the catalog is empty or offline', async () => {
+    app = await boot({ chats: [], overrides: [{ match: c => c.path === '/api/profiles', handle: () => response({ default_profile: 'local', profiles: [{ name: 'local', model: 'fixture' }, { name: 'bare', model: '' }] }) }] });
+    route('/api/models', { profile: 'local', models: [{ id: 'a' }, { id: 'a' }, { id: '' }, { id: 'b' }] });
+    await app.login();
+    const options = () => [...app.get('model').options].map(o => o.value);
+    expect(options()).toEqual(['a', 'b']);
+    route('/api/models', { profile: 'local', models: [] }); await app.change('profile', 'local');
+    expect(options()).toEqual(['fixture']);
+    expect(app.get('model').value).toBe('fixture');
+    await app.change('profile', 'bare'); expect(options()).toEqual([]);
+    route('/api/models', { error: 'offline' }, 502); await app.change('profile', 'bare'); expect(options()).toEqual([]);
   });
 });
 
@@ -513,6 +663,18 @@ describe('memory dialog', () => {
     buttons()[1].click(); await app.flush(); buttons()[1].click(); await app.flush();
     expect(text('error')).toContain('Unknown memory');
   });
+  test('pin and forget carry the chat folder; consolidating at the workspace root sends no folder', async () => {
+    await ready({ chats: [chat('one', 'First chat', { folder: 'pkg' }), chat('two', 'Root chat')] });
+    route('/api/memories', richMemories()); route('/api/memories', {}, 200, 'POST');
+    await app.click('memory-open');
+    app.get('memory-list').querySelector('button').click(); await app.flush();
+    expect(post('/api/memories')).toEqual({ action: 'unpin', key: 'test-runner', workspace: 'pkg' });
+    await app.click('memory-close'); await app.open('two');
+    route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST');
+    await app.click('memory-open'); await app.click('memory-consolidate');
+    expect(post('/api/memories')).toEqual({ action: 'consolidate' });
+    expect(text('memory-status')).toContain('Consolidated 1 notes');
+  });
 });
 
 describe('schedules dialog', () => {
@@ -587,6 +749,15 @@ describe('schedule statuses', () => {
     const tags = [...app.get('schedules-list').querySelectorAll('.tag')].filter(t => t.textContent.startsWith('last')).map(t => [t.textContent, t.getAttribute('data-tone')]);
     expect(tags).toEqual([['last succeeded', 'green'], ['last failed', 'rose']]);
   });
+  test('a completed schedule offers only delete, with no tone and no next run', async () => {
+    await ready(); const [first] = fixture('schedules').schedules;
+    route('/api/schedules', { schedules: [{ ...first, state: 'completed', next_due: null }] });
+    await app.click('schedules-open');
+    const card = app.get('schedules-list').querySelector('.card');
+    expect([...card.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Delete']);
+    expect([card.querySelector('.tag').textContent, card.querySelector('.tag').getAttribute('data-tone')]).toEqual(['completed', null]);
+    expect(card.textContent).not.toContain('next ');
+  });
 });
 
 describe('doctor dialog', () => {
@@ -643,6 +814,11 @@ describe('markdown', () => {
     const prose = await render('[x](https://a.b/c) and [y](javascript:alert(1))');
     expect(prose.querySelectorAll('a')).toHaveLength(1);
   });
+  test('a line that ends in formatting ends with that element', async () => {
+    const prose = await render('ends in **bold**');
+    expect(prose.textContent).toBe('ends in bold');
+    expect(prose.querySelector('p').lastChild.nodeName).toBe('STRONG');
+  });
   test('tool results, reasoning, system and rewound messages render folded', async () => {
     await ready();
     app.messages.get('one').push(entry(3, 'assistant', '', true, { reasoning: 'hmm' }), entry(4, 'tool', 'Blocked: no'), entry(5, 'tool', 'ok'), entry(6, 'system', 'rules'), entry(7, 'user', 'old', false), entry(8, 'tool', ''));
@@ -684,6 +860,15 @@ describe('polling', () => {
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
       document.dispatchEvent(new Event('visibilitychange')); await app.flush();
       expect(statusCalls()).toBe(before + 2);
+    } finally { delete document.hidden; }
+  });
+  test('a page that becomes hidden does not refresh on the change', async () => {
+    await ready();
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    try {
+      const before = statusCalls();
+      document.dispatchEvent(new Event('visibilitychange')); await app.flush();
+      expect(statusCalls()).toBe(before);
     } finally { delete document.hidden; }
   });
   test('metadata is refetched when the run changes, not for every notice', async () => {
@@ -843,6 +1028,27 @@ describe('role routing in the settings dialog', () => {
     await app.login(); await app.open();
     await app.click('settings-open');
     expect(text('routing-roles')).toContain("Refused: routes to unknown profile 'clod'");
+  });
+  test('a stored target the host no longer lists is still shown, and missing cycles read as the default', async () => {
+    const roles = fixture('routing').roles.map(r => r.role === 'planner' ? { ...r, target: 'retired/old-model' } : r);
+    app = await boot({ routing: { ...fixture('routing'), roles, escalate_on_stall: false, max_review_cycles: null } });
+    await app.login(); await app.open(); await app.click('settings-open');
+    expect(app.get('routing-planner').value).toBe('retired/old-model');
+    expect([...app.get('routing-planner').options].at(-1).textContent).toBe('retired/old-model');
+    expect(app.get('routing-cycles').value).toBe('3');
+    route('/api/sessions/one', {}, 200, 'POST');
+    app.get('routing-stall').checked = true; await app.change('routing-stall', 'x');
+    expect(post('/api/sessions/one')).toEqual({ action: 'set_overrides', set: ['routing.escalate_on_stall=true'] });
+    expect(text('routing-status')).toBe('Stall escalation is on.');
+  });
+  test('a late role list from an earlier opening is ignored', async () => {
+    await open(); await app.click('settings-close');
+    const late = deferred(); app.override(c => c.path === '/api/sessions/one/routing', () => late.promise);
+    await app.click('settings-open');
+    app.override(c => c.path === '/api/sessions/one/routing', () => response(fixture('routing')));
+    await app.click('settings-open');
+    late.resolve(response({ ...fixture('routing'), roles: [] })); await app.flush();
+    expect(app.get('routing-roles').querySelectorAll('select')).toHaveLength(4);
   });
 });
 

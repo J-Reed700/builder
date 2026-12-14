@@ -16,8 +16,11 @@ export function showDialog(action, title, description, confirm) {
 }
 $('rename').onclick = () => showDialog('rename', 'Name this chat', 'Choose a name that makes this conversation easy to find.', 'Save name');
 $('rewind').onclick = () => showDialog('rewind', 'Rewind the last turn?', 'The latest user turn and its replies will be archived. Its prompt returns to the composer, replacing any unsent draft in this chat. Files and commands already executed are not undone.', 'Rewind turn');
-$('undo').onclick = () => app.readOnlyHost
-  ? showDialog('undo', 'Undo the last turn?', 'The latest user turn is archived. This host is read-only, so the files it changed are not restored.', 'Undo turn')
+// Files are restored only where runs may write: not on a read-only host, nor
+// in a chat started read-only.
+const restoresFiles = () => !app.readOnlyHost && !app.info?.approval_locked;
+$('undo').onclick = () => !restoresFiles()
+  ? showDialog('undo', 'Undo the last turn?', `The latest user turn is archived. This ${app.readOnlyHost ? 'host' : 'chat'} is read-only, so the files it changed are not restored.`, 'Undo turn')
   : showDialog('undo', 'Undo the last turn and restore files?', 'The latest user turn is archived and the files it changed are restored from checkpoints. The host may ask you to confirm the list first.', 'Undo turn');
 $('cancel-turn').onclick = () => showDialog('cancel', 'Cancel the saved turn?', 'Close this unfinished turn without replaying tools. Completed effects remain; uncertain tool execution still requires inspection on the host.', 'Cancel turn');
 $('compact').onclick = () => showDialog('compact', 'Compact context?', 'Builder will summarize older context for this chat. The complete original transcript stays saved and exportable.', 'Compact');
@@ -51,7 +54,7 @@ async function changeChat(id, change) {
 $('manage-form').onsubmit = async e => {
   e.preventDefault(); const { action, id, tip, confirmed } = dialog; $('manage-dialog').close();
   const extra = action === 'rename' ? { title: $('chat-name').value }
-    : action === 'undo' ? { expected_tip: tip, turns: 1, restore_files: !app.readOnlyHost, ...(confirmed ? { confirm: true } : {}) }
+    : action === 'undo' ? { expected_tip: tip, turns: 1, restore_files: restoresFiles(), ...(confirmed ? { confirm: true } : {}) }
     : { expected_tip: tip };
   try { if (action === 'compact') { if (app.selected === id) await run({ action: 'compact' }); } else await changeChat(id, { action, ...extra }); }
   catch (failure) {

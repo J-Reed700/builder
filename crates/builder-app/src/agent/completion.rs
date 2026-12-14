@@ -140,12 +140,14 @@ pub fn assess_in_detail(
                 continue;
             };
             if *outcome == ToolOutcome::Failed
-                && results
-                    .get(call.id.as_str())
-                    .is_some_and(|text| text.starts_with(crate::agent::PLAN_MODE_REFUSAL_PREFIX))
+                && results.get(call.id.as_str()).is_some_and(|text| {
+                    text.starts_with(crate::agent::PLAN_MODE_REFUSAL_PREFIX)
+                        || crate::agent::handed_off(text)
+                })
             {
-                // Mechanical refusal while /plan mode is active is a guard
-                // redirection, not a failed execution.
+                // Mechanical refusal while /plan mode is active, or a change
+                // handed to the implementer, is a redirection, not a failed
+                // execution.
                 continue;
             }
             let mut outcome = *outcome;

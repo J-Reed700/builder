@@ -1247,10 +1247,15 @@ async fn managed_gate_model_switch_defers_while_subagent_runs_and_pins_subsequen
         },
         reason: TransitionReason::ImplementationEntered,
     };
+    // A switch the round can do without is put off at once.
+    let deferrable = RouteTransition {
+        reason: TransitionReason::PlanModeExited,
+        ..transition.clone()
+    };
     let mut notices = Vec::new();
     let applied = tokio::time::timeout(
         Duration::from_millis(500),
-        agent.apply_transition_gated(&transition, Some(&manager), &mut |ev| {
+        agent.apply_transition_gated(&deferrable, Some(&manager), &mut |ev| {
             if let AgentEvent::SubagentNotice(msg) = ev {
                 notices.push(msg);
             }
@@ -1263,6 +1268,30 @@ async fn managed_gate_model_switch_defers_while_subagent_runs_and_pins_subsequen
     assert!(
         notices.iter().any(|n| n.contains("Deferring model switch")),
         "expected deferral notice, got: {notices:?}"
+    );
+
+    // The move to the implementer cannot be put off (the planner would be
+    // refused every edit): it waits for the subagent, and cancelling the run
+    // ends the wait without a switch.
+    let mut notices = Vec::new();
+    let waited = tokio::time::timeout(
+        Duration::from_millis(300),
+        agent.apply_transition_gated(&transition, Some(&manager), &mut |ev| {
+            if let AgentEvent::SubagentNotice(msg) = ev {
+                notices.push(msg);
+            }
+        }),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "the implementation move waits for the subagent"
+    );
+    assert_eq!(
+        notices,
+        [
+            "Waiting for 1 subagent on this endpoint to finish before switching to implementer-model (a todo list or a change started implementation)."
+        ]
     );
     assert!(
         agent.provider.switches.lock().unwrap().is_empty(),

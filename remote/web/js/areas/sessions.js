@@ -36,8 +36,10 @@ export async function metadata() {
   if (id !== app.selected || version !== app.epoch) return;
   const first = app.info?.id !== id;
   app.info = result; $('title').textContent = app.info.title; controls();
-  // Said when the chat opens, not on every refresh of its state.
-  if (first) for (const warning of result.override_warnings || []) notice(warning);
+  // Said when the chat opens, not on every refresh of its state; together,
+  // since each notice replaces the one before.
+  const warnings = result.override_warnings || [];
+  if (first && warnings.length) notice(warnings.join(' · '));
 }
 export async function openSession(id, title) {
   if (!saveDraft()) return;

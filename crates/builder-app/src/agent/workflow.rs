@@ -81,6 +81,17 @@ impl AutomatedPlanWorkflow {
     }
 
     /// What a session keeps of the workflow, or `None` once it has finished.
+    /// The workflow as it goes on without a reviewer: implementing, in the
+    /// cycle it was in, with no review stage to hand off to.
+    pub fn without_reviewer(record: WorkflowRecord) -> WorkflowRecord {
+        let cycle = record.stage.cycle();
+        WorkflowRecord {
+            stage: WorkflowStage::Implementing { cycle },
+            has_reviewer: false,
+            ..record
+        }
+    }
+
     pub fn record(&self) -> Option<WorkflowRecord> {
         (!self.finished).then_some(WorkflowRecord {
             stage: self.stage,

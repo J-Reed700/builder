@@ -439,6 +439,19 @@ impl<P: Provider> Agent<P> {
         let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
         let guards = tool_guard_state(&history, &outcomes);
         let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
+        // Whether an earlier call of this batch, admitted in an earlier group,
+        // was handed to the implementer: its result is among the batch's
+        // results so far, which follow the response that asked for them.
+        let mut handing_off = history
+            .iter()
+            .rev()
+            .take_while(|message| message.role == Role::Tool)
+            .any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|result| result.starts_with(super::IMPLEMENTATION_HANDOFF_REFUSAL))
+            });
         let mut admitted: Vec<Admitted<'a>> = Vec::new();
         for call in calls {
             let action = Action::from_call(call);
@@ -515,6 +528,20 @@ impl<P: Provider> Agent<P> {
                 Ok(action) => self.admission(action, blocks),
                 Err(_) => (None, None),
             };
+            // A write or a command after a change handed to the implementer
+            // may count on that change: it is the implementer's too.
+            let refusal = match (refusal, &action) {
+                (Some(refusal), _) => {
+                    handing_off |= refusal == super::IMPLEMENTATION_HANDOFF_REFUSAL;
+                    Some(refusal)
+                }
+                (None, Ok(action))
+                    if handing_off && matches!(action.risk(), Risk::Write | Risk::Execute) =>
+                {
+                    Some(super::IMPLEMENTATION_HANDOFF_FOLLOWUP.to_owned())
+                }
+                (None, _) => None,
+            };
             admitted.push(Admitted {
                 call,
                 action,
@@ -578,7 +605,10 @@ impl<P: Provider> Agent<P> {
                 ))
         {
             Some(refusal.to_owned())
-        } else if blocks.handoff && changes_files(action) {
+        } else if blocks.handoff && self.approval != ApprovalMode::ReadOnly && changes_files(action)
+        {
+            // Read-only refuses the change wherever it runs, so it is refused
+            // as that below, without a move to the implementer for nothing.
             Some(super::IMPLEMENTATION_HANDOFF_REFUSAL.to_owned())
         } else {
             None

@@ -112,6 +112,13 @@ impl SavedState {
         })
     }
 
+    /// The conversation was cleared, and its saved routing and seen files with
+    /// it: the next save writes them, whatever they are.
+    pub fn cleared(&mut self) {
+        self.routing = None;
+        self.observed = None;
+    }
+
     /// Save what changed since the last save. `approval` is `None` where the
     /// session's mode is not its own to keep (a remote run's is the
     /// request's).

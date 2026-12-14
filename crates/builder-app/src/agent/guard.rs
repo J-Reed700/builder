@@ -15,20 +15,19 @@ pub(super) fn failed_tool_streak(
         match message.role {
             Role::User => failures = 0,
             Role::Tool => {
-                if message
+                match message
                     .tool_call_id
                     .as_ref()
                     .and_then(|id| outcomes.get(id))
-                    == Some(&ToolOutcome::Failed)
                 {
-                    failures += 1;
-                } else if message
-                    .tool_call_id
-                    .as_ref()
-                    .and_then(|id| outcomes.get(id))
-                    == Some(&ToolOutcome::Changed)
-                {
-                    failures = 0;
+                    // A call handed to the implementer did not fail.
+                    Some(ToolOutcome::Failed)
+                        if !message.content.as_deref().is_some_and(super::handed_off) =>
+                    {
+                        failures += 1;
+                    }
+                    Some(ToolOutcome::Changed) => failures = 0,
+                    _ => {}
                 }
             }
             _ => {}

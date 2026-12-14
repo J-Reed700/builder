@@ -5,6 +5,7 @@
 
 use super::propose::phase_target;
 use super::{MacroPhase, MacroPhaseRouter, Standing};
+use crate::agent::AutomatedPlanWorkflow;
 use builder_config::{Api, Profile, ROUTING_ROLES, RoleRouting, RoleTarget};
 use std::collections::BTreeMap;
 
@@ -68,6 +69,20 @@ impl MacroPhaseRouter {
             if phase != MacroPhase::Review {
                 self.standing.escalated = false;
             }
+        }
+        // An automated workflow whose reviewer is gone goes on implementing;
+        // the next round moves a session in its review back to the implementer
+        // ([`Self::propose_round`]).
+        if routing.reviewer.is_none()
+            && let Some(record) = self
+                .workflow
+                .as_ref()
+                .and_then(AutomatedPlanWorkflow::record)
+                .filter(|record| record.has_reviewer)
+        {
+            self.workflow = Some(AutomatedPlanWorkflow::resume(
+                AutomatedPlanWorkflow::without_reviewer(record),
+            ));
         }
     }
 

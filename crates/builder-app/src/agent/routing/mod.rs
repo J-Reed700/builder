@@ -52,7 +52,7 @@ mod table;
 
 pub use table::{RoleResolved, RoleRow, RoleTable};
 
-use super::workflow::{AutomatedPlanWorkflow, WorkflowStage};
+use super::workflow::AutomatedPlanWorkflow;
 use anyhow::{Result, ensure};
 use builder_config::{Admission, Api, Profile, ProfileOverrides, RoleRouting};
 use builder_core::domain::research::Phase;
@@ -89,6 +89,17 @@ impl TransitionReason {
             Self::Failover => "provider kept failing (failover)",
             Self::Resumed => "resumed where the session left off",
         }
+    }
+
+    /// Whether the round cannot go on without the switch: a planner asked to
+    /// edit is refused until implementation starts, and an automated
+    /// workflow's stage is the other model's. Such a switch waits for the
+    /// subagents holding the endpoint rather than being put off.
+    pub fn must_happen(self) -> bool {
+        matches!(
+            self,
+            Self::ImplementationEntered | Self::AutoReviewStarted | Self::ReviewReworkRequested
+        )
     }
 }
 
@@ -337,6 +348,7 @@ impl MacroPhaseRouter {
             ..
         } = self.standing;
         RoutingRecord {
+            home: Some(self.home_profile_name.clone()),
             phase,
             plan_mode,
             escalated,
@@ -356,10 +368,23 @@ impl MacroPhaseRouter {
     /// ([`Self::starting_on_chosen_model`]) still stands. Call it on a router
     /// that has not routed yet.
     ///
+    /// A session a routed move left on another profile (the reviewer's, say)
+    /// is routed by the roles of the profile it came from, `saved.home`, as it
+    /// was before the process ended: that profile is the router's home again,
+    /// and the profile the session is on stays the active one. A home config
+    /// no longer has leaves the router on the session's profile.
+    ///
     /// A phase whose role the profile no longer names resumes as
     /// implementation, and a workflow without a reviewer to review with goes
     /// on implementing: the record is from when the profile said otherwise.
     pub fn restore(&mut self, saved: &RoutingRecord) {
+        if let Some(home) = &saved.home
+            && *home != self.home_profile_name
+            && let Some(profile) = self.available_profiles.get(home)
+        {
+            self.home_profile = profile.clone();
+            self.home_profile_name.clone_from(home);
+        }
         let routing = &self.home_profile.routing;
         let has_reviewer = routing.reviewer.is_some();
         let phase = match saved.phase {
@@ -380,14 +405,12 @@ impl MacroPhaseRouter {
             refusal_told: false,
         };
         self.stall_handoff = saved.stall_handoff;
-        self.workflow = saved.workflow.map(|mut workflow| {
-            workflow.has_reviewer &= has_reviewer;
-            if let (false, WorkflowStage::Reviewing { cycle }) =
-                (workflow.has_reviewer, workflow.stage)
-            {
-                workflow.stage = WorkflowStage::Implementing { cycle };
-            }
-            AutomatedPlanWorkflow::resume(workflow)
+        self.workflow = saved.workflow.map(|workflow| {
+            AutomatedPlanWorkflow::resume(if has_reviewer {
+                workflow
+            } else {
+                AutomatedPlanWorkflow::without_reviewer(workflow)
+            })
         });
         self.resumed = true;
     }

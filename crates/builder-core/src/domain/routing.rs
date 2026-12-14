@@ -80,8 +80,14 @@ pub struct WorkflowRecord {
 /// What a session's router decided that outlives the process: the phase and
 /// the user's modes. Which model or profile each phase runs is not kept: it is
 /// resolved again from the session's routing when the phase is next entered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingRecord {
+    /// The profile whose roles route the session. A routed move to another
+    /// endpoint (to the reviewer, say) makes that profile the session's, but
+    /// the roles stay the profile's it came from, so a resumed session routes
+    /// with them again. `None` in a record saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
     pub phase: MacroPhase,
     /// `/plan` is on: writes and shell execution are refused.
     pub plan_mode: bool,

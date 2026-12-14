@@ -68,7 +68,10 @@ impl MacroPhaseRouter {
         let next = Standing {
             phase,
             plan_mode: false,
-            escalated: phase == MacroPhase::Review,
+            // The workflow's review is its own stage, not an escalation: a
+            // stall in it may still latch one, and [`Self::workflow_phase`]
+            // tells the two apart.
+            escalated: false,
             // An automated phase handoff is not a user-requested review.
             reviewing: false,
             entered: true,
@@ -176,6 +179,12 @@ impl MacroPhaseRouter {
         if !self.is_configured() {
             return Ok(self.proposal(standing, None, TransitionReason::PlanningStarted));
         }
+        // An automated workflow's stage says which phase the session is in. A
+        // handoff whose switch was put off, failed or was cut short left the
+        // phase behind the stage; it is made again here.
+        if let Some((phase, reason)) = self.workflow_phase() {
+            return self.propose_workflow_phase(phase, reason);
+        }
 
         // Optional automatic cloud escalation on repeated stall recovery.
         let stalled = signal.stall_recoveries >= 2 || signal.failure_recoveries >= 2;
@@ -257,6 +266,29 @@ impl MacroPhaseRouter {
         };
         let target = self.resolve_role(phase)?;
         Ok(self.proposal(next, target, reason).with_notice(notice))
+    }
+
+    /// The phase an automated workflow's stage calls for, with the reason to
+    /// move there, when the session is not in it. A stall escalation to the
+    /// reviewer while implementing is the one phase a workflow leaves as it
+    /// is: it ends when the implementer's stage hands off.
+    fn workflow_phase(&self) -> Option<(MacroPhase, TransitionReason)> {
+        let stage = self.workflow.as_ref()?.stage();
+        let phase = stage.macro_phase();
+        let standing = self.standing;
+        if phase == standing.phase {
+            return None;
+        }
+        match (standing.phase, phase) {
+            (MacroPhase::Review, MacroPhase::Implement) if standing.escalated => None,
+            (MacroPhase::Review, MacroPhase::Implement) => {
+                Some((phase, TransitionReason::ReviewReworkRequested))
+            }
+            (MacroPhase::Plan, MacroPhase::Implement) => {
+                Some((phase, TransitionReason::ImplementationEntered))
+            }
+            (_, _) => Some((phase, TransitionReason::AutoReviewStarted)),
+        }
     }
 
     /// Whether a file change now would start implementation on another

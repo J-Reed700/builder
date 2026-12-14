@@ -27,6 +27,7 @@ use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::session::{
     ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
 };
+use builder_core::domain::subagent::SubagentRepository;
 use builder_provider::{Activity, Endpoint, Event};
 use builder_store::{SessionGuard, Store};
 use builder_tools::{Action, Workspace};
@@ -102,10 +103,16 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     .into_response()
 }
 
+/// The most a run's message may hold, in bytes.
+pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Start the run that delivers the reports of the subagent sessions in
+/// `reports`, as `prompt`, to chat `session_id`.
 pub(super) async fn trigger_background_followup(
     shared: Arc<Shared>,
     session_id: String,
     prompt: String,
+    reports: Vec<String>,
 ) -> Response {
     start(
         State(shared),
@@ -121,7 +128,7 @@ pub(super) async fn trigger_background_followup(
             overrides: None,
             plan_mode: false,
             auto_execute: false,
-            background_report: true,
+            reports,
         }),
     )
     .await
@@ -222,11 +229,13 @@ struct RunRequest {
     /// to `/plan execute --auto`). Cannot be combined with `plan_mode`.
     #[serde(default)]
     auto_execute: bool,
-    /// The host delivering background subagent reports, not a message the
-    /// person sent: it leaves a paused automated workflow standing. Never
-    /// read from a request body.
+    /// The subagent sessions whose reports this run delivers, when the host
+    /// started it for them rather than the person: it does not run on a
+    /// paused turn, marks them delivered with its message, and leaves plan
+    /// mode and an automated workflow as they stand. Never read from a
+    /// request body.
     #[serde(skip)]
-    background_report: bool,
+    reports: Vec<String>,
 }
 
 impl RunRequest {
@@ -250,7 +259,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         );
     }
     if let RunAction::Message { prompt } = &request.operation
-        && (prompt.trim().is_empty() || prompt.len() > 64 * 1024)
+        && (prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES)
     {
         return problem(StatusCode::BAD_REQUEST, "Prompt must contain 1–65536 bytes");
     }
@@ -389,6 +398,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             // Subagents a stopped host left running are interrupted, and the
             // reports the chat never received are queued for it again.
             worker_shared.subagents.recover(&mut store, &session.id)?;
+            if !request.reports.is_empty()
+                && builder_app::agent::pending(&store.messages(&session.id)?)
+            {
+                return Err(ApiError::conflict(
+                    "This chat is paused on a turn; its subagent reports wait for it",
+                ));
+            }
             let (mut overrides, _warnings) =
                 builder_app::bootstrap::startup::saved_overrides(&store, &session.id, &stack)?;
             if changes {
@@ -404,6 +420,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                     &name,
                     stack.base(),
                     &overrides,
+                )?;
+            }
+            // Its routing was the other profile's.
+            if session.profile != name {
+                builder_core::domain::routing::RoutingRepository::forget_routing(
+                    &mut store,
+                    &session.id,
                 )?;
             }
             (session.id, guard, overrides)
@@ -781,35 +804,75 @@ async fn drive_run(
             return Err(error);
         }
     };
-    // Plan mode is the router's, for the runs that ask for it: the same
-    // proposal `/plan on` (or `/plan off`) makes, applied before the message
-    // is sent.
-    match builder_app::session::plan_mode_for_run(&mut router, &mut agent, request.plan_mode).await
-    {
-        Ok(crossed) => {
-            if crossed {
-                policy.lock().unwrap().clear_session_grants();
+    // Plan mode is the router's, set by the person's runs: the same proposal
+    // `/plan on` (or `/plan off`) makes, applied before the message is sent.
+    // A compaction and a delivery of subagent reports leave it as it stands.
+    let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
+    if by_person {
+        match builder_app::session::plan_mode_for_run(&mut router, &mut agent, request.plan_mode)
+            .await
+        {
+            Ok(crossed) => {
+                if crossed {
+                    policy.lock().unwrap().clear_session_grants();
+                }
+            }
+            Err(error) => {
+                let _ = started.send(Err(format!("{error:#}")));
+                return Err(error);
             }
         }
-        Err(error) => {
-            let _ = started.send(Err(format!("{error:#}")));
-            return Err(error);
-        }
+    }
+    // The workflow is the router's and saved with the chat's routing:
+    // `auto_execute` starts one, a retry goes on with a paused one, and a new
+    // message from the person ends it. Subagent reports are not one.
+    if request.auto_execute {
+        let workflow = AutomatedPlanWorkflow::new(
+            router.routing().max_review_cycles,
+            router.routing().reviewer.is_some(),
+        );
+        router.start_workflow(workflow);
+    } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
+        router.end_workflow();
     }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
-    if let RunAction::Message { prompt } = &request.operation
-        && let Err(error) = attachments.attach_images().and_then(|images| {
+    if let RunAction::Message { prompt } = &request.operation {
+        let submitted = attachments.attach_images().and_then(|images| {
             agent.submit_with_images_and_context(
                 &mut store,
                 prompt,
                 images,
                 attachments.context().as_deref(),
             )
-        })
-    {
-        let _ = started.send(Err(format!("{error:#}")));
-        return Err(error);
+        });
+        // Saved, though the turn waits for an inspection: the message is in
+        // the journal, so the caller is told it was accepted, and the run
+        // ends with the reason.
+        let in_journal = match &submitted {
+            Ok(()) => true,
+            Err(error) => error.is::<builder_app::agent::SavedAwaitingInspection>(),
+        };
+        if !in_journal {
+            let error = submitted.unwrap_err();
+            let _ = started.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+        // Delivered with the message that carries them, under the chat's
+        // lock, so no other delivery or recovery takes them again.
+        if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
+            push_notice(
+                &mut run.snapshot.lock().unwrap(),
+                format!(
+                    "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
+                ),
+            );
+        }
+        if let Err(error) = submitted {
+            let _ = started.send(Ok(()));
+            saved.save(&mut store, &session, &router, &agent.workspace, None)?;
+            return Err(error);
+        }
     }
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
@@ -839,30 +902,13 @@ async fn drive_run(
         result = tokio::time::timeout(Duration::from_secs(3600), async {
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
             else {
-                // The workflow is the router's and saved with the chat's
-                // routing: `auto_execute` starts one, a retry goes on with a
-                // paused one, and a new message from the person ends it. A
-                // background report is not a new instruction.
-                if request.auto_execute {
-                    let workflow = AutomatedPlanWorkflow::new(
-                        router.routing().max_review_cycles,
-                        router.routing().reviewer.is_some(),
-                    );
-                    router.start_workflow(workflow);
-                } else if matches!(request.operation, RunAction::Message { .. })
-                    && !request.background_report
-                {
-                    router.end_workflow();
-                }
-                let router = (request.plan_mode || router.workflow().is_some() || router.is_active())
-                    .then_some(&mut router);
                 agent
                     .run_with_options(
                         &mut store,
                         &mut emit,
                         &mut approve,
                         RunOptions {
-                            router,
+                            router: Some(&mut router),
                             subagents: Some(Arc::clone(&shared.subagents)),
                         },
                     )

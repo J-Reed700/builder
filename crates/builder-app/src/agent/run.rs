@@ -1224,10 +1224,9 @@ fn handle_model_response<P: Provider>(
     } = response;
     if round_plan.force_conclusion
         && (!message.tool_calls.is_empty()
-            || message
-                .content
-                .as_deref()
-                .is_some_and(looks_like_tool_control_markup))
+            || message.content.as_deref().is_some_and(|content| {
+                looks_like_tool_control_markup(content) || contains_tool_call_markup(content)
+            }))
     {
         store.finish_attempt(
             attempt,
@@ -1502,19 +1501,84 @@ fn looks_like_tool_control_markup(content: &str) -> bool {
 const MARKUP_RETRIES: usize = 2;
 
 /// Whether `content` holds a tool call written out as text, in either form
-/// chat templates use: Qwen's `<function=name><parameter=...>` (inside
-/// `<tool_call>` or bare) or Hermes' `<tool_call>{"name": ...}`. Prose that
-/// only mentions the tags has neither structure.
+/// chat templates use: Qwen's `<function=name>` followed by a
+/// `<parameter=...>` or `</function>` (inside `<tool_call>` or bare), or
+/// Hermes' `<tool_call>` followed by a JSON object naming the tool. Prose
+/// that only mentions the tags has neither structure, and markup inside code
+/// (a fenced block or a backtick span) is shown, not called.
 fn contains_tool_call_markup(content: &str) -> bool {
-    let xml = content.find("<function=").is_some_and(|start| {
-        let rest = &content[start..];
-        rest.contains("<parameter=") || rest.contains("</function>")
+    let text = outside_code(content);
+    let xml = text.match_indices("<function=").any(|(start, tag)| {
+        let rest = &text[start + tag.len()..];
+        rest.find('>').is_some_and(|end| {
+            let body = rest[end + 1..].trim_start();
+            is_tool_name(&rest[..end])
+                && (body.starts_with("<parameter=") || body.starts_with("</function>"))
+        })
     });
-    let json = content.match_indices("<tool_call>").any(|(start, tag)| {
-        let body = content[start + tag.len()..].trim_start();
-        body.starts_with('{') && body.contains("\"name\"")
+    let json = text.match_indices("<tool_call>").any(|(start, tag)| {
+        let body = text[start + tag.len()..].trim_start();
+        let first = serde_json::Deserializer::from_str(body)
+            .into_iter::<serde_json::Value>()
+            .next();
+        matches!(
+            first,
+            Some(Ok(serde_json::Value::Object(call)))
+                if call.get("name").and_then(serde_json::Value::as_str).is_some_and(is_tool_name)
+        )
     });
     xml || json
+}
+
+/// Whether `name` could name a tool: a letter or `_`, then letters, digits,
+/// `_`, `-` or `.`.
+fn is_tool_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// `content` with its code blanked out: fenced blocks (``` or ~~~) and
+/// backtick spans within a line.
+fn outside_code(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut fence: Option<&str> = None;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(&trimmed[..3]);
+            out.push('\n');
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find('`') {
+            out.push_str(&rest[..open]);
+            let span = &rest[open..];
+            let ticks = span.len() - span.trim_start_matches('`').len();
+            let body = &span[ticks..];
+            match body.find(&span[..ticks]) {
+                Some(close) => {
+                    out.push(' ');
+                    rest = &body[close + ticks..];
+                }
+                None => {
+                    out.push_str(span);
+                    rest = "";
+                }
+            }
+        }
+        out.push_str(rest);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1539,5 +1603,45 @@ mod markup_tests {
         ));
         assert!(!contains_tool_call_markup("Use the <function=...> form."));
         assert!(!contains_tool_call_markup("All done: the tests pass."));
+        // Prose about the format, with the tags but not a call's structure.
+        assert!(!contains_tool_call_markup(
+            "A call starts <function=name> and ends </function>, with <parameter=key> in between."
+        ));
+        assert!(!contains_tool_call_markup(
+            "Hermes puts <tool_call>{a JSON object with \"name\"}</tool_call> around it."
+        ));
+    }
+
+    #[test]
+    fn markup_shown_as_code_is_an_answer() {
+        let fenced = "The parser expects:\n```xml\n<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>\n```\nThat is all.";
+        assert!(!contains_tool_call_markup(fenced));
+        let tilde = "~~~\n<tool_call>{\"name\": \"read_file\"}</tool_call>\n~~~";
+        assert!(!contains_tool_call_markup(tilde));
+        assert!(!contains_tool_call_markup(
+            "Write `<function=shell><parameter=command>ls</parameter></function>` to call it."
+        ));
+        assert!(!contains_tool_call_markup(
+            "Or ``<tool_call>{\"name\": \"shell\"}</tool_call>`` in Hermes."
+        ));
+        // Outside the code, a call is still one.
+        assert!(contains_tool_call_markup(
+            "```\nexample\n```\n<function=shell>\n<parameter=command>ls</parameter>\n</function>"
+        ));
+    }
+
+    #[test]
+    fn a_conclusion_with_a_call_in_either_form_is_tool_control() {
+        use super::looks_like_tool_control_markup;
+        let concluded = |content: &str| {
+            looks_like_tool_control_markup(content) || contains_tool_call_markup(content)
+        };
+        assert!(concluded(
+            "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {}}\n</tool_call>"
+        ));
+        assert!(concluded(
+            "Let me check one more file.\n<function=read_file>\n<parameter=path>a</parameter>\n</function>"
+        ));
+        assert!(!concluded("Done: items 1 and 2 are complete; 3 remains."));
     }
 }
