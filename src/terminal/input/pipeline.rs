@@ -215,6 +215,12 @@ const FIELDS: &[Field] = &[
         "Research budgets",
     ),
     (
+        "review_rounds",
+        "Review rounds",
+        "1–8 reviews per research workflow that may return needs_work; then the last objection stands: the work finishes unverified and the task counts as failed.",
+        "Research budgets",
+    ),
+    (
         "completion_retries",
         "Completion retries",
         "0–8 corrective attempts per run.",
@@ -228,8 +234,8 @@ const FIELDS: &[Field] = &[
     ),
     (
         "analysis_timeout_secs",
-        "Analysis timeout (seconds)",
-        "1–120 seconds per analysis or review call.",
+        "Analysis silence limit (seconds)",
+        "1–120 seconds an analysis or review call may go without hearing from the model.",
         "Research budgets",
     ),
     (

@@ -218,10 +218,17 @@ impl Workspace {
         context_lines: usize,
     ) -> Result<String> {
         ensure!(!query.is_empty(), "Search query cannot be empty");
-        ensure!(
-            context_lines <= MAX_SEARCH_CONTEXT_LINES,
-            "context_lines must be at most {MAX_SEARCH_CONTEXT_LINES}"
-        );
+        // Too much context is a request for the most there is, not an error
+        // worth a retry: it is served at the cap, and the result says so.
+        let capped = context_lines > MAX_SEARCH_CONTEXT_LINES;
+        let context_lines = context_lines.min(MAX_SEARCH_CONTEXT_LINES);
+        let noted = |output: String| {
+            if capped {
+                format!("{output}\n[context_lines capped at {MAX_SEARCH_CONTEXT_LINES}]")
+            } else {
+                output
+            }
+        };
 
         let matcher = if is_regex {
             Some(
@@ -343,7 +350,7 @@ impl Workspace {
                 MAX_SEARCH_OUTPUT,
             )
         {
-            return Ok(spilled.excerpt);
+            return Ok(noted(spilled.excerpt));
         }
 
         if match_count > MAX_SEARCH_MATCHES {
@@ -351,7 +358,7 @@ impl Workspace {
                 "[limited to {MAX_SEARCH_MATCHES} matches ({match_count} found); narrow the query or glob]"
             ));
         }
-        Ok(truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT))
+        Ok(noted(truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT)))
     }
 
     /// Side-effect-free inspection, judged against the `[permissions]` rules

@@ -43,8 +43,16 @@ pub struct PipelineSettings {
     pub parallel_tools: usize,
     pub subagent_parallel: usize,
     pub candidate_attempts: usize,
+    /// Reviews per research workflow that may return needs_work. Once they
+    /// are spent, the reviewer's last objection stands instead of being
+    /// reviewed again: the work finishes unverified with it, and the task is
+    /// assessed failed.
+    pub review_rounds: usize,
     pub completion_retries: usize,
     pub analysis_artifacts: usize,
+    /// Seconds an analysis or review call may go without hearing from the
+    /// model before it is abandoned. Silence, not duration: a slow model that
+    /// keeps reporting progress is never cut off.
     pub analysis_timeout_secs: u64,
     pub analysis_output_tokens: usize,
     /// A cap in seconds on one shell or research command; 0, the default,
@@ -135,6 +143,7 @@ impl Default for PipelineSettings {
             parallel_tools: 8,
             subagent_parallel: 0,
             candidate_attempts: 3,
+            review_rounds: 2,
             completion_retries: 2,
             analysis_artifacts: 4,
             analysis_timeout_secs: 45,
@@ -204,6 +213,7 @@ impl PipelineSettings {
             ("parallel_tools", self.parallel_tools, 1, 32),
             ("subagent_parallel", self.subagent_parallel, 0, 8),
             ("candidate_attempts", self.candidate_attempts, 1, 20),
+            ("review_rounds", self.review_rounds, 1, 8),
             ("completion_retries", self.completion_retries, 0, 8),
             ("analysis_artifacts", self.analysis_artifacts, 1, 4),
             (
@@ -415,7 +425,7 @@ impl PipelineSettings {
                 "symbols" => self.symbols,
                 "semantic" => self.semantic,
                 "hypothesis" => self.hypotheses,
-                "verify" => self.verification,
+                "verify" | "recheck" => self.verification,
                 "candidate_test" | "candidate_apply" => self.candidates,
                 "review" => self.review && self.verification,
                 "learn" => self.procedures && self.verification,
@@ -434,6 +444,7 @@ impl PipelineSettings {
             "semantic",
             "hypothesis",
             "verify",
+            "recheck",
             "candidate_test",
             "candidate_apply",
             "review",

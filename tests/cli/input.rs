@@ -7,15 +7,42 @@ use std::sync::Arc;
 
 #[test]
 fn pasted_source_and_paths_are_not_treated_as_slash_commands() {
+    use builder::terminal::input::unknown_command;
     for text in [
         "// a code comment",
         "/** docs */",
         "/src/main.rs",
         "// header\nfn main() {}",
+        "/tmp is full again, can you clean it?",
+        "/review\nthe auth module, line by line",
     ] {
-        assert!(!builder::terminal::input::is_unknown_command(text));
+        assert_eq!(unknown_command(text), None, "{text}");
     }
-    assert!(builder::terminal::input::is_unknown_command("/unknown"));
+    assert_eq!(
+        unknown_command("/unknown").as_deref(),
+        Some("Unknown command /unknown. Type /help.")
+    );
+}
+
+#[test]
+fn a_mistyped_or_misused_command_is_caught_rather_than_sent_to_the_model() {
+    use builder::terminal::input::unknown_command;
+    assert_eq!(
+        unknown_command("/plsn help").as_deref(),
+        Some("Unknown command /plsn. Did you mean /plan?")
+    );
+    assert_eq!(
+        unknown_command("/hlep").as_deref(),
+        Some("Unknown command /hlep. Did you mean /help?")
+    );
+    assert_eq!(
+        unknown_command("/clear the cache").as_deref(),
+        Some("/clear takes no arguments · /clear help shows its options.")
+    );
+    assert_eq!(
+        unknown_command("/quit now").as_deref(),
+        Some("/quit takes no arguments · /quit help shows its options.")
+    );
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Identity and freshness of durable research evidence.
-use anyhow::{Context, Result};
-use builder_core::domain::research::{Observation, Record, Request};
+use anyhow::{Context, Result, bail, ensure};
+use builder_core::domain::research::{Artifact, Observation, Record, Request};
 use builder_tools::{Workspace, code::research as execution};
+use serde_json::Value;
 use std::collections::HashSet;
 
 pub(super) fn identifier(record: &Record) -> String {
@@ -10,29 +11,154 @@ pub(super) fn identifier(record: &Record) -> String {
 pub(super) fn lookup<'a>(records: &'a [Record], session: &str, id: &str) -> Result<&'a Record> {
     records.iter().find(|r|identifier(r)==id || (r.session==session&&r.call_id==id)).context("Evidence missing, rewound, failed, or outside the configured retrieval window; run a fresh observation/check")
 }
-pub(super) fn observations(record: &Record) -> Result<Vec<Observation>> {
-    Ok(serde_json::from_value(
-        record.result["observations"].clone(),
-    )?)
+/// A verify record, with the check it recorded.
+pub(super) struct RecordedCheck<'a> {
+    pub(super) record: &'a Record,
+    pub(super) criterion: &'a str,
+    pub(super) command: &'a str,
+    pub(super) dependencies: &'a [Artifact],
+    pub(super) timeout_secs: Option<u64>,
 }
+
+/// The check recorded by the verify record `id` names, for the `operation`
+/// that takes it.
+pub(super) fn recorded_check<'a>(
+    records: &'a [Record],
+    session: &str,
+    id: &str,
+    operation: &str,
+) -> Result<RecordedCheck<'a>> {
+    let record = lookup(records, session, id)?;
+    // A verify that failed or was denied is recorded without a measurement,
+    // so that it voids older passes; it holds no check to run again.
+    if matches!(record.request, Request::Verify { .. }) {
+        ensure!(
+            !record.result["snapshot"].is_null(),
+            "Check {id} never ran (it failed or was denied); record it with verify"
+        );
+    }
+    match &record.request {
+        Request::Verify {
+            criterion,
+            command,
+            dependencies,
+            timeout_secs,
+            ..
+        } => Ok(RecordedCheck {
+            record,
+            criterion,
+            command,
+            dependencies,
+            timeout_secs: *timeout_secs,
+        }),
+        other => bail!(
+            "{operation} takes verify record IDs; {id} is a {} record",
+            other.operation()
+        ),
+    }
+}
+pub(super) fn observations(record: &Record) -> Result<Vec<Observation>> {
+    parse_observations(&record.result["observations"])
+}
+fn parse_observations(value: &Value) -> Result<Vec<Observation>> {
+    Ok(serde_json::from_value(value.clone())?)
+}
+
+/// One execution of a recorded check: the first, in its `verify` record, or a
+/// later one, in a `recheck` record. Both hold the verify result's shape.
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    result: &'a Value,
+}
+
+impl<'a> Run<'a> {
+    /// The run that `result`, of `request`, holds: a verify's or a recheck's.
+    /// Other operations hold none.
+    pub fn of(request: &Request, result: &'a Value) -> Option<Self> {
+        matches!(request, Request::Verify { .. } | Request::Recheck { .. })
+            .then_some(Self { result })
+    }
+
+    /// The command that ran: the check's identity across its runs.
+    pub fn command(self) -> &'a Value {
+        &self.result["command"]
+    }
+
+    /// Whether the command passed and the source held still while it ran.
+    pub fn passed(self) -> bool {
+        self.result["passed"] == true
+    }
+
+    pub(super) fn output(self) -> &'a str {
+        self.result["output"].as_str().unwrap_or_default()
+    }
+
+    /// The versions of the check's dependencies the run measured.
+    pub(super) fn observations(self) -> &'a Value {
+        &self.result["observations"]
+    }
+
+    /// Whether it passed on exactly the current source: the workspace
+    /// snapshot `hash`, with every declared dependency unchanged.
+    fn passes_on(self, workspace: &Workspace, hash: Option<&str>) -> bool {
+        self.passed()
+            && hash.is_some_and(|h| self.result["snapshot"]["hash"].as_str() == Some(h))
+            && parse_observations(self.observations())
+                .is_ok_and(|o| execution::fresh(workspace, &o))
+    }
+}
+
+/// The record holding the newest run of `check`, a verify record: the latest
+/// recheck of it, or the verify itself.
+fn latest_run_record<'a>(check: &'a Record, records: &'a [Record]) -> &'a Record {
+    let id = identifier(check);
+    records
+        .iter()
+        .filter(|r| {
+            matches!(r.request, Request::Recheck { .. }) && r.result["check"] == id.as_str()
+        })
+        .max_by_key(|r| r.seq)
+        .unwrap_or(check)
+}
+
+/// The newest run of `check`, a verify record: the run it stands on.
+pub(super) fn latest_run<'a>(check: &'a Record, records: &'a [Record]) -> Run<'a> {
+    Run {
+        result: &latest_run_record(check, records).result,
+    }
+}
+
+/// Whether `record` is a check whose newest run passed on the current source
+/// (`hash`), with no later failed run of the same command, by any check, to
+/// void it.
 pub(super) fn verification_fresh(
     record: &Record,
     workspace: &Workspace,
     hash: Option<&str>,
     records: &[Record],
 ) -> bool {
-    if records.iter().any(|newer| {
-        newer.seq > record.seq
-            && matches!(newer.request, Request::Verify { .. })
-            && newer.result["command"] == record.result["command"]
-            && newer.result["passed"] != true
-    }) {
+    if !matches!(record.request, Request::Verify { .. }) {
         return false;
     }
-    matches!(record.request, Request::Verify { .. })
-        && record.result["passed"] == true
-        && hash.is_some_and(|h| record.result["snapshot"]["hash"].as_str() == Some(h))
-        && observations(record).is_ok_and(|o| execution::fresh(workspace, &o))
+    let newest = latest_run_record(record, records);
+    let run = Run {
+        result: &newest.result,
+    };
+    let voided = records
+        .iter()
+        .filter(|r| r.seq > newest.seq)
+        .filter_map(|r| Run::of(&r.request, &r.result))
+        .any(|later| later.command() == run.command() && !later.passed());
+    !voided && run.passes_on(workspace, hash)
+}
+/// The reviews among `work` that returned needs_work: the review rounds the
+/// work has spent.
+pub(super) fn objections<'a>(work: impl IntoIterator<Item = &'a Record>) -> Vec<&'a Record> {
+    work.into_iter()
+        .filter(|r| {
+            matches!(r.request, Request::Review { .. }) && r.result["verdict"] == "needs_work"
+        })
+        .collect()
 }
 pub(super) fn current_procedures(records: &[Record]) -> Vec<&Record> {
     let mut seen = HashSet::new();

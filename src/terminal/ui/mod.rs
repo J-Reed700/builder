@@ -49,10 +49,27 @@ pub fn banner(profile: &str, model: &str, workspace: &std::path::Path, session: 
     eprintln!("  {}", theme::muted(&fit(&format!("{profile} · {mode}"))));
     eprintln!("  {}\n", theme::muted(&fit(&format!("session {session}"))));
 }
+/// The whole todo board.
 pub fn print_todos(list: &builder_core::domain::todo::List) {
-    let width = (console::Term::stderr().size().1 as usize).clamp(20, 100);
+    print_board(todo::board(list, board_width()));
+}
+/// What moved on the todo board since `previous` was shown; nothing when
+/// nothing did.
+pub fn print_todo_changes(
+    previous: Option<&builder_core::domain::todo::List>,
+    list: &builder_core::domain::todo::List,
+) {
+    print_board(todo::changes(previous, list, board_width()));
+}
+fn board_width() -> usize {
+    (console::Term::stderr().size().1 as usize).clamp(20, 100)
+}
+fn print_board(lines: Vec<String>) {
+    if lines.is_empty() {
+        return;
+    }
     eprintln!();
-    for line in todo::board(list, width) {
+    for line in lines {
         eprintln!("{line}");
     }
 }

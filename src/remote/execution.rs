@@ -992,6 +992,17 @@ fn event_update(run: &Run, event: AgentEvent) {
                     Activity::PreparingTools => "Model is preparing tools".into(),
                 },
                 AgentEvent::AutoCompact { .. } => "Context is nearing its configured limit".into(),
+                AgentEvent::ContextTrimmed {
+                    before,
+                    after,
+                    superseded_reads,
+                    folded_outputs,
+                } => crate::presentation::context_trimmed_line(
+                    before,
+                    after,
+                    superseded_reads,
+                    folded_outputs,
+                ),
                 AgentEvent::Compacting { .. } => {
                     "Summarizing older context; originals remain saved".into()
                 }

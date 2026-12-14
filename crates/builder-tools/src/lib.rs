@@ -22,6 +22,7 @@ pub use registry::{
     phase_handoff_definition, review_definition,
 };
 pub use security::sandbox::SandboxPolicy;
+pub use text::nearest;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
     BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileMutationRecord,

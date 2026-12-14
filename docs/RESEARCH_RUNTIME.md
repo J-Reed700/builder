@@ -10,15 +10,16 @@ All operations use `research({"request":{"operation":"...", ...}})`.
 
 | Operation | Purpose / required fields |
 | --- | --- |
-| `plan` | `criteria`: 1–8 acceptance criteria. Fixed for this user turn; replacing the request requires a new user instruction. |
+| `plan` | `criteria`: 1–8 acceptance criteria. Fixed until the user's next message, which may replace them; a second plan before then is refused with directions to work against the recorded criteria. |
 | `observe` | `artifacts`: current source versions with file, JSON-pointer, or exact unique text selectors. |
 | `symbols` | `query`, optional `glob`: Rust AST declarations/path references, explicitly labelled lexical candidates for other languages. It does not pretend to resolve types. |
 | `semantic` | `server`, `args`, `path`, `line`, `character`, `feature`: an installed stdio LSP server for definitions, references, or diagnostics. Positions are zero-based UTF-16. |
 | `hypothesis` | `claim`, `falsification`, `evidence_ids`: a proposed explanation supported by fresh `observe` calls. It remains a hypothesis after a passing check. |
 | `verify` | `criterion`, `command`, `dependencies`; optional `hypothesis_id`, `timeout_secs`: measure a real-workspace command and capture source versions before/after. Match a planned criterion exactly. |
+| `recheck` | `verification_id`: run one recorded `verify` check again, unchanged, against the current workspace. The check then stands on this run, so a check an edit made stale becomes current without being rewritten; recheck each stale check, in parallel calls if several. A check whose verify failed or was denied never ran and cannot be rechecked. |
 | `candidate_test` | `hypothesis_id`, `criterion`, `patches`, `command`; optional `timeout_secs`: test an alternative in a disposable source copy. |
 | `candidate_apply` | `candidate_id`: apply a passing alternative only if the original source snapshot and exact patch preconditions still match. |
-| `review` | `verification_ids`: a separate, tool-free model call critiques check coverage against the user request and criteria. Vacuous checks should receive `needs_work`. |
+| `review` | `verification_ids`: a separate, tool-free model call critiques check coverage against the user request and criteria. Vacuous checks should receive `needs_work`. After `review_rounds` reviews of the current workflow have returned `needs_work`, `review` no longer calls the reviewer: it returns the last `needs_work` verdict again, marked `limit_reached`. The work then finishes unverified, naming the objection; because the objection stands, the task is assessed failed. |
 | `finish` | `outcome`: `verified`, `unverified`, or `blocked`; `explanation`: what was established and what remains uncertain. |
 | `learn` | `key`, `phase`, `procedure`, `applicability`, `verification_ids`; optional `supersedes`: provisional reusable procedure supported by current checks. |
 | `recall` | `query`, `phase`: retrieve matching current procedures or stale leads. Phases: locate, diagnose, implement, verify. |
@@ -26,7 +27,7 @@ All operations use `research({"request":{"operation":"...", ...}})`.
 | `history_search` | `query`, `include_archived`; optional `before_seq`: search original session messages using keyset pagination. |
 | `history_read` | `seq`, `offset`: page the exact original message JSON without silently removing context. |
 | `analyze` | `question`, `artifacts`: independent analyses of up to four bounded source excerpts and one synthesis. |
-| `status` | Current acceptance criteria, latest checks, coverage review freshness, and recorded outcome. |
+| `status` | Current acceptance criteria, latest checks and whether their newest run passed, coverage review freshness, review rounds left, and recorded outcome. |
 
 Artifact examples:
 
@@ -47,7 +48,7 @@ Two scopes serve different purposes:
 * Observations track the selected file, JSON value, or unique source anchor. Their freshness means those bytes still match, not that the interpretation is true.
 * Verification and candidate results also track a broad source manifest. It includes nonignored files, including hidden configuration, and content plus permissions. Added, removed, or changed in-scope files invalidate a check. This deliberately favors false invalidation over trusting an incomplete dependency graph.
 
-The manifest excludes `.git`, `.builder`, `target`, `node_modules`, and `__pycache__`, and respects ignore rules. It cannot establish freshness of external services, environment variables, ignored dependencies, or tools installed outside the workspace. Explicit artifact dependencies can cover ignored files inside the workspace; checks must exercise external contracts. A later failed or denied run of the same check command supersedes an older pass even without source changes.
+The manifest excludes `.git`, `.builder`, `target`, `node_modules`, and `__pycache__`, and respects ignore rules. It cannot establish freshness of external services, environment variables, ignored dependencies, or tools installed outside the workspace. Explicit artifact dependencies can cover ignored files inside the workspace; checks must exercise external contracts. A check stands on its own newest run, whether its `verify` or a `recheck` of it made it, judged against the source that run measured: a later passing recheck on the current source restores it. A later failed run of the same command, by any check, voids an older pass even without source changes, and so does a later `verify` of that command that failed to run or was denied. A `recheck` that fails to run or is denied records nothing. Completion assessment judges each command by its newest run.
 
 A check that modifies in-scope sources is not considered a stable passing verification, even when it exits zero. Run generators/formatters first and then verify again. Missing/deleted dependencies, unavailable snapshots, rewound evidence and missing proof records fail closed. There is no timestamp grace period and no persistent hash cache that can conceal external edits. A concurrent change that occurs and is restored entirely between snapshots is outside this before/after mechanism's guarantees.
 
@@ -72,7 +73,7 @@ A candidate copy is **not an OS sandbox**. Its command still runs with the user'
 * Candidates: at most three claimed attempts per original active user turn, including failures and interruptions. Compaction/restart does not reset the count.
 * Commands: no time limit unless the model requests one or `command_timeout_secs` sets a cap; existing subprocess output caps apply. Checks keep bounded previews and explicit measured status.
 * LSP: 20-second process lifetime, 5-second diagnostic wait, 1 MiB/message, 128 messages per response, 20 KiB returned result.
-* Analysis: up to four excerpts plus one synthesis; 45 seconds/call and 2,048 output tokens/call. No subcall receives executable tools. This is explicit bounded map/reduce, not unrestricted recursive agent execution.
+* Analysis: up to four excerpts plus one synthesis; 2,048 output tokens/call. A call is abandoned after 45 seconds without hearing from the model; prefill progress, reasoning and text all count, so a slow model that is working is never cut off. No subcall receives executable tools. This is explicit bounded map/reduce, not unrestricted recursive agent execution.
 * History: 16 search results/page; original JSON pages of up to 8,000 bytes with UTF-8-safe offsets.
 
 ## Evaluation
@@ -173,9 +174,10 @@ their existing permissions; these switches do not create an OS sandbox.
 | Budget | Default | Allowed values |
 | --- | ---: | ---: |
 | `candidate_attempts` | 3 | 1–20 claimed attempts per active user turn |
+| `review_rounds` | 2 | 1–8 reviews per workflow that may return `needs_work` |
 | `completion_retries` | 2 | 0–8 corrective final attempts per run |
 | `analysis_artifacts` | 4 | 1–4 source excerpts, plus at most one synthesis |
-| `analysis_timeout_secs` | 45 | 1–120 per analysis or review call |
+| `analysis_timeout_secs` | 45 | 1–120 seconds an analysis or review call may go without hearing from the model |
 | `analysis_output_tokens` | 2048 | 256–8192 per analysis or review call |
 | `command_timeout_secs` | 0 | Cap in seconds on any shell or research command; 0 sets none |
 | `semantic_timeout_secs` | 20 | 1–120 total language-server session |

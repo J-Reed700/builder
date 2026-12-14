@@ -3,11 +3,11 @@ use builder_app::{
     agent::{Agent, ApprovalMode, SYSTEM},
     research,
 };
-use builder_config::Profile;
+use builder_config::{PipelineSettings, Profile};
 use builder_core::domain::memory::MemoryRepository;
 use builder_core::domain::research::ResearchRepository;
 use builder_core::domain::{
-    execution::ExecutionRepository,
+    execution::{ExecutionRepository, ToolOutcome},
     protocol::{Function, Message, Role, ToolCall},
     research::{Artifact, Completion, Phase, Request, Selector},
     session::{JournalRepository, SessionRepository, TurnRepository},
@@ -170,22 +170,36 @@ impl Fixture {
             .unwrap();
     }
     async fn run(&mut self, id: &str, request: Request) -> anyhow::Result<Value> {
+        self.run_with(&NoModel, &PipelineSettings::default(), id, request)
+            .await
+    }
+    /// Runs `request` with `provider` and `settings`, journaling the result
+    /// with the outcome the agent would record.
+    async fn run_with(
+        &mut self,
+        provider: &impl Provider,
+        settings: &PipelineSettings,
+        id: &str,
+        request: Request,
+    ) -> anyhow::Result<Value> {
         self.queue(id, &request);
         assert!(self.store.claim_tool(&self.session, id)?);
-        let result = research::execute(
-            &NoModel,
+        let result = research::execute_with_settings(
+            provider,
             &self.store,
             &self.session,
             &self.workspace,
             &request,
             32768,
+            settings,
         )
         .await;
-        let output = match &result {
-            Ok(s) => s.clone(),
-            Err(e) => format!("ERROR: {e:#}"),
+        let (output, outcome) = match &result {
+            Ok(s) => (s.clone(), ToolOutcome::Succeeded),
+            Err(e) => (format!("ERROR: {e:#}"), ToolOutcome::Failed),
         };
-        self.store.complete_tool(&self.session, id, &output)?;
+        self.store
+            .complete_tool_with_outcome(&self.session, id, &output, outcome)?;
         Ok(serde_json::from_str(&result?)?)
     }
     fn change(&self, text: &str) {
@@ -1107,4 +1121,281 @@ async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
     assert!(builder_app::agent::pending(
         &f.store.messages(&f.session).unwrap()
     ));
+}
+
+fn recheck(id: &str) -> Request {
+    Request::Recheck {
+        verification_id: id.into(),
+    }
+}
+fn plan() -> Request {
+    Request::Plan {
+        criteria: vec!["Response contract regression".into()],
+    }
+}
+const VALUE_TWO: &str = r#"grep -q '"value":2' contract.json"#;
+fn assess(f: &mut Fixture) -> builder_app::agent::completion::Assessment {
+    f.store
+        .append(&f.session, &Message::text(Role::Assistant, "Done."))
+        .unwrap();
+    builder_app::agent::completion::assess_in_detail(
+        &f.store,
+        &f.session,
+        &f.workspace,
+        &PipelineSettings::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_edit_stales_a_check_and_a_recheck_brings_it_current_without_rewriting_it() {
+    let mut f = Fixture::new();
+    f.run("plan", plan()).await.unwrap();
+    f.run("check", verify("test -f consumer.rs")).await.unwrap();
+    let fresh = |f: &Fixture| {
+        research::status(&f.store, &f.session, &f.workspace).unwrap()["checks"][0]["fresh_passing"]
+            .clone()
+    };
+    assert_eq!(fresh(&f), true);
+    std::fs::write(f.root.path().join("notes.md"), "an unrelated edit").unwrap();
+    assert_eq!(fresh(&f), false, "any edit stales a workspace check");
+
+    let rechecked = f.run("recheck", recheck("check")).await.unwrap();
+    assert_eq!(rechecked["passed"], true);
+    assert_eq!(rechecked["check"], format!("{}:check", f.session));
+    assert_eq!(rechecked["criterion"], "Response contract regression");
+    assert_eq!(fresh(&f), true);
+
+    // Only a verify record holds a check to run again.
+    let error = f.run("bad", recheck("plan")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("takes verify record IDs"),
+        "{error:#}"
+    );
+    assert!(f.run("bad2", recheck("missing")).await.is_err());
+    assert_eq!(fresh(&f), true);
+}
+
+#[tokio::test]
+async fn a_checks_newest_run_stands_whichever_operation_made_it() {
+    let mut f = Fixture::new();
+    f.run("plan", plan()).await.unwrap();
+    assert_eq!(
+        f.run("check", verify(VALUE_TWO)).await.unwrap()["passed"],
+        false
+    );
+    let check = |f: &Fixture| {
+        research::status(&f.store, &f.session, &f.workspace).unwrap()["checks"][0].clone()
+    };
+    f.change("{\"response\":{\"value\":2}}");
+    assert_eq!(
+        f.run("pass", recheck("check")).await.unwrap()["passed"],
+        true
+    );
+    assert_eq!(check(&f)["fresh_passing"], true);
+    assert_eq!(check(&f)["last_run_passed"], true);
+
+    f.change("{\"response\":{\"value\":3}}");
+    assert_eq!(
+        f.run("fail", recheck("check")).await.unwrap()["passed"],
+        false
+    );
+    assert_eq!(check(&f)["last_run_passed"], false);
+    // Back on the source of the passing run, the later failure still stands.
+    f.change("{\"response\":{\"value\":2}}");
+    assert_eq!(check(&f)["fresh_passing"], false);
+
+    // A failed verify cleared by a passing recheck is not a failed task.
+    f.run("pass2", recheck("check")).await.unwrap();
+    f.run(
+        "finish",
+        Request::Finish {
+            outcome: builder_core::domain::research::Completion::Unverified,
+            explanation: "checks pass; not reviewed".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let assessment = assess(&mut f);
+    assert_eq!(
+        assessment.outcome,
+        builder_app::agent::completion::Outcome::Unverified
+    );
+    assert!(
+        assessment.failed_calls.is_empty(),
+        "{:?}",
+        assessment.failed_calls
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_brings_only_its_own_check_current() {
+    let mut f = Fixture::new();
+    f.run(
+        "plan",
+        Request::Plan {
+            criteria: vec!["Contract".into(), "Consumer".into()],
+        },
+    )
+    .await
+    .unwrap();
+    // One command, two checks, each over its own source.
+    let check = |criterion: &str, path: &str, selector: Selector| Request::Verify {
+        hypothesis_id: None,
+        criterion: criterion.into(),
+        command: "test -f consumer.rs".into(),
+        dependencies: vec![Artifact {
+            path: path.into(),
+            selector,
+        }],
+        timeout_secs: Some(3),
+    };
+    f.run(
+        "contract",
+        check(
+            "Contract",
+            "contract.json",
+            Selector::JsonPointer {
+                pointer: "/response".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    f.run("consumer", check("Consumer", "consumer.rs", Selector::File))
+        .await
+        .unwrap();
+    std::fs::write(
+        f.root.path().join("consumer.rs"),
+        "fn value() -> i32 { 2 }\nfn main() { value(); }\n",
+    )
+    .unwrap();
+    f.run("again", recheck("contract")).await.unwrap();
+
+    let status = research::status(&f.store, &f.session, &f.workspace).unwrap();
+    let fresh = |criterion: &str| {
+        status["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["criterion"] == criterion)
+            .unwrap()["fresh_passing"]
+            .clone()
+    };
+    assert_eq!(fresh("Contract"), true);
+    assert_eq!(
+        fresh("Consumer"),
+        false,
+        "the consumer's source changed after its own last run"
+    );
+}
+
+#[tokio::test]
+async fn a_check_that_never_ran_cannot_be_rechecked() {
+    let mut f = Fixture::new();
+    f.run("plan", plan()).await.unwrap();
+    let missing = Request::Verify {
+        hypothesis_id: None,
+        criterion: "Response contract regression".into(),
+        command: "true".into(),
+        dependencies: vec![Artifact {
+            path: "absent.json".into(),
+            selector: Selector::File,
+        }],
+        timeout_secs: Some(3),
+    };
+    assert!(f.run("broken", missing).await.is_err());
+    let error = f.run("again", recheck("broken")).await.unwrap_err();
+    assert!(error.to_string().contains("never ran"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_check_call_that_failed_is_cleared_by_the_same_call_passing() {
+    let mut f = Fixture::new();
+    let later = Request::Verify {
+        hypothesis_id: None,
+        criterion: "Response contract regression".into(),
+        command: "test -f later.json".into(),
+        dependencies: vec![Artifact {
+            path: "later.json".into(),
+            selector: Selector::File,
+        }],
+        timeout_secs: Some(3),
+    };
+    assert!(f.run("early", later.clone()).await.is_err());
+    std::fs::write(f.root.path().join("later.json"), "{}").unwrap();
+    assert_eq!(f.run("again", later).await.unwrap()["passed"], true);
+    let assessment = assess(&mut f);
+    assert!(
+        assessment.failed_calls.is_empty(),
+        "{:?}",
+        assessment.failed_calls
+    );
+    assert_eq!(
+        assessment.outcome,
+        builder_app::agent::completion::Outcome::Unverified
+    );
+}
+
+#[tokio::test]
+async fn reviews_stop_after_the_configured_needs_work_rounds_and_the_last_objection_stands() {
+    let mut f = Fixture::new();
+    let settings = PipelineSettings {
+        review_rounds: 1,
+        ..PipelineSettings::default()
+    };
+    f.run("plan", plan()).await.unwrap();
+    f.run("check", verify("test -f consumer.rs")).await.unwrap();
+    let objection = || {
+        Replies(std::sync::Mutex::new(vec![Message::text(
+            Role::Assistant,
+            "{\"verdict\":\"needs_work\",\"reason\":\"File existence does not test the contract\"}",
+        )]))
+    };
+    let review = || Request::Review {
+        verification_ids: vec!["check".into()],
+    };
+    let first = f
+        .run_with(&objection(), &settings, "review", review())
+        .await
+        .unwrap();
+    assert_eq!(first["verdict"], "needs_work");
+    let status =
+        research::status_with_settings(&f.store, &f.session, &f.workspace, &settings).unwrap();
+    assert_eq!(status["review_rounds_left"], 0);
+
+    // No reviewer is asked again: NoModel fails any model call.
+    let spent = f
+        .run_with(&NoModel, &settings, "review2", review())
+        .await
+        .unwrap();
+    assert_eq!(spent["limit_reached"], true);
+    assert_eq!(spent["verdict"], "needs_work");
+    assert_eq!(spent["reason"], "File existence does not test the contract");
+
+    f.run_with(
+        &NoModel,
+        &settings,
+        "finish",
+        Request::Finish {
+            outcome: builder_core::domain::research::Completion::Unverified,
+            explanation: "the reviewer's objection stands: no contract test".into(),
+        },
+    )
+    .await
+    .unwrap();
+    f.store
+        .append(
+            &f.session,
+            &Message::text(Role::Assistant, "Done; one objection open."),
+        )
+        .unwrap();
+    let outcome =
+        builder_app::agent::completion::assess(&f.store, &f.session, &f.workspace, &settings)
+            .unwrap();
+    assert_eq!(
+        outcome,
+        builder_app::agent::completion::Outcome::Failed,
+        "the honest finish ends the work, but the reviewer's objection still stands"
+    );
 }

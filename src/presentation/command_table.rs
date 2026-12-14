@@ -222,7 +222,7 @@ pub const COMMANDS: &[Command] = &[
                 "execute [--auto]",
                 "Leave plan mode; --auto runs the implement/review cycles (--max-cycles N, instructions)",
             ),
-            opt("status", "Show whether plan mode is on; with none, toggle"),
+            opt("status", "Show whether plan mode is on"),
         ],
     ),
     row(

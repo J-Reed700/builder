@@ -1,6 +1,8 @@
 //! Streaming model/tool rendering and RAII progress indicators.
-use super::{nudge_line, print_todos, safe, stream, theme};
-use crate::presentation::{edit_focus_line, subagent_activity, subagent_round};
+use super::{nudge_line, print_todo_changes, safe, stream, theme};
+use crate::presentation::{
+    context_trimmed_line, edit_focus_line, subagent_activity, subagent_round,
+};
 use builder_app::agent::{AgentEvent, SubagentActivity, SummaryStage, switch_kind};
 use builder_provider::{Activity, Event};
 use console::style;
@@ -35,6 +37,8 @@ pub struct Renderer {
     running: Vec<(String, String)>,
     /// Latest progress per running subagent, keyed by call ID.
     subagents: std::collections::BTreeMap<String, SubagentStatus>,
+    /// The todo list as last shown, so an update prints only what moved.
+    todos: Option<builder_core::domain::todo::List>,
 }
 
 struct SubagentStatus {
@@ -48,6 +52,14 @@ struct SubagentStatus {
 }
 
 const NO_MODEL_ACTIVITY: u64 = u64::MAX;
+/// The longest model-activity label.
+const WAITING: &str = "waiting for response";
+/// Columns a spinner line spends around its message: the indent and glyph
+/// before it, and the elapsed time after it.
+const SPINNER_CHROME: usize = 14;
+/// Columns the model-activity suffix adds after the elapsed time: the three
+/// of " · ", then the label.
+const ACTIVITY_CHROME: usize = 3 + WAITING.len();
 /// The status while compacting, when a request's size would be stale or absent.
 const SUMMARIZING: &str = "Summarizing context · originals retained · ctrl+c cancel";
 
@@ -67,7 +79,7 @@ impl ModelActivity {
     fn label(&self, elapsed: std::time::Duration) -> String {
         let last = self.0.load(Ordering::Relaxed);
         if last == NO_MODEL_ACTIVITY {
-            return "waiting for response".into();
+            return WAITING.into();
         }
         let quiet = elapsed.as_millis().saturating_sub(u128::from(last));
         if quiet < 2_000 {
@@ -107,6 +119,7 @@ impl Renderer {
             model_activity: None,
             running: Vec::new(),
             subagents: std::collections::BTreeMap::new(),
+            todos: None,
         }
     }
     pub fn event(&mut self, event: AgentEvent) {
@@ -139,6 +152,24 @@ impl Renderer {
                     ))
                 );
                 debug_assert!(total >= threshold);
+            }
+            AgentEvent::ContextTrimmed {
+                before,
+                after,
+                superseded_reads,
+                folded_outputs,
+            } => {
+                self.finish_stream();
+                self.clear_spinner();
+                eprintln!(
+                    "\n  {}",
+                    theme::muted(&context_trimmed_line(
+                        before,
+                        after,
+                        superseded_reads,
+                        folded_outputs
+                    ))
+                );
             }
             AgentEvent::Compacting {
                 before,
@@ -373,7 +404,7 @@ impl Renderer {
                 }
                 let message = self.running_message();
                 if let Some(spinner) = &self.spinner {
-                    spinner.set_message(self.fit(&message, 14));
+                    spinner.set_message(self.spinner_fit(&message));
                 }
             }
             AgentEvent::SubagentNotice(message) => {
@@ -385,7 +416,8 @@ impl Renderer {
                 if self.interactive {
                     self.finish_stream();
                     self.clear_spinner();
-                    print_todos(&list);
+                    print_todo_changes(self.todos.as_ref(), &list);
+                    self.todos = Some(list);
                 }
             }
             AgentEvent::PhaseRouted {
@@ -503,6 +535,16 @@ impl Renderer {
             tokens => format!("a ~{}k-token prompt", tokens / 1000),
         }
     }
+    /// Clip a spinner message so the whole spinner line, model activity
+    /// included, fits one terminal row and redraws in place.
+    fn spinner_fit(&self, message: &str) -> String {
+        let activity = if self.model_activity.is_some() {
+            ACTIVITY_CHROME
+        } else {
+            0
+        };
+        self.fit(message, SPINNER_CHROME + activity)
+    }
     /// Clip untrusted tool text to the remaining terminal width.
     fn fit(&self, text: &str, used: usize) -> String {
         let width = (console::Term::stderr().size().1 as usize).saturating_sub(used);
@@ -618,7 +660,7 @@ impl Renderer {
                 .expect("static progress template")
         };
         spinner.set_style(style.tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]));
-        spinner.set_message(self.fit(&message, 14));
+        spinner.set_message(self.spinner_fit(&message));
         spinner.enable_steady_tick(std::time::Duration::from_millis(120));
         self.spinner = Some(spinner);
     }
@@ -670,7 +712,7 @@ impl Renderer {
                             }
                         }
                     };
-                    spinner.set_message(self.fit(&message, 14));
+                    spinner.set_message(self.spinner_fit(&message));
                 }
             }
             Event::Attempt { number, maximum } => {
@@ -750,7 +792,7 @@ impl Renderer {
                     }
                     self.start_spinner(message, true);
                 } else if let Some(spinner) = &self.spinner {
-                    spinner.set_message(self.fit(&message, 14));
+                    spinner.set_message(self.spinner_fit(&message));
                 }
                 self.record_model_activity();
             }
