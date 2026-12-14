@@ -18,12 +18,14 @@ use subagents::{AgentPanel, AgentRow, PanelAction};
 /// meant as a command; `None` when it is a prompt. Its first word, a `/` and
 /// letters, makes it an attempt when the word stands alone, names a command
 /// (which, having matched nothing, was given arguments it does not take), or
-/// is a typo away from one. A source comment, a path or prose about `/tmp`
-/// is a prompt.
+/// is a typo away from one. A source comment, a path, prose about `/tmp` or a
+/// multi-line paste is a prompt.
 pub fn unknown_command(text: &str) -> Option<String> {
     use crate::presentation::command_table::{ALIASES, COMMANDS};
-    // Split as the dispatch arms match, on a space: a word run into a newline
-    // is not a command word, so a multi-line paste stays a prompt.
+    if text.contains('\n') {
+        return None;
+    }
+    // Split as the dispatch arms match, on a space.
     let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
     let name = word.strip_prefix('/')?;
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphabetic()) {

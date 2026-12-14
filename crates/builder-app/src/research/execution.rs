@@ -219,6 +219,12 @@ pub async fn execute_with_settings<P: Provider>(
         }
         Request::Recheck { verification_id } => {
             let check = recorded_check(&records, session, verification_id, "Recheck")?;
+            // Its command runs unseen, so only a check this session recorded,
+            // whose verify showed that command for approval, runs again.
+            ensure!(
+                check.record.session == session,
+                "Check {verification_id} was recorded in another session; recheck takes only this session's checks, so record it here with verify"
+            );
             let mut result = measure(
                 workspace,
                 settings,
