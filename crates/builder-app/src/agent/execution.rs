@@ -30,6 +30,18 @@ pub(super) struct WorkflowHandoffSignal {
     pub summary: String,
 }
 
+/// Parameters for spawning a subagent via [`SubagentManager`].
+struct ManagedSubagentCall<'a> {
+    call: &'a ToolCall,
+    description: &'a str,
+    prompt: &'a str,
+    isolation: SubagentIsolation,
+    apply_patch: bool,
+    model: Option<&'a str>,
+    background: Option<bool>,
+    capacity: Option<usize>,
+}
+
 /// Per-round execution policy passed to [`Agent::recover_tools`].
 #[derive(Clone, Copy, Default)]
 pub(super) struct ToolRunPolicy<'a> {
@@ -606,20 +618,22 @@ impl<P: Provider> Agent<P> {
     /// background, or in the foreground with Ctrl+B detach support). Returns
     /// `Ok(None)` when the provider does not support background cloning (e.g.
     /// unit-test doubles), allowing the caller to fall back to in-turn execution.
-    #[allow(clippy::too_many_arguments)]
     async fn dispatch_managed_subagent(
         &self,
         store: &impl Repositories,
         manager: &Arc<SubagentManager>,
-        call: &ToolCall,
-        description: &str,
-        prompt: &str,
-        isolation: SubagentIsolation,
-        apply_patch: bool,
-        model: Option<&str>,
-        background: Option<bool>,
-        capacity: Option<usize>,
+        req: ManagedSubagentCall<'_>,
     ) -> Result<Option<(String, ToolOutcome)>> {
+        let ManagedSubagentCall {
+            call,
+            description,
+            prompt,
+            isolation,
+            apply_patch,
+            model,
+            background,
+            capacity,
+        } = req;
         let mode = if background.unwrap_or_else(|| manager.background_by_default()) {
             SubagentMode::Background
         } else {
@@ -778,14 +792,16 @@ impl<P: Provider> Agent<P> {
                     .dispatch_managed_subagent(
                         store,
                         manager,
-                        entry.call,
-                        description,
-                        prompt,
-                        SubagentIsolation::ReadOnly,
-                        false,
-                        model.as_deref(),
-                        *background,
-                        capacity,
+                        ManagedSubagentCall {
+                            call: entry.call,
+                            description,
+                            prompt,
+                            isolation: SubagentIsolation::ReadOnly,
+                            apply_patch: false,
+                            model: model.as_deref(),
+                            background: *background,
+                            capacity,
+                        },
                     )
                     .await
                 {
@@ -1019,14 +1035,16 @@ impl<P: Provider> Agent<P> {
                         self.dispatch_managed_subagent(
                             store,
                             manager,
-                            entry.call,
-                            description,
-                            prompt,
-                            SubagentIsolation::Worktree,
-                            *apply_patch,
-                            model.as_deref(),
-                            *background,
-                            capacity,
+                            ManagedSubagentCall {
+                                call: entry.call,
+                                description,
+                                prompt,
+                                isolation: SubagentIsolation::Worktree,
+                                apply_patch: *apply_patch,
+                                model: model.as_deref(),
+                                background: *background,
+                                capacity,
+                            },
                         )
                         .await
                     } else {

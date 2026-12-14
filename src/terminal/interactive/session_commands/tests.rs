@@ -1898,7 +1898,18 @@ async fn utility_calls_that_cannot_be_routed_move_the_agent_back_and_restore_the
 #[tokio::test]
 async fn the_help_rows_for_plan_and_escalate_run_through_the_real_handlers() {
     for (name, documented) in [
-        ("/plan", vec!["on", "off", "execute [--auto]", "status"]),
+        (
+            "/plan",
+            vec![
+                "on",
+                "off",
+                "execute",
+                "--auto",
+                "--max-cycles N",
+                "instructions",
+                "status",
+            ],
+        ),
         ("/escalate", vec!["profile"]),
     ] {
         let row = builder::presentation::command_table::COMMANDS

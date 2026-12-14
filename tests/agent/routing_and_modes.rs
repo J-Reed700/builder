@@ -1965,6 +1965,10 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
         )
         .await
         .unwrap();
+    assert!(
+        router.workflow().is_none(),
+        "the workflow ends with the turn it drove"
+    );
 
     // Reviewer's write attempt was mechanically refused, while its read & shell ran.
     let blocked_out = fixture
@@ -2036,5 +2040,113 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
             .last()
             .and_then(|m| m.content.as_deref())
             .is_some_and(|c| c.contains("approved by reviewer (cycle 2/3)"))
+    );
+}
+
+#[tokio::test]
+async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_and_retry() {
+    use builder_app::agent::{AutomatedPlanWorkflow, WorkflowStage, pending};
+    use builder_core::domain::routing::RoutingRepository;
+
+    let mut local = routed_local_profile();
+    local.model = "qwen4-35b-a3b".into();
+    let profiles = routed_profiles(&local);
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+    let restarted_profile = local.clone();
+    let exit_plan = router.propose_plan_mode(false).unwrap();
+    router.commit(exit_plan).unwrap();
+
+    // First run hands off to Review (cycle 1), then stops after max_rounds=2
+    // while the reviewer is still pending (simulating a mid-review pause).
+    let mut fixture = routed_fixture(
+        local,
+        vec![
+            tool_call_msg(
+                "h1",
+                "phase_handoff",
+                json!({"outcome": "ready_for_review", "summary": "Implemented change."}),
+            ),
+            tool_call_msg("rev-read", "read_file", json!({"path": "out.txt"})),
+            tool_call_msg(
+                "h2",
+                "phase_handoff",
+                json!({"outcome": "approved", "summary": "Looks good after retry."}),
+            ),
+        ],
+    );
+    fixture.agent.max_rounds = Some(2);
+
+    router.start_workflow(AutomatedPlanWorkflow::new(3, true));
+    let paused = fixture
+        .agent
+        .run_with_options(
+            &mut fixture.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+                subagents: None,
+            },
+        )
+        .await;
+    assert!(
+        paused.is_err(),
+        "first run pauses at max_rounds=2 mid-review"
+    );
+
+    let workflow = router
+        .workflow()
+        .expect("workflow stays active after mid-review pause");
+    assert!(!workflow.is_finished());
+    assert_eq!(workflow.stage(), WorkflowStage::Reviewing { cycle: 1 });
+    assert!(workflow.blocks_writes());
+    assert!(pending(
+        &fixture.store.messages(&fixture.agent.session).unwrap()
+    ));
+
+    // The stage is saved with the session's routing, so a new process
+    // (`builder resume`, then `/retry`) finishes from Reviewing cycle 1.
+    let saved = fixture
+        .store
+        .routing(&fixture.agent.session)
+        .unwrap()
+        .expect("routing saved at the pause");
+    assert_eq!(
+        saved.workflow.map(|record| record.stage),
+        Some(WorkflowStage::Reviewing { cycle: 1 })
+    );
+    let mut router = MacroPhaseRouter::new("local".into(), restarted_profile, profiles);
+    router.restore(&saved);
+    fixture.agent.max_rounds = Some(6);
+    fixture
+        .agent
+        .run_with_options(
+            &mut fixture.store,
+            &mut |_| {},
+            &mut |_| true,
+            RunOptions {
+                router: Some(&mut router),
+                subagents: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(router.workflow().is_none());
+    assert_eq!(
+        fixture
+            .store
+            .routing(&fixture.agent.session)
+            .unwrap()
+            .and_then(|record| record.workflow),
+        None
+    );
+    let messages = fixture.store.messages(&fixture.agent.session).unwrap();
+    assert!(!pending(&messages));
+    assert!(
+        messages
+            .last()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|c| c.contains("approved by reviewer (cycle 1/3)"))
     );
 }

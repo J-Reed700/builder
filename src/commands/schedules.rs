@@ -379,23 +379,43 @@ mod tests {
             .iter()
             .map(|option| option.term.split_whitespace().next().unwrap().to_owned())
             .collect();
-        // Every documented term is a real subcommand, and every subcommand is documented.
-        for verb in [
-            "add", "list", "show", "pause", "resume", "delete", "run", "history",
-        ] {
+        // Every shortcut, subcommand, and flag the parser accepts is documented.
+        let expected = [
+            "every",
+            "in",
+            "at",
+            "add",
+            "--every",
+            "--at",
+            "--in",
+            "--cron",
+            "--timezone",
+            "--name",
+            "--allow-writes",
+            "--timeout",
+            "list",
+            "show",
+            "pause",
+            "resume",
+            "delete",
+            "run",
+            "history",
+            "--limit",
+            "--json",
+        ];
+        for item in expected {
             assert!(
-                terms.contains(&verb.to_owned()),
-                "/schedule help omits {verb}"
+                terms.contains(&item.to_owned()),
+                "/schedule help omits {item}"
             );
         }
-        assert_eq!(
-            terms.len(),
-            9,
-            "the --json flag is the ninth documented term"
-        );
-        // Each subcommand parses, in the shape the row documents.
+        assert_eq!(terms.len(), expected.len());
+        // Each shortcut and subcommand parses, in the shape the row documents.
         for sample in [
             "/schedule",
+            "/schedule every 30m check status",
+            "/schedule in 20m check status",
+            "/schedule at 2025-01-01T00:00:00Z check status",
             "/schedule --json list",
             "/schedule add --every 1h 'task'",
             "/schedule add --at 2025-01-01T00:00:00Z 'task'",

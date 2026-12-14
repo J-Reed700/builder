@@ -535,14 +535,17 @@ fn apply(
                 )));
             }
             check_tip(store, id, expected_tip, "undoing")?;
-            undo(
+            let undone = undo(
                 shared,
                 store,
                 id,
                 turns,
                 restore_files,
                 confirm == Some(true),
-            )?
+            )?;
+            // The turn an automated workflow drove was undone.
+            builder_app::session::end_stored_workflow(store, id)?;
+            undone
         }
     })
 }

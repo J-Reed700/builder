@@ -302,10 +302,12 @@ impl<P: Provider> Agent<P> {
             store,
             emit,
             approve,
-            BudgetEnd::Pause,
             &mut allowance,
-            mode,
-            options.subagents,
+            LoopConfig {
+                budget_end: BudgetEnd::Pause,
+                mode,
+                subagents: options.subagents,
+            },
         )
         .await
     }
@@ -323,13 +325,15 @@ impl<P: Provider> Agent<P> {
             store,
             emit,
             approve,
-            budget_end,
             allowance,
-            Mode {
-                review: self.review.is_some(),
-                ..Mode::default()
+            LoopConfig {
+                budget_end,
+                mode: Mode {
+                    review: self.review.is_some(),
+                    ..Mode::default()
+                },
+                subagents: None,
             },
-            None,
         )
         .await
     }
@@ -411,17 +415,26 @@ struct Mode {
     review: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Per-run loop configuration passed to [`run_loop`].
+struct LoopConfig {
+    budget_end: BudgetEnd,
+    mode: Mode,
+    subagents: Option<Arc<SubagentManager>>,
+}
+
 async fn run_loop<P: Provider>(
     mut access: Access<'_, P>,
     store: &mut impl Repositories,
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Approval<'_>) -> bool,
-    budget_end: BudgetEnd,
     allowance: &mut OutputAllowance,
-    mode: Mode,
-    subagents: Option<Arc<SubagentManager>>,
+    config: LoopConfig,
 ) -> Result<()> {
+    let LoopConfig {
+        budget_end,
+        mode,
+        subagents,
+    } = config;
     if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
     }
