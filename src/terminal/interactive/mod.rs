@@ -315,15 +315,11 @@ pub(crate) async fn run(
         if line.is_empty() {
             continue;
         }
-        // `<command> help` shows a command's options instead of running it.
-        // Only a known command with `help` as its sole argument is
-        // intercepted, so ordinary prompts are never touched.
-        if line.starts_with('/')
-            && let Some((name, rest)) = line.split_once(char::is_whitespace)
-            && rest.trim().eq_ignore_ascii_case("help")
-            && let Some(command) = ui::find_for_help(name)
-        {
-            println!("\n{}", ui::command_detail(command, ui::panel::width()));
+        // Any help request (`/help`, `/help <cmd>`, `<cmd> help|--help|-h`,
+        // `<cmd> <subcmd> --help|-h`) renders immediately without queuing behind
+        // compaction or running the command.
+        if let Some(request) = ui::parse_help_request(line) {
+            print_help_request(request);
             continue;
         }
         if compaction_task.is_some() {
@@ -345,15 +341,9 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/help" || command.starts_with("/help ") => {
-                match command.strip_prefix("/help").unwrap_or("").trim() {
-                    "" => println!("\n{}", ui::help(ui::panel::width())),
-                    name => match ui::find_for_help(name) {
-                        Some(command) => {
-                            println!("\n{}", ui::command_detail(command, ui::panel::width()))
-                        }
-                        None => println!("Unknown command {name:?}. Type /help for the full list."),
-                    },
-                }
+                print_help_request(
+                    ui::parse_help_request(command).unwrap_or(ui::HelpRequest::Overview),
+                );
             }
             command if command == "/schedule" || command.starts_with("/schedule ") => {
                 let result = crate::commands::schedules::parse_slash(command).and_then(|args| {
@@ -560,8 +550,10 @@ pub(crate) async fn run(
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
                 stop_memory_task(&mut memory_task).await;
-                if let Err(error) = handle_undo_command(command, agent, store) {
-                    report(&error);
+                match handle_undo_command(command, agent, store) {
+                    // The turn the workflow drove was undone.
+                    Ok(()) => state.router.end_workflow(),
+                    Err(error) => report(&error),
                 }
             }
             "/compact" => {
@@ -604,6 +596,7 @@ pub(crate) async fn run(
                 }
             }
             "/retry" => {
+                // An automated workflow the paused turn was in goes on.
                 if let Err(error) = drive_foreground(
                     agent,
                     store,
@@ -636,6 +629,7 @@ pub(crate) async fn run(
                         );
                         match agent.submit(store, &text) {
                             Ok(()) => {
+                                state.router.end_workflow();
                                 if let Err(error) = drive_foreground(
                                     agent,
                                     store,
@@ -676,6 +670,8 @@ pub(crate) async fn run(
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 match sent {
                     Ok(()) => {
+                        // A new instruction ends an automated workflow left paused.
+                        state.router.end_workflow();
                         if let Err(error) = drive_foreground(
                             agent,
                             store,
@@ -701,6 +697,8 @@ pub(crate) async fn run(
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 match sent {
                     Ok(()) => {
+                        // A new instruction ends an automated workflow left paused.
+                        state.router.end_workflow();
                         if let Err(error) = drive_foreground(
                             agent,
                             store,
@@ -730,6 +728,18 @@ pub(crate) async fn run(
         &agent.session[..8]
     );
     Ok(())
+}
+
+fn print_help_request(request: ui::HelpRequest) {
+    match request {
+        ui::HelpRequest::Overview => println!("\n{}", ui::help(ui::panel::width())),
+        ui::HelpRequest::Detail(command) => {
+            println!("\n{}", ui::command_detail(command, ui::panel::width()))
+        }
+        ui::HelpRequest::Unknown(name) => {
+            println!("Unknown command {name:?}. Type /help for the full list.")
+        }
+    }
 }
 
 fn approval_label(mode: ApprovalMode) -> &'static str {

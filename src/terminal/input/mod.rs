@@ -31,7 +31,12 @@ pub fn unknown_command(text: &str) -> Option<String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    if let Some(command) = crate::terminal::ui::find_for_help(word) {
+    // Commands are lowercase; only an exact-case known command reached here
+    // with arguments it does not take. Wrong-case input (e.g. `/PLAN`) falls
+    // through to `nearest` below for a "Did you mean /plan?" hint.
+    if !name.chars().any(|c| c.is_ascii_uppercase())
+        && let Some(command) = crate::terminal::ui::find_for_help(word)
+    {
         let usage = if command.usage == command.name {
             format!("{word} takes no arguments")
         } else {

@@ -189,6 +189,7 @@ Besides `request_id`, `session`, `operation`, `profile`, `workspace` and `approv
 - `model`: a model for the chat, in the grammar of `/model` on the chat's own profile. It is saved as the chat's `model` override. A `<profile>/<model>` that names another profile is a 400; use `switch_profile`.
 - `overrides`: `["key=value", ...]`, saved with the chat. Keys that are refused (below) are a 400 that names the key, and nothing is created or saved.
 - `plan_mode`: plan mode for this run. Writes and shell execution are blocked, as with `/plan on`. Each run sets it from its own request. Where routing stands after a run, plan mode included, is saved with the chat (as the terminal saves it), so `builder resume` continues from there.
+- `auto_execute`: start the automated Implement and Review workflow, as `/plan execute --auto` does (400 with `plan_mode`). The workflow is saved with the chat's routing: a `retry` goes on with a paused one, also after a host restart, and a new message ends it. A background subagent report delivered by the host does not.
 - `approval` tightens or keeps the host's mode for this run and is not saved with the chat. A chat started in the terminal with `--approval read-only` is locked: its runs are read-only whatever `approval` asks, and the run's `approval_mode` says so.
 
 A saved chat runs on its own profile. Sending a different `profile` for it is a 400 that points to `switch_profile`.

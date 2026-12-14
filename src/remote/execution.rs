@@ -16,7 +16,7 @@ use axum::{
 };
 use builder_app::{
     agent::{
-        Agent, AgentEvent, ApprovalMode, RunOptions, SubagentActivity,
+        Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
         mcp_bridge::ExtensionRuntime,
         permissions::{ApprovalChoice, ShellGrant},
     },
@@ -120,6 +120,8 @@ pub(super) async fn trigger_background_followup(
             model: None,
             overrides: None,
             plan_mode: false,
+            auto_execute: false,
+            background_report: true,
         }),
     )
     .await
@@ -216,6 +218,15 @@ struct RunRequest {
     /// Plan mode for this run only: writes and shell execution are blocked.
     #[serde(default)]
     plan_mode: bool,
+    /// Arm the automated Implement <-> Review workflow for this run (equivalent
+    /// to `/plan execute --auto`). Cannot be combined with `plan_mode`.
+    #[serde(default)]
+    auto_execute: bool,
+    /// The host delivering background subagent reports, not a message the
+    /// person sent: it leaves a paused automated workflow standing. Never
+    /// read from a request body.
+    #[serde(skip)]
+    background_report: bool,
 }
 
 impl RunRequest {
@@ -231,6 +242,12 @@ impl RunRequest {
 async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest>) -> Response {
     if Uuid::parse_str(&request.request_id).is_err() {
         return problem(StatusCode::BAD_REQUEST, "request_id must be a UUID");
+    }
+    if request.plan_mode && request.auto_execute {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "auto_execute cannot be combined with plan_mode",
+        );
     }
     if let RunAction::Message { prompt } = &request.operation
         && (prompt.trim().is_empty() || prompt.len() > 64 * 1024)
@@ -822,7 +839,23 @@ async fn drive_run(
         result = tokio::time::timeout(Duration::from_secs(3600), async {
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
             else {
-                let router = (request.plan_mode || router.is_active()).then_some(&mut router);
+                // The workflow is the router's and saved with the chat's
+                // routing: `auto_execute` starts one, a retry goes on with a
+                // paused one, and a new message from the person ends it. A
+                // background report is not a new instruction.
+                if request.auto_execute {
+                    let workflow = AutomatedPlanWorkflow::new(
+                        router.routing().max_review_cycles,
+                        router.routing().reviewer.is_some(),
+                    );
+                    router.start_workflow(workflow);
+                } else if matches!(request.operation, RunAction::Message { .. })
+                    && !request.background_report
+                {
+                    router.end_workflow();
+                }
+                let router = (request.plan_mode || router.workflow().is_some() || router.is_active())
+                    .then_some(&mut router);
                 agent
                     .run_with_options(
                         &mut store,

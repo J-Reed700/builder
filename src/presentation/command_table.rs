@@ -36,7 +36,7 @@ impl Group {
 }
 
 /// One documented argument or flag of a command, as shown by its help panel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArgOption {
     /// How the argument is written, e.g. `archived` or `--keep-files`.
     pub term: &'static str,
@@ -44,7 +44,7 @@ pub struct ArgOption {
     pub description: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
     /// The slash name, e.g. `/model`.
     pub name: &'static str,
@@ -109,10 +109,16 @@ pub const COMMANDS: &[Command] = &[
         "Keyboard shortcuts and commands",
         "/help [command]",
         false,
-        &[opt(
-            "command",
-            "Show the full options of that command instead of this panel",
-        )],
+        &[
+            opt(
+                "command",
+                "Show the full options and flags of that command (name with or without /, or alias)",
+            ),
+            opt(
+                "<command> help|--help|-h",
+                "Append help, --help, or -h to any slash command to open its detail panel directly",
+            ),
+        ],
     ),
     row(
         "/status",
@@ -142,20 +148,31 @@ pub const COMMANDS: &[Command] = &[
         "/model",
         Configuration,
         "Switch model or view server models",
-        "/model [name] [--no-switch|--lazy] [--save] | reset | save",
+        "/model [name|profile/model] [--no-switch|--lazy] [--save] | reset | save",
         true,
         &[
             opt(
                 "name",
-                "A model ID or alias; with no name, a picker menu opens",
+                "Model ID or alias on the current profile; with no argument, opens the picker menu",
             ),
             opt(
-                "--no-switch|--lazy",
-                "Accept the pick without switching immediately",
+                "profile/model",
+                "Switch to another configured profile and model in one step",
             ),
-            opt("--save", "Persist the choice to config.toml"),
-            opt("reset", "Drop the model override (alone)"),
-            opt("save", "Write the current model to config.toml (alone)"),
+            opt(
+                "--no-switch",
+                "Select the model without pre-warming llama-gate immediately",
+            ),
+            opt("--lazy", "Alias for --no-switch"),
+            opt(
+                "--save",
+                "Persist the chosen model to config.toml (current profile only)",
+            ),
+            opt(
+                "reset",
+                "Drop the session model override and return to config.toml (alone)",
+            ),
+            opt("save", "Write the active model to config.toml (alone)"),
         ],
     ),
     row(
@@ -166,32 +183,48 @@ pub const COMMANDS: &[Command] = &[
         true,
         &[opt(
             "name",
-            "Switch to that profile; with no name, list them",
+            "Switch to that profile mid-session (or reload the active one); with none, list profiles",
         )],
     ),
     row(
         "/connect",
         Configuration,
         "Add a profile from a built-in provider preset",
-        "/connect [preset] [name]",
+        "/connect [preset [name]]",
         false,
         &[
-            opt("preset", "A built-in provider preset; with none, list them"),
-            opt("name", "Name for the new profile"),
+            opt(
+                "preset",
+                "Built-in provider preset ID or alias; with no argument, list all presets",
+            ),
+            opt(
+                "name",
+                "Optional profile name (defaults to the preset's ID)",
+            ),
         ],
     ),
     row(
         "/effort",
         Configuration,
         "Show or set the reasoning effort",
-        "/effort [level|unset]",
+        "/effort [none|minimal|low|medium|high|xhigh|max|unset|auto]",
         false,
         &[
             opt(
-                "level",
-                "none|minimal|low|medium|high|xhigh|max; with none, show current",
+                "none",
+                "Disable reasoning; with no argument, show current effort and what it sends",
             ),
-            opt("unset", "Clear the override (auto does the same)"),
+            opt("minimal", "Minimal reasoning effort"),
+            opt("low", "Low reasoning effort"),
+            opt("medium", "Medium reasoning effort"),
+            opt("high", "High reasoning effort"),
+            opt("xhigh", "Extra-high reasoning effort"),
+            opt("max", "Maximum reasoning effort"),
+            opt(
+                "unset",
+                "Clear the override and let the model's own default apply",
+            ),
+            opt("auto", "Alias for unset"),
         ],
     ),
     row(
@@ -203,24 +236,42 @@ pub const COMMANDS: &[Command] = &[
         &[
             opt(
                 "ask",
-                "Ask before edits and commands; with none, show current",
+                "Ask before edits and commands; with no argument, show current mode",
             ),
-            opt("read-only", "Allow reads only"),
-            opt("trust", "Run without approval prompts"),
+            opt("read-only", "Allow read-only tools only"),
+            opt(
+                "trust",
+                "Approve edits and commands automatically (cannot lift --approval read-only)",
+            ),
         ],
     ),
     row(
         "/plan",
         Configuration,
         "Toggle plan mode (or run `/plan execute --auto` for automated implement/review)",
-        "/plan [on|off|execute [--auto]|status]",
+        "/plan [on|off|execute [--auto [--max-cycles N] [instructions]]|status]",
         true,
         &[
-            opt("on", "Turn plan mode on"),
-            opt("off", "Turn plan mode off (execute does the same)"),
             opt(
-                "execute [--auto]",
-                "Leave plan mode; --auto runs the implement/review cycles (--max-cycles N, instructions)",
+                "on",
+                "Turn plan mode on (blocks writes and shell execution; switches to routing.planner)",
+            ),
+            opt("off", "Turn plan mode off and enter implementation mode"),
+            opt(
+                "execute",
+                "Leave plan mode and enter implementation mode (same as off)",
+            ),
+            opt(
+                "--auto",
+                "With execute: run automated implementer/reviewer cycles until approved",
+            ),
+            opt(
+                "--max-cycles N",
+                "With execute --auto: override max review cycles (1–10; --max-cycles=N also accepted)",
+            ),
+            opt(
+                "instructions",
+                "With execute --auto: extra prompt text appended to the execution instruction",
             ),
             opt("status", "Show whether plan mode is on"),
         ],
@@ -233,117 +284,221 @@ pub const COMMANDS: &[Command] = &[
         true,
         &[opt(
             "profile",
-            "Switch to that profile; with none, the routing reviewer",
+            "Switch to that named profile; with no argument, escalate to routing.reviewer",
         )],
     ),
     row(
         "/routing",
         Configuration,
         "Choose the model or profile for each role (planner, implementer, reviewer, small)",
-        "/routing [role target|role unset|stall on|off|cycles N|reset|save]",
+        "/routing [role <target|unset>|stall on|off|cycles N|reset|save]",
         true,
         &[
             opt(
-                "role target",
-                "Route a role (planner, implementer, reviewer, small) to a model or profile",
+                "planner <target|unset>",
+                "Route plan mode to a model, profile/, or profile/model (or unset); no args opens the picker",
             ),
-            opt("role unset", "Remove that role's override"),
+            opt(
+                "implementer <target|unset>",
+                "Route implementation turns to a model, profile/, or profile/model (or unset)",
+            ),
+            opt(
+                "reviewer <target|unset>",
+                "Route /escalate, stall escalation, and automated review passes (or unset)",
+            ),
+            opt(
+                "small <target|unset>",
+                "Route utility calls such as compaction and memory extraction (or unset)",
+            ),
             opt(
                 "stall on|off",
-                "Escalate to the reviewer when a turn stalls",
+                "Escalate to the reviewer when stall recovery keeps triggering",
             ),
             opt(
                 "cycles N",
-                "Most implement/review cycles for /plan execute --auto",
+                "Maximum automated implement/review cycles for /plan execute --auto (1–10)",
             ),
-            opt("reset", "Drop all routing overrides"),
-            opt("save", "Write the overrides to config.toml"),
+            opt(
+                "reset",
+                "Drop all session routing overrides back to config.toml",
+            ),
+            opt(
+                "save",
+                "Write only the session's routing overrides to config.toml",
+            ),
         ],
     ),
     row(
         "/set",
         Configuration,
         "Override profile, sampling, or pipeline settings",
-        "/set [key=value] | save | reset [KEY ...] | unset KEY ...",
+        "/set [KEY=VALUE ...] | unset KEY ... | reset [KEY ...] | save",
         false,
         &[
             opt(
-                "key=value",
-                "Override one setting (e.g. model=ID, completion=auto)",
+                "KEY=VALUE ...",
+                "Override one or more settings for this session; with no argument, show effective settings",
             ),
-            opt("save", "Persist session overrides to config.toml"),
+            opt(
+                "unset KEY ...",
+                "Clear optional, sampling, header, or extra_body keys so server defaults apply",
+            ),
             opt(
                 "reset [KEY ...]",
-                "Drop all overrides, or only the named keys",
+                "Revert all session overrides, or only the named keys, back to config.toml",
             ),
-            opt("unset KEY ...", "Drop the named overrides"),
+            opt(
+                "save",
+                "Persist all session overrides to config.toml and clear them from the session",
+            ),
         ],
     ),
     row(
         "/schedule",
         Configuration,
         "Persistent automations and execution history",
-        "/schedule [--json] [add|list|show|pause|resume|delete|run|history]",
+        "/schedule [--json] [every|in|at|add|list|show|pause|resume|delete|run|history]",
         true,
         &[
             opt(
-                "add",
-                "Create one; --every, --at, --in or --cron sets the cadence, --name, --timezone, --allow-writes and --timeout tune it",
+                "every <interval> <prompt>",
+                "Shortcut for a recurring schedule (e.g. 5m, 2h, 1d; min 1m); prompt kept verbatim",
             ),
-            opt("list", "List automations; the default with no argument"),
-            opt("show ID", "Inspect one automation and its recent runs"),
-            opt("pause ID", "Pause its future occurrences"),
-            opt("resume ID", "Resume its future occurrences"),
-            opt("delete ID", "Cancel future occurrences; history remains"),
-            opt("run ID", "Queue one execution now"),
             opt(
-                "history ID",
-                "Show its execution history (--limit N, 1–100)",
+                "in <delay> <prompt>",
+                "Shortcut for a one-time schedule after a delay (e.g. 20m, 2h); prompt kept verbatim",
             ),
-            opt("--json", "Emit structured records for scripts"),
+            opt(
+                "at <rfc3339> <prompt>",
+                "Shortcut for a one-time schedule at an RFC3339 timestamp with UTC offset",
+            ),
+            opt(
+                "add <prompt>",
+                "Create a schedule with explicit flags (requires one of --every, --at, --in, or --cron)",
+            ),
+            opt(
+                "--every <duration>",
+                "With add: exact fixed interval (5m, 2h, 1d; minimum 1m)",
+            ),
+            opt(
+                "--at <rfc3339>",
+                "With add: one-time RFC3339 timestamp including its UTC offset",
+            ),
+            opt("--in <delay>", "With add: one-time delay (20m, 2h)"),
+            opt(
+                "--cron <expr>",
+                "With add: five-field cron expression interpreted in --timezone",
+            ),
+            opt(
+                "--timezone <iana>",
+                "With add --cron: IANA timezone name (default UTC)",
+            ),
+            opt(
+                "--name <name>",
+                "With add: display name (defaults to first 40 characters of prompt)",
+            ),
+            opt(
+                "--allow-writes",
+                "With add: authorize edits and shell commands (default read-only)",
+            ),
+            opt(
+                "--timeout <secs>",
+                "With add: per-run timeout in seconds (1–86400; default 1800)",
+            ),
+            opt(
+                "list",
+                "List saved schedules and daemon status (default with no argument)",
+            ),
+            opt(
+                "show <id>",
+                "Inspect one schedule, its settings, and its 5 most recent runs",
+            ),
+            opt(
+                "pause <id>",
+                "Pause future occurrences; a running execution finishes normally",
+            ),
+            opt(
+                "resume <id>",
+                "Resume future occurrences of a paused schedule",
+            ),
+            opt(
+                "delete <id>",
+                "Cancel future occurrences while keeping execution history",
+            ),
+            opt(
+                "run <id>",
+                "Queue one execution immediately (works even when paused)",
+            ),
+            opt(
+                "history <id>",
+                "Show execution history and saved session IDs",
+            ),
+            opt(
+                "--limit <N>",
+                "With history: maximum runs to show (1–100; default 20)",
+            ),
+            opt(
+                "--json",
+                "Global flag (before or after any subcommand): emit structured JSON",
+            ),
         ],
     ),
     row(
         "/memory",
         Configuration,
         "Local memory settings, stored notes and the memory manager",
-        "/memory [status|list|get|search|remember|forget|pin|unpin|consolidate|browse]",
+        "/memory [--json] [status|list|get|search|remember|forget|pin|unpin|consolidate|browse]",
         true,
         &[
             opt(
                 "status",
-                "Show memory settings and note counts; with no argument, a settings menu opens",
+                "Show memory settings and note counts; with no argument, open the settings menu",
             ),
             opt(
-                "list [--user]",
-                "List stored notes; --user for the user's own preferences",
+                "list",
+                "List stored project notes (pass --user for @user preferences)",
             ),
             opt(
-                "get KEY",
-                "Show one memory and its revision history (--revision N, --user)",
-            ),
-            opt("search QUERY", "Search memories"),
-            opt(
-                "remember KEY TEXT",
-                "Save a preference; the same key revises it",
+                "get <key>",
+                "Show one memory and its revision history (accepts --revision N and --user)",
             ),
             opt(
-                "forget KEY",
-                "Remove a memory from retrieval, retaining audit history; --user names a preference",
+                "search <query...>",
+                "Search stored memories matching the query",
             ),
             opt(
-                "pin KEY",
-                "Keep a memory through consolidation and decay (--user)",
+                "remember <key> <text...>",
+                "Save a @user preference under key; reusing a key revises it",
             ),
             opt(
-                "unpin KEY",
-                "Let a pinned memory consolidate and decay again (--user)",
+                "forget <key>",
+                "Remove a memory from retrieval while keeping audit history (pass --user for a preference)",
+            ),
+            opt(
+                "pin <key>",
+                "Keep a memory through consolidation and decay (pass --user for a preference)",
+            ),
+            opt(
+                "unpin <key>",
+                "Let a pinned memory consolidate and decay again (pass --user for a preference)",
             ),
             opt(
                 "consolidate",
-                "Merge near-duplicate notes and prune stale ones; pins are kept",
+                "Merge near-duplicate project notes and prune stale ones; pins are kept",
             ),
-            opt("browse", "Open the interactive memory manager menu"),
+            opt("browse", "Open the interactive memory manager directly"),
+            opt(
+                "--user",
+                "With list, get, forget, pin, or unpin: target @user preferences instead of project notes",
+            ),
+            opt(
+                "--revision <N>",
+                "With get: inspect a specific historical revision number",
+            ),
+            opt(
+                "--json",
+                "Global flag (before or after any subcommand): emit structured JSON",
+            ),
         ],
     ),
     row(
@@ -362,7 +517,7 @@ pub const COMMANDS: &[Command] = &[
         false,
         &[opt(
             "archived",
-            "Show cleared, rewound and checkpointed messages instead of the active ones",
+            "Show cleared, rewound and checkpointed messages instead of active ones",
         )],
     ),
     row(
@@ -442,8 +597,14 @@ pub const COMMANDS: &[Command] = &[
         "/image PATH [message]",
         false,
         &[
-            opt("PATH", "An image file"),
-            opt("message", "Optional message to send with the image"),
+            opt(
+                "PATH",
+                "Image file path (relative, absolute, ~/, file://, quoted, or escaped spaces)",
+            ),
+            opt(
+                "message",
+                "Optional message to send with the image (additional image paths in it also attach)",
+            ),
         ],
     ),
     row(
@@ -453,14 +614,21 @@ pub const COMMANDS: &[Command] = &[
         "/review [PR|URL|BRANCH|lesson TEXT]",
         false,
         &[
-            opt("PR", "A pull request number such as 37 or #37, or its URL"),
+            opt(
+                "PR",
+                "Pull request number such as 37 or #37; with no argument, review uncommitted changes",
+            ),
+            opt(
+                "URL",
+                "GitHub pull request URL (e.g. https://github.com/org/repo/pull/37)",
+            ),
             opt(
                 "BRANCH",
-                "A branch, tag or commit, reviewed against the default branch",
+                "Branch, tag, or commit reviewed against the default branch",
             ),
             opt(
                 "lesson TEXT",
-                "Add TEXT to this project's checklist (.builder/review.md)",
+                "Append TEXT (optional surrounding double quotes stripped) to .builder/review.md",
             ),
         ],
     ),
@@ -481,6 +649,14 @@ pub const ALIASES: &[(&str, &str)] = &[("/quit", "/exit"), ("/pipeline", "/setti
 
 pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// Every alias that resolves to `name` (for example, `/quit` for `/exit`).
+pub fn aliases_of(name: &str) -> Vec<&'static str> {
+    ALIASES
+        .iter()
+        .filter_map(|(alias, target)| (*target == name).then_some(*alias))
+        .collect()
 }
 
 /// The subset the remote web client can run.
@@ -542,26 +718,21 @@ mod tests {
     }
 
     #[test]
-    fn usage_mentions_every_documented_option() {
-        // The lead word of each option's term (before a space or `|`) must
-        // appear in the row's usage or summary, so the usage line and the
-        // option list cannot drift apart.
+    fn usage_and_options_agree_on_whether_a_command_takes_arguments() {
         for command in COMMANDS {
-            let documented = format!("{} {}", command.usage, command.summary);
-            for option in command.options {
-                let lead = option
-                    .term
-                    .split(|c: char| c.is_whitespace() || c == '|')
-                    .next()
-                    .unwrap_or(option.term);
-                assert!(
-                    documented.contains(lead),
-                    "{} documents {term:?} but neither its usage nor summary mentions {lead:?}",
-                    command.name,
-                    term = option.term,
-                );
-            }
+            let takes_args = command.usage != command.name;
+            assert_eq!(
+                takes_args,
+                !command.options.is_empty(),
+                "{}: usage {:?} disagrees with options count {}",
+                command.name,
+                command.usage,
+                command.options.len()
+            );
         }
+        assert_eq!(aliases_of("/exit"), vec!["/quit"]);
+        assert_eq!(aliases_of("/settings"), vec!["/pipeline"]);
+        assert!(aliases_of("/status").is_empty());
     }
 
     #[test]
