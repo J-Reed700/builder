@@ -1082,23 +1082,18 @@ mod tests {
     }
 
     /// The `/effort` help row must stay in step with `parse_effort`: every
-    /// level the parser accepts is documented in the row, and the row's other
-    /// documented forms (`unset`, the no-argument show) parse the same way.
+    /// level and synonym the parser accepts has its own option row.
     #[test]
     fn the_help_row_documents_every_effort_level_the_parser_accepts() {
         let row = builder::presentation::command_table::COMMANDS
             .iter()
             .find(|command| command.name == "/effort")
             .expect("the /effort row is in the command table");
-        let level = row
-            .options
-            .iter()
-            .find(|option| option.term == "level")
-            .expect("the level option is documented");
+        let terms: Vec<&str> = row.options.iter().map(|option| option.term).collect();
         for effort in ReasoningEffort::ALL {
             assert!(
-                level.description.contains(effort.as_str()),
-                "`/effort` help omits level {}",
+                terms.contains(&effort.as_str()),
+                "`/effort` help omits level option {}",
                 effort.as_str()
             );
             assert!(matches!(
@@ -1108,15 +1103,37 @@ mod tests {
         }
         // The row's other documented forms parse as documented.
         assert!(matches!(parse_effort(""), Ok(EffortRequest::Show)));
-        assert!(matches!(parse_effort("unset"), Ok(EffortRequest::Unset)));
-        // The `auto` synonym the parser accepts for `unset` is documented.
-        assert!(
-            row.options
-                .iter()
-                .any(|option| option.term == "unset" && option.description.contains("auto"))
-        );
+        for clear in ["unset", "auto"] {
+            assert!(terms.contains(&clear), "`/effort` help omits {clear:?}");
+            assert!(matches!(parse_effort(clear), Ok(EffortRequest::Unset)));
+        }
+        assert_eq!(terms.len(), ReasoningEffort::ALL.len() + 2);
         // A level the parser refuses is not documented.
         assert!(parse_effort("extreme").is_err());
+    }
+
+    /// The `/model` help row must document every flag and form the handler accepts.
+    #[test]
+    fn the_help_row_for_model_documents_every_flag_and_form() {
+        let row = builder::presentation::command_table::COMMANDS
+            .iter()
+            .find(|command| command.name == "/model")
+            .expect("the /model row is in the command table");
+        let terms: Vec<&str> = row.options.iter().map(|option| option.term).collect();
+        for expected in [
+            "name",
+            "profile/model",
+            "--no-switch",
+            "--lazy",
+            "--save",
+            "reset",
+            "save",
+        ] {
+            assert!(
+                terms.contains(&expected),
+                "`/model` help omits {expected:?}"
+            );
+        }
     }
 
     /// The `/set` help row must stay in step with `handle_set_command`: every
@@ -1153,7 +1170,7 @@ mod tests {
                 .iter()
                 .any(|option| option.term == word || option.term.starts_with(word))
         };
-        for word in ["key=value", "save", "reset", "unset"] {
+        for word in ["KEY=VALUE", "save", "reset", "unset"] {
             assert!(documents(word), "`/set` help omits {word:?}");
         }
         // The assignment the row documents lands as an override.
