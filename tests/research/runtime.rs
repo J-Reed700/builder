@@ -1310,6 +1310,26 @@ async fn a_check_that_never_ran_cannot_be_rechecked() {
 }
 
 #[tokio::test]
+async fn only_a_check_this_session_recorded_is_rechecked() {
+    let mut f = Fixture::new();
+    f.run("plan", plan()).await.unwrap();
+    f.run("check", verify("test -f consumer.rs")).await.unwrap();
+    let later = f
+        .store
+        .create("research", "test", f.workspace.root(), SYSTEM)
+        .unwrap();
+    let earlier = std::mem::replace(&mut f.session, later);
+    f.store
+        .append(&f.session, &Message::text(Role::User, "Check it again"))
+        .unwrap();
+    let error = f
+        .run("again", recheck(&format!("{earlier}:check")))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("another session"), "{error:#}");
+}
+
+#[tokio::test]
 async fn a_check_call_that_failed_is_cleared_by_the_same_call_passing() {
     let mut f = Fixture::new();
     let later = Request::Verify {
@@ -1372,6 +1392,14 @@ async fn reviews_stop_after_the_configured_needs_work_rounds_and_the_last_object
     assert_eq!(spent["limit_reached"], true);
     assert_eq!(spent["verdict"], "needs_work");
     assert_eq!(spent["reason"], "File existence does not test the contract");
+    // Restating the objection spent no round: one more allowed runs a reviewer.
+    let raised = PipelineSettings {
+        review_rounds: 2,
+        ..PipelineSettings::default()
+    };
+    let status =
+        research::status_with_settings(&f.store, &f.session, &f.workspace, &raised).unwrap();
+    assert_eq!(status["review_rounds_left"], 1);
 
     f.run_with(
         &NoModel,

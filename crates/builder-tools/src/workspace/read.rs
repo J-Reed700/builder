@@ -220,10 +220,12 @@ impl Workspace {
         ensure!(!query.is_empty(), "Search query cannot be empty");
         // Too much context is a request for the most there is, not an error
         // worth a retry: it is served at the cap, and the result says so.
+        // With no match the result stays empty, as a search that found
+        // nothing reads.
         let capped = context_lines > MAX_SEARCH_CONTEXT_LINES;
         let context_lines = context_lines.min(MAX_SEARCH_CONTEXT_LINES);
         let noted = |output: String| {
-            if capped {
+            if capped && !output.is_empty() {
                 format!("{output}\n[context_lines capped at {MAX_SEARCH_CONTEXT_LINES}]")
             } else {
                 output
@@ -456,6 +458,28 @@ mod tests {
             .map(|i| PathBuf::from(format!("f{i:05}.txt")))
             .collect();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn too_much_search_context_is_served_at_the_cap_and_no_match_stays_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+        let found = workspace
+            .search_files("two", None, false, false, MAX_SEARCH_CONTEXT_LINES + 1)
+            .unwrap();
+        assert!(found.contains("a.txt:2: two"), "{found}");
+        assert!(
+            found.ends_with(&format!(
+                "\n[context_lines capped at {MAX_SEARCH_CONTEXT_LINES}]"
+            )),
+            "{found}"
+        );
+        // An empty result is how a search that found nothing reads.
+        let none = workspace
+            .search_files("absent", None, false, false, MAX_SEARCH_CONTEXT_LINES + 1)
+            .unwrap();
+        assert_eq!(none, "");
     }
 
     #[test]

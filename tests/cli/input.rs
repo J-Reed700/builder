@@ -15,6 +15,7 @@ fn pasted_source_and_paths_are_not_treated_as_slash_commands() {
         "// header\nfn main() {}",
         "/tmp is full again, can you clean it?",
         "/review\nthe auth module, line by line",
+        "/clear the cache\nand restart the server",
     ] {
         assert_eq!(unknown_command(text), None, "{text}");
     }
@@ -42,6 +43,11 @@ fn a_mistyped_or_misused_command_is_caught_rather_than_sent_to_the_model() {
     assert_eq!(
         unknown_command("/quit now").as_deref(),
         Some("/quit takes no arguments · /quit help shows its options.")
+    );
+    // Commands are lowercase; the wrong case is a typo of the right name.
+    assert_eq!(
+        unknown_command("/PLAN").as_deref(),
+        Some("Unknown command /PLAN. Did you mean /plan?")
     );
 }
 

@@ -533,6 +533,19 @@ mod tests {
     }
 
     #[test]
+    fn line_edits_read_the_field_names_of_the_sibling_edit_tools() {
+        for fields in [
+            r#"{"start_line": 1, "end_line": 1, "new": "x", "old": "y"}"#,
+            r#"{"start_line": 1, "end_line": 1, "new_text": "x", "old_text": "y"}"#,
+            r#"{"start_line": 1, "end_line": 1, "new_text": "x", "expected_old": "y"}"#,
+        ] {
+            let edit: LineEdit = serde_json::from_str(fields).unwrap();
+            assert_eq!(edit.new_text, "x");
+            assert_eq!(edit.expected_old.as_deref(), Some("y"));
+        }
+    }
+
+    #[test]
     fn line_edits_verify_expected_old_and_reject_overlaps() {
         let original = "one\ntwo\nthree\nfour\nfive\n";
         let edits = vec![
