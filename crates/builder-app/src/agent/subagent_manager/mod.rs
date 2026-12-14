@@ -33,7 +33,8 @@ use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
     subagent::{
-        SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentStartMeta, SubagentStatus,
+        SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRepository, SubagentStartMeta,
+        SubagentStatus,
     },
 };
 use builder_provider::{DynProvider, Event, Provider};
@@ -555,6 +556,20 @@ impl SubagentManager {
         taken
     }
 
+    /// Put taken completions back at the front of the queue, in their order:
+    /// their delivery failed, and they are tried again later.
+    pub fn requeue(&self, items: Vec<SubagentCompletion>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut queue = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+        for item in items.into_iter().rev() {
+            queue.push_front(item);
+        }
+        drop(queue);
+        self.bump();
+    }
+
     pub fn has_pending_approval(&self, parent_id: Option<&str>) -> bool {
         self.approvals.has_pending(parent_id)
     }
@@ -996,17 +1011,27 @@ impl SubagentManager {
             elapsed_ms,
             summary: payload.summary,
             error: payload.error,
+            report: Some(&payload.report),
         };
+        // Saved undelivered: a report queued for the parent stays so until
+        // it is in the parent's journal, so a restart finds it again.
         let _ = child_store.finish_subagent(payload.session_id, &finish_meta);
-        self.finalize_in_memory(payload, fg_tx, detach_rx);
+        let session_id = payload.session_id.to_owned();
+        if !self.finalize_in_memory(payload, fg_tx, detach_rx) {
+            // Handed to the foreground call waiting for it.
+            let _ = child_store.set_subagents_delivered(&[session_id], true);
+        }
     }
 
+    /// Settle the live entry and hand the report over: to the waiting
+    /// foreground call, or else to the completion queue. Returns whether the
+    /// report was queued.
     fn finalize_in_memory(
         &self,
         payload: FinalizePayload<'_>,
         fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
         detach_rx: &watch::Receiver<bool>,
-    ) {
+    ) -> bool {
         self.approvals.cancel_for_session(payload.session_id);
         let elapsed_ms = payload.elapsed.as_millis() as u64;
         let detached = *detach_rx.borrow();
@@ -1069,6 +1094,64 @@ impl SubagentManager {
             });
             self.bump();
         }
+        !delivered_fg
+    }
+
+    /// Find `parent`'s subagents again after a restart: mark those no process
+    /// runs any more as interrupted, and queue every report the parent has not
+    /// received, a restart's interruption notices included. Subagents this
+    /// process started are left alone; their reports reach the queue as they
+    /// finish. The caller must hold the parent's session lock, so no other
+    /// process runs them. Returns how many reports were queued.
+    pub fn recover(&self, store: &mut impl SubagentRepository, parent: &str) -> Result<usize> {
+        let known: Vec<String> = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter()
+                .filter(|e| e.snapshot.parent_id == parent)
+                .map(|e| e.snapshot.session_id.clone())
+                .collect()
+        };
+        store.interrupt_subagents(parent, &known)?;
+        let reports = store.undelivered_reports(parent)?;
+        let mut queue = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queued = 0;
+        for saved in reports {
+            let record = saved.record;
+            if known.contains(&record.session_id)
+                || queue.iter().any(|c| c.session_id == record.session_id)
+            {
+                continue;
+            }
+            queue.push_back(SubagentCompletion {
+                call_id: record.call_id,
+                session_id: record.session_id,
+                parent_id: record.parent_id,
+                description: record.description,
+                model: record.model,
+                isolation: record.isolation,
+                status: record.status,
+                actions: record.actions,
+                context_used: record.context_used,
+                context_window: record.context_window,
+                total_tokens: record.total_tokens,
+                elapsed_ms: record.elapsed_ms,
+                report: if saved.report.is_empty() {
+                    record
+                        .error
+                        .or(record.summary)
+                        .unwrap_or_else(|| "(no report was saved)".to_owned())
+                } else {
+                    saved.report
+                },
+            });
+            queued += 1;
+        }
+        drop(queue);
+        if queued > 0 {
+            self.bump();
+        }
+        Ok(queued)
     }
 }
 
@@ -2659,5 +2742,71 @@ mod tests {
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].session_id, sid);
         assert!(completions[0].report.contains("Detached report ready."));
+    }
+
+    #[test]
+    fn recovery_queues_unreceived_reports_once_and_interrupts_what_no_one_runs() {
+        use builder_core::domain::subagent::{INTERRUPTED_REPORT, SubagentFinishMeta};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let parent = store
+            .create("parent", "local", home.path(), "system")
+            .unwrap();
+        let finished = store
+            .create_subagent(&parent, "a", "finished", "system")
+            .unwrap();
+        let cut = store
+            .create_subagent(&parent, "b", "cut short", "system")
+            .unwrap();
+        store
+            .finish_subagent(
+                &finished,
+                &SubagentFinishMeta {
+                    status: SubagentStatus::Completed,
+                    actions: 1,
+                    context_used: 0,
+                    context_window: None,
+                    total_tokens: 0,
+                    elapsed_ms: 0,
+                    summary: Some("summary"),
+                    error: None,
+                    report: Some("what it found"),
+                },
+            )
+            .unwrap();
+
+        // A new process: nothing runs these any more.
+        let manager = SubagentManager::new(true);
+        assert_eq!(manager.recover(&mut store, &parent).unwrap(), 2);
+        // Recovering again (another start, a remote list) queues nothing twice.
+        assert_eq!(manager.recover(&mut store, &parent).unwrap(), 0);
+        let completions = manager.take_completions(Some(&parent));
+        let got: Vec<(&str, &str)> = completions
+            .iter()
+            .map(|c| (c.session_id.as_str(), c.report.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (finished.as_str(), "what it found"),
+                (cut.as_str(), INTERRUPTED_REPORT)
+            ]
+        );
+        assert_eq!(completions[1].status, SubagentStatus::Failed);
+
+        // Taken but not delivered (a failed submit puts them back): still
+        // recoverable after a restart until marked delivered.
+        let restarted = SubagentManager::new(true);
+        assert_eq!(restarted.recover(&mut store, &parent).unwrap(), 2);
+        store
+            .set_subagents_delivered(&[finished.clone(), cut.clone()], true)
+            .unwrap();
+        assert_eq!(
+            SubagentManager::new(true)
+                .recover(&mut store, &parent)
+                .unwrap(),
+            0
+        );
     }
 }

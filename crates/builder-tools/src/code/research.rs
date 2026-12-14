@@ -133,7 +133,7 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
         observations.push(Observation {
             artifact: artifact.clone(),
             hash: digest(selected.as_bytes()),
-            file_hash: digest(content.as_bytes()),
+            source_hash: digest(content.as_bytes()),
             excerpt,
         });
     }
@@ -566,7 +566,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
             "semantic"=>"semantic(server,args,path,line,character,feature): approved installed stdio LSP server; zero-based UTF-16 positions; feature definition/references/diagnostics",
             "hypothesis"=>"hypothesis(claim,falsification,evidence_ids): proposed explanation citing fresh observe IDs",
             "verify"=>"verify(criterion,command,dependencies, optional hypothesis_id,timeout_secs): approved real-workspace check with source versions; match planned criterion exactly",
-            "candidate_test"=>"candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs): approved disposable-copy experiment; patches have path,source_hash,old,new; commands retain user permissions",
+            "candidate_test"=>"candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs): approved disposable-copy experiment; patches have path,source_hash (from observe, search, or read_file's Source-SHA256),old,new; commands retain user permissions",
             "candidate_apply"=>"candidate_apply(candidate_id): approved apply of passing candidate only if baseline matches; verify afterward",
             "recheck"=>"recheck(verification_id): rerun one verify check this session recorded, unchanged, on the current workspace after edits stale it; one call per stale check",
             "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; once review_rounds needs_work verdicts are spent it returns the standing objection: finish unverified",

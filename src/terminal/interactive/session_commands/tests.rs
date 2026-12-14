@@ -1292,7 +1292,7 @@ async fn a_read_only_start_cannot_be_lifted_by_approval_profile_or_escalate() {
     state.config.save(&state.config_home).unwrap();
     // Started `--approval read-only`, the way `interactive::run` records it.
     agent.approval = ApprovalMode::ReadOnly;
-    state = state.locked_if_read_only(agent.approval);
+    state = state.locked_read_only(true);
 
     for text in ["ask", "trust"] {
         assert!(handle_approval_command(text, &mut agent, &state).is_err());

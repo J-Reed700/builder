@@ -16,8 +16,8 @@ use builder_core::domain::{
         TurnFileCheckpoint, TurnFileCheckpointInput, TurnRepository,
     },
     subagent::{
-        SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRecord, SubagentRepository,
-        SubagentStartMeta, SubagentStatus,
+        INTERRUPTED_REPORT, SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRecord,
+        SubagentRepository, SubagentStartMeta, SubagentStatus, UndeliveredReport,
     },
     todo::List,
 };
@@ -68,6 +68,28 @@ pub(super) fn add_subagent_metadata(tx: &Transaction<'_>) -> Result<()> {
         }
     }
     tx.execute_batch("PRAGMA user_version=24;")?;
+    Ok(())
+}
+
+/// Schema v25: keep each subagent's whole report and whether its parent has
+/// received it, so a report waiting for delivery survives a restart. Earlier
+/// subagents count as delivered: nothing is waiting for them.
+pub(super) fn add_subagent_reports(tx: &Transaction<'_>) -> Result<()> {
+    for (name, spec) in [
+        ("report", "TEXT"),
+        ("delivered", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('subagent_sessions') WHERE name=?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE subagent_sessions ADD COLUMN {name} {spec};"
+            ))?;
+        }
+    }
     Ok(())
 }
 
@@ -519,7 +541,8 @@ const SUBAGENT_SELECT: &str = "SELECT
     sa.finished_at,
     sa.elapsed_ms,
     sa.summary,
-    sa.error
+    sa.error,
+    sa.report
  FROM subagent_sessions sa
  JOIN sessions s ON s.id = sa.session_id";
 
@@ -579,7 +602,9 @@ impl SubagentRepository for Store {
         tx.execute(
             "UPDATE subagent_sessions
              SET status=?2, actions=?3, context_used=?4, context_window=?5,
-                 total_tokens=?6, finished_at=?7, elapsed_ms=?8, summary=?9, error=?10
+                 total_tokens=?6, finished_at=?7, elapsed_ms=?8, summary=?9, error=?10,
+                 report=COALESCE(?11, report),
+                 delivered=CASE WHEN ?11 IS NULL THEN delivered ELSE 0 END
              WHERE session_id=?1",
             params![
                 session_id,
@@ -592,10 +617,87 @@ impl SubagentRepository for Store {
                 i64::try_from(meta.elapsed_ms).unwrap_or(i64::MAX),
                 meta.summary,
                 meta.error,
+                meta.report,
             ],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn set_subagents_delivered(&mut self, session_ids: &[String], delivered: bool) -> Result<()> {
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.journal_transaction()?;
+        for id in session_ids {
+            tx.execute(
+                "UPDATE subagent_sessions SET delivered=?2 WHERE session_id=?1",
+                params![id, delivered],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn interrupt_subagents(&mut self, parent: &str, live: &[String]) -> Result<usize> {
+        let tx = self.journal_transaction()?;
+        let stale: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT session_id FROM subagent_sessions WHERE parent_id=?1 AND status IN (?2, ?3)",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    parent,
+                    SubagentStatus::Running.as_str(),
+                    SubagentStatus::WaitingApproval.as_str()
+                ],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|id| !live.contains(id))
+                .collect()
+        };
+        let finished = now();
+        for id in &stale {
+            tx.execute(
+                "UPDATE subagent_sessions
+                 SET status=?2, finished_at=?3, error=?4, report=?5, delivered=0
+                 WHERE session_id=?1",
+                params![
+                    id,
+                    SubagentStatus::Failed.as_str(),
+                    finished,
+                    "Interrupted: Builder stopped before this subagent finished",
+                    INTERRUPTED_REPORT,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(stale.len())
+    }
+
+    fn undelivered_reports(&self, parent: &str) -> Result<Vec<UndeliveredReport>> {
+        let sql = format!(
+            "{SUBAGENT_SELECT} WHERE sa.parent_id=?1 AND sa.delivered=0 AND sa.status IN (?2, ?3, ?4)
+             ORDER BY sa.rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                parent,
+                SubagentStatus::Completed.as_str(),
+                SubagentStatus::Failed.as_str(),
+                SubagentStatus::Stopped.as_str()
+            ],
+            |r| {
+                Ok(UndeliveredReport {
+                    record: subagent_record_row(r)?,
+                    report: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 

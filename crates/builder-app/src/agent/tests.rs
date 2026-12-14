@@ -121,13 +121,21 @@ fn no_progress_streak_counts_every_tool_and_resets_only_for_change_or_instructio
         let id = history.len().to_string();
         let mut message = Message::text(Role::Assistant, "");
         message.tool_calls.push(ToolCall {
-                id: id.clone(),
-                kind: "function".into(),
-                function: Function {
-                    name: name.into(),
-                    arguments: serde_json::json!({"path":"rate.ts", "query":"rate", "content":"new", "old":"old", "new":"new", "command":"echo rate"}).to_string(),
-                },
-            });
+            id: id.clone(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                // Each tool's own arguments: one it does not take is refused.
+                arguments: match name {
+                    "search" => serde_json::json!({"query":"rate"}),
+                    "write_file" => serde_json::json!({"path":"rate.ts", "content":"new"}),
+                    "edit_file" => serde_json::json!({"path":"rate.ts", "old":"old", "new":"new"}),
+                    "shell" => serde_json::json!({"command":"echo rate"}),
+                    _ => serde_json::json!({"path":"rate.ts"}),
+                }
+                .to_string(),
+            },
+        });
         history.push(message);
         history.push(Message::tool(&id, result.into()));
         id

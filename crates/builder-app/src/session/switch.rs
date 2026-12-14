@@ -8,6 +8,7 @@ use anyhow::Result;
 use builder_config::{
     Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
 };
+use builder_core::domain::routing::RoutingRepository;
 use builder_provider::Endpoint;
 use std::pin::Pin;
 
@@ -386,9 +387,11 @@ pub enum NotSwitched {
 /// old overrides end and a chosen model is its one override. `flags` are the
 /// host's flags for that profile. What the chat would run must be one a
 /// session may start on, and only then is the record saved; ending the chat's
-/// grants is the caller's.
+/// grants is the caller's. The chat's routing starts over on the new profile,
+/// as a terminal session's does on a switch: its phases were the old
+/// profile's roles.
 pub fn switch_stored(
-    store: &mut dyn SessionProfileRepository,
+    store: &mut (impl SessionProfileRepository + RoutingRepository),
     session: &str,
     stack: &Stack,
     model: Option<String>,
@@ -407,5 +410,6 @@ pub fn switch_stored(
         .check_run(stack.name(), &running)
         .map_err(NotSwitched::Refused)?;
     super::save_record(store, session, stack.name(), stack.base(), &overrides)
-        .map_err(NotSwitched::Store)
+        .map_err(NotSwitched::Store)?;
+    store.forget_routing(session).map_err(NotSwitched::Store)
 }

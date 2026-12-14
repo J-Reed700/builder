@@ -37,6 +37,11 @@ export function controls() {
   $('undo').disabled ||= noUserTurn;
   $('compact').disabled ||= !!archived || !!app.info?.pending;
   $('archive-chat').textContent = archived ? 'Restore chat' : 'Archive';
+  // A chat started `--approval read-only` stays read-only on every run.
+  const approvalSelect = $('approval-mode'), chatLocked = !!(app.selected && app.info?.approval_locked);
+  if (chatLocked) approvalSelect.value = 'read-only';
+  approvalSelect.disabled = !!app.readOnlyHost || chatLocked;
+  approvalSelect.title = chatLocked ? 'This chat was started with --approval read-only, so every run stays read-only' : app.approvalTitle || '';
   $('profile').disabled = !!app.selected || pending;
   $('model').disabled = pending || busy() || !!archived;
   $('folder').disabled = !!app.selected || pending;
@@ -64,7 +69,7 @@ function renderApproval(approval) {
 }
 let todoKey = '';
 function todoBoard(s) {
-  const list = s.todos || [], done = list.filter(t => t.status === 'completed').length;
+  const list = s.todos || app.info?.todos || [], done = list.filter(t => t.status === 'completed').length;
   $('todos').hidden = !list.length || (!busy() && done === list.length);
   $('todo-progress').textContent = `${done} of ${list.length} done`;
   const key = JSON.stringify(list);

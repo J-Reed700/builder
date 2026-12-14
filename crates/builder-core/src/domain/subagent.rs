@@ -138,7 +138,24 @@ pub struct SubagentFinishMeta<'a> {
     pub elapsed_ms: u64,
     pub summary: Option<&'a str>,
     pub error: Option<&'a str>,
+    /// The whole report handed to the parent, kept so a report the parent has
+    /// not received yet survives a restart. Saving one marks it undelivered
+    /// in the same write, until the parent has it
+    /// ([`SubagentRepository::set_subagents_delivered`]): a crash between the
+    /// two delivers it again rather than losing it. `None` keeps the one
+    /// saved and its delivery as they were.
+    pub report: Option<&'a str>,
 }
+
+/// What a subagent said when it finished, kept until the parent receives it.
+#[derive(Debug, Clone)]
+pub struct UndeliveredReport {
+    pub record: SubagentRecord,
+    pub report: String,
+}
+
+/// The report saved for a subagent that a restart cut short.
+pub const INTERRUPTED_REPORT: &str = "ERROR: Builder stopped before this subagent finished, so it did not report. Start it again if its work is still needed.";
 
 /// Durable subagent task ledger: listing and updating a parent session's child
 /// subagents.
@@ -157,6 +174,19 @@ pub trait SubagentRepository {
     fn update_subagent_mode(&mut self, session_id: &str, mode: SubagentMode) -> Result<()>;
     /// Persist terminal status, counts, and summary/error for a finished subagent.
     fn finish_subagent(&mut self, session_id: &str, meta: &SubagentFinishMeta<'_>) -> Result<()>;
+    /// Record whether the parent has received these subagents' reports. A
+    /// report queued for later delivery is marked undelivered, and delivered
+    /// once it is in the parent's journal.
+    fn set_subagents_delivered(&mut self, session_ids: &[String], delivered: bool) -> Result<()>;
+    /// Mark `parent`'s subagents still recorded as running or waiting, except
+    /// those in `live`, as failed: no process runs them any more. Their
+    /// reports become [`INTERRUPTED_REPORT`], undelivered. The caller holds the
+    /// parent's session lock, so no other process can be running them.
+    /// Returns how many were marked.
+    fn interrupt_subagents(&mut self, parent: &str, live: &[String]) -> Result<usize>;
+    /// `parent`'s finished subagents whose reports the parent has not
+    /// received, oldest first.
+    fn undelivered_reports(&self, parent: &str) -> Result<Vec<UndeliveredReport>>;
 }
 
 #[cfg(test)]

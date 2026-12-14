@@ -52,34 +52,12 @@ mod table;
 
 pub use table::{RoleResolved, RoleRow, RoleTable};
 
+use super::workflow::{AutomatedPlanWorkflow, WorkflowStage};
 use anyhow::{Result, ensure};
 use builder_config::{Admission, Api, Profile, ProfileOverrides, RoleRouting};
 use builder_core::domain::research::Phase;
+pub use builder_core::domain::routing::{MacroPhase, RoutingRecord};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// High-level execution phase for swap-minimizing multi-model routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MacroPhase {
-    Plan,
-    Implement,
-    Review,
-}
-
-impl MacroPhase {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Plan => "plan",
-            Self::Implement => "implement",
-            Self::Review => "review",
-        }
-    }
-}
-
-impl std::fmt::Display for MacroPhase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
-    }
-}
 
 /// Why a [`RouteTransition`] was triggered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +71,8 @@ pub enum TransitionReason {
     StallEscalation,
     ManualEscalation,
     Failover,
+    /// The first round of a resumed session takes up the phase it was in.
+    Resumed,
 }
 
 impl TransitionReason {
@@ -107,6 +87,7 @@ impl TransitionReason {
             Self::StallEscalation => "repeated stall recovery",
             Self::ManualEscalation => "manual /escalate",
             Self::Failover => "provider kept failing (failover)",
+            Self::Resumed => "resumed where the session left off",
         }
     }
 }
@@ -235,6 +216,9 @@ pub struct RouteProposal {
     /// The profile and model a failover leaves, which commit marks
     /// unavailable.
     failed: Option<Target>,
+    /// The user took the session somewhere an automated workflow does not
+    /// go on from (`/plan`, `/escalate`): committing ends it.
+    ends_workflow: bool,
     /// The router's generation when this was computed.
     generation: u64,
 }
@@ -247,6 +231,12 @@ impl RouteProposal {
             (Some(said), Some(more)) => Some(format!("{said}\n{more}")),
             (said, more) => said.or(more),
         };
+        self
+    }
+
+    /// End the automated workflow when this is committed.
+    fn ending_workflow(mut self) -> Self {
+        self.ends_workflow = true;
         self
     }
 
@@ -292,6 +282,13 @@ pub struct MacroPhaseRouter {
     /// Whether a session may start on a target at all (see
     /// [`Self::with_admission`]); every move the router proposes passes it.
     admission: Option<Admission>,
+    /// The `/plan execute --auto` workflow driving the phases, kept here and
+    /// not in a run so that a paused turn goes on in the same stage on
+    /// `/retry`, and a resumed session from its record.
+    workflow: Option<AutomatedPlanWorkflow>,
+    /// Restored from a record and not yet routed: the first round takes up
+    /// the saved phase ([`TransitionReason::Resumed`]).
+    resumed: bool,
 }
 
 impl MacroPhaseRouter {
@@ -325,7 +322,95 @@ impl MacroPhaseRouter {
             unavailable: BTreeSet::new(),
             stall_handoff: 0,
             admission: None,
+            workflow: None,
+            resumed: false,
         }
+    }
+
+    /// Where the session stands, for its record.
+    pub fn record(&self) -> RoutingRecord {
+        let Standing {
+            phase,
+            plan_mode,
+            escalated,
+            reviewing,
+            ..
+        } = self.standing;
+        RoutingRecord {
+            phase,
+            plan_mode,
+            escalated,
+            reviewing,
+            stall_handoff: self.stall_handoff,
+            workflow: self
+                .workflow
+                .as_ref()
+                .and_then(AutomatedPlanWorkflow::record),
+        }
+    }
+
+    /// Stand where `saved` says a session stood when it was last saved: its
+    /// phase, `/plan`, an escalation and an automated workflow. The agent of a
+    /// resumed session starts on the session's own profile, so the phase's
+    /// target is resolved again on the next round; a model the session chose
+    /// ([`Self::starting_on_chosen_model`]) still stands. Call it on a router
+    /// that has not routed yet.
+    ///
+    /// A phase whose role the profile no longer names resumes as
+    /// implementation, and a workflow without a reviewer to review with goes
+    /// on implementing: the record is from when the profile said otherwise.
+    pub fn restore(&mut self, saved: &RoutingRecord) {
+        let routing = &self.home_profile.routing;
+        let has_reviewer = routing.reviewer.is_some();
+        let phase = match saved.phase {
+            MacroPhase::Plan if !saved.plan_mode && routing.planner.is_none() => {
+                MacroPhase::Implement
+            }
+            MacroPhase::Review if !has_reviewer => MacroPhase::Implement,
+            phase => phase,
+        };
+        let reviewing = phase == MacroPhase::Review;
+        self.generation += 1;
+        self.standing = Standing {
+            phase,
+            plan_mode: saved.plan_mode,
+            escalated: saved.escalated && reviewing,
+            reviewing: saved.reviewing && reviewing,
+            entered: self.standing.entered,
+            refusal_told: false,
+        };
+        self.stall_handoff = saved.stall_handoff;
+        self.workflow = saved.workflow.map(|mut workflow| {
+            workflow.has_reviewer &= has_reviewer;
+            if let (false, WorkflowStage::Reviewing { cycle }) =
+                (workflow.has_reviewer, workflow.stage)
+            {
+                workflow.stage = WorkflowStage::Implementing { cycle };
+            }
+            AutomatedPlanWorkflow::resume(workflow)
+        });
+        self.resumed = true;
+    }
+
+    /// The automated workflow in progress, if any.
+    pub fn workflow(&self) -> Option<&AutomatedPlanWorkflow> {
+        self.workflow.as_ref()
+    }
+
+    pub fn workflow_mut(&mut self) -> Option<&mut AutomatedPlanWorkflow> {
+        self.workflow.as_mut()
+    }
+
+    /// Start `/plan execute --auto`'s workflow; it lasts until the turn it
+    /// drives ends or the user leaves it ([`Self::end_workflow`]).
+    pub fn start_workflow(&mut self, workflow: AutomatedPlanWorkflow) {
+        self.workflow = Some(workflow);
+    }
+
+    /// End the automated workflow: its turn finished, or the user cancelled,
+    /// rewound or cleared it.
+    pub fn end_workflow(&mut self) {
+        self.workflow = None;
     }
 
     /// Never propose a move that `admission` refuses: a target the session
@@ -475,6 +560,10 @@ impl MacroPhaseRouter {
         self.generation += 1;
         self.standing = proposal.next;
         self.unavailable.extend(proposal.failed);
+        self.resumed = false;
+        if proposal.ends_workflow {
+            self.workflow = None;
+        }
         let Some(transition) = proposal.transition else {
             return Ok(());
         };

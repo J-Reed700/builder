@@ -1,5 +1,5 @@
 //! Domain values: messages and their markers, execution facts, memory,
-//! research, schedules, to-dos, code-index records and images. None of
+//! research, routing, schedules, to-dos, code-index records and images. None of
 //! them depends on storage or an adapter (`tests/architecture/main.rs`).
 pub mod code_index;
 pub mod embedding;
@@ -9,6 +9,7 @@ pub mod markers;
 pub mod memory;
 pub mod protocol;
 pub mod research;
+pub mod routing;
 pub mod schedule;
 pub mod session;
 pub mod subagent;
