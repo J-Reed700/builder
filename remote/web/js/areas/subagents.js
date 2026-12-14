@@ -54,8 +54,10 @@ export function renderSubagents() {
 
 async function stopSubagent(parentId, subagentId) {
   try {
-    await api(`sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/stop`, {});
-    notice('Stop requested for subagent.');
+    const result = await api(`sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/stop`, {});
+    // The host answers 200 either way; `stopped: false` means nothing matched.
+    notice(result?.stopped === false ? 'That subagent is no longer running; nothing was stopped.' : 'Stop requested for subagent.');
+    if (result?.stopped === false) await loadTasks();
   } catch (e) { error(e.message); }
 }
 

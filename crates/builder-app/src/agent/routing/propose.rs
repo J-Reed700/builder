@@ -28,7 +28,9 @@ impl MacroPhaseRouter {
                 refusal_told: false,
             };
             let target = self.resolve_role(MacroPhase::Plan)?;
-            return Ok(self.proposal(next, target, TransitionReason::PlanModeEntered));
+            return Ok(self
+                .proposal(next, target, TransitionReason::PlanModeEntered)
+                .ending_workflow());
         }
         // Exiting plan mode: seamlessly transition to implementation mode!
         if standing.phase == MacroPhase::Implement && standing.entered {
@@ -37,7 +39,9 @@ impl MacroPhaseRouter {
                 reviewing: false,
                 ..standing
             };
-            return Ok(self.proposal(next, None, TransitionReason::PlanModeExited));
+            return Ok(self
+                .proposal(next, None, TransitionReason::PlanModeExited)
+                .ending_workflow());
         }
         let next = Standing {
             phase: MacroPhase::Implement,
@@ -48,7 +52,9 @@ impl MacroPhaseRouter {
             refusal_told: false,
         };
         let target = self.resolve_role(MacroPhase::Implement)?;
-        Ok(self.proposal(next, target, TransitionReason::PlanModeExited))
+        Ok(self
+            .proposal(next, target, TransitionReason::PlanModeExited)
+            .ending_workflow())
     }
 
     /// Transition to `phase` as part of an automated `/plan execute --auto`
@@ -101,7 +107,9 @@ impl MacroPhaseRouter {
             entered: true,
             ..self.standing
         };
-        Ok(self.proposal(next, Some(target), TransitionReason::ManualEscalation))
+        Ok(self
+            .proposal(next, Some(target), TransitionReason::ManualEscalation)
+            .ending_workflow())
     }
 
     /// Where to continue when the target in use kept failing on a transient
@@ -144,6 +152,7 @@ impl MacroPhaseRouter {
                 transition: Some(transition),
                 notice: Some(notice),
                 failed: Some(failed),
+                ends_workflow: false,
                 generation: self.generation,
             }));
         }
@@ -212,8 +221,10 @@ impl MacroPhaseRouter {
         }
 
         let phase = match standing.phase {
-            // Once escalated to reviewer, stay sticky until the user switches back.
-            MacroPhase::Review => {
+            // Once escalated to reviewer, stay sticky until the user switches
+            // back. A review not yet entered (a resumed session's) takes the
+            // reviewer again below.
+            MacroPhase::Review if standing.entered => {
                 return Ok(self
                     .proposal(standing, None, TransitionReason::PlanningStarted)
                     .with_notice(notice));
@@ -231,8 +242,10 @@ impl MacroPhaseRouter {
                 .with_notice(notice));
         }
         let reason = match phase {
+            _ if self.resumed && phase == standing.phase => TransitionReason::Resumed,
             MacroPhase::Implement => TransitionReason::ImplementationEntered,
-            _ => TransitionReason::PlanningStarted,
+            MacroPhase::Review => TransitionReason::ManualEscalation,
+            MacroPhase::Plan => TransitionReason::PlanningStarted,
         };
         let next = Standing {
             phase,
@@ -244,6 +257,31 @@ impl MacroPhaseRouter {
         };
         let target = self.resolve_role(phase)?;
         Ok(self.proposal(next, target, reason).with_notice(notice))
+    }
+
+    /// Whether a file change now would start implementation on another
+    /// model: the session is planning outside `/plan`, and entering
+    /// [`MacroPhase::Implement`] would switch. A run then hands a requested
+    /// write to the implementer instead of letting the planner make it, so
+    /// the switch comes before the edits and never between them.
+    pub fn implementation_moves(&self) -> bool {
+        if !self.is_configured()
+            || self.standing.phase != MacroPhase::Plan
+            || self.standing.plan_mode
+        {
+            return false;
+        }
+        let Ok(target) = self.resolve_role(MacroPhase::Implement) else {
+            return false;
+        };
+        let next = Standing {
+            phase: MacroPhase::Implement,
+            entered: true,
+            ..self.standing
+        };
+        self.proposal(next, target, TransitionReason::ImplementationEntered)
+            .transition
+            .is_some()
     }
 
     fn proposal(
@@ -277,6 +315,7 @@ impl MacroPhaseRouter {
             transition,
             notice: refused,
             failed: None,
+            ends_workflow: false,
             generation: self.generation,
         }
     }

@@ -20,7 +20,7 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    driver::{drive_foreground, drive_foreground_with_workflow},
+    driver::drive_foreground,
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
@@ -45,6 +45,7 @@ use builder_app::{
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::{JournalRepository, TurnRepository};
+use builder_core::domain::subagent::SubagentRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use console::style;
@@ -70,6 +71,8 @@ pub(crate) struct SessionOptions {
     /// attached ([`builder_config::Resolved::overrides`]).
     pub(crate) overrides: ProfileOverrides,
     pub(crate) plain_requested: bool,
+    /// The session is locked read-only ([`session::starting_approval`]).
+    pub(crate) approval_locked: bool,
 }
 
 pub(crate) async fn run(
@@ -87,6 +90,7 @@ pub(crate) async fn run(
         typed,
         overrides,
         plain_requested,
+        approval_locked,
     } = options;
     let mut state = session::Session::new(
         home,
@@ -97,7 +101,10 @@ pub(crate) async fn run(
         overrides,
         &agent.profile,
     )
-    .locked_if_read_only(agent.approval);
+    .locked_read_only(approval_locked);
+    // Where the routing stood and which files the model had seen, as the
+    // session was left.
+    state.resume_state(store, agent)?;
     ui::banner(
         &state.profile_name,
         &agent.profile.model,
@@ -130,6 +137,17 @@ pub(crate) async fn run(
     let mut memory_task = None;
     let mut compaction_task = None;
     let subagents = SubagentManager::new(true);
+    // Subagents the last process left running are interrupted, and reports
+    // this session never received are queued; they are delivered as the
+    // composer goes idle, like any background report.
+    match subagents.recover(store, &agent.session) {
+        Ok(0) => {}
+        Ok(waiting) => eprintln!(
+            "  {waiting} subagent report{} from before the restart will be delivered.",
+            if waiting == 1 { "" } else { "s" }
+        ),
+        Err(error) => report(&error),
+    }
     if let Some(prompt) = initial_prompt {
         // The first prompt came from the command line or a pipe, so only
         // `--image` attaches; a file that cannot be used leaves it unsent, and
@@ -164,6 +182,9 @@ pub(crate) async fn run(
         || !io::stdout().is_terminal();
     loop {
         reap_memory_task(&mut memory_task);
+        if let Err(error) = state.save_state(store, agent) {
+            report(&error);
+        }
         if let Some(req) = subagents.take_approval(Some(&agent.session)) {
             if !req.is_cancelled() {
                 let allowed = prompt_subagent_approval(&req);
@@ -183,7 +204,11 @@ pub(crate) async fn run(
         let window = agent.effective_context().await;
         let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());
         let main_context_used = estimate_history_tokens(&messages, &agent.profile);
-        let input = if plain {
+        let input = if plain && subagents.has_pending_completions(Some(&agent.session)) {
+            // A line prompt cannot be interrupted while it waits, so a report
+            // that arrived since is delivered before the next one.
+            builder::terminal::input::Input::SubagentCompleted
+        } else if plain {
             editor.read_plain()?
         } else {
             let mut poll = InteractivePoll {
@@ -222,6 +247,16 @@ pub(crate) async fn run(
                         .dim()
                     );
                     if let Err(error) = agent.submit(store, &note) {
+                        // Still undelivered: queued again for the next try.
+                        subagents.requeue(completed);
+                        report(&error);
+                    } else if let Err(error) = store.set_subagents_delivered(
+                        &completed
+                            .iter()
+                            .map(|item| item.session_id.clone())
+                            .collect::<Vec<_>>(),
+                        true,
+                    ) {
                         report(&error);
                     } else if let Err(error) = drive_foreground(
                         agent,
@@ -409,18 +444,23 @@ pub(crate) async fn run(
                     Ok(Some(auto)) => {
                         if let Err(error) = agent.submit(store, &auto.prompt) {
                             report(&error);
-                        } else if let Err(error) = drive_foreground_with_workflow(
-                            agent,
-                            store,
-                            true,
-                            &mut state,
-                            &mut memory_task,
-                            Some(std::sync::Arc::clone(&subagents)),
-                            Some(auto.workflow),
-                        )
-                        .await
-                        {
-                            report(&error);
+                        } else {
+                            // The workflow is the router's: it lasts through
+                            // a pause and `/retry`, and is saved with the
+                            // routing, until its turn ends.
+                            state.router.start_workflow(auto.workflow);
+                            if let Err(error) = drive_foreground(
+                                agent,
+                                store,
+                                true,
+                                &mut state,
+                                &mut memory_task,
+                                Some(std::sync::Arc::clone(&subagents)),
+                            )
+                            .await
+                            {
+                                report(&error);
+                            }
                         }
                     }
                     Ok(None) => {}
@@ -496,6 +536,8 @@ pub(crate) async fn run(
                 stop_memory_task(&mut memory_task).await;
                 match store.interrupt_turn(&agent.session, None) {
                     Ok(uncertain) => {
+                        // The turn the workflow drove is over.
+                        state.router.end_workflow();
                         println!(
                             "Pending response cancelled. Send your next instruction when ready."
                         );
@@ -510,8 +552,10 @@ pub(crate) async fn run(
             }
             command if command == "/rewind" || command.starts_with("/rewind ") => {
                 stop_memory_task(&mut memory_task).await;
-                if let Err(error) = handle_rewind_command(command, agent, store, &mut editor) {
-                    report(&error);
+                match handle_rewind_command(command, agent, store, &mut editor) {
+                    // The turn the workflow drove was taken back.
+                    Ok(()) => state.router.end_workflow(),
+                    Err(error) => report(&error),
                 }
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
@@ -536,6 +580,8 @@ pub(crate) async fn run(
                 match store.clear(&agent.session) {
                     Ok(archived) => {
                         state.reset_for_new_conversation();
+                        // The new conversation's model has seen no file.
+                        agent.workspace.restore_observed(Default::default());
                         if !plain {
                             use crossterm::{
                                 cursor, execute,
@@ -675,6 +721,9 @@ pub(crate) async fn run(
     }
     subagents.stop_all();
     stop_memory_task(&mut memory_task).await;
+    if let Err(error) = state.save_state(store, agent) {
+        report(&error);
+    }
     eprintln!(
         "\n  {} builder resume {}\n",
         style("Saved. Continue with").dim(),

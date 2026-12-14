@@ -16,7 +16,9 @@ export function showDialog(action, title, description, confirm) {
 }
 $('rename').onclick = () => showDialog('rename', 'Name this chat', 'Choose a name that makes this conversation easy to find.', 'Save name');
 $('rewind').onclick = () => showDialog('rewind', 'Rewind the last turn?', 'The latest user turn and its replies will be archived. Its prompt returns to the composer, replacing any unsent draft in this chat. Files and commands already executed are not undone.', 'Rewind turn');
-$('undo').onclick = () => showDialog('undo', 'Undo the last turn and restore files?', 'The latest user turn is archived and the files it changed are restored from checkpoints. The host may ask you to confirm the list first.', 'Undo turn');
+$('undo').onclick = () => app.readOnlyHost
+  ? showDialog('undo', 'Undo the last turn?', 'The latest user turn is archived. This host is read-only, so the files it changed are not restored.', 'Undo turn')
+  : showDialog('undo', 'Undo the last turn and restore files?', 'The latest user turn is archived and the files it changed are restored from checkpoints. The host may ask you to confirm the list first.', 'Undo turn');
 $('cancel-turn').onclick = () => showDialog('cancel', 'Cancel the saved turn?', 'Close this unfinished turn without replaying tools. Completed effects remain; uncertain tool execution still requires inspection on the host.', 'Cancel turn');
 $('compact').onclick = () => showDialog('compact', 'Compact context?', 'Builder will summarize older context for this chat. The complete original transcript stays saved and exportable.', 'Compact');
 $('dialog-cancel').onclick = () => $('manage-dialog').close();
@@ -35,11 +37,13 @@ async function changeChat(id, change) {
   const result = await api(`sessions/${id}`, change);
   app.states = app.states.filter(s => s.session !== id);
   if (change.action === 'rewind') {
-    if (result.draft) drafts.set(id, result.draft); else drafts.delete(id);
-    if (app.selected === id) $('prompt').value = result.draft || '';
-    if (!result.draft) error('The rewound prompt exceeds the browser limit. Recover it with the host CLI.');
+    // An empty draft is a valid answer; only a missing one is over the limit.
+    const draft = result.draft ?? null;
+    if (draft) drafts.set(id, draft); else drafts.delete(id);
+    if (app.selected === id) $('prompt').value = draft || '';
+    if (draft === null) error('The rewound prompt exceeds the browser limit. Recover it with the host CLI.');
   }
-  if (change.action === 'undo') notice(`Undid ${result.undone} turn(s); restored ${result.restored.length} file(s).`);
+  if (change.action === 'undo') notice(`Undid ${result.undone} turn(s); ${result.restored.length ? `restored ${result.restored.length} file(s)` : 'no files restored'}.`);
   if (result.uncertain) error(`${result.uncertain} uncertain tool execution(s) need inspection on the host before continuing.`);
   if (app.selected === id) await openSession(id);
   await sessions();
@@ -47,7 +51,7 @@ async function changeChat(id, change) {
 $('manage-form').onsubmit = async e => {
   e.preventDefault(); const { action, id, tip, confirmed } = dialog; $('manage-dialog').close();
   const extra = action === 'rename' ? { title: $('chat-name').value }
-    : action === 'undo' ? { expected_tip: tip, turns: 1, restore_files: true, ...(confirmed ? { confirm: true } : {}) }
+    : action === 'undo' ? { expected_tip: tip, turns: 1, restore_files: !app.readOnlyHost, ...(confirmed ? { confirm: true } : {}) }
     : { expected_tip: tip };
   try { if (action === 'compact') { if (app.selected === id) await run({ action: 'compact' }); } else await changeChat(id, { action, ...extra }); }
   catch (failure) {

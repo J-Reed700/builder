@@ -10,6 +10,7 @@ mod migrations;
 mod provider;
 mod research;
 mod schedules;
+mod session_state;
 mod sessions;
 mod usage;
 
@@ -25,7 +26,7 @@ pub use builder_core::domain::schedule::RequestedSchedule;
 pub use builder_core::domain::session::{Session, TurnFileCheckpointInput};
 pub use builder_core::domain::subagent::{
     SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRecord, SubagentRepository,
-    SubagentStartMeta, SubagentStatus,
+    SubagentStartMeta, SubagentStatus, UndeliveredReport,
 };
 pub use builder_core::domain::usage::{ModelUsage, UsageSample};
 pub use schedules::SchedulerGuard;

@@ -1,5 +1,6 @@
 use super::*;
 use builder_config::RoleTarget;
+use builder_core::domain::routing::WorkflowRecord;
 
 fn local_and_cloud_profiles() -> (Profile, BTreeMap<String, Profile>) {
     let local = Profile {
@@ -749,6 +750,7 @@ fn a_notice_is_joined_to_a_refusal_never_replacing_it() {
         notice: Some("first".into()),
         failed: None,
         generation: 0,
+        ends_workflow: false,
     };
     let joined = proposal.with_notice(Some("second".into()));
     assert_eq!(joined.notice(), Some("first\nsecond"));
@@ -912,4 +914,145 @@ fn plan_execute_re_resolves_implementer_when_routing_changed_in_implement_phase(
     router.sync_external_model("manual-override".into());
     let off_again = router.propose_plan_mode(false).unwrap();
     assert!(off_again.transition().is_none());
+}
+
+#[test]
+fn a_resumed_session_takes_up_the_phase_it_was_in() {
+    let mut first = router();
+    observe(&mut first, implementing());
+    assert_eq!(first.phase(), MacroPhase::Implement);
+    let record = first.record();
+
+    // A new process: the agent starts on the session's own model, and the
+    // first round goes back to the implementer without waiting for a plan.
+    let mut resumed = router();
+    resumed.restore(&record);
+    assert_eq!(resumed.phase(), MacroPhase::Implement);
+    let transition =
+        observe(&mut resumed, planning(Phase::Locate)).expect("resumes on the implementer");
+    assert_eq!(transition.to_model, "qwen4-35b-a3b");
+    assert_eq!(transition.reason, TransitionReason::Resumed);
+    assert!(observe(&mut resumed, planning(Phase::Locate)).is_none());
+    assert_eq!(resumed.record(), record);
+}
+
+#[test]
+fn a_resumed_review_takes_the_reviewer_again_and_stays() {
+    let mut first = router();
+    let proposal = first.propose_escalation(None).unwrap();
+    first.commit(proposal).unwrap();
+    let record = first.record();
+    assert_eq!(record.phase, MacroPhase::Review);
+    assert!(record.escalated);
+
+    let mut resumed = router();
+    resumed.restore(&record);
+    let transition = observe(&mut resumed, planning(Phase::Locate)).expect("back on the reviewer");
+    assert_eq!(transition.to_profile, "claude");
+    assert_eq!(transition.reason, TransitionReason::Resumed);
+    assert!(observe(&mut resumed, implementing()).is_none());
+    assert_eq!(resumed.phase(), MacroPhase::Review);
+}
+
+#[test]
+fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
+    let (mut local, profiles) = local_and_cloud_profiles();
+    local.routing.planner = None;
+    local.routing.reviewer = None;
+    let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+    let saved = RoutingRecord {
+        phase: MacroPhase::Review,
+        plan_mode: false,
+        escalated: true,
+        reviewing: true,
+        stall_handoff: 4,
+        workflow: Some(WorkflowRecord {
+            stage: WorkflowStage::Reviewing { cycle: 1 },
+            max_review_cycles: 3,
+            has_reviewer: true,
+        }),
+    };
+    router.restore(&saved);
+    let record = router.record();
+    assert_eq!(record.phase, MacroPhase::Implement);
+    assert!(!record.escalated && !record.reviewing);
+    assert_eq!(record.stall_handoff, 4);
+    assert_eq!(
+        record.workflow,
+        Some(WorkflowRecord {
+            stage: WorkflowStage::Implementing { cycle: 1 },
+            max_review_cycles: 3,
+            has_reviewer: false,
+        })
+    );
+
+    // Planning outside `/plan` needs a planner; `/plan` itself does not.
+    let mut router = {
+        let (mut local, profiles) = local_and_cloud_profiles();
+        local.routing.planner = None;
+        MacroPhaseRouter::new("local".into(), local, profiles)
+    };
+    router.restore(&RoutingRecord {
+        phase: MacroPhase::Plan,
+        workflow: None,
+        ..saved
+    });
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    router.restore(&RoutingRecord {
+        phase: MacroPhase::Plan,
+        plan_mode: true,
+        workflow: None,
+        ..saved
+    });
+    assert_eq!(router.phase(), MacroPhase::Plan);
+    assert!(router.plan_mode());
+}
+
+#[test]
+fn a_file_change_while_planning_moves_to_the_implementer_first() {
+    let mut router = router();
+    observe(&mut router, planning(Phase::Locate));
+    assert_eq!(router.phase(), MacroPhase::Plan);
+    assert!(router.implementation_moves());
+
+    // In `/plan` a write is refused, not handed over.
+    let proposal = router.propose_plan_mode(true).unwrap();
+    router.commit(proposal).unwrap();
+    assert!(!router.implementation_moves());
+
+    let proposal = router.propose_plan_mode(false).unwrap();
+    router.commit(proposal).unwrap();
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    assert!(!router.implementation_moves());
+
+    // With no implementer of its own, planning and implementing share a
+    // model, so nothing moves.
+    let (mut local, profiles) = local_and_cloud_profiles();
+    local.routing.implementer = Some(RoleTarget {
+        profile: None,
+        model: Some("qwen4-27b".into()),
+    });
+    let mut same = MacroPhaseRouter::new("local".into(), local, profiles);
+    observe(&mut same, planning(Phase::Locate));
+    assert!(!same.implementation_moves());
+}
+
+#[test]
+fn an_automated_workflow_is_part_of_the_record_until_it_ends() {
+    let mut router = router();
+    router.start_workflow(AutomatedPlanWorkflow::new(2, true));
+    let record = router.record();
+    assert_eq!(
+        record.workflow,
+        Some(WorkflowRecord {
+            stage: WorkflowStage::Implementing { cycle: 1 },
+            max_review_cycles: 2,
+            has_reviewer: true,
+        })
+    );
+    let mut resumed = self::router();
+    resumed.restore(&record);
+    assert_eq!(resumed.record().workflow, record.workflow);
+    resumed.end_workflow();
+    assert_eq!(resumed.record().workflow, None);
 }

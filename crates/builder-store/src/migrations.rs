@@ -1,12 +1,15 @@
 //! Journal schema upgrades run in one writer-reserved transaction.
-use super::{images, memory, schedules, sessions, usage};
+use super::{images, memory, schedules, session_state, sessions, usage};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
+
+/// The schema this build writes; a journal from a newer build is refused.
+const CURRENT: u32 = 25;
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let mut version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
-        version <= 24,
+        version <= CURRENT,
         "Session database was created by a newer Builder version; upgrade Builder"
     );
     if version < 22 {
@@ -31,7 +34,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
         // connection waited for the writer lock.
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 24,
+            version <= CURRENT,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         tx.execute_batch("CREATE TABLE IF NOT EXISTS sessions (
@@ -190,7 +193,7 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             .context("Authoritative journal is busy while applying a schema migration")?;
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 24,
+            version <= CURRENT,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         if version < 23 {
@@ -204,11 +207,26 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
             .context("Authoritative journal is busy while applying a schema migration")?;
         version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version <= 24,
+            version <= CURRENT,
             "Session database was created by a newer Builder version; upgrade Builder"
         );
         if version < 24 {
             sessions::add_subagent_metadata(&tx)?;
+        }
+        tx.commit()?;
+    }
+    if version < 25 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Authoritative journal is busy while applying a schema migration")?;
+        version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version <= CURRENT,
+            "Session database was created by a newer Builder version; upgrade Builder"
+        );
+        if version < 25 {
+            sessions::add_subagent_reports(&tx)?;
+            tx.execute_batch(session_state::SCHEMA)?;
         }
         tx.commit()?;
     }

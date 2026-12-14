@@ -9,7 +9,7 @@ use builder_config::{Config, ProfileOverrides, SessionInputs, TypedFlags};
 use builder_core::domain::{
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
-    session::SessionLocks,
+    session::{SessionApproval, SessionLocks},
 };
 use builder_provider::Endpoint;
 use builder_tools::{Workspace, WorkspacePolicy};
@@ -171,19 +171,33 @@ where
             None,
         ),
     );
-    let router = router.is_active().then_some(&mut router);
-    agent
+    let active = router.is_active();
+    let ran = agent
         .run_with_options(
             store,
             &mut |_| {},
             &mut |_| false,
             crate::agent::RunOptions {
-                router,
+                router: active.then_some(&mut router),
                 subagents: None,
-                workflow: None,
             },
         )
-        .await?;
+        .await;
+    // What `builder resume` of this session picks up: where routing stood,
+    // what the model has read, and the mode it ran in, unlocked, since the
+    // person resuming it is there to choose.
+    let saved = crate::session::SavedState::default().save(
+        store,
+        &agent.session,
+        &router,
+        &agent.workspace,
+        Some(SessionApproval {
+            mode: agent.approval,
+            locked: false,
+        }),
+    );
+    ran?;
+    saved?;
     ensure!(
         !pending(&store.messages(&agent.session)?),
         "Agent stopped with unfinished work; inspect the session"

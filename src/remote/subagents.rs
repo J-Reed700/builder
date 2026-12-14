@@ -13,7 +13,10 @@ use builder_app::agent::{
     FollowupSubagentRequest, SubagentApprovalRequest, SubagentSnapshot,
     format_subagent_completion_prompt,
 };
-use builder_core::domain::{session::Reopen, subagent::SubagentRepository};
+use builder_core::domain::{
+    session::{Reopen, SessionLocks},
+    subagent::SubagentRepository,
+};
 use builder_provider::{Endpoint, Provider};
 use builder_store::Store;
 use serde::{Deserialize, Serialize};
@@ -98,11 +101,42 @@ pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
             .or_default()
             .push(item);
     }
+    // A chat that is running refuses a follow-up: its reports wait in the
+    // queue until it is idle.
+    let busy: Vec<String> = {
+        let registry = shared.registry.lock().unwrap();
+        registry
+            .runs
+            .iter()
+            .filter(|(_, run)| !run.done.load(std::sync::atomic::Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
     for (parent_id, items) in by_parent {
+        if busy.contains(&parent_id) {
+            shared.subagents.requeue(items);
+            continue;
+        }
         let prompt = format_subagent_completion_prompt(&items);
         let shared_clone = Arc::clone(shared);
         tokio::spawn(async move {
-            let _ = execution::trigger_background_followup(shared_clone, parent_id, prompt).await;
+            let response = execution::trigger_background_followup(
+                Arc::clone(&shared_clone),
+                parent_id.clone(),
+                prompt,
+            )
+            .await;
+            // 202 means the follow-up message is in the chat's journal.
+            if response.status() != StatusCode::ACCEPTED {
+                shared_clone.subagents.requeue(items);
+                return;
+            }
+            let ids: Vec<String> = items.into_iter().map(|item| item.session_id).collect();
+            let home = shared_clone.options.home.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                Store::open(&home)?.set_subagents_delivered(&ids, true)
+            })
+            .await;
         });
     }
 }
@@ -128,6 +162,22 @@ async fn with_store<T: Send + 'static>(
 }
 
 async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    // A chat no process drives (its lock is free) has no live subagents but
+    // this host's: any other recorded as running was cut short by a restart.
+    {
+        let shared = Arc::clone(&shared);
+        let id = id.clone();
+        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut store = Store::open(&shared.options.home)?;
+            catalog::scoped_session(&store, &shared.options, &id)
+                .map_err(|_| anyhow::anyhow!("No such chat"))?;
+            if let Ok(_guard) = store.lock(&id) {
+                shared.subagents.recover(&mut store, &id)?;
+            }
+            Ok(())
+        })
+        .await;
+    }
     let live = shared.subagents.snapshots_for_parent(&id);
     let mut by_session: HashMap<String, SubagentSnapshot> = live
         .into_iter()

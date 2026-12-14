@@ -448,11 +448,13 @@ fn apply(
         ChatChange::Cancel { expected_tip } => {
             check_tip(store, id, expected_tip, "cancelling its saved turn")?;
             let uncertain = store.interrupt_turn(id, None)?;
+            builder_app::session::end_stored_workflow(store, id)?;
             json!({"cancelled":true,"uncertain":uncertain})
         }
         ChatChange::Rewind { expected_tip } => {
             check_tip(store, id, expected_tip, "rewinding")?;
             let (draft, uncertain) = store.rewind(id)?;
+            builder_app::session::end_stored_workflow(store, id)?;
             json!({"rewound":true,"draft":if draft.len()<=65536 {Some(draft)}else{None},"uncertain":uncertain})
         }
         ChatChange::SetOverrides {

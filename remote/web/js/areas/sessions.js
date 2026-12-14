@@ -1,7 +1,7 @@
 // The chat list, and opening a chat.
 import { api } from '../core/api.js';
 import { controls, drafts, saveDraft } from '../core/composer.js';
-import { $, el, error, guard } from '../core/dom.js';
+import { $, el, error, guard, notice } from '../core/dom.js';
 import { setDrawer } from '../core/drawer.js';
 import { renderAttachments } from './files.js';
 import { syncComposerModels } from './models.js';
@@ -34,7 +34,10 @@ export async function metadata() {
   if (!app.selected) return;
   const id = app.selected, version = app.epoch, result = await api(`sessions/${id}`);
   if (id !== app.selected || version !== app.epoch) return;
+  const first = app.info?.id !== id;
   app.info = result; $('title').textContent = app.info.title; controls();
+  // Said when the chat opens, not on every refresh of its state.
+  if (first) for (const warning of result.override_warnings || []) notice(warning);
 }
 export async function openSession(id, title) {
   if (!saveDraft()) return;

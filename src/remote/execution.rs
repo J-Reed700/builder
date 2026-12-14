@@ -25,7 +25,7 @@ use builder_app::{
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::session::{
-    ChatListRepository, JournalRepository, SessionLocks, SessionRepository,
+    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
 };
 use builder_provider::{Activity, Endpoint, Event};
 use builder_store::{SessionGuard, Store};
@@ -369,6 +369,9 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             // Read the overrides under the lock, so a change made through
             // `set_overrides` meanwhile is not overwritten by this run's.
             let guard = store.lock(&session.id)?;
+            // Subagents a stopped host left running are interrupted, and the
+            // reports the chat never received are queued for it again.
+            worker_shared.subagents.recover(&mut store, &session.id)?;
             let (mut overrides, _warnings) =
                 builder_app::bootstrap::startup::saved_overrides(&store, &session.id, &stack)?;
             if changes {
@@ -443,11 +446,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         let admission = builder_app::session::targets::admission(&stack, &config, inputs, fixed);
         // The project's tightenings are part of the config this run reads.
         let config = stack.config().clone();
+        // A session started read-only (in the terminal) stays read-only here.
+        let locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
         Ok((
             store,
             guard,
             config,
-            (name, profile, running, small, extraction, admission),
+            (name, profile, running, small, extraction, admission, locked),
             session,
             request,
             workspace,
@@ -461,7 +466,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, overrides, small, extraction, admission),
+        (name, profile, overrides, small, extraction, admission, locked),
         session,
         request,
         workspace,
@@ -477,6 +482,11 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 "Could not prepare session",
             );
         }
+    };
+    let approval = if locked {
+        ApprovalMode::ReadOnly
+    } else {
+        approval
     };
     let run_id = request.request_id.clone();
     let operation = operation_name(&request.operation);
@@ -740,19 +750,33 @@ async fn drive_run(
         &overrides,
         admission,
     );
-    // Plan mode is the router's, for this run: the same proposal `/plan on`
-    // makes, applied before the message is sent.
-    if request.plan_mode {
-        match builder_app::session::enter_plan_mode_for_run(&mut router, &mut agent).await {
-            Ok(crossed) => {
-                if crossed {
-                    policy.lock().unwrap().clear_session_grants();
-                }
+    // The chat's routing as its last run or escalation left it, and the file
+    // contents its model has seen; this run's workspace is new.
+    let mut saved = match builder_app::session::SavedState::restore(
+        &store,
+        &session,
+        &mut router,
+        &agent.workspace,
+    ) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let _ = started.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+    };
+    // Plan mode is the router's, for the runs that ask for it: the same
+    // proposal `/plan on` (or `/plan off`) makes, applied before the message
+    // is sent.
+    match builder_app::session::plan_mode_for_run(&mut router, &mut agent, request.plan_mode).await
+    {
+        Ok(crossed) => {
+            if crossed {
+                policy.lock().unwrap().clear_session_grants();
             }
-            Err(error) => {
-                let _ = started.send(Err(format!("{error:#}")));
-                return Err(error);
-            }
+        }
+        Err(error) => {
+            let _ = started.send(Err(format!("{error:#}")));
+            return Err(error);
         }
     }
     // The browser's context meter shows the fitted window through the
@@ -807,7 +831,6 @@ async fn drive_run(
                         RunOptions {
                             router,
                             subagents: Some(Arc::clone(&shared.subagents)),
-                            workflow: None,
                         },
                     )
                     .await
@@ -815,6 +838,8 @@ async fn drive_run(
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
     store.interrupt_attempts(&session)?;
+    // A remote run's approval mode is the request's, not the chat's to keep.
+    saved.save(&mut store, &session, &router, &agent.workspace, None)?;
     let assessment =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
             Some(builder_app::agent::completion::assess_in_detail(
@@ -917,6 +942,7 @@ fn event_update(run: &Run, event: AgentEvent) {
         event,
         AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_) | Event::Usage(_))
             | AgentEvent::CompactionProgress { .. }
+            | AgentEvent::Model(Event::PromptProgress { .. } | Event::ToolProgress { .. })
     ) {
         state.transcript_version += 1;
     }
@@ -945,25 +971,47 @@ fn event_update(run: &Run, event: AgentEvent) {
             }
         }
         AgentEvent::CompactionProgress { fraction, .. } => {
-            // One live line, replaced in place rather than flooding the log.
-            const PREFIX: &str = "Summarizing older context · ";
-            if state
-                .notices
-                .back()
-                .is_some_and(|notice| notice.starts_with(PREFIX))
-            {
-                state.notices.pop_back();
-            } else if state.notices.len() == 32 {
-                state.notices.pop_front();
-            }
-            state
-                .notices
-                .push_back(format!("{PREFIX}{:.0}%", fraction * 100.0));
+            live_line(
+                &mut state,
+                "Summarizing older context · ",
+                format!("Summarizing older context · {:.0}%", fraction * 100.0),
+            );
         }
-        AgentEvent::Model(Event::Prompt { .. } | Event::Attempt { .. } | Event::Retry { .. }) => {
+        AgentEvent::Model(Event::PromptProgress { processed, total }) => {
+            live_line(
+                &mut state,
+                "Reading prompt · ",
+                crate::presentation::prompt_progress_line(processed, total),
+            );
+        }
+        AgentEvent::Model(Event::ToolProgress { name, calls, bytes }) => {
+            live_line(
+                &mut state,
+                "Preparing ",
+                crate::presentation::tool_progress_line(&name, calls, bytes),
+            );
+        }
+        AgentEvent::Model(
+            event @ (Event::Prompt { .. } | Event::Attempt { .. } | Event::Retry { .. }),
+        ) => {
             state.preview.clear();
             state.preview_limited = false;
             state.thinking.clear();
+            // The terminal says so too: a retry, and a later attempt, are
+            // things the person waiting should see.
+            let line = match event {
+                Event::Retry { delay_ms, reason } => Some(crate::presentation::retry_line(
+                    &reason.chars().take(300).collect::<String>(),
+                    delay_ms,
+                )),
+                Event::Attempt { number, maximum } if number > 1 => {
+                    Some(crate::presentation::attempt_line(number, maximum))
+                }
+                _ => None,
+            };
+            if let Some(line) = line {
+                push_notice(&mut state, line);
+            }
         }
         event => {
             if matches!(&event, AgentEvent::Compacting { .. }) {
@@ -1074,6 +1122,19 @@ fn event_update(run: &Run, event: AgentEvent) {
             state.notices.push_back(notice);
         }
     }
+}
+
+/// One live line, replaced in place while it goes on rather than flooding the
+/// log, and left alone when it would read the same.
+fn live_line(state: &mut Snapshot, prefix: &str, line: String) {
+    match state.notices.back() {
+        Some(last) if last == &line => return,
+        Some(last) if last.starts_with(prefix) => {
+            state.notices.pop_back();
+        }
+        _ => {}
+    }
+    push_notice(state, line);
 }
 
 fn push_notice(state: &mut Snapshot, notice: String) {

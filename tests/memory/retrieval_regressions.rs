@@ -166,7 +166,7 @@ async fn contract_changes_renames_deletions_and_restart_never_return_old_evidenc
     )
     .unwrap();
     let (before, _) = retrieve(&mut store, &workspace, &settings, "response_contract").await;
-    let old_hash = before["results"][0]["source_sha256"].clone();
+    let old_hash = before["results"][0]["source_hash"].clone();
     std::fs::write(
         &source,
         "fn response_contract() -> NewPayload { new_payload() }\n",
@@ -174,7 +174,7 @@ async fn contract_changes_renames_deletions_and_restart_never_return_old_evidenc
     .unwrap();
     let (changed, _) = retrieve(&mut store, &workspace, &settings, "response_contract").await;
     assert!(!changed.to_string().contains("OldPayload"));
-    assert_ne!(old_hash, changed["results"][0]["source_sha256"]);
+    assert_ne!(old_hash, changed["results"][0]["source_hash"]);
     assert!(
         changed["results"][0]["excerpt"]
             .as_str()

@@ -47,6 +47,7 @@ async function browseFiles(path) {
       button.onclick = () => { app.attachments = attached ? app.attachments.filter(p => p !== full) : [...app.attachments, full]; renderAttachments(); browseFiles(listing.path); };
       return button;
     });
+    if (listing.truncated) rows.push(el('p', '', 'This list was cut short; not every entry is shown.'));
     $('file-list').replaceChildren(...(rows.length ? rows : [el('p', '', 'No files or subfolders here.')]));
     if (!$('file-dialog').open) $('file-dialog').showModal();
   } catch (e) { if (version === fileVersion) error(e.message); }

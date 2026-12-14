@@ -88,6 +88,7 @@ impl MacroPhaseRouter {
         self.generation += 1;
         self.unavailable.clear();
         self.stall_handoff = 0;
+        self.workflow = None;
         self.home_profile_name = profile_name.clone();
         self.home_profile = profile.clone();
         self.active_profile_name = profile_name;
@@ -121,6 +122,7 @@ impl MacroPhaseRouter {
     pub fn reset_for_new_conversation(&mut self) {
         self.generation += 1;
         self.stall_handoff = 0;
+        self.workflow = None;
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,

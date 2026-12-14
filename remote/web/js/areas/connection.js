@@ -38,7 +38,11 @@ function applyApprovalCeiling(result) {
   for (const opt of Array.from(select.options || [])) opt.disabled = (rank[opt.value] ?? 0) > maxRank;
   if ((rank[select.value] ?? 0) > maxRank) select.value = ceiling;
   select.disabled = maxRank === 0;
+  // A read-only host still undoes a turn, but never restores files.
+  app.readOnlyHost = maxRank === 0;
+  $('undo').textContent = app.readOnlyHost ? 'Undo last turn (files are not restored)' : 'Undo last turn and restore files';
   select.title = maxRank === 0 ? 'The host was started read-only' : maxRank === 1 ? 'The host caps permissions at ask; restart with --approval trust to allow auto-approve' : '';
+  app.approvalTitle = select.title;
 }
 // Polling backs off while nothing changes and while the page is hidden.
 const POLL_MS = 1200, POLL_IDLE_MAX_MS = 10000, POLL_HIDDEN_MS = 30000;

@@ -213,6 +213,17 @@ pub(super) fn tool_phase(
         .rposition(|message| message.role == Role::User)
         .map_or(0, |position| position + 1);
     for message in &history[start..] {
+        // A file change the planner asked for and handed to the implementer
+        // started implementation as surely as one that ran.
+        if message.role == Role::Tool
+            && message
+                .content
+                .as_deref()
+                .is_some_and(|result| result.starts_with(super::IMPLEMENTATION_HANDOFF_REFUSAL))
+            && phase_rank(&Phase::Implement) > phase_rank(&phase)
+        {
+            phase = Phase::Implement;
+        }
         for call in &message.tool_calls {
             let Some(outcome) = outcomes.get(&call.id) else {
                 continue;

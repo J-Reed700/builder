@@ -4,8 +4,17 @@ use builder_core::domain::protocol::ToolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// A tool call as the runtime carries it out. Every tool's schema says
+/// `additionalProperties: false`, and so does parsing: an argument the tool
+/// does not take is an error naming the ones it does, never silently
+/// dropped (a `read_file` given `offset` would otherwise read from the top).
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "name", content = "arguments", rename_all = "snake_case")]
+#[serde(
+    tag = "name",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum Action {
     Research {
         request: builder_core::domain::research::Request,
@@ -43,7 +52,12 @@ pub enum Action {
     },
     EditFile {
         path: String,
+        /// Also read as `old_text` or `old_string`, the names other tools
+        /// and agents give it.
+        #[serde(alias = "old_text", alias = "old_string")]
         old: String,
+        /// Also read as `new_text` (`apply_patch`'s name) or `new_string`.
+        #[serde(alias = "new_text", alias = "new_string")]
         new: String,
     },
     MultiEdit {
@@ -157,7 +171,11 @@ impl PhaseHandoffOutcome {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Replacement {
+    /// Also read as `old_text` or `old_string`, as in `edit_file`.
+    #[serde(alias = "old_text", alias = "old_string")]
     pub old: String,
+    /// Also read as `new_text` or `new_string`, as in `edit_file`.
+    #[serde(alias = "new_text", alias = "new_string")]
     pub new: String,
     #[serde(default)]
     pub replace_all: bool,

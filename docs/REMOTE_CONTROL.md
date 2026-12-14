@@ -188,9 +188,18 @@ Besides `request_id`, `session`, `operation`, `profile`, `workspace` and `approv
 
 - `model`: a model for the chat, in the grammar of `/model` on the chat's own profile. It is saved as the chat's `model` override. A `<profile>/<model>` that names another profile is a 400; use `switch_profile`.
 - `overrides`: `["key=value", ...]`, saved with the chat. Keys that are refused (below) are a 400 that names the key, and nothing is created or saved.
-- `plan_mode`: plan mode for this run only. Writes and shell execution are blocked, as with `/plan on`. Nothing is stored.
+- `plan_mode`: plan mode for this run. Writes and shell execution are blocked, as with `/plan on`. Each run sets it from its own request. Where routing stands after a run, plan mode included, is saved with the chat (as the terminal saves it), so `builder resume` continues from there.
+- `approval` tightens or keeps the host's mode for this run and is not saved with the chat. A chat started in the terminal with `--approval read-only` is locked: its runs are read-only whatever `approval` asks, and the run's `approval_mode` says so.
 
 A saved chat runs on its own profile. Sending a different `profile` for it is a 400 that points to `switch_profile`.
+
+### Subagents
+
+- `GET /api/sessions/{id}/subagents` returns `{"subagents": [...]}`: this host's live subagents for the chat, then the recorded ones. When no process holds the chat, a subagent still recorded as running was cut short by a restart: it is marked failed (`Interrupted: …`) before the list is read.
+- `POST /api/sessions/{id}/subagents/{subagent_id}/stop` returns 200 `{"stopped": bool}`; `false` means no live subagent matched.
+- `POST /api/sessions/{id}/subagents/{subagent_id}/message` sends a follow-up message to a subagent's child session.
+
+A background subagent's report reaches its chat as a follow-up run once the chat is idle. A chat that is running keeps its reports queued; a follow-up the host refuses puts them back. A report is marked delivered only once its follow-up message is in the chat's journal, so a report that was not delivered when the host stopped, and an interruption notice for a subagent the stop cut short, are delivered the next time the chat runs or its subagents are listed.
 
 ### Remote override rule
 
@@ -200,7 +209,7 @@ The profile and overrides of a chat are stored with the chat, written and read u
 
 ### `GET /api/sessions/{id}` and `POST /api/sessions/{id}`
 
-`GET` adds `id`, `title`, `profile`, `model` (the effective model), `overrides` (`[{"key","value"}]`, header values redacted), `archived` and `tip` to the existing fields. `profile_error` appears instead of `model` when the profile no longer resolves.
+`GET` adds `id`, `title`, `profile`, `model` (the effective model), `overrides` (`[{"key","value"}]`, header values redacted), `override_warnings` (what restoring the saved overrides dropped, worded as the terminal prints it on resume), `archived`, `tip`, `approval_locked` (the chat was started `--approval read-only`, so every run is read-only) and `todos` (the saved todo list, or `null`, so a reload shows it before a run's snapshot does) to the existing fields. `profile_error` appears instead of `model` when the profile no longer resolves.
 
 `POST` takes an `action`. A chat that is running answers every one with 409.
 
