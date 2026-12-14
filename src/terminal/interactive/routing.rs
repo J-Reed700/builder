@@ -545,10 +545,12 @@ mod tests {
             .find(|command| command.name == "/routing")
             .expect("the /routing row is in the command table");
         let terms: Vec<&str> = row.options.iter().map(|option| option.term).collect();
-        // Every form the handler's grammar accepts is documented in the row.
+        // Every role and form the handler's grammar accepts is documented in the row.
         for documented in [
-            "role target",
-            "role unset",
+            "planner <target|unset>",
+            "implementer <target|unset>",
+            "reviewer <target|unset>",
+            "small <target|unset>",
             "stall on|off",
             "cycles N",
             "reset",

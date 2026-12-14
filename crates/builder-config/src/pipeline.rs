@@ -183,6 +183,18 @@ impl Default for PipelineSettings {
 const RETIRED: [&str; 3] = ["max_rounds", "subagent_rounds", "failure_recovery_rounds"];
 
 impl PipelineSettings {
+    /// Every active `pipeline.<key>` setting name in struct order, derived from
+    /// [`PipelineSettings::default`] so the list cannot drift from the fields.
+    pub fn keys() -> Vec<String> {
+        let Ok(serde_json::Value::Object(map)) = serde_json::to_value(Self::default()) else {
+            return Vec::new();
+        };
+        map.into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| !RETIRED.contains(&key.as_str()))
+            .collect()
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (name, value, min, max) in [
             ("progress_check_calls", self.progress_check_calls, 1, 1000),
