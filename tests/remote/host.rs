@@ -4615,6 +4615,7 @@ async fn a_remote_chat_routes_roles_to_configured_profiles_and_admission_still_a
     assert_eq!(reviewer["profile"], "cloud");
     assert!(reviewer["refusal"].is_null());
     assert_eq!(routing["escalate_on_stall"], true);
+    assert_eq!(routing["max_review_cycles"], 3);
     assert_fixture("routing", &stable(&host, &routing));
 
     // A target admission refuses, or that names nothing, is reported and not

@@ -147,8 +147,9 @@ pub struct RunOptions<'a> {
     /// coordinate `llama-gate` model switches.
     pub subagents: Option<Arc<SubagentManager>>,
     /// Optional automated Implement <-> Review workflow state machine armed by
-    /// `/plan execute --auto`.
-    pub workflow: Option<AutomatedPlanWorkflow>,
+    /// `/plan execute --auto` (mutated in place so interrupted runs preserve
+    /// their exact stage and cycle across `/retry`).
+    pub workflow: Option<&'a mut AutomatedPlanWorkflow>,
 }
 
 /// Explicit settings remain a cap; automatic mode uses advertised capacity.

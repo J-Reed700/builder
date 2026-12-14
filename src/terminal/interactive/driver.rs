@@ -20,6 +20,16 @@ use builder_store::Store;
 use builder_tools::Action;
 use std::sync::Arc;
 
+/// How a foreground run interacts with [`session::Session::pending_workflow`].
+pub(super) enum WorkflowRun {
+    /// Normal run: clear any abandoned pending workflow.
+    None,
+    /// Arm a fresh automated plan workflow (and keep it on pause for `/retry`).
+    Start(AutomatedPlanWorkflow),
+    /// Resume any interrupted automated workflow preserved from a paused turn.
+    Resume,
+}
+
 pub(super) async fn drive_foreground(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
@@ -35,7 +45,7 @@ pub(super) async fn drive_foreground(
         state,
         memory_task,
         subagents,
-        None,
+        WorkflowRun::None,
     )
     .await
 }
@@ -47,11 +57,20 @@ pub(super) async fn drive_foreground_with_workflow(
     state: &mut session::Session,
     memory_task: &mut Option<MemoryTask>,
     subagents: Option<Arc<SubagentManager>>,
-    workflow: Option<AutomatedPlanWorkflow>,
+    workflow_run: WorkflowRun,
 ) -> Result<()> {
     stop_memory_task(memory_task).await;
+    match workflow_run {
+        WorkflowRun::None => state.pending_workflow = None,
+        WorkflowRun::Start(workflow) => state.pending_workflow = Some(workflow),
+        WorkflowRun::Resume => {}
+    }
     let switches_before = state.router.profile_switches();
-    let (router, permissions) = (&mut state.router, &mut state.permissions);
+    let (router, permissions, pending_workflow) = (
+        &mut state.router,
+        &mut state.permissions,
+        &mut state.pending_workflow,
+    );
     let result = drive_with_options(
         agent,
         store,
@@ -59,20 +78,26 @@ pub(super) async fn drive_foreground_with_workflow(
         permissions,
         Some(router),
         subagents,
-        workflow,
+        pending_workflow.as_mut(),
     )
     .await;
+    let still_pending = store
+        .messages(&agent.session)
+        .is_ok_and(|messages| pending(&messages));
+    if !still_pending
+        || state
+            .pending_workflow
+            .as_ref()
+            .is_some_and(AutomatedPlanWorkflow::is_finished)
+    {
+        state.pending_workflow = None;
+    }
     state.sync_after_run(agent, store, switches_before).await;
     state.tell();
     reap_memory_task(memory_task);
     // A `/review` runs in a checkout it removes when it ends: background
     // upkeep starts again once the session is back in the user's checkout.
-    if memory_task.is_none()
-        && agent.review.is_none()
-        && store
-            .messages(&agent.session)
-            .is_ok_and(|messages| !pending(&messages))
-    {
+    if memory_task.is_none() && agent.review.is_none() && !still_pending {
         *memory_task =
             start_memory_task(agent, &state.home, &state.config, state.extraction_target());
     }
@@ -106,7 +131,7 @@ async fn drive_with_options(
     permissions: &mut PermissionPolicy,
     router: Option<&mut MacroPhaseRouter>,
     subagents: Option<Arc<SubagentManager>>,
-    workflow: Option<AutomatedPlanWorkflow>,
+    workflow: Option<&mut AutomatedPlanWorkflow>,
 ) -> Result<()> {
     let renderer = std::cell::RefCell::new(ui::Renderer::new(interactive));
     // The approval callback and the event callback both need the policy; they
