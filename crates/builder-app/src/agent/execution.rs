@@ -48,8 +48,10 @@ pub(super) struct ToolRunPolicy<'a> {
     pub plan_mode: bool,
     /// A file change now would start implementation on another model
     /// ([`super::MacroPhaseRouter::implementation_moves`]): it is handed to
-    /// that model instead of run.
-    pub implementation_handoff: bool,
+    /// that model instead of run, and told so with this refusal
+    /// ([`super::IMPLEMENTATION_HANDOFF_REFUSAL`] while planning,
+    /// [`super::REVIEW_HANDOFF_REFUSAL`] in a review).
+    pub implementation_handoff: Option<&'static str>,
     pub no_progress_since: usize,
     pub subagents: Option<&'a Arc<SubagentManager>>,
     pub workflow: Option<&'a AutomatedPlanWorkflow>,
@@ -83,9 +85,9 @@ struct Blocks {
     /// The refusal a write meets, if writes are blocked: during a `/review`
     /// or an automated workflow's review.
     write: Option<&'static str>,
-    /// A file change goes to the implementer instead
+    /// The refusal of a file change that goes to the implementer instead
     /// ([`ToolRunPolicy::implementation_handoff`]).
-    handoff: bool,
+    handoff: Option<&'static str>,
 }
 
 impl ToolRunPolicy<'_> {
@@ -450,7 +452,7 @@ impl<P: Provider> Agent<P> {
                 message
                     .content
                     .as_deref()
-                    .is_some_and(|result| result.starts_with(super::IMPLEMENTATION_HANDOFF_REFUSAL))
+                    .is_some_and(super::hands_change_off)
             });
         let mut admitted: Vec<Admitted<'a>> = Vec::new();
         for call in calls {
@@ -532,7 +534,7 @@ impl<P: Provider> Agent<P> {
             // may count on that change: it is the implementer's too.
             let refusal = match (refusal, &action) {
                 (Some(refusal), _) => {
-                    handing_off |= refusal == super::IMPLEMENTATION_HANDOFF_REFUSAL;
+                    handing_off |= super::hands_change_off(&refusal);
                     Some(refusal)
                 }
                 (None, Ok(action))
@@ -605,11 +607,13 @@ impl<P: Provider> Agent<P> {
                 ))
         {
             Some(refusal.to_owned())
-        } else if blocks.handoff && self.approval != ApprovalMode::ReadOnly && changes_files(action)
+        } else if let Some(refusal) = blocks.handoff
+            && self.approval != ApprovalMode::ReadOnly
+            && changes_files(action)
         {
             // Read-only refuses the change wherever it runs, so it is refused
             // as that below, without a move to the implementer for nothing.
-            Some(super::IMPLEMENTATION_HANDOFF_REFUSAL.to_owned())
+            Some(refusal.to_owned())
         } else {
             None
         };

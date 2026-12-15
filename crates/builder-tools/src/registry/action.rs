@@ -199,6 +199,34 @@ pub enum Risk {
     Execute,
 }
 
+/// `research` takes its operation inside `request`. One given beside
+/// `request` instead names the operation all the same, and is moved in (a
+/// request that names its own keeps it, and the stray one is refused as any
+/// unknown argument is). A request that names none is refused with where it
+/// goes, which serde's "missing field" does not say.
+fn place_research_operation(arguments: &mut Value) -> Result<()> {
+    let Some(object) = arguments.as_object_mut() else {
+        return Ok(());
+    };
+    let named = |object: &serde_json::Map<String, Value>| {
+        object
+            .get("request")
+            .and_then(Value::as_object)
+            .map(|request| request.contains_key("operation"))
+    };
+    if named(object) == Some(false)
+        && let Some(operation) = object.remove("operation")
+        && let Some(Value::Object(request)) = object.get_mut("request")
+    {
+        request.insert("operation".into(), operation);
+    }
+    anyhow::ensure!(
+        named(object) != Some(false),
+        "research request needs \"operation\" inside request, naming the operation: {{\"request\":{{\"operation\":\"verify\",\"criterion\":...}}}}"
+    );
+    Ok(())
+}
+
 impl Action {
     pub fn from_call(call: &ToolCall) -> Result<Self> {
         if crate::extensions::mcp::is_mcp_tool_name(&call.function.name) {
@@ -213,9 +241,13 @@ impl Action {
             });
         }
         anyhow::ensure!(call.function.name != "mcp_tool", "Unknown tool: mcp_tool");
+        let mut arguments = serde_json::from_str::<Value>(&call.function.arguments)?;
+        if call.function.name == "research" {
+            place_research_operation(&mut arguments)?;
+        }
         Ok(serde_json::from_value(json!({
             "name": call.function.name,
-            "arguments": serde_json::from_str::<Value>(&call.function.arguments)?
+            "arguments": arguments
         }))?)
     }
 

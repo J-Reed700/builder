@@ -663,8 +663,10 @@ impl Endpoint {
             json_mode,
             suppress_thinking: self.suppress_thinking,
             // Probe only when it can change the request: llama.cpp is told to
-            // think no more through its chat template.
-            llama_cpp: (self.suppress_thinking
+            // think no more through its chat template, and a stream is asked
+            // to report prompt processing.
+            llama_cpp: (runtime.stream
+                || self.suppress_thinking
                 || runtime.reasoning_effort == Some(ReasoningEffort::None))
                 && self.props_for_model(&runtime.model).await.is_some(),
         };
