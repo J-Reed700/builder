@@ -166,45 +166,54 @@ fn print_table(state: &session::Session) {
         table.max_review_cycles,
         origin("routing.max_review_cycles")
     );
-    if let Some(note) = plan_mode_note(state, &table) {
+    if let Some(note) = plan_mode_note(state) {
         println!("\n  {note}");
     }
     println!();
 }
 
 /// While plan mode is active, remind the user right below the routing table
-/// what model is currently running and whether `/plan on` (or the next turn)
-/// will switch to a newly configured `routing.planner`.
-fn plan_mode_note(
-    state: &session::Session,
-    table: &builder_app::agent::RoleTable,
-) -> Option<String> {
+/// what model is currently running and whether the next turn or only `/plan on`
+/// will switch to `routing.planner`. Queries the router directly so `/model`
+/// and `/escalate` choices made inside plan mode never promise a next-turn
+/// switch the router will not make.
+fn plan_mode_note(state: &session::Session) -> Option<String> {
     if !state.router.plan_mode() {
         return None;
     }
-    let active_profile = state.router.active_profile_name();
-    let active_model = state.router.active_model();
-    let planner = table
-        .rows
-        .iter()
-        .find(|row| row.role == "planner" && row.refusal.is_none())
-        .and_then(|row| row.resolved.as_ref());
-    match planner {
-        Some(resolved) if resolved.profile != active_profile || resolved.model != active_model => {
-            Some(format!(
-                "Plan mode is ON (active: {} · {}) — next turn or `/plan on` will switch to planner ({} · {}).",
-                ui::safe(active_profile),
-                ui::safe(active_model),
-                ui::safe(&resolved.profile),
-                ui::safe(&resolved.model),
-            ))
-        }
-        _ => Some(format!(
-            "Plan mode is ON (active: {} · {}; use `/plan off` or `/plan execute` to leave plan mode).",
-            ui::safe(active_profile),
-            ui::safe(active_model),
-        )),
+    let active = format!(
+        "{} · {}",
+        ui::safe(state.router.active_profile_name()),
+        ui::safe(state.router.active_model()),
+    );
+    let next_turn_to_planner = state
+        .router
+        .propose_round(builder_app::agent::RoundSignal::default())
+        .ok()
+        .and_then(|proposal| proposal.transition().cloned())
+        .filter(|transition| transition.to_phase == builder_app::agent::MacroPhase::Plan);
+    if let Some(transition) = next_turn_to_planner {
+        return Some(format!(
+            "Plan mode is ON (active: {active}) — next turn or `/plan on` will switch to planner ({} · {}).",
+            ui::safe(&transition.to_profile),
+            ui::safe(&transition.to_model),
+        ));
     }
+    let manual_to_planner = state
+        .router
+        .propose_plan_mode(true)
+        .ok()
+        .and_then(|proposal| proposal.transition().cloned());
+    if let Some(transition) = manual_to_planner {
+        return Some(format!(
+            "Plan mode is ON (active: {active}) — run `/plan on` to switch to planner ({} · {}).",
+            ui::safe(&transition.to_profile),
+            ui::safe(&transition.to_model),
+        ));
+    }
+    Some(format!(
+        "Plan mode is ON (active: {active}; use `/plan off` or `/plan execute` to leave plan mode).",
+    ))
 }
 
 /// The table line of one role, with `marker` after its target (or after
@@ -623,25 +632,70 @@ mod tests {
     #[tokio::test]
     async fn plan_mode_note_reports_pending_planner_switch_while_in_plan_mode() {
         let mut f = fixture();
-        let table = f.state.router.role_table();
-        assert!(plan_mode_note(&f.state, &table).is_none());
+        assert!(plan_mode_note(&f.state).is_none());
 
         // Enter plan mode before routing.planner is set (stays on local-model).
         let proposal = f.state.router.propose_plan_mode(true).unwrap();
         f.state.router.commit(proposal).unwrap();
-        let table = f.state.router.role_table();
-        let note = plan_mode_note(&f.state, &table).expect("note when plan mode is ON");
+        let note = plan_mode_note(&f.state).expect("note when plan mode is ON");
         assert!(note.contains("Plan mode is ON"), "{note}");
         assert!(note.contains("local-model"), "{note}");
         assert!(note.contains("/plan off"), "{note}");
+        assert!(!note.contains("next turn"), "{note}");
 
-        // Configure routing.planner while still in plan mode on local-model.
+        // Configure routing.planner while still in plan mode on local-model:
+        // the router WILL switch on the next turn.
         run(&mut f, "planner planner-model").await.unwrap();
-        let table = f.state.router.role_table();
-        let note = plan_mode_note(&f.state, &table).expect("pending switch note");
+        assert!(
+            f.state
+                .router
+                .propose_round(builder_app::agent::RoundSignal::default())
+                .unwrap()
+                .transition()
+                .is_some()
+        );
+        let note = plan_mode_note(&f.state).expect("pending switch note");
         assert!(note.contains("Plan mode is ON"), "{note}");
         assert!(note.contains("local-model"), "{note}");
         assert!(note.contains("planner-model"), "{note}");
-        assert!(note.contains("/plan on"), "{note}");
+        assert!(note.contains("next turn or `/plan on`"), "{note}");
+
+        // Picking another model with `/model` while in plan mode stands until
+        // the phase changes: the next turn does NOT switch, so only `/plan on`
+        // is offered.
+        f.state.router.sync_external_model("custom-model".into());
+        assert!(
+            f.state
+                .router
+                .propose_round(builder_app::agent::RoundSignal::default())
+                .unwrap()
+                .transition()
+                .is_none()
+        );
+        let note = plan_mode_note(&f.state).expect("manual switch note after /model");
+        assert!(note.contains("custom-model"), "{note}");
+        assert!(note.contains("planner-model"), "{note}");
+        assert!(!note.contains("next turn"), "{note}");
+        assert!(note.contains("run `/plan on`"), "{note}");
+
+        // Escalating while in plan mode keeps plan mode ON and stays on the
+        // reviewer: the next turn does NOT switch back to the planner, so only
+        // `/plan on` is offered.
+        let esc = f.state.router.propose_escalation(Some("cloud")).unwrap();
+        f.state.router.commit(esc).unwrap();
+        assert!(f.state.router.plan_mode());
+        assert!(
+            f.state
+                .router
+                .propose_round(builder_app::agent::RoundSignal::default())
+                .unwrap()
+                .transition()
+                .is_none()
+        );
+        let note = plan_mode_note(&f.state).expect("manual switch note after /escalate");
+        assert!(note.contains("cloud"), "{note}");
+        assert!(note.contains("planner-model"), "{note}");
+        assert!(!note.contains("next turn"), "{note}");
+        assert!(note.contains("run `/plan on`"), "{note}");
     }
 }
