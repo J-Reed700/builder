@@ -10,7 +10,8 @@ use anyhow::{Result, bail, ensure};
 use builder::terminal::ui;
 use builder_app::{
     agent::{
-        Agent, ApprovalMode, AutomatedPlanWorkflow, RouteProposal, RouteTransition, switch_kind,
+        Agent, ApprovalMode, AutomatedPlanWorkflow, RouteProposal, RouteTransition,
+        TransitionReason, switch_kind,
     },
     session::{self, ApplyTransition},
 };
@@ -83,8 +84,10 @@ pub(in crate::interactive) async fn handle_plan_command(
     state: &mut session::Session,
 ) -> Result<Option<AutoExecutePlan>> {
     let args = split_args(arg_str)?;
+    let was_enabled = state.router.plan_mode();
+    let toggled = args.is_empty();
     let (next_enabled, auto_opts) = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
-        None => (!state.router.plan_mode(), None),
+        None => (!was_enabled, None),
         Some("on") => {
             ensure!(args.len() == 1, "{PLAN_USAGE}");
             (true, None)
@@ -175,6 +178,12 @@ pub(in crate::interactive) async fn handle_plan_command(
 
     state.refresh_config_from_disk();
     let proposal = state.router.propose_plan_mode(next_enabled)?;
+    if let Some(transition) = proposal.transition() {
+        println!(
+            "\n  {}\n",
+            plan_transition_notice(was_enabled, next_enabled, toggled, transition)
+        );
+    }
     carry_out(agent, store, state, proposal).await?;
 
     if let Some((override_cycles, extra)) = auto_opts {
@@ -239,6 +248,13 @@ pub(in crate::interactive) async fn handle_escalate_command(
     state.refresh_config_from_disk();
     let explicit_profile = args.first().map(String::as_str);
     let proposal = state.router.propose_escalation(explicit_profile)?;
+    if let Some(transition) = proposal.transition() {
+        println!(
+            "\n  Escalating to reviewer ({} · {})…\n",
+            ui::safe(&transition.to_profile),
+            ui::safe(&transition.to_model),
+        );
+    }
     let Some(transition) = carry_out(agent, store, state, proposal).await? else {
         println!(
             "\n  Already on the reviewer: {} · {}\n",
@@ -256,6 +272,62 @@ pub(in crate::interactive) async fn handle_escalate_command(
     Ok(())
 }
 
+/// Explicit pre-swap message for `/plan` whenever the command is about to
+/// switch models or profiles, so the user sees both the current plan-mode
+/// state and which role is being loaded before a potentially slow gate swap.
+pub(super) fn plan_transition_notice(
+    was_enabled: bool,
+    next_enabled: bool,
+    toggled: bool,
+    transition: &RouteTransition,
+) -> String {
+    let target = format!(
+        "{} · {}",
+        ui::safe(&transition.to_profile),
+        ui::safe(&transition.to_model),
+    );
+    match (was_enabled, next_enabled, toggled) {
+        (true, false, true) => format!(
+            "Plan mode is currently ON — `/plan` toggles it OFF to enter implementation mode (switching to implementer: {target}; use `/plan on` to stay in plan mode)."
+        ),
+        (true, false, false) => {
+            format!("Plan mode: ON → OFF — switching to implementer ({target}).")
+        }
+        (false, true, true) => format!(
+            "Plan mode is currently OFF — `/plan` toggles it ON (switching to planner: {target})."
+        ),
+        (false, true, false) => format!("Plan mode: OFF → ON — switching to planner ({target})."),
+        (true, true, _) => format!("Plan mode is ON — switching to planner ({target})."),
+        (false, false, _) => format!("Plan mode is OFF — switching to implementer ({target})."),
+    }
+}
+
+/// Error reported when the user cancels a `llama-gate` model swap with Ctrl+C:
+/// for `/plan` transitions, explicitly reiterates that plan mode did not
+/// change so the user is not left guessing its state.
+pub(super) fn cancelled_gate_message(
+    transition: &RouteTransition,
+    plan_mode_before: bool,
+) -> String {
+    let from = ui::safe(&transition.from_model);
+    match transition.reason {
+        TransitionReason::PlanModeEntered | TransitionReason::PlanModeExited => {
+            if plan_mode_before {
+                format!(
+                    "Cancelled; plan mode is still ON (staying on {from}; use `/plan on` to switch to planner or `/plan off` to exit). llama-gate will load that model again before the next request"
+                )
+            } else {
+                format!(
+                    "Cancelled; plan mode is still OFF (staying on {from}). llama-gate will load that model again before the next request"
+                )
+            }
+        }
+        _ => format!(
+            "Cancelled; staying on {from}. llama-gate will load that model again before the next request"
+        ),
+    }
+}
+
 /// [`session::Session::carry_out`] for `/plan` or `/escalate`, then what the
 /// terminal shows of it. When the move asks a `llama-gate` to load another
 /// model, the user is told and may skip the wait with Ctrl+C
@@ -267,13 +339,18 @@ pub(super) async fn carry_out(
     state: &mut session::Session,
     proposal: RouteProposal,
 ) -> Result<Option<RouteTransition>> {
-    let carried = state.carry_out(agent, store, proposal, &GateProgress).await;
+    let progress = GateProgress {
+        plan_mode_before: state.router.plan_mode(),
+    };
+    let carried = state.carry_out(agent, store, proposal, &progress).await;
     state.tell();
     carried
 }
 
 /// [`Agent::apply_transition`], with a gate's model load shown and skippable.
-pub(super) struct GateProgress;
+pub(super) struct GateProgress {
+    plan_mode_before: bool,
+}
 
 impl ApplyTransition for GateProgress {
     fn apply<'a>(
@@ -281,6 +358,7 @@ impl ApplyTransition for GateProgress {
         agent: &'a mut Agent<Endpoint>,
         transition: &'a RouteTransition,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        let plan_mode_before = self.plan_mode_before;
         Box::pin(async move {
             let loads = transition.same_endpoint
                 && agent
@@ -293,10 +371,7 @@ impl ApplyTransition for GateProgress {
             }
             match await_gate_swap(&transition.to_model, agent.apply_transition(transition)).await? {
                 Some(applied) => applied,
-                None => bail!(
-                    "Cancelled; staying on {}. llama-gate will load that model again before the next request",
-                    transition.from_model
-                ),
+                None => bail!("{}", cancelled_gate_message(transition, plan_mode_before)),
             }
         })
     }
