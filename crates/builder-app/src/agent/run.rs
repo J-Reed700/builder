@@ -18,6 +18,7 @@ use super::{
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
 use builder_config::{Profile, SessionRuntimeConfig, ToolChoice};
+use builder_core::domain::routing::RoutingRepository;
 use builder_core::domain::{
     execution::{AttemptOutcome, ExecutionRepository, ToolOutcome},
     protocol::{Message, Role, ToolCall},
@@ -73,6 +74,45 @@ impl<P> Access<'_, P> {
             Self::Routed { router, .. } => router.stall_handoff(),
         }
     }
+
+    /// The `/plan execute --auto` workflow driving this run, which only a
+    /// routed run has.
+    fn workflow(&self) -> Option<&AutomatedPlanWorkflow> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Routed { router, .. } => router.workflow(),
+        }
+    }
+
+    /// Whether a file change requested now goes to the implementer instead
+    /// ([`MacroPhaseRouter::implementation_moves`]).
+    fn implementation_moves(&self) -> bool {
+        match self {
+            Self::Fixed(_) => false,
+            Self::Routed { router, .. } => router.implementation_moves(),
+        }
+    }
+
+    /// Keep where the router stands in the session's record, after it
+    /// changed, so a session resumed after this moment goes on from here.
+    fn save_routing(&self, store: &mut impl RoutingRepository) -> Result<()> {
+        if let Self::Routed { agent, router } = self {
+            store.save_routing(&agent.session, &router.record())?;
+        }
+        Ok(())
+    }
+
+    /// The turn ended on its own: an automated workflow that drove it ends
+    /// with it.
+    fn finish_turn(&mut self, store: &mut impl RoutingRepository) -> Result<()> {
+        if let Self::Routed { router, .. } = self
+            && router.workflow().is_some()
+        {
+            router.end_workflow();
+            self.save_routing(store)?;
+        }
+        Ok(())
+    }
 }
 
 /// What the analysis of a round advances. A round that is analyzed again
@@ -98,6 +138,9 @@ struct LoopState {
     round: Option<(usize, Counters)>,
     verification_recoveries: usize,
     conclusion_rejections: usize,
+    /// Responses sent back since the last accepted one for writing a tool
+    /// call as text ([`contains_tool_call_markup`]).
+    markup_rejections: usize,
     /// Final answers a `/review` sent back for having no accepted report.
     review_answers_rejected: usize,
 }
@@ -264,7 +307,6 @@ impl<P: Provider> Agent<P> {
                 budget_end: BudgetEnd::Pause,
                 mode,
                 subagents: options.subagents,
-                workflow: options.workflow,
             },
         )
         .await
@@ -291,7 +333,6 @@ impl<P: Provider> Agent<P> {
                     ..Mode::default()
                 },
                 subagents: None,
-                workflow: None,
             },
         )
         .await
@@ -304,8 +345,10 @@ impl<P: Provider> Agent<P> {
 /// cancelled between the two. Then announce the switch, rebuild what the run
 /// derived from the old profile, and start the new profile's output
 /// allowance. Returns whether the profile changed.
+#[allow(clippy::too_many_arguments)]
 async fn route_round<P: Provider>(
     access: &mut Access<'_, P>,
+    store: &mut impl RoutingRepository,
     proposal: RouteProposal,
     setup: &mut RunSetup,
     allowance: &mut OutputAllowance,
@@ -341,6 +384,7 @@ async fn route_round<P: Provider>(
         }
     }
     router.commit(proposal)?;
+    store.save_routing(&agent.session, &router.record())?;
     let Some(transition) = transition else {
         return Ok(false);
     };
@@ -372,11 +416,10 @@ struct Mode {
 }
 
 /// Per-run loop configuration passed to [`run_loop`].
-struct LoopConfig<'a> {
+struct LoopConfig {
     budget_end: BudgetEnd,
     mode: Mode,
     subagents: Option<Arc<SubagentManager>>,
-    workflow: Option<&'a mut AutomatedPlanWorkflow>,
 }
 
 async fn run_loop<P: Provider>(
@@ -385,13 +428,12 @@ async fn run_loop<P: Provider>(
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     allowance: &mut OutputAllowance,
-    config: LoopConfig<'_>,
+    config: LoopConfig,
 ) -> Result<()> {
     let LoopConfig {
         budget_end,
         mode,
         subagents,
-        mut workflow,
     } = config;
     if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
@@ -399,7 +441,7 @@ async fn run_loop<P: Provider>(
     if let Some(memory) = &access.agent().memory {
         memory.reset_network();
     }
-    let include_phase_handoff = workflow.is_some();
+    let include_phase_handoff = access.workflow().is_some();
     let mut setup = RunSetup::build(access.agent(), include_phase_handoff).await;
     let window = access.agent().effective_context().await;
     super::request_notes::announce(
@@ -423,14 +465,22 @@ async fn run_loop<P: Provider>(
                 approve,
                 ToolRunPolicy {
                     plan_mode: mode.plan,
+                    implementation_handoff: access.implementation_moves(),
                     no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
-                    workflow: workflow.as_deref(),
+                    workflow: access.workflow(),
                 },
             )
             .await?;
-        if let (Some(signal), Some(wf)) = (handoff, workflow.as_deref_mut()) {
-            match wf.apply_handoff(signal.outcome, signal.summary) {
+        let decided = match (handoff, &mut access) {
+            (Some(signal), Access::Routed { router, .. }) => router.workflow_mut().map(|wf| {
+                let decision = wf.apply_handoff(signal.outcome, signal.summary);
+                (decision, wf.stage(), wf.max_review_cycles())
+            }),
+            _ => None,
+        };
+        if let Some((decision, stage, max_cycles)) = decided {
+            match decision {
                 Ok(WorkflowDecision::Transition {
                     next_stage,
                     phase,
@@ -439,16 +489,18 @@ async fn run_loop<P: Provider>(
                     banner,
                     ..
                 }) => {
+                    access.save_routing(store)?;
                     emit(AgentEvent::WorkflowStageChanged {
                         stage: next_stage.label().to_owned(),
                         cycle: next_stage.cycle(),
-                        max_cycles: wf.max_review_cycles(),
+                        max_cycles,
                         detail: banner,
                     });
                     if let Access::Routed { router, .. } = &access {
                         let proposal = router.propose_workflow_phase(phase, reason)?;
                         route_round(
                             &mut access,
+                            store,
                             proposal,
                             &mut setup,
                             allowance,
@@ -472,8 +524,8 @@ async fn run_loop<P: Provider>(
                 }) => {
                     emit(AgentEvent::WorkflowStageChanged {
                         stage: "done".to_owned(),
-                        cycle: wf.stage().cycle(),
-                        max_cycles: wf.max_review_cycles(),
+                        cycle: stage.cycle(),
+                        max_cycles,
                         detail: banner,
                     });
                     emit(AgentEvent::Model(Event::Delta(final_message.clone())));
@@ -481,6 +533,7 @@ async fn run_loop<P: Provider>(
                         &access.agent().session,
                         &Message::text(Role::Assistant, final_message),
                     )?;
+                    access.finish_turn(store)?;
                     return Ok(());
                 }
                 Err(reason) => {
@@ -490,6 +543,7 @@ async fn run_loop<P: Provider>(
         }
         let messages = store.messages(&access.agent().session)?;
         if !pending(&messages) {
+            access.finish_turn(store)?;
             return Ok(());
         }
         let history = store.history_messages(&access.agent().session)?;
@@ -517,6 +571,7 @@ async fn run_loop<P: Provider>(
             mode,
             round_start,
             state.conclusion_rejections,
+            state.markup_rejections > 0,
         );
         state.counters = analysis.counters;
         if !reentered {
@@ -534,6 +589,7 @@ async fn run_loop<P: Provider>(
                 .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
             if route_round(
                 &mut access,
+                store,
                 proposal,
                 &mut setup,
                 allowance,
@@ -557,6 +613,7 @@ async fn run_loop<P: Provider>(
                     if let Access::Routed { router, .. } = &mut access {
                         router.record_stall_handoff(history.len());
                     }
+                    access.save_routing(store)?;
                 }
                 facts = RoundFacts::new(
                     access.agent(),
@@ -571,6 +628,7 @@ async fn run_loop<P: Provider>(
                     mode,
                     counters,
                     state.conclusion_rejections,
+                    state.markup_rejections > 0,
                 );
                 state.counters = reanalysis.counters;
                 round_plan = reanalysis.plan;
@@ -625,8 +683,8 @@ async fn run_loop<P: Provider>(
             );
             round_plan.guidance = combine_guidance(Some(note), round_plan.guidance.take());
         }
-        let workflow_guidance = workflow
-            .as_deref()
+        let workflow_guidance = access
+            .workflow()
             .filter(|wf| !wf.is_finished())
             .map(AutomatedPlanWorkflow::runtime_guidance);
         let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
@@ -741,15 +799,20 @@ async fn run_loop<P: Provider>(
                 )? {
                     ResponseOutcome::Continue => continue,
                     ResponseOutcome::Done => {
-                        if let Some(wf) = workflow.as_deref_mut()
-                            && let Some(nudge) = wf.take_plain_text_nudge()
-                        {
+                        let nudge = match &mut access {
+                            Access::Routed { router, .. } => router
+                                .workflow_mut()
+                                .and_then(AutomatedPlanWorkflow::take_plain_text_nudge),
+                            Access::Fixed(_) => None,
+                        };
+                        if let Some(nudge) = nudge {
                             store.append(
                                 &access.agent().session,
                                 &Message::text(Role::User, nudge),
                             )?;
                             continue;
                         }
+                        access.finish_turn(store)?;
                         return Ok(());
                     }
                     ResponseOutcome::Committed => {}
@@ -791,6 +854,7 @@ async fn run_loop<P: Provider>(
                         Ok(Some(proposal)) => {
                             match route_round(
                                 &mut access,
+                                store,
                                 proposal,
                                 &mut setup,
                                 allowance,
@@ -828,9 +892,10 @@ async fn run_loop<P: Provider>(
                 approve,
                 ToolRunPolicy {
                     plan_mode: mode.plan,
+                    implementation_handoff: access.implementation_moves(),
                     no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
-                    workflow: workflow.as_deref(),
+                    workflow: access.workflow(),
                 },
             )
             .await?;
@@ -856,19 +921,27 @@ fn combine_guidance(workflow: Option<Message>, round: Option<Message>) -> Option
     }
 }
 
+/// The limits a tool batch runs under, from the profile as it stands: the
+/// largest batch one response may request (a larger one is rejected whole,
+/// so the model must know the number) and, with subagents, how many run at
+/// once.
 fn build_parallel_notice(profile: &Profile, capacity: Option<usize>) -> Option<Message> {
-    (profile.tools && profile.pipeline.subagents).then(|| {
-        let slots = subagent_slots(profile, capacity);
-        let source = capacity.map_or_else(
-            || "The server does not report its parallel capacity".to_owned(),
-            |n| format!("The current model server reports {n} parallel inference slots"),
+    profile.tools.then(|| {
+        let limit = profile.pipeline.tool_calls_per_response;
+        let mut text = format!(
+            "Tool batches: one response may request at most {limit} tool calls; a larger batch is rejected before any of it runs."
         );
-        Message::text(
-            Role::System,
-            format!(
-                "Subagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. The main agent waits while they run, so it does not consume an additional inference slot. Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
-            ),
-        )
+        if profile.pipeline.subagents {
+            let slots = subagent_slots(profile, capacity);
+            let source = capacity.map_or_else(
+                || "The server does not report its parallel capacity".to_owned(),
+                |n| format!("The current model server reports {n} parallel inference slots"),
+            );
+            text.push_str(&format!(
+                "\n\nSubagent capacity: {source}. Builder can run up to {slots} research subagents concurrently with the current settings. The main agent waits while they run, so it does not consume an additional inference slot. Delegate independent, substantial investigations together in one tool response to gather information faster and preserve your context; only their reports return. Give each a bounded question and required evidence, then use the reports to continue the task. Avoid delegation for trivial reads or dependent work. Slots are shared with other server clients and are not guaranteed to be idle."
+            ));
+        }
+        Message::text(Role::System, text)
     })
 }
 
@@ -905,6 +978,7 @@ fn analyze_round<P>(
     mode: Mode,
     mut counters: Counters,
     conclusion_rejections: usize,
+    markup_rejected: bool,
 ) -> Analysis {
     let mut events = Vec::new();
     let RoundFacts {
@@ -1043,6 +1117,19 @@ fn analyze_round<P>(
         });
     }
 
+    if markup_rejected && !force_conclusion {
+        let warning = "Runtime tool-call check: your previous response wrote a tool call as text (<tool_call> or <function=...> markup), so it was not run and was not shown. Request tools only through the tool-calling interface, or answer in plain prose without tool markup.";
+        guidance = Some(match guidance {
+            Some(mut message) => {
+                let content = message.content.get_or_insert_with(String::new);
+                content.push_str("\n\n");
+                content.push_str(warning);
+                message
+            }
+            None => Message::text(Role::System, warning),
+        });
+    }
+
     let restrict_discovery = !force_conclusion && no_progress_calls >= progress_check_calls;
     let planning = agent.profile.tools && agent.profile.pipeline.todos && edits_expected;
     let continuation = if let Some(focus) = focus.as_ref().filter(|_| !force_conclusion) {
@@ -1137,10 +1224,9 @@ fn handle_model_response<P: Provider>(
     } = response;
     if round_plan.force_conclusion
         && (!message.tool_calls.is_empty()
-            || message
-                .content
-                .as_deref()
-                .is_some_and(looks_like_tool_control_markup))
+            || message.content.as_deref().is_some_and(|content| {
+                looks_like_tool_control_markup(content) || contains_tool_call_markup(content)
+            }))
     {
         store.finish_attempt(
             attempt,
@@ -1247,6 +1333,33 @@ fn handle_model_response<P: Provider>(
             round_plan.max_no_progress_calls
         );
     }
+    // A tool call the server did not parse arrives as text. Taken as the
+    // answer it would end the run with raw markup and the call never made.
+    if message.tool_calls.is_empty()
+        && agent.profile.tools
+        && !round_plan.force_conclusion
+        && message
+            .content
+            .as_deref()
+            .is_some_and(contains_tool_call_markup)
+    {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Model wrote a tool call as text instead of calling the tool",
+        )?;
+        state.markup_rejections += 1;
+        ensure!(
+            state.markup_rejections <= MARKUP_RETRIES,
+            "The model kept writing tool calls as text instead of calling tools, so the server is not parsing its tool calls. Nothing was run. Check the server's tool-call support for this model (for llama.cpp: --jinja and a chat template with tools), then /retry. Session remains pending."
+        );
+        emit(AgentEvent::MemoryNotice(
+            "The model wrote a tool call as text instead of calling the tool; it was not run. Asking again."
+                .into(),
+        ));
+        return Ok(ResponseOutcome::Continue);
+    }
+    state.markup_rejections = 0;
     if message.tool_calls.is_empty()
         && agent.profile.tools
         && agent.profile.pipeline.enabled
@@ -1381,4 +1494,154 @@ fn looks_like_tool_control_markup(content: &str) -> bool {
     let content = content.trim_start();
     (content.starts_with("<tool_call>") || content.starts_with("<function="))
         && content.contains("<function=")
+}
+
+/// How many responses in a row may write a tool call as text before the run
+/// stops and says the server is not parsing them.
+const MARKUP_RETRIES: usize = 2;
+
+/// Whether `content` holds a tool call written out as text, in either form
+/// chat templates use: Qwen's `<function=name>` followed by a
+/// `<parameter=...>` or `</function>` (inside `<tool_call>` or bare), or
+/// Hermes' `<tool_call>` followed by a JSON object naming the tool. Prose
+/// that only mentions the tags has neither structure, and markup inside code
+/// (a fenced block or a backtick span) is shown, not called.
+fn contains_tool_call_markup(content: &str) -> bool {
+    let text = outside_code(content);
+    let xml = text.match_indices("<function=").any(|(start, tag)| {
+        let rest = &text[start + tag.len()..];
+        rest.find('>').is_some_and(|end| {
+            let body = rest[end + 1..].trim_start();
+            is_tool_name(&rest[..end])
+                && (body.starts_with("<parameter=") || body.starts_with("</function>"))
+        })
+    });
+    let json = text.match_indices("<tool_call>").any(|(start, tag)| {
+        let body = text[start + tag.len()..].trim_start();
+        let first = serde_json::Deserializer::from_str(body)
+            .into_iter::<serde_json::Value>()
+            .next();
+        matches!(
+            first,
+            Some(Ok(serde_json::Value::Object(call)))
+                if call.get("name").and_then(serde_json::Value::as_str).is_some_and(is_tool_name)
+        )
+    });
+    xml || json
+}
+
+/// Whether `name` could name a tool: a letter or `_`, then letters, digits,
+/// `_`, `-` or `.`.
+fn is_tool_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// `content` with its code blanked out: fenced blocks (``` or ~~~) and
+/// backtick spans within a line.
+fn outside_code(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut fence: Option<&str> = None;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(&trimmed[..3]);
+            out.push('\n');
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find('`') {
+            out.push_str(&rest[..open]);
+            let span = &rest[open..];
+            let ticks = span.len() - span.trim_start_matches('`').len();
+            let body = &span[ticks..];
+            match body.find(&span[..ticks]) {
+                Some(close) => {
+                    out.push(' ');
+                    rest = &body[close + ticks..];
+                }
+                None => {
+                    out.push_str(span);
+                    rest = "";
+                }
+            }
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+#[cfg(test)]
+mod markup_tests {
+    use super::contains_tool_call_markup;
+
+    #[test]
+    fn a_tool_call_written_as_text_is_recognized_in_either_template_form() {
+        let qwen = "I'll read it.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.rs\n</parameter>\n</function>\n</tool_call>";
+        assert!(contains_tool_call_markup(qwen));
+        assert!(contains_tool_call_markup(
+            "<function=shell><parameter=command>ls</parameter></function>"
+        ));
+        let hermes = "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}\n</tool_call>";
+        assert!(contains_tool_call_markup(hermes));
+    }
+
+    #[test]
+    fn prose_that_only_names_the_tags_is_an_answer() {
+        assert!(!contains_tool_call_markup(
+            "Qwen wraps calls in <tool_call> tags, and the server parses them."
+        ));
+        assert!(!contains_tool_call_markup("Use the <function=...> form."));
+        assert!(!contains_tool_call_markup("All done: the tests pass."));
+        // Prose about the format, with the tags but not a call's structure.
+        assert!(!contains_tool_call_markup(
+            "A call starts <function=name> and ends </function>, with <parameter=key> in between."
+        ));
+        assert!(!contains_tool_call_markup(
+            "Hermes puts <tool_call>{a JSON object with \"name\"}</tool_call> around it."
+        ));
+    }
+
+    #[test]
+    fn markup_shown_as_code_is_an_answer() {
+        let fenced = "The parser expects:\n```xml\n<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>\n```\nThat is all.";
+        assert!(!contains_tool_call_markup(fenced));
+        let tilde = "~~~\n<tool_call>{\"name\": \"read_file\"}</tool_call>\n~~~";
+        assert!(!contains_tool_call_markup(tilde));
+        assert!(!contains_tool_call_markup(
+            "Write `<function=shell><parameter=command>ls</parameter></function>` to call it."
+        ));
+        assert!(!contains_tool_call_markup(
+            "Or ``<tool_call>{\"name\": \"shell\"}</tool_call>`` in Hermes."
+        ));
+        // Outside the code, a call is still one.
+        assert!(contains_tool_call_markup(
+            "```\nexample\n```\n<function=shell>\n<parameter=command>ls</parameter>\n</function>"
+        ));
+    }
+
+    #[test]
+    fn a_conclusion_with_a_call_in_either_form_is_tool_control() {
+        use super::looks_like_tool_control_markup;
+        let concluded = |content: &str| {
+            looks_like_tool_control_markup(content) || contains_tool_call_markup(content)
+        };
+        assert!(concluded(
+            "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {}}\n</tool_call>"
+        ));
+        assert!(concluded(
+            "Let me check one more file.\n<function=read_file>\n<parameter=path>a</parameter>\n</function>"
+        ));
+        assert!(!concluded("Done: items 1 and 2 are complete; 3 remains."));
+    }
 }

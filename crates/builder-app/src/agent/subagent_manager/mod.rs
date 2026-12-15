@@ -25,8 +25,8 @@ pub use types::{
 
 use approvals::{ApprovalBroker, ApprovalRequestMeta};
 use endpoint::EndpointCoordinator;
-use format::live_snapshot;
-use types::{ActiveWorkerGuard, FinalizePayload, LiveEntry};
+use format::{COMPLETION_SEPARATOR, live_snapshot};
+use types::{ActiveWorkerGuard, Deliveries, FinalizePayload, LiveEntry};
 use worker::{
     FollowupWorkerContext, SpawnWorkerContext, panic_message, run_followup_worker,
     run_spawned_worker,
@@ -45,11 +45,11 @@ use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
     subagent::{
-        SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentStartMeta, SubagentStatus,
+        SavedReport, SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRepository,
+        SubagentStartMeta, SubagentStatus,
     },
 };
 use std::{
-    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
@@ -69,7 +69,7 @@ pub const FAILED_PANEL_RETENTION: Duration = Duration::from_secs(30);
 pub struct SubagentManager {
     background_by_default: bool,
     entries: Mutex<Vec<LiveEntry>>,
-    completions: Mutex<VecDeque<SubagentCompletion>>,
+    deliveries: Mutex<Deliveries>,
     approvals: ApprovalBroker,
     endpoints: EndpointCoordinator,
     version: AtomicU64,
@@ -80,7 +80,7 @@ impl SubagentManager {
         Arc::new(Self {
             background_by_default,
             entries: Mutex::new(Vec::new()),
-            completions: Mutex::new(VecDeque::new()),
+            deliveries: Mutex::new(Deliveries::default()),
             approvals: ApprovalBroker::new(),
             endpoints: EndpointCoordinator::new(),
             version: AtomicU64::new(0),
@@ -278,29 +278,115 @@ impl SubagentManager {
         self.bump();
     }
 
+    fn deliveries(&self) -> std::sync::MutexGuard<'_, Deliveries> {
+        self.deliveries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn has_pending_completions(&self, parent_id: Option<&str>) -> bool {
-        let queue = self.completions.lock().unwrap_or_else(|e| e.into_inner());
-        queue
+        self.deliveries()
+            .queue
             .iter()
             .any(|c| parent_id.is_none_or(|p| c.parent_id == p))
     }
 
+    /// The parents with reports queued and none in flight: those a delivery
+    /// may be started for.
+    pub fn parents_awaiting_delivery(&self) -> Vec<String> {
+        let deliveries = self.deliveries();
+        let mut parents: Vec<String> = Vec::new();
+        for item in &deliveries.queue {
+            let in_flight = deliveries.in_flight.values().any(|p| p == &item.parent_id);
+            if !in_flight && !parents.contains(&item.parent_id) {
+                parents.push(item.parent_id.clone());
+            }
+        }
+        parents
+    }
+
+    /// Take every queued report (of `parent_id`, or all) for delivery. They
+    /// are in flight until [`Self::settle`] or [`Self::requeue`].
     pub fn take_completions(&self, parent_id: Option<&str>) -> Vec<SubagentCompletion> {
-        let mut queue = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+        self.take_where(|item, _| parent_id.is_none_or(|p| item.parent_id == p))
+    }
+
+    /// Take `parent`'s queued reports for one delivery, oldest first, as
+    /// many as fit a prompt of `max_bytes` ([`format_completion_prompt`]),
+    /// and always the first. They are in flight until [`Self::settle`] or
+    /// [`Self::requeue`].
+    pub fn take_batch(&self, parent: &str, max_bytes: usize) -> Vec<SubagentCompletion> {
+        let mut bytes = 0;
+        self.take_where(|item, taken| {
+            if item.parent_id != parent {
+                return false;
+            }
+            let size = format_completion_prompt(std::slice::from_ref(item)).len()
+                + if taken == 0 {
+                    0
+                } else {
+                    COMPLETION_SEPARATOR.len()
+                };
+            if taken > 0 && bytes + size > max_bytes {
+                return false;
+            }
+            bytes += size;
+            true
+        })
+    }
+
+    /// Move the queued reports `pick` accepts, in order, to the caller; it is
+    /// told how many it has accepted so far.
+    fn take_where(
+        &self,
+        mut pick: impl FnMut(&SubagentCompletion, usize) -> bool,
+    ) -> Vec<SubagentCompletion> {
+        let mut deliveries = self.deliveries();
         let mut taken = Vec::new();
-        let mut remaining = VecDeque::new();
-        while let Some(item) = queue.pop_front() {
-            if parent_id.is_none_or(|p| item.parent_id == p) {
+        let mut remaining = std::collections::VecDeque::new();
+        while let Some(item) = deliveries.queue.pop_front() {
+            if pick(&item, taken.len()) {
                 taken.push(item);
             } else {
                 remaining.push_back(item);
             }
         }
-        *queue = remaining;
+        deliveries.queue = remaining;
+        for item in &taken {
+            deliveries
+                .in_flight
+                .insert(item.session_id.clone(), item.parent_id.clone());
+        }
+        drop(deliveries);
         if !taken.is_empty() {
             self.bump();
         }
         taken
+    }
+
+    /// Put taken reports back at the front of the queue, in their order:
+    /// their delivery did not happen, and it is tried again later.
+    pub fn requeue(&self, items: Vec<SubagentCompletion>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut deliveries = self.deliveries();
+        for item in items.into_iter().rev() {
+            deliveries.in_flight.remove(&item.session_id);
+            if !deliveries.holds(&item.session_id) {
+                deliveries.queue.push_front(item);
+            }
+        }
+        drop(deliveries);
+        self.bump();
+    }
+
+    /// End the flight of taken reports: delivered (the store says so), or
+    /// left undelivered in the store for the parent's next
+    /// [`Self::recover`] to queue again.
+    pub fn settle(&self, session_ids: &[String]) {
+        let mut deliveries = self.deliveries();
+        for id in session_ids {
+            deliveries.in_flight.remove(id);
+        }
     }
 
     pub fn has_pending_approval(&self, parent_id: Option<&str>) -> bool {
@@ -413,6 +499,9 @@ impl SubagentManager {
 
         let session_id =
             child_store.create_subagent(&req.parent_session, &req.call_id, &title, system)?;
+        // Held while the worker runs: another process finding the subagent
+        // recorded as running leaves it alone while this lock stands.
+        let held = child_store.lock(&session_id)?;
         let start_meta = SubagentStartMeta {
             description: req.description.trim(),
             model: &profile.model,
@@ -458,6 +547,7 @@ impl SubagentManager {
                 finished_at: None,
                 cancel: cancel_tx,
                 detach: detach_tx,
+                settled: false,
             });
         }
         self.bump();
@@ -491,6 +581,7 @@ impl SubagentManager {
         let spawn_result = std::thread::Builder::new()
             .name("builder-subagent".into())
             .spawn(move || {
+                let _held = held;
                 let mut guard = guard;
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
                     run_spawned_worker(
@@ -565,6 +656,16 @@ impl SubagentManager {
         req: FollowupSubagentRequest,
     ) -> Result<()> {
         ensure!(!req.message.trim().is_empty(), "Message is empty");
+        let running = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.snapshot.session_id == req.child_session && e.snapshot.status.is_active());
+        ensure!(
+            !running,
+            "This subagent is still running; wait for its report or stop it first"
+        );
 
         let mut child_profile = req.profile.clone();
         child_profile.auto_compact = false;
@@ -577,6 +678,9 @@ impl SubagentManager {
             self.endpoints
                 .register_run(&endpoint_key, &child_profile.model, req.gate_active)?;
 
+        let held = child_store
+            .lock(&req.child_session)
+            .context("This subagent is running in another Builder process")?;
         child_store.append(&req.child_session, &Message::text(Role::User, &req.message))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -601,6 +705,7 @@ impl SubagentManager {
                 existing.started_at = started_at;
                 existing.cancel = cancel_tx;
                 existing.detach = detach_tx;
+                existing.settled = false;
             } else {
                 entries.push(LiveEntry {
                     snapshot: SubagentSnapshot {
@@ -628,6 +733,7 @@ impl SubagentManager {
                     finished_at: None,
                     cancel: cancel_tx,
                     detach: detach_tx,
+                    settled: false,
                 });
             }
         }
@@ -658,6 +764,7 @@ impl SubagentManager {
         let spawn_result = std::thread::Builder::new()
             .name("builder-subagent-msg".into())
             .spawn(move || {
+                let _held = held;
                 let mut guard = guard;
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
                     run_followup_worker(
@@ -731,39 +838,74 @@ impl SubagentManager {
         fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
         detach_rx: &watch::Receiver<bool>,
     ) {
-        let elapsed_ms = payload.elapsed.as_millis() as u64;
         if *detach_rx.borrow() {
-            let _ = child_store.update_subagent_mode(payload.session_id, SubagentMode::Background);
+            let _ = with_retries(|| {
+                child_store.update_subagent_mode(payload.session_id, SubagentMode::Background)
+            });
         }
+        self.close_entry(&payload);
+        let handed = self.hand_to_foreground(&payload, fg_tx, detach_rx);
+        // One write makes the record final, with the report delivered when
+        // the foreground call has it, else undelivered until the parent's
+        // journal has it, so a restart finds it. It is written before the
+        // report is queued: a delivery that marks it delivered comes after.
         let finish_meta = SubagentFinishMeta {
             status: payload.status,
             actions: payload.actions,
             context_used: payload.context_used,
             context_window: payload.context_window,
             total_tokens: payload.total_tokens,
-            elapsed_ms,
+            elapsed_ms: payload.elapsed.as_millis() as u64,
             summary: payload.summary,
             error: payload.error,
+            report: Some(SavedReport {
+                text: &payload.report,
+                delivered: handed,
+            }),
         };
-        let _ = child_store.finish_subagent(payload.session_id, &finish_meta);
-        self.finalize_in_memory(payload, fg_tx, detach_rx);
+        if let Err(error) =
+            with_retries(|| child_store.finish_subagent(payload.session_id, &finish_meta))
+        {
+            // The report still reaches the parent from the queue; the record
+            // stays as it was, and a later process reports it interrupted.
+            eprintln!(
+                "  Subagent {} could not be saved as finished: {error:#}",
+                &payload.session_id[..8.min(payload.session_id.len())]
+            );
+        }
+        let session_id = payload.session_id.to_owned();
+        if !handed {
+            self.queue_completion(payload);
+        }
+        self.update_entry(&session_id, |entry| entry.settled = true);
     }
 
-    fn finalize_in_memory(
+    /// Settle a worker that ended without saying how ([`ActiveWorkerGuard`]):
+    /// its report goes to the waiting call or the queue, and nothing is
+    /// written, since it has no store left.
+    fn finalize_unsaved(
         &self,
         payload: FinalizePayload<'_>,
         fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
         detach_rx: &watch::Receiver<bool>,
     ) {
+        self.close_entry(&payload);
+        let session_id = payload.session_id.to_owned();
+        if !self.hand_to_foreground(&payload, fg_tx, detach_rx) {
+            self.queue_completion(payload);
+        }
+        self.update_entry(&session_id, |entry| entry.settled = true);
+    }
+
+    /// Show the live entry as finished, with what the run ended with.
+    fn close_entry(&self, payload: &FinalizePayload<'_>) {
         self.approvals.cancel_for_session(payload.session_id);
         let elapsed_ms = payload.elapsed.as_millis() as u64;
-        let detached = *detach_rx.borrow();
         let now_instant = Instant::now();
         let now_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-
         self.update_entry(payload.session_id, |entry| {
             entry.snapshot.status = payload.status;
             entry.snapshot.actions = payload.actions;
@@ -782,40 +924,121 @@ impl SubagentManager {
             };
             entry.finished_at = Some(now_instant);
         });
+    }
 
-        let delivered_fg = if !detached {
-            if let Some(tx) = fg_tx {
-                tx.send(ForegroundWaitOutcome {
-                    output: payload.report.clone(),
-                    outcome: payload.tool_outcome,
-                    detached_to_background: false,
-                })
-                .is_ok()
-            } else {
-                false
-            }
-        } else {
-            false
+    /// Give the report to the foreground call waiting for it, unless the
+    /// subagent was sent to the background. Returns whether that call has it.
+    fn hand_to_foreground(
+        &self,
+        payload: &FinalizePayload<'_>,
+        fg_tx: Option<oneshot::Sender<ForegroundWaitOutcome>>,
+        detach_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        if *detach_rx.borrow() {
+            return false;
+        }
+        fg_tx.is_some_and(|tx| {
+            tx.send(ForegroundWaitOutcome {
+                output: payload.report.clone(),
+                outcome: payload.tool_outcome,
+                detached_to_background: false,
+            })
+            .is_ok()
+        })
+    }
+
+    fn queue_completion(&self, payload: FinalizePayload<'_>) {
+        self.deliveries().queue.push_back(SubagentCompletion {
+            call_id: payload.call_id.to_owned(),
+            session_id: payload.session_id.to_owned(),
+            parent_id: payload.parent_id.to_owned(),
+            description: payload.description.to_owned(),
+            model: payload.model.to_owned(),
+            isolation: payload.isolation,
+            status: payload.status,
+            actions: payload.actions,
+            context_used: payload.context_used,
+            context_window: payload.context_window,
+            total_tokens: payload.total_tokens,
+            elapsed_ms: payload.elapsed.as_millis() as u64,
+            report: payload.report,
+        });
+        self.bump();
+    }
+
+    /// Find `parent`'s subagents again: mark those no process runs any more
+    /// as interrupted ([`SubagentRepository::interrupt_subagents`]), and queue
+    /// every report the parent has not received, a restart's interruption
+    /// notices included, that is not queued or in flight already. A subagent
+    /// of this process that has not settled is left alone; its report reaches
+    /// the queue as it does. The caller must hold the parent's session lock.
+    /// Returns how many reports were queued.
+    pub fn recover(&self, store: &mut impl SubagentRepository, parent: &str) -> Result<usize> {
+        let (known, unsettled): (Vec<String>, Vec<String>) = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = entries.iter().filter(|e| e.snapshot.parent_id == parent);
+            (
+                mine.clone()
+                    .map(|e| e.snapshot.session_id.clone())
+                    .collect(),
+                mine.filter(|e| !e.settled)
+                    .map(|e| e.snapshot.session_id.clone())
+                    .collect(),
+            )
         };
-
-        if !delivered_fg {
-            let mut queue = self.completions.lock().unwrap_or_else(|e| e.into_inner());
-            queue.push_back(SubagentCompletion {
-                call_id: payload.call_id.to_owned(),
-                session_id: payload.session_id.to_owned(),
-                parent_id: payload.parent_id.to_owned(),
-                description: payload.description.to_owned(),
-                model: payload.model.to_owned(),
-                isolation: payload.isolation,
-                status: payload.status,
-                actions: payload.actions,
-                context_used: payload.context_used,
-                context_window: payload.context_window,
-                total_tokens: payload.total_tokens,
-                elapsed_ms,
-                report: payload.report,
+        store.interrupt_subagents(parent, &known)?;
+        let reports = store.undelivered_reports(parent)?;
+        let mut deliveries = self.deliveries();
+        let mut queued = 0;
+        for saved in reports {
+            let record = saved.record;
+            if unsettled.contains(&record.session_id) || deliveries.holds(&record.session_id) {
+                continue;
+            }
+            deliveries.queue.push_back(SubagentCompletion {
+                call_id: record.call_id,
+                session_id: record.session_id,
+                parent_id: record.parent_id,
+                description: record.description,
+                model: record.model,
+                isolation: record.isolation,
+                status: record.status,
+                actions: record.actions,
+                context_used: record.context_used,
+                context_window: record.context_window,
+                total_tokens: record.total_tokens,
+                elapsed_ms: record.elapsed_ms,
+                report: if saved.report.is_empty() {
+                    record
+                        .error
+                        .or(record.summary)
+                        .unwrap_or_else(|| "(no report was saved)".to_owned())
+                } else {
+                    saved.report
+                },
             });
+            queued += 1;
+        }
+        drop(deliveries);
+        if queued > 0 {
             self.bump();
+        }
+        Ok(queued)
+    }
+}
+
+/// Run a store write, trying again a few times when it fails: a worker's
+/// last write must not be lost to a briefly busy database.
+fn with_retries<T>(mut write: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        match write() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt >= 4 => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50 << attempt));
+            }
         }
     }
 }

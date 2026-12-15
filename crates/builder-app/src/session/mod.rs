@@ -15,24 +15,26 @@
 mod approval;
 mod overrides;
 mod route;
+mod state;
 mod switch;
 pub mod targets;
 
 pub use approval::{AboveCeiling, admit_approval};
 pub use overrides::effective_profile;
 pub use route::{
-    Escalated, NotEscalated, StoredChat, ends_grants, enter_plan_mode_for_run, escalate_stored,
+    Escalated, NotEscalated, StoredChat, ends_grants, escalate_stored, plan_mode_for_run,
     router_for,
 };
+pub use state::{SavedState, StartingApproval, end_stored_workflow, starting_approval};
 pub use switch::{ApplyTransition, Moved, NotSwitched, Switch, switch_stored};
 
-use crate::agent::{
-    ApprovalMode, AutomatedPlanWorkflow, MacroPhaseRouter, permissions::PermissionPolicy,
-};
+use crate::agent::{Agent, ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
 use anyhow::{Context, Result};
 use builder_config::{
     Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
 };
+use builder_core::domain::routing::RoutingRepository;
+use builder_core::domain::session::{SessionApproval, SessionStateRepository};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -88,9 +90,8 @@ pub struct Session {
     /// What the session's use cases had to say since the frontend last took
     /// it ([`Self::take_notices`]).
     notices: Vec<Notice>,
-    /// Automated `/plan execute --auto` workflow preserved when a run pauses
-    /// mid-turn (e.g. `Ctrl+C`) so `/retry` resumes at the exact stage and cycle.
-    pub pending_workflow: Option<AutomatedPlanWorkflow>,
+    /// What the session last saved of its routing, approval and seen files.
+    saved: SavedState,
 }
 
 /// An edit of the session's overrides. Dropping it hands the result to the
@@ -167,16 +168,49 @@ impl Session {
             approval_ceiling: None,
             inputs,
             notices: Vec::new(),
-            pending_workflow: None,
+            saved: SavedState::default(),
         }
     }
 
-    /// A session that started read-only stays read-only: `/approval` may not
-    /// lift it.
+    /// A session locked read-only ([`starting_approval`]) stays read-only:
+    /// `/approval` may not lift it.
     #[must_use]
-    pub fn locked_if_read_only(mut self, approval: ApprovalMode) -> Self {
-        self.approval_ceiling = (approval == ApprovalMode::ReadOnly).then_some(approval);
+    pub fn locked_read_only(mut self, locked: bool) -> Self {
+        self.approval_ceiling = locked.then_some(ApprovalMode::ReadOnly);
         self
+    }
+
+    /// Take up where the session left off: its routing and the file contents
+    /// its model has seen ([`SavedState::restore`]). Call before the first
+    /// turn.
+    pub fn resume_state<P>(
+        &mut self,
+        store: &(impl RoutingRepository + SessionStateRepository),
+        agent: &Agent<P>,
+    ) -> Result<()> {
+        self.saved =
+            SavedState::restore(store, &agent.session, &mut self.router, &agent.workspace)?;
+        Ok(())
+    }
+
+    /// Save the session's routing, approval mode and seen files where they
+    /// changed, so a restart resumes them.
+    pub fn save_state<P>(
+        &mut self,
+        store: &mut (impl RoutingRepository + SessionStateRepository),
+        agent: &Agent<P>,
+    ) -> Result<()> {
+        let approval = SessionApproval {
+            mode: agent.approval,
+            locked: self.approval_ceiling.is_some(),
+        };
+        self.saved.save(
+            store,
+            &agent.session,
+            &self.router,
+            &agent.workspace,
+            Some(approval),
+        )
     }
 
     /// Read the user's config again, for the profiles, aliases and favorites
@@ -246,7 +280,7 @@ impl Session {
     pub fn reset_for_new_conversation(&mut self) {
         self.router.reset_for_new_conversation();
         self.permissions.clear_session_grants();
-        self.pending_workflow = None;
+        self.saved.cleared();
     }
 
     /// What the session's use cases had to say since this was last asked, in

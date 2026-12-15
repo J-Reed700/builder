@@ -267,4 +267,41 @@ describe('subagent panel, /tasks, transcript viewer, and approvals', () => {
       allow: true,
     });
   });
+  test('a stop that matched nothing says so, and only the Tasks list reloads after a stop', async () => {
+    await ready();
+    route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents: [sampleSubagent()], subagent_approvals: [] });
+    route('/api/sessions/one/subagents/call-1/stop', { stopped: false }, 200, 'POST');
+    await app.poll();
+    const listLoads = () => app.calls.filter(c => c.method === 'GET' && c.path.endsWith('/subagents'));
+    [...app.get('subagents-list').querySelectorAll('button')].find(b => b.textContent === 'Stop').click();
+    await app.flush();
+    expect(text('toast')).toBe('That subagent is no longer running; nothing was stopped.');
+    expect(listLoads()).toHaveLength(0);
+
+    route('/api/sessions/one/subagents', { subagents: [sampleSubagent({ model: null })] });
+    await app.click('palette-open');
+    await app.type('palette-input', '/tasks');
+    app.get('palette-list').querySelector('button').click();
+    await app.flush();
+    expect([...app.get('tasks-list').querySelectorAll('.tag')].map(t => t.textContent)).toEqual(['running', 'read_file src/auth.rs · 3 actions · 18.0k/64.0k · 2m 05s']);
+    [...app.get('tasks-list').querySelectorAll('button')].find(b => b.textContent === 'Stop').click();
+    await app.flush();
+    expect(post('/api/sessions/one/subagents/call-1/stop')).toEqual({});
+    expect(listLoads().map(c => c.path)).toEqual(['/api/sessions/one/subagents', '/api/sessions/one/subagents']);
+  });
+
+  test('a transcript turn with only tool calls shows the calls without an empty body', async () => {
+    await ready();
+    route('/api/status', { workspace: '/tmp/ws', approval_mode: 'ask', states: [{ phase: 'idle', session: 'one' }], subagents: [sampleSubagent()], subagent_approvals: [] });
+    route('/api/sessions/child-11111111/messages', {
+      entries: [entry(1, 'assistant', '', true, { tool_calls: [{ id: 't', function: { name: 'list_files', arguments: '{}' } }] })],
+      next_before: null,
+    });
+    await app.poll();
+    [...app.get('subagents-list').querySelectorAll('button')].find(b => b.textContent === 'Inspect').click();
+    await app.flush();
+    const turn = app.get('subagent-messages').querySelector('article');
+    expect(turn.querySelector('.prose')).toBeNull();
+    expect(turn.querySelector('.tool-calls').textContent).toBe('list_files({})');
+  });
 });

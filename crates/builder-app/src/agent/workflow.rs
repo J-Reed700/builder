@@ -9,47 +9,13 @@
 use super::routing::{MacroPhase, TransitionReason};
 use builder_config::MAX_REVIEW_CYCLES_LIMIT;
 use builder_core::domain::protocol::{Message, Role};
+use builder_core::domain::routing::WorkflowRecord;
+pub use builder_core::domain::routing::WorkflowStage;
 use builder_tools::PhaseHandoffOutcome;
 
 /// Refusal returned when a reviewer attempts a file-mutating tool during an
 /// automated review stage.
 pub const REVIEW_MODE_WRITE_REFUSAL: &str = "BLOCKED (automated review mode): File writes are disabled during the review phase. Inspect files or run verification commands (e.g. git diff, tests), then call phase_handoff with outcome \"approved\" or \"needs_changes\" so the implementer applies any fixes.";
-
-/// Current stage of an automated plan-execution workflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkflowStage {
-    Implementing { cycle: u8 },
-    Reviewing { cycle: u8 },
-}
-
-impl WorkflowStage {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Implementing { .. } => "implement",
-            Self::Reviewing { .. } => "review",
-        }
-    }
-
-    pub fn cycle(self) -> u8 {
-        match self {
-            Self::Implementing { cycle } | Self::Reviewing { cycle } => cycle,
-        }
-    }
-
-    pub fn macro_phase(self) -> MacroPhase {
-        match self {
-            Self::Implementing { .. } => MacroPhase::Implement,
-            Self::Reviewing { .. } => MacroPhase::Review,
-        }
-    }
-
-    /// Automated review allows reads and verification commands (`git diff`,
-    /// tests) while blocking file writes so findings flow cleanly back to the
-    /// implementer.
-    pub fn blocks_writes(self) -> bool {
-        matches!(self, Self::Reviewing { .. })
-    }
-}
 
 /// Action the agent run loop must take after a valid `phase_handoff` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +57,47 @@ impl AutomatedPlanWorkflow {
             nudged_this_stage: false,
             finished: false,
         }
+    }
+
+    /// The workflow a resumed or retried turn goes on with, in the stage and
+    /// cycle it had reached. The plain-text nudge is offered again, once.
+    pub fn resume(record: WorkflowRecord) -> Self {
+        let max_review_cycles = record.max_review_cycles.clamp(1, MAX_REVIEW_CYCLES_LIMIT);
+        let stage = match record.stage {
+            WorkflowStage::Implementing { cycle } => WorkflowStage::Implementing {
+                cycle: cycle.clamp(1, max_review_cycles),
+            },
+            WorkflowStage::Reviewing { cycle } => WorkflowStage::Reviewing {
+                cycle: cycle.clamp(1, max_review_cycles),
+            },
+        };
+        Self {
+            stage,
+            max_review_cycles,
+            has_reviewer: record.has_reviewer,
+            nudged_this_stage: false,
+            finished: false,
+        }
+    }
+
+    /// What a session keeps of the workflow, or `None` once it has finished.
+    /// The workflow as it goes on without a reviewer: implementing, in the
+    /// cycle it was in, with no review stage to hand off to.
+    pub fn without_reviewer(record: WorkflowRecord) -> WorkflowRecord {
+        let cycle = record.stage.cycle();
+        WorkflowRecord {
+            stage: WorkflowStage::Implementing { cycle },
+            has_reviewer: false,
+            ..record
+        }
+    }
+
+    pub fn record(&self) -> Option<WorkflowRecord> {
+        (!self.finished).then_some(WorkflowRecord {
+            stage: self.stage,
+            max_review_cycles: self.max_review_cycles,
+            has_reviewer: self.has_reviewer,
+        })
     }
 
     pub fn stage(&self) -> WorkflowStage {

@@ -46,6 +46,10 @@ struct ManagedSubagentCall<'a> {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ToolRunPolicy<'a> {
     pub plan_mode: bool,
+    /// A file change now would start implementation on another model
+    /// ([`super::MacroPhaseRouter::implementation_moves`]): it is handed to
+    /// that model instead of run.
+    pub implementation_handoff: bool,
     pub no_progress_since: usize,
     pub subagents: Option<&'a Arc<SubagentManager>>,
     pub workflow: Option<&'a AutomatedPlanWorkflow>,
@@ -54,11 +58,40 @@ pub(super) struct ToolRunPolicy<'a> {
 /// What a write is told while a `/review` runs.
 const CODE_REVIEW_WRITE_REFUSAL: &str = "BLOCKED (code review): a /review reads and judges the change and never edits files. Report what should change as a finding in review_report.";
 
+/// Whether `action` changes the workspace's files: an edit or write, a
+/// research candidate applied, or a subagent's patch applied here. What
+/// starts implementation, as opposed to a memory or research record.
+fn changes_files(action: &Action) -> bool {
+    action.is_file_mutation()
+        || matches!(
+            action,
+            Action::Research {
+                request: builder_core::domain::research::Request::CandidateApply { .. }
+            } | Action::Subagent {
+                apply_patch: true,
+                ..
+            }
+        )
+}
+
+/// What this round refuses before any hook runs, besides the user's
+/// `[permissions]` denies ([`Agent::admission`]).
+#[derive(Clone, Copy, Default)]
+struct Blocks {
+    /// `/plan`: every write and execution.
+    plan_mode: bool,
+    /// The refusal a write meets, if writes are blocked: during a `/review`
+    /// or an automated workflow's review.
+    write: Option<&'static str>,
+    /// A file change goes to the implementer instead
+    /// ([`ToolRunPolicy::implementation_handoff`]).
+    handoff: bool,
+}
+
 impl ToolRunPolicy<'_> {
-    /// The refusal a file write meets this round, if writes are blocked:
-    /// during a `/review` (`code_review`) or an automated workflow's review.
-    fn write_refusal(&self, code_review: bool) -> Option<&'static str> {
-        if code_review {
+    /// What this round refuses; `code_review` is whether a `/review` runs.
+    fn blocks(&self, code_review: bool) -> Blocks {
+        let write = if code_review {
             Some(CODE_REVIEW_WRITE_REFUSAL)
         } else if self
             .workflow
@@ -67,6 +100,11 @@ impl ToolRunPolicy<'_> {
             Some(super::REVIEW_MODE_WRITE_REFUSAL)
         } else {
             None
+        };
+        Blocks {
+            plan_mode: self.plan_mode,
+            write,
+            handoff: self.implementation_handoff,
         }
     }
 }
@@ -205,10 +243,9 @@ impl<P: Provider> Agent<P> {
             let (mut admitted, outcomes) = self.admit(
                 store,
                 &unresolved[next..],
-                policy.plan_mode,
                 // A `/review` judges the change and never edits it, here or
                 // in the checkout it reads, whatever the approval mode.
-                policy.write_refusal(self.review.is_some()),
+                policy.blocks(self.review.is_some()),
                 policy.no_progress_since,
                 emit,
             )?;
@@ -390,8 +427,7 @@ impl<P: Provider> Agent<P> {
         &self,
         store: &mut (impl JournalRepository + ExecutionRepository),
         calls: &[&'a ToolCall],
-        plan_mode: bool,
-        write_refusal: Option<&'static str>,
+        blocks: Blocks,
         no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<(
@@ -403,6 +439,19 @@ impl<P: Provider> Agent<P> {
         let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
         let guards = tool_guard_state(&history, &outcomes);
         let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
+        // Whether an earlier call of this batch, admitted in an earlier group,
+        // was handed to the implementer: its result is among the batch's
+        // results so far, which follow the response that asked for them.
+        let mut handing_off = history
+            .iter()
+            .rev()
+            .take_while(|message| message.role == Role::Tool)
+            .any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|result| result.starts_with(super::IMPLEMENTATION_HANDOFF_REFUSAL))
+            });
         let mut admitted: Vec<Admitted<'a>> = Vec::new();
         for call in calls {
             let action = Action::from_call(call);
@@ -476,8 +525,22 @@ impl<P: Provider> Agent<P> {
                 detail: detail.clone(),
             });
             let (refusal, asked) = match &action {
-                Ok(action) => self.admission(action, plan_mode, write_refusal),
+                Ok(action) => self.admission(action, blocks),
                 Err(_) => (None, None),
+            };
+            // A write or a command after a change handed to the implementer
+            // may count on that change: it is the implementer's too.
+            let refusal = match (refusal, &action) {
+                (Some(refusal), _) => {
+                    handing_off |= refusal == super::IMPLEMENTATION_HANDOFF_REFUSAL;
+                    Some(refusal)
+                }
+                (None, Ok(action))
+                    if handing_off && matches!(action.risk(), Risk::Write | Risk::Execute) =>
+                {
+                    Some(super::IMPLEMENTATION_HANDOFF_FOLLOWUP.to_owned())
+                }
+                (None, _) => None,
             };
             admitted.push(Admitted {
                 call,
@@ -519,12 +582,7 @@ impl<P: Provider> Agent<P> {
     /// The workspace judges a shell command again where it runs, which is the
     /// check no caller can skip; this one lets the call be refused or asked
     /// about before that.
-    fn admission(
-        &self,
-        action: &Action,
-        plan_mode: bool,
-        write_refusal: Option<&'static str>,
-    ) -> (Option<String>, Option<String>) {
+    fn admission(&self, action: &Action, blocks: Blocks) -> (Option<String>, Option<String>) {
         let verdict = self.workspace.permissions().verdict(action);
         if let Verdict::Deny(reason) = verdict {
             return (
@@ -534,9 +592,9 @@ impl<P: Provider> Agent<P> {
                 None,
             );
         }
-        let refusal = if plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
+        let refusal = if blocks.plan_mode && matches!(action.risk(), Risk::Write | Risk::Execute) {
             Some(super::PLAN_MODE_REFUSAL.to_owned())
-        } else if let Some(refusal) = write_refusal
+        } else if let Some(refusal) = blocks.write
             && (action.risk() == Risk::Write
                 || matches!(
                     action,
@@ -547,6 +605,11 @@ impl<P: Provider> Agent<P> {
                 ))
         {
             Some(refusal.to_owned())
+        } else if blocks.handoff && self.approval != ApprovalMode::ReadOnly && changes_files(action)
+        {
+            // Read-only refuses the change wherever it runs, so it is refused
+            // as that below, without a move to the implementer for nothing.
+            Some(super::IMPLEMENTATION_HANDOFF_REFUSAL.to_owned())
         } else {
             None
         };
@@ -1494,7 +1557,7 @@ mod tests {
         ];
         let refs: Vec<&ToolCall> = calls.iter().collect();
         let (admitted, _) = agent
-            .admit(&mut store, &refs, false, None, 0, &mut |_| {})
+            .admit(&mut store, &refs, Blocks::default(), 0, &mut |_| {})
             .unwrap();
         assert_eq!(admitted.len(), 3, "one group, not three rounds");
         // Interrupted before it finished, it changed nothing, so it closes as a

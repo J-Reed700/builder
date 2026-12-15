@@ -11,12 +11,14 @@ async function loadSchedules() {
   const data = await api('schedules' + (workspace ? '?' + workspace : ''));
   const rows = data.schedules.map(s => {
     const paused = s.state === 'paused';
-    const tags = [tag(s.state, paused ? 'amber' : 'green'), tag(s.cadence, 'accent'), tag(`profile ${s.profile}`), tag(`access ${String(s.access).replace('_', '-')}`, s.access === 'trust' ? 'rose' : null)];
+    const tags = [tag(s.state, paused ? 'amber' : s.state === 'active' ? 'green' : null), tag(s.cadence, 'accent'), tag(`profile ${s.profile}`), tag(`access ${String(s.access).replace('_', '-')}`, s.access === 'trust' ? 'rose' : null)];
     if (s.next_due) tags.push(tag(`next ${new Date(s.next_due * 1000).toLocaleString()}`));
     if (s.last_status) tags.push(tag(`last ${s.last_status}`, s.last_status === 'succeeded' ? 'green' : 'rose'));
     const change = (action, label) => button(label, guard(async () => { await api(`schedules/${s.id}`, { action }); forgettingSchedules.delete(s.id); await loadSchedules(); }));
     const remove = forgettingSchedules.has(s.id) ? change('delete', 'Confirm delete') : button('Delete', guard(() => { forgettingSchedules.add(s.id); return loadSchedules(); }));
-    return card(s.prompt, tags, [change(paused ? 'resume' : 'pause', paused ? 'Resume' : 'Pause'), remove]);
+    // A completed schedule has nothing left to pause or resume; it can only be deleted.
+    const toggle = paused ? [change('resume', 'Resume')] : s.state === 'active' ? [change('pause', 'Pause')] : [];
+    return card(s.prompt, tags, [...toggle, remove]);
   });
   $('schedules-list').replaceChildren(...(rows.length ? rows : [empty('No schedules in this workspace.')]));
 }

@@ -17,7 +17,8 @@ use builder_app::agent::undo::UndoManager;
 use builder_app::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::session::{
-    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, TurnRepository,
+    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
+    TurnRepository,
 };
 use builder_provider::Endpoint;
 use builder_store::Store;
@@ -448,11 +449,13 @@ fn apply(
         ChatChange::Cancel { expected_tip } => {
             check_tip(store, id, expected_tip, "cancelling its saved turn")?;
             let uncertain = store.interrupt_turn(id, None)?;
+            builder_app::session::end_stored_workflow(store, id)?;
             json!({"cancelled":true,"uncertain":uncertain})
         }
         ChatChange::Rewind { expected_tip } => {
             check_tip(store, id, expected_tip, "rewinding")?;
             let (draft, uncertain) = store.rewind(id)?;
+            builder_app::session::end_stored_workflow(store, id)?;
             json!({"rewound":true,"draft":if draft.len()<=65536 {Some(draft)}else{None},"uncertain":uncertain})
         }
         ChatChange::SetOverrides {
@@ -533,14 +536,17 @@ fn apply(
                 )));
             }
             check_tip(store, id, expected_tip, "undoing")?;
-            undo(
+            let undone = undo(
                 shared,
                 store,
                 id,
                 turns,
                 restore_files,
                 confirm == Some(true),
-            )?
+            )?;
+            // The turn an automated workflow drove was undone.
+            builder_app::session::end_stored_workflow(store, id)?;
+            undone
         }
     })
 }
@@ -604,6 +610,13 @@ fn undo(
 ) -> Result<Value, ApiError> {
     let options = &shared.options;
     let admission = if restore_files {
+        // A chat started read-only (in the terminal) stays read-only here, as
+        // its runs do: its files are not restored from a browser either.
+        if SessionStateRepository::approval(store, id)?.is_some_and(|saved| saved.locked) {
+            return Err(ApiError::forbidden(
+                "This chat was started read-only, so restoring files is not allowed remotely",
+            ));
+        }
         admit(options.approval, Mutation::RestoreFiles)?
     } else {
         Admission::Allowed

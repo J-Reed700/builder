@@ -13,11 +13,16 @@ export function describeToolCall(call) {
   const name = call.function.name;
   let args = {};
   try { args = JSON.parse(call.function.arguments || '{}') || {}; } catch { /* Keep the raw fallback. */ }
-  const kind = /^(write_file|edit_file|multi_edit|apply_patch)$/.test(name) ? 'write'
+  const request = name === 'research' && args.request && typeof args.request === 'object' ? args.request : null;
+  // These research operations run commands, so they read as shell, not as a read.
+  const runsCommands = /^(verify|recheck|candidate_)/.test(request?.operation || '');
+  const kind = runsCommands ? 'shell' : /^(write_file|edit_file|multi_edit|apply_patch)$/.test(name) ? 'write'
     : /^(shell|shell_bg|shell_stop|mcp__)/.test(name) ? 'shell'
     : /^(subagent|read_skill)$/.test(name) ? 'agent' : 'read';
   const verb = { read_file: 'read', list_files: 'list', search: 'search', code_search: 'code', write_file: 'write', edit_file: 'edit', multi_edit: 'edit', apply_patch: 'patch', shell: 'shell', shell_bg: 'bg', shell_logs: 'logs', shell_stop: 'stop', subagent: 'agent', read_skill: 'skill', todo_write: 'steps' }[name] || name.replace(/^mcp__/, 'mcp:');
-  const target = args.path || args.command || args.query || args.pattern || args.description || args.name || args.id || '';
+  // Mirrors the host's `call_summary`: `research` nests its arguments under `request`.
+  const detail = request && [request.criterion, request.query, request.command, request.claim, request.question, request.key, request.outcome].find(v => typeof v === 'string');
+  const target = request ? [request.operation || '?', detail?.trim()].filter(Boolean).join(' · ') : args.path || args.key || args.command || args.query || args.pattern || args.description || args.name || args.id || '';
   const suffix = args.start_line ? `:${args.start_line}${args.end_line ? '-' + args.end_line : ''}` : '';
   return { name, kind, verb, target: String(target) + suffix };
 }
@@ -47,7 +52,7 @@ export function renderInspector() {
     if (u.tok_per_sec > 0) rows.push(['Speed', `${Number(u.tok_per_sec).toFixed(1)} tok/s`]);
   }
   $('inspector-meta').replaceChildren(...rows.flatMap(([k, v]) => { const dd = el('dd', '', v); dd.title = v; return [el('dt', '', k), dd]; }));
-  const list = s.todos || [];
+  const list = s.todos || app.info?.todos || [];
   $('inspector-steps-card').hidden = !list.length;
   $('inspector-steps-count').textContent = `${list.filter(t => t.status === 'completed').length}/${list.length}`;
   $('inspector-steps').replaceChildren(...list.map(t => el('li', t.status, t.content)));

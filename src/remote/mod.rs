@@ -232,6 +232,8 @@ struct Shared {
     subagents: Arc<SubagentManager>,
     /// Pending permission requests raised by running subagents, keyed by approval ID.
     subagent_approvals: Mutex<HashMap<String, subagents::SubagentApprovalPending>>,
+    /// Chats a delivery of subagent reports is under way for.
+    delivering: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Shared {
@@ -338,6 +340,7 @@ impl RemoteControl {
                 searches: Arc::new(Semaphore::new(memory::MAX_SEARCHES)),
                 subagents: SubagentManager::new(true),
                 subagent_approvals: Mutex::new(HashMap::new()),
+                delivering: Mutex::new(std::collections::HashSet::new()),
             }),
         })
     }

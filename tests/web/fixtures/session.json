@@ -13,8 +13,11 @@
       "value": "false"
     }
   ],
+  "override_warnings": [],
   "archived": false,
   "tip": 9,
+  "approval_locked": false,
+  "todos": null,
   "session": {
     "id": "<id-1>",
     "title": "Do the fixture task",

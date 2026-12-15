@@ -20,7 +20,7 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
-    driver::{WorkflowRun, drive_foreground, drive_foreground_with_workflow},
+    driver::drive_foreground,
     maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
@@ -45,6 +45,7 @@ use builder_app::{
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
 use builder_core::domain::protocol::{Message, Role};
 use builder_core::domain::session::{JournalRepository, TurnRepository};
+use builder_core::domain::subagent::SubagentRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use console::style;
@@ -70,6 +71,8 @@ pub(crate) struct SessionOptions {
     /// attached ([`builder_config::Resolved::overrides`]).
     pub(crate) overrides: ProfileOverrides,
     pub(crate) plain_requested: bool,
+    /// The session is locked read-only ([`session::starting_approval`]).
+    pub(crate) approval_locked: bool,
 }
 
 pub(crate) async fn run(
@@ -87,6 +90,7 @@ pub(crate) async fn run(
         typed,
         overrides,
         plain_requested,
+        approval_locked,
     } = options;
     let mut state = session::Session::new(
         home,
@@ -97,7 +101,10 @@ pub(crate) async fn run(
         overrides,
         &agent.profile,
     )
-    .locked_if_read_only(agent.approval);
+    .locked_read_only(approval_locked);
+    // Where the routing stood and which files the model had seen, as the
+    // session was left.
+    state.resume_state(store, agent)?;
     ui::banner(
         &state.profile_name,
         &agent.profile.model,
@@ -130,13 +137,27 @@ pub(crate) async fn run(
     let mut memory_task = None;
     let mut compaction_task = None;
     let subagents = SubagentManager::new(true);
+    // Subagents the last process left running are interrupted, and reports
+    // this session never received are queued; they are delivered as the
+    // composer goes idle, like any background report.
+    match subagents.recover(store, &agent.session) {
+        Ok(0) => {}
+        Ok(waiting) => eprintln!(
+            "  {waiting} subagent report{} from before the restart will be delivered.",
+            if waiting == 1 { "" } else { "s" }
+        ),
+        Err(error) => report(&error),
+    }
     if let Some(prompt) = initial_prompt {
         // The first prompt came from the command line or a pipe, so only
         // `--image` attaches; a file that cannot be used leaves it unsent, and
         // the session opens.
-        match prepare_images(agent, &prompt, Attach::Flags(&initial_images))
-            .and_then(|prepared| submit_prepared(agent, store, prepared))
-        {
+        let sent = prepare_images(agent, &prompt, Attach::Flags(&initial_images))
+            .and_then(|prepared| submit_prepared(agent, store, prepared));
+        if in_journal(&sent) {
+            state.router.end_workflow();
+        }
+        match sent {
             Ok(()) => {
                 if let Err(error) = drive_foreground(
                     agent,
@@ -162,8 +183,14 @@ pub(crate) async fn run(
     let plain = plain_requested
         || std::env::var("TERM").is_ok_and(|term| term == "dumb")
         || !io::stdout().is_terminal();
+    // A delivery of subagent reports that failed waits for the person's next
+    // input before it is tried again, rather than failing at every prompt.
+    let mut deliveries_held = false;
     loop {
         reap_memory_task(&mut memory_task);
+        if let Err(error) = state.save_state(store, agent) {
+            report(&error);
+        }
         if let Some(req) = subagents.take_approval(Some(&agent.session)) {
             if !req.is_cancelled() {
                 let allowed = prompt_subagent_approval(&req);
@@ -183,7 +210,14 @@ pub(crate) async fn run(
         let window = agent.effective_context().await;
         let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());
         let main_context_used = estimate_history_tokens(&messages, &agent.profile);
-        let input = if plain {
+        // A paused turn waits for the person's /retry, /cancel, /rewind or
+        // follow-up; a report is none of those.
+        let deliver = !deliveries_held && !pending(&messages);
+        let input = if plain && deliver && subagents.has_pending_completions(Some(&agent.session)) {
+            // A line prompt cannot be interrupted while it waits, so a report
+            // that arrived since is delivered before the next one.
+            builder::terminal::input::Input::SubagentCompleted
+        } else if plain {
             editor.read_plain()?
         } else {
             let mut poll = InteractivePoll {
@@ -192,11 +226,15 @@ pub(crate) async fn run(
                 main_context_window: window,
                 compaction: compaction_task.as_ref(),
                 subagents: std::sync::Arc::clone(&subagents),
+                deliver,
             };
             editor.read_interactive(&status, &mut poll)?
         };
         let prompt = match input {
-            builder::terminal::input::Input::Submit(prompt) => prompt,
+            builder::terminal::input::Input::Submit(prompt) => {
+                deliveries_held = false;
+                prompt
+            }
             builder::terminal::input::Input::SubagentApproval => {
                 if let Some(req) = subagents.take_approval(Some(&agent.session))
                     && !req.is_cancelled()
@@ -221,7 +259,30 @@ pub(crate) async fn run(
                         ))
                         .dim()
                     );
-                    if let Err(error) = agent.submit(store, &note) {
+                    let ids: Vec<String> = completed
+                        .iter()
+                        .map(|item| item.session_id.clone())
+                        .collect();
+                    let submitted = agent.submit(store, &note);
+                    if let Err(error) = &submitted
+                        && !error.is::<builder_app::agent::SavedAwaitingInspection>()
+                    {
+                        // Not saved: queued again, for after the next input.
+                        subagents.requeue(completed);
+                        deliveries_held = true;
+                        report(error);
+                        continue;
+                    }
+                    // In the journal now, so delivered, even when the turn
+                    // waits for an inspection.
+                    let marked = store.set_subagents_delivered(&ids, true);
+                    subagents.settle(&ids);
+                    if let Err(error) = marked {
+                        report(&error.context(
+                            "The reports were delivered but could not be marked so; a restart may deliver them again",
+                        ));
+                    }
+                    if let Err(error) = submitted {
                         report(&error);
                     } else if let Err(error) = drive_foreground(
                         agent,
@@ -397,20 +458,28 @@ pub(crate) async fn run(
                 let arg_str = command.strip_prefix("/plan").unwrap_or("");
                 match handle_plan_command(arg_str, agent, store, &mut state).await {
                     Ok(Some(auto)) => {
-                        if let Err(error) = agent.submit(store, &auto.prompt) {
+                        let sent = agent.submit(store, &auto.prompt);
+                        // The workflow is the router's: it lasts through a
+                        // pause and `/retry`, and is saved with the routing,
+                        // until its turn ends.
+                        if in_journal(&sent) {
+                            state.router.start_workflow(auto.workflow);
+                        }
+                        if let Err(error) = sent {
                             report(&error);
-                        } else if let Err(error) = drive_foreground_with_workflow(
-                            agent,
-                            store,
-                            true,
-                            &mut state,
-                            &mut memory_task,
-                            Some(std::sync::Arc::clone(&subagents)),
-                            WorkflowRun::Start(auto.workflow),
-                        )
-                        .await
-                        {
-                            report(&error);
+                        } else {
+                            if let Err(error) = drive_foreground(
+                                agent,
+                                store,
+                                true,
+                                &mut state,
+                                &mut memory_task,
+                                Some(std::sync::Arc::clone(&subagents)),
+                            )
+                            .await
+                            {
+                                report(&error);
+                            }
                         }
                     }
                     Ok(None) => {}
@@ -484,9 +553,10 @@ pub(crate) async fn run(
             },
             "/cancel" => {
                 stop_memory_task(&mut memory_task).await;
-                state.pending_workflow = None;
                 match store.interrupt_turn(&agent.session, None) {
                     Ok(uncertain) => {
+                        // The turn the workflow drove is over.
+                        state.router.end_workflow();
                         println!(
                             "Pending response cancelled. Send your next instruction when ready."
                         );
@@ -501,16 +571,18 @@ pub(crate) async fn run(
             }
             command if command == "/rewind" || command.starts_with("/rewind ") => {
                 stop_memory_task(&mut memory_task).await;
-                state.pending_workflow = None;
-                if let Err(error) = handle_rewind_command(command, agent, store, &mut editor) {
-                    report(&error);
+                match handle_rewind_command(command, agent, store, &mut editor) {
+                    // The turn the workflow drove was taken back.
+                    Ok(()) => state.router.end_workflow(),
+                    Err(error) => report(&error),
                 }
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
                 stop_memory_task(&mut memory_task).await;
-                state.pending_workflow = None;
-                if let Err(error) = handle_undo_command(command, agent, store) {
-                    report(&error);
+                match handle_undo_command(command, agent, store) {
+                    // The turn the workflow drove was undone.
+                    Ok(()) => state.router.end_workflow(),
+                    Err(error) => report(&error),
                 }
             }
             "/compact" => {
@@ -529,6 +601,13 @@ pub(crate) async fn run(
                 match store.clear(&agent.session) {
                     Ok(archived) => {
                         state.reset_for_new_conversation();
+                        // The new conversation's model has seen no file.
+                        agent.workspace.restore_observed(Default::default());
+                        // `/plan` outlives the conversation; saved now, not
+                        // at the next run.
+                        if let Err(error) = state.save_state(store, agent) {
+                            report(&error);
+                        }
                         if !plain {
                             use crossterm::{
                                 cursor, execute,
@@ -551,14 +630,14 @@ pub(crate) async fn run(
                 }
             }
             "/retry" => {
-                if let Err(error) = drive_foreground_with_workflow(
+                // An automated workflow the paused turn was in goes on.
+                if let Err(error) = drive_foreground(
                     agent,
                     store,
                     true,
                     &mut state,
                     &mut memory_task,
                     Some(std::sync::Arc::clone(&subagents)),
-                    WorkflowRun::Resume,
                 )
                 .await
                 {
@@ -582,7 +661,11 @@ pub(crate) async fn run(
                             "{}{path}\n\n{content}\n\nPlease acknowledge this file; I will send my task next.",
                             builder_core::domain::markers::ATTACHMENT_HEADER
                         );
-                        match agent.submit(store, &text) {
+                        let sent = agent.submit(store, &text);
+                        if in_journal(&sent) {
+                            state.router.end_workflow();
+                        }
+                        match sent {
                             Ok(()) => {
                                 if let Err(error) = drive_foreground(
                                     agent,
@@ -622,6 +705,9 @@ pub(crate) async fn run(
                 let args = command.strip_prefix("/image").unwrap_or("");
                 let sent = prepare_images(agent, args, Attach::Command)
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
+                if in_journal(&sent) {
+                    state.router.end_workflow();
+                }
                 match sent {
                     Ok(()) => {
                         if let Err(error) = drive_foreground(
@@ -647,6 +733,9 @@ pub(crate) async fn run(
                 stop_memory_task(&mut memory_task).await;
                 let sent = prepare_images(agent, &prompt, Attach::Composer)
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
+                if in_journal(&sent) {
+                    state.router.end_workflow();
+                }
                 match sent {
                     Ok(()) => {
                         if let Err(error) = drive_foreground(
@@ -669,6 +758,9 @@ pub(crate) async fn run(
     }
     subagents.stop_all();
     stop_memory_task(&mut memory_task).await;
+    if let Err(error) = state.save_state(store, agent) {
+        report(&error);
+    }
     eprintln!(
         "\n  {} builder resume {}\n",
         style("Saved. Continue with").dim(),
@@ -1003,6 +1095,16 @@ pub(crate) fn prepare_images<P>(
 }
 
 /// Send the message, one transcript line per attached picture.
+/// Whether a message is in the journal: sent, or saved while its turn waits
+/// for an inspection ([`builder_app::agent::SavedAwaitingInspection`]). A
+/// message from the person ends an automated workflow left paused from then.
+pub(crate) fn in_journal(sent: &Result<()>) -> bool {
+    match sent {
+        Ok(()) => true,
+        Err(error) => error.is::<builder_app::agent::SavedAwaitingInspection>(),
+    }
+}
+
 pub(crate) fn submit_prepared<P: builder_provider::Provider>(
     agent: &Agent<P>,
     store: &mut Store,

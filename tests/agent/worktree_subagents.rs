@@ -755,7 +755,6 @@ async fn plan_mode_blocks_worktree_subagents_while_allowing_readonly_subagents()
             RunOptions {
                 router: Some(&mut plan_router),
                 subagents: None,
-                workflow: None,
             },
         )
         .await

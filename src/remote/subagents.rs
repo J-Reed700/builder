@@ -1,7 +1,7 @@
 //! Remote host API for background subagents: listing running and finished
 //! tasks (`/tasks`), stopping a running subagent, sending follow-up messages
 //! to a child session, and bridging subagent approvals & completion turns.
-use super::{RemoteOptions, Shared, auth::problem, catalog, execution};
+use super::{RemoteOptions, Shared, auth::problem, catalog, error::Transient, execution};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -11,9 +11,12 @@ use axum::{
 };
 use builder_app::agent::{
     FollowupSubagentRequest, SubagentApprovalRequest, SubagentSnapshot,
-    format_subagent_completion_prompt,
+    format_subagent_completion_prompt, pending,
 };
-use builder_core::domain::{session::Reopen, subagent::SubagentRepository};
+use builder_core::domain::{
+    session::{ChatListRepository, JournalRepository, Reopen, SessionLocks, SessionRepository},
+    subagent::SubagentRepository,
+};
 use builder_provider::{Endpoint, Provider};
 use builder_store::Store;
 use serde::{Deserialize, Serialize};
@@ -80,31 +83,107 @@ pub(super) fn try_answer_approval(
     })
 }
 
-/// Automatically deliver completed background subagent reports as follow-up
-/// turns on idle parent sessions.
+/// Deliver finished background subagents' reports to their chats, each
+/// batch as a follow-up turn the host starts. A chat that is running,
+/// archived or paused on a turn keeps its reports queued: a report is not the
+/// instruction a paused turn waits for from the person. One delivery per chat
+/// at a time.
 pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
     if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let completions = shared.subagents.take_completions(None);
-    if completions.is_empty() {
-        return;
-    }
-    let mut by_parent: HashMap<String, Vec<builder_app::agent::SubagentCompletion>> =
-        HashMap::new();
-    for item in completions {
-        by_parent
-            .entry(item.parent_id.clone())
-            .or_default()
-            .push(item);
-    }
-    for (parent_id, items) in by_parent {
-        let prompt = format_subagent_completion_prompt(&items);
-        let shared_clone = Arc::clone(shared);
+    let busy: Vec<String> = {
+        let registry = shared.registry.lock().unwrap();
+        registry
+            .runs
+            .iter()
+            .filter(|(_, run)| !run.done.load(std::sync::atomic::Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for parent in shared.subagents.parents_awaiting_delivery() {
+        if busy.contains(&parent) || !shared.delivering.lock().unwrap().insert(parent.clone()) {
+            continue;
+        }
+        let shared = Arc::clone(shared);
         tokio::spawn(async move {
-            let _ = execution::trigger_background_followup(shared_clone, parent_id, prompt).await;
+            deliver_reports(&shared, &parent).await;
+            shared.delivering.lock().unwrap().remove(&parent);
         });
     }
+}
+
+/// Whether a chat can take its subagents' reports now.
+enum Readiness {
+    Ready,
+    /// Archived, or paused on a turn: the reports wait, queued.
+    Waiting,
+    /// The chat is gone: so are its reports.
+    Gone,
+}
+
+async fn deliver_reports(shared: &Arc<Shared>, parent: &str) {
+    let readiness = {
+        let shared = Arc::clone(shared);
+        let parent = parent.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Readiness> {
+            let store = Store::open(&shared.options.home)?;
+            if store.session(&parent).is_err() {
+                return Ok(Readiness::Gone);
+            }
+            Ok(
+                if store.chat_archived(&parent)? || pending(&store.messages(&parent)?) {
+                    Readiness::Waiting
+                } else {
+                    Readiness::Ready
+                },
+            )
+        })
+        .await
+    };
+    match readiness {
+        Ok(Ok(Readiness::Ready)) => {}
+        Ok(Ok(Readiness::Gone)) => {
+            let gone = shared.subagents.take_completions(Some(parent));
+            shared.subagents.settle(&session_ids(&gone));
+            return;
+        }
+        _ => return,
+    }
+    let items = shared
+        .subagents
+        .take_batch(parent, execution::MAX_PROMPT_BYTES);
+    if items.is_empty() {
+        return;
+    }
+    let ids = session_ids(&items);
+    let prompt = format_subagent_completion_prompt(&items);
+    let response = execution::trigger_background_followup(
+        Arc::clone(shared),
+        parent.to_owned(),
+        prompt,
+        ids.clone(),
+    )
+    .await;
+    let transient = response.status() == StatusCode::SERVICE_UNAVAILABLE
+        || response.extensions().get::<Transient>().is_some();
+    if response.status() == StatusCode::ACCEPTED {
+        // The run saved the message and marked the reports delivered with it.
+        shared.subagents.settle(&ids);
+    } else if transient {
+        // Busy for now (a run, another process, the host's run limit), or
+        // paused or archived since it was checked: tried again later.
+        shared.subagents.requeue(items);
+    } else {
+        // Refused for good (an unrunnable profile, a run that could not
+        // start): the store keeps them undelivered, and the chat's next run
+        // finds them ([`SubagentManager::recover`]).
+        shared.subagents.settle(&ids);
+    }
+}
+
+fn session_ids(items: &[builder_app::agent::SubagentCompletion]) -> Vec<String> {
+    items.iter().map(|item| item.session_id.clone()).collect()
 }
 
 async fn with_store<T: Send + 'static>(
@@ -128,6 +207,22 @@ async fn with_store<T: Send + 'static>(
 }
 
 async fn list_subagents(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    // A chat no process drives (its lock is free) has no live subagents but
+    // this host's: any other recorded as running was cut short by a restart.
+    {
+        let shared = Arc::clone(&shared);
+        let id = id.clone();
+        let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut store = Store::open(&shared.options.home)?;
+            catalog::scoped_session(&store, &shared.options, &id)
+                .map_err(|_| anyhow::anyhow!("No such chat"))?;
+            if let Ok(_guard) = store.lock(&id) {
+                shared.subagents.recover(&mut store, &id)?;
+            }
+            Ok(())
+        })
+        .await;
+    }
     let live = shared.subagents.snapshots_for_parent(&id);
     let mut by_session: HashMap<String, SubagentSnapshot> = live
         .into_iter()

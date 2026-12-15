@@ -1,4 +1,4 @@
-const { boot, response, deferred } = require('./harness.cjs');
+const { boot, response, deferred, chat, entry } = require('./harness.cjs');
 let app;
 afterEach(() => app?.cleanup());
 
@@ -168,4 +168,52 @@ test('gateway host failure returns to setup and polling reports the disconnected
 test('reconnection opens the latest running chat', async () => {
   app = await boot({ status: { states: [{ session: 'one', run_id: 'run', phase: 'running', notices: [] }] } });
   await app.login(); expect(app.get('title').textContent).toBe('First chat');
+});
+
+test('the permission choices follow the host ceiling as it changes, and the badge names the mode in effect', async () => {
+  app = await boot({ status: { approval_mode: 'trust', approval_ceiling: 'trust' } });
+  await app.login(); await app.open();
+  const poll = () => jest.advanceTimersByTimeAsync(10000);
+  const select = app.get('approval-mode'), trust = select.querySelector('option[value="trust"]');
+  expect([select.value, select.disabled, trust.disabled, select.title]).toEqual(['trust', false, false, '']);
+  expect(app.get('permission').textContent).toBe('Auto · all tools approved');
+  app.state.approval_ceiling = 'ask'; await poll();
+  expect([select.value, trust.disabled]).toEqual(['ask', true]);
+  expect(select.title).toContain('caps permissions at ask');
+  expect(app.get('permission').textContent).toBe('Changes need approval');
+  app.state.states = [{ session: 'one', run_id: 'r', phase: 'running', approval_mode: 'read-only', notices: [] }]; await poll();
+  expect([app.get('permission').textContent, app.get('permission').getAttribute('data-mode')]).toEqual(['Read only', 'read-only']);
+  // A ceiling this page does not know, or none at all, caps at ask.
+  for (const ceiling of ['auto', undefined]) {
+    app.state.approval_ceiling = 'trust'; await poll(); expect(trust.disabled).toBe(false);
+    app.state.approval_ceiling = ceiling; delete app.state.approval_mode; await poll();
+    expect([select.value, select.disabled, trust.disabled]).toEqual(['ask', false, true]);
+  }
+});
+
+test('a poll answered after disconnect shows no error and keeps the login', async () => {
+  app = await boot(); await app.login();
+  const pending = deferred(); app.override(c => c.path === '/api/status', () => pending.promise);
+  await app.poll(); await app.click('disconnect');
+  pending.resolve(response(app.state)); await app.flush();
+  expect(app.get('error').hidden).toBe(true);
+  expect(app.get('login').hidden).toBe(false);
+});
+
+test('a refresh whose history arrives after another chat opened does not show it there', async () => {
+  app = await boot({ chats: [chat(), chat('two', 'Second chat')] }); await app.login(); await app.open();
+  const late = deferred(); app.override(c => c.path === '/api/sessions/one/messages', () => late.promise);
+  app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 3 }]; await app.poll();
+  await app.open('two');
+  late.resolve(response({ entries: [entry(9, 'assistant', 'STALE')], next_before: null })); await app.flush();
+  expect(app.get('title').textContent).toBe('Second chat');
+  expect(app.get('messages').textContent).not.toContain('STALE');
+});
+
+test('a gateway that stops answering as a gateway leaves the setup screen as it was', async () => {
+  app = await boot({ gateway: { mode: 'gateway', connected: false, paired: true, device: { name: 'Workstation' } } });
+  app.gateway.status = null; await jest.advanceTimersByTimeAsync(1500);
+  expect(app.get('gateway-setup').hidden).toBe(false);
+  expect(app.get('gateway-state').textContent).toContain('Workstation is offline');
+  expect(app.get('error').hidden).toBe(true);
 });

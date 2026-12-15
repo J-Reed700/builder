@@ -22,6 +22,8 @@ pub(super) struct ChatProfile {
     pub(super) stack: Stack,
     /// The chat's stored overrides.
     pub(super) overrides: ProfileOverrides,
+    /// What restoring those overrides dropped, worded as the terminal prints it.
+    pub(super) warnings: Vec<String>,
     pub(super) effective: Profile,
 }
 
@@ -50,16 +52,17 @@ impl ChatProfile {
         // Entries the profile can no longer take are dropped on restore, and
         // so are endpoint-bound ones saved for another server, as they are
         // when the terminal resumes.
-        let overrides = match saved {
+        let (overrides, warnings) = match saved {
             Some((store, session)) => {
-                builder_app::bootstrap::startup::saved_overrides(store, session, &stack)?.0
+                builder_app::bootstrap::startup::saved_overrides(store, session, &stack)?
             }
-            None => ProfileOverrides::default(),
+            None => (ProfileOverrides::default(), Vec::new()),
         };
         let effective = Self::resolved(options, &stack, &overrides)?.profile;
         Ok(Self {
             stack,
             overrides,
+            warnings,
             effective,
         })
     }
@@ -410,8 +413,15 @@ pub(super) fn view(
         "profile": profile,
         "model": null,
         "overrides": [],
+        "override_warnings": [],
         "archived": archived,
         "tip": tip,
+        // A chat started `--approval read-only` runs read-only whatever a
+        // request asks ([`super::execution`] enforces it); the client shows it.
+        "approval_locked": builder_core::domain::session::SessionStateRepository::approval(store, &session.id)?
+            .is_some_and(|saved| saved.locked),
+        // What a reload shows until a run's own snapshot carries the list.
+        "todos": store.todos(&session.id)?.map(|list| list.items),
     });
     match Gate::read(&session.workspace, &config.trusted_workspaces).and_then(|gate| {
         ChatProfile::resolve(
@@ -425,6 +435,10 @@ pub(super) fn view(
         Ok(chat) => {
             value["model"] = json!(chat.effective.model);
             value["overrides"] = json!(overrides_json(&chat.overrides));
+            // The read path never rewrites the record the way a terminal
+            // resume does, so the warning stays until the next override edit
+            // saves what is left.
+            value["override_warnings"] = json!(chat.warnings);
         }
         Err(error) => value["profile_error"] = json!(format!("{error:#}")),
     }

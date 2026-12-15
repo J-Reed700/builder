@@ -37,8 +37,12 @@ function applyApprovalCeiling(result) {
   const rank = { 'read-only': 0, ask: 1, trust: 2 }, maxRank = rank[ceiling] ?? 1, select = $('approval-mode');
   for (const opt of Array.from(select.options || [])) opt.disabled = (rank[opt.value] ?? 0) > maxRank;
   if ((rank[select.value] ?? 0) > maxRank) select.value = ceiling;
+  app.approvalCeiling = ceiling;
   select.disabled = maxRank === 0;
+  // A read-only host still undoes a turn, but never restores files.
+  app.readOnlyHost = maxRank === 0;
   select.title = maxRank === 0 ? 'The host was started read-only' : maxRank === 1 ? 'The host caps permissions at ask; restart with --approval trust to allow auto-approve' : '';
+  app.approvalTitle = select.title;
 }
 // Polling backs off while nothing changes and while the page is hidden.
 const POLL_MS = 1200, POLL_IDLE_MAX_MS = 10000, POLL_HIDDEN_MS = 30000;
@@ -64,10 +68,12 @@ export async function refresh() {
     app.states = result.states; app.subagents = result.subagents || []; app.subagentApprovals = result.subagent_approvals || [];
     $('workspace').textContent = result.workspace; $('workspace').title = result.workspace;
     applyApprovalCeiling(result);
+    // After `controls`, which sets the select for the open chat.
+    controls();
     const current = state().approval_mode || $('approval-mode').value;
     $('permission').textContent = { ask: 'Changes need approval', 'read-only': 'Read only', trust: 'Auto · all tools approved' }[current];
     $('permission').setAttribute('data-mode', current);
-    controls(); renderSessions(); renderSubagents();
+    renderSessions(); renderSubagents();
     const allKey = app.states.map(s => s.run_id + ':' + s.phase).join('|');
     const activeSubagents = app.subagents.some(sa => sa.status === 'running' || sa.status === 'waiting_approval');
     const quiet = allKey === runsKey && !activeSubagents && !app.states.some(s => active(s) || s.phase === 'maintaining');
@@ -89,7 +95,7 @@ async function connect(value, remember) {
   try {
     const [result, profiles] = await Promise.all([api('status'), api('profiles')]); app.states = result.states;
     if (!app.gatewayMode) rememberToken(remember ? app.token : '');
-    $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode; applyApprovalCeiling(result);
+    $('approval-mode').value = result.approval_locked ? 'read-only' : result.approval_mode || 'ask'; applyApprovalCeiling(result);
     const options = () => profiles.profiles.map(p => { const option = el('option', '', `${p.name} · ${p.model}`); option.value = p.name; option.dataset.model = p.model; return option; });
     $('profile').replaceChildren(...options()); $('profile').value = profiles.default_profile;
     $('settings-profile').replaceChildren(...options()); $('settings-profile').value = profiles.default_profile;

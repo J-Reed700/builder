@@ -25,7 +25,10 @@ pub struct Artifact {
 pub struct Observation {
     pub artifact: Artifact,
     pub hash: String,
-    pub file_hash: String,
+    /// The whole file's hash, named as every other tool output and a
+    /// `candidate_test` patch name it. Records saved as `file_hash` still read.
+    #[serde(alias = "file_hash")]
+    pub source_hash: String,
     pub excerpt: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

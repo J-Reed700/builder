@@ -495,6 +495,7 @@ impl<P: Provider> Agent<P> {
                     elapsed_ms: started_at.elapsed().as_millis() as u64,
                     summary: summary_str.as_deref(),
                     error: error_str.as_deref(),
+                    report: None,
                 },
             );
             Ok(ChildRun {
@@ -805,9 +806,13 @@ pub(super) fn validate_subagent_inputs(description: &str, prompt: &str) -> Resul
         "A subagent needs a description and a prompt"
     );
     ensure!(
-        description.len() <= builder_tools::SUBAGENT_DESCRIPTION_BYTES
+        // The description's limit is the schema's `maxLength`, which counts
+        // characters; the prompt's stays a byte bound.
+        description.chars().count() <= builder_tools::SUBAGENT_DESCRIPTION_BYTES
             && prompt.len() <= builder_tools::SUBAGENT_PROMPT_BYTES,
-        "Subagent description or prompt exceeds its size limit"
+        "Subagent description exceeds {} characters or prompt exceeds {} bytes",
+        builder_tools::SUBAGENT_DESCRIPTION_BYTES,
+        builder_tools::SUBAGENT_PROMPT_BYTES
     );
     Ok(())
 }

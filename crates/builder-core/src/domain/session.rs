@@ -4,16 +4,36 @@
 //! application reaches them through one port per concern:
 //! [`SessionRepository`] for the records, [`ChatListRepository`] for the
 //! remote chat list, [`JournalRepository`] for the messages,
-//! [`TurnRepository`] for cutting turns short or taking them back, and
-//! [`FileCheckpointRepository`] for `/undo`. Tool runs and model attempts have
-//! their own port, [`ExecutionRepository`](super::execution::ExecutionRepository).
+//! [`TurnRepository`] for cutting turns short or taking them back,
+//! [`FileCheckpointRepository`] for `/undo`, and [`SessionStateRepository`]
+//! for what the session decided that outlives its process. Tool runs and model
+//! attempts have their own port,
+//! [`ExecutionRepository`](super::execution::ExecutionRepository).
 use crate::domain::{protocol::Message, todo::List};
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
+
+/// How a session treats actions that need approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalMode {
+    Ask,
+    ReadOnly,
+    Trust,
+}
+
+/// The approval mode a session runs in, kept so that a resumed session is
+/// not looser than the one that was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionApproval {
+    pub mode: ApprovalMode,
+    /// Started `--approval read-only`: `/approval` may not lift it.
+    pub locked: bool,
+}
 
 /// A saved conversation: its title, the profile it runs on, its workspace and
 /// when it last changed.
@@ -270,7 +290,9 @@ pub trait TurnRepository {
     fn close_pending_turn(&mut self, id: &str) -> Result<usize>;
     /// Archive the whole conversation, keeping only the system message active.
     /// The session, transcript, and workspace are all preserved; every
-    /// archived message stays available through `/history archived`.
+    /// archived message stays available through `/history archived`. The
+    /// conversation's saved routing and seen files go with it; its approval
+    /// mode is the session's and stays.
     fn clear(&mut self, id: &str) -> Result<usize>;
     /// The prompt a rewind left for the user to edit, if any.
     fn composer_draft(&self, id: &str) -> Result<Option<String>>;
@@ -310,4 +332,19 @@ pub trait FileCheckpointRepository {
     /// Return all backup paths still referenced by active turn checkpoints for
     /// sessions targeting `workspace`, so backup pruning never evicts them.
     fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>>;
+}
+
+/// What a session decided that outlives the process running it, besides its
+/// routing ([`RoutingRepository`](super::routing::RoutingRepository)).
+pub trait SessionStateRepository {
+    /// Save the approval mode the session runs in.
+    fn save_approval(&mut self, session: &str, approval: &SessionApproval) -> Result<()>;
+    /// The approval mode last saved, or `None` for a session that saved none.
+    fn approval(&self, session: &str) -> Result<Option<SessionApproval>>;
+    /// Save the file contents the session's model has seen: each file's path
+    /// and the hash of the contents it read or wrote. The edit guard lets a
+    /// file be overwritten only by a model that saw what it now holds.
+    fn save_observed(&mut self, session: &str, observed: &BTreeMap<PathBuf, String>) -> Result<()>;
+    /// The file contents last saved as seen, or none.
+    fn observed(&self, session: &str) -> Result<BTreeMap<PathBuf, String>>;
 }

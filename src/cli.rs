@@ -39,8 +39,11 @@ pub struct Cli {
     pub pipeline: Vec<String>,
     #[arg(short = 'C', long, global = true, default_value = ".")]
     pub workspace: PathBuf,
-    #[arg(long, global = true, value_enum, default_value = "ask")]
-    pub approval: Approval,
+    /// How actions that need approval are treated (default: ask). A resumed
+    /// session keeps the mode it was left in unless this is given, except
+    /// trust, which it never resumes unasked.
+    #[arg(long, global = true, value_enum)]
+    pub approval: Option<Approval>,
     /// Automatically approve file edits and shell commands (same as --approval trust).
     #[arg(long = "auto", global = true, conflicts_with = "approval")]
     pub auto: bool,
@@ -314,10 +317,16 @@ impl Cli {
     }
 
     pub fn approval_mode(&self) -> ApprovalMode {
+        self.typed_approval().unwrap_or(ApprovalMode::Ask)
+    }
+
+    /// The approval mode typed on the command line (`--approval`, or `--auto`
+    /// for trust), if one was.
+    pub fn typed_approval(&self) -> Option<ApprovalMode> {
         if self.auto {
-            ApprovalMode::Trust
+            Some(ApprovalMode::Trust)
         } else {
-            self.approval.into()
+            self.approval.map(Into::into)
         }
     }
 

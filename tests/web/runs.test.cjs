@@ -28,6 +28,26 @@ test('a message carries a fresh UUID, folder, profile and explicit permission mo
   expect(app.posts()[1].body.request_id).not.toBe(app.posts()[0].body.request_id);
 });
 
+test('a message over 65,536 UTF-8 bytes is refused before sending and stays in the composer', async () => {
+  await ready(); const prompt = '🦀'.repeat(16385);
+  await app.type('prompt', prompt); await app.submit('composer');
+  expect(app.posts()).toHaveLength(0);
+  expect(app.get('error').textContent).toContain('over the 65,536-byte limit');
+  expect(app.get('prompt').value).toBe(prompt);
+});
+
+test.each([['an idle', null], ['a compacting', { phase: 'running', operation: 'compact', compacting: true }]])('with 64 drafts open, sending from %s chat without one is refused and keeps its text', async (_, run) => {
+  await ready({ chats: Array.from({ length: 65 }, (_, i) => chat(String(i), `Chat ${i}`)) });
+  for (let i = 0; i < 64; i++) { await app.open(String(i)); await app.type('prompt', `draft ${i}`); }
+  await app.open('64');
+  if (run) { app.state.states = [{ session: '64', run_id: 'r', notices: [], ...run }]; await app.poll(); }
+  await app.type('prompt', 'one too many'); await app.submit('composer');
+  expect(app.posts()).toHaveLength(0);
+  expect(app.get('phase').textContent).not.toContain('Queued');
+  expect(app.get('prompt').value).toBe('one too many');
+  expect(app.get('error').textContent).toContain('64 unsent chat drafts');
+});
+
 test.each(['', ' ', '\n\t'])('blank prompt %j never creates a run', async prompt => {
   await ready(); await app.type('prompt', prompt); await app.submit('composer');
   expect(app.posts()).toHaveLength(0);

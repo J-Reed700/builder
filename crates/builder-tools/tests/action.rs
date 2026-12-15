@@ -204,6 +204,9 @@ fn malformed_calls_are_rejected_rather_than_guessed() {
         ("multi_edit", r#"{"path":"a.rs","edits":[{"old":"a"}]}"#),
         ("shell", r#"{"command":"ls","timeout_secs":"soon"}"#),
         ("research", r#"{"request":{"operation":"teleport"}}"#),
+        // An argument the tool does not take is refused, never dropped.
+        ("read_file", r#"{"path":"a.rs","offset":40,"limit":20}"#),
+        ("shell", r#"{"command":"ls","cwd":"/tmp"}"#),
     ];
     for (name, arguments) in bad {
         assert!(
@@ -448,6 +451,29 @@ fn replacements_default_to_one_match_and_reject_unknown_fields() {
     );
     assert_eq!(MAX_EDITS, 50);
     assert_eq!(SUBAGENT_TOOL, "subagent");
+}
+
+#[test]
+fn an_unknown_argument_names_the_ones_the_tool_takes() {
+    let error = Action::from_call(&call("read_file", r#"{"path":"a.rs","offset":40}"#))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("offset"), "{error}");
+    assert!(error.contains("start_line"), "{error}");
+}
+
+#[test]
+fn edits_read_the_names_other_tools_give_old_and_new() {
+    for (old, new) in [("old_text", "new_text"), ("old_string", "new_string")] {
+        let Action::EditFile { old: o, new: n, .. } =
+            action("edit_file", json!({"path": "a.rs", old: "a", new: "b"}))
+        else {
+            panic!("edit_file");
+        };
+        assert_eq!((o.as_str(), n.as_str()), ("a", "b"));
+        let one: Replacement = serde_json::from_value(json!({old: "a", new: "b"})).unwrap();
+        assert_eq!((one.old.as_str(), one.new.as_str()), ("a", "b"));
+    }
 }
 
 #[test]

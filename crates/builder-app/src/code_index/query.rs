@@ -320,7 +320,7 @@ pub async fn search_with_trace(
             "language":candidate.chunk.language,
             "kind":candidate.chunk.kind,
             "symbols":candidate.chunk.symbols,
-            "source_sha256":candidate.chunk.file_hash,
+            "source_hash":candidate.chunk.file_hash,
             "freshness":"validated_against_current_workspace",
             "ranking":reasons,
             "excerpt":clip(&candidate.chunk.content, 1400),
@@ -444,7 +444,7 @@ pub fn packet(
                 "path":chunk.path,
                 "lines":[chunk.start_line,chunk.end_line],
                 "symbols":chunk.symbols,
-                "source_sha256":chunk.file_hash,
+                "source_hash":chunk.file_hash,
                 "excerpt":clip(&chunk.content,700),
             }));
         }

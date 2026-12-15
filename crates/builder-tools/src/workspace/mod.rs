@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use builder_config::{Config, Gate, Gated, PermissionsConfig, SandboxConfig, trust};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -271,6 +271,33 @@ impl Workspace {
         protected: &HashSet<String>,
     ) -> Result<BackupPruneStats> {
         backups::prune_backups_with_policy(&self.root, policy, protected)
+    }
+
+    /// The file contents the model working here has seen: each file it read
+    /// or wrote, with the SHA-256 of the contents it saw. A session keeps them
+    /// across processes ([`Self::restore_observed`]).
+    pub fn observed(&self) -> BTreeMap<PathBuf, String> {
+        self.observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(path, hash)| (path.clone(), hash.clone()))
+            .collect()
+    }
+
+    /// Replace what counts as seen with `saved`, as [`Self::observed`] gave it
+    /// to the session. Paths outside this workspace are dropped. Restoring is
+    /// safe: a write still needs the file to hold exactly what was seen, so a
+    /// file changed since then is refused until it is read again. A new
+    /// conversation restores nothing: its model has seen no file.
+    pub fn restore_observed(&self, saved: BTreeMap<PathBuf, String>) {
+        let mut observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        observed.clear();
+        observed.extend(
+            saved
+                .into_iter()
+                .filter(|(path, _)| path.starts_with(&self.root)),
+        );
     }
 
     /// Remove a path from the in-memory observed SHA-256 cache (e.g. after undo).
