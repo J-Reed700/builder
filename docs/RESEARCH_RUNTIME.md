@@ -177,7 +177,7 @@ their existing permissions; these switches do not create an OS sandbox.
 | `review_rounds` | 2 | 1–8 reviews per workflow that may return `needs_work` |
 | `completion_retries` | 2 | 0–8 corrective final attempts per run |
 | `analysis_artifacts` | 4 | 1–4 source excerpts, plus at most one synthesis |
-| `analysis_timeout_secs` | 45 | 1–120 seconds an analysis or review call may go without hearing from the model |
+| `analysis_timeout_secs` | 45 | 1–120 seconds an analysis or review call may go without hearing from the model (llama.cpp's prompt processing progress counts) |
 | `analysis_output_tokens` | 2048 | 256–8192 per analysis or review call |
 | `command_timeout_secs` | 0 | Cap in seconds on any shell or research command; 0 sets none |
 | `semantic_timeout_secs` | 20 | 1–120 total language-server session |

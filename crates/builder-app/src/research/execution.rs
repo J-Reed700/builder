@@ -45,10 +45,14 @@ struct Review {
 
 impl Answer for Review {}
 
-fn text_bound(text: &str, max: usize) -> Result<()> {
+/// Checks that `field` holds some text and at most `max` bytes of it,
+/// saying how long it is when it is too long, so it can be cut to fit.
+fn text_bound(field: &str, text: &str, max: usize) -> Result<()> {
+    ensure!(!text.trim().is_empty(), "{field} must not be empty");
     ensure!(
-        !text.trim().is_empty() && text.len() <= max,
-        "Text must be nonempty and at most {max} bytes"
+        text.len() <= max,
+        "{field} is {} bytes; it must be at most {max} bytes",
+        text.len()
     );
     Ok(())
 }
@@ -95,7 +99,7 @@ pub async fn execute_with_settings<P: Provider>(
             );
             let mut seen = HashSet::new();
             for criterion in criteria {
-                text_bound(criterion, 600)?;
+                text_bound("criterion", criterion, 600)?;
                 ensure!(seen.insert(criterion), "Duplicate criterion");
             }
             if let Some(workflow) = store.research_workflow(session)? {
@@ -154,7 +158,7 @@ pub async fn execute_with_settings<P: Provider>(
             outcome,
             explanation,
         } => {
-            text_bound(explanation, 1600)?;
+            text_bound("explanation", explanation, 1600)?;
             let snapshot = Snapshot::capture_with_settings(workspace, settings).ok();
             if *outcome == builder_core::domain::research::Completion::Verified {
                 ensure!(
@@ -178,8 +182,8 @@ pub async fn execute_with_settings<P: Provider>(
             falsification,
             evidence_ids,
         } => {
-            text_bound(claim, 1600)?;
-            text_bound(falsification, 1600)?;
+            text_bound("claim", claim, 1600)?;
+            text_bound("falsification", falsification, 1600)?;
             ensure!(
                 !evidence_ids.is_empty() && evidence_ids.len() <= 8,
                 "Hypothesis needs 1–8 observe result IDs"
@@ -201,7 +205,7 @@ pub async fn execute_with_settings<P: Provider>(
             dependencies,
             timeout_secs,
         } => {
-            text_bound(criterion, 1200)?;
+            text_bound("criterion", criterion, 1200)?;
             if let Some(id) = hypothesis_id {
                 ensure!(
                     matches!(
@@ -244,7 +248,7 @@ pub async fn execute_with_settings<P: Provider>(
             command,
             timeout_secs,
         } => {
-            text_bound(criterion, 1200)?;
+            text_bound("criterion", criterion, 1200)?;
             let hypothesis = lookup(&records, session, hypothesis_id)?;
             ensure!(
                 matches!(hypothesis.request, Request::Hypothesis { .. }),
@@ -299,9 +303,9 @@ pub async fn execute_with_settings<P: Provider>(
             verification_ids,
             supersedes,
         } => {
-            text_bound(key, 100)?;
-            text_bound(procedure, 1600)?;
-            text_bound(applicability, 1200)?;
+            text_bound("key", key, 100)?;
+            text_bound("procedure", procedure, 1600)?;
+            text_bound("applicability", applicability, 1200)?;
             ensure!(
                 !verification_ids.is_empty() && verification_ids.len() <= 8,
                 "Learning requires 1–8 passing verification IDs"
@@ -342,8 +346,8 @@ pub async fn execute_with_settings<P: Provider>(
             json!({"key":key,"phase":phase,"procedure":procedure,"applicability":applicability,"verification_ids":verification_ids,"state":"provisional_procedure_supported_by_checks_not_universal_proof","snapshot":snapshot.summary()})
         }
         Request::Retire { key, reason } => {
-            text_bound(key, 100)?;
-            text_bound(reason, 1200)?;
+            text_bound("key", key, 100)?;
+            text_bound("reason", reason, 1200)?;
             json!({"key":key,"retired":true,"reason":reason})
         }
         Request::Recall { query, phase } => recall(&records, workspace, query, phase, settings)?,
@@ -361,7 +365,7 @@ pub async fn execute_with_settings<P: Provider>(
             question,
             artifacts,
         } => {
-            text_bound(question, 1600)?;
+            text_bound("question", question, 1600)?;
             ensure!(
                 !artifacts.is_empty() && artifacts.len() <= settings.analysis_artifacts,
                 "Analysis exceeds configured artifact limit ({})",
@@ -492,6 +496,6 @@ async fn analyze<P: Provider>(
         "Subanalysis must be tool-free assistant text"
     );
     let text = response.content.context("Empty subanalysis")?;
-    text_bound(&text, 4000)?;
+    text_bound("The subanalysis", &text, 4000)?;
     Ok(text)
 }

@@ -122,7 +122,8 @@ pub(in crate::interactive) async fn print_status_panel(
             "plan (writes & shell blocked; /plan off to execute)",
         ));
     }
-    if state.router.is_configured() {
+    // A review `/escalate <profile>` asked for routes without any roles.
+    if state.router.is_configured() || state.router.reviewing() {
         rows.push(ui::panel::field(
             "Routing",
             format!(

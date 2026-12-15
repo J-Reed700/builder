@@ -221,6 +221,68 @@ fn only_a_requested_review_counts_as_reviewing_and_it_ends_with_the_phase() {
 }
 
 #[test]
+fn a_requested_review_hands_the_changes_it_asks_for_to_the_implementer() {
+    let changed = RoundSignal {
+        tool_phase: Phase::Implement,
+        changed_files: true,
+        ..Default::default()
+    };
+    let mut router = router();
+    observe(&mut router, implementing());
+    let proposal = router.propose_escalation(None).unwrap();
+    router.commit(proposal).unwrap();
+    assert_eq!(router.active_profile_name(), "claude");
+    // The reviewer's file change is refused and handed over, not made.
+    assert!(router.implementation_moves());
+
+    let rework = observe(&mut router, changed.clone()).expect("back to the implementer");
+    assert_eq!(rework.reason, TransitionReason::ReviewReworkRequested);
+    assert!(rework.reason.must_happen());
+    assert_eq!(rework.to_model, "qwen4-35b-a3b");
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    assert!(!router.reviewing());
+    assert!(!router.implementation_moves());
+    let record = router.record();
+    assert_eq!(record.phase, MacroPhase::Implement);
+    assert!(!record.reviewing && !record.escalated);
+    // The review is over, so another may be asked for.
+    let proposal = router.propose_escalation(None).unwrap();
+    assert!(proposal.transition().is_some());
+
+    // A review on the implementer's own model has nothing to hand over: the
+    // change is made there, and it still ends the review.
+    let (mut local, profiles) = local_and_cloud_profiles();
+    local.routing.reviewer = Some(RoleTarget {
+        profile: None,
+        model: Some("qwen4-35b-a3b".into()),
+    });
+    let mut same = MacroPhaseRouter::new("local".into(), local, profiles);
+    observe(&mut same, implementing());
+    let proposal = same.propose_escalation(None).unwrap();
+    same.commit(proposal).unwrap();
+    assert!(same.reviewing());
+    assert!(!same.implementation_moves());
+    assert!(observe(&mut same, changed.clone()).is_none());
+    assert_eq!(same.phase(), MacroPhase::Implement);
+    assert!(!same.reviewing());
+
+    // A stall escalation hands the implementation itself to the reviewer.
+    let mut stalls = self::router();
+    observe(&mut stalls, implementing());
+    let stalled = RoundSignal {
+        tool_phase: Phase::Diagnose,
+        stall_recoveries: 2,
+        ..Default::default()
+    };
+    observe(&mut stalls, stalled);
+    assert_eq!(stalls.phase(), MacroPhase::Review);
+    assert!(!stalls.implementation_moves());
+    assert!(observe(&mut stalls, changed).is_none());
+    assert_eq!(stalls.phase(), MacroPhase::Review);
+    assert_eq!(stalls.active_profile_name(), "claude");
+}
+
+#[test]
 fn plan_mode_pins_planner_and_plan_off_transitions_to_implementer() {
     let mut router = router();
 
@@ -257,12 +319,57 @@ fn unconfigured_routing_is_a_noop() {
     let stressed = RoundSignal {
         tool_phase: Phase::Implement,
         has_todo_list: true,
+        changed_files: true,
         stall_recoveries: 5,
         failure_recoveries: 5,
     };
     assert!(observe(&mut router, stressed).is_none());
     assert_eq!(router.model_swaps(), 0);
     assert_eq!(router.profile_switches(), 0);
+}
+
+#[test]
+fn a_review_asked_of_a_named_profile_routes_without_roles() {
+    let local = Profile {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        model: "qwen4-35b-a3b".into(),
+        ..Profile::default()
+    };
+    let (_, mut profiles) = local_and_cloud_profiles();
+    profiles.insert("local".into(), local.clone());
+    let changed = RoundSignal {
+        tool_phase: Phase::Implement,
+        changed_files: true,
+        ..Default::default()
+    };
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+    assert!(!router.is_configured());
+    let proposal = router.propose_escalation(Some("claude")).unwrap();
+    router.commit(proposal).unwrap();
+    assert!(router.reviewing());
+    assert_eq!(router.active_profile_name(), "claude");
+    // The review stays while it reads, and hands its first change to the
+    // session's own model.
+    assert!(router.implementation_moves());
+    assert!(observe(&mut router, implementing()).is_none());
+    let record = router.record();
+    let rework = observe(&mut router, changed).expect("back to the session's model");
+    assert_eq!(rework.reason, TransitionReason::ReviewReworkRequested);
+    assert_eq!(rework.to_profile, "local");
+    assert_eq!(rework.to_model, "qwen4-35b-a3b");
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    assert!(!router.reviewing());
+    assert!(!router.implementation_moves());
+    // Over, the session routes nothing again.
+    assert!(observe(&mut router, implementing()).is_none());
+
+    // A session resumed in the review on its home profile goes back to it.
+    let mut resumed = MacroPhaseRouter::new("local".into(), local, profiles);
+    resumed.restore(&record);
+    assert!(resumed.reviewing());
+    let transition = observe(&mut resumed, implementing()).expect("back to the review");
+    assert_eq!(transition.reason, TransitionReason::Resumed);
+    assert_eq!(transition.to_profile, "claude");
 }
 
 #[test]

@@ -33,8 +33,9 @@ use anyhow::{Context, Result};
 use builder_config::{
     Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
 };
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::routing::RoutingRepository;
-use builder_core::domain::session::{SessionApproval, SessionStateRepository};
+use builder_core::domain::session::{JournalRepository, SessionApproval, SessionStateRepository};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -185,7 +186,9 @@ impl Session {
     /// turn.
     pub fn resume_state<P>(
         &mut self,
-        store: &(impl RoutingRepository + SessionStateRepository),
+        store: &(
+             impl RoutingRepository + SessionStateRepository + JournalRepository + ExecutionRepository
+         ),
         agent: &Agent<P>,
     ) -> Result<()> {
         self.saved =
