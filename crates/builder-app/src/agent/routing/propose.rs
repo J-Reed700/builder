@@ -178,7 +178,11 @@ impl MacroPhaseRouter {
     pub fn propose_round(&self, signal: RoundSignal) -> Result<RouteProposal> {
         let mut standing = self.standing;
         let mut notice = None;
-        if !self.is_configured() {
+        // Without roles there is nothing to route, except a review
+        // `/escalate <profile>` asked for, which needs none: it is taken up
+        // again on resume, and the session's own model makes the changes it
+        // asks for.
+        if !self.is_configured() && !standing.reviewing {
             return Ok(self.proposal(standing, None, TransitionReason::PlanningStarted));
         }
         // An automated workflow's stage says which phase the session is in. A
@@ -322,7 +326,7 @@ impl MacroPhaseRouter {
             }
             MacroPhase::Review | MacroPhase::Implement => return false,
         };
-        if !self.is_configured() {
+        if !self.is_configured() && !self.standing.reviewing {
             return false;
         }
         let Ok(target) = self.resolve_role(MacroPhase::Implement) else {

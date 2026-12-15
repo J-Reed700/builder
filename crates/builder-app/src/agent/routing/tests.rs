@@ -329,6 +329,50 @@ fn unconfigured_routing_is_a_noop() {
 }
 
 #[test]
+fn a_review_asked_of_a_named_profile_routes_without_roles() {
+    let local = Profile {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        model: "qwen4-35b-a3b".into(),
+        ..Profile::default()
+    };
+    let (_, mut profiles) = local_and_cloud_profiles();
+    profiles.insert("local".into(), local.clone());
+    let changed = RoundSignal {
+        tool_phase: Phase::Implement,
+        changed_files: true,
+        ..Default::default()
+    };
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+    assert!(!router.is_configured());
+    let proposal = router.propose_escalation(Some("claude")).unwrap();
+    router.commit(proposal).unwrap();
+    assert!(router.reviewing());
+    assert_eq!(router.active_profile_name(), "claude");
+    // The review stays while it reads, and hands its first change to the
+    // session's own model.
+    assert!(router.implementation_moves());
+    assert!(observe(&mut router, implementing()).is_none());
+    let record = router.record();
+    let rework = observe(&mut router, changed).expect("back to the session's model");
+    assert_eq!(rework.reason, TransitionReason::ReviewReworkRequested);
+    assert_eq!(rework.to_profile, "local");
+    assert_eq!(rework.to_model, "qwen4-35b-a3b");
+    assert_eq!(router.phase(), MacroPhase::Implement);
+    assert!(!router.reviewing());
+    assert!(!router.implementation_moves());
+    // Over, the session routes nothing again.
+    assert!(observe(&mut router, implementing()).is_none());
+
+    // A session resumed in the review on its home profile goes back to it.
+    let mut resumed = MacroPhaseRouter::new("local".into(), local, profiles);
+    resumed.restore(&record);
+    assert!(resumed.reviewing());
+    let transition = observe(&mut resumed, implementing()).expect("back to the review");
+    assert_eq!(transition.reason, TransitionReason::Resumed);
+    assert_eq!(transition.to_profile, "claude");
+}
+
+#[test]
 fn a_proposal_changes_nothing_until_it_is_committed() {
     let mut router = router();
     let before = format!("{router:?}");
