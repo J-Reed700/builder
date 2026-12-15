@@ -95,6 +95,11 @@ pub struct RoutingRecord {
     pub escalated: bool,
     /// The user asked for a review with `/escalate`.
     pub reviewing: bool,
+    /// The profile `/escalate <profile>` named for that review, which a
+    /// resumed session goes back to. `None` for a review on the configured
+    /// reviewer, and in a record saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_profile: Option<String>,
     /// The journal length at which a stall escalation handed the conversation
     /// to the reviewer; the no-progress budget counts from there.
     pub stall_handoff: usize,

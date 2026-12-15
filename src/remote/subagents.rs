@@ -1,7 +1,7 @@
 //! Remote host API for background subagents: listing running and finished
 //! tasks (`/tasks`), stopping a running subagent, sending follow-up messages
 //! to a child session, and bridging subagent approvals & completion turns.
-use super::{RemoteOptions, Shared, auth::problem, catalog, execution};
+use super::{RemoteOptions, Shared, auth::problem, catalog, error::Transient, execution};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -165,15 +165,20 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str) {
         ids.clone(),
     )
     .await;
-    match response.status() {
+    let transient = response.status() == StatusCode::SERVICE_UNAVAILABLE
+        || response.extensions().get::<Transient>().is_some();
+    if response.status() == StatusCode::ACCEPTED {
         // The run saved the message and marked the reports delivered with it.
-        StatusCode::ACCEPTED => shared.subagents.settle(&ids),
+        shared.subagents.settle(&ids);
+    } else if transient {
         // Busy for now (a run, another process, the host's run limit), or
-        // paused since it was checked: tried again later.
-        StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE => shared.subagents.requeue(items),
-        // Refused for good: the store keeps them undelivered, and the chat's
-        // next run finds them ([`SubagentManager::recover`]).
-        _ => shared.subagents.settle(&ids),
+        // paused or archived since it was checked: tried again later.
+        shared.subagents.requeue(items);
+    } else {
+        // Refused for good (an unrunnable profile, a run that could not
+        // start): the store keeps them undelivered, and the chat's next run
+        // finds them ([`SubagentManager::recover`]).
+        shared.subagents.settle(&ids);
     }
 }
 

@@ -23,7 +23,16 @@ pub(super) struct ApiError {
     /// Fields added to the `{"error": …}` body, such as the files a
     /// confirmation is asked for.
     extra: Option<Value>,
+    /// The refusal may not last ([`Transient`]).
+    transient: bool,
 }
+
+/// Marks a refusal that may not last: the chat or the host is busy, or the
+/// chat is paused or archived, for now. Kept on the response for the host's
+/// own callers, such as the delivery of subagent reports, which tries again
+/// after such a refusal and accepts any other; a browser sees the 409 alone.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Transient;
 
 impl ApiError {
     fn new(status: StatusCode, message: impl Into<String>) -> Self {
@@ -31,6 +40,7 @@ impl ApiError {
             status,
             message: message.into(),
             extra: None,
+            transient: false,
         }
     }
     pub(super) fn with_body(mut self, extra: Value) -> Self {
@@ -54,6 +64,13 @@ impl ApiError {
     }
     pub(super) fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
+    }
+    /// A 409 that may not last ([`Transient`]).
+    pub(super) fn transient(message: impl Into<String>) -> Self {
+        Self {
+            transient: true,
+            ..Self::conflict(message)
+        }
     }
 }
 
@@ -83,12 +100,19 @@ impl From<Refused> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let Some(Value::Object(extra)) = self.extra else {
-            return problem(self.status, &self.message);
+        let mut response = match self.extra {
+            Some(Value::Object(extra)) => {
+                let mut body =
+                    serde_json::Map::from_iter([("error".to_owned(), json!(self.message))]);
+                body.extend(extra);
+                (self.status, Json(Value::Object(body))).into_response()
+            }
+            _ => problem(self.status, &self.message),
         };
-        let mut body = serde_json::Map::from_iter([("error".to_owned(), json!(self.message))]);
-        body.extend(extra);
-        (self.status, Json(Value::Object(body))).into_response()
+        if self.transient {
+            response.extensions_mut().insert(Transient);
+        }
+        response
     }
 }
 

@@ -133,6 +133,16 @@ pub(super) async fn trigger_background_followup(
     )
     .await
 }
+
+/// Whether `error` says another process holds the session's lock.
+fn contended(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(builder_config::files::lockfile::lock_contended)
+    })
+}
+
 fn approval_name(mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::Ask => "ask",
@@ -314,10 +324,10 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 .await;
             }
             if !run.done.load(Ordering::Acquire) {
-                return problem(
-                    StatusCode::CONFLICT,
+                return ApiError::transient(
                     "This chat is running; pause it before sending a follow-up",
-                );
+                )
+                .into_response();
             }
         }
     }
@@ -328,10 +338,8 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     let permit = match shared.worker.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return problem(
-                StatusCode::CONFLICT,
-                "Four chats are running; pause one or wait for completion",
-            );
+            return ApiError::transient("Four chats are running; pause one or wait for completion")
+                .into_response();
         }
     };
     let worker_shared = shared.clone();
@@ -347,7 +355,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if let Some(session) = &existing
             && store.chat_archived(&session.id)?
         {
-            return Err(ApiError::conflict(
+            return Err(ApiError::transient(
                 "Restore this archived chat before continuing",
             ));
         }
@@ -394,14 +402,20 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         let (session, guard, overrides) = if let Some(session) = existing {
             // Read the overrides under the lock, so a change made through
             // `set_overrides` meanwhile is not overwritten by this run's.
-            let guard = store.lock(&session.id)?;
+            let guard = store.lock(&session.id).map_err(|error| {
+                if contended(&error) {
+                    ApiError::transient(format!("{error:#}"))
+                } else {
+                    error.into()
+                }
+            })?;
             // Subagents a stopped host left running are interrupted, and the
             // reports the chat never received are queued for it again.
             worker_shared.subagents.recover(&mut store, &session.id)?;
             if !request.reports.is_empty()
                 && builder_app::agent::pending(&store.messages(&session.id)?)
             {
-                return Err(ApiError::conflict(
+                return Err(ApiError::transient(
                     "This chat is paused on a turn; its subagent reports wait for it",
                 ));
             }
@@ -1496,6 +1510,52 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("trust gate"), "{error:#}");
         assert!(shared.policies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_report_delivery_is_told_which_refusals_may_clear_up() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let mut embedding = config.profiles["local"].clone();
+        embedding.roles = vec![builder_config::ModelRole::Embed];
+        config.profiles.insert("embedding".into(), embedding);
+        config.save(home.path()).unwrap();
+        let control = crate::remote::RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            ..options_with_approval(ApprovalMode::Ask)
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let mut store = Store::open(home.path()).unwrap();
+        let chat = store
+            .create("hi", "local", workspace.path(), "system")
+            .unwrap();
+        let deliver = |id: &str| {
+            trigger_background_followup(shared.clone(), id.to_owned(), "Reports".into(), Vec::new())
+        };
+        let refusal = |response: Response| {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            response
+                .extensions()
+                .get::<super::super::error::Transient>()
+                .is_some()
+        };
+
+        // Another process holds the chat, or it is archived: for now.
+        let held = store.lock(&chat).unwrap();
+        assert!(refusal(deliver(&chat).await), "a held chat");
+        drop(held);
+        store.archive_chat(&chat, true).unwrap();
+        assert!(refusal(deliver(&chat).await), "an archived chat");
+
+        // A chat whose profile cannot chat is refused for good.
+        let unrunnable = store
+            .create("hi", "embedding", workspace.path(), "system")
+            .unwrap();
+        assert!(!refusal(deliver(&unrunnable).await), "an unrunnable chat");
     }
 
     #[tokio::test]

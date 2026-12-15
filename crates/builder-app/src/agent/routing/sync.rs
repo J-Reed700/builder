@@ -117,6 +117,7 @@ impl MacroPhaseRouter {
             entered: true,
             ..self.standing
         };
+        self.review_profile = None;
     }
 
     /// Synchronize router state after the user changed the effective model
@@ -145,5 +146,6 @@ impl MacroPhaseRouter {
             entered: false,
             ..self.standing
         };
+        self.review_profile = None;
     }
 }

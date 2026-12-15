@@ -751,6 +751,7 @@ fn a_notice_is_joined_to_a_refusal_never_replacing_it() {
         failed: None,
         generation: 0,
         ends_workflow: false,
+        review_profile: None,
     };
     let joined = proposal.with_notice(Some("second".into()));
     assert_eq!(joined.notice(), Some("first\nsecond"));
@@ -954,6 +955,92 @@ fn a_resumed_review_takes_the_reviewer_again_and_stays() {
     assert_eq!(resumed.phase(), MacroPhase::Review);
 }
 
+/// The local profile and `claude`, with a third, `gpt`, that no role names;
+/// `reviewer` is the local profile's reviewer role.
+fn with_unrouted_gpt(reviewer: Option<RoleTarget>) -> (Profile, BTreeMap<String, Profile>) {
+    let (mut local, mut profiles) = local_and_cloud_profiles();
+    local.routing.reviewer = reviewer;
+    profiles.insert("local".into(), local.clone());
+    profiles.insert(
+        "gpt".into(),
+        Profile {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5".into(),
+            ..Profile::default()
+        },
+    );
+    (local, profiles)
+}
+
+#[test]
+fn a_review_on_a_named_profile_resumes_there() {
+    let claude = Some(RoleTarget {
+        profile: Some("claude".into()),
+        model: None,
+    });
+    // With a reviewer configured and without one.
+    for reviewer in [claude, None] {
+        let (local, profiles) = with_unrouted_gpt(reviewer.clone());
+        let mut first = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+        let proposal = first.propose_escalation(Some("gpt")).unwrap();
+        first.commit(proposal).unwrap();
+        let record = first.record();
+        assert_eq!(record.review_profile.as_deref(), Some("gpt"));
+
+        // The move made `gpt` the session's profile: the review goes on
+        // there, not on the configured reviewer, and not as implementation.
+        let gpt = profiles["gpt"].clone();
+        let mut resumed = MacroPhaseRouter::new("gpt".into(), gpt, profiles.clone());
+        resumed.restore(&record);
+        assert_eq!(resumed.phase(), MacroPhase::Review, "{reviewer:?}");
+        assert!(resumed.reviewing());
+        assert!(observe(&mut resumed, implementing()).is_none());
+        assert_eq!(resumed.active_profile_name(), "gpt");
+        assert_eq!(resumed.record(), record);
+
+        // A session that starts on its home profile is taken back to `gpt`.
+        let mut home = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+        home.restore(&record);
+        let transition = observe(&mut home, implementing()).expect("back to the named profile");
+        assert_eq!(transition.reason, TransitionReason::Resumed);
+        assert_eq!(transition.to_profile, "gpt");
+
+        // Leaving the review forgets the profile.
+        let proposal = resumed.propose_plan_mode(false).unwrap();
+        resumed.commit(proposal).unwrap();
+        assert!(!resumed.reviewing());
+        assert_eq!(resumed.record().review_profile, None);
+
+        // A named profile config no longer has resumes as the record would
+        // without one.
+        let mut gone = profiles.clone();
+        gone.remove("gpt");
+        let mut orphaned = MacroPhaseRouter::new("local".into(), local, gone);
+        orphaned.restore(&record);
+        let expected = if reviewer.is_some() {
+            MacroPhase::Review
+        } else {
+            MacroPhase::Implement
+        };
+        assert_eq!(orphaned.phase(), expected);
+        assert_eq!(orphaned.record().review_profile, None);
+    }
+
+    // `/escalate` without a profile reviews on the configured reviewer again.
+    let (local, profiles) = with_unrouted_gpt(Some(RoleTarget {
+        profile: Some("claude".into()),
+        model: None,
+    }));
+    let mut router = MacroPhaseRouter::new("local".into(), local, profiles);
+    let proposal = router.propose_escalation(Some("gpt")).unwrap();
+    router.commit(proposal).unwrap();
+    let proposal = router.propose_escalation(None).unwrap();
+    assert_eq!(proposal.transition().unwrap().to_profile, "claude");
+    router.commit(proposal).unwrap();
+    assert_eq!(router.review_profile(), None);
+    assert_eq!(router.record().review_profile, None);
+}
+
 #[test]
 fn a_review_resumed_on_the_reviewers_profile_routes_with_the_roles_it_came_from() {
     let mut first = router();
@@ -1005,6 +1092,7 @@ fn a_record_from_a_profile_with_more_roles_resumes_as_implementation() {
         plan_mode: false,
         escalated: true,
         reviewing: true,
+        review_profile: None,
         stall_handoff: 4,
         workflow: Some(WorkflowRecord {
             stage: WorkflowStage::Reviewing { cycle: 1 },
@@ -1112,6 +1200,7 @@ fn a_workflow_stage_whose_switch_did_not_happen_is_routed_to_again() {
         plan_mode: false,
         escalated,
         reviewing: false,
+        review_profile: None,
         stall_handoff: 0,
         workflow: workflow(stage),
     };
