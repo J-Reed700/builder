@@ -161,11 +161,50 @@ fn print_table(state: &session::Session) {
         origin("routing.escalate_on_stall")
     );
     println!(
-        "    {:<12} {}{}\n",
+        "    {:<12} {}{}",
         "cycles",
         table.max_review_cycles,
         origin("routing.max_review_cycles")
     );
+    if let Some(note) = plan_mode_note(state, &table) {
+        println!("\n  {note}");
+    }
+    println!();
+}
+
+/// While plan mode is active, remind the user right below the routing table
+/// what model is currently running and whether `/plan on` (or the next turn)
+/// will switch to a newly configured `routing.planner`.
+fn plan_mode_note(
+    state: &session::Session,
+    table: &builder_app::agent::RoleTable,
+) -> Option<String> {
+    if !state.router.plan_mode() {
+        return None;
+    }
+    let active_profile = state.router.active_profile_name();
+    let active_model = state.router.active_model();
+    let planner = table
+        .rows
+        .iter()
+        .find(|row| row.role == "planner" && row.refusal.is_none())
+        .and_then(|row| row.resolved.as_ref());
+    match planner {
+        Some(resolved) if resolved.profile != active_profile || resolved.model != active_model => {
+            Some(format!(
+                "Plan mode is ON (active: {} · {}) — next turn or `/plan on` will switch to planner ({} · {}).",
+                ui::safe(active_profile),
+                ui::safe(active_model),
+                ui::safe(&resolved.profile),
+                ui::safe(&resolved.model),
+            ))
+        }
+        _ => Some(format!(
+            "Plan mode is ON (active: {} · {}; use `/plan off` or `/plan execute` to leave plan mode).",
+            ui::safe(active_profile),
+            ui::safe(active_model),
+        )),
+    }
 }
 
 /// The table line of one role, with `marker` after its target (or after
@@ -579,5 +618,30 @@ mod tests {
         }
         // A role outside the handler's grammar is refused.
         assert!(run(&mut f, "nonsense cloud/").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn plan_mode_note_reports_pending_planner_switch_while_in_plan_mode() {
+        let mut f = fixture();
+        let table = f.state.router.role_table();
+        assert!(plan_mode_note(&f.state, &table).is_none());
+
+        // Enter plan mode before routing.planner is set (stays on local-model).
+        let proposal = f.state.router.propose_plan_mode(true).unwrap();
+        f.state.router.commit(proposal).unwrap();
+        let table = f.state.router.role_table();
+        let note = plan_mode_note(&f.state, &table).expect("note when plan mode is ON");
+        assert!(note.contains("Plan mode is ON"), "{note}");
+        assert!(note.contains("local-model"), "{note}");
+        assert!(note.contains("/plan off"), "{note}");
+
+        // Configure routing.planner while still in plan mode on local-model.
+        run(&mut f, "planner planner-model").await.unwrap();
+        let table = f.state.router.role_table();
+        let note = plan_mode_note(&f.state, &table).expect("pending switch note");
+        assert!(note.contains("Plan mode is ON"), "{note}");
+        assert!(note.contains("local-model"), "{note}");
+        assert!(note.contains("planner-model"), "{note}");
+        assert!(note.contains("/plan on"), "{note}");
     }
 }

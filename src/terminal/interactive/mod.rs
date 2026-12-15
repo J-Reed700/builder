@@ -807,7 +807,7 @@ fn composer_status(
         "Saved"
     };
     let mode_prefix = if state.router.plan_mode() {
-        "PLAN · "
+        "PLAN ON · "
     } else {
         ""
     };
