@@ -1568,6 +1568,7 @@ fn session_state_round_trips_and_belongs_to_a_session() {
         plan_mode: false,
         escalated: true,
         reviewing: true,
+        review_profile: Some("claude".into()),
         stall_handoff: 7,
         workflow: Some(WorkflowRecord {
             stage: WorkflowStage::Reviewing { cycle: 2 },

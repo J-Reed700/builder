@@ -230,6 +230,9 @@ pub struct RouteProposal {
     /// The user took the session somewhere an automated workflow does not
     /// go on from (`/plan`, `/escalate`): committing ends it.
     ends_workflow: bool,
+    /// The router's [`review_profile`](MacroPhaseRouter::review_profile) once
+    /// this is committed.
+    review_profile: Option<String>,
     /// The router's generation when this was computed.
     generation: u64,
 }
@@ -248,6 +251,13 @@ impl RouteProposal {
     /// End the automated workflow when this is committed.
     fn ending_workflow(mut self) -> Self {
         self.ends_workflow = true;
+        self
+    }
+
+    /// Review on `profile`, the one `/escalate <profile>` named, or on the
+    /// configured reviewer when `None`.
+    fn reviewing_on(mut self, profile: Option<&str>) -> Self {
+        self.review_profile = profile.map(str::to_owned);
         self
     }
 
@@ -300,6 +310,10 @@ pub struct MacroPhaseRouter {
     /// Restored from a record and not yet routed: the first round takes up
     /// the saved phase ([`TransitionReason::Resumed`]).
     resumed: bool,
+    /// The profile `/escalate <profile>` named: the review it asked for runs
+    /// there, a resumed one included, rather than on the configured reviewer.
+    /// Read only while that review lasts ([`Standing::reviewing`]).
+    review_profile: Option<String>,
 }
 
 impl MacroPhaseRouter {
@@ -335,6 +349,7 @@ impl MacroPhaseRouter {
             admission: None,
             workflow: None,
             resumed: false,
+            review_profile: None,
         }
     }
 
@@ -353,6 +368,7 @@ impl MacroPhaseRouter {
             plan_mode,
             escalated,
             reviewing,
+            review_profile: self.review_profile().map(str::to_owned),
             stall_handoff: self.stall_handoff,
             workflow: self
                 .workflow
@@ -374,7 +390,8 @@ impl MacroPhaseRouter {
     /// and the profile the session is on stays the active one. A home config
     /// no longer has leaves the router on the session's profile.
     ///
-    /// A phase whose role the profile no longer names resumes as
+    /// A review `/escalate <profile>` asked for goes back to that profile. A
+    /// phase whose role the profile no longer names resumes as
     /// implementation, and a workflow without a reviewer to review with goes
     /// on implementing: the record is from when the profile said otherwise.
     pub fn restore(&mut self, saved: &RoutingRecord) {
@@ -387,14 +404,22 @@ impl MacroPhaseRouter {
         }
         let routing = &self.home_profile.routing;
         let has_reviewer = routing.reviewer.is_some();
+        let review_profile = saved.review_profile.clone().filter(|name| {
+            saved.phase == MacroPhase::Review
+                && saved.reviewing
+                && self.available_profiles.contains_key(name)
+        });
         let phase = match saved.phase {
             MacroPhase::Plan if !saved.plan_mode && routing.planner.is_none() => {
                 MacroPhase::Implement
             }
-            MacroPhase::Review if !has_reviewer => MacroPhase::Implement,
+            MacroPhase::Review if !has_reviewer && review_profile.is_none() => {
+                MacroPhase::Implement
+            }
             phase => phase,
         };
         let reviewing = phase == MacroPhase::Review;
+        self.review_profile = review_profile;
         self.generation += 1;
         self.standing = Standing {
             phase,
@@ -525,6 +550,14 @@ impl MacroPhaseRouter {
         self.standing.reviewing
     }
 
+    /// The profile the review `/escalate <profile>` asked for runs on, while
+    /// it lasts; `None` for one on the configured reviewer, or no review.
+    pub fn review_profile(&self) -> Option<&str> {
+        self.review_profile
+            .as_deref()
+            .filter(|_| self.standing.reviewing)
+    }
+
     pub fn active_profile_name(&self) -> &str {
         &self.active_profile_name
     }
@@ -582,6 +615,7 @@ impl MacroPhaseRouter {
         );
         self.generation += 1;
         self.standing = proposal.next;
+        self.review_profile = proposal.review_profile;
         self.unavailable.extend(proposal.failed);
         self.resumed = false;
         if proposal.ends_workflow {

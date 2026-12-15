@@ -112,7 +112,8 @@ impl MacroPhaseRouter {
         };
         Ok(self
             .proposal(next, Some(target), TransitionReason::ManualEscalation)
-            .ending_workflow())
+            .ending_workflow()
+            .reviewing_on(explicit_profile))
     }
 
     /// Where to continue when the target in use kept failing on a transient
@@ -156,6 +157,7 @@ impl MacroPhaseRouter {
                 notice: Some(notice),
                 failed: Some(failed),
                 ends_workflow: false,
+                review_profile: self.review_profile.clone(),
                 generation: self.generation,
             }));
         }
@@ -348,6 +350,8 @@ impl MacroPhaseRouter {
             notice: refused,
             failed: None,
             ends_workflow: false,
+            // A review the user asked for keeps its profile while it lasts.
+            review_profile: self.review_profile.clone().filter(|_| next.reviewing),
             generation: self.generation,
         }
     }
@@ -401,10 +405,18 @@ impl MacroPhaseRouter {
                     }))
                 }
             },
-            MacroPhase::Review => match &self.home_profile.routing.reviewer {
-                Some(target) => Ok(Some(self.resolve_target(target)?)),
-                None => Ok(None),
-            },
+            // A review the user asked for on a named profile goes on there
+            // (a resumed one takes it up again).
+            MacroPhase::Review => {
+                match (self.review_profile(), &self.home_profile.routing.reviewer) {
+                    (Some(profile), _) => Ok(Some(self.resolve_target(&RoleTarget {
+                        profile: Some(profile.to_owned()),
+                        model: None,
+                    })?)),
+                    (None, Some(target)) => Ok(Some(self.resolve_target(target)?)),
+                    (None, None) => Ok(None),
+                }
+            }
         }
     }
 
