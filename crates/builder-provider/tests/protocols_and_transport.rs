@@ -822,7 +822,13 @@ async fn a_server_that_cannot_see_is_told_apart_from_one_that_dislikes_a_picture
             "{api:?} {status} {body}: {error}"
         );
         if refused || status == 400 || status == 413 {
-            assert_eq!(server.requests().len(), 1, "{status} {body} was retried");
+            // Capability probes are GETs; the completion is the one POST.
+            let completions = server
+                .requests()
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count();
+            assert_eq!(completions, 1, "{status} {body} was retried");
         }
     }
 }

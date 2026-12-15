@@ -570,7 +570,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
             "candidate_apply"=>"candidate_apply(candidate_id): approved apply of passing candidate only if baseline matches; verify afterward",
             "recheck"=>"recheck(verification_id): rerun one verify check this session recorded, unchanged, on the current workspace after edits stale it; one call per stale check",
             "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; once review_rounds needs_work verdicts are spent it returns the standing objection: finish unverified",
-            "finish"=>"finish(outcome,explanation): only these two fields plus operation; no verification_ids. For an active plan, verified requires current research verify records and any configured review; shell call IDs are not research verification records",
+            "finish"=>"finish(outcome,explanation): only these two fields plus operation; no verification_ids; explanation at most 1600 bytes. For an active plan, verified requires current research verify records and any configured review; shell call IDs are not research verification records",
             "learn"=>"learn(key,phase,procedure,applicability,verification_ids, optional supersedes): provisional procedure from fresh passing checks",
             "recall"=>"recall(query,phase): current procedures or stale leads; phases locate/diagnose/implement/verify",
             "retire"=>"retire(key,reason): approved withdrawal of procedure; retain original records",

@@ -279,12 +279,12 @@ pub const COMMANDS: &[Command] = &[
     row(
         "/escalate",
         Configuration,
-        "Escalate to the reviewer profile, or one by name",
+        "Ask the reviewer profile, or one by name, for a review; the implementer makes the changes it asks for",
         "/escalate [profile]",
         true,
         &[opt(
             "profile",
-            "Switch to that named profile; with no argument, escalate to routing.reviewer",
+            "Review on that named profile; with no argument, on routing.reviewer",
         )],
     ),
     row(

@@ -140,6 +140,13 @@ pub(super) fn encode(
             effort::Chat::TemplateOff => switch_thinking_off(&mut body),
         }
     }
+    if runtime.stream && options.llama_cpp {
+        // Prompt processing can take minutes on a local model with nothing
+        // else on the stream; its progress shows the request is being worked
+        // on, and keeps a deadline on silence from cutting it off. An
+        // `extra_body` entry for it replaces this.
+        body["return_progress"] = json!(true);
+    }
     for (key, value) in &runtime.extra_body {
         body[key] = value.clone();
     }
@@ -1139,6 +1146,27 @@ mod tests {
             suppress_thinking: false,
             llama_cpp,
         }
+    }
+
+    #[test]
+    fn a_llama_cpp_stream_asks_for_prompt_progress() {
+        let body = |stream: bool, llama_cpp: bool, extra: Option<Value>| {
+            effort_body("qwen", None, llama_cpp, |runtime| {
+                runtime.stream = stream;
+                if let Some(extra) = extra {
+                    runtime.extra_body.insert("return_progress".into(), extra);
+                }
+            })
+        };
+        assert_eq!(body(true, true, None)["return_progress"], json!(true));
+        // Only a stream carries it, and only llama.cpp knows the field.
+        assert!(body(false, true, None).get("return_progress").is_none());
+        assert!(body(true, false, None).get("return_progress").is_none());
+        // The user's own setting wins.
+        assert_eq!(
+            body(true, true, Some(json!(false)))["return_progress"],
+            json!(false)
+        );
     }
 
     fn effort_body(

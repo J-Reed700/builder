@@ -9,6 +9,7 @@ mod execution;
 pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
+pub(crate) use guard::implementation_started;
 mod images;
 pub mod instructions;
 pub mod mcp_bridge;
@@ -139,18 +140,31 @@ pub const PLAN_MODE_REFUSAL: &str = concat!(
 /// What a file change the planner requested is told when it starts
 /// implementation, which runs on another model: nothing was written, and the
 /// implementer, which answers next, makes the change. The words it starts
-/// with mark the request durably, so routing reads it from the journal.
+/// with ([`HANDOFF_MARK`]) mark the request durably, so routing reads it from
+/// the journal.
 pub const IMPLEMENTATION_HANDOFF_REFUSAL: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written. Implementer: make this change now, from the plan above.";
+/// The same for a file change the reviewer asked for in a review the user
+/// requested with `/escalate`: the change is rework, the implementer's.
+pub const REVIEW_HANDOFF_REFUSAL: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written. Implementer: make this change now, from the review above.";
+/// What every refusal that hands a file change to the implementer starts
+/// with, a journal written before reviews handed changes over included.
+const HANDOFF_MARK: &str = "NOT RUN: a file change starts the implementation phase, which runs on the implementer model. Nothing was written.";
 /// What a write or a command requested after such a file change, in the same
 /// batch, is told: it may have counted on the change, which did not happen.
 pub const IMPLEMENTATION_HANDOFF_FOLLOWUP: &str = "NOT RUN: an earlier call in this batch hands the work to the implementer model, and this one came after it. Implementer: run it after making that change, if it is still needed.";
 
+/// Whether a tool result is the refusal of a file change that was handed to
+/// the implementer ([`IMPLEMENTATION_HANDOFF_REFUSAL`],
+/// [`REVIEW_HANDOFF_REFUSAL`]).
+pub(crate) fn hands_change_off(result: &str) -> bool {
+    result.starts_with(HANDOFF_MARK)
+}
+
 /// Whether a tool result is a refusal that hands the work to the implementer
-/// ([`IMPLEMENTATION_HANDOFF_REFUSAL`], [`IMPLEMENTATION_HANDOFF_FOLLOWUP`]):
+/// (a file change's, or [`IMPLEMENTATION_HANDOFF_FOLLOWUP`]):
 /// a move between models, not a failure of the call.
 pub(crate) fn handed_off(result: &str) -> bool {
-    result.starts_with(IMPLEMENTATION_HANDOFF_REFUSAL)
-        || result.starts_with(IMPLEMENTATION_HANDOFF_FOLLOWUP)
+    hands_change_off(result) || result.starts_with(IMPLEMENTATION_HANDOFF_FOLLOWUP)
 }
 /// Trailing runtime instruction injected while interactive `/plan` mode is active.
 /// Keeps system prompt and tool JSON schemas 100% static for KV prefix caching.

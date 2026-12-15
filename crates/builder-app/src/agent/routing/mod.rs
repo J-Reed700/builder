@@ -174,6 +174,9 @@ impl RouteTransition {
 pub struct RoundSignal {
     pub tool_phase: Phase,
     pub has_todo_list: bool,
+    /// The newest model response of this turn changed a file, or asked for a
+    /// change that was handed to the implementer.
+    pub changed_files: bool,
     /// Number of consecutive progress-stall recovery rounds in this run.
     pub stall_recoveries: usize,
     /// Number of consecutive tool-failure recovery rounds in this run.
@@ -185,6 +188,7 @@ impl Default for RoundSignal {
         Self {
             tool_phase: Phase::Locate,
             has_todo_list: false,
+            changed_files: false,
             stall_recoveries: 0,
             failure_recoveries: 0,
         }
@@ -201,7 +205,8 @@ struct Standing {
     escalated: bool,
     /// The user asked for a review with `/escalate`: the session is on the
     /// reviewer to review the work, not because a stall handed a stuck
-    /// implementation over. Ends when the user leaves the phase.
+    /// implementation over. Ends when the user leaves the phase, or with the
+    /// first file change it asks for, which the implementer makes.
     reviewing: bool,
     /// The current phase's target has been resolved and applied, or the user
     /// chose one explicitly. Until then the next round resolves it.
@@ -438,6 +443,24 @@ impl MacroPhaseRouter {
             })
         });
         self.resumed = true;
+    }
+
+    /// Resume implementing a session saved before its routing was kept,
+    /// whose journal shows its implementation started
+    /// ([`crate::agent::implementation_started`]): a session never goes back
+    /// to planning by itself, so that is where it was left. The first round
+    /// takes up implementation ([`TransitionReason::Resumed`]).
+    pub fn restore_implementing(&mut self) {
+        self.restore(&RoutingRecord {
+            home: None,
+            phase: MacroPhase::Implement,
+            plan_mode: false,
+            escalated: false,
+            reviewing: false,
+            review_profile: None,
+            stall_handoff: 0,
+            workflow: None,
+        });
     }
 
     /// The automated workflow in progress, if any.
