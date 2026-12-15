@@ -217,6 +217,27 @@ fn malformed_calls_are_rejected_rather_than_guessed() {
 }
 
 #[test]
+fn a_research_operation_beside_its_request_is_taken_as_the_requests() {
+    let verify = json!({"criterion":"tests pass","command":"cargo test","dependencies":[]});
+    let beside = action("research", json!({"operation":"verify","request":verify}));
+    assert!(matches!(
+        beside,
+        Action::Research {
+            request: builder_core::domain::research::Request::Verify { .. }
+        }
+    ));
+    // One named in both places is a stray argument, refused as any is.
+    let both = json!({"operation":"verify","request":{"operation":"verify","criterion":"tests pass","command":"cargo test","dependencies":[]}});
+    assert!(Action::from_call(&call("research", &both.to_string())).is_err());
+    // None named is refused with where it goes.
+    let missing = json!({"request":verify}).to_string();
+    let error = Action::from_call(&call("research", &missing))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("\"operation\" inside request"), "{error}");
+}
+
+#[test]
 fn a_decoded_action_serializes_back_to_the_tool_call_shape() {
     let value =
         serde_json::to_value(action("read_file", json!({"path":"a.rs","start_line":2}))).unwrap();

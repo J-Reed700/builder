@@ -89,12 +89,12 @@
     },
     {
       "name": "/escalate",
-      "summary": "Escalate to the reviewer profile, or one by name",
+      "summary": "Ask the reviewer profile, or one by name, for a review; the implementer makes the changes it asks for",
       "usage": "/escalate [profile]",
       "options": [
         {
           "term": "profile",
-          "description": "Switch to that named profile; with no argument, escalate to routing.reviewer"
+          "description": "Review on that named profile; with no argument, on routing.reviewer"
         }
       ]
     },

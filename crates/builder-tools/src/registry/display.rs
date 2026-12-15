@@ -77,7 +77,12 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
         }
         "research" => {
             let request = &args["request"];
-            let operation = request["operation"].as_str().unwrap_or("?");
+            // One given beside the request is taken as its own (see
+            // `Action::from_call`).
+            let operation = request["operation"]
+                .as_str()
+                .or_else(|| args["operation"].as_str())
+                .unwrap_or("?");
             match request["criterion"]
                 .as_str()
                 .or_else(|| request["query"].as_str())

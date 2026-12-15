@@ -1,14 +1,14 @@
 //! Model-round orchestration. Persist only complete, validated responses.
 use super::execution::ToolRunPolicy;
 use super::guard::{
-    failed_tool_streak, invalid_tool_call_id, no_progress_streak, step_focus,
+    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files, step_focus,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
 };
 use super::progress::{
     Focus, FocusStage, Nudge, ReadLog, edit_focus, planning_reminder, progress_guidance,
     progress_nudge, todo_continuation, todo_packet,
 };
-use super::routing::{MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
+use super::routing::{MacroPhase, MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::usage;
 use super::workflow::{AutomatedPlanWorkflow, WorkflowDecision};
 use super::{
@@ -84,12 +84,19 @@ impl<P> Access<'_, P> {
         }
     }
 
-    /// Whether a file change requested now goes to the implementer instead
-    /// ([`MacroPhaseRouter::implementation_moves`]).
-    fn implementation_moves(&self) -> bool {
+    /// The refusal a file change requested now meets when it goes to the
+    /// implementer instead ([`MacroPhaseRouter::implementation_moves`]):
+    /// from planning, or from a review the user asked for.
+    fn implementation_handoff(&self) -> Option<&'static str> {
         match self {
-            Self::Fixed(_) => false,
-            Self::Routed { router, .. } => router.implementation_moves(),
+            Self::Fixed(_) => None,
+            Self::Routed { router, .. } => router.implementation_moves().then(|| {
+                if router.phase() == MacroPhase::Review {
+                    super::REVIEW_HANDOFF_REFUSAL
+                } else {
+                    super::IMPLEMENTATION_HANDOFF_REFUSAL
+                }
+            }),
         }
     }
 
@@ -229,6 +236,7 @@ impl<'a> RoundFacts<'a> {
         RoundSignal {
             tool_phase: self.phase.clone(),
             has_todo_list: self.todos.is_some(),
+            changed_files: round_changed_files(self.history, self.outcomes),
             stall_recoveries: state.counters.stall_recoveries,
             failure_recoveries: state.counters.failure_recoveries,
         }
@@ -465,7 +473,7 @@ async fn run_loop<P: Provider>(
                 approve,
                 ToolRunPolicy {
                     plan_mode: mode.plan,
-                    implementation_handoff: access.implementation_moves(),
+                    implementation_handoff: access.implementation_handoff(),
                     no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
                     workflow: access.workflow(),
@@ -892,7 +900,7 @@ async fn run_loop<P: Provider>(
                 approve,
                 ToolRunPolicy {
                     plan_mode: mode.plan,
-                    implementation_handoff: access.implementation_moves(),
+                    implementation_handoff: access.implementation_handoff(),
                     no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
                     workflow: access.workflow(),
