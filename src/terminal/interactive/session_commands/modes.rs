@@ -248,13 +248,6 @@ pub(in crate::interactive) async fn handle_escalate_command(
     state.refresh_config_from_disk();
     let explicit_profile = args.first().map(String::as_str);
     let proposal = state.router.propose_escalation(explicit_profile)?;
-    if let Some(transition) = proposal.transition() {
-        println!(
-            "\n  Escalating to reviewer ({} · {})…\n",
-            ui::safe(&transition.to_profile),
-            ui::safe(&transition.to_model),
-        );
-    }
     let Some(transition) = carry_out(agent, store, state, proposal).await? else {
         println!(
             "\n  Already on the reviewer: {} · {}\n",
@@ -288,7 +281,7 @@ pub(super) fn plan_transition_notice(
     );
     match (was_enabled, next_enabled, toggled) {
         (true, false, true) => format!(
-            "Plan mode is currently ON — `/plan` toggles it OFF to enter implementation mode (switching to implementer: {target}; use `/plan on` to stay in plan mode)."
+            "Plan mode is currently ON — `/plan` toggles it OFF to enter implementation mode (switching to implementer: {target}; Ctrl+C keeps plan mode ON)."
         ),
         (true, false, false) => {
             format!("Plan mode: ON → OFF — switching to implementer ({target}).")
@@ -304,24 +297,25 @@ pub(super) fn plan_transition_notice(
 
 /// Error reported when the user cancels a `llama-gate` model swap with Ctrl+C:
 /// for `/plan` transitions, explicitly reiterates that plan mode did not
-/// change so the user is not left guessing its state.
+/// change and tailors the retry hint to the cancelled direction.
 pub(super) fn cancelled_gate_message(
     transition: &RouteTransition,
     plan_mode_before: bool,
 ) -> String {
     let from = ui::safe(&transition.from_model);
-    match transition.reason {
-        TransitionReason::PlanModeEntered | TransitionReason::PlanModeExited => {
-            if plan_mode_before {
-                format!(
-                    "Cancelled; plan mode is still ON (staying on {from}; use `/plan on` to switch to planner or `/plan off` to exit). llama-gate will load that model again before the next request"
-                )
-            } else {
-                format!(
-                    "Cancelled; plan mode is still OFF (staying on {from}). llama-gate will load that model again before the next request"
-                )
-            }
-        }
+    match (transition.reason, plan_mode_before) {
+        (TransitionReason::PlanModeExited, true) => format!(
+            "Cancelled; plan mode is still ON (staying on {from}; run `/plan off` to leave plan mode). llama-gate will load that model again before the next request"
+        ),
+        (TransitionReason::PlanModeEntered, true) => format!(
+            "Cancelled; plan mode is still ON (staying on {from}; run `/plan on` to retry switching to planner). llama-gate will load that model again before the next request"
+        ),
+        (TransitionReason::PlanModeEntered, false) => format!(
+            "Cancelled; plan mode is still OFF (staying on {from}; run `/plan on` to retry). llama-gate will load that model again before the next request"
+        ),
+        (TransitionReason::PlanModeExited, false) => format!(
+            "Cancelled; plan mode is still OFF (staying on {from}). llama-gate will load that model again before the next request"
+        ),
         _ => format!(
             "Cancelled; staying on {from}. llama-gate will load that model again before the next request"
         ),

@@ -1989,7 +1989,10 @@ fn plan_transition_notice_explains_current_state_and_toggle_direction() {
     );
     assert!(toggle_off.contains("toggles it OFF"), "{toggle_off}");
     assert!(toggle_off.contains("impl-model"), "{toggle_off}");
-    assert!(toggle_off.contains("/plan on"), "{toggle_off}");
+    assert!(
+        toggle_off.contains("Ctrl+C keeps plan mode ON"),
+        "{toggle_off}"
+    );
 
     let explicit_off = super::modes::plan_transition_notice(true, false, false, &to_implementer);
     assert!(
@@ -2041,15 +2044,24 @@ fn cancelled_gate_message_preserves_plan_mode_state() {
     let msg = super::modes::cancelled_gate_message(&exiting, true);
     assert!(msg.contains("plan mode is still ON"), "{msg}");
     assert!(msg.contains("base-model"), "{msg}");
-    assert!(msg.contains("/plan on"), "{msg}");
+    assert!(msg.contains("/plan off"), "{msg}");
+    assert!(!msg.contains("/plan on"), "{msg}");
 
     let entering = RouteTransition {
         reason: TransitionReason::PlanModeEntered,
         ..exiting.clone()
     };
+    let msg_stay_on = super::modes::cancelled_gate_message(&entering, true);
+    assert!(
+        msg_stay_on.contains("plan mode is still ON"),
+        "{msg_stay_on}"
+    );
+    assert!(msg_stay_on.contains("/plan on"), "{msg_stay_on}");
+
     let msg_off = super::modes::cancelled_gate_message(&entering, false);
     assert!(msg_off.contains("plan mode is still OFF"), "{msg_off}");
     assert!(msg_off.contains("base-model"), "{msg_off}");
+    assert!(msg_off.contains("/plan on"), "{msg_off}");
 
     let escalate = RouteTransition {
         reason: TransitionReason::ManualEscalation,
