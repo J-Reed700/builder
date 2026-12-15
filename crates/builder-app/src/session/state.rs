@@ -7,8 +7,9 @@
 
 use crate::agent::{ApprovalMode, MacroPhaseRouter, RoutingRecord};
 use anyhow::Result;
+use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::routing::RoutingRepository;
-use builder_core::domain::session::{SessionApproval, SessionStateRepository};
+use builder_core::domain::session::{JournalRepository, SessionApproval, SessionStateRepository};
 use builder_tools::Workspace;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -93,15 +94,30 @@ impl SavedState {
     /// Read the session's routing and the file contents its model has seen
     /// back into `router` and `workspace`. Call before the session's first
     /// round, on a router that has not routed yet.
+    ///
+    /// A session saved before its routing was kept has none: one whose
+    /// journal shows its implementation started resumes implementing
+    /// ([`MacroPhaseRouter::restore_implementing`]) rather than planning
+    /// again on the planner.
     pub fn restore(
-        store: &(impl RoutingRepository + SessionStateRepository),
+        store: &(
+             impl RoutingRepository + SessionStateRepository + JournalRepository + ExecutionRepository
+         ),
         session: &str,
         router: &mut MacroPhaseRouter,
         workspace: &Workspace,
     ) -> Result<Self> {
         let routing = store.routing(session)?;
-        if let Some(saved) = &routing {
-            router.restore(saved);
+        match &routing {
+            Some(saved) => router.restore(saved),
+            None if crate::agent::implementation_started(
+                &store.history_messages(session)?,
+                &store.tool_outcomes(session)?,
+            ) =>
+            {
+                router.restore_implementing();
+            }
+            None => {}
         }
         let observed = store.observed(session)?;
         workspace.restore_observed(observed.clone());
@@ -153,9 +169,126 @@ impl SavedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::MacroPhase;
+    use builder_config::{Profile, RoleRouting, RoleTarget};
+    use builder_core::domain::execution::ToolOutcome;
+    use builder_core::domain::protocol::{Function, Message, Role, ToolCall};
+    use builder_core::domain::session::SessionRepository;
+    use builder_store::Store;
 
     fn saved(mode: ApprovalMode, locked: bool) -> Option<SessionApproval> {
         Some(SessionApproval { mode, locked })
+    }
+
+    /// A router on a profile that plans on one model and implements on
+    /// another.
+    fn planning_router() -> MacroPhaseRouter {
+        let model = |name: &str| {
+            Some(RoleTarget {
+                profile: None,
+                model: Some(name.into()),
+            })
+        };
+        let profile = Profile {
+            model: "planner".into(),
+            routing: RoleRouting {
+                planner: model("planner"),
+                implementer: model("implementer"),
+                ..RoleRouting::default()
+            },
+            ..Profile::default()
+        };
+        let profiles = [("local".to_owned(), profile.clone())].into();
+        MacroPhaseRouter::new("local".into(), profile, profiles)
+    }
+
+    /// Record a call of `tool` that ended with `outcome`, as a run does.
+    fn ran(store: &mut Store, session: &str, tool: &str, arguments: &str, outcome: ToolOutcome) {
+        let id = format!("call-{tool}");
+        let mut call = Message::text(Role::Assistant, "");
+        call.tool_calls.push(ToolCall {
+            id: id.clone(),
+            kind: "function".into(),
+            function: Function {
+                name: tool.into(),
+                arguments: arguments.into(),
+            },
+        });
+        store.append(session, &call).unwrap();
+        assert!(store.claim_tool(session, &id).unwrap());
+        store
+            .complete_tool_with_outcome(session, &id, "done", outcome)
+            .unwrap();
+        store
+            .append(session, &Message::text(Role::User, "next"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_session_saved_before_its_routing_was_kept_resumes_as_its_journal_shows() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(root.path()).unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let resumed = |store: &Store, session: &str| {
+            let mut router = planning_router();
+            SavedState::restore(store, session, &mut router, &workspace).unwrap();
+            router.phase()
+        };
+
+        // Only reads: it was still planning.
+        let reading = store
+            .create("look around", "local", root.path(), "system")
+            .unwrap();
+        ran(
+            &mut store,
+            &reading,
+            "read_file",
+            r#"{"path":"a.rs"}"#,
+            ToolOutcome::Succeeded,
+        );
+        assert_eq!(resumed(&store, &reading), MacroPhase::Plan);
+
+        // A file changed, then the user spoke again: it was implementing.
+        let editing = store
+            .create("change it", "local", root.path(), "system")
+            .unwrap();
+        ran(
+            &mut store,
+            &editing,
+            "edit_file",
+            r#"{"path":"a.rs","old":"a","new":"b"}"#,
+            ToolOutcome::Changed,
+        );
+        assert_eq!(resumed(&store, &editing), MacroPhase::Implement);
+
+        // A todo list, even one finished: likewise.
+        let listed = store
+            .create("plan it", "local", root.path(), "system")
+            .unwrap();
+        ran(
+            &mut store,
+            &listed,
+            "todo_write",
+            r#"{"todos":[{"content":"Do it","status":"completed"}]}"#,
+            ToolOutcome::Succeeded,
+        );
+        assert_eq!(resumed(&store, &listed), MacroPhase::Implement);
+
+        // A saved record wins over the journal.
+        let mut router = planning_router();
+        router.restore(&RoutingRecord {
+            home: None,
+            phase: MacroPhase::Plan,
+            plan_mode: true,
+            escalated: false,
+            reviewing: false,
+            review_profile: None,
+            stall_handoff: 0,
+            workflow: None,
+        });
+        store.save_routing(&editing, &router.record()).unwrap();
+        assert_eq!(resumed(&store, &editing), MacroPhase::Plan);
     }
 
     #[test]

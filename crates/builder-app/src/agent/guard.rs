@@ -205,13 +205,38 @@ pub(super) fn tool_phase(
     history: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
 ) -> builder_core::domain::research::Phase {
-    use builder_core::domain::research::{Phase, Request};
-    let mut phase = Phase::Locate;
     let start = history
         .iter()
         .rposition(|message| message.role == Role::User)
         .map_or(0, |position| position + 1);
-    for message in &history[start..] {
+    phase_of(&history[start..], outcomes)
+}
+
+/// Whether `history`, a session's active original messages, shows that its
+/// implementation started: a todo list was saved, or a file changed (or was
+/// handed to the implementer), at any point. The router enters
+/// implementation on either and never goes back to planning by itself, so a
+/// session that shows one was implementing when it was left.
+pub(crate) fn implementation_started(
+    history: &[Message],
+    outcomes: &std::collections::HashMap<String, ToolOutcome>,
+) -> bool {
+    use builder_core::domain::research::Phase;
+    builder_core::domain::todo::List::latest(history, outcomes).is_some()
+        || matches!(
+            phase_of(history, outcomes),
+            Phase::Implement | Phase::Verify
+        )
+}
+
+/// The furthest phase the tool calls in `messages` reached.
+fn phase_of(
+    messages: &[Message],
+    outcomes: &std::collections::HashMap<String, ToolOutcome>,
+) -> builder_core::domain::research::Phase {
+    use builder_core::domain::research::{Phase, Request};
+    let mut phase = Phase::Locate;
+    for message in messages {
         // A file change the planner asked for and handed to the implementer
         // started implementation as surely as one that ran.
         if message.role == Role::Tool

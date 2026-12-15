@@ -9,6 +9,7 @@ mod execution;
 pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
+pub(crate) use guard::implementation_started;
 mod images;
 pub mod instructions;
 pub mod mcp_bridge;

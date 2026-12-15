@@ -440,6 +440,24 @@ impl MacroPhaseRouter {
         self.resumed = true;
     }
 
+    /// Resume implementing a session saved before its routing was kept,
+    /// whose journal shows its implementation started
+    /// ([`crate::agent::implementation_started`]): a session never goes back
+    /// to planning by itself, so that is where it was left. The first round
+    /// takes up implementation ([`TransitionReason::Resumed`]).
+    pub fn restore_implementing(&mut self) {
+        self.restore(&RoutingRecord {
+            home: None,
+            phase: MacroPhase::Implement,
+            plan_mode: false,
+            escalated: false,
+            reviewing: false,
+            review_profile: None,
+            stall_handoff: 0,
+            workflow: None,
+        });
+    }
+
     /// The automated workflow in progress, if any.
     pub fn workflow(&self) -> Option<&AutomatedPlanWorkflow> {
         self.workflow.as_ref()
