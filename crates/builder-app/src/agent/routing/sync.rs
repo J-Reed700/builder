@@ -5,6 +5,7 @@
 
 use super::propose::phase_target;
 use super::{MacroPhase, MacroPhaseRouter, Standing};
+use crate::agent::AutomatedPlanWorkflow;
 use builder_config::{Api, Profile, ROUTING_ROLES, RoleRouting, RoleTarget};
 use std::collections::BTreeMap;
 
@@ -69,6 +70,20 @@ impl MacroPhaseRouter {
                 self.standing.escalated = false;
             }
         }
+        // An automated workflow whose reviewer is gone goes on implementing;
+        // the next round moves a session in its review back to the implementer
+        // ([`Self::propose_round`]).
+        if routing.reviewer.is_none()
+            && let Some(record) = self
+                .workflow
+                .as_ref()
+                .and_then(AutomatedPlanWorkflow::record)
+                .filter(|record| record.has_reviewer)
+        {
+            self.workflow = Some(AutomatedPlanWorkflow::resume(
+                AutomatedPlanWorkflow::without_reviewer(record),
+            ));
+        }
     }
 
     /// Tell the router the session's own profile as it is now, after a setting
@@ -88,6 +103,7 @@ impl MacroPhaseRouter {
         self.generation += 1;
         self.unavailable.clear();
         self.stall_handoff = 0;
+        self.workflow = None;
         self.home_profile_name = profile_name.clone();
         self.home_profile = profile.clone();
         self.active_profile_name = profile_name;
@@ -101,6 +117,7 @@ impl MacroPhaseRouter {
             entered: true,
             ..self.standing
         };
+        self.review_profile = None;
     }
 
     /// Synchronize router state after the user changed the effective model
@@ -121,6 +138,7 @@ impl MacroPhaseRouter {
     pub fn reset_for_new_conversation(&mut self) {
         self.generation += 1;
         self.stall_handoff = 0;
+        self.workflow = None;
         self.standing = Standing {
             phase: Self::starting_phase(&self.home_profile, self.standing.plan_mode),
             escalated: false,
@@ -128,5 +146,6 @@ impl MacroPhaseRouter {
             entered: false,
             ..self.standing
         };
+        self.review_profile = None;
     }
 }

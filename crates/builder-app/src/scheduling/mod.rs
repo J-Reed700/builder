@@ -9,7 +9,7 @@ use builder_config::{Config, ProfileOverrides, SessionInputs, TypedFlags};
 use builder_core::domain::{
     markers::SCHEDULED_PROMPT_HEADER,
     schedule::{Access, Run, RunStatus, Schedule, ScheduleRepository},
-    session::SessionLocks,
+    session::{SessionApproval, SessionLocks},
 };
 use builder_provider::Endpoint;
 use builder_tools::{Workspace, WorkspacePolicy};
@@ -154,6 +154,14 @@ where
     )
     .with_memory(MemoryRuntime::from_config(&config)?);
     agent.route_utility_to(small)?;
+    // The mode `builder resume` of this session starts in, saved before the
+    // run so a deadline or a shutdown that drops it does not lose it; unlocked,
+    // since the person resuming it is there to choose.
+    let approval = SessionApproval {
+        mode: agent.approval,
+        locked: false,
+    };
+    store.save_approval(&agent.session, &approval)?;
     agent.submit(
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
@@ -171,19 +179,28 @@ where
             None,
         ),
     );
-    let router = router.is_active().then_some(&mut router);
-    agent
+    let ran = agent
         .run_with_options(
             store,
             &mut |_| {},
             &mut |_| false,
             crate::agent::RunOptions {
-                router,
+                router: Some(&mut router),
                 subagents: None,
-                workflow: None,
             },
         )
-        .await?;
+        .await;
+    // What `builder resume` of this session picks up: where routing stood
+    // (also saved as it changed) and what the model has read.
+    let saved = crate::session::SavedState::default().save(
+        store,
+        &agent.session,
+        &router,
+        &agent.workspace,
+        None,
+    );
+    ran?;
+    saved?;
     ensure!(
         !pending(&store.messages(&agent.session)?),
         "Agent stopped with unfinished work; inspect the session"

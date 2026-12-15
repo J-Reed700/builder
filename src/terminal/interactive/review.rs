@@ -89,7 +89,11 @@ pub(super) async fn handle_review_command(
         .as_ref()
         .map(|worktree| worktree.workspace_root());
     let saved = review::enter(agent, brief, checkout.as_deref())?;
-    let result = match agent.submit(store, &prompt) {
+    let submitted = agent.submit(store, &prompt);
+    if super::in_journal(&submitted) {
+        state.router.end_workflow();
+    }
+    let result = match submitted {
         Ok(()) => {
             // No subagent manager: a managed subagent may go on in the
             // background, past the checkout this review removes when it

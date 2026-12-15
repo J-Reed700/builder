@@ -25,8 +25,9 @@ use builder_app::{
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::session::{
-    ChatListRepository, JournalRepository, SessionLocks, SessionRepository,
+    ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
 };
+use builder_core::domain::subagent::SubagentRepository;
 use builder_provider::{Activity, Endpoint, Event};
 use builder_store::{SessionGuard, Store};
 use builder_tools::{Action, Workspace};
@@ -102,10 +103,16 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     .into_response()
 }
 
+/// The most a run's message may hold, in bytes.
+pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+
+/// Start the run that delivers the reports of the subagent sessions in
+/// `reports`, as `prompt`, to chat `session_id`.
 pub(super) async fn trigger_background_followup(
     shared: Arc<Shared>,
     session_id: String,
     prompt: String,
+    reports: Vec<String>,
 ) -> Response {
     start(
         State(shared),
@@ -121,10 +128,21 @@ pub(super) async fn trigger_background_followup(
             overrides: None,
             plan_mode: false,
             auto_execute: false,
+            reports,
         }),
     )
     .await
 }
+
+/// Whether `error` says another process holds the session's lock.
+fn contended(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(builder_config::files::lockfile::lock_contended)
+    })
+}
+
 fn approval_name(mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::Ask => "ask",
@@ -221,6 +239,13 @@ struct RunRequest {
     /// to `/plan execute --auto`). Cannot be combined with `plan_mode`.
     #[serde(default)]
     auto_execute: bool,
+    /// The subagent sessions whose reports this run delivers, when the host
+    /// started it for them rather than the person: it does not run on a
+    /// paused turn, marks them delivered with its message, and leaves plan
+    /// mode and an automated workflow as they stand. Never read from a
+    /// request body.
+    #[serde(skip)]
+    reports: Vec<String>,
 }
 
 impl RunRequest {
@@ -244,7 +269,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         );
     }
     if let RunAction::Message { prompt } = &request.operation
-        && (prompt.trim().is_empty() || prompt.len() > 64 * 1024)
+        && (prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES)
     {
         return problem(StatusCode::BAD_REQUEST, "Prompt must contain 1–65536 bytes");
     }
@@ -299,10 +324,10 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 .await;
             }
             if !run.done.load(Ordering::Acquire) {
-                return problem(
-                    StatusCode::CONFLICT,
+                return ApiError::transient(
                     "This chat is running; pause it before sending a follow-up",
-                );
+                )
+                .into_response();
             }
         }
     }
@@ -313,10 +338,8 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     let permit = match shared.worker.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return problem(
-                StatusCode::CONFLICT,
-                "Four chats are running; pause one or wait for completion",
-            );
+            return ApiError::transient("Four chats are running; pause one or wait for completion")
+                .into_response();
         }
     };
     let worker_shared = shared.clone();
@@ -332,7 +355,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if let Some(session) = &existing
             && store.chat_archived(&session.id)?
         {
-            return Err(ApiError::conflict(
+            return Err(ApiError::transient(
                 "Restore this archived chat before continuing",
             ));
         }
@@ -379,7 +402,23 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         let (session, guard, overrides) = if let Some(session) = existing {
             // Read the overrides under the lock, so a change made through
             // `set_overrides` meanwhile is not overwritten by this run's.
-            let guard = store.lock(&session.id)?;
+            let guard = store.lock(&session.id).map_err(|error| {
+                if contended(&error) {
+                    ApiError::transient(format!("{error:#}"))
+                } else {
+                    error.into()
+                }
+            })?;
+            // Subagents a stopped host left running are interrupted, and the
+            // reports the chat never received are queued for it again.
+            worker_shared.subagents.recover(&mut store, &session.id)?;
+            if !request.reports.is_empty()
+                && builder_app::agent::pending(&store.messages(&session.id)?)
+            {
+                return Err(ApiError::transient(
+                    "This chat is paused on a turn; its subagent reports wait for it",
+                ));
+            }
             let (mut overrides, _warnings) =
                 builder_app::bootstrap::startup::saved_overrides(&store, &session.id, &stack)?;
             if changes {
@@ -395,6 +434,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                     &name,
                     stack.base(),
                     &overrides,
+                )?;
+            }
+            // Its routing was the other profile's.
+            if session.profile != name {
+                builder_core::domain::routing::RoutingRepository::forget_routing(
+                    &mut store,
+                    &session.id,
                 )?;
             }
             (session.id, guard, overrides)
@@ -454,11 +500,13 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         let admission = builder_app::session::targets::admission(&stack, &config, inputs, fixed);
         // The project's tightenings are part of the config this run reads.
         let config = stack.config().clone();
+        // A session started read-only (in the terminal) stays read-only here.
+        let locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
         Ok((
             store,
             guard,
             config,
-            (name, profile, running, small, extraction, admission),
+            (name, profile, running, small, extraction, admission, locked),
             session,
             request,
             workspace,
@@ -472,7 +520,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, overrides, small, extraction, admission),
+        (name, profile, overrides, small, extraction, admission, locked),
         session,
         request,
         workspace,
@@ -488,6 +536,11 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                 "Could not prepare session",
             );
         }
+    };
+    let approval = if locked {
+        ApprovalMode::ReadOnly
+    } else {
+        approval
     };
     let run_id = request.request_id.clone();
     let operation = operation_name(&request.operation);
@@ -751,10 +804,28 @@ async fn drive_run(
         &overrides,
         admission,
     );
-    // Plan mode is the router's, for this run: the same proposal `/plan on`
-    // makes, applied before the message is sent.
-    if request.plan_mode {
-        match builder_app::session::enter_plan_mode_for_run(&mut router, &mut agent).await {
+    // The chat's routing as its last run or escalation left it, and the file
+    // contents its model has seen; this run's workspace is new.
+    let mut saved = match builder_app::session::SavedState::restore(
+        &store,
+        &session,
+        &mut router,
+        &agent.workspace,
+    ) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let _ = started.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+    };
+    // Plan mode is the router's, set by the person's runs: the same proposal
+    // `/plan on` (or `/plan off`) makes, applied before the message is sent.
+    // A compaction and a delivery of subagent reports leave it as it stands.
+    let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
+    if by_person {
+        match builder_app::session::plan_mode_for_run(&mut router, &mut agent, request.plan_mode)
+            .await
+        {
             Ok(crossed) => {
                 if crossed {
                     policy.lock().unwrap().clear_session_grants();
@@ -766,20 +837,56 @@ async fn drive_run(
             }
         }
     }
+    // The workflow is the router's and saved with the chat's routing:
+    // `auto_execute` starts one, a retry goes on with a paused one, and a new
+    // message from the person ends it. Subagent reports are not one.
+    if request.auto_execute {
+        let workflow = AutomatedPlanWorkflow::new(
+            router.routing().max_review_cycles,
+            router.routing().reviewer.is_some(),
+        );
+        router.start_workflow(workflow);
+    } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
+        router.end_workflow();
+    }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
-    if let RunAction::Message { prompt } = &request.operation
-        && let Err(error) = attachments.attach_images().and_then(|images| {
+    if let RunAction::Message { prompt } = &request.operation {
+        let submitted = attachments.attach_images().and_then(|images| {
             agent.submit_with_images_and_context(
                 &mut store,
                 prompt,
                 images,
                 attachments.context().as_deref(),
             )
-        })
-    {
-        let _ = started.send(Err(format!("{error:#}")));
-        return Err(error);
+        });
+        // Saved, though the turn waits for an inspection: the message is in
+        // the journal, so the caller is told it was accepted, and the run
+        // ends with the reason.
+        let in_journal = match &submitted {
+            Ok(()) => true,
+            Err(error) => error.is::<builder_app::agent::SavedAwaitingInspection>(),
+        };
+        if !in_journal {
+            let error = submitted.unwrap_err();
+            let _ = started.send(Err(format!("{error:#}")));
+            return Err(error);
+        }
+        // Delivered with the message that carries them, under the chat's
+        // lock, so no other delivery or recovery takes them again.
+        if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
+            push_notice(
+                &mut run.snapshot.lock().unwrap(),
+                format!(
+                    "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
+                ),
+            );
+        }
+        if let Err(error) = submitted {
+            let _ = started.send(Ok(()));
+            saved.save(&mut store, &session, &router, &agent.workspace, None)?;
+            return Err(error);
+        }
     }
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
@@ -809,23 +916,14 @@ async fn drive_run(
         result = tokio::time::timeout(Duration::from_secs(3600), async {
             if matches!(request.operation, RunAction::Compact) { agent.compact(&mut store, &mut emit).await.map(|_| ()) }
             else {
-                let mut workflow = request.auto_execute.then(|| {
-                    AutomatedPlanWorkflow::new(
-                        router.routing().max_review_cycles,
-                        router.routing().reviewer.is_some(),
-                    )
-                });
-                let router = (request.plan_mode || request.auto_execute || router.is_active())
-                    .then_some(&mut router);
                 agent
                     .run_with_options(
                         &mut store,
                         &mut emit,
                         &mut approve,
                         RunOptions {
-                            router,
+                            router: Some(&mut router),
                             subagents: Some(Arc::clone(&shared.subagents)),
-                            workflow: workflow.as_mut(),
                         },
                     )
                     .await
@@ -833,6 +931,8 @@ async fn drive_run(
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
     store.interrupt_attempts(&session)?;
+    // A remote run's approval mode is the request's, not the chat's to keep.
+    saved.save(&mut store, &session, &router, &agent.workspace, None)?;
     let assessment =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
             Some(builder_app::agent::completion::assess_in_detail(
@@ -935,6 +1035,7 @@ fn event_update(run: &Run, event: AgentEvent) {
         event,
         AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_) | Event::Usage(_))
             | AgentEvent::CompactionProgress { .. }
+            | AgentEvent::Model(Event::PromptProgress { .. } | Event::ToolProgress { .. })
     ) {
         state.transcript_version += 1;
     }
@@ -963,25 +1064,47 @@ fn event_update(run: &Run, event: AgentEvent) {
             }
         }
         AgentEvent::CompactionProgress { fraction, .. } => {
-            // One live line, replaced in place rather than flooding the log.
-            const PREFIX: &str = "Summarizing older context · ";
-            if state
-                .notices
-                .back()
-                .is_some_and(|notice| notice.starts_with(PREFIX))
-            {
-                state.notices.pop_back();
-            } else if state.notices.len() == 32 {
-                state.notices.pop_front();
-            }
-            state
-                .notices
-                .push_back(format!("{PREFIX}{:.0}%", fraction * 100.0));
+            live_line(
+                &mut state,
+                "Summarizing older context · ",
+                format!("Summarizing older context · {:.0}%", fraction * 100.0),
+            );
         }
-        AgentEvent::Model(Event::Prompt { .. } | Event::Attempt { .. } | Event::Retry { .. }) => {
+        AgentEvent::Model(Event::PromptProgress { processed, total }) => {
+            live_line(
+                &mut state,
+                "Reading prompt · ",
+                crate::presentation::prompt_progress_line(processed, total),
+            );
+        }
+        AgentEvent::Model(Event::ToolProgress { name, calls, bytes }) => {
+            live_line(
+                &mut state,
+                "Preparing ",
+                crate::presentation::tool_progress_line(&name, calls, bytes),
+            );
+        }
+        AgentEvent::Model(
+            event @ (Event::Prompt { .. } | Event::Attempt { .. } | Event::Retry { .. }),
+        ) => {
             state.preview.clear();
             state.preview_limited = false;
             state.thinking.clear();
+            // The terminal says so too: a retry, and a later attempt, are
+            // things the person waiting should see.
+            let line = match event {
+                Event::Retry { delay_ms, reason } => Some(crate::presentation::retry_line(
+                    &reason.chars().take(300).collect::<String>(),
+                    delay_ms,
+                )),
+                Event::Attempt { number, maximum } if number > 1 => {
+                    Some(crate::presentation::attempt_line(number, maximum))
+                }
+                _ => None,
+            };
+            if let Some(line) = line {
+                push_notice(&mut state, line);
+            }
         }
         event => {
             if matches!(&event, AgentEvent::Compacting { .. }) {
@@ -1092,6 +1215,19 @@ fn event_update(run: &Run, event: AgentEvent) {
             state.notices.push_back(notice);
         }
     }
+}
+
+/// One live line, replaced in place while it goes on rather than flooding the
+/// log, and left alone when it would read the same.
+fn live_line(state: &mut Snapshot, prefix: &str, line: String) {
+    match state.notices.back() {
+        Some(last) if last == &line => return,
+        Some(last) if last.starts_with(prefix) => {
+            state.notices.pop_back();
+        }
+        _ => {}
+    }
+    push_notice(state, line);
 }
 
 fn push_notice(state: &mut Snapshot, notice: String) {
@@ -1374,6 +1510,52 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("trust gate"), "{error:#}");
         assert!(shared.policies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_report_delivery_is_told_which_refusals_may_clear_up() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let mut embedding = config.profiles["local"].clone();
+        embedding.roles = vec![builder_config::ModelRole::Embed];
+        config.profiles.insert("embedding".into(), embedding);
+        config.save(home.path()).unwrap();
+        let control = crate::remote::RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: workspace.path().into(),
+            ..options_with_approval(ApprovalMode::Ask)
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        let mut store = Store::open(home.path()).unwrap();
+        let chat = store
+            .create("hi", "local", workspace.path(), "system")
+            .unwrap();
+        let deliver = |id: &str| {
+            trigger_background_followup(shared.clone(), id.to_owned(), "Reports".into(), Vec::new())
+        };
+        let refusal = |response: Response| {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            response
+                .extensions()
+                .get::<super::super::error::Transient>()
+                .is_some()
+        };
+
+        // Another process holds the chat, or it is archived: for now.
+        let held = store.lock(&chat).unwrap();
+        assert!(refusal(deliver(&chat).await), "a held chat");
+        drop(held);
+        store.archive_chat(&chat, true).unwrap();
+        assert!(refusal(deliver(&chat).await), "an archived chat");
+
+        // A chat whose profile cannot chat is refused for good.
+        let unrunnable = store
+            .create("hi", "embedding", workspace.path(), "system")
+            .unwrap();
+        assert!(!refusal(deliver(&unrunnable).await), "an unrunnable chat");
     }
 
     #[tokio::test]

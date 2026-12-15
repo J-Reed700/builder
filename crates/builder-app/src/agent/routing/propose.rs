@@ -28,7 +28,9 @@ impl MacroPhaseRouter {
                 refusal_told: false,
             };
             let target = self.resolve_role(MacroPhase::Plan)?;
-            return Ok(self.proposal(next, target, TransitionReason::PlanModeEntered));
+            return Ok(self
+                .proposal(next, target, TransitionReason::PlanModeEntered)
+                .ending_workflow());
         }
         // Exiting plan mode: seamlessly transition to implementation mode!
         if standing.phase == MacroPhase::Implement && standing.entered {
@@ -37,7 +39,9 @@ impl MacroPhaseRouter {
                 reviewing: false,
                 ..standing
             };
-            return Ok(self.proposal(next, None, TransitionReason::PlanModeExited));
+            return Ok(self
+                .proposal(next, None, TransitionReason::PlanModeExited)
+                .ending_workflow());
         }
         let next = Standing {
             phase: MacroPhase::Implement,
@@ -48,7 +52,9 @@ impl MacroPhaseRouter {
             refusal_told: false,
         };
         let target = self.resolve_role(MacroPhase::Implement)?;
-        Ok(self.proposal(next, target, TransitionReason::PlanModeExited))
+        Ok(self
+            .proposal(next, target, TransitionReason::PlanModeExited)
+            .ending_workflow())
     }
 
     /// Transition to `phase` as part of an automated `/plan execute --auto`
@@ -62,7 +68,10 @@ impl MacroPhaseRouter {
         let next = Standing {
             phase,
             plan_mode: false,
-            escalated: phase == MacroPhase::Review,
+            // The workflow's review is its own stage, not an escalation: a
+            // stall in it may still latch one, and [`Self::workflow_phase`]
+            // tells the two apart.
+            escalated: false,
             // An automated phase handoff is not a user-requested review.
             reviewing: false,
             entered: true,
@@ -101,7 +110,10 @@ impl MacroPhaseRouter {
             entered: true,
             ..self.standing
         };
-        Ok(self.proposal(next, Some(target), TransitionReason::ManualEscalation))
+        Ok(self
+            .proposal(next, Some(target), TransitionReason::ManualEscalation)
+            .ending_workflow()
+            .reviewing_on(explicit_profile))
     }
 
     /// Where to continue when the target in use kept failing on a transient
@@ -144,6 +156,8 @@ impl MacroPhaseRouter {
                 transition: Some(transition),
                 notice: Some(notice),
                 failed: Some(failed),
+                ends_workflow: false,
+                review_profile: self.review_profile.clone(),
                 generation: self.generation,
             }));
         }
@@ -166,6 +180,12 @@ impl MacroPhaseRouter {
         let mut notice = None;
         if !self.is_configured() {
             return Ok(self.proposal(standing, None, TransitionReason::PlanningStarted));
+        }
+        // An automated workflow's stage says which phase the session is in. A
+        // handoff whose switch was put off, failed or was cut short left the
+        // phase behind the stage; it is made again here.
+        if let Some((phase, reason)) = self.workflow_phase() {
+            return self.propose_workflow_phase(phase, reason);
         }
 
         // Optional automatic cloud escalation on repeated stall recovery.
@@ -212,8 +232,10 @@ impl MacroPhaseRouter {
         }
 
         let phase = match standing.phase {
-            // Once escalated to reviewer, stay sticky until the user switches back.
-            MacroPhase::Review => {
+            // Once escalated to reviewer, stay sticky until the user switches
+            // back. A review not yet entered (a resumed session's) takes the
+            // reviewer again below.
+            MacroPhase::Review if standing.entered => {
                 return Ok(self
                     .proposal(standing, None, TransitionReason::PlanningStarted)
                     .with_notice(notice));
@@ -231,8 +253,10 @@ impl MacroPhaseRouter {
                 .with_notice(notice));
         }
         let reason = match phase {
+            _ if self.resumed && phase == standing.phase => TransitionReason::Resumed,
             MacroPhase::Implement => TransitionReason::ImplementationEntered,
-            _ => TransitionReason::PlanningStarted,
+            MacroPhase::Review => TransitionReason::ManualEscalation,
+            MacroPhase::Plan => TransitionReason::PlanningStarted,
         };
         let next = Standing {
             phase,
@@ -244,6 +268,54 @@ impl MacroPhaseRouter {
         };
         let target = self.resolve_role(phase)?;
         Ok(self.proposal(next, target, reason).with_notice(notice))
+    }
+
+    /// The phase an automated workflow's stage calls for, with the reason to
+    /// move there, when the session is not in it. A stall escalation to the
+    /// reviewer while implementing is the one phase a workflow leaves as it
+    /// is: it ends when the implementer's stage hands off.
+    fn workflow_phase(&self) -> Option<(MacroPhase, TransitionReason)> {
+        let stage = self.workflow.as_ref()?.stage();
+        let phase = stage.macro_phase();
+        let standing = self.standing;
+        if phase == standing.phase {
+            return None;
+        }
+        match (standing.phase, phase) {
+            (MacroPhase::Review, MacroPhase::Implement) if standing.escalated => None,
+            (MacroPhase::Review, MacroPhase::Implement) => {
+                Some((phase, TransitionReason::ReviewReworkRequested))
+            }
+            (MacroPhase::Plan, MacroPhase::Implement) => {
+                Some((phase, TransitionReason::ImplementationEntered))
+            }
+            (_, _) => Some((phase, TransitionReason::AutoReviewStarted)),
+        }
+    }
+
+    /// Whether a file change now would start implementation on another
+    /// model: the session is planning outside `/plan`, and entering
+    /// [`MacroPhase::Implement`] would switch. A run then hands a requested
+    /// write to the implementer instead of letting the planner make it, so
+    /// the switch comes before the edits and never between them.
+    pub fn implementation_moves(&self) -> bool {
+        if !self.is_configured()
+            || self.standing.phase != MacroPhase::Plan
+            || self.standing.plan_mode
+        {
+            return false;
+        }
+        let Ok(target) = self.resolve_role(MacroPhase::Implement) else {
+            return false;
+        };
+        let next = Standing {
+            phase: MacroPhase::Implement,
+            entered: true,
+            ..self.standing
+        };
+        self.proposal(next, target, TransitionReason::ImplementationEntered)
+            .transition
+            .is_some()
     }
 
     fn proposal(
@@ -277,6 +349,9 @@ impl MacroPhaseRouter {
             transition,
             notice: refused,
             failed: None,
+            ends_workflow: false,
+            // A review the user asked for keeps its profile while it lasts.
+            review_profile: self.review_profile.clone().filter(|_| next.reviewing),
             generation: self.generation,
         }
     }
@@ -330,10 +405,18 @@ impl MacroPhaseRouter {
                     }))
                 }
             },
-            MacroPhase::Review => match &self.home_profile.routing.reviewer {
-                Some(target) => Ok(Some(self.resolve_target(target)?)),
-                None => Ok(None),
-            },
+            // A review the user asked for on a named profile goes on there
+            // (a resumed one takes it up again).
+            MacroPhase::Review => {
+                match (self.review_profile(), &self.home_profile.routing.reviewer) {
+                    (Some(profile), _) => Ok(Some(self.resolve_target(&RoleTarget {
+                        profile: Some(profile.to_owned()),
+                        model: None,
+                    })?)),
+                    (None, Some(target)) => Ok(Some(self.resolve_target(target)?)),
+                    (None, None) => Ok(None),
+                }
+            }
         }
     }
 

@@ -46,8 +46,9 @@ impl List {
                 "Todo item {number} is empty"
             );
             ensure!(
-                item.content.len() <= MAX_ITEM_BYTES,
-                "Todo item {number} exceeds {MAX_ITEM_BYTES} bytes; state one concrete step"
+                // Characters, as the tool schema's `maxLength` counts them.
+                item.content.chars().count() <= MAX_ITEM_BYTES,
+                "Todo item {number} exceeds {MAX_ITEM_BYTES} characters; state one concrete step"
             );
             ensure!(
                 !item.content.contains(['\n', '\r']),

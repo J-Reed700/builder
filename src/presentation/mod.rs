@@ -80,6 +80,49 @@ fn plural(n: usize, noun: &str) -> String {
     }
 }
 
+/// The line for a retried model request: why, and when it goes again.
+pub fn retry_line(reason: &str, delay_ms: u64) -> String {
+    format!(
+        "Reconnecting: {reason} · retry in {:.1}s, partial output discarded, conversation preserved",
+        delay_ms as f64 / 1000.0
+    )
+}
+
+/// The line for a later attempt at one model request.
+pub fn attempt_line(number: u32, maximum: u32) -> String {
+    format!("Model request attempt {number}/{maximum}")
+}
+
+/// The live line while the server reads the prompt. Whole percents in steps of
+/// five, so a client that polls does not see a new line for every chunk.
+pub fn prompt_progress_line(processed: u64, total: u64) -> String {
+    let percent = (processed.min(total) * 100)
+        .checked_div(total)
+        .map_or(0, |whole| whole / 5 * 5);
+    format!("Reading prompt · {percent}%")
+}
+
+/// The live line while a tool call's arguments stream in, sized to the tenth
+/// of a thousand characters.
+pub fn tool_progress_line(name: &str, calls: usize, bytes: usize) -> String {
+    let action = if name.is_empty() {
+        "an action".to_owned()
+    } else {
+        name.replace('_', " ")
+    };
+    let batch = if calls > 1 {
+        format!(" (action {calls})")
+    } else {
+        String::new()
+    };
+    let written = if bytes < 1000 {
+        bytes.to_string()
+    } else {
+        format!("{:.1}k", bytes as f64 / 1000.0)
+    };
+    format!("Preparing {action}{batch} · {written} chars written")
+}
+
 /// The user-facing record of a progress nudge. Shared with remote clients.
 pub fn edit_focus_line(calls: usize, step: (usize, usize), reads: bool) -> String {
     let (number, total) = step;

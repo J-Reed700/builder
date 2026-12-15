@@ -12,7 +12,10 @@ use builder::{
 };
 use builder_app::agent::Agent;
 use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
-use builder_core::domain::session::{JournalRepository, SessionLocks, SessionRepository};
+use builder_core::domain::session::{
+    JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
+};
+use builder_core::domain::subagent::SubagentRepository;
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
@@ -126,7 +129,8 @@ async fn app(cli: Cli) -> Result<()> {
     }
     if let Some(Command::Daemon { once, service }) = &cli.command {
         ensure!(
-            !cli.auto && matches!(cli.approval, cli::Approval::Ask),
+            cli.typed_approval()
+                .is_none_or(|mode| mode == builder_app::agent::ApprovalMode::Ask),
             "Daemon permissions are stored per schedule. Use schedule add --allow-writes to authorize tools; --auto and --approval do not apply to the runner."
         );
         if let Some(format) = service {
@@ -434,6 +438,11 @@ async fn app(cli: Cli) -> Result<()> {
         }),
         _ => None,
     };
+    // `--profile`, `--model p/m` or `--pick-model` took a resumed session to
+    // another profile: its routing was the old profile's, and ends.
+    let moved = resume
+        .as_ref()
+        .is_some_and(|session| session.profile != profile_name);
     let session = if let Some(session) = resume {
         session.id
     } else {
@@ -451,6 +460,15 @@ async fn app(cli: Cli) -> Result<()> {
         )?
     };
     let _guard = store.lock(&session)?;
+    // The mode typed, else the one the session was left in; saved at once,
+    // so a session started read-only stays so however this process ends.
+    let approval =
+        builder_app::session::starting_approval(cli.typed_approval(), store.approval(&session)?);
+    if let Some(notice) = &approval.notice {
+        eprintln!("  {}", ui::safe(notice));
+    }
+    let approval = approval.approval;
+    store.save_approval(&session, &approval)?;
     // The record is what `builder resume` reads: the profile that runs, the
     // server it points at and its own overrides, together. That also moves a
     // resumed session that `--profile`, `--model p/m` or `--pick-model` took
@@ -462,6 +480,9 @@ async fn app(cli: Cli) -> Result<()> {
         stack.base(),
         &session_overrides,
     )?;
+    if moved {
+        builder_core::domain::routing::RoutingRepository::forget_routing(&mut store, &session)?;
+    }
     let max_rounds = cli.max_rounds.map(usize::from);
     let extensions = match builder_app::agent::mcp_bridge::ExtensionRuntime::load(
         Some(&config_home),
@@ -483,7 +504,7 @@ async fn app(cli: Cli) -> Result<()> {
         profile,
         workspace,
         session,
-        cli.approval_mode(),
+        approval.mode,
         max_rounds,
     )
     .with_memory(builder_app::memory::MemoryRuntime::from_config(&config)?);
@@ -507,7 +528,6 @@ async fn app(cli: Cli) -> Result<()> {
             initial_prompt.as_deref().context("Missing prompt")?,
             interactive::Attach::Flags(&initial_images),
         )?;
-        interactive::submit_prepared(&agent, &mut store, prepared)?;
         let mut router = builder_app::session::router_for(
             &profile_name,
             &agent.profile,
@@ -515,19 +535,47 @@ async fn app(cli: Cli) -> Result<()> {
             &resolved.overrides,
             builder_app::session::targets::admission(&stack, &config, inputs, None),
         );
-        let router_opt = router.is_active().then_some(&mut router);
-        let run_result = interactive::drive(
-            &mut agent,
+        // Where the session's routing stood and which files its model had
+        // seen; subagents a stopped process left running are interrupted.
+        // Their reports wait for the next interactive resume to deliver them.
+        let mut saved = builder_app::session::SavedState::restore(
+            &store,
+            &agent.session,
+            &mut router,
+            &agent.workspace,
+        )?;
+        store.interrupt_subagents(&agent.session, &[])?;
+        // The prompt is a new instruction: a paused automated workflow ends
+        // once it is saved. Plan mode and a review stand.
+        let sent = interactive::submit_prepared(&agent, &mut store, prepared);
+        if interactive::in_journal(&sent) {
+            router.end_workflow();
+        }
+        let run_result = match sent {
+            Ok(()) => {
+                interactive::drive(
+                    &mut agent,
+                    &mut store,
+                    false,
+                    &stack.config().permissions,
+                    Some(&mut router),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let saved_state = saved.save(
             &mut store,
-            false,
-            &stack.config().permissions,
-            router_opt,
-        )
-        .await;
+            &agent.session,
+            &router,
+            &agent.workspace,
+            Some(approval),
+        );
         if let Some(ext) = &agent.extensions {
             ext.shutdown().await;
         }
         run_result?;
+        saved_state?;
         if let Some(message) = store.messages(&agent.session)?.last() {
             println!("{}", ui::safe(message.content.as_deref().unwrap_or("")));
         }
@@ -547,6 +595,7 @@ async fn app(cli: Cli) -> Result<()> {
             typed,
             overrides: resolved.overrides,
             plain_requested: cli.plain,
+            approval_locked: approval.locked,
         },
     )
     .await;

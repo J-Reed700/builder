@@ -265,7 +265,6 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: None,
             },
         )
         .await
@@ -421,7 +420,6 @@ async fn stall_escalation_switches_to_cloud_profile_without_a_model_swap() {
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: None,
             },
         )
         .await
@@ -563,7 +561,6 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: None,
             },
         )
         .await
@@ -633,7 +630,6 @@ async fn plan_mode_blocks_writes_and_shell_then_plan_off_enables_them() {
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: None,
             },
         )
         .await
@@ -1485,7 +1481,6 @@ impl RoutedFixture {
                 RunOptions {
                     router: Some(router),
                     subagents: None,
-                    workflow: None,
                 },
             )
             .await?;
@@ -1956,7 +1951,7 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
     );
 
     let mut events = Vec::new();
-    let mut workflow = AutomatedPlanWorkflow::new(3, true);
+    router.start_workflow(AutomatedPlanWorkflow::new(3, true));
     fixture
         .agent
         .run_with_options(
@@ -1966,12 +1961,14 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: Some(&mut workflow),
             },
         )
         .await
         .unwrap();
-    assert!(workflow.is_finished());
+    assert!(
+        router.workflow().is_none(),
+        "the workflow ends with the turn it drove"
+    );
 
     // Reviewer's write attempt was mechanically refused, while its read & shell ran.
     let blocked_out = fixture
@@ -2049,11 +2046,13 @@ async fn automated_plan_workflow_hands_off_implement_review_rework_and_blocks_re
 #[tokio::test]
 async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_and_retry() {
     use builder_app::agent::{AutomatedPlanWorkflow, WorkflowStage, pending};
+    use builder_core::domain::routing::RoutingRepository;
 
     let mut local = routed_local_profile();
     local.model = "qwen4-35b-a3b".into();
     let profiles = routed_profiles(&local);
-    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles);
+    let mut router = MacroPhaseRouter::new("local".into(), local.clone(), profiles.clone());
+    let restarted_profile = local.clone();
     let exit_plan = router.propose_plan_mode(false).unwrap();
     router.commit(exit_plan).unwrap();
 
@@ -2077,7 +2076,7 @@ async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_a
     );
     fixture.agent.max_rounds = Some(2);
 
-    let mut workflow = AutomatedPlanWorkflow::new(3, true);
+    router.start_workflow(AutomatedPlanWorkflow::new(3, true));
     let paused = fixture
         .agent
         .run_with_options(
@@ -2087,7 +2086,6 @@ async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_a
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: Some(&mut workflow),
             },
         )
         .await;
@@ -2096,17 +2094,29 @@ async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_a
         "first run pauses at max_rounds=2 mid-review"
     );
 
-    assert!(
-        !workflow.is_finished(),
-        "workflow stays active after mid-review pause"
-    );
+    let workflow = router
+        .workflow()
+        .expect("workflow stays active after mid-review pause");
+    assert!(!workflow.is_finished());
     assert_eq!(workflow.stage(), WorkflowStage::Reviewing { cycle: 1 });
     assert!(workflow.blocks_writes());
     assert!(pending(
         &fixture.store.messages(&fixture.agent.session).unwrap()
     ));
 
-    // Retrying with the preserved workflow finishes from Reviewing cycle 1.
+    // The stage is saved with the session's routing, so a new process
+    // (`builder resume`, then `/retry`) finishes from Reviewing cycle 1.
+    let saved = fixture
+        .store
+        .routing(&fixture.agent.session)
+        .unwrap()
+        .expect("routing saved at the pause");
+    assert_eq!(
+        saved.workflow.map(|record| record.stage),
+        Some(WorkflowStage::Reviewing { cycle: 1 })
+    );
+    let mut router = MacroPhaseRouter::new("local".into(), restarted_profile, profiles);
+    router.restore(&saved);
     fixture.agent.max_rounds = Some(6);
     fixture
         .agent
@@ -2117,13 +2127,20 @@ async fn automated_plan_workflow_preserves_review_stage_across_interrupted_run_a
             RunOptions {
                 router: Some(&mut router),
                 subagents: None,
-                workflow: Some(&mut workflow),
             },
         )
         .await
         .unwrap();
 
-    assert!(workflow.is_finished());
+    assert!(router.workflow().is_none());
+    assert_eq!(
+        fixture
+            .store
+            .routing(&fixture.agent.session)
+            .unwrap()
+            .and_then(|record| record.workflow),
+        None
+    );
     let messages = fixture.store.messages(&fixture.agent.session).unwrap();
     assert!(!pending(&messages));
     assert!(

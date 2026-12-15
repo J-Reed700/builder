@@ -165,3 +165,74 @@ test('a picture whose bytes expired shows the marker the server sent instead of 
   const items = [...app.get('messages').querySelectorAll('.message-images li')].map(li => li.textContent);
   expect(items).toEqual(['[image no longer stored: gone.png]', 'kept.png · 1.0 KB']);
 });
+
+test('override warnings are said together once when a chat opens, not on later refreshes', async () => {
+  await ready({ chats: [chat(), chat('two', 'Second chat')] });
+  app.details.get('one').override_warnings = ['temperature is ignored by this model', 'stream=false slows replies'];
+  await app.open();
+  expect(app.get('toast').textContent).toBe('temperature is ignored by this model · stream=false slows replies');
+  app.get('toast').click();
+  const reads = () => app.calls.filter(c => c.path === '/api/sessions/one' && c.method === 'GET').length, before = reads();
+  app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 2 }]; await app.poll();
+  expect(reads()).toBe(before + 1);
+  expect(app.get('toast').hidden).toBe(true);
+  delete app.details.get('two').override_warnings; await app.open('two');
+  expect(app.get('toast').hidden).toBe(true);
+});
+
+test('on a phone the page itself scrolls: a new message leaves a reader scrolled up in place, and jumping scrolls the page', async () => {
+  await ready(); await app.open();
+  const page = { scrollHeight: 2000, scrollTop: 0, clientHeight: 500 };
+  Object.defineProperty(document, 'scrollingElement', { configurable: true, get: () => page });
+  try {
+    app.messages.get('one').push(entry(3, 'assistant', 'New answer'));
+    app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 3 }]; await app.poll();
+    expect(app.get('messages').textContent).toContain('New answer');
+    expect(page.scrollTop).toBe(0);
+    expect(app.get('jump-latest').hidden).toBe(false);
+    await app.click('jump-latest');
+    expect(page.scrollTop).toBe(2000);
+    document.querySelector('.conversation').dispatchEvent(new Event('scroll'));
+    expect(app.get('jump-latest').hidden).toBe(true);
+  } finally { delete document.scrollingElement; }
+});
+
+test('a refresh after reading back to the first message does not offer earlier messages again', async () => {
+  await ready(); let latest = [entry(2), entry(3, 'assistant', 'Three')];
+  app.override(c => c.path.endsWith('/messages'), c => c.query.has('before')
+    ? response({ entries: [entry(1), entry(2)], next_before: null })
+    : response({ entries: latest, next_before: 2 }));
+  await app.open(); expect(app.get('older').hidden).toBe(false);
+  await app.click('older'); expect(app.get('older').hidden).toBe(true);
+  latest = [entry(2), entry(3, 'assistant', 'Three'), entry(4, 'user', 'Four')];
+  app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 4 }]; await app.poll();
+  expect([...app.get('messages').querySelectorAll('article')].map(n => n.dataset.seq)).toEqual(['1', '2', '3', '4']);
+  expect(app.get('older').hidden).toBe(true);
+});
+
+test('a chat with no saved messages shows the empty state, and a picture sent without text shows only its line', async () => {
+  await ready({ chats: [chat(), chat('two', 'Second chat')] });
+  app.messages.set('two', []); await app.open('two');
+  expect(app.get('messages').querySelectorAll('article')).toHaveLength(0);
+  expect(app.get('empty').hidden).toBe(false);
+  const user = entry(1, 'user', null);
+  user.message.images = [{ name: 'ui.png', media_type: 'image/png', bytes: 512, hash: 'x' }];
+  app.messages.set('one', [user]); await app.open();
+  expect(app.get('messages').querySelector('article').textContent).toBe('USERui.png · 512 B');
+});
+
+test('a chat emptied elsewhere shows no messages once its newest page comes back empty', async () => {
+  await ready(); await app.open();
+  expect(app.get('messages').querySelectorAll('article').length).toBeGreaterThan(0);
+  app.messages.set('one', []);
+  app.state.states = [{ session: 'one', run_id: 'r', phase: 'complete', notices: [], transcript_version: 9 }]; await app.poll();
+  expect(app.get('messages').querySelectorAll('article')).toHaveLength(0);
+  expect(app.get('empty').hidden).toBe(false);
+});
+
+test('the rewound-messages switch with no chat open loads no history', async () => {
+  await ready(); const before = app.calls.length;
+  app.get('archived').checked = true; await app.change('archived', 'on');
+  expect(app.calls.slice(before).some(c => c.path.endsWith('/messages'))).toBe(false);
+  expect(app.get('error').hidden).toBe(true);
+});

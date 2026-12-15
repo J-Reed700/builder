@@ -53,7 +53,7 @@ pub(in crate::interactive) fn handle_approval_command(
         .into();
     agent.approval = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
         anyhow::anyhow!(
-            "This session started with --approval read-only, which /approval cannot lift. Restart without it to change the mode."
+            "This session is locked read-only: it was started with --approval read-only, which /approval cannot lift. Resume it with --approval ask or trust to change the mode."
         )
     })?;
     println!(

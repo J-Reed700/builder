@@ -66,7 +66,7 @@ export async function history(older = false) {
   const id = app.selected, version = app.epoch, archive = $('archived').checked;
   const page = await api(`sessions/${id}/messages?include_archived=${archive}${older && app.nextBefore !== null ? '&before=' + app.nextBefore : ''}`);
   if (app.selected !== id || version !== app.epoch) return;
-  const merged = new Map((older ? app.items : app.items.filter(e => e.seq < (page.entries[0]?.seq ?? Infinity))).map(e => [e.seq, e]));
+  const merged = new Map((older ? app.items : app.items.filter(e => e.seq < (page.entries[0]?.seq ?? -Infinity))).map(e => [e.seq, e]));
   page.entries.forEach(e => merged.set(e.seq, e));
   const candidate = [...merged.values()].sort((a, b) => a.seq - b.seq);
   if (candidate.length > 500 || JSON.stringify(candidate).length > 8 * 1024 * 1024) { app.viewLimited = true; $('older').hidden = true; error('Transcript display limit reached. Reopen this chat for the latest page, or export it. All original messages remain saved.'); return; }

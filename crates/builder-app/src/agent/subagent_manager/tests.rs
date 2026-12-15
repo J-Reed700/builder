@@ -8,6 +8,7 @@ use builder_provider::{DynProvider, Event, Provider};
 use builder_store::Store;
 use builder_tools::Workspace;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::{Barrier, Mutex as StdMutex};
 
 type ScriptStep = Box<dyn Fn(&[Message]) -> Result<Message> + Send + Sync>;
@@ -156,6 +157,7 @@ fn panel_snapshots_hide_completed_and_keep_recent_failures() {
                 finished_at,
                 cancel,
                 detach,
+                settled: false,
             }
         };
         entries.push(make("run", SubagentStatus::Running, None));
@@ -205,6 +207,7 @@ fn background_all_foreground_promotes_only_active_foreground_agents() {
             finished_at: None,
             cancel,
             detach,
+            settled: false,
         });
     }
     assert!(manager.has_foreground());
@@ -413,6 +416,7 @@ fn stopping_subagent_purges_queued_and_marks_taken_approval_cancelled() {
             finished_at: None,
             cancel: cancel_tx,
             detach: detach_tx,
+            settled: false,
         });
     }
 
@@ -697,4 +701,158 @@ fn foreground_detach_via_ctrl_b_delivers_report_as_background_completion() {
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].session_id, sid);
     assert!(completions[0].report.contains("Detached report ready."));
+}
+
+#[test]
+fn recovery_queues_unreceived_reports_once_and_interrupts_what_no_one_runs() {
+    use builder_core::domain::subagent::{INTERRUPTED_REPORT, SubagentFinishMeta};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let parent = store
+        .create("parent", "local", home.path(), "system")
+        .unwrap();
+    let finished = store
+        .create_subagent(&parent, "a", "finished", "system")
+        .unwrap();
+    let cut = store
+        .create_subagent(&parent, "b", "cut short", "system")
+        .unwrap();
+    // In the background: its parent waits for no call of its own to say it
+    // was interrupted.
+    store
+        .record_subagent_start(
+            &cut,
+            &builder_core::domain::subagent::SubagentStartMeta {
+                description: "cut short",
+                model: "m",
+                isolation: SubagentIsolation::ReadOnly,
+                mode: SubagentMode::Background,
+                context_window: None,
+            },
+        )
+        .unwrap();
+    store
+        .finish_subagent(
+            &finished,
+            &SubagentFinishMeta {
+                status: SubagentStatus::Completed,
+                actions: 1,
+                context_used: 0,
+                context_window: None,
+                total_tokens: 0,
+                elapsed_ms: 0,
+                summary: Some("summary"),
+                error: None,
+                report: Some(SavedReport {
+                    text: "what it found",
+                    delivered: false,
+                }),
+            },
+        )
+        .unwrap();
+
+    // A new process: nothing runs these any more.
+    let manager = SubagentManager::new(true);
+    assert_eq!(manager.recover(&mut store, &parent).unwrap(), 2);
+    // Recovering again (another start, a remote list) queues nothing twice.
+    assert_eq!(manager.recover(&mut store, &parent).unwrap(), 0);
+    let completions = manager.take_completions(Some(&parent));
+    let got: Vec<(&str, &str)> = completions
+        .iter()
+        .map(|c| (c.session_id.as_str(), c.report.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (finished.as_str(), "what it found"),
+            (cut.as_str(), INTERRUPTED_REPORT)
+        ]
+    );
+    assert_eq!(completions[1].status, SubagentStatus::Failed);
+
+    // Taken but not delivered (a failed submit puts them back): still
+    // recoverable after a restart until marked delivered.
+    let restarted = SubagentManager::new(true);
+    assert_eq!(restarted.recover(&mut store, &parent).unwrap(), 2);
+    store
+        .set_subagents_delivered(&[finished.clone(), cut.clone()], true)
+        .unwrap();
+    assert_eq!(
+        SubagentManager::new(true)
+            .recover(&mut store, &parent)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_report_in_flight_is_queued_once_until_it_is_settled_or_put_back() {
+    use builder_core::domain::subagent::SubagentFinishMeta;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let parent = store
+        .create("parent", "local", home.path(), "system")
+        .unwrap();
+    let mut finished = Vec::new();
+    for (name, report) in [("a", "first report"), ("b", "second report")] {
+        let id = store
+            .create_subagent(&parent, name, name, "system")
+            .unwrap();
+        store
+            .finish_subagent(
+                &id,
+                &SubagentFinishMeta {
+                    status: SubagentStatus::Completed,
+                    actions: 1,
+                    context_used: 0,
+                    context_window: None,
+                    total_tokens: 0,
+                    elapsed_ms: 0,
+                    summary: None,
+                    error: None,
+                    report: Some(SavedReport {
+                        text: report,
+                        delivered: false,
+                    }),
+                },
+            )
+            .unwrap();
+        finished.push(id);
+    }
+    let ids = |items: &[SubagentCompletion]| -> Vec<String> {
+        items.iter().map(|item| item.session_id.clone()).collect()
+    };
+
+    let manager = SubagentManager::new(true);
+    assert_eq!(manager.recover(&mut store, &parent).unwrap(), 2);
+    assert_eq!(
+        manager.parents_awaiting_delivery(),
+        std::slice::from_ref(&parent)
+    );
+
+    // A batch holds what fits, and always the first report.
+    let first = manager.take_batch(&parent, 1);
+    assert_eq!(ids(&first), finished[..1]);
+    // While a delivery is in flight no other starts for the parent, and a
+    // recovery (another run's start, a remote list) queues nothing again.
+    assert!(manager.parents_awaiting_delivery().is_empty());
+    assert_eq!(manager.recover(&mut store, &parent).unwrap(), 0);
+
+    // Put back after a failure that may pass, it is first again.
+    manager.requeue(first);
+    let both = manager.take_batch(&parent, usize::MAX);
+    assert_eq!(ids(&both), finished);
+    assert!(!manager.has_pending_completions(Some(&parent)));
+
+    // Settled without being marked delivered (refused for good), the store
+    // still holds them for the parent's next recovery.
+    manager.settle(&ids(&both));
+    assert_eq!(manager.recover(&mut store, &parent).unwrap(), 2);
+    let again = manager.take_completions(Some(&parent));
+    store.set_subagents_delivered(&ids(&again), true).unwrap();
+    manager.settle(&ids(&again));
+    assert_eq!(manager.recover(&mut store, &parent).unwrap(), 0);
+    assert!(manager.parents_awaiting_delivery().is_empty());
 }

@@ -53,11 +53,14 @@ pub fn format_activity(activity: &SubagentActivity) -> String {
 
 /// Format one or more completed background subagent reports into the automatic
 /// follow-up message delivered to the parent agent.
+/// What [`format_completion_prompt`] puts between two reports.
+pub(super) const COMPLETION_SEPARATOR: &str = "\n\n---\n\n";
+
 pub fn format_completion_prompt(completions: &[SubagentCompletion]) -> String {
     let mut out = String::new();
     for (idx, item) in completions.iter().enumerate() {
         if idx > 0 {
-            out.push_str("\n\n---\n\n");
+            out.push_str(COMPLETION_SEPARATOR);
         }
         let secs = item.elapsed_ms / 1000;
         let status = match item.status {

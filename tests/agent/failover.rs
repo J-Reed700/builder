@@ -166,7 +166,6 @@ impl Fixture {
                 RunOptions {
                     router: Some(&mut self.router),
                     subagents: None,
-                    workflow: None,
                 },
             )
             .await;
