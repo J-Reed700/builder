@@ -1965,3 +1965,109 @@ async fn the_help_rows_for_plan_and_escalate_run_through_the_real_handlers() {
         .unwrap_or_else(|error| panic!("`/escalate cloud` on the reviewer was rejected: {error}"));
     assert_eq!(state.profile_name, "cloud");
 }
+
+#[test]
+fn plan_transition_notice_explains_current_state_and_toggle_direction() {
+    use builder_app::agent::{MacroPhase, RouteTransition, TransitionReason};
+    use builder_config::Profile;
+
+    let to_implementer = RouteTransition {
+        from_phase: MacroPhase::Plan,
+        to_phase: MacroPhase::Implement,
+        from_profile: "local".into(),
+        from_model: "base-model".into(),
+        to_profile: "local".into(),
+        to_model: "impl-model".into(),
+        target_profile: Profile::default(),
+        same_endpoint: true,
+        reason: TransitionReason::PlanModeExited,
+    };
+    let toggle_off = super::modes::plan_transition_notice(true, false, true, &to_implementer);
+    assert!(
+        toggle_off.contains("Plan mode is currently ON"),
+        "{toggle_off}"
+    );
+    assert!(toggle_off.contains("toggles it OFF"), "{toggle_off}");
+    assert!(toggle_off.contains("impl-model"), "{toggle_off}");
+    assert!(
+        toggle_off.contains("Ctrl+C keeps plan mode ON"),
+        "{toggle_off}"
+    );
+
+    let explicit_off = super::modes::plan_transition_notice(true, false, false, &to_implementer);
+    assert!(
+        explicit_off.contains("Plan mode: ON → OFF"),
+        "{explicit_off}"
+    );
+    assert!(explicit_off.contains("impl-model"), "{explicit_off}");
+
+    let to_planner = RouteTransition {
+        from_phase: MacroPhase::Plan,
+        to_phase: MacroPhase::Plan,
+        from_profile: "local".into(),
+        from_model: "base-model".into(),
+        to_profile: "local".into(),
+        to_model: "planner-model".into(),
+        target_profile: Profile::default(),
+        same_endpoint: true,
+        reason: TransitionReason::PlanModeEntered,
+    };
+    let toggle_on = super::modes::plan_transition_notice(false, true, true, &to_planner);
+    assert!(
+        toggle_on.contains("Plan mode is currently OFF"),
+        "{toggle_on}"
+    );
+    assert!(toggle_on.contains("toggles it ON"), "{toggle_on}");
+    assert!(toggle_on.contains("planner-model"), "{toggle_on}");
+
+    let stay_on = super::modes::plan_transition_notice(true, true, false, &to_planner);
+    assert!(stay_on.contains("Plan mode is ON"), "{stay_on}");
+    assert!(stay_on.contains("planner-model"), "{stay_on}");
+}
+
+#[test]
+fn cancelled_gate_message_preserves_plan_mode_state() {
+    use builder_app::agent::{MacroPhase, RouteTransition, TransitionReason};
+    use builder_config::Profile;
+
+    let exiting = RouteTransition {
+        from_phase: MacroPhase::Plan,
+        to_phase: MacroPhase::Implement,
+        from_profile: "local".into(),
+        from_model: "base-model".into(),
+        to_profile: "local".into(),
+        to_model: "impl-model".into(),
+        target_profile: Profile::default(),
+        same_endpoint: true,
+        reason: TransitionReason::PlanModeExited,
+    };
+    let msg = super::modes::cancelled_gate_message(&exiting, true);
+    assert!(msg.contains("plan mode is still ON"), "{msg}");
+    assert!(msg.contains("base-model"), "{msg}");
+    assert!(msg.contains("/plan off"), "{msg}");
+    assert!(!msg.contains("/plan on"), "{msg}");
+
+    let entering = RouteTransition {
+        reason: TransitionReason::PlanModeEntered,
+        ..exiting.clone()
+    };
+    let msg_stay_on = super::modes::cancelled_gate_message(&entering, true);
+    assert!(
+        msg_stay_on.contains("plan mode is still ON"),
+        "{msg_stay_on}"
+    );
+    assert!(msg_stay_on.contains("/plan on"), "{msg_stay_on}");
+
+    let msg_off = super::modes::cancelled_gate_message(&entering, false);
+    assert!(msg_off.contains("plan mode is still OFF"), "{msg_off}");
+    assert!(msg_off.contains("base-model"), "{msg_off}");
+    assert!(msg_off.contains("/plan on"), "{msg_off}");
+
+    let escalate = RouteTransition {
+        reason: TransitionReason::ManualEscalation,
+        ..exiting
+    };
+    let msg_esc = super::modes::cancelled_gate_message(&escalate, false);
+    assert!(!msg_esc.contains("plan mode"), "{msg_esc}");
+    assert!(msg_esc.contains("base-model"), "{msg_esc}");
+}
