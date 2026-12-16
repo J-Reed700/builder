@@ -7,7 +7,9 @@ builder_destination=${BUILDER_INSTALL_DIR:-"$HOME/.local/bin"}
 install_builder() {
     mkdir -p "$builder_destination"
     builder_destination=$(CDPATH= cd -- "$builder_destination" && pwd)
-    install -m 755 "$1" "$builder_destination/builder"
+    if [ ! "$1" -ef "$builder_destination/builder" ]; then
+        install -m 755 "$1" "$builder_destination/builder"
+    fi
     printf 'Installed Builder to %s/builder\n' "$builder_destination"
 }
 
@@ -23,7 +25,8 @@ elif command -v cargo >/dev/null 2>&1; then
     # Earlier versions of this script ran cargo install. Link that copy to this one
     # so a PATH entry or service unit that names it runs this build, not the old one.
     builder_cargo_copy=${CARGO_HOME:-"$HOME/.cargo"}/bin/builder
-    if [ -f "$builder_cargo_copy" ] && [ ! "$builder_cargo_copy" -ef "$builder_destination/builder" ] &&
+    if { [ -f "$builder_cargo_copy" ] || [ -L "$builder_cargo_copy" ]; } &&
+        [ ! "$builder_cargo_copy" -ef "$builder_destination/builder" ] &&
         cargo install --list | grep -q '^builder v'; then
         ln -sf "$builder_destination/builder" "$builder_cargo_copy"
         printf 'Linked the earlier cargo install at %s to it\n' "$builder_cargo_copy"
