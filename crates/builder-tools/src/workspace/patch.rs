@@ -72,13 +72,36 @@ impl FileEdit {
         self.start_line.is_some() || self.end_line.is_some()
     }
 
-    /// `old` as the text a line edit checks, without its line terminators:
-    /// an empty `old` checks nothing.
+    /// `old` as the text a line edit checks, without at most one trailing line
+    /// terminator: an empty `old` checks nothing, while `"\n"` checks a blank
+    /// line.
     fn expected(&self) -> Option<String> {
-        self.old
-            .as_deref()
-            .map(|old| old.replace("\r\n", "\n").trim_end_matches('\n').to_owned())
-            .filter(|old| !old.is_empty())
+        let raw = self.old.as_deref()?;
+        if raw.is_empty() {
+            return None;
+        }
+        let normalized = raw.replace("\r\n", "\n");
+        Some(
+            normalized
+                .strip_suffix('\n')
+                .unwrap_or(&normalized)
+                .to_owned(),
+        )
+    }
+
+    /// Resolved 1-based inclusive `(start, end)` line range for a line-anchored
+    /// edit, inferring a missing bound from `old` using saturating arithmetic.
+    pub fn line_range(&self) -> Option<(usize, usize)> {
+        let spanned = self
+            .expected()
+            .as_ref()
+            .map_or(1, |old| old.split('\n').count());
+        match (self.start_line, self.end_line) {
+            (Some(start), Some(end)) => Some((start, end)),
+            (Some(start), None) => Some((start, start.saturating_add(spanned - 1))),
+            (None, Some(end)) => Some((end.saturating_sub(spanned - 1), end)),
+            (None, None) => None,
+        }
     }
 }
 
@@ -290,6 +313,10 @@ struct LineSpan {
     start: usize,
     end: usize,
     text: String,
+    /// True when `text` came from replacing a substring inside `actual`
+    /// (which has no trailing line terminator), so a trailing `\n` is a real
+    /// blank line and an empty string is an emptied line rather than a deletion.
+    in_place_substring: bool,
 }
 
 /// Apply the line edits among `edits` to `original`; text edits are left for
@@ -303,13 +330,7 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
     let mut spans = Vec::new();
     for (index, edit) in edits.iter().enumerate().filter(|(_, e)| e.by_line()) {
         let expected = edit.expected();
-        let spanned = expected.as_ref().map_or(1, |old| old.split('\n').count());
-        let (start, end) = match (edit.start_line, edit.end_line) {
-            (Some(start), Some(end)) => (start, end),
-            (Some(start), None) => (start, start + spanned - 1),
-            (None, Some(end)) => (end.saturating_sub(spanned - 1), end),
-            (None, None) => unreachable!("a line edit names a line"),
-        };
+        let (start, end) = edit.line_range().expect("a line edit names a line");
         let number = index + 1;
         ensure!(
             start >= 1,
@@ -328,13 +349,13 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let text = match expected {
-            None => edit.new.clone(),
-            Some(old) if old == actual => edit.new.clone(),
+        let (text, in_place_substring) = match expected {
+            None => (edit.new.clone(), false),
+            Some(old) if old == actual => (edit.new.clone(), false),
             Some(old) => {
                 let matches = actual.matches(old.as_str()).count();
                 if matches == 1 || (edit.replace_all && matches > 0) {
-                    actual.replace(old.as_str(), &edit.new)
+                    (actual.replace(old.as_str(), &edit.new), true)
                 } else {
                     bail!(
                         "Edit {number} failed verification at lines {start}–{end}: `old` is neither those lines nor text found {} in them.\nExpected:\n{old}\nActual:\n{actual}",
@@ -348,6 +369,7 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
             start,
             end,
             text,
+            in_place_substring,
         });
     }
     if spans.is_empty() {
@@ -371,7 +393,12 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
 
     // Apply from bottom to top so earlier line numbers stay valid.
     for span in spans.into_iter().rev() {
-        let replacement: Vec<Line> = if span.text.is_empty() {
+        let replacement: Vec<Line> = if span.in_place_substring {
+            span.text
+                .split('\n')
+                .map(|l| Line::new(l.strip_suffix('\r').unwrap_or(l)))
+                .collect()
+        } else if span.text.is_empty() {
             Vec::new()
         } else {
             let stripped = span.text.strip_suffix('\n').unwrap_or(&span.text);
@@ -817,6 +844,64 @@ mod tests {
             apply_unified_diff("\r\n", diff).unwrap().content,
             "\r\nx\r\n"
         );
+    }
+
+    #[test]
+    fn line_substring_edits_preserve_blank_lines_and_safe_bounds() {
+        // Substring edit inside a span ending with a blank line must keep that blank line.
+        let edit = FileEdit {
+            old: Some("a".into()),
+            ..FileEdit::lines(1, 2, "A")
+        };
+        let out = apply_edits("a\n\nc\n", &[edit]).unwrap();
+        assert_eq!(out.content, "A\n\nc\n");
+
+        // Clearing a substring on the last line of a multi-line span empties that line
+        // rather than deleting it.
+        let edit = FileEdit {
+            old: Some("b".into()),
+            ..FileEdit::lines(1, 2, "")
+        };
+        let out = apply_edits("a\nb\nc\n", &[edit]).unwrap();
+        assert_eq!(out.content, "a\n\nc\n");
+
+        // `old: "\n"` checks a blank line instead of silently disabling verification.
+        let check_blank = FileEdit {
+            start_line: Some(1),
+            end_line: Some(1),
+            old: Some("\n".into()),
+            new: "filled".into(),
+            replace_all: false,
+        };
+        assert!(apply_edits("not blank\n", std::slice::from_ref(&check_blank)).is_err());
+        assert_eq!(
+            apply_edits("\n", &[check_blank]).unwrap().content,
+            "filled\n"
+        );
+
+        // `old: "a\n\n"` spans two lines (line "a" plus a blank line), not one.
+        let two_lines = FileEdit {
+            start_line: Some(1),
+            end_line: None,
+            old: Some("a\n\n".into()),
+            new: "A\nB".into(),
+            replace_all: false,
+        };
+        assert_eq!(two_lines.line_range(), Some((1, 2)));
+        assert_eq!(
+            apply_edits("a\n\nc\n", &[two_lines]).unwrap().content,
+            "A\nB\nc\n"
+        );
+
+        // Huge start_line must return a clean range error rather than overflowing.
+        let huge = FileEdit {
+            start_line: Some(usize::MAX),
+            end_line: None,
+            old: Some("a\nb".into()),
+            new: "x".into(),
+            replace_all: false,
+        };
+        assert!(apply_edits("a\nb\n", &[huge]).is_err());
     }
 
     #[test]

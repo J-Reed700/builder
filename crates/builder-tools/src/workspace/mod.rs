@@ -40,7 +40,8 @@ pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 use edit::{format_patch_receipt, replace};
 use paths::verify_no_symlink_ancestors;
 
-/// Largest file the file tools read, write, back up or restore.
+/// Largest file the file tools write, edit, back up or restore (reads stream
+/// files of any size).
 pub const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024;
 
@@ -671,7 +672,7 @@ impl Workspace {
             Action::EditFile { path, old, new } => {
                 let path = self.resolve(path)?;
                 let expected = self.observed_hash(&path);
-                let content = self.read(&path)?;
+                let content = self.read_bounded(&path, Some(MAX_FILE))?;
                 self.record_write(
                     &path,
                     &replace(&content, old, new, false)?,
@@ -687,14 +688,15 @@ impl Workspace {
                 );
                 let path = self.resolve(path)?;
                 let expected = self.observed_hash(&path);
-                let content = patch::apply_edits(&self.read(&path)?, edits)?.content;
+                let content =
+                    patch::apply_edits(&self.read_bounded(&path, Some(MAX_FILE))?, edits)?.content;
                 self.record_write(&path, &content, expected.as_deref(), mutations)?
             }
             Action::ApplyPatch { path, patch, edits } => match (patch.as_deref(), edits.as_deref())
             {
                 (Some(diff), None) => {
                     let resolved = self.resolve(path)?;
-                    let content = self.read(&resolved)?;
+                    let content = self.read_bounded(&resolved, Some(MAX_FILE))?;
                     let outcome = patch::apply_unified_diff(&content, diff)?;
                     let expected = self.observed_hash(&resolved);
                     let receipt = self.record_write(
@@ -707,7 +709,7 @@ impl Workspace {
                 }
                 (None, Some(line_edits)) => {
                     let resolved = self.resolve(path)?;
-                    let content = self.read(&resolved)?;
+                    let content = self.read_bounded(&resolved, Some(MAX_FILE))?;
                     let outcome = patch::apply_edits(&content, line_edits)?;
                     let expected = self.observed_hash(&resolved);
                     let receipt = self.record_write(

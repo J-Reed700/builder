@@ -57,7 +57,6 @@ While a review runs:
 - **File writes are refused** in every approval mode, `--auto` and trusted included. That covers `write_file`, `edit_file`, `delete_file`, patches and write-capable subagents. A review reports what should change; it changes nothing. Shell commands still go through your normal approvals, since reviews need `git` and `rg`.
 - **Subagents run inside the turn.** A subagent cannot be sent to the background, where it could outlive the checkout the review removes.
 - **Background upkeep pauses.** Memory and code-index upkeep don't run in the review's checkout, and start again in yours when the review ends. Memory is set aside, so nothing learned in a disposable checkout is saved as project memory.
-- **The edit-focus guard is off**, as it is for `/escalate`.
 - **The model stays the same.** The review runs on the model the session is on. To review with your `routing.reviewer` model, `/escalate` first.
 
 The accepted report is the tool's result, and the model's last message presents it to you. Findings are sorted by severity, each with its evidence ids and second-check verdict, followed by every checklist item with its status.

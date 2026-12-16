@@ -62,13 +62,13 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "multi_edit",
-            "Apply several edits to one file in one atomic write; if any fails, none apply. Each edit is by text (old → new, matching exactly once unless replace_all) or by line (start_line–end_line → new; old, if given, must be those lines or occur in them). Line numbers count from the original file. Prefer this over several edit_file calls on one file. Requires approval; the original is backed up.",
+            "Apply several edits to one file in one atomic write; if any fails, none apply. Each edit is by text (old → new, matching exactly once unless replace_all) or by line (start_line–end_line → new; old, if given, must be those lines or occur in them). Line edits apply first (numbered against the original file), followed by text edits in order. Prefer this over several edit_file calls on one file. Requires approval; the original is backed up.",
             json!({"path":{"type":"string"},"edits":edits(MAX_EDITS)}),
             &["path", "edits"],
         ),
         schema(
             "apply_patch",
-            "Atomically patch one file with a unified diff (`patch`, `@@` hunks) or `edits` as in multi_edit: by text (old → new) or by line (start_line–end_line → new, 1-based inclusive; old, if given, must be those lines or occur in them). Applies nothing and explains on any mismatch. Requires approval; the original is backed up.",
+            "Atomically patch one file with a unified diff (`patch`, `@@` hunks) or `edits` as in multi_edit: by text (old → new) or by line (start_line–end_line → new, 1-based inclusive; old, if given, must be those lines or occur in them). Line edits apply first against original line numbers, then text edits in order. Applies nothing and explains on any mismatch. Requires approval; the original is backed up.",
             json!({"path":{"type":"string"},"patch":{"type":"string"},"edits":edits(MAX_PATCH_EDITS)}),
             &["path"],
         ),

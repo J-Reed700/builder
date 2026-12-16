@@ -3,6 +3,22 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+/// Zero-sized marker for a retired configuration key: saved files containing
+/// it still load, the value is discarded and never written back, and equality
+/// ignores whether the retired key appeared on disk.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Retired;
+
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let _ = Option::<u64>::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PipelineSettings {
@@ -86,45 +102,45 @@ pub struct PipelineSettings {
     /// done or the user stops it.
     #[doc(hidden)]
     #[serde(rename = "max_rounds", skip_serializing)]
-    pub retired_max_rounds: Option<u64>,
+    pub retired_max_rounds: Retired,
     #[doc(hidden)]
     #[serde(rename = "subagent_rounds", skip_serializing)]
-    pub retired_subagent_rounds: Option<u64>,
+    pub retired_subagent_rounds: Retired,
     /// Retired: failure recovery guides the model for as long as a failure
     /// streak lasts instead of ending the run after a set number of rounds.
     #[doc(hidden)]
     #[serde(rename = "failure_recovery_rounds", skip_serializing)]
-    pub retired_failure_recovery_rounds: Option<u64>,
+    pub retired_failure_recovery_rounds: Retired,
     /// Retired: a model is no longer told to conclude without tools after a
     /// set number of calls without new evidence.
     #[doc(hidden)]
     #[serde(rename = "progress_recovery_rounds", skip_serializing)]
-    pub retired_progress_recovery_rounds: Option<u64>,
+    pub retired_progress_recovery_rounds: Retired,
     /// Retired: a todo step that takes many calls no longer has search and
     /// reads paused until the model edits a file.
     #[doc(hidden)]
     #[serde(rename = "edit_focus_calls", skip_serializing)]
-    pub retired_edit_focus_calls: Option<u64>,
+    pub retired_edit_focus_calls: Retired,
     /// Retired: a research snapshot hashes every source file, whatever its
     /// size and however many there are, instead of failing past a limit.
     #[doc(hidden)]
     #[serde(rename = "snapshot_max_files", skip_serializing)]
-    pub retired_snapshot_max_files: Option<u64>,
+    pub retired_snapshot_max_files: Retired,
     #[doc(hidden)]
     #[serde(rename = "snapshot_max_file_bytes", skip_serializing)]
-    pub retired_snapshot_max_file_bytes: Option<u64>,
+    pub retired_snapshot_max_file_bytes: Retired,
     #[doc(hidden)]
     #[serde(rename = "snapshot_max_bytes", skip_serializing)]
-    pub retired_snapshot_max_bytes: Option<u64>,
+    pub retired_snapshot_max_bytes: Retired,
     /// Retired: candidate tests are not limited per user turn.
     #[doc(hidden)]
     #[serde(rename = "candidate_attempts", skip_serializing)]
-    pub retired_candidate_attempts: Option<u64>,
+    pub retired_candidate_attempts: Retired,
     /// Retired: a research review may run again after every fix, so a
     /// needs_work verdict never makes a verified finish impossible.
     #[doc(hidden)]
     #[serde(rename = "review_rounds", skip_serializing)]
-    pub retired_review_rounds: Option<u64>,
+    pub retired_review_rounds: Retired,
 }
 impl Default for PipelineSettings {
     fn default() -> Self {
@@ -195,16 +211,16 @@ impl Default for PipelineSettings {
             code_history_timeout_secs: 5,
             memory_min_similarity_percent: 25,
             memory_min_margin_percent: 3,
-            retired_max_rounds: None,
-            retired_subagent_rounds: None,
-            retired_failure_recovery_rounds: None,
-            retired_progress_recovery_rounds: None,
-            retired_edit_focus_calls: None,
-            retired_snapshot_max_files: None,
-            retired_snapshot_max_file_bytes: None,
-            retired_snapshot_max_bytes: None,
-            retired_candidate_attempts: None,
-            retired_review_rounds: None,
+            retired_max_rounds: Retired,
+            retired_subagent_rounds: Retired,
+            retired_failure_recovery_rounds: Retired,
+            retired_progress_recovery_rounds: Retired,
+            retired_edit_focus_calls: Retired,
+            retired_snapshot_max_files: Retired,
+            retired_snapshot_max_file_bytes: Retired,
+            retired_snapshot_max_bytes: Retired,
+            retired_candidate_attempts: Retired,
+            retired_review_rounds: Retired,
         }
     }
 }
@@ -242,6 +258,11 @@ fn retired(key: &str) -> Option<&'static str> {
 }
 
 impl PipelineSettings {
+    /// If `key` names a retired `pipeline.<key>` setting, why it was removed.
+    pub fn retired_reason(key: &str) -> Option<&'static str> {
+        retired(&key.replace('-', "_"))
+    }
+
     /// Every active `pipeline.<key>` setting name in struct order, derived from
     /// [`PipelineSettings::default`] so the list cannot drift from the fields.
     pub fn keys() -> Vec<String> {

@@ -26,9 +26,6 @@ pub const TOOL: &str = builder_tools::REVIEW_TOOL;
 /// Reports sent back before one is accepted as it stands.
 pub const CORRECTIONS: usize = 2;
 
-/// Evidence ids one finding or item may cite.
-pub const MAX_EVIDENCE: usize = 8;
-
 /// Output of one cited call the second check reads, at most.
 const EVIDENCE_BYTES: usize = 6000;
 
@@ -441,16 +438,13 @@ fn read_findings(
     findings
 }
 
-/// Problems with the ids at `path`: too many, or not a call this review made.
+/// Problems with the ids at `path`: any id not from a call this review made.
 fn cited(
     path: &str,
     ids: &[String],
     evidence: &HashMap<&str, &Evidence>,
     problems: &mut Vec<Problem>,
 ) {
-    if ids.len() > MAX_EVIDENCE {
-        problems.push(Problem::new(path, format!("at most {MAX_EVIDENCE} ids")));
-    }
     let unknown: BTreeSet<&str> = ids
         .iter()
         .map(|id| id.trim())

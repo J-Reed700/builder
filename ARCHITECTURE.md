@@ -440,7 +440,7 @@ Plan mode has one source (the router) and is enforced at one point: a tool call 
 
 A tool batch is processed as consecutive groups. Admission, claiming and committing stay sequential and durable; only execution is concurrent. A group is either one call, or a run of side-effect-free calls (list, read, search, subagent) up to `parallel_tools`. The first call of a group keeps the original stop-and-explain checks. A call that is not side-effect free ends the group and waits to lead the next one. Inspections run on blocking threads with a cloned `Workspace`. Results are committed and reported in call order, so the journal is identical to sequential execution. Such calls are claimed with `side_effect_free=1` (schema v13). An interrupted side-effect-free claim closes as a retryable failure, both when the agent resumes and inside `interrupt_turn`/`rewind`, instead of pausing for inspection. Legacy and mutating claims keep the uncertain path.
 
-`subagent` runs a complete `Agent` in a child session, created atomically with a `subagent_sessions` link to the parent session and call ID; one call starts at most one child. The child uses its own `Store` connection to the same journal. It gets the parent's profile with the research workflow, todos, subagents and automatic compaction disabled, a later focus guard, no round budget, no memory runtime, and `ApprovalMode::ReadOnly`. Its provider is `subagent::Delegated`, a view over the parent's model through the object-safe `builder_provider::DynProvider`. That view exposes only inspection tool schemas, and every nested agent has the same concrete type, so the recursive run is boxed once instead of instantiating an unbounded generic tower. Read-only approval independently denies anything a model requests outside that view. A semaphore bounds concurrent subagents. Children forward `SubagentProgress` events through a `RefCell` borrowed only for synchronous callbacks. The parent journal receives only the bounded report. It runs with `BudgetEnd::Report`: when its context reaches the compaction point (less room for the report and one larger retry), the run returns instead of compacting. When the child has not answered on its own, because its context filled or its run failed, its pending calls are closed and one tool-free request asks for a report. That request is retried once with a larger output allowance. If it still fails, the parent receives the child's evidence instead of an error: the paths it read, and each search or listing with what it found. Child sessions are excluded from session and chat listings, but `resolve` finds them for export.
+`subagent` runs a complete `Agent` in a child session, created atomically with a `subagent_sessions` link to the parent session and call ID; one call starts at most one child. The child uses its own `Store` connection to the same journal. It gets the parent's profile with the research workflow, todos, subagents and automatic compaction disabled, no round budget, no memory runtime, and `ApprovalMode::ReadOnly`. Its provider is `subagent::Delegated`, a view over the parent's model through the object-safe `builder_provider::DynProvider`. That view exposes only inspection tool schemas, and every nested agent has the same concrete type, so the recursive run is boxed once instead of instantiating an unbounded generic tower. Read-only approval independently denies anything a model requests outside that view. A semaphore bounds concurrent subagents. Children forward `SubagentProgress` events through a `RefCell` borrowed only for synchronous callbacks. The parent journal receives only the bounded report. It runs with `BudgetEnd::Report`: when its context reaches the compaction point (less room for the report and one larger retry), the run returns instead of compacting. When the child has not answered on its own, because its context filled or its run failed, its pending calls are closed and one tool-free request asks for a report. That request is retried once with a larger output allowance. If it still fails, the parent receives the child's evidence instead of an error: the paths it read, and each search or listing with what it found. Child sessions are excluded from session and chat listings, but `resolve` finds them for export.
 
 A worktree subagent applies its changes to the parent in two phases. Validation
 covers every changed file before anything is written: drift, path confinement,
@@ -491,11 +491,7 @@ Unplanned ordinary conversations retain their previous completion behavior. Runt
 
 Phase-specific procedures are derived from the newest 256 completed research
 records. Retrieval revalidates proof at use time and withholds stale procedure
-text. Original records remain accessible through explicit paginated history reads.
-Candidate attempts are counted from durable claims after the active user message;
-compaction and restart do not reset their bound. Candidate application rechecks
-source preconditions and never replays uncertain side effects. See
-[RESEARCH_RUNTIME.md](docs/RESEARCH_RUNTIME.md) for operations, limits and evaluation.
+text. Original records remain accessible through explicit paginated history reads. Candidate application rechecks source preconditions and never replays uncertain side effects. See [RESEARCH_RUNTIME.md](docs/RESEARCH_RUNTIME.md) for operations, limits and evaluation.
 
 ### Profile-local pipeline policy
 
@@ -513,9 +509,7 @@ the existing library API; the agent uses explicit policy-aware entry points.
 Disabling the completion gate changes final-answer enforcement, never source
 freshness or side-effect permission rules. Disabling review removes the model-review
 requirement, while a verified finish still requires current measured checks.
-Budgets flow to source snapshots, subprocess/LSP lifetimes, submodel generation,
-durable candidate counters and explicit history/retrieval pages. A smaller retrieval
-window cannot hide the acceptance plan; unavailable proof fails closed.
+Budgets flow to subprocess/LSP lifetimes, submodel generation, code indexing and explicit history/retrieval pages. A smaller retrieval window cannot hide the acceptance plan; unavailable proof fails closed.
 
 ### Repeated tool failures
 

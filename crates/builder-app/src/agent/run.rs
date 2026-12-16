@@ -931,8 +931,8 @@ fn analyze_round<P>(
             "Runtime tool failure recovery: repeated calls have failed. Read the recorded error and the operation-specific schema before trying again. For a failed exact-text edit, use current source from a targeted read to rebuild a minimal replacement; historical snippets are not current source. Preserve unrelated current values. A successful read does not erase earlier edit failures. Do not repeat identical invalid arguments. For research finish, supply only operation, outcome and explanation; verification_ids belong to review/learn. If no research plan is active, report completed work and actual results directly. A tool error is not successful evidence. If unable to correct the request, report unfinished work and the concrete blocker. Denials and uncertain outcomes remain binding.",
         ))
     } else {
-        // A streak that ends (a file change, a new message) closes its
-        // recovery; the next streak is announced afresh.
+        // A streak that ends (any successful call, a file change, or a new
+        // message) closes its recovery; the next streak is announced afresh.
         counters.failure_recoveries = 0;
         None
     };

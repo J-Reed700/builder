@@ -385,11 +385,13 @@ pub async fn execute_with_settings<P: Provider>(
     };
     value["builder_research"] = json!(1);
     // The work is done by now: a large result is shortened, never refused,
-    // or a check that ran would leave no record.
-    if execution::fit_output(&mut value, OUTPUT_BYTES)? {
-        value["trimmed"] = json!(
-            "Long text fields were shortened to fit this result; narrow the request to see one whole."
-        );
+    // or a check that ran would leave no record. Reserve room for the notice
+    // key so adding it stays within OUTPUT_BYTES.
+    const TRIMMED_NOTICE: &str =
+        "Long text fields were shortened to fit this result; narrow the request to see one whole.";
+    let trimmed_overhead = format!(r#","trimmed":"{TRIMMED_NOTICE}""#).len();
+    if execution::fit_output(&mut value, OUTPUT_BYTES.saturating_sub(trimmed_overhead))? {
+        value["trimmed"] = json!(TRIMMED_NOTICE);
     }
     Ok(serde_json::to_string(&value)?)
 }

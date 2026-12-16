@@ -426,7 +426,6 @@ impl LspPool {
         ensure!(
             !resolved_server.is_empty()
                 && resolved_server.len() <= 1024
-                && resolved_args.len() <= 8
                 && resolved_args.iter().all(|a| a.len() <= 1000),
             "Language server invocation exceeds bounds"
         );
@@ -827,33 +826,77 @@ async fn response(
 const RESULT_BYTES: usize = 20_000;
 
 /// Fit a language server's result within [`RESULT_BYTES`]: a list (of
-/// references, definitions or diagnostics) keeps the leading entries that
-/// fit, and the count of the rest is returned; long text is shortened. A
-/// large result is never refused, since the query has already run.
-fn fit_result(result: Value) -> Result<(Value, usize)> {
-    let size = |value: &Value| serde_json::to_string(value).map(|text| text.len());
-    let Value::Array(items) = result else {
-        let mut result = result;
-        crate::code::research::fit_output(&mut result, RESULT_BYTES)?;
+/// references, definitions or diagnostics — whether bare or inside a JSON-RPC
+/// `result` or `payload.diagnostics` envelope) keeps the leading entries that
+/// fit, and the count of the rest is returned; long text is shortened. A large
+/// result is never refused, since the query has already run.
+fn fit_result(mut result: Value) -> Result<(Value, usize)> {
+    if serde_json::to_string(&result)?.len() <= RESULT_BYTES {
         return Ok((result, 0));
+    }
+    let omitted = if let Some(items) = result.as_array_mut() {
+        trim_array_in_place(items, 2)?
+    } else if result.get("result").is_some_and(Value::is_array) {
+        trim_envelope_array(&mut result, |root| {
+            root.get_mut("result").and_then(Value::as_array_mut)
+        })?
+    } else if result
+        .get("payload")
+        .and_then(|payload| payload.get("diagnostics"))
+        .is_some_and(Value::is_array)
+    {
+        trim_envelope_array(&mut result, |root| {
+            root.get_mut("payload")
+                .and_then(|payload| payload.get_mut("diagnostics"))
+                .and_then(Value::as_array_mut)
+        })?
+    } else {
+        0
     };
-    if size(&Value::Array(items.clone()))? <= RESULT_BYTES {
-        return Ok((Value::Array(items), 0));
+    if serde_json::to_string(&result)?.len() > RESULT_BYTES {
+        crate::code::research::fit_output(&mut result, RESULT_BYTES)?;
     }
-    // The longest prefix that fits, at least one entry.
-    let (mut low, mut high) = (1, items.len());
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if size(&Value::Array(items[..middle].to_vec()))? <= RESULT_BYTES {
-            low = middle;
-        } else {
-            high = middle - 1;
+    Ok((result, omitted))
+}
+
+fn trim_envelope_array(
+    root: &mut Value,
+    locate: impl Fn(&mut Value) -> Option<&mut Vec<Value>>,
+) -> Result<usize> {
+    let mut items = {
+        let Some(slot) = locate(root) else {
+            return Ok(0);
+        };
+        std::mem::take(slot)
+    };
+    let overhead = serde_json::to_string(root)?.len();
+    let omitted = trim_array_in_place(&mut items, overhead)?;
+    if let Some(slot) = locate(root) {
+        *slot = items;
+    }
+    Ok(omitted)
+}
+
+/// Keep the longest prefix of `items` (at least one entry when non-empty)
+/// whose serialized JSON fits within [`RESULT_BYTES`] given `overhead` bytes
+/// for the enclosing structure (including the array's `[]` brackets).
+fn trim_array_in_place(items: &mut Vec<Value>, overhead: usize) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut used = overhead;
+    let mut kept = 0usize;
+    for (index, item) in items.iter().enumerate() {
+        let added = serde_json::to_string(item)?.len() + usize::from(index > 0);
+        if index > 0 && used.saturating_add(added) > RESULT_BYTES {
+            break;
         }
+        used = used.saturating_add(added);
+        kept = index + 1;
     }
-    let omitted = items.len() - low;
-    let mut kept = Value::Array(items.into_iter().take(low).collect());
-    crate::code::research::fit_output(&mut kept, RESULT_BYTES)?;
-    Ok((kept, omitted))
+    let omitted = items.len() - kept;
+    items.truncate(kept);
+    Ok(omitted)
 }
 
 #[cfg(test)]
@@ -865,15 +908,39 @@ mod tests {
         let references: Vec<Value> = (0..2000)
             .map(|i| json!({"uri":format!("file:///src/f{i}.rs"),"range":{"start":{"line":i,"character":0},"end":{"line":i,"character":4}}}))
             .collect();
-        let (kept, omitted) = fit_result(Value::Array(references)).unwrap();
-        let kept_len = kept.as_array().unwrap().len();
-        assert!(kept_len > 50, "{kept_len}");
-        assert_eq!(kept_len + omitted, 2000);
+
+        // JSON-RPC envelope (textDocument/references and textDocument/definition).
+        let (kept, omitted) = fit_result(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": references,
+        }))
+        .unwrap();
+        let kept_refs = kept["result"].as_array().unwrap();
+        assert!(kept_refs.len() > 50, "{}", kept_refs.len());
+        assert_eq!(kept_refs.len() + omitted, 2000);
         assert!(serde_json::to_string(&kept).unwrap().len() <= RESULT_BYTES);
-        assert_eq!(kept[0]["uri"], "file:///src/f0.rs");
+        assert_eq!(kept_refs[0]["uri"], "file:///src/f0.rs");
+
+        // Diagnostics envelope (textDocument/publishDiagnostics).
+        let diagnostics: Vec<Value> = (0..500)
+            .map(|i| json!({"severity":1,"message":format!("diagnostic #{i}: type mismatch in expression"),"range":{"start":{"line":i,"character":0},"end":{"line":i,"character":4}}}))
+            .collect();
+        let (kept_diag, omitted_diag) = fit_result(json!({
+            "received": true,
+            "payload": {"uri": "file:///src/lib.rs", "diagnostics": diagnostics},
+        }))
+        .unwrap();
+        let kept_list = kept_diag["payload"]["diagnostics"].as_array().unwrap();
+        assert!(kept_list.len() > 20, "{}", kept_list.len());
+        assert_eq!(kept_list.len() + omitted_diag, 500);
+        assert!(serde_json::to_string(&kept_diag).unwrap().len() <= RESULT_BYTES);
+        assert_eq!(kept_diag["payload"]["uri"], "file:///src/lib.rs");
+
         // A small result is untouched.
-        let (small, omitted) = fit_result(json!([{"uri":"file:///a.rs"}])).unwrap();
-        assert_eq!((small, omitted), (json!([{"uri":"file:///a.rs"}]), 0));
+        let small_env = json!({"jsonrpc":"2.0","id":1,"result":[{"uri":"file:///a.rs"}]});
+        let (small, omitted) = fit_result(small_env.clone()).unwrap();
+        assert_eq!((small, omitted), (small_env, 0));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::{Action, Workspace};
 use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::{
-    domain::memory::{digest, digest_reader},
+    domain::memory::{copy_and_digest, digest, digest_reader},
     domain::research::{Artifact, Observation, Patch, Phase, Selector},
 };
 use serde_json::{Value, json};
@@ -19,17 +19,17 @@ pub fn definition() -> Value {
     let artifact = json!({"type":"object","properties":{"path":{"type":"string"},"selector":selector},"required":["path","selector"],"additionalProperties":false});
     let text = json!({"type":"string"});
     let strings = json!({"type":"array","items":{"type":"string"}});
-    let criteria = json!({"type":"array","items":{"type":"string"},"minItems":1});
+    let nonempty_strings = json!({"type":"array","items":{"type":"string"},"minItems":1});
     let properties = json!({
         "operation":{"type":"string","enum":["plan","review","finish","observe","symbols","semantic","hypothesis","verify","recheck","candidate_test","candidate_apply","learn","retire","recall","history_search","history_read","analyze","status"]},
-        "criteria":criteria,"outcome":{"type":"string","enum":["verified","unverified","blocked"]},"explanation":text,
+        "criteria":nonempty_strings,"outcome":{"type":"string","enum":["verified","unverified","blocked"]},"explanation":text,
         "artifacts":{"type":"array","items":artifact,"minItems":1},"dependencies":{"type":"array","items":artifact,"minItems":1},
         "server":text,"args":strings,"path":text,"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0},"feature":{"type":"string","enum":["definition","references","diagnostics"]},
-        "query":text,"glob":text,"claim":text,"falsification":text,"evidence_ids":strings,"hypothesis_id":text,
+        "query":text,"glob":text,"claim":text,"falsification":text,"evidence_ids":nonempty_strings,"hypothesis_id":text,
         "criterion":text,"command":text,"timeout_secs":{"type":"integer","minimum":1},
         "patches":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":text,"source_hash":text,"old":text,"new":text},"required":["path","source_hash","old","new"],"additionalProperties":false}},
         "candidate_id":text,"verification_id":text,"key":text,"phase":{"type":"string","enum":["locate","diagnose","implement","verify"]},
-        "procedure":text,"applicability":text,"verification_ids":strings,"supersedes":text,"reason":text,
+        "procedure":text,"applicability":text,"verification_ids":nonempty_strings,"supersedes":text,"reason":text,
         "before_seq":{"type":"integer"},"include_archived":{"type":"boolean"},"seq":{"type":"integer"},"offset":{"type":"integer","minimum":0},"question":text
     });
     // Keep the discriminated union separate from object properties. llama.cpp's
@@ -148,36 +148,84 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
 /// statuses stay whole.
 const FIT_FLOOR: usize = 256;
 
+/// Object keys (and their subtrees) that carry persisted protocol identity,
+/// artifact selectors, or verification criteria and must never be mutated by
+/// output trimming.
+fn is_protected_key(key: &str) -> bool {
+    matches!(
+        key,
+        "artifact"
+            | "command"
+            | "criterion"
+            | "criteria"
+            | "missing_criteria"
+            | "uri"
+            | "path"
+            | "hash"
+            | "source_hash"
+            | "id"
+            | "check"
+            | "hypothesis_id"
+            | "verification_ids"
+            | "evidence_ids"
+            | "key"
+            | "phase"
+            | "outcome"
+            | "verdict"
+            | "state"
+            | "applied"
+    )
+}
+
 /// Fit `value` within `budget` serialized bytes by shortening its longest
-/// strings, each to the same length and never below [`FIT_FLOOR`] bytes, with
-/// a marker saying how much was cut. The structure, every key, number and
-/// short string stays as it was, so the result still parses as what it is.
-/// Returns whether anything was cut; a value whose strings are all short is
-/// returned whole, whatever its size, since a result is never refused.
+/// non-protected display strings, each to at most `cap` bytes (never below
+/// [`FIT_FLOOR`]), with a marker saying how much was cut. Protocol identity,
+/// artifact selectors, criteria, commands, URIs, hashes, and short strings
+/// stay whole so persisted research records remain valid and verifiable.
+/// Returns whether `value` became strictly smaller; never grows any string.
 pub fn fit_output(value: &mut Value, budget: usize) -> Result<bool> {
     fn longest(value: &Value) -> usize {
         match value {
             Value::String(text) => text.len(),
             Value::Array(items) => items.iter().map(longest).max().unwrap_or(0),
-            Value::Object(map) => map.values().map(longest).max().unwrap_or(0),
+            Value::Object(map) => map
+                .iter()
+                .filter(|(key, _)| !is_protected_key(key))
+                .map(|(_, val)| longest(val))
+                .max()
+                .unwrap_or(0),
             _ => 0,
         }
     }
     fn cut(value: &mut Value, cap: usize) {
         match value {
             Value::String(text) if text.len() > cap => {
-                let kept = text.floor_char_boundary(cap);
+                // Upper bound on marker bytes so the trimmed length never
+                // exceeds `cap` and stays monotonically non-decreasing in `cap`.
+                let max_marker = format!("…[{} bytes trimmed]", text.len()).len();
+                let kept = text.floor_char_boundary(cap.saturating_sub(max_marker));
                 let removed = text.len() - kept;
-                text.truncate(kept);
-                text.push_str(&format!("…[{removed} bytes trimmed]"));
+                let marker = format!("…[{removed} bytes trimmed]");
+                if kept + marker.len() < text.len() {
+                    text.truncate(kept);
+                    text.push_str(&marker);
+                }
             }
             Value::Array(items) => items.iter_mut().for_each(|item| cut(item, cap)),
-            Value::Object(map) => map.values_mut().for_each(|item| cut(item, cap)),
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    if !is_protected_key(key) {
+                        cut(item, cap);
+                    }
+                }
+            }
             _ => {}
         }
     }
     let size = |value: &Value| serde_json::to_string(value).map(|text| text.len());
-    if size(value)? <= budget || longest(value) <= FIT_FLOOR {
+    let original_size = size(value)?;
+    let max_len = longest(value);
+    if original_size <= budget || max_len <= FIT_FLOOR {
         return Ok(false);
     }
     let trimmed = |cap: usize| {
@@ -185,8 +233,8 @@ pub fn fit_output(value: &mut Value, budget: usize) -> Result<bool> {
         cut(&mut copy, cap);
         copy
     };
-    // The largest cap that fits, or the floor when none does.
-    let (mut low, mut high) = (FIT_FLOOR, longest(value));
+    // The largest cap in FIT_FLOOR..=max_len that fits, or the floor when none does.
+    let (mut low, mut high) = (FIT_FLOOR, max_len);
     while low + 1 < high {
         let middle = low + (high - low) / 2;
         if size(&trimmed(middle))? <= budget {
@@ -195,7 +243,11 @@ pub fn fit_output(value: &mut Value, budget: usize) -> Result<bool> {
             high = middle;
         }
     }
-    *value = trimmed(low);
+    let candidate = trimmed(low);
+    if size(&candidate)? >= original_size {
+        return Ok(false);
+    }
+    *value = candidate;
     Ok(true)
 }
 
@@ -251,16 +303,21 @@ impl Snapshot {
             if workspace.is_protected(relative) {
                 continue;
             }
+            let is_symlink = entry.path_is_symlink();
+            if !is_symlink && !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
             let path = relative
                 .to_str()
                 .context("Non-UTF8 source path")?
                 .to_owned();
-            if entry.path_is_symlink() {
-                let target = std::fs::read_link(entry.path())?;
+            if is_symlink {
+                let target = match std::fs::read_link(entry.path()) {
+                    Ok(target) => target,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 entries.insert(path, Entry::Link { target });
-                continue;
-            }
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
             let source = workspace.resolve(&path)?;
@@ -271,7 +328,11 @@ impl Snapshot {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            let permissions = file.metadata()?.permissions();
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                continue;
+            }
+            let permissions = metadata.permissions();
             let digest = digest_reader(file)?;
             entries.insert(
                 path,
@@ -293,7 +354,14 @@ impl Snapshot {
                     ..
                 } => (path, digest.clone(), format!("{permissions:?}")),
                 Entry::Link { target } => {
-                    (path, format!("symlink:{}", target.display()), String::new())
+                    let encoded = match target.to_str() {
+                        Some(utf8) => format!("symlink:{utf8}"),
+                        None => format!(
+                            "symlink-raw:{}",
+                            digest(target.as_os_str().as_encoded_bytes())
+                        ),
+                    };
+                    (path, encoded, String::new())
                 }
             })
             .collect::<Vec<_>>();
@@ -305,8 +373,9 @@ impl Snapshot {
     pub fn summary(&self) -> Value {
         json!({"hash":self.hash,"files":self.entries.len(),"scope":"all nonignored files including hidden files; excludes .git, .builder, target, node_modules, __pycache__; symlinks count by their target; external services, environment and ignored dependencies require explicit checks"})
     }
-    /// Copy the source into `root`, each file checked against its recorded
-    /// digest as it is copied, so the copy is exactly what was hashed.
+    /// Copy the source into `root`, hashing the copied bytes in the same
+    /// streaming pass so the copy is verified against its recorded digest
+    /// without reading the destination back from disk.
     fn copy_to(&self, root: &std::path::Path) -> Result<()> {
         for (path, entry) in &self.entries {
             let dest = root.join(path);
@@ -317,9 +386,15 @@ impl Snapshot {
                     digest,
                     permissions,
                 } => {
-                    std::fs::copy(source, &dest)?;
+                    let mut input = std::fs::File::open(source)?;
                     ensure!(
-                        &digest_reader(std::fs::File::open(&dest)?)? == digest,
+                        input.metadata()?.is_file(),
+                        "{path} is no longer a regular file; run the candidate again"
+                    );
+                    let mut output = std::fs::File::create(&dest)?;
+                    let copied_digest = copy_and_digest(&mut input, &mut output)?;
+                    ensure!(
+                        &copied_digest == digest,
                         "{path} changed while the source was being copied; run the candidate again"
                     );
                     std::fs::set_permissions(&dest, permissions.clone())?;
@@ -491,10 +566,18 @@ pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result
     let mut scanned = 0;
     for path in &files {
         let path = path.to_string_lossy();
-        let Ok(content) = workspace.read(&workspace.resolve(&path)?) else {
+        let Ok(resolved) = workspace.resolve(&path) else {
+            continue;
+        };
+        let Ok(content) = workspace.read(&resolved) else {
             continue;
         };
         scanned += 1;
+        let mut file_hash: Option<String> = None;
+        let hash = |slot: &mut Option<String>| {
+            slot.get_or_insert_with(|| digest(content.as_bytes()))
+                .clone()
+        };
         if path.ends_with(".rs") {
             if let Ok(ast) = syn::parse_file(&content) {
                 let mut visitor = Symbols {
@@ -503,7 +586,7 @@ pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result
                 };
                 visitor.visit_file(&ast);
                 for (kind, line) in visitor.found.into_iter().take(40 - matches.len()) {
-                    matches.push(json!({"path":path,"line":line,"kind":kind,"source_hash":digest(content.as_bytes())}));
+                    matches.push(json!({"path":path,"line":line,"kind":kind,"source_hash":hash(&mut file_hash)}));
                 }
             }
         } else {
@@ -512,7 +595,7 @@ pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
                     .any(|token| token == query)
                 {
-                    matches.push(json!({"path":path,"line":line+1,"kind":"lexical_candidate","source_hash":digest(content.as_bytes())}));
+                    matches.push(json!({"path":path,"line":line+1,"kind":"lexical_candidate","source_hash":hash(&mut file_hash)}));
                 }
                 if matches.len() == 40 {
                     break;
@@ -744,6 +827,50 @@ mod tests {
         assert_eq!(value["verification"]["exit_code"], 0);
         assert!(value["output"].as_str().unwrap().contains("bytes trimmed]"));
         assert!(value["stderr"].as_str().unwrap().contains("bytes trimmed]"));
+
+        // Protocol identity fields (command, criterion, artifact anchor/path, uri)
+        // stay whole even when they exceed FIT_FLOOR, while long previews shrink.
+        let long_anchor = "fn anchor_line() {}\n".repeat(40); // > 256 bytes
+        let long_command = format!("cargo test -- {}", "arg ".repeat(100));
+        let long_criterion = format!("Criterion: {}", "verify contract ".repeat(30));
+        let mut verify_result = json!({
+            "command": long_command,
+            "criterion": long_criterion,
+            "observations": [{
+                "artifact": {
+                    "path": "src/deep/module.rs",
+                    "selector": {"kind": "anchor", "text": long_anchor}
+                },
+                "hash": hash,
+                "source_hash": hash,
+                "excerpt": "e".repeat(25_000),
+            }],
+            "output": "o".repeat(25_000),
+        });
+        assert!(fit_output(&mut verify_result, 30_000).unwrap());
+        assert!(serde_json::to_string(&verify_result).unwrap().len() <= 30_000);
+        assert_eq!(verify_result["command"], long_command);
+        assert_eq!(verify_result["criterion"], long_criterion);
+        assert_eq!(
+            verify_result["observations"][0]["artifact"]["selector"]["text"],
+            long_anchor
+        );
+        assert!(
+            verify_result["output"]
+                .as_str()
+                .unwrap()
+                .contains("bytes trimmed]")
+        );
+
+        // Strings just above FIT_FLOOR are never grown by the trim marker.
+        let mut barely_over: Value = (0..100).map(|_| json!("a".repeat(FIT_FLOOR + 5))).collect();
+        let before_len = serde_json::to_string(&barely_over).unwrap().len();
+        let changed = fit_output(&mut barely_over, 1_000).unwrap();
+        let after_len = serde_json::to_string(&barely_over).unwrap().len();
+        assert!(after_len <= before_len);
+        if changed {
+            assert!(after_len < before_len);
+        }
 
         // A small value, or one whose strings are all short, is left whole.
         let mut small = json!({"id": "call-1"});
