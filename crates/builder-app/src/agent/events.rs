@@ -60,17 +60,6 @@ pub enum AgentEvent {
     ExplorationRecovery {
         calls: usize,
     },
-    /// The model reached the progress check without new evidence or a file
-    /// change and was nudged to commit. Repeats at each further multiple.
-    ProgressNudge {
-        calls: usize,
-        /// Current todo item and item count, when a list is active.
-        step: Option<(usize, usize)>,
-        /// Reads of a file that was already read since the last file change.
-        repeated_reads: usize,
-        /// The nudge recommended writing a todo list.
-        planning: bool,
-    },
     MemoryNotice(String),
     /// The runtime told the model it is repeating itself. The user sees the
     /// same warning, so a developing loop is visible before the guard stops it.
@@ -88,15 +77,6 @@ pub enum AgentEvent {
         detail: String,
         note: Option<String>,
         failed: bool,
-    },
-    /// The current todo item went too long without a file change, so Builder
-    /// narrowed the tools to finishing it. Emitted once per stage per run.
-    EditFocus {
-        calls: usize,
-        /// Item number and list length.
-        step: (usize, usize),
-        /// `read_file` is still offered.
-        reads: bool,
     },
     /// A todo list was recorded. Emitted after its `ToolFinished`.
     TodosUpdated(builder_core::domain::todo::List),

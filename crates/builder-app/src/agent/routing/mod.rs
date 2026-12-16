@@ -301,7 +301,7 @@ pub struct MacroPhaseRouter {
     /// explicitly.
     unavailable: BTreeSet<Target>,
     /// The journal length at which a stall escalation handed the conversation
-    /// to the reviewer; the no-progress budget counts from there. Kept here,
+    /// to the reviewer; the stall count starts from there. Kept here,
     /// not in a run, because the session stays on the reviewer when a run is
     /// interrupted and `/retry` starts another.
     stall_handoff: usize,
@@ -612,7 +612,7 @@ impl MacroPhaseRouter {
         self.profile_switches
     }
 
-    /// The journal length from which the no-progress budget counts: where a
+    /// The journal length from which the stall count starts: where a
     /// stall escalation handed the conversation over, or `0`.
     pub fn stall_handoff(&self) -> usize {
         self.stall_handoff

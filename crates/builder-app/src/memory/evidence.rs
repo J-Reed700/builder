@@ -38,8 +38,8 @@ impl MemoryRuntime {
         ids: &[String],
     ) -> Result<Vec<Evidence>> {
         ensure!(
-            !ids.is_empty() && ids.len() <= 8,
-            "Findings need 1–8 successful read_file evidence IDs"
+            !ids.is_empty(),
+            "Findings need at least one successful read_file evidence ID"
         );
         let mut out = Vec::new();
         for id in ids {

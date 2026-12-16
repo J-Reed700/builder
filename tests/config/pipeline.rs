@@ -54,7 +54,7 @@ fn cli_persists_profile_scoped_settings_atomically_and_overrides_are_transient()
                 "set",
                 "candidates=false",
                 "review=false",
-                "candidate-attempts=7",
+                "failure-check-calls=7",
                 "completion_retries=0"
             ]
         )
@@ -65,7 +65,7 @@ fn cli_persists_profile_scoped_settings_atomically_and_overrides_are_transient()
     let other = &config.profiles["other"];
     assert!(!other.pipeline.candidates);
     assert!(!other.pipeline.review);
-    assert_eq!(other.pipeline.candidate_attempts, 7);
+    assert_eq!(other.pipeline.failure_check_calls, 7);
     assert!(config.profiles["local"].pipeline.candidates);
     let original = std::fs::read(home.path().join("config.toml")).unwrap();
     let show = cli(
@@ -89,11 +89,12 @@ fn cli_persists_profile_scoped_settings_atomically_and_overrides_are_transient()
         std::fs::read(home.path().join("config.toml")).unwrap()
     );
     for settings in [
-        vec!["analysis=false", "candidate_attempts=0"],
+        vec!["analysis=false", "failure_check_calls=0"],
         vec!["unknown=true"],
         vec!["enabled=yes"],
         vec!["analysis_output_tokens=999999"],
-        vec!["snapshot_max_bytes=-1"],
+        vec!["parallel_tools=-1"],
+        vec!["review_rounds=3"],
     ] {
         let mut args = vec!["--profile", "other", "config", "pipeline", "set"];
         args.extend(settings);
@@ -157,8 +158,8 @@ fn legacy_profiles_keep_defaults_and_all_typed_settings_validate() {
     assert!(toml::from_str::<Profile>("[pipeline]\nunknown=true\n").is_err());
     for setting in [
         "analysis_timeout_secs=0",
-        "review_rounds=0",
-        "review_rounds=9",
+        "failure_check_calls=0",
+        "failure_check_calls=101",
     ] {
         let invalid: Profile = toml::from_str(&format!("[pipeline]\n{setting}\n")).unwrap();
         assert!(invalid.validate().is_err(), "{setting}");
@@ -530,7 +531,7 @@ async fn every_feature_toggle_rejects_its_operations_before_work_starts() {
 }
 
 #[tokio::test]
-async fn configured_snapshot_history_and_analysis_bounds_are_enforced() {
+async fn configured_history_and_analysis_bounds_are_enforced() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("contract.json"), "{}").unwrap();
@@ -545,29 +546,6 @@ async fn configured_snapshot_history_and_analysis_bounds_are_enforced() {
         .unwrap();
     let seq = store.latest_user_seq(&session).unwrap();
     let provider = Replies::new(vec![]);
-    for setting in [
-        "snapshot_max_files=1",
-        "snapshot_max_file_bytes=1",
-        "snapshot_max_bytes=1",
-    ] {
-        let settings = PipelineSettings::default()
-            .updated(&[setting.into()])
-            .unwrap();
-        assert!(
-            research::execute_with_settings(
-                &provider,
-                &store,
-                &session,
-                &workspace,
-                &verify(),
-                32768,
-                &settings
-            )
-            .await
-            .is_err()
-        );
-        assert!(!root.path().join("must_not_exist").exists());
-    }
     let settings = PipelineSettings {
         history_page_bytes: 256,
         history_search_results: 1,
@@ -827,14 +805,20 @@ fn research_schemas_reject_cross_operation_fields_and_require_decoder_inputs() {
 
 #[test]
 fn retired_round_budgets_still_load_but_are_no_longer_settings() {
-    // Saved before round budgets were removed.
+    // Saved before round budgets and call-count tool pauses were removed.
     let saved: builder_config::PipelineSettings = toml::from_str(
-        "max_rounds = 100\nsubagent_rounds = 30\nfailure_recovery_rounds = 3\nparallel_tools = 4",
+        "max_rounds = 100\nsubagent_rounds = 30\nfailure_recovery_rounds = 3\nprogress_recovery_rounds = 88\nedit_focus_calls = 16\nparallel_tools = 4",
     )
     .unwrap();
     assert_eq!(saved.parallel_tools, 4);
     let written = toml::to_string(&saved).unwrap();
-    for key in ["max_rounds", "subagent_rounds", "failure_recovery_rounds"] {
+    for key in [
+        "max_rounds",
+        "subagent_rounds",
+        "failure_recovery_rounds",
+        "progress_recovery_rounds",
+        "edit_focus_calls",
+    ] {
         assert!(!written.contains(key), "{key} written back");
     }
     for key in [
@@ -842,6 +826,9 @@ fn retired_round_budgets_still_load_but_are_no_longer_settings() {
         "max-rounds",
         "subagent_rounds",
         "failure_recovery_rounds",
+        "progress_recovery_rounds",
+        "edit_focus_calls",
+        "edit-focus-calls",
     ] {
         let error = saved.updated(&[format!("{key}=50")]).unwrap_err();
         assert!(error.to_string().contains("was removed"), "{error}");
@@ -871,14 +858,12 @@ fn commands_have_no_time_limit_unless_the_model_or_the_user_sets_one() {
 fn runtime_budgets_default_migrate_validate_and_persist() {
     let settings: builder_config::PipelineSettings = serde_json::from_str("{}").unwrap();
     assert_eq!(settings.progress_check_calls, 12);
-    assert_eq!(settings.progress_recovery_rounds, 88);
-    assert_eq!(settings.max_no_progress_calls(), 100);
     assert_eq!(settings.failure_check_calls, 3);
     assert_eq!(settings.identical_shell_calls, 3);
     assert_eq!(settings.tool_calls_per_response, 128);
     for assignment in [
         "progress_check_calls=0",
-        "progress_recovery_rounds=1001",
+        "progress_check_calls=1001",
         "failure_check_calls=101",
         "identical_shell_calls=0",
         "tool_calls_per_response=129",
@@ -895,7 +880,6 @@ fn runtime_budgets_default_migrate_validate_and_persist() {
                 "pipeline",
                 "set",
                 "progress_check_calls=40",
-                "progress_recovery_rounds=210",
                 "failure_check_calls=5",
                 "identical_shell_calls=4",
                 "tool_calls_per_response=24",
@@ -907,8 +891,6 @@ fn runtime_budgets_default_migrate_validate_and_persist() {
     let loaded = Config::load(home.path()).unwrap();
     let pipeline = &loaded.profiles["local"].pipeline;
     assert_eq!(pipeline.progress_check_calls, 40);
-    assert_eq!(pipeline.progress_recovery_rounds, 210);
-    assert_eq!(pipeline.max_no_progress_calls(), 250);
     assert_eq!(pipeline.failure_check_calls, 5);
     assert_eq!(pipeline.identical_shell_calls, 4);
     assert_eq!(pipeline.tool_calls_per_response, 24);

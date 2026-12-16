@@ -1,6 +1,6 @@
 //! Bounded, language-aware code snapshotting. Parsing stays in the tool layer;
 //! durable generation publication stays in `builder-core`.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
     code_index::{CodeChunk, CodeIndexFile, CodeIndexSnapshot},
@@ -17,6 +17,11 @@ const CHUNK_LINES: usize = 120;
 const CHUNK_BYTES: usize = 7_000;
 const CHUNK_OVERLAP: usize = 12;
 
+/// Index the checkout's source files in path order. The `code_index_max_*`
+/// budgets bound what one build reads and stores: a file past one of them is
+/// left out and counted in `skipped`, never a reason to publish no index, so
+/// a large checkout still gets an index of what fits and `code_search` says
+/// how much it does not cover.
 pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<CodeIndexSnapshot> {
     settings.validate()?;
     let mut files = Vec::new();
@@ -27,6 +32,8 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         .hidden(false)
         .require_git(false)
         .follow_links(false)
+        // Path order, so the files a budget leaves out are the same each build.
+        .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(|entry| {
             !matches!(
                 entry.file_name().to_str(),
@@ -44,7 +51,12 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         })
         .build();
     for entry in walker {
-        let entry = entry?;
+        // An entry that cannot be read (a directory without permission, a
+        // file removed mid-walk by a build) is left out, not a failed index.
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -55,36 +67,40 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         let Some(language) = language(relative) else {
             continue;
         };
-        ensure!(
-            files.len() < settings.code_index_max_files,
-            "Code index exceeds configured file limit; previous generation remains active"
-        );
-        let size = entry.metadata()?.len() as usize;
-        if size > settings.code_index_max_file_bytes {
+        let Ok(metadata) = entry.metadata() else {
+            skipped += 1;
+            continue;
+        };
+        let size = metadata.len() as usize;
+        if files.len() >= settings.code_index_max_files
+            || size > settings.code_index_max_file_bytes
+            || source_bytes.saturating_add(size) > settings.code_index_max_bytes
+        {
             skipped += 1;
             continue;
         }
-        ensure!(
-            source_bytes.saturating_add(size) <= settings.code_index_max_bytes,
-            "Code index exceeds configured total byte limit; previous generation remains active"
-        );
         // Index paths use `/` on every platform so they join with git history
         // and read the same in model-facing output; `Path` accepts them back.
-        let path = relative
+        let Some(parts) = relative
             .components()
-            .map(|component| {
-                component
-                    .as_os_str()
-                    .to_str()
-                    .context("Non-UTF8 source path")
-            })
-            .collect::<Result<Vec<_>>>()?
-            .join("/");
+            .map(|component| component.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()
+        else {
+            // A path that is not UTF-8 cannot be named in model output.
+            skipped += 1;
+            continue;
+        };
+        let path = parts.join("/");
         let mut bytes = Vec::with_capacity(size);
-        std::fs::File::open(workspace.resolve(&path)?)?
-            .take(settings.code_index_max_file_bytes as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > settings.code_index_max_file_bytes {
+        let read = workspace
+            .resolve(&path)
+            .and_then(|resolved| Ok(std::fs::File::open(resolved)?))
+            .and_then(|file| {
+                Ok(file
+                    .take(settings.code_index_max_file_bytes as u64 + 1)
+                    .read_to_end(&mut bytes)?)
+            });
+        if read.is_err() || bytes.len() > settings.code_index_max_file_bytes {
             skipped += 1;
             continue;
         }
@@ -98,10 +114,10 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         }
         let file_hash = digest(content.as_bytes());
         let mut file_chunks = chunk_file(&path, language, &file_hash, &content)?;
-        ensure!(
-            chunks.len().saturating_add(file_chunks.len()) <= settings.code_index_max_chunks,
-            "Code index exceeds configured chunk limit; previous generation remains active"
-        );
+        if chunks.len().saturating_add(file_chunks.len()) > settings.code_index_max_chunks {
+            skipped += 1;
+            continue;
+        }
         source_bytes += content.len();
         files.push(CodeIndexFile {
             path,
@@ -626,21 +642,51 @@ mod tests {
     }
 
     #[test]
-    fn exceeding_complete_generation_bound_fails_instead_of_publishing_a_prefix() {
+    fn a_checkout_past_a_budget_indexes_what_fits_and_counts_the_rest() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.rs"), "fn a() {}\n").unwrap();
         std::fs::write(root.path().join("b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.path().join("c.rs"), "fn c() {}\n").unwrap();
         let workspace = Workspace::unenforced(root.path()).unwrap();
         let settings = PipelineSettings {
-            code_index_max_files: 1,
+            code_index_max_files: 2,
             ..Default::default()
         };
-        assert!(
-            capture(&workspace, &settings)
-                .unwrap_err()
-                .to_string()
-                .contains("previous generation")
+        let snapshot = capture(&workspace, &settings).unwrap();
+        let paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "b.rs"]);
+        assert_eq!(snapshot.skipped, 1);
+        // The same files each build.
+        assert_eq!(
+            capture(&workspace, &settings).unwrap().snapshot_hash,
+            snapshot.snapshot_hash
         );
+        let settings = PipelineSettings {
+            code_index_max_chunks: 1,
+            ..Default::default()
+        };
+        let snapshot = capture(&workspace, &settings).unwrap();
+        assert_eq!(snapshot.chunks.len(), 1);
+        assert_eq!(snapshot.skipped, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_left_out_of_the_index_not_a_failed_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let locked = root.path().join("b.rs");
+        std::fs::write(&locked, "fn b() {}\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_ok() {
+            return; // Running as root: nothing is unreadable.
+        }
+        let workspace = Workspace::unenforced(root.path()).unwrap();
+        let snapshot = capture(&workspace, &PipelineSettings::default()).unwrap();
+        let paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs"]);
+        assert_eq!(snapshot.skipped, 1);
     }
 
     #[test]

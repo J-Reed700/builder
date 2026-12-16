@@ -62,33 +62,14 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "multi_edit",
-            "Apply several exact-text replacements to one file in a single atomic write. Edits apply in order, each to the result of the previous one. Each old text must match exactly once unless replace_all is true. If any edit fails, none are applied. Prefer this over several edit_file calls on one file. Requires approval; the original is backed up.",
-            json!({"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"object","properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old","new"],"additionalProperties":false}}}),
+            "Apply several edits to one file in one atomic write; if any fails, none apply. Each edit is by text (old → new, matching exactly once unless replace_all) or by line (start_line–end_line → new; old, if given, must be those lines or occur in them). Line numbers count from the original file. Prefer this over several edit_file calls on one file. Requires approval; the original is backed up.",
+            json!({"path":{"type":"string"},"edits":edits(MAX_EDITS)}),
             &["path", "edits"],
         ),
         schema(
             "apply_patch",
-            "Atomically patch one file using either a unified diff (`patch` with `@@` hunks) or 1-based inclusive line-anchored replacements (`edits` with `start_line`, `end_line`, `new_text`, and optional `expected_old` verification). Provide exactly one of `patch` or `edits`. Fails cleanly with diagnostics if any hunk or verification mismatches. Requires approval; original is backed up.",
-            json!({
-                "path":{"type":"string"},
-                "patch":{"type":"string"},
-                "edits":{
-                    "type":"array",
-                    "minItems":1,
-                    "maxItems":MAX_PATCH_EDITS,
-                    "items":{
-                        "type":"object",
-                        "properties":{
-                            "start_line":{"type":"integer","minimum":1},
-                            "end_line":{"type":"integer","minimum":1},
-                            "new_text":{"type":"string"},
-                            "expected_old":{"type":"string"}
-                        },
-                        "required":["start_line","end_line","new_text"],
-                        "additionalProperties":false
-                    }
-                }
-            }),
+            "Atomically patch one file with a unified diff (`patch`, `@@` hunks) or `edits` as in multi_edit: by text (old → new) or by line (start_line–end_line → new, 1-based inclusive; old, if given, must be those lines or occur in them). Applies nothing and explains on any mismatch. Requires approval; the original is backed up.",
+            json!({"path":{"type":"string"},"patch":{"type":"string"},"edits":edits(MAX_PATCH_EDITS)}),
             &["path"],
         ),
         schema(
@@ -182,9 +163,31 @@ pub fn definitions_with_pipeline_and_phase(
     tools
 }
 
+/// The `edits` of `multi_edit` and `apply_patch`: one shape for both, by
+/// text or by line (see [`crate::FileEdit`]).
+fn edits(max: usize) -> Value {
+    json!({
+        "type":"array",
+        "minItems":1,
+        "maxItems":max,
+        "items":{
+            "type":"object",
+            "properties":{
+                "old":{"type":"string"},
+                "new":{"type":"string"},
+                "start_line":{"type":"integer","minimum":1},
+                "end_line":{"type":"integer","minimum":1},
+                "replace_all":{"type":"boolean"}
+            },
+            "required":["new"],
+            "additionalProperties":false
+        }
+    })
+}
+
 /// The `review_report` tool, offered only while a `/review` runs.
 pub fn review_definition() -> Value {
-    let ids = json!({"type":"array","items":{"type":"string"},"maxItems":8});
+    let ids = json!({"type":"array","items":{"type":"string"}});
     schema(
         REVIEW_TOOL,
         "End the code review with its report. Settle every checklist item by id: checked (evidence_call_ids of the calls that checked it), not_applicable or not_checked (note says why). State each finding with the evidence_call_ids of the calls whose output shows it: Builder rejects ids this review did not make, then checks each finding against only the output it cites and sends back what that output does not show. Call it again with the whole corrected report when it is sent back. Once accepted, give the user the report it returns.",

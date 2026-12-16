@@ -1155,15 +1155,6 @@ fn event_update(run: &Run, event: AgentEvent) {
                 AgentEvent::ExplorationRecovery { .. } => {
                     "Recovering from repeated tool failures".into()
                 }
-                AgentEvent::ProgressNudge {
-                    calls,
-                    step,
-                    repeated_reads,
-                    planning,
-                } => crate::presentation::nudge_line(calls, step, repeated_reads, planning),
-                AgentEvent::EditFocus { calls, step, reads } => {
-                    crate::presentation::edit_focus_line(calls, step, reads)
-                }
                 AgentEvent::RepetitionNotice { name, .. } => {
                     format!("Repeated {name} call; checking progress")
                 }

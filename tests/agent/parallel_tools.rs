@@ -185,11 +185,12 @@ async fn one_parallel_slot_runs_every_call_in_turn() {
 }
 
 #[tokio::test]
-async fn a_group_never_runs_past_the_no_progress_limit() {
+async fn a_saved_group_runs_every_call_however_long_the_stall() {
+    // Every call fails and none is new evidence: far past the stall count,
+    // which only routing reads. Nothing stops the group short.
     let (_home, root, mut store, session) = setup();
     let mut profile = Profile::default();
     profile.pipeline.progress_check_calls = 1;
-    profile.pipeline.progress_recovery_rounds = 1;
     store
         .append(
             &session,
@@ -200,19 +201,16 @@ async fn a_group_never_runs_past_the_no_progress_limit() {
             ]),
         )
         .unwrap();
-    let agent = agent(root.path(), &session, profile, vec![]);
-    let error = agent
-        .run(&mut store, &mut |_| {}, &mut |_| true)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("Stopped before executing saved read_file call r3"),
-        "{error}"
+    let agent = agent(
+        root.path(),
+        &session,
+        profile,
+        vec![Message::text(Role::Assistant, "the files are missing")],
     );
-    assert!(store.tool_result(&session, "r1").unwrap().is_some());
-    assert!(store.tool_result(&session, "r2").unwrap().is_some());
-    assert!(store.tool_result(&session, "r3").unwrap().is_none());
+    run(&agent, &mut store).await;
+    for id in ["r1", "r2", "r3"] {
+        assert!(store.tool_result(&session, id).unwrap().is_some(), "{id}");
+    }
 }
 
 #[tokio::test]

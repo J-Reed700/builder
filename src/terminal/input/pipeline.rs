@@ -174,20 +174,8 @@ const FIELDS: &[Field] = &[
     ),
     (
         "progress_check_calls",
-        "Progress check after calls",
-        "1–1000 completed tools without new inspection evidence or a file change before the progress nudge. A lighter planning reminder starts at half this.",
-        "Loop guards",
-    ),
-    (
-        "progress_recovery_rounds",
-        "Progress recovery rounds",
-        "1–1000 guided model rounds before a tool-free conclusion. The call ceiling is this plus Progress check after calls.",
-        "Loop guards",
-    ),
-    (
-        "edit_focus_calls",
-        "Edit focus after calls",
-        "1–1000 tools on one todo item without a file change before search and subagents pause; reads pause at twice this. Shell always stays. Plan progress resets it, a new message does not.",
+        "Stall escalation after calls",
+        "1–1000 completed tools without new inspection evidence or a file change before a run counts as stalled for routing's escalate-on-stall. Nothing else reads it: tools are never paused on a count.",
         "Loop guards",
     ),
     (
@@ -207,18 +195,6 @@ const FIELDS: &[Field] = &[
         "Tool calls per response",
         "1–128 tool calls allowed in one model response.",
         "Loop guards",
-    ),
-    (
-        "candidate_attempts",
-        "Candidate attempts",
-        "1–20 claimed candidate attempts per user turn.",
-        "Research budgets",
-    ),
-    (
-        "review_rounds",
-        "Review rounds",
-        "1–8 reviews per research workflow that may return needs_work; then the last objection stands: the work finishes unverified and the task counts as failed.",
-        "Research budgets",
     ),
     (
         "completion_retries",
@@ -263,27 +239,9 @@ const FIELDS: &[Field] = &[
         "Research budgets",
     ),
     (
-        "snapshot_max_files",
-        "Snapshot files",
-        "1–20000 source files. Exceeding this fails the snapshot.",
-        "Research budgets",
-    ),
-    (
-        "snapshot_max_file_bytes",
-        "Snapshot file size (bytes)",
-        "1–2097152 bytes per file. Partial evidence is never trusted.",
-        "Research budgets",
-    ),
-    (
-        "snapshot_max_bytes",
-        "Snapshot total size (bytes)",
-        "1–67108864 source bytes total.",
-        "Research budgets",
-    ),
-    (
         "code_index_max_files",
         "Index files",
-        "1–50000 source files per complete index generation.",
+        "1–50000 source files indexed, in path order; the rest are left out and counted as skipped.",
         "Code index budgets",
     ),
     (
@@ -295,13 +253,13 @@ const FIELDS: &[Field] = &[
     (
         "code_index_max_bytes",
         "Index total size (bytes)",
-        "1024–268435456 source bytes. Exceeding this keeps the previous complete generation.",
+        "1024–268435456 source bytes indexed; files past it are left out and counted as skipped.",
         "Code index budgets",
     ),
     (
         "code_index_max_chunks",
         "Index chunks",
-        "1–100000 structural chunks. Exceeding this keeps the previous complete generation.",
+        "1–100000 structural chunks indexed; files past it are left out and counted as skipped.",
         "Code index budgets",
     ),
     (
@@ -910,7 +868,7 @@ mod tests {
         let mut menu = Menu::new(&PipelineSettings::default());
         menu.selected = FIELDS
             .iter()
-            .position(|(key, ..)| *key == "candidate_attempts")
+            .position(|(key, ..)| *key == "failure_check_calls")
             .unwrap();
         menu.activate();
         menu.key(key(KeyCode::Char('0')));
@@ -921,11 +879,11 @@ mod tests {
             "an out-of-range value is reported: {}",
             menu.note
         );
-        assert_eq!(menu.draft.candidate_attempts, 3);
+        assert_eq!(menu.draft.failure_check_calls, 3);
         menu.key(key(KeyCode::Backspace));
         menu.key(key(KeyCode::Char('5')));
         menu.key(key(KeyCode::Enter));
-        assert_eq!(menu.draft.candidate_attempts, 5);
+        assert_eq!(menu.draft.failure_check_calls, 5);
         assert!(matches!(menu.focus, Focus::List));
         menu.key(key(KeyCode::End));
         assert!(matches!(menu.key(key(KeyCode::Enter)), Outcome::Save));

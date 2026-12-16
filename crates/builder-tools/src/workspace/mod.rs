@@ -29,7 +29,7 @@ pub use backups::{
     DEFAULT_MAX_BACKUP_COUNT, FileMutationRecord, validate_backup_path,
 };
 pub use bg_shell::{BgJobInfo, BgJobStatus, BgShellManager};
-pub use patch::{LineEdit, MAX_PATCH_EDITS};
+pub use patch::{FileEdit, MAX_PATCH_EDITS};
 pub use policy::is_sensitive_path;
 #[cfg(unix)]
 pub(crate) use shell::ProcessGroup;
@@ -687,18 +687,7 @@ impl Workspace {
                 );
                 let path = self.resolve(path)?;
                 let expected = self.observed_hash(&path);
-                let mut content = self.read(&path)?;
-                for (index, edit) in edits.iter().enumerate() {
-                    content = replace(&content, &edit.old, &edit.new, edit.replace_all).map_err(
-                        |error| {
-                            anyhow::anyhow!(
-                                "Edit {} of {} failed, so none were applied: {error:#}",
-                                index + 1,
-                                edits.len()
-                            )
-                        },
-                    )?;
-                }
+                let content = patch::apply_edits(&self.read(&path)?, edits)?.content;
                 self.record_write(&path, &content, expected.as_deref(), mutations)?
             }
             Action::ApplyPatch { path, patch, edits } => match (patch.as_deref(), edits.as_deref())
@@ -719,7 +708,7 @@ impl Workspace {
                 (None, Some(line_edits)) => {
                     let resolved = self.resolve(path)?;
                     let content = self.read(&resolved)?;
-                    let outcome = patch::apply_line_edits(&content, line_edits)?;
+                    let outcome = patch::apply_edits(&content, line_edits)?;
                     let expected = self.observed_hash(&resolved);
                     let receipt = self.record_write(
                         &resolved,
@@ -734,7 +723,7 @@ impl Workspace {
                 }
                 (None, None) => {
                     bail!(
-                        "apply_patch requires either `patch` (unified diff) or `edits` (line-anchored edits)"
+                        "apply_patch requires either `patch` (unified diff) or `edits` (by text or by line)"
                     )
                 }
             },

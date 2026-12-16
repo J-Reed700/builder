@@ -1,7 +1,7 @@
 //! Reading and searching: whole files and bounded ranges, the file walk, and
 //! the side-effect-free inspection entry.
 
-use super::{MAX_FILE, MAX_OUTPUT, SPILL_THRESHOLD_BYTES, Workspace, maybe_spill, truncate};
+use super::{MAX_OUTPUT, SPILL_THRESHOLD_BYTES, Workspace, maybe_spill, truncate};
 use crate::{Action, security::redact, text::truncate_bytes};
 use anyhow::{Context, Result, bail, ensure};
 use globset::Glob;
@@ -12,8 +12,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Most files [`Workspace::files`] visits.
-const MAX_WALKED_FILES: usize = 20_000;
 const WHOLE_FILE_LINES: usize = 200;
 const MAX_READ_LINES: usize = 500;
 const MAX_READ_OUTPUT: usize = 12 * 1024;
@@ -42,7 +40,6 @@ impl Workspace {
             .hidden(true)
             .require_git(false)
             .follow_links(false)
-            // Sorted entries make the file cap below keep the same files every run.
             .sort_by_file_path(|a, b| a.cmp(b))
             .build()
         {
@@ -57,19 +54,19 @@ impl Workspace {
             if matcher.as_ref().is_none_or(|m| m.is_match(relative)) {
                 files.push(relative.to_path_buf());
             }
-            if files.len() >= MAX_WALKED_FILES {
-                break;
-            }
         }
         files.sort();
         Ok(files)
     }
 
+    /// The whole text of a file, whatever its size: what a tool shows of it
+    /// is bounded, not what it may open, so a large file (a spilled tool
+    /// output, a dataset document) reads like any other. A file still being
+    /// written is read as long as it was when opened.
     pub(crate) fn read(&self, path: &Path) -> Result<String> {
         ensure!(path.is_file(), "Not a regular file");
-        // Judged by content, before the size limit, so a large screenshot is
-        // told apart from a large text file.
         let mut file = std::fs::File::open(path).context("Cannot open source file")?;
+        let length = file.metadata()?.len();
         let head =
             builder_core::domain::image::sniff(&mut file).context("Cannot open source file")?;
         if let Some(media_type) = builder_core::domain::image::media_type(&head) {
@@ -78,13 +75,22 @@ impl Workspace {
                 "This file is a {kind} image (a PNG, JPEG, GIF or WebP image), which cannot be read as text. The user can attach it to their message so you can see it."
             );
         }
-        ensure!(file.metadata()?.len() <= MAX_FILE, "File exceeds 2 MiB");
+        // A binary file is told by its opening bytes, before the rest of it
+        // is read for nothing. A character cut off at the end of them is not
+        // an error.
+        if let Err(error) = std::str::from_utf8(&head)
+            && error.error_len().is_some()
+        {
+            bail!("Cannot read file as UTF-8: it is not text");
+        }
         // The same handle, with the bytes already read put back in front.
         let rest = std::io::Read::chain(&head[..], file);
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut std::io::Read::take(rest, MAX_FILE + 1), &mut content)
-            .context("Cannot read file as UTF-8")?;
-        ensure!(content.len() as u64 <= MAX_FILE, "File exceeds 2 MiB");
+        let mut content = String::with_capacity(usize::try_from(length).unwrap_or(0));
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(rest, length.max(head.len() as u64)),
+            &mut content,
+        )
+        .context("Cannot read file as UTF-8")?;
         Ok(content)
     }
 
@@ -383,7 +389,10 @@ impl Workspace {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if files.len() > 1000 {
-                    out.push_str("\n[limited to 1000 files; narrow the glob]");
+                    out.push_str(&format!(
+                        "\n[showing the first 1000 of {} files; narrow the glob]",
+                        files.len()
+                    ));
                 }
                 out
             }
@@ -442,22 +451,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_cap_keeps_the_first_files_in_path_order() {
+    fn the_walk_visits_every_file_in_path_order_however_many() {
         let temp = tempfile::tempdir().unwrap();
-        // Directory order is arbitrary on most filesystems, so a walk that is not
-        // sorted keeps an arbitrary subset of these.
-        let total = MAX_WALKED_FILES + 50;
+        let total = 20_050;
         for i in 0..total {
             std::fs::write(temp.path().join(format!("f{i:05}.txt")), "").unwrap();
         }
-        let files = Workspace::unenforced(temp.path())
-            .unwrap()
-            .files(None)
-            .unwrap();
-        let expected: Vec<PathBuf> = (0..MAX_WALKED_FILES)
+        std::fs::write(temp.path().join("z_last.txt"), "needle\n").unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+        let files = workspace.files(None).unwrap();
+        let mut expected: Vec<PathBuf> = (0..total)
             .map(|i| PathBuf::from(format!("f{i:05}.txt")))
             .collect();
+        expected.push(PathBuf::from("z_last.txt"));
         assert_eq!(files, expected);
+        // Search reaches the last file of a large tree.
+        let found = workspace
+            .search_files("needle", None, false, false, 0)
+            .unwrap();
+        assert!(found.contains("z_last.txt"), "{found}");
     }
 
     #[test]
@@ -504,5 +516,38 @@ mod tests {
             workspace.read(&temp.path().join("t.txt")).unwrap(),
             "GIF89a is a format\n"
         );
+    }
+
+    #[test]
+    fn a_file_of_any_size_reads_and_searches_and_binary_is_refused_from_its_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+        // Larger than the 4 MiB a spilled tool output may be, so the model
+        // can always read back its own output.
+        let mut big = String::new();
+        let mut line = 0;
+        while big.len() < 5 * 1024 * 1024 {
+            line += 1;
+            big.push_str(&format!("row {line}: some text\n"));
+        }
+        big.push_str("needle at the end\n");
+        std::fs::write(temp.path().join("big.txt"), &big).unwrap();
+        let shown = workspace
+            .read_range("big.txt", Some(line + 1), None)
+            .unwrap();
+        assert!(shown.contains("needle at the end"), "{shown}");
+        let found = workspace
+            .search_files("needle at the end", None, false, false, 0)
+            .unwrap();
+        assert!(found.contains("big.txt"), "{found}");
+
+        let mut binary = vec![0xFF, 0xFE, 0x00, 0x81];
+        binary.extend(std::iter::repeat_n(b'x', 1024));
+        std::fs::write(temp.path().join("blob.bin"), binary).unwrap();
+        let error = workspace
+            .read(&temp.path().join("blob.bin"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not text"), "{error}");
     }
 }

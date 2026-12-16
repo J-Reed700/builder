@@ -10,7 +10,7 @@ All operations use `research({"request":{"operation":"...", ...}})`.
 
 | Operation | Purpose / required fields |
 | --- | --- |
-| `plan` | `criteria`: 1–8 acceptance criteria. Fixed until the user's next message, which may replace them; a second plan before then is refused with directions to work against the recorded criteria. |
+| `plan` | `criteria`: the acceptance criteria, at least one, as many as the task has. Fixed until the user's next message, which may replace them; a second plan before then is refused with directions to work against the recorded criteria. |
 | `observe` | `artifacts`: current source versions with file, JSON-pointer, or exact unique text selectors. |
 | `symbols` | `query`, optional `glob`: Rust AST declarations/path references, explicitly labelled lexical candidates for other languages. It does not pretend to resolve types. |
 | `semantic` | `server`, `args`, `path`, `line`, `character`, `feature`: an installed stdio LSP server for definitions, references, or diagnostics. Positions are zero-based UTF-16. |
@@ -19,7 +19,7 @@ All operations use `research({"request":{"operation":"...", ...}})`.
 | `recheck` | `verification_id`: run one `verify` check this session recorded again, unchanged, against the current workspace. Its command runs without being shown again, so a check from another session is refused: record it with `verify`. The check then stands on this run, so a check an edit made stale becomes current without being rewritten; recheck each stale check, in parallel calls if several. A check whose verify failed or was denied never ran and cannot be rechecked. |
 | `candidate_test` | `hypothesis_id`, `criterion`, `patches`, `command`; optional `timeout_secs`: test an alternative in a disposable source copy. |
 | `candidate_apply` | `candidate_id`: apply a passing alternative only if the original source snapshot and exact patch preconditions still match. |
-| `review` | `verification_ids`: a separate, tool-free model call critiques check coverage against the user request and criteria. Vacuous checks should receive `needs_work`. After `review_rounds` reviews of the current workflow have returned `needs_work`, `review` no longer calls the reviewer: it returns the last `needs_work` verdict again, marked `limit_reached`, and that reply spends no round, so raising `review_rounds` lets the reviewer run again. The work then finishes unverified, naming the objection; because the objection stands, the task is assessed failed. |
+| `review` | `verification_ids`: a separate, tool-free model call critiques check coverage against the user request and criteria. Vacuous checks should receive `needs_work`. A `needs_work` verdict is answered by fixing the gap, rechecking and calling `review` again; the reviewer runs every time, so fixed work can still finish verified. If the work finishes while an objection stands, the task is assessed failed. |
 | `finish` | `outcome`: `verified`, `unverified`, or `blocked`; `explanation`: what was established and what remains uncertain. |
 | `learn` | `key`, `phase`, `procedure`, `applicability`, `verification_ids`; optional `supersedes`: provisional reusable procedure supported by current checks. |
 | `recall` | `query`, `phase`: retrieve matching current procedures or stale leads. Phases: locate, diagnose, implement, verify. |
@@ -39,7 +39,7 @@ Artifact examples:
 
 An exact anchor must occur once. A changed or ambiguous anchor fails and must be relocated. JSON selectors hash the selected parsed value, so unrelated key changes do not invalidate that observation. Observation excerpts are previews; hashes cover the entire selected value. Use normal bounded reads for complete source.
 
-For patches provide `path`, `source_hash` from a current observation/read, `old` and `new`. Each patch must replace one unique exact block. One patch per physical file is allowed; creating entirely new files remains a normal approved write. Applying multiple files is not a filesystem transaction: if interrupted, the existing uncertain-tool recovery rule requires inspection and forbids automatic replay.
+For patches provide `path`, `source_hash` from a current observation/read, `old` and `new`. Each patch must replace one unique exact block. There is no limit on their number or size. One patch per physical file is allowed; creating entirely new files remains a normal approved write. Applying multiple files is not a filesystem transaction: if interrupted, the existing uncertain-tool recovery rule requires inspection and forbids automatic replay.
 
 ## Freshness and contracts
 
@@ -68,9 +68,9 @@ A candidate copy is **not an OS sandbox**. Its command still runs with the user'
 
 ## Bounds
 
-* Source snapshot: 20,000 files, 2 MiB/file, 64 MiB total, no symlinks. Exceeding a limit fails; a partial manifest is never proof.
+* Source snapshot: every non-ignored file, whatever its size or number, hashed as a stream; a symlink counts by its target and is never followed. A large source tree costs time, not memory, and never fails the snapshot. Add generated data to `.gitignore` or `.ignore` to keep it out of the hash.
 * Retrieval: newest 256 committed research results; at most four procedures. Proof falling outside that window requires revalidation. Original records remain accessible through history paging.
-* Candidates: at most three claimed attempts per original active user turn, including failures and interruptions. Compaction/restart does not reset the count.
+* Candidates: not limited per turn. Each runs in a fresh copy whose files are checked against the snapshot's hashes as they are copied.
 * Commands: no time limit unless the model requests one or `command_timeout_secs` sets a cap; existing subprocess output caps apply. Checks keep bounded previews and explicit measured status.
 * LSP: 20-second process lifetime, 5-second diagnostic wait, 1 MiB/message, 128 messages per response, 20 KiB returned result.
 * Analysis: up to four excerpts plus one synthesis; 2,048 output tokens/call. A call is abandoned after 45 seconds without hearing from the model; prefill progress, reasoning and text all count, so a slow model that is working is never cut off. No subcall receives executable tools. This is explicit bounded map/reduce, not unrestricted recursive agent execution.
@@ -122,7 +122,7 @@ builder --profile local config pipeline show
 
 # Persist a batch of changes atomically.
 builder --profile local config pipeline set candidates=false analysis=false
-builder config pipeline set candidate_attempts=5 completion_retries=1
+builder config pipeline set completion_retries=1
 builder config pipeline set review=false semantic_timeout_secs=10
 
 # Disable the whole added research pipeline for this profile.
@@ -173,8 +173,6 @@ their existing permissions; these switches do not create an OS sandbox.
 
 | Budget | Default | Allowed values |
 | --- | ---: | ---: |
-| `candidate_attempts` | 3 | 1–20 claimed attempts per active user turn |
-| `review_rounds` | 2 | 1–8 reviews per workflow that may return `needs_work` |
 | `completion_retries` | 2 | 0–8 corrective final attempts per run |
 | `analysis_artifacts` | 4 | 1–4 source excerpts, plus at most one synthesis |
 | `analysis_timeout_secs` | 45 | 1–120 seconds an analysis or review call may go without hearing from the model (llama.cpp's prompt processing progress counts) |
@@ -182,9 +180,6 @@ their existing permissions; these switches do not create an OS sandbox.
 | `command_timeout_secs` | 0 | Cap in seconds on any shell or research command; 0 sets none |
 | `semantic_timeout_secs` | 20 | 1–120 total language-server session |
 | `diagnostic_wait_secs` | 5 | 1–120, bounded by remaining server lifetime |
-| `snapshot_max_files` | 20000 | 1–20000 |
-| `snapshot_max_file_bytes` | 2097152 | 1–2097152 |
-| `snapshot_max_bytes` | 67108864 | 1–67108864 total source bytes |
 | `history_page_bytes` | 8000 | 256–8000 UTF-8-safe original JSON bytes |
 | `history_search_results` | 16 | 1–16 results per page |
 | `procedure_results` | 4 | 1–4 retrieved procedures |
@@ -192,10 +187,16 @@ their existing permissions; these switches do not create an OS sandbox.
 
 A requested command timeout is capped by `command_timeout_secs` when that is
 set; with neither, a command runs until it exits or the turn is cancelled. Analysis requests must
-also fit the model's configured context window. Reducing retrieval or snapshot
+also fit the model's configured context window. Reducing retrieval
 budgets never makes incomplete evidence trustworthy: unavailable proof fails
 closed, and the separate durable acceptance-plan lookup remains active. Bounds
-on protocol framing, patches and output remain hard safety ceilings.
+on protocol framing remain hard safety ceilings. A result is never refused for
+its size once its work has run: past 30,000 bytes its longest text fields are
+shortened (ids, hashes and paths stay whole, so it still parses as a record) and
+it says `trimmed`. `observe` takes any number of artifacts, which share one
+preview budget (each shows up to 1,800 characters, at least 120), while each hash
+covers the whole selection. A language-server result keeps the leading entries
+that fit in 20,000 bytes and counts the rest as `omitted`.
 
 Freshness checks, exact patch preconditions, approval, original-history retention
 and uncertain-execution recovery are not disableable through pipeline settings.

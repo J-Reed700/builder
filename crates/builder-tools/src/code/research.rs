@@ -3,11 +3,11 @@ use crate::{Action, Workspace};
 use anyhow::{Context, Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::{
-    domain::memory::digest,
+    domain::memory::{digest, digest_reader},
     domain::research::{Artifact, Observation, Patch, Phase, Selector},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read};
+use std::collections::BTreeMap;
 use syn::{spanned::Spanned, visit::Visit};
 
 pub fn definition() -> Value {
@@ -18,15 +18,16 @@ pub fn definition() -> Value {
     ]});
     let artifact = json!({"type":"object","properties":{"path":{"type":"string"},"selector":selector},"required":["path","selector"],"additionalProperties":false});
     let text = json!({"type":"string"});
-    let strings = json!({"type":"array","items":{"type":"string"},"maxItems":8});
+    let strings = json!({"type":"array","items":{"type":"string"}});
+    let criteria = json!({"type":"array","items":{"type":"string"},"minItems":1});
     let properties = json!({
         "operation":{"type":"string","enum":["plan","review","finish","observe","symbols","semantic","hypothesis","verify","recheck","candidate_test","candidate_apply","learn","retire","recall","history_search","history_read","analyze","status"]},
-        "criteria":strings,"outcome":{"type":"string","enum":["verified","unverified","blocked"]},"explanation":text,
-        "artifacts":{"type":"array","items":artifact,"maxItems":8},"dependencies":{"type":"array","items":artifact,"maxItems":8},
+        "criteria":criteria,"outcome":{"type":"string","enum":["verified","unverified","blocked"]},"explanation":text,
+        "artifacts":{"type":"array","items":artifact,"minItems":1},"dependencies":{"type":"array","items":artifact,"minItems":1},
         "server":text,"args":strings,"path":text,"line":{"type":"integer","minimum":0},"character":{"type":"integer","minimum":0},"feature":{"type":"string","enum":["definition","references","diagnostics"]},
         "query":text,"glob":text,"claim":text,"falsification":text,"evidence_ids":strings,"hypothesis_id":text,
         "criterion":text,"command":text,"timeout_secs":{"type":"integer","minimum":1},
-        "patches":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"path":text,"source_hash":text,"old":text,"new":text},"required":["path","source_hash","old","new"],"additionalProperties":false}},
+        "patches":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":text,"source_hash":text,"old":text,"new":text},"required":["path","source_hash","old","new"],"additionalProperties":false}},
         "candidate_id":text,"verification_id":text,"key":text,"phase":{"type":"string","enum":["locate","diagnose","implement","verify"]},
         "procedure":text,"applicability":text,"verification_ids":strings,"supersedes":text,"reason":text,
         "before_seq":{"type":"integer"},"include_archived":{"type":"boolean"},"seq":{"type":"integer"},"offset":{"type":"integer","minimum":0},"question":text
@@ -66,13 +67,13 @@ pub fn definition() -> Value {
         "research",
         concat!(
             "Evidence-driven engineering. request.operation selects a typed operation. Required fields: ",
-            "plan(criteria) records 1–8 acceptance criteria before implementation. verify criterion must match the plan. review(verification_ids) independently critiques passing check coverage. finish(outcome,explanation) records verified/unverified/blocked; verified requires every criterion and a fresh adequate review. ",
+            "plan(criteria) records the acceptance criteria before implementation. verify criterion must match the plan. review(verification_ids) independently critiques passing check coverage. finish(outcome,explanation) records verified/unverified/blocked; verified requires every criterion and a fresh adequate review. ",
             "observe(artifacts); symbols(query, optional glob) returns Rust syntax definitions/references or labelled lexical candidates; ",
             "semantic(server,args,path,line,character,feature) queries an installed stdio language server with approval; 0-based UTF-16 positions, feature definition/references/diagnostics. Bounded 20-second session, no automatic installation. ",
             "hypothesis(claim,falsification,evidence_ids) records a testable explanation from observe call IDs; ",
             "verify(criterion,command,dependencies, optional hypothesis_id,timeout_secs) runs a check with permission, captures exit status and source versions; ",
             "recheck(verification_id) reruns one check this session recorded, unchanged, after edits; ",
-            "candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs) checks an alternative in a disposable source copy; max 3 per user turn. Commands still have user permissions, not sandboxed. ",
+            "candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs) checks an alternative in a disposable source copy. Commands still have user permissions, not sandboxed. ",
             "candidate_apply(candidate_id) applies a passing candidate only if the entire source snapshot still matches; then verify in the real workspace. ",
             "learn(key,phase,procedure,applicability,verification_ids, optional supersedes) saves a procedure from current passing real-workspace checks, with revision by previous learn call ID; ",
             "retire(key,reason); recall(query,phase); status() returns fresh/stale current-turn checks. ",
@@ -87,12 +88,20 @@ pub fn definition() -> Value {
     )
 }
 
+/// Characters of preview one observed artifact shows at most.
+const EXCERPT_CHARS: usize = 1800;
+/// Characters of preview all the artifacts of one call share: many artifacts
+/// each show less, never fail.
+const EXCERPTS_CHARS: usize = 16_000;
+/// Characters every artifact shows, however many there are.
+const EXCERPT_FLOOR: usize = 120;
+
 pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Observation>> {
     ensure!(
-        !artifacts.is_empty() && artifacts.len() <= 8,
-        "Provide 1–8 explicit dependencies"
+        !artifacts.is_empty(),
+        "Provide at least one explicit dependency"
     );
-    let mut bytes = 0;
+    let share = (EXCERPTS_CHARS / artifacts.len()).clamp(EXCERPT_FLOOR, EXCERPT_CHARS);
     let mut observations = Vec::new();
     for artifact in artifacts {
         ensure!(artifact.path.len() <= 1024, "Path exceeds limit");
@@ -123,13 +132,8 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
                 text.clone()
             }
         };
-        // Hash all selected bytes, even when the returned preview is paginated.
-        let excerpt = selected.chars().take(1800).collect::<String>();
-        bytes += excerpt.len();
-        ensure!(
-            bytes <= 16000,
-            "Observation output too large; use fewer artifacts"
-        );
+        // Hash all selected bytes, even when the returned preview is shorter.
+        let excerpt = selected.chars().take(share).collect::<String>();
         observations.push(Observation {
             artifact: artifact.clone(),
             hash: digest(selected.as_bytes()),
@@ -140,6 +144,61 @@ pub fn observe(workspace: &Workspace, artifacts: &[Artifact]) -> Result<Vec<Obse
     Ok(observations)
 }
 
+/// Strings shorter than this are never shortened: ids, hashes, paths and
+/// statuses stay whole.
+const FIT_FLOOR: usize = 256;
+
+/// Fit `value` within `budget` serialized bytes by shortening its longest
+/// strings, each to the same length and never below [`FIT_FLOOR`] bytes, with
+/// a marker saying how much was cut. The structure, every key, number and
+/// short string stays as it was, so the result still parses as what it is.
+/// Returns whether anything was cut; a value whose strings are all short is
+/// returned whole, whatever its size, since a result is never refused.
+pub fn fit_output(value: &mut Value, budget: usize) -> Result<bool> {
+    fn longest(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(longest).max().unwrap_or(0),
+            Value::Object(map) => map.values().map(longest).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    fn cut(value: &mut Value, cap: usize) {
+        match value {
+            Value::String(text) if text.len() > cap => {
+                let kept = text.floor_char_boundary(cap);
+                let removed = text.len() - kept;
+                text.truncate(kept);
+                text.push_str(&format!("…[{removed} bytes trimmed]"));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| cut(item, cap)),
+            Value::Object(map) => map.values_mut().for_each(|item| cut(item, cap)),
+            _ => {}
+        }
+    }
+    let size = |value: &Value| serde_json::to_string(value).map(|text| text.len());
+    if size(value)? <= budget || longest(value) <= FIT_FLOOR {
+        return Ok(false);
+    }
+    let trimmed = |cap: usize| {
+        let mut copy = value.clone();
+        cut(&mut copy, cap);
+        copy
+    };
+    // The largest cap that fits, or the floor when none does.
+    let (mut low, mut high) = (FIT_FLOOR, longest(value));
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if size(&trimmed(middle))? <= budget {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    *value = trimmed(low);
+    Ok(true)
+}
+
 pub fn fresh(workspace: &Workspace, observations: &[Observation]) -> bool {
     !observations.is_empty()
         && observations.iter().all(|old| {
@@ -148,23 +207,30 @@ pub fn fresh(workspace: &Workspace, observations: &[Observation]) -> bool {
         })
 }
 
-/// A complete manifest within the declared source scope, or an error. No partial
-/// manifest is ever accepted as proof. Generated directories are excluded.
+/// A complete manifest of the source scope: every non-ignored file by the
+/// SHA-256 of its bytes and permissions, and every symlink by its target
+/// (never followed). No partial manifest is ever accepted as proof, so no file
+/// is skipped for its size or count; files are hashed as streams, so a large
+/// one costs time, never memory. Generated directories are excluded.
 pub struct Snapshot {
     pub hash: String,
-    files: BTreeMap<String, (Vec<u8>, std::fs::Permissions)>,
+    entries: BTreeMap<String, Entry>,
 }
+
+enum Entry {
+    File {
+        source: std::path::PathBuf,
+        digest: String,
+        permissions: std::fs::Permissions,
+    },
+    Link {
+        target: std::path::PathBuf,
+    },
+}
+
 impl Snapshot {
     pub fn capture(workspace: &Workspace) -> Result<Self> {
-        Self::capture_with_settings(workspace, &PipelineSettings::default())
-    }
-    pub fn capture_with_settings(
-        workspace: &Workspace,
-        settings: &PipelineSettings,
-    ) -> Result<Self> {
-        settings.validate()?;
-        let mut files = BTreeMap::new();
-        let mut size = 0;
+        let mut entries = BTreeMap::new();
         let walker = ignore::WalkBuilder::new(workspace.root())
             .hidden(false)
             .require_git(false)
@@ -181,73 +247,102 @@ impl Snapshot {
             if entry.path() == workspace.root() {
                 continue;
             }
-            ensure!(
-                !entry.path_is_symlink(),
-                "Source snapshot refuses symlinks: {}",
-                entry.path().display()
-            );
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
             let relative = entry.path().strip_prefix(workspace.root())?;
             if workspace.is_protected(relative) {
                 continue;
             }
-            ensure!(
-                files.len() < settings.snapshot_max_files,
-                "Source snapshot exceeds configured file limit"
-            );
             let path = relative
                 .to_str()
                 .context("Non-UTF8 source path")?
                 .to_owned();
-            let mut data = Vec::new();
-            std::fs::File::open(workspace.resolve(&path)?)?
-                .take(settings.snapshot_max_file_bytes as u64 + 1)
-                .read_to_end(&mut data)?;
-            ensure!(
-                data.len() <= settings.snapshot_max_file_bytes,
-                "Snapshot file exceeds configured byte limit: {path}"
+            if entry.path_is_symlink() {
+                let target = std::fs::read_link(entry.path())?;
+                entries.insert(path, Entry::Link { target });
+                continue;
+            }
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let source = workspace.resolve(&path)?;
+            let file = match std::fs::File::open(&source) {
+                Ok(file) => file,
+                // Deleted since the walk listed it: the manifest describes
+                // the source as it now is.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let permissions = file.metadata()?.permissions();
+            let digest = digest_reader(file)?;
+            entries.insert(
+                path,
+                Entry::File {
+                    source,
+                    digest,
+                    permissions,
+                },
             );
-            size += data.len();
-            ensure!(
-                size <= settings.snapshot_max_bytes,
-                "Source snapshot exceeds configured total byte limit"
-            );
-            files.insert(path, (data, std::fs::metadata(entry.path())?.permissions()));
         }
-        let manifest = files
+        // Files keep the manifest form checks were recorded under, so a
+        // check made before this change is still fresh.
+        let manifest = entries
             .iter()
-            .map(|(p, (b, permissions))| (p, digest(b), format!("{permissions:?}")))
+            .map(|(path, entry)| match entry {
+                Entry::File {
+                    digest,
+                    permissions,
+                    ..
+                } => (path, digest.clone(), format!("{permissions:?}")),
+                Entry::Link { target } => {
+                    (path, format!("symlink:{}", target.display()), String::new())
+                }
+            })
             .collect::<Vec<_>>();
         Ok(Self {
             hash: digest(&serde_json::to_vec(&manifest)?),
-            files,
+            entries,
         })
     }
     pub fn summary(&self) -> Value {
-        json!({"hash":self.hash,"files":self.files.len(),"scope":"all nonignored files including hidden files; excludes .git, .builder, target, node_modules, __pycache__; external services, environment and ignored dependencies require explicit checks"})
+        json!({"hash":self.hash,"files":self.entries.len(),"scope":"all nonignored files including hidden files; excludes .git, .builder, target, node_modules, __pycache__; symlinks count by their target; external services, environment and ignored dependencies require explicit checks"})
     }
+    /// Copy the source into `root`, each file checked against its recorded
+    /// digest as it is copied, so the copy is exactly what was hashed.
     fn copy_to(&self, root: &std::path::Path) -> Result<()> {
-        for (path, (data, permissions)) in &self.files {
+        for (path, entry) in &self.entries {
             let dest = root.join(path);
             std::fs::create_dir_all(dest.parent().context("Missing parent")?)?;
-            std::fs::write(&dest, data)?;
-            std::fs::set_permissions(dest, permissions.clone())?;
+            match entry {
+                Entry::File {
+                    source,
+                    digest,
+                    permissions,
+                } => {
+                    std::fs::copy(source, &dest)?;
+                    ensure!(
+                        &digest_reader(std::fs::File::open(&dest)?)? == digest,
+                        "{path} changed while the source was being copied; run the candidate again"
+                    );
+                    std::fs::set_permissions(&dest, permissions.clone())?;
+                }
+                Entry::Link { target } => link(target, &dest, path)?,
+            }
         }
         Ok(())
     }
 }
 
+#[cfg(unix)]
+fn link(target: &std::path::Path, dest: &std::path::Path, _: &str) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, dest)?)
+}
+
+#[cfg(not(unix))]
+fn link(_: &std::path::Path, _: &std::path::Path, path: &str) -> Result<()> {
+    anyhow::bail!("The candidate copy cannot recreate the symlink {path} on this platform")
+}
+
 pub fn validate_patches(workspace: &Workspace, patches: &[Patch]) -> Result<()> {
-    ensure!(
-        !patches.is_empty() && patches.len() <= 8,
-        "Provide 1–8 patches"
-    );
-    ensure!(
-        serde_json::to_vec(patches)?.len() <= 16000,
-        "Patches exceed 16000 bytes"
-    );
+    ensure!(!patches.is_empty(), "Provide at least one patch");
     let mut seen = std::collections::HashSet::new();
     for patch in patches {
         let resolved = workspace.resolve(&patch.path)?;
@@ -325,7 +420,7 @@ pub async fn candidate_with_settings(
     settings: &PipelineSettings,
 ) -> Result<Value> {
     validate_patches(workspace, patches)?;
-    let baseline = Snapshot::capture_with_settings(workspace, settings)?;
+    let baseline = Snapshot::capture(workspace)?;
     let temp = tempfile::tempdir()?;
     baseline.copy_to(temp.path())?;
     // The copy runs under the workspace's own hooks, `[permissions]` rules and
@@ -334,10 +429,10 @@ pub async fn candidate_with_settings(
     // rules deny, or would ask about, is refused there.
     let isolated = workspace.child_at(temp.path())?;
     apply_patches(&isolated, patches).await?;
-    let tested = Snapshot::capture_with_settings(&isolated, settings)?;
+    let tested = Snapshot::capture(&isolated)?;
     let output = check(&isolated, command, settings.command_timeout(timeout)).await?;
-    let after = Snapshot::capture_with_settings(&isolated, settings)?;
-    let unchanged = Snapshot::capture_with_settings(workspace, settings)?.hash == baseline.hash;
+    let after = Snapshot::capture(&isolated)?;
+    let unchanged = Snapshot::capture(workspace)?.hash == baseline.hash;
     let stable = tested.hash == after.hash && unchanged;
     Ok(
         json!({"baseline":baseline.summary(),"tested":tested.summary(),"stable":stable,"passed":passed(&output)&&stable,"output":clip(&output,8000),"patches":patches,"warning":"Disposable copy; commands retain user permissions. A passing candidate still needs real-workspace verification after apply."}),
@@ -394,7 +489,7 @@ pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result
     let files = workspace.files(glob)?;
     let mut matches = Vec::new();
     let mut scanned = 0;
-    for path in files.iter().take(500) {
+    for path in &files {
         let path = path.to_string_lossy();
         let Ok(content) = workspace.read(&workspace.resolve(&path)?) else {
             continue;
@@ -569,7 +664,7 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
             "candidate_test"=>"candidate_test(hypothesis_id,criterion,patches,command, optional timeout_secs): approved disposable-copy experiment; patches have path,source_hash (from observe, search, or read_file's Source-SHA256),old,new; commands retain user permissions",
             "candidate_apply"=>"candidate_apply(candidate_id): approved apply of passing candidate only if baseline matches; verify afterward",
             "recheck"=>"recheck(verification_id): rerun one verify check this session recorded, unchanged, on the current workspace after edits stale it; one call per stale check",
-            "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; once review_rounds needs_work verdicts are spent it returns the standing objection: finish unverified",
+            "review"=>"review(verification_ids): independent assessment of current passing check coverage, not measured proof; after needs_work, fix the gap, recheck and review again",
             "finish"=>"finish(outcome,explanation): only these two fields plus operation; no verification_ids; explanation at most 1600 bytes. For an active plan, verified requires current research verify records and any configured review; shell call IDs are not research verification records",
             "learn"=>"learn(key,phase,procedure,applicability,verification_ids, optional supersedes): provisional procedure from fresh passing checks",
             "recall"=>"recall(query,phase): current procedures or stale leads; phases locate/diagnose/implement/verify",
@@ -581,8 +676,6 @@ fn definition_with_operations(settings: &PipelineSettings, operations: &[&str]) 
         });
     }
     let limits = json!({
-        "candidate_attempts":settings.candidate_attempts,
-        "review_rounds":settings.review_rounds,
         "analysis_artifacts":settings.analysis_artifacts,
         "analysis_timeout_secs":settings.analysis_timeout_secs,
         "analysis_output_tokens":settings.analysis_output_tokens,
@@ -629,5 +722,58 @@ mod phase_tests {
         assert!(verify_operations.contains(&json!("finish")));
         assert!(verify_operations.contains(&json!("history_search")));
         assert!(verify_operations.contains(&json!("history_read")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_result_is_shortened_in_its_long_text_and_keeps_its_ids_whole() {
+        let hash = "a".repeat(64);
+        let mut value = json!({
+            "verification": {"id": "call-1", "source_hash": hash, "exit_code": 0},
+            "output": "x".repeat(50_000),
+            "stderr": "é".repeat(20_000),
+        });
+        assert!(fit_output(&mut value, 30_000).unwrap());
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(text.len() <= 30_000, "{}", text.len());
+        assert_eq!(value["verification"]["source_hash"], hash);
+        assert_eq!(value["verification"]["exit_code"], 0);
+        assert!(value["output"].as_str().unwrap().contains("bytes trimmed]"));
+        assert!(value["stderr"].as_str().unwrap().contains("bytes trimmed]"));
+
+        // A small value, or one whose strings are all short, is left whole.
+        let mut small = json!({"id": "call-1"});
+        assert!(!fit_output(&mut small, 30_000).unwrap());
+        let mut many: Value = (0..5_000).map(|i| json!(format!("id-{i}"))).collect();
+        let before = many.clone();
+        assert!(!fit_output(&mut many, 1_000).unwrap());
+        assert_eq!(many, before);
+    }
+
+    #[test]
+    fn observing_many_artifacts_shows_each_a_shorter_preview_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let artifacts: Vec<Artifact> = (0..40)
+            .map(|i| {
+                std::fs::write(dir.path().join(format!("f{i}.txt")), "y".repeat(4000)).unwrap();
+                Artifact {
+                    path: format!("f{i}.txt"),
+                    selector: Selector::File,
+                }
+            })
+            .collect();
+        let observations = observe(&workspace, &artifacts).unwrap();
+        assert_eq!(observations.len(), 40);
+        assert!(observations.iter().all(|o| o.excerpt.len() == 400));
+        // Each hash still covers the whole file.
+        assert_eq!(observations[0].hash, digest("y".repeat(4000).as_bytes()));
+        // A few artifacts each keep the full preview.
+        let few = observe(&workspace, &artifacts[..2]).unwrap();
+        assert!(few.iter().all(|o| o.excerpt.len() == EXCERPT_CHARS));
     }
 }
