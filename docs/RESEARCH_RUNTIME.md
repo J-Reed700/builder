@@ -27,7 +27,7 @@ All operations use `research({"request":{"operation":"...", ...}})`.
 | `history_search` | `query`, `include_archived`; optional `before_seq`: search original session messages using keyset pagination. |
 | `history_read` | `seq`, `offset`: page the exact original message JSON without silently removing context. |
 | `analyze` | `question`, `artifacts`: independent analyses of up to four bounded source excerpts and one synthesis. |
-| `status` | Current acceptance criteria, latest checks and whether their newest run passed, coverage review freshness, review rounds left, and recorded outcome. |
+| `status` | Current acceptance criteria, latest checks and whether their newest run passed, coverage review freshness, and recorded outcome. |
 
 Artifact examples:
 

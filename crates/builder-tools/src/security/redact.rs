@@ -39,6 +39,8 @@ const TOKEN_RULES: &[(&str, &str)] = &[
 
 struct SecretPatterns {
     pem_private_key: Regex,
+    pem_begin: Regex,
+    pem_end: Regex,
     tokens: Vec<(Regex, &'static str)>,
     url_userinfo: Regex,
     env_assignment: Regex,
@@ -54,6 +56,10 @@ fn patterns() -> &'static SecretPatterns {
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*)",
         )
         .expect("valid private key block regex"),
+        pem_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("valid private key begin regex"),
+        pem_end: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("valid private key end regex"),
         tokens: TOKEN_RULES
             .iter()
             .map(|(pattern, label)| (Regex::new(pattern).expect("valid token regex"), *label))
@@ -140,6 +146,38 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     });
 
     current
+}
+
+/// Line-by-line secret redactor that preserves multi-line PEM/PGP private key
+/// block suppression without loading an entire file into memory.
+#[derive(Default)]
+pub struct LineRedactor {
+    in_pem: bool,
+}
+
+impl LineRedactor {
+    pub fn redact_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        let p = patterns();
+        if self.in_pem {
+            if let Some(end) = p.pem_end.find(line) {
+                self.in_pem = false;
+                let rest = &line[end.end()..];
+                return if rest.is_empty() {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Owned(self.redact_line(rest).into_owned())
+                };
+            }
+            return Cow::Borrowed("");
+        }
+        if let Some(begin) = p.pem_begin.find(line) {
+            if p.pem_end.find(&line[begin.end()..]).is_none() {
+                self.in_pem = true;
+            }
+            return redact_secrets(line);
+        }
+        redact_secrets(line)
+    }
 }
 
 /// Returns true if `redact_secrets(input)` modifies `input`.

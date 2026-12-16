@@ -805,12 +805,28 @@ fn research_schemas_reject_cross_operation_fields_and_require_decoder_inputs() {
 
 #[test]
 fn retired_round_budgets_still_load_but_are_no_longer_settings() {
-    // Saved before round budgets and call-count tool pauses were removed.
+    // Saved before round budgets, call-count pauses, and research caps were removed.
     let saved: builder_config::PipelineSettings = toml::from_str(
-        "max_rounds = 100\nsubagent_rounds = 30\nfailure_recovery_rounds = 3\nprogress_recovery_rounds = 88\nedit_focus_calls = 16\nparallel_tools = 4",
+        "max_rounds = 100\n\
+         subagent_rounds = 30\n\
+         failure_recovery_rounds = 3\n\
+         progress_recovery_rounds = 88\n\
+         edit_focus_calls = 16\n\
+         snapshot_max_files = 500\n\
+         snapshot_max_file_bytes = 2000000\n\
+         snapshot_max_bytes = 16000000\n\
+         candidate_attempts = 3\n\
+         review_rounds = 2\n\
+         parallel_tools = 4",
     )
     .unwrap();
     assert_eq!(saved.parallel_tools, 4);
+    // Retired keys must not break equality with active settings (e.g. /settings dirty check).
+    let expected = builder_config::PipelineSettings {
+        parallel_tools: 4,
+        ..Default::default()
+    };
+    assert_eq!(saved, expected);
     let written = toml::to_string(&saved).unwrap();
     for key in [
         "max_rounds",
@@ -818,6 +834,11 @@ fn retired_round_budgets_still_load_but_are_no_longer_settings() {
         "failure_recovery_rounds",
         "progress_recovery_rounds",
         "edit_focus_calls",
+        "snapshot_max_files",
+        "snapshot_max_file_bytes",
+        "snapshot_max_bytes",
+        "candidate_attempts",
+        "review_rounds",
     ] {
         assert!(!written.contains(key), "{key} written back");
     }
@@ -829,6 +850,13 @@ fn retired_round_budgets_still_load_but_are_no_longer_settings() {
         "progress_recovery_rounds",
         "edit_focus_calls",
         "edit-focus-calls",
+        "snapshot_max_files",
+        "snapshot_max_file_bytes",
+        "snapshot_max_bytes",
+        "candidate_attempts",
+        "candidate-attempts",
+        "review_rounds",
+        "review-rounds",
     ] {
         let error = saved.updated(&[format!("{key}=50")]).unwrap_err();
         assert!(error.to_string().contains("was removed"), "{error}");

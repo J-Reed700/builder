@@ -152,10 +152,10 @@ pub enum Action {
 fn describe_edits(edits: &[FileEdit]) -> String {
     let mut text = String::new();
     for (index, edit) in edits.iter().enumerate() {
-        let lines = match (edit.start_line, edit.end_line) {
-            (Some(start), Some(end)) if start != end => format!(" lines {start}–{end}"),
-            (Some(line), _) | (None, Some(line)) => format!(" line {line}"),
-            (None, None) => String::new(),
+        let lines = match edit.line_range() {
+            Some((start, end)) if start != end => format!(" lines {start}–{end}"),
+            Some((line, _)) => format!(" line {line}"),
+            None => String::new(),
         };
         let all = if edit.replace_all {
             " (every match)"
@@ -193,7 +193,7 @@ impl PhaseHandoffOutcome {
     }
 }
 
-pub const MAX_EDITS: usize = 50;
+pub const MAX_EDITS: usize = crate::MAX_PATCH_EDITS;
 pub const SUBAGENT_TOOL: &str = "subagent";
 /// The tool a `/review` ends with, offered only during one.
 pub const REVIEW_TOOL: &str = "review_report";
@@ -293,11 +293,15 @@ fn place_edits(tool: &str, arguments: &mut Value) -> Result<()> {
     let Some(Value::Array(edits)) = object.get_mut("edits") else {
         return Ok(());
     };
-    let named: Vec<(usize, String)> = edits
-        .iter()
-        .enumerate()
-        .filter_map(|(index, edit)| Some((index, edit.get("path")?.as_str()?.to_owned())))
-        .collect();
+    let mut named: Vec<(usize, String)> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        if let Some(raw_path) = edit.get("path") {
+            let Some(path) = raw_path.as_str() else {
+                anyhow::bail!("{tool} edit {} has a non-string `path`", index + 1);
+            };
+            named.push((index, path.to_owned()));
+        }
+    }
     if named.is_empty() {
         return Ok(());
     }
@@ -306,13 +310,14 @@ fn place_edits(tool: &str, arguments: &mut Value) -> Result<()> {
             edit.remove("path");
         }
     }
-    let path = match object.get("path").and_then(Value::as_str) {
-        Some(path) => path.to_owned(),
-        None => {
+    let path = match object.get("path") {
+        Some(Value::String(path)) => path.clone(),
+        Some(Value::Null) | None => {
             let path = named[0].1.clone();
             object.insert("path".into(), Value::String(path.clone()));
             path
         }
+        Some(_) => anyhow::bail!("{tool} `path` must be a string"),
     };
     let same = |a: &str, b: &str| {
         let parts = |p: &str| {

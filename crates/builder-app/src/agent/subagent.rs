@@ -410,8 +410,7 @@ impl<P: Provider> Agent<P> {
                 workspace,
                 session.clone(),
                 approval,
-                // It investigates until it answers, its context is full, or the
-                // focus guard ends a stalled search; then it reports.
+                // It investigates until it answers or its context is full; then it reports.
                 None,
             );
 

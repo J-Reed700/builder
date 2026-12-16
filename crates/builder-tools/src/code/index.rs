@@ -67,14 +67,21 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         let Some(language) = language(relative) else {
             continue;
         };
+        if files.len() >= settings.code_index_max_files {
+            skipped += 1;
+            continue;
+        }
         let Ok(metadata) = entry.metadata() else {
             skipped += 1;
             continue;
         };
-        let size = metadata.len() as usize;
-        if files.len() >= settings.code_index_max_files
-            || size > settings.code_index_max_file_bytes
+        let Ok(size) = usize::try_from(metadata.len()) else {
+            skipped += 1;
+            continue;
+        };
+        if size > settings.code_index_max_file_bytes
             || source_bytes.saturating_add(size) > settings.code_index_max_bytes
+            || (chunks.len() >= settings.code_index_max_chunks && size > 0)
         {
             skipped += 1;
             continue;
@@ -100,7 +107,10 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
                     .take(settings.code_index_max_file_bytes as u64 + 1)
                     .read_to_end(&mut bytes)?)
             });
-        if read.is_err() || bytes.len() > settings.code_index_max_file_bytes {
+        if read.is_err()
+            || bytes.len() > settings.code_index_max_file_bytes
+            || source_bytes.saturating_add(bytes.len()) > settings.code_index_max_bytes
+        {
             skipped += 1;
             continue;
         }
@@ -134,7 +144,11 @@ pub fn capture(workspace: &Workspace, settings: &PipelineSettings) -> Result<Cod
         .map(|file| (&file.path, &file.hash, file.source_bytes, &file.language))
         .collect::<Vec<_>>();
     Ok(CodeIndexSnapshot {
-        snapshot_hash: digest(&serde_json::to_vec(&(SNAPSHOT_FORMAT_VERSION, &manifest))?),
+        snapshot_hash: digest(&serde_json::to_vec(&(
+            SNAPSHOT_FORMAT_VERSION,
+            &manifest,
+            skipped,
+        ))?),
         files,
         chunks,
         source_bytes,

@@ -4,11 +4,13 @@
 use super::{MAX_OUTPUT, SPILL_THRESHOLD_BYTES, Workspace, maybe_spill, truncate};
 use crate::{Action, security::redact, text::truncate_bytes};
 use anyhow::{Context, Result, bail, ensure};
+use builder_core::domain::memory::DigestHasher;
 use globset::Glob;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use std::{
-    collections::BTreeSet,
+    collections::VecDeque,
+    io::{BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
 };
 
@@ -23,50 +25,35 @@ const MAX_SEARCH_CONTEXT_LINES: usize = 10;
 const READ_NOTE_RESERVE: usize = 640;
 const OUTLINE_ENTRIES: usize = 80;
 const OUTLINE_BYTES: usize = 3 * 1024;
+/// Upper bound for building an AST/declaration outline on whole-file reads;
+/// larger files still stream their opening lines without loading into RAM.
+const MAX_OUTLINE_BYTES: u64 = 8 * 1024 * 1024;
+/// Cap initial upfront capacity when reading a file into memory so a huge or
+/// sparse file never triggers an unbounded upfront allocation.
+const INITIAL_READ_CAPACITY_CAP: usize = 1024 * 1024;
 
-impl Workspace {
-    pub fn source_hash(&self, path: &str) -> Result<String> {
-        Ok(builder_core::domain::memory::digest(
-            self.read(&self.resolve(path)?)?.as_bytes(),
-        ))
-    }
+/// Regular text file opened once, sniffed for images/binary bytes, and ready
+/// for streaming line-by-line or chunked reads without holding the whole file
+/// in memory.
+struct OpenedTextFile {
+    reader: BufReader<std::io::Chain<Cursor<Vec<u8>>, std::fs::File>>,
+    snapshot_len: u64,
+    max_bytes: Option<u64>,
+}
 
-    pub(crate) fn files(&self, glob: Option<&str>) -> Result<Vec<PathBuf>> {
-        let matcher = glob
-            .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
-            .transpose()?;
-        let mut files = vec![];
-        for entry in WalkBuilder::new(&self.root)
-            .hidden(true)
-            .require_git(false)
-            .follow_links(false)
-            .sort_by_file_path(|a, b| a.cmp(b))
-            .build()
-        {
-            let entry = entry?;
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
-            let relative = entry.path().strip_prefix(&self.root)?;
-            if self.is_protected(relative) {
-                continue;
-            }
-            if matcher.as_ref().is_none_or(|m| m.is_match(relative)) {
-                files.push(relative.to_path_buf());
-            }
-        }
-        files.sort();
-        Ok(files)
-    }
-
-    /// The whole text of a file, whatever its size: what a tool shows of it
-    /// is bounded, not what it may open, so a large file (a spilled tool
-    /// output, a dataset document) reads like any other. A file still being
-    /// written is read as long as it was when opened.
-    pub(crate) fn read(&self, path: &Path) -> Result<String> {
-        ensure!(path.is_file(), "Not a regular file");
+impl OpenedTextFile {
+    fn open(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
         let mut file = std::fs::File::open(path).context("Cannot open source file")?;
-        let length = file.metadata()?.len();
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "Not a regular file");
+        let length = meta.len();
+        if let Some(limit) = max_bytes {
+            ensure!(
+                length <= limit,
+                "Existing file exceeds {} bytes; refusing an unbounded read or backup",
+                limit
+            );
+        }
         let head =
             builder_core::domain::image::sniff(&mut file).context("Cannot open source file")?;
         if let Some(media_type) = builder_core::domain::image::media_type(&head) {
@@ -75,28 +62,187 @@ impl Workspace {
                 "This file is a {kind} image (a PNG, JPEG, GIF or WebP image), which cannot be read as text. The user can attach it to their message so you can see it."
             );
         }
-        // A binary file is told by its opening bytes, before the rest of it
-        // is read for nothing. A character cut off at the end of them is not
-        // an error.
-        if let Err(error) = std::str::from_utf8(&head)
-            && error.error_len().is_some()
+        // Reject binary data (NUL bytes or invalid UTF-8) from the opening
+        // bytes before streaming the rest. An incomplete trailing multi-byte
+        // UTF-8 sequence at the end of `head` is not an error.
+        if head.contains(&0)
+            || matches!(std::str::from_utf8(&head), Err(error) if error.error_len().is_some())
         {
             bail!("Cannot read file as UTF-8: it is not text");
         }
-        // The same handle, with the bytes already read put back in front.
-        let rest = std::io::Read::chain(&head[..], file);
-        let mut content = String::with_capacity(usize::try_from(length).unwrap_or(0));
-        std::io::Read::read_to_string(
-            &mut std::io::Read::take(rest, length.max(head.len() as u64)),
-            &mut content,
-        )
-        .context("Cannot read file as UTF-8")?;
-        Ok(content)
+        let snapshot_len = length.max(head.len() as u64);
+        let reader = BufReader::new(Cursor::new(head).chain(file));
+        Ok(Self {
+            reader,
+            snapshot_len,
+            max_bytes,
+        })
     }
 
-    /// A bounded, numbered range. Limits shape the result instead of
-    /// rejecting it: a model that asks for too much still gets the part that
-    /// fits and the exact next range, never an empty retry round.
+    /// Read the next line, feeding its raw bytes into `hasher`, rejecting NUL
+    /// bytes and invalid UTF-8, and stopping cleanly at a line boundary once
+    /// `snapshot_len` bytes of a growing file have been read.
+    fn next_line(
+        &mut self,
+        raw: &mut Vec<u8>,
+        bytes_read: &mut u64,
+        hasher: Option<&mut DigestHasher>,
+    ) -> Result<Option<String>> {
+        if self.max_bytes.is_none() && *bytes_read >= self.snapshot_len {
+            return Ok(None);
+        }
+        raw.clear();
+        let n = self.reader.read_until(b'\n', raw)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        *bytes_read += n as u64;
+        if let Some(limit) = self.max_bytes {
+            ensure!(
+                *bytes_read <= limit,
+                "Existing file exceeds {} bytes; refusing an unbounded read or backup",
+                limit
+            );
+        }
+        if raw.contains(&0) {
+            bail!("Cannot read file as UTF-8: it is not text");
+        }
+        if let Some(hasher) = hasher {
+            hasher.update(raw);
+        }
+        let text = std::str::from_utf8(raw).context("Cannot read file as UTF-8")?;
+        let line = text
+            .strip_suffix('\n')
+            .unwrap_or(text)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| text.strip_suffix('\n').unwrap_or(text));
+        Ok(Some(line.to_owned()))
+    }
+
+    /// Read the whole file into a `String` in chunks with NUL-byte checks,
+    /// capped upfront capacity, and safe UTF-8 boundary completion if a
+    /// growing file reaches `snapshot_len` mid-character.
+    fn read_all(mut self) -> Result<String> {
+        let initial = usize::try_from(self.snapshot_len)
+            .unwrap_or(INITIAL_READ_CAPACITY_CAP)
+            .min(INITIAL_READ_CAPACITY_CAP);
+        let mut bytes = Vec::with_capacity(initial);
+        let mut buf = [0u8; 64 * 1024];
+        let limit = self.max_bytes.unwrap_or(self.snapshot_len);
+        let mut read_total: u64 = 0;
+        while read_total < limit || self.max_bytes.is_some() {
+            let to_read = if self.max_bytes.is_some() {
+                buf.len()
+            } else {
+                usize::try_from((limit - read_total).min(buf.len() as u64)).unwrap_or(buf.len())
+            };
+            if to_read == 0 {
+                break;
+            }
+            let n = self.reader.read(&mut buf[..to_read])?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            if chunk.contains(&0) {
+                bail!("Cannot read file as UTF-8: it is not text");
+            }
+            read_total += n as u64;
+            if let Some(max) = self.max_bytes {
+                ensure!(
+                    read_total <= max,
+                    "Existing file exceeds {} bytes; refusing an unbounded read or backup",
+                    max
+                );
+            }
+            bytes.extend_from_slice(chunk);
+        }
+        // If `snapshot_len` landed inside a multi-byte UTF-8 character of a
+        // concurrently growing file, read the remaining 1–3 continuation bytes.
+        for _ in 0..3 {
+            match std::str::from_utf8(&bytes) {
+                Ok(_) => break,
+                Err(error) if error.error_len().is_none() => {
+                    let mut one = [0u8; 1];
+                    if self.reader.read(&mut one)? == 0 {
+                        break;
+                    }
+                    if one[0] == 0 {
+                        bail!("Cannot read file as UTF-8: it is not text");
+                    }
+                    bytes.push(one[0]);
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8(bytes).context("Cannot read file as UTF-8")
+    }
+}
+
+impl Workspace {
+    pub fn source_hash(&self, path: &str) -> Result<String> {
+        let mut file = OpenedTextFile::open(&self.resolve(path)?, None)?;
+        let mut hasher = DigestHasher::new();
+        let mut raw = Vec::new();
+        let mut bytes_read = 0u64;
+        while file
+            .next_line(&mut raw, &mut bytes_read, Some(&mut hasher))?
+            .is_some()
+        {}
+        Ok(hasher.finish())
+    }
+
+    /// Stream non-ignored, non-protected regular files in deterministic path
+    /// order without eagerly collecting the whole tree into memory.
+    fn walk_files(&self, glob: Option<&str>) -> Result<impl Iterator<Item = PathBuf> + '_> {
+        let matcher = glob
+            .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
+            .transpose()?;
+        let walker = WalkBuilder::new(&self.root)
+            .hidden(true)
+            .require_git(false)
+            .follow_links(false)
+            .sort_by_file_path(|a, b| a.cmp(b))
+            .build();
+        Ok(walker.filter_map(move |entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                return None;
+            }
+            let relative = entry.path().strip_prefix(&self.root).ok()?;
+            if self.is_protected(relative) {
+                return None;
+            }
+            if matcher.as_ref().is_none_or(|m| m.is_match(relative)) {
+                Some(relative.to_path_buf())
+            } else {
+                None
+            }
+        }))
+    }
+
+    pub(crate) fn files(&self, glob: Option<&str>) -> Result<Vec<PathBuf>> {
+        Ok(self.walk_files(glob)?.collect())
+    }
+
+    /// The whole text of a file, whatever its size: what a tool shows of it
+    /// is bounded, not what it may open, so a large file (a spilled tool
+    /// output, a dataset document) reads like any other. A file still being
+    /// written is read as long as it was when opened.
+    pub(crate) fn read(&self, path: &Path) -> Result<String> {
+        self.read_bounded(path, None)
+    }
+
+    /// Read a text file into memory with an optional byte ceiling enforced
+    /// before reading (used by mutating edit tools to enforce `MAX_FILE`).
+    pub(crate) fn read_bounded(&self, path: &Path, max_bytes: Option<u64>) -> Result<String> {
+        OpenedTextFile::open(path, max_bytes)?.read_all()
+    }
+
+    /// A bounded, numbered range streamed line-by-line in O(1) memory with
+    /// single-pass SHA-256 hashing and multi-line secret redaction. Limits
+    /// shape the result instead of rejecting it: a model that asks for too
+    /// much still gets the part that fits and the exact next range.
     fn read_range(
         &self,
         path: &str,
@@ -104,19 +250,6 @@ impl Workspace {
         end_line: Option<usize>,
     ) -> Result<String> {
         let resolved = self.resolve_for_read(path)?;
-        let content = self.read(&resolved)?;
-        self.remember(
-            &resolved,
-            builder_core::domain::memory::digest(content.as_bytes()),
-        );
-        // Redact the whole text before splitting it into lines, so a secret
-        // spanning lines (a PEM block) cannot slip through. Redaction keeps
-        // the line count, so numbers stay truthful for later edits.
-        let shown_content = redact::redact_secrets(&content);
-        let total_lines = content.lines().count();
-        // One approximate location is enough to begin: a lone start_line
-        // reads forward from it, a lone end_line reads the chunk ending at
-        // it, and out-of-range ends clamp to the file.
         let start = match (start_line, end_line) {
             (Some(start), _) => start,
             (None, Some(end)) => end.saturating_sub(MAX_READ_LINES - 1).max(1),
@@ -132,11 +265,50 @@ impl Workspace {
                 "Invalid line range: end_line {end} is before start_line {start}"
             );
         }
+
+        let mut file = OpenedTextFile::open(&resolved, None)?;
+        let whole_request = start_line.is_none() && end_line.is_none();
+        let collect_outline = whole_request && file.snapshot_len <= MAX_OUTLINE_BYTES;
+        let max_window_end = end_line
+            .unwrap_or(usize::MAX)
+            .min(start.saturating_add(MAX_READ_LINES - 1));
+
+        let mut hasher = DigestHasher::new();
+        let mut redactor = redact::LineRedactor::default();
+        let mut raw = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut total_lines = 0usize;
+        let mut window: Vec<(usize, String)> = Vec::new();
+        let mut window_bytes = 0usize;
+        let mut outline_text = String::new();
+
+        while let Some(line) = file.next_line(&mut raw, &mut total_bytes, Some(&mut hasher))? {
+            total_lines += 1;
+            let redacted = redactor.redact_line(&line);
+            if collect_outline {
+                if !outline_text.is_empty() {
+                    outline_text.push('\n');
+                }
+                outline_text.push_str(&redacted);
+            }
+            if total_lines >= start
+                && total_lines <= max_window_end
+                && (window.is_empty() || window_bytes <= MAX_READ_OUTPUT)
+            {
+                let owned = redacted.into_owned();
+                // Lower bound on the formatted line cost (`{:>5}|` + line + `\n`)
+                // so streaming never stops short of the real byte budget below.
+                window_bytes = window_bytes.saturating_add(owned.len() + 6);
+                window.push((total_lines, owned));
+            }
+        }
+
+        let sha256 = hasher.finish();
+        self.remember(&resolved, sha256.clone());
+
         let mut header = format!(
-            "File: {} · {total_lines} total lines · {} bytes\nSource-SHA256: {}\nLine format: number|source. Everything after the first | is exact source indentation; omit the number and | when editing.",
+            "File: {} · {total_lines} total lines · {total_bytes} bytes\nSource-SHA256: {sha256}\nLine format: number|source. Everything after the first | is exact source indentation; omit the number and | when editing.",
             serde_json::to_string(path)?,
-            content.len(),
-            builder_core::domain::memory::digest(content.as_bytes())
         );
         if total_lines == 0 {
             return Ok(format!("{header}\n[empty file]"));
@@ -148,9 +320,11 @@ impl Workspace {
         }
         let mut end = end_line.unwrap_or(total_lines).min(total_lines);
         let mut notes: Vec<String> = Vec::new();
-        let whole_request = start_line.is_none() && end_line.is_none();
-        if whole_request && (total_lines > WHOLE_FILE_LINES || content.len() > MAX_READ_OUTPUT) {
-            header.push_str(&outline(path, &shown_content));
+        if whole_request && (total_lines > WHOLE_FILE_LINES || total_bytes > MAX_READ_OUTPUT as u64)
+        {
+            if collect_outline {
+                header.push_str(&outline(path, &outline_text));
+            }
             end = end.min(WHOLE_FILE_LINES);
             notes.push(
                 "large file: this whole-file request returns only its opening lines; choose the next range from the outline, code_search, or search instead of paging through the file"
@@ -170,19 +344,14 @@ impl Workspace {
         let budget = MAX_READ_OUTPUT.saturating_sub(header.len() + READ_NOTE_RESERVE);
         let mut body = String::new();
         let mut shown = start - 1;
-        for (index, line) in shown_content
-            .lines()
-            .enumerate()
-            .skip(start - 1)
-            .take(end - start + 1)
-        {
-            let numbered = format!("{:>5}|{line}", index + 1);
+        for (line_number, line) in window.into_iter().take_while(|(n, _)| *n <= end) {
+            let numbered = format!("{line_number:>5}|{line}");
             let cost = numbered.len() + usize::from(!body.is_empty());
             if body.len() + cost > budget {
                 if shown < start {
                     // A single minified or generated line: show its head.
                     body.push_str(&truncate_bytes(&numbered, budget.saturating_sub(1)));
-                    shown = index + 1;
+                    shown = line_number;
                     notes.push(format!(
                         "line {shown} exceeds the {MAX_READ_OUTPUT}-byte output budget and was cut at …; that line is not exact source, so use search to locate the needed part"
                     ));
@@ -197,7 +366,7 @@ impl Workspace {
                 body.push('\n');
             }
             body.push_str(&numbered);
-            shown = index + 1;
+            shown = line_number;
         }
         if shown < total_lines {
             notes.push(format!(
@@ -262,82 +431,104 @@ impl Workspace {
         let mut inline_rows: Vec<String> = Vec::new();
         let mut match_count = 0usize;
         let mut hit_spill_cap = false;
+        let mut raw = Vec::new();
 
-        'files: for relative in self.files(glob)? {
-            let Ok(content) = self.read(&self.root.join(&relative)) else {
+        'files: for relative in self.walk_files(glob)? {
+            let Ok(mut file) = OpenedTextFile::open(&self.root.join(&relative), None) else {
                 continue;
             };
-            // Match against what the model may see: a pattern can neither find
-            // text inside a redacted secret nor reveal that it exists.
-            let content = redact::redact_secrets(&content);
-            let lines: Vec<&str> = content.lines().collect();
-            let mut matched_indices: Vec<usize> = Vec::new();
-            for (idx, line) in lines.iter().enumerate() {
-                let is_match = match &matcher {
-                    Some(re) => re.is_match(line),
-                    None => line.contains(query),
-                };
-                if is_match {
-                    matched_indices.push(idx);
-                    match_count += 1;
-                    if match_count >= MAX_SEARCH_SPILL_MATCHES {
-                        hit_spill_cap = true;
-                        break;
+            let rel_disp = relative.display();
+            let mut redactor = redact::LineRedactor::default();
+            let mut bytes_read = 0u64;
+            let mut line_idx = 0usize;
+            let mut before: VecDeque<(usize, String)> = VecDeque::with_capacity(context_lines);
+            let mut after_remaining = 0usize;
+            let mut prev_emitted: Option<usize> = None;
+            let mut matches_in_inline = inline_rows.iter().filter(|r| !r.starts_with("--")).count();
+            let inline_limit = if context_lines == 0 {
+                MAX_SEARCH_MATCHES
+            } else {
+                MAX_SEARCH_MATCHES * (2 * context_lines + 1)
+            };
+
+            let mut emit = |idx: usize, line: &str, is_match: bool| {
+                if prev_emitted.is_some_and(|prev| idx <= prev) {
+                    return;
+                }
+                if context_lines > 0
+                    && let Some(prev) = prev_emitted
+                    && idx > prev + 1
+                {
+                    all_rows.push("--".to_owned());
+                    if matches_in_inline < inline_limit {
+                        inline_rows.push("--".to_owned());
                     }
                 }
-            }
-            if matched_indices.is_empty() {
-                continue;
-            }
-
-            let rel_disp = relative.display();
-            if context_lines == 0 {
-                for idx in matched_indices {
-                    let row = format!(
+                let row = if context_lines == 0 {
+                    format!(
                         "{rel_disp}:{}: {}",
                         idx + 1,
-                        truncate(lines[idx].to_owned(), 1000)
-                    );
-                    if inline_rows.len() < MAX_SEARCH_MATCHES {
-                        inline_rows.push(row.clone());
-                    }
-                    all_rows.push(row);
-                }
-            } else {
-                let match_set: BTreeSet<usize> = matched_indices.iter().copied().collect();
-                let mut included: BTreeSet<usize> = BTreeSet::new();
-                for &m in &matched_indices {
-                    let lo = m.saturating_sub(context_lines);
-                    let hi = (m + context_lines).min(lines.len().saturating_sub(1));
-                    for i in lo..=hi {
-                        included.insert(i);
-                    }
-                }
-                let mut prev: Option<usize> = None;
-                let mut matches_in_inline =
-                    inline_rows.iter().filter(|r| !r.starts_with("--")).count();
-                for idx in included {
-                    if let Some(p) = prev
-                        && idx > p + 1
-                    {
-                        all_rows.push("--".to_owned());
-                        if matches_in_inline < MAX_SEARCH_MATCHES * (2 * context_lines + 1) {
-                            inline_rows.push("--".to_owned());
-                        }
-                    }
-                    let sep = if match_set.contains(&idx) { ':' } else { '-' };
-                    let row = format!(
+                        truncate(line.to_owned(), 1000)
+                    )
+                } else {
+                    let sep = if is_match { ':' } else { '-' };
+                    format!(
                         "{rel_disp}{sep}{}{sep} {}",
                         idx + 1,
-                        truncate(lines[idx].to_owned(), 1000)
-                    );
-                    all_rows.push(row.clone());
-                    if matches_in_inline < MAX_SEARCH_MATCHES * (2 * context_lines + 1) {
-                        inline_rows.push(row);
-                        matches_in_inline += 1;
-                    }
-                    prev = Some(idx);
+                        truncate(line.to_owned(), 1000)
+                    )
+                };
+                all_rows.push(row.clone());
+                if matches_in_inline < inline_limit {
+                    inline_rows.push(row);
+                    matches_in_inline += 1;
                 }
+                prev_emitted = Some(idx);
+            };
+
+            loop {
+                let line = match file.next_line(&mut raw, &mut bytes_read, None) {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                };
+                // Match against what the model may see: a pattern can neither
+                // find text inside a redacted secret nor reveal that it exists.
+                let shown = redactor.redact_line(&line);
+                let is_match = if hit_spill_cap {
+                    false
+                } else {
+                    match &matcher {
+                        Some(re) => re.is_match(&shown),
+                        None => shown.contains(query),
+                    }
+                };
+
+                if is_match {
+                    match_count += 1;
+                    for (prev_idx, prev_line) in before.drain(..) {
+                        emit(prev_idx, &prev_line, false);
+                    }
+                    emit(line_idx, &shown, true);
+                    after_remaining = context_lines;
+                    if match_count >= MAX_SEARCH_SPILL_MATCHES {
+                        hit_spill_cap = true;
+                        if after_remaining == 0 {
+                            break;
+                        }
+                    }
+                } else if after_remaining > 0 {
+                    emit(line_idx, &shown, false);
+                    after_remaining -= 1;
+                    if hit_spill_cap && after_remaining == 0 {
+                        break;
+                    }
+                } else if context_lines > 0 {
+                    if before.len() == context_lines {
+                        before.pop_front();
+                    }
+                    before.push_back((line_idx, shown.into_owned()));
+                }
+                line_idx += 1;
             }
 
             if hit_spill_cap {
@@ -381,17 +572,18 @@ impl Workspace {
     pub(super) fn inspect_enforced(&self, action: &Action) -> Result<String> {
         let output = match action {
             Action::ListFiles { glob } => {
-                let files = self.files(glob.as_deref())?;
-                let mut out = files
-                    .iter()
-                    .take(1000)
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if files.len() > 1000 {
+                let mut shown = Vec::with_capacity(1000);
+                let mut total = 0usize;
+                for path in self.walk_files(glob.as_deref())? {
+                    total += 1;
+                    if shown.len() < 1000 {
+                        shown.push(path.display().to_string());
+                    }
+                }
+                let mut out = shown.join("\n");
+                if total > 1000 {
                     out.push_str(&format!(
-                        "\n[showing the first 1000 of {} files; narrow the glob]",
-                        files.len()
+                        "\n[showing the first 1000 of {total} files; narrow the glob]"
                     ));
                 }
                 out
@@ -549,5 +741,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("not text"), "{error}");
+
+        // Valid UTF-8 containing NUL bytes (e.g. sparse zeros or tar headers)
+        // is still binary and must be refused.
+        let mut nul_only = vec![b'a', b'b', 0x00, b'c', b'd'];
+        nul_only.extend(std::iter::repeat_n(0u8, 1024));
+        std::fs::write(temp.path().join("zeros.bin"), nul_only).unwrap();
+        let error = workspace
+            .read(&temp.path().join("zeros.bin"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not text"), "{error}");
+        let error = workspace
+            .read_range("zeros.bin", None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not text"), "{error}");
+
+        // Bounded edit reads refuse oversized files before reading them.
+        let error = workspace
+            .read_bounded(&temp.path().join("big.txt"), Some(super::super::MAX_FILE))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds"), "{error}");
     }
 }
