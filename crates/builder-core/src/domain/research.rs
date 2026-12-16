@@ -240,8 +240,6 @@ pub trait ResearchRepository {
         offset: usize,
         bytes: usize,
     ) -> Result<serde_json::Value>;
-    /// How many candidate tests were claimed since the latest user message.
-    fn research_candidate_attempts(&self, session: &str) -> Result<usize>;
     /// The first 1000 characters of the latest user message, empty when none.
     fn research_user_query(&self, session: &str) -> Result<String>;
     /// The session's open research workflow, read from the journal directly

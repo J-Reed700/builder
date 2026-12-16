@@ -31,23 +31,16 @@ pub struct PipelineSettings {
     pub code_history: bool,
     pub todos: bool,
     pub subagents: bool,
+    /// Tool calls without new inspection evidence or a file change after
+    /// which a run counts as stalled for `routing.escalate_on_stall`. Only
+    /// that opt-in routing reads it: the model's tools are never paused and
+    /// its run is never ended on this count.
     pub progress_check_calls: usize,
-    pub progress_recovery_rounds: usize,
-    /// Tool calls on one todo item without a file change before Builder
-    /// pauses search and subagents; at twice this, reads pause too. Shell
-    /// is never paused.
-    pub edit_focus_calls: usize,
     pub failure_check_calls: usize,
     pub identical_shell_calls: usize,
     pub tool_calls_per_response: usize,
     pub parallel_tools: usize,
     pub subagent_parallel: usize,
-    pub candidate_attempts: usize,
-    /// Reviews per research workflow that may return needs_work. Once they
-    /// are spent, the reviewer's last objection stands instead of being
-    /// reviewed again: the work finishes unverified with it, and the task is
-    /// assessed failed.
-    pub review_rounds: usize,
     pub completion_retries: usize,
     pub analysis_artifacts: usize,
     /// Seconds an analysis or review call may go without hearing from the
@@ -60,9 +53,6 @@ pub struct PipelineSettings {
     pub command_timeout_secs: u64,
     pub semantic_timeout_secs: u64,
     pub diagnostic_wait_secs: u64,
-    pub snapshot_max_files: usize,
-    pub snapshot_max_file_bytes: usize,
-    pub snapshot_max_bytes: usize,
     pub history_page_bytes: usize,
     pub history_search_results: usize,
     pub procedure_results: usize,
@@ -93,7 +83,7 @@ pub struct PipelineSettings {
     pub memory_min_margin_percent: usize,
     /// Retired round budgets. Saved configurations still load, the values
     /// are ignored and never written back: a run continues until its work is
-    /// done, and the loop guards stop one that stalls.
+    /// done or the user stops it.
     #[doc(hidden)]
     #[serde(rename = "max_rounds", skip_serializing)]
     pub retired_max_rounds: Option<u64>,
@@ -105,6 +95,36 @@ pub struct PipelineSettings {
     #[doc(hidden)]
     #[serde(rename = "failure_recovery_rounds", skip_serializing)]
     pub retired_failure_recovery_rounds: Option<u64>,
+    /// Retired: a model is no longer told to conclude without tools after a
+    /// set number of calls without new evidence.
+    #[doc(hidden)]
+    #[serde(rename = "progress_recovery_rounds", skip_serializing)]
+    pub retired_progress_recovery_rounds: Option<u64>,
+    /// Retired: a todo step that takes many calls no longer has search and
+    /// reads paused until the model edits a file.
+    #[doc(hidden)]
+    #[serde(rename = "edit_focus_calls", skip_serializing)]
+    pub retired_edit_focus_calls: Option<u64>,
+    /// Retired: a research snapshot hashes every source file, whatever its
+    /// size and however many there are, instead of failing past a limit.
+    #[doc(hidden)]
+    #[serde(rename = "snapshot_max_files", skip_serializing)]
+    pub retired_snapshot_max_files: Option<u64>,
+    #[doc(hidden)]
+    #[serde(rename = "snapshot_max_file_bytes", skip_serializing)]
+    pub retired_snapshot_max_file_bytes: Option<u64>,
+    #[doc(hidden)]
+    #[serde(rename = "snapshot_max_bytes", skip_serializing)]
+    pub retired_snapshot_max_bytes: Option<u64>,
+    /// Retired: candidate tests are not limited per user turn.
+    #[doc(hidden)]
+    #[serde(rename = "candidate_attempts", skip_serializing)]
+    pub retired_candidate_attempts: Option<u64>,
+    /// Retired: a research review may run again after every fix, so a
+    /// needs_work verdict never makes a verified finish impossible.
+    #[doc(hidden)]
+    #[serde(rename = "review_rounds", skip_serializing)]
+    pub retired_review_rounds: Option<u64>,
 }
 impl Default for PipelineSettings {
     fn default() -> Self {
@@ -135,15 +155,11 @@ impl Default for PipelineSettings {
             todos: true,
             subagents: true,
             progress_check_calls: 12,
-            progress_recovery_rounds: 88,
-            edit_focus_calls: 16,
             failure_check_calls: 3,
             identical_shell_calls: 3,
             tool_calls_per_response: 128,
             parallel_tools: 8,
             subagent_parallel: 0,
-            candidate_attempts: 3,
-            review_rounds: 2,
             completion_retries: 2,
             analysis_artifacts: 4,
             analysis_timeout_secs: 45,
@@ -151,9 +167,6 @@ impl Default for PipelineSettings {
             command_timeout_secs: 0,
             semantic_timeout_secs: 20,
             diagnostic_wait_secs: 5,
-            snapshot_max_files: 20000,
-            snapshot_max_file_bytes: 2 * 1024 * 1024,
-            snapshot_max_bytes: 64 * 1024 * 1024,
             history_page_bytes: 8000,
             history_search_results: 16,
             procedure_results: 4,
@@ -185,11 +198,48 @@ impl Default for PipelineSettings {
             retired_max_rounds: None,
             retired_subagent_rounds: None,
             retired_failure_recovery_rounds: None,
+            retired_progress_recovery_rounds: None,
+            retired_edit_focus_calls: None,
+            retired_snapshot_max_files: None,
+            retired_snapshot_max_file_bytes: None,
+            retired_snapshot_max_bytes: None,
+            retired_candidate_attempts: None,
+            retired_review_rounds: None,
         }
     }
 }
 /// Settings that no longer exist but may remain in saved configurations.
-const RETIRED: [&str; 3] = ["max_rounds", "subagent_rounds", "failure_recovery_rounds"];
+/// Removed settings and why. Saved configurations that still name one load
+/// with the value ignored; setting one is refused with its reason.
+const RETIRED: [(&str, &str); 10] = [
+    ("max_rounds", RUNS_FINISH),
+    ("subagent_rounds", RUNS_FINISH),
+    ("failure_recovery_rounds", RUNS_FINISH),
+    ("progress_recovery_rounds", NO_CALL_COUNT),
+    ("edit_focus_calls", NO_CALL_COUNT),
+    ("snapshot_max_files", WHOLE_SNAPSHOT),
+    ("snapshot_max_file_bytes", WHOLE_SNAPSHOT),
+    ("snapshot_max_bytes", WHOLE_SNAPSHOT),
+    (
+        "candidate_attempts",
+        "candidate tests are not limited per turn",
+    ),
+    (
+        "review_rounds",
+        "a research review may run again after every fix",
+    ),
+];
+const RUNS_FINISH: &str = "runs continue until their work is done or you stop them";
+const NO_CALL_COUNT: &str = "no call count pauses the model's tools or ends its run";
+const WHOLE_SNAPSHOT: &str =
+    "a research snapshot hashes every source file, whatever its size or number";
+
+fn retired(key: &str) -> Option<&'static str> {
+    RETIRED
+        .iter()
+        .find(|(retired, _)| *retired == key)
+        .map(|(_, reason)| *reason)
+}
 
 impl PipelineSettings {
     /// Every active `pipeline.<key>` setting name in struct order, derived from
@@ -200,20 +250,13 @@ impl PipelineSettings {
         };
         map.into_iter()
             .map(|(key, _)| key)
-            .filter(|key| !RETIRED.contains(&key.as_str()))
+            .filter(|key| retired(key).is_none())
             .collect()
     }
 
     pub fn validate(&self) -> Result<()> {
         for (name, value, min, max) in [
             ("progress_check_calls", self.progress_check_calls, 1, 1000),
-            (
-                "progress_recovery_rounds",
-                self.progress_recovery_rounds,
-                1,
-                1000,
-            ),
-            ("edit_focus_calls", self.edit_focus_calls, 1, 1000),
             ("failure_check_calls", self.failure_check_calls, 1, 100),
             ("identical_shell_calls", self.identical_shell_calls, 1, 100),
             (
@@ -224,8 +267,6 @@ impl PipelineSettings {
             ),
             ("parallel_tools", self.parallel_tools, 1, 32),
             ("subagent_parallel", self.subagent_parallel, 0, 8),
-            ("candidate_attempts", self.candidate_attempts, 1, 20),
-            ("review_rounds", self.review_rounds, 1, 8),
             ("completion_retries", self.completion_retries, 0, 8),
             ("analysis_artifacts", self.analysis_artifacts, 1, 4),
             (
@@ -233,19 +274,6 @@ impl PipelineSettings {
                 self.analysis_output_tokens,
                 256,
                 8192,
-            ),
-            ("snapshot_max_files", self.snapshot_max_files, 1, 20000),
-            (
-                "snapshot_max_file_bytes",
-                self.snapshot_max_file_bytes,
-                1,
-                2 * 1024 * 1024,
-            ),
-            (
-                "snapshot_max_bytes",
-                self.snapshot_max_bytes,
-                1,
-                64 * 1024 * 1024,
             ),
             ("history_page_bytes", self.history_page_bytes, 256, 8000),
             ("history_search_results", self.history_search_results, 1, 16),
@@ -391,10 +419,6 @@ impl PipelineSettings {
             (requested, cap) => requested.or(cap),
         }
     }
-    pub fn max_no_progress_calls(&self) -> usize {
-        self.progress_check_calls
-            .saturating_add(self.progress_recovery_rounds)
-    }
     /// Apply a whole batch atomically. Hyphens and underscores are interchangeable
     /// in CLI keys; persisted TOML uses underscores. Values are booleans/integers.
     pub fn updated(&self, assignments: &[String]) -> Result<Self> {
@@ -404,10 +428,9 @@ impl PipelineSettings {
                 .split_once('=')
                 .ok_or_else(|| anyhow::anyhow!("Expected pipeline KEY=VALUE"))?;
             let key = key.replace('-', "_");
-            ensure!(
-                !RETIRED.contains(&key.as_str()),
-                "pipeline.{key} was removed: runs continue until their work is done, and the loop guards steer a run that stalls"
-            );
+            if let Some(reason) = retired(&key) {
+                anyhow::bail!("pipeline.{key} was removed: {reason}");
+            }
             let slot = value.get_mut(&key).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Unknown pipeline setting '{key}'; use config pipeline show to list settings"

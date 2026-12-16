@@ -35,8 +35,7 @@ use worker::{
 use crate::agent::{
     Approval, ApprovalMode, Repositories,
     subagent::{
-        FOCUS_CALLS, FOCUS_RECOVERY_CALLS, INSPECTION_TOOLS, SYSTEM, WORKTREE_SYSTEM,
-        WORKTREE_TOOLS, validate_subagent_inputs,
+        INSPECTION_TOOLS, SYSTEM, WORKTREE_SYSTEM, WORKTREE_TOOLS, validate_subagent_inputs,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -470,12 +469,6 @@ impl SubagentManager {
         profile.pipeline.enabled = false;
         profile.pipeline.todos = false;
         profile.pipeline.subagents = false;
-        profile.pipeline.progress_check_calls =
-            profile.pipeline.progress_check_calls.max(FOCUS_CALLS);
-        profile.pipeline.progress_recovery_rounds = profile
-            .pipeline
-            .progress_recovery_rounds
-            .min(FOCUS_RECOVERY_CALLS);
 
         let endpoint_key = profile.endpoint_key();
         let endpoint_run =

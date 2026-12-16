@@ -23,11 +23,10 @@ pub(super) async fn measure(
     timeout_secs: Option<u64>,
 ) -> Result<Value> {
     let observations = execution::observe(workspace, dependencies)?;
-    let snapshot = Snapshot::capture_with_settings(workspace, settings)?;
+    let snapshot = Snapshot::capture(workspace)?;
     let output =
         execution::check(workspace, command, settings.command_timeout(timeout_secs)).await?;
-    let stable = Snapshot::capture_with_settings(workspace, settings)
-        .is_ok_and(|after| after.hash == snapshot.hash)
+    let stable = Snapshot::capture(workspace).is_ok_and(|after| after.hash == snapshot.hash)
         && execution::fresh(workspace, &observations);
     Ok(json!({
         "command": command,

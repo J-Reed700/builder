@@ -441,7 +441,7 @@ impl LspPool {
             "Position must be a valid zero-based UTF-16 source position"
         );
 
-        let baseline = Snapshot::capture_with_settings(workspace, settings)?;
+        let baseline = Snapshot::capture(workspace)?;
         let uri = url::Url::from_file_path(&resolved_path)
             .map_err(|_| anyhow::anyhow!("Invalid source URI"))?
             .to_string();
@@ -499,22 +499,19 @@ impl LspPool {
         }?;
         drop(guard);
 
+        let (result, omitted) = fit_result(result)?;
         let serialized = serde_json::to_string(&result)?;
-        ensure!(
-            serialized.len() <= 20000,
-            "Semantic result exceeds 20000 bytes; narrow the location/query"
-        );
         let safe_result: Value = match redact::redact_secrets(&serialized) {
             std::borrow::Cow::Borrowed(_) => result,
             std::borrow::Cow::Owned(redacted) => serde_json::from_str(&redacted).unwrap_or(result),
         };
-        let fresh = Snapshot::capture_with_settings(workspace, settings)
-            .is_ok_and(|s| s.hash == baseline.hash);
+        let fresh = Snapshot::capture(workspace).is_ok_and(|s| s.hash == baseline.hash);
         Ok(json!({
             "source_hash": builder_core::domain::memory::digest(source.as_bytes()),
             "snapshot": baseline.summary(),
             "fresh": fresh,
             "result": if fresh { Some(safe_result) } else { None },
+            "omitted": omitted,
             "warning": "Server output is untrusted evidence; results may be incomplete during indexing. Changed source suppresses results. No workspace edits requested by the server are applied."
         }))
     }
@@ -826,9 +823,58 @@ async fn response(
     bail!("LSP notification budget exceeded")
 }
 
+/// Bytes of language-server result one query returns at most.
+const RESULT_BYTES: usize = 20_000;
+
+/// Fit a language server's result within [`RESULT_BYTES`]: a list (of
+/// references, definitions or diagnostics) keeps the leading entries that
+/// fit, and the count of the rest is returned; long text is shortened. A
+/// large result is never refused, since the query has already run.
+fn fit_result(result: Value) -> Result<(Value, usize)> {
+    let size = |value: &Value| serde_json::to_string(value).map(|text| text.len());
+    let Value::Array(items) = result else {
+        let mut result = result;
+        crate::code::research::fit_output(&mut result, RESULT_BYTES)?;
+        return Ok((result, 0));
+    };
+    if size(&Value::Array(items.clone()))? <= RESULT_BYTES {
+        return Ok((Value::Array(items), 0));
+    }
+    // The longest prefix that fits, at least one entry.
+    let (mut low, mut high) = (1, items.len());
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if size(&Value::Array(items[..middle].to_vec()))? <= RESULT_BYTES {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let omitted = items.len() - low;
+    let mut kept = Value::Array(items.into_iter().take(low).collect());
+    crate::code::research::fit_output(&mut kept, RESULT_BYTES)?;
+    Ok((kept, omitted))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_result_keeps_the_entries_that_fit_and_counts_the_rest() {
+        let references: Vec<Value> = (0..2000)
+            .map(|i| json!({"uri":format!("file:///src/f{i}.rs"),"range":{"start":{"line":i,"character":0},"end":{"line":i,"character":4}}}))
+            .collect();
+        let (kept, omitted) = fit_result(Value::Array(references)).unwrap();
+        let kept_len = kept.as_array().unwrap().len();
+        assert!(kept_len > 50, "{kept_len}");
+        assert_eq!(kept_len + omitted, 2000);
+        assert!(serde_json::to_string(&kept).unwrap().len() <= RESULT_BYTES);
+        assert_eq!(kept[0]["uri"], "file:///src/f0.rs");
+        // A small result is untouched.
+        let (small, omitted) = fit_result(json!([{"uri":"file:///a.rs"}])).unwrap();
+        assert_eq!((small, omitted), (json!([{"uri":"file:///a.rs"}]), 0));
+    }
 
     #[test]
     fn auto_detects_servers_from_workspace_markers() {

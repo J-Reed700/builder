@@ -48,7 +48,7 @@ A report is sent back at most twice. The third report is accepted as it stands:
 
 A final answer before an accepted report is sent back, just as research's completion gate sends back a final answer without a finish. The next request says the answer was sent back. After `completion_retries` rounds the run stops pending.
 
-When a review runs out of exploration (Builder's no-progress limit), the next round does not withhold tools as it would for other work. It keeps them, tells the model to stop reading, and asks for `review_report` now: items it could not check are settled as `not_checked`.
+A review is never cut short by a count of calls: it reads and checks as long as it needs, then files `review_report`. Items it could not check are settled as `not_checked`.
 
 If you pause the review with Ctrl+C, or it stops before an accepted report, Builder closes the turn and removes the checkout. Otherwise a follow-up would run as an ordinary turn in your checkout, not on the change. Run `/review` again to restart it.
 
