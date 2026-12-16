@@ -55,7 +55,8 @@ cd builder
 ./install.sh
 ```
 
-If `builder` is not found afterward, add `~/.cargo/bin` to your `PATH`. On
+This installs `builder` to `~/.local/bin` (set `BUILDER_INSTALL_DIR` to choose
+another directory) and tells you if that directory is not on your `PATH`. On
 Windows, run `cargo install --path . --locked` directly.
 
 ### 2. Connect a model
