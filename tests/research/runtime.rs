@@ -304,7 +304,7 @@ async fn stale_contracts_and_upstream_changes_withdraw_procedures_until_rechecke
         f.run("recall3", recall()).await.unwrap()["procedures"][0]["fresh"],
         true
     );
-    f.store.rewind(&f.session).unwrap();
+    f.store.rewind_turns(&f.session, 1, false, true).unwrap();
     assert!(
         f.store
             .research_records(&f.workspace.root().to_string_lossy())
@@ -482,7 +482,7 @@ async fn history_paging_preserves_archived_originals_and_source_navigation_is_ve
         .append(&f.session, &Message::text(Role::User, &original))
         .unwrap();
     let seq = f.store.memory_latest_seq(&f.session).unwrap();
-    f.store.rewind(&f.session).unwrap();
+    f.store.rewind_turns(&f.session, 1, false, true).unwrap();
     let mut offset = 0;
     let mut pages = String::new();
     loop {
