@@ -300,10 +300,10 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     }
     {
         let registry = shared.registry.lock().unwrap();
-        if registry.requests.contains(&request.request_id) || registry.requests.len() >= 4096 {
+        if registry.requests.contains(&request.request_id) {
             return problem(
                 StatusCode::CONFLICT,
-                "Request already accepted or request limit reached; inspect status",
+                "Request already accepted; inspect status",
             );
         }
     }
@@ -565,7 +565,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     });
     {
         let mut registry = shared.registry.lock().unwrap();
-        registry.requests.insert(run_id.clone());
+        registry.remember_request(run_id.clone());
         registry.order.retain(|id| id != &session);
         if registry.runs.len() >= MAX_RETAINED_CHATS
             && !registry.runs.contains_key(&session)
