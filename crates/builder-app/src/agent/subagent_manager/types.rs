@@ -1,6 +1,7 @@
 //! Public DTOs and internal lifecycle types for [`super::SubagentManager`].
 
 use super::{SubagentManager, endpoint::EndpointRunGuard};
+use crate::agent::Repositories;
 use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
@@ -150,7 +151,7 @@ pub(super) struct FinalizePayload<'a> {
     pub tool_outcome: ToolOutcome,
 }
 
-/// Point-in-time usage counters captured when finalizing an interrupted worker.
+/// Point-in-time usage counters captured when finalizing a worker.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WorkerMetrics {
     pub actions: usize,
@@ -180,13 +181,87 @@ pub(super) struct ActiveWorkerGuard {
     pub disarmed: bool,
 }
 
+/// How a worker ended, as its completion reports it; who the worker was is
+/// its guard's to say.
+pub(super) struct WorkerEnd<'a> {
+    pub status: SubagentStatus,
+    /// What the worker used; `None` when it ended before doing any work.
+    pub metrics: Option<WorkerMetrics>,
+    pub summary: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub report: String,
+    pub tool_outcome: ToolOutcome,
+}
+
 impl ActiveWorkerGuard {
-    pub(super) fn take_fg_tx(&mut self) -> Option<oneshot::Sender<ForegroundWaitOutcome>> {
-        self.fg_tx.take()
+    /// Record how the worker ended and hand its report to whoever waits for
+    /// it; the guard has nothing left to do when it drops.
+    pub(super) fn finish<S: Repositories>(&mut self, store: &mut S, end: WorkerEnd<'_>) {
+        let fg_tx = self.fg_tx.take();
+        self.disarmed = true;
+        self.manager
+            .finalize_entry(store, self.payload(end), fg_tx, &self.detach_rx);
     }
 
-    pub(super) fn disarm(&mut self) {
-        self.disarmed = true;
+    /// The worker failed before it did any work.
+    pub(super) fn fail<S: Repositories>(&mut self, store: &mut S, error: &str) {
+        self.finish(
+            store,
+            WorkerEnd {
+                status: SubagentStatus::Failed,
+                metrics: None,
+                summary: None,
+                error: Some(error),
+                report: format!("ERROR: {error}"),
+                tool_outcome: ToolOutcome::Failed,
+            },
+        );
+    }
+
+    /// The person stopped the worker after it used `metrics`.
+    pub(super) fn stop<S: Repositories>(&mut self, store: &mut S, metrics: Option<WorkerMetrics>) {
+        let report = format!("Subagent stopped by user · {}", self.description);
+        self.finish(
+            store,
+            WorkerEnd {
+                status: SubagentStatus::Stopped,
+                metrics,
+                summary: None,
+                error: Some("Stopped by user"),
+                report,
+                tool_outcome: ToolOutcome::Failed,
+            },
+        );
+    }
+
+    fn payload<'s>(&'s self, end: WorkerEnd<'s>) -> FinalizePayload<'s> {
+        let (actions, context_used, context_window, total_tokens) = match end.metrics {
+            Some(used) => (
+                used.actions,
+                used.context_used,
+                Some(used.context_window),
+                used.total_tokens,
+            ),
+            None => (0, 0, self.context_window, 0),
+        };
+        FinalizePayload {
+            session_id: &self.session_id,
+            call_id: &self.call_id,
+            parent_id: &self.parent_id,
+            description: &self.description,
+            model: &self.model,
+            isolation: self.isolation,
+            status: end.status,
+            actions,
+            context_used,
+            context_window,
+            total_tokens,
+            elapsed: self.started_at.elapsed(),
+            summary: end.summary,
+            error: end.error,
+            report: end.report,
+            tool_outcome: end.tool_outcome,
+        }
     }
 }
 
@@ -197,27 +272,16 @@ impl Drop for ActiveWorkerGuard {
         }
         let msg = "Subagent worker crashed unexpectedly";
         let report = format!("ERROR: {msg} · {}", self.description);
-        self.manager.finalize_unsaved(
-            FinalizePayload {
-                session_id: &self.session_id,
-                call_id: &self.call_id,
-                parent_id: &self.parent_id,
-                description: &self.description,
-                model: &self.model,
-                isolation: self.isolation,
-                status: SubagentStatus::Failed,
-                actions: 0,
-                context_used: 0,
-                context_window: self.context_window,
-                total_tokens: 0,
-                elapsed: self.started_at.elapsed(),
-                summary: None,
-                error: Some(msg),
-                report,
-                tool_outcome: ToolOutcome::Failed,
-            },
-            self.fg_tx.take(),
-            &self.detach_rx,
-        );
+        let fg_tx = self.fg_tx.take();
+        let end = WorkerEnd {
+            status: SubagentStatus::Failed,
+            metrics: None,
+            summary: None,
+            error: Some(msg),
+            report,
+            tool_outcome: ToolOutcome::Failed,
+        };
+        self.manager
+            .finalize_unsaved(self.payload(end), fg_tx, &self.detach_rx);
     }
 }
