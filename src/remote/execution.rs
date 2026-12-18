@@ -126,7 +126,7 @@ pub(super) async fn trigger_background_followup(
             attachments: Vec::new(),
             model: None,
             overrides: None,
-            plan_mode: false,
+            plan_mode: None,
             auto_execute: false,
             reports,
         }),
@@ -232,9 +232,11 @@ struct RunRequest {
     /// `key=value` overrides saved with the chat. Keys bound to the model
     /// server are refused.
     overrides: Option<Vec<String>>,
-    /// Plan mode for this run only: writes and shell execution are blocked.
+    /// Plan mode from this run on, as `/plan on` or `/plan off` sets it:
+    /// writes and shell execution are blocked. Left out, the chat keeps the
+    /// mode it has.
     #[serde(default)]
-    plan_mode: bool,
+    plan_mode: Option<bool>,
     /// Arm the automated Implement <-> Review workflow for this run (equivalent
     /// to `/plan execute --auto`). Cannot be combined with `plan_mode`.
     #[serde(default)]
@@ -262,7 +264,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     if Uuid::parse_str(&request.request_id).is_err() {
         return problem(StatusCode::BAD_REQUEST, "request_id must be a UUID");
     }
-    if request.plan_mode && request.auto_execute {
+    if request.plan_mode == Some(true) && request.auto_execute {
         return problem(
             StatusCode::BAD_REQUEST,
             "auto_execute cannot be combined with plan_mode",
@@ -820,12 +822,16 @@ async fn drive_run(
     };
     // Plan mode is the router's, set by the person's runs: the same proposal
     // `/plan on` (or `/plan off`) makes, applied before the message is sent.
-    // A compaction and a delivery of subagent reports leave it as it stands.
+    // A run that does not say leaves it as it stands, as do a compaction and
+    // a delivery of subagent reports; executing a plan ends it.
     let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
-    if by_person {
-        match builder_app::session::plan_mode_for_run(&mut router, &mut agent, request.plan_mode)
-            .await
-        {
+    let plan_mode = if request.auto_execute {
+        Some(false)
+    } else {
+        request.plan_mode
+    };
+    if by_person && let Some(on) = plan_mode {
+        match builder_app::session::plan_mode_for_run(&mut router, &mut agent, on).await {
             Ok(crossed) => {
                 if crossed {
                     policy.lock().unwrap().clear_session_grants();

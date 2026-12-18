@@ -420,6 +420,9 @@ pub(super) fn view(
         // request asks ([`super::execution`] enforces it); the client shows it.
         "approval_locked": builder_core::domain::session::SessionStateRepository::approval(store, &session.id)?
             .is_some_and(|saved| saved.locked),
+        // Plan mode as the chat's last run left it; a tab shows it on opening.
+        "plan_mode": builder_core::domain::routing::RoutingRepository::routing(store, &session.id)?
+            .is_some_and(|saved| saved.plan_mode),
         // What a reload shows until a run's own snapshot carries the list.
         "todos": store.todos(&session.id)?.map(|list| list.items),
     });

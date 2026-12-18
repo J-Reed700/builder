@@ -3633,6 +3633,39 @@ async fn plan_mode_is_a_field_of_the_run_and_blocks_writes_for_it() {
     assert!(!host.workspace.path().join("result.txt").exists());
 }
 
+#[tokio::test]
+async fn plan_mode_stays_with_the_chat_when_a_run_leaves_it_out() {
+    let host = Host::new(
+        vec![answer("planned"), write_call(), answer("still planning")],
+        ApprovalMode::Ask,
+    )
+    .await;
+    let response = host
+        .post(
+            "run",
+            json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "operation": {"action":"message","prompt":"Plan it"},
+                "plan_mode": true
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 202);
+    let run: Value = response.json().await.unwrap();
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    assert_eq!(host.get(&format!("sessions/{id}")).await["plan_mode"], true);
+
+    host.start(Some(&id)).await;
+    let state = host.phase(&["complete", "awaiting_approval"]).await;
+    assert_eq!(
+        state["phase"], "complete",
+        "a run that left plan_mode out asked to write"
+    );
+    assert!(!host.workspace.path().join("result.txt").exists());
+    assert_eq!(host.get(&format!("sessions/{id}")).await["plan_mode"], true);
+}
+
 // ---- core: session state, in-process ----
 #[cfg(test)]
 mod _placeholder {}

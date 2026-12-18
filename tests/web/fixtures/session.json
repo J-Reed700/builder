@@ -17,6 +17,7 @@
   "archived": false,
   "tip": 9,
   "approval_locked": false,
+  "plan_mode": false,
   "todos": null,
   "session": {
     "id": "<id-1>",

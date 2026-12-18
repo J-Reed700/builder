@@ -302,6 +302,21 @@ describe('plan mode and attachments', () => {
     expect(post('/api/run')).toMatchObject({ plan_mode: true, attachments: ['src/lib.rs'] });
     expect(app.get('attachments').hidden).toBe(true);
   });
+  test('a chat opens in the plan mode saved with it, and every run says which mode it wants', async () => {
+    app = await boot(); await app.login();
+    route('/api/sessions/one', { ...fixture('session'), plan_mode: true });
+    route('/api/run', { session: 'one' }, 202, 'POST');
+    await app.open();
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+    await app.type('prompt', 'next step'); await app.submit('composer');
+    expect(post('/api/run').plan_mode).toBe(true);
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('true');
+    await app.click('plan-toggle');
+    await app.type('prompt', 'now build it'); await app.submit('composer');
+    expect(post('/api/run').plan_mode).toBe(false);
+    await app.click('new');
+    expect(app.get('plan-toggle').getAttribute('aria-pressed')).toBe('false');
+  });
   test('auto-execute plan leaves plan mode and posts auto_execute with optional instructions', async () => {
     await ready();
     route('/api/run', { session: 'one' }, 202, 'POST');
@@ -312,7 +327,7 @@ describe('plan mode and attachments', () => {
       auto_execute: true,
       operation: { action: 'message', prompt: 'Execute the approved plan cleanly and verify your changes.' },
     });
-    expect(post('/api/run').plan_mode).toBeUndefined();
+    expect(post('/api/run').plan_mode).toBe(false);
     await app.click('plan-toggle');
     await app.type('prompt', 'focus on tests');
     await app.click('auto-execute-plan');
