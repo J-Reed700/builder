@@ -1,10 +1,11 @@
 use super::{
     TerminalSession,
-    maintenance::{MemoryTask, reap_memory_task, start_memory_task, stop_memory_task},
     permissions::{PermissionPolicy, TerminalPolicy, prompt_subagent_approval},
+    start_idle_work,
 };
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
+use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, SubagentManager, pending},
     session,
@@ -21,22 +22,21 @@ pub(super) async fn drive_foreground(
     store: &mut Store,
     interactive: bool,
     state: &mut session::Session,
-    memory_task: &mut Option<MemoryTask>,
+    idle_work: &mut Option<IdleWorker>,
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
-    stop_memory_task(memory_task).await;
+    maintenance::stop(idle_work).await;
     let result = drive_session(agent, store, interactive, state, subagents).await;
-    reap_memory_task(memory_task);
+    maintenance::reap(idle_work);
     // A `/review` runs in a checkout it removes when it ends: background
     // upkeep starts again once the session is back in the user's checkout.
-    if memory_task.is_none()
+    if idle_work.is_none()
         && agent.review.is_none()
         && store
             .messages(&agent.session)
             .is_ok_and(|messages| !pending(&messages))
     {
-        *memory_task =
-            start_memory_task(agent, &state.home, &state.config, state.extraction_target());
+        *idle_work = start_idle_work(agent, state);
     }
     result
 }
