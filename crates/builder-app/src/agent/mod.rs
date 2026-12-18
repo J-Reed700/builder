@@ -533,7 +533,7 @@ impl<P: Provider> Agent<P> {
 
 impl Agent<Endpoint> {
     /// Send utility calls to `small`, the profile `routing.small` resolves to
-    /// (see [`Profile::resolve_small`]), or back to this agent's own model
+    /// (see [`builder_config::Stack::utility_target`]), or back to this agent's own model
     /// when it is `None`. Call it where an agent starts and whenever the
     /// profile its routing is read from changes.
     pub fn route_utility_to(&mut self, small: Option<Profile>) -> Result<()> {

@@ -140,7 +140,15 @@ where
     )?;
     store.schedule_attach_session(&run.id, &session)?;
     let _guard = store.lock(&session)?;
-    let small = profile.resolve_small(&definition.profile, &config.profiles)?;
+    // A scheduled run has no overrides and no flags of its own.
+    let inputs = SessionInputs::shared(&ProfileOverrides::default(), TypedFlags::default());
+    let small = crate::session::targets::utility_target(
+        &stack,
+        &config,
+        &profile,
+        &SessionInputs::read(&inputs),
+        None,
+    )?;
     let mut agent = Agent::new(
         Endpoint::new(profile.clone())?,
         profile,
@@ -166,18 +174,12 @@ where
         store,
         &format!("{SCHEDULED_PROMPT_HEADER}{}", definition.prompt),
     )?;
-    // A scheduled run has no overrides and no flags of its own.
     let mut router = crate::session::router_for(
         &definition.profile,
         &agent.profile,
         stack.config(),
         &ProfileOverrides::default(),
-        crate::session::targets::admission(
-            &stack,
-            &config,
-            SessionInputs::shared(&ProfileOverrides::default(), TypedFlags::default()),
-            None,
-        ),
+        crate::session::targets::admission(&stack, &config, inputs, None),
     );
     let ran = agent
         .run_with_options(
