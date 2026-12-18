@@ -770,11 +770,9 @@ fn redact_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn truncate(mut text: String, limit: usize) -> String {
-    if text.len() > limit {
-        let marker = "\n[output truncated]";
-        text.truncate(text.floor_char_boundary(limit.saturating_sub(marker.len())));
-        text.push_str(marker);
+fn truncate(text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
     }
-    text
+    builder_core::text::clip_marked(&text, limit, "\n[output truncated]").into_owned()
 }

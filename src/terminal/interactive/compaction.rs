@@ -3,6 +3,7 @@ use builder::terminal::ui;
 use builder_app::agent::{Agent, AgentEvent};
 use builder_config::Config;
 use builder_core::domain::execution::ExecutionRepository;
+use builder_core::text::one_line;
 use builder_provider::Endpoint;
 use builder_store::Store;
 
@@ -174,15 +175,6 @@ fn compaction_event_status(event: &AgentEvent) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn one_line(text: &str, limit: usize) -> String {
-    let mut text = text.replace(['\r', '\n'], " ");
-    if text.len() > limit {
-        text.truncate(text.floor_char_boundary(limit));
-        text.push('…');
-    }
-    text
 }
 
 pub(super) async fn wait_for_compaction(task: &mut Option<CompactionTask>) -> Result<bool> {
@@ -416,12 +408,5 @@ mod tests {
             }),
             None
         );
-    }
-
-    #[test]
-    fn one_line_flattens_and_truncates_on_char_boundaries() {
-        assert_eq!(one_line("a\r\nb", 10), "a  b");
-        assert_eq!(one_line("short", 5), "short");
-        assert_eq!(one_line(&"é".repeat(10), 7), format!("{}…", "é".repeat(3)));
     }
 }

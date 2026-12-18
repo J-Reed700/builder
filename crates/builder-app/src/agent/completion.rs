@@ -305,8 +305,5 @@ fn label(name: &str, action: Option<&builder_tools::Action>) -> String {
 }
 
 fn clip(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
+    builder_core::text::clip_marked(text, limit, builder_core::text::ELLIPSIS).into_owned()
 }

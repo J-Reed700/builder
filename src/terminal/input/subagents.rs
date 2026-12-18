@@ -142,7 +142,7 @@ impl AgentPanel {
                 }
             };
             let plain = format_row_plain(prefix, row);
-            let clipped = clip_width(&safe(&plain), width);
+            let clipped = super::layout::ellipsize(&safe(&plain), width);
             let styled = if is_selected {
                 let pad =
                     width.saturating_sub(unicode_width::UnicodeWidthStr::width(clipped.as_str()));
@@ -228,25 +228,6 @@ pub fn format_elapsed(ms: u64) -> String {
     } else {
         format!("{}m {:02}s", secs / 60, secs % 60)
     }
-}
-
-fn clip_width(text: &str, width: usize) -> String {
-    if unicode_width::UnicodeWidthStr::width(text) <= width {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    let limit = width.saturating_sub(1);
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > limit {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

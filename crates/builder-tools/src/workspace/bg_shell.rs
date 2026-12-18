@@ -9,9 +9,9 @@
 use crate::{
     security::redact,
     security::sandbox::{self, SandboxPolicy},
-    text::truncate_bytes,
 };
 use anyhow::{Context, Result, bail, ensure};
+use builder_core::text::{ELLIPSIS, clip_marked};
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
@@ -91,7 +91,7 @@ impl LogRing {
         let mut line = redact::redact_secrets(raw).into_owned();
         // Bound individual lines so one giant line cannot evict the whole ring.
         if line.len() > MAX_SINGLE_LINE {
-            line = truncate_bytes(&line, MAX_SINGLE_LINE);
+            line = clip_marked(&line, MAX_SINGLE_LINE, ELLIPSIS).into_owned();
         }
         self.bytes += line_cost(&line);
         self.lines.push_back(line);

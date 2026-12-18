@@ -8,13 +8,14 @@
 //! [`CORRECTIONS`] times; after that it is accepted as it stands, with what
 //! was never settled marked so.
 
-use super::{Brief, clip};
+use super::Brief;
 use crate::structured::{self, Answer, Problem};
 use anyhow::{Result, bail};
 use builder_core::domain::{
     execution::ToolOutcome,
     protocol::{Message, Role},
 };
+use builder_core::text::clip;
 use builder_provider::Provider;
 use serde::Deserialize;
 use serde_json::Value;

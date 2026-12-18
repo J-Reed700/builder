@@ -21,15 +21,12 @@ pub(super) fn excerpt(text: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    if one_line.len() <= SUMMARY_EXCERPT_BYTES {
-        one_line.to_owned()
-    } else {
-        let mut end = SUMMARY_EXCERPT_BYTES;
-        while end > 0 && !one_line.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…", &one_line[..end])
-    }
+    builder_core::text::clip_marked(
+        one_line,
+        SUMMARY_EXCERPT_BYTES,
+        builder_core::text::ELLIPSIS,
+    )
+    .into_owned()
 }
 
 /// Human-readable one-line summary of a subagent's current activity.

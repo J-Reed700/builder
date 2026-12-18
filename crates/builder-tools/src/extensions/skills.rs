@@ -14,8 +14,9 @@
 //!   companion files (`scripts/`, `references/`, `examples/`) on demand, applying
 //!   symlink-escape checks, size caps, and mechanical secret redaction.
 
-use crate::{security::redact, text::truncate_bytes};
+use crate::security::redact;
 use anyhow::{Context, Result, bail, ensure};
+use builder_core::text::{ELLIPSIS, clip, clip_marked};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -290,7 +291,7 @@ impl SkillRegistry {
         ensure!(
             listed.iter().any(|candidate| candidate == file),
             "'{}' is not a companion file of skill '{name}'. Companion files: {}",
-            truncate_bytes(file, MAX_CATALOG_ITEM_BYTES),
+            clip_marked(file, MAX_CATALOG_ITEM_BYTES, ELLIPSIS),
             if listed.is_empty() {
                 "(none)".to_owned()
             } else {
@@ -470,10 +471,12 @@ impl SkillRegistry {
                 });
                 continue;
             }
-            let safe_desc = truncate_bytes(
+            let safe_desc = clip_marked(
                 &redact::redact_secrets(&raw_desc),
                 MAX_CATALOG_DESCRIPTION_BYTES,
-            );
+                ELLIPSIS,
+            )
+            .into_owned();
 
             let display_path =
                 catalog_item(&format_display_path(&skill_file, workspace_root, scope));
@@ -574,7 +577,7 @@ fn parse_frontmatter_lines(lines: &[&str]) -> Result<Frontmatter> {
         let Some((raw_key, raw_val)) = line.split_once(':') else {
             bail!(
                 "Invalid YAML frontmatter line: '{}'",
-                truncate_bytes(trimmed, 80)
+                clip_marked(trimmed, 80, ELLIPSIS)
             );
         };
         let key = raw_key.trim();
@@ -975,7 +978,7 @@ fn format_display_path(
 /// Collapse whitespace and newlines and bound the length of one catalog field,
 /// so skill frontmatter cannot inject lines into the prompt catalog.
 fn catalog_item(s: &str) -> String {
-    truncate_bytes(&collapse_whitespace(s), MAX_CATALOG_ITEM_BYTES)
+    clip_marked(&collapse_whitespace(s), MAX_CATALOG_ITEM_BYTES, ELLIPSIS).into_owned()
 }
 
 /// Sanitize a frontmatter list for the catalog: [`catalog_item`] each entry,
@@ -992,11 +995,8 @@ fn catalog_items(items: Vec<String>) -> Vec<String> {
 /// Redact secrets, then bound to [`MAX_SKILL_BODY_BYTES`] on a UTF-8 boundary.
 fn redact_and_bound(text: &str) -> (String, bool) {
     let redacted = redact::redact_secrets(text);
-    if redacted.len() <= MAX_SKILL_BODY_BYTES {
-        return (redacted.into_owned(), false);
-    }
-    let cut = redacted.floor_char_boundary(MAX_SKILL_BODY_BYTES);
-    (redacted[..cut].to_owned(), true)
+    let (kept, cut) = clip(&redacted, MAX_SKILL_BODY_BYTES);
+    (kept.to_owned(), cut)
 }
 
 fn collapse_whitespace(s: &str) -> String {

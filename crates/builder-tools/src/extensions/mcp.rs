@@ -21,11 +21,11 @@
 use crate::{
     security::env,
     security::redact,
-    text::{head_tail_excerpt, truncate_bytes},
     workspace::{SPILL_THRESHOLD_BYTES, maybe_spill},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use builder_config::{Gated, trust::MCP_FILE};
+use builder_core::text::{ELLIPSIS, clip_marked, excerpt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -274,7 +274,7 @@ impl McpToolSpec {
             "type": "function",
             "function": {
                 "name": self.namespaced_name(),
-                "description": truncate_bytes(&description, MAX_TOOL_DESCRIPTION_BYTES),
+                "description": clip_marked(&description, MAX_TOOL_DESCRIPTION_BYTES, ELLIPSIS),
                 "parameters": normalize_input_schema(&self.input_schema),
             }
         })
@@ -508,10 +508,12 @@ impl McpClient {
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let safe_desc = truncate_bytes(
+                let safe_desc = clip_marked(
                     &redact::redact_secrets(raw_desc),
                     MAX_TOOL_DESCRIPTION_BYTES,
-                );
+                    ELLIPSIS,
+                )
+                .into_owned();
                 let schema = entry
                     .get("inputSchema")
                     .or_else(|| entry.get("input_schema"))
@@ -528,7 +530,7 @@ impl McpClient {
                     Ok(()) => specs.push(spec),
                     Err(reason) => warnings.push(format!(
                         "dropped tool {:?}: {reason}",
-                        truncate_bytes(name, 64)
+                        clip_marked(name, 64, ELLIPSIS)
                     )),
                 }
             }
@@ -603,11 +605,12 @@ impl McpClient {
             Ok(Some(spilled)) => (spilled.excerpt, Some(spilled.relative_path)),
             Ok(None) => (redacted, None),
             Err(_) => (
-                head_tail_excerpt(
+                excerpt(
                     &redacted,
                     SPILL_THRESHOLD_BYTES,
                     "\n[... middle truncated ...]\n",
-                ),
+                )
+                .into_owned(),
                 None,
             ),
         };
@@ -1091,7 +1094,7 @@ async fn read_json_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Val
 
         bail!(
             "MCP server emitted unexpected non-JSON line on stdout: {}",
-            truncate_bytes(&redact::redact_secrets(trimmed), 200)
+            clip_marked(&redact::redact_secrets(trimmed), 200, ELLIPSIS)
         );
     }
 }
@@ -1208,7 +1211,7 @@ fn resolve_listing(specs: &mut Vec<McpToolSpec>, warnings: &mut Vec<String>) {
         if duplicate {
             warnings.push(format!(
                 "dropped tool {:?}: duplicate tool name",
-                truncate_bytes(&dropped.name, 64)
+                clip_marked(&dropped.name, 64, ELLIPSIS)
             ));
         }
         duplicate
@@ -1219,7 +1222,7 @@ fn resolve_listing(specs: &mut Vec<McpToolSpec>, warnings: &mut Vec<String>) {
         if bytes > budget {
             warnings.push(format!(
                 "dropped tool {:?}: server schema budget of {MAX_SERVER_SCHEMA_BYTES} bytes exhausted",
-                truncate_bytes(&spec.name, 64)
+                clip_marked(&spec.name, 64, ELLIPSIS)
             ));
             return false;
         }
@@ -1235,7 +1238,7 @@ fn check_tool_spec(spec: &McpToolSpec) -> Result<(), String> {
     if !is_valid_function_name(&function_name) {
         return Err(format!(
             "function name {:?} is not ^[A-Za-z0-9_-]{{1,64}}$",
-            truncate_bytes(&function_name, 80)
+            clip_marked(&function_name, 80, ELLIPSIS)
         ));
     }
     let bytes = schema_bytes(spec);
