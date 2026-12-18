@@ -531,6 +531,7 @@ pub(crate) fn run(
             } else {
                 let value = read_secret("Paste token (input hidden), then Enter: ")?;
                 ensure!(!value.is_empty(), "No token provided; profile unchanged");
+                builder_provider::refuse_subscription_token(&value)?;
                 Some(value)
             };
             let (name, ()) = update_profile(
@@ -633,9 +634,12 @@ pub(crate) fn connect_report(preset: &config::ProviderPreset, name: &str) -> Str
             .iter()
             .any(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
     {
+        let unset = match envs {
+            [one] => format!("{one}, which is not set; export it"),
+            many => format!("{}, none of which is set; export one", many.join(" or ")),
+        };
         report.push_str(&format!(
-            "\n  It reads its key from {}, none of which is set; export one, or store a key with `builder config token -p {}`.",
-            envs.join(" or "),
+            "\n  It reads its key from {unset}, or store a key with `builder config token -p {}`.",
             ui::safe(name)
         ));
     }

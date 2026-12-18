@@ -295,10 +295,8 @@ pub enum Api {
     #[serde(rename = "openai-responses")]
     OpenAiResponses,
     /// Anthropic Messages API (`/messages`). Authenticates with a Claude API
-    /// key (`x-api-key`) or a Claude Pro/Max OAuth token (`sk-ant-oat…`, sent
-    /// as a bearer token with the OAuth beta), the same way pi and Claude Code
-    /// do. Without a profile credential, `ANTHROPIC_OAUTH_TOKEN` and then
-    /// `ANTHROPIC_API_KEY` are used for the official host.
+    /// key (`x-api-key`). Without a profile credential, `ANTHROPIC_API_KEY` is
+    /// used for the official host.
     #[serde(rename = "anthropic")]
     Anthropic,
     /// Google Gemini `generateContent` API (`x-goog-api-key`).

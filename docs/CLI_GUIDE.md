@@ -527,14 +527,11 @@ The base URL defaults to `https://api.anthropic.com/v1`. Credentials are resolve
 
 1. An explicit `Authorization` or `x-api-key` entry in the profile's `[headers]` (for proxies).
 2. The profile override: `api_key` (set with `builder config token`) or `api_key_env`.
-3. `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`, only when the base URL is `https://api.anthropic.com` (see [Ambient API keys](#ambient-api-keys)).
+3. `ANTHROPIC_API_KEY`, only when the base URL is `https://api.anthropic.com` (see [Ambient API keys](#ambient-api-keys)).
 
 `builder config token` reads the credential from stdin with echo off (or from a pipe, e.g. `pbpaste | builder config token`), so it never appears in shell history. It stores the token in the 0600 config file. `builder config token --clear` removes the override.
 
-Two credential kinds are accepted:
-
-- **API key** (`sk-ant-api…`, from the Anthropic Console): sent as `x-api-key`.
-- **Claude Pro/Max OAuth token** (`sk-ant-oat…`, e.g. from `claude setup-token`): sent as `Authorization: Bearer`, with the `oauth-2025-04-20` and `claude-code-20250219` betas and the Claude Code identity, which the subscription endpoint requires.
+The credential is an API key (`sk-ant-api…`, from the [Anthropic Console](https://console.anthropic.com)), sent as `x-api-key`. A Claude Pro/Max subscription token (`sk-ant-oat…`) is refused: Anthropic permits those only in Claude Code and Claude.ai, not in other tools.
 
 Anthropic profiles support streaming, tool calls, and prompt caching of the system prompt and tool definitions. Embeddings are not available from Anthropic, so use a local or OpenAI-compatible profile for memory embeddings. Extended thinking (`reasoning_effort`, or `extra_body.thinking` for a budget of your own) runs through tool loops: the signed `thinking` and `redacted_thinking` blocks of each reply are stored with the turn as provider state and sent back first in that assistant message, as Anthropic requires. State records the model that made it and is not replayed to another, so after `/model` to a different Claude model, thinking stays off for the rest of a tool loop that began on the old one (there is no valid signature to send) and comes back on the first request after a final answer. What is sent follows the model id, parsed as a Claude family and version (a Bedrock `us.anthropic.claude-3-7-sonnet-20250219-v1:0`, Vertex `claude-sonnet-4@20250514` or OpenRouter `anthropic/claude-3.7-sonnet:thinking` form, dotted or dashed, family first or version first): 3.7 up to Sonnet 4.5 and Haiku 4.5 get `thinking: {type: "enabled", budget_tokens}`; Opus 4.5 also gets `output_config.effort` (low, medium, high); Opus 4.6 and Sonnet 4.6 get `thinking: {type: "adaptive"}` and `output_config.effort` (low to max, no xhigh); Opus 4.7 and 4.8 the same with xhigh; the 5 generation (Opus, Sonnet, Haiku, Fable, Mythos) is adaptive by default, so only `output_config.effort` is sent (a budget is a 400). Your effort is clamped to the nearest level the model takes. Effort `none` sends nothing extra; on the 5 generation thinking cannot be turned off, so it stays on and `low` is the lowest level, which the notice says. From 4.7 on `temperature`, `top_p` and `top_k` are not sent at all. An id that does not parse (`claude-v2`, a deployment name) or is older than 3.7 gets no `thinking` block or effort and a notice that `reasoning_effort` is ignored; an `extra_body.thinking` of your own is always sent as written. In a tool loop the loop's first step must have stored blocks (Anthropic's API requires the first assistant message of a thinking turn to start with a thinking block, and does not allow switching thinking mid-turn), so a loop that began without them, from older history, another model or another server, runs without thinking until the next answer; later steps that carry no thinking are sent as they are.
 
@@ -546,7 +543,7 @@ Two more wire formats are selected by `api`:
 |---|---|---|
 | `"openai"` (default) | `{base_url}/chat/completions` | bearer token |
 | `"openai-responses"` | `{base_url}/responses` | bearer token |
-| `"anthropic"` | `{base_url}/messages` | `x-api-key`, or an OAuth bearer token |
+| `"anthropic"` | `{base_url}/messages` | `x-api-key` |
 | `"gemini"` | `{base_url}/models/{model}:generateContent` (`:streamGenerateContent?alt=sse` when streaming) | `x-goog-api-key` |
 
 ```toml
@@ -624,7 +621,7 @@ When a profile names no credential, Builder may still send an environment variab
 | `deepseek.com` | `openai`, `openai-responses` | `DEEPSEEK_API_KEY` |
 | `x.ai` | `openai`, `openai-responses` | `XAI_API_KEY` |
 | `generativelanguage.googleapis.com` | `gemini`, `openai`, `openai-responses` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
-| `anthropic.com` | `anthropic`, `openai`, `openai-responses` | `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` |
+| `anthropic.com` | `anthropic`, `openai`, `openai-responses` | `ANTHROPIC_API_KEY` |
 
 `evilopenai.com`, `openai.com.evil.io`, an `http://` URL, a loopback or private address, a tunnel and any other gateway get no ambient key; give those profiles `api_key` or `api_key_env`. The vendor's own host and its subdomains count; a domain that anyone can host on, such as `*.googleapis.com` (`<bucket>.storage.googleapis.com`), does not, so Gemini is listed by `generativelanguage.googleapis.com` alone.
 
@@ -636,7 +633,7 @@ Builder knows eleven ready-made profiles. `builder config presets` lists them, a
 |---|---|---|---|---|
 | `openai` | `openai` | `https://api.openai.com/v1` | `gpt-4.1` | `OPENAI_API_KEY` |
 | `openai-responses` (`responses`) | `openai-responses` | `https://api.openai.com/v1` | `o3` | `OPENAI_API_KEY` |
-| `anthropic` (`claude`) | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` | `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY` |
+| `anthropic` (`claude`) | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` |
 | `gemini` (`google`) | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.5-pro` | `GEMINI_API_KEY`, then `GOOGLE_API_KEY` |
 | `openrouter` | `openai` | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4` | `OPENROUTER_API_KEY` |
 | `deepseek` | `openai` | `https://api.deepseek.com/v1` | `deepseek-chat` | `DEEPSEEK_API_KEY` |
