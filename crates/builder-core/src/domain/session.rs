@@ -26,6 +26,60 @@ pub enum ApprovalMode {
     Trust,
 }
 
+impl ApprovalMode {
+    /// Every mode by the name each frontend reads and prints.
+    pub const ALL: [Self; 3] = [Self::Ask, Self::ReadOnly, Self::Trust];
+
+    /// The mode's name: `ask`, `read-only` or `trust`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::ReadOnly => "read-only",
+            Self::Trust => "trust",
+        }
+    }
+}
+
+impl std::fmt::Display for ApprovalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A name [`ApprovalMode`] does not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownApprovalMode(pub String);
+
+impl std::fmt::Display for UnknownApprovalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unknown approval mode {:?}; use ask, read-only or trust",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnknownApprovalMode {}
+
+impl std::str::FromStr for ApprovalMode {
+    type Err = UnknownApprovalMode;
+
+    /// A mode's [name](Self::name) in any case, or `auto` for `trust`, as
+    /// `--auto` is.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Trust);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name().eq_ignore_ascii_case(text))
+            .ok_or_else(|| UnknownApprovalMode(text.to_owned()))
+    }
+}
+
 /// The approval mode a session runs in, kept so that a resumed session is
 /// not looser than the one that was left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
