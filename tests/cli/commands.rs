@@ -506,11 +506,11 @@ async fn config_connect_adds_a_preset_and_refuses_to_replace_a_profile() {
     assert!(unknown.contains("Unknown preset"), "{unknown}");
 }
 
-/// `config connect anthropic` with only a Claude subscription token set: the
-/// profile it makes does not pin `ANTHROPIC_API_KEY`, so the token is enough.
+/// `config connect anthropic` reads `ANTHROPIC_API_KEY` without pinning it as
+/// `api_key_env`, and a Claude subscription token is not a key it reads.
 #[tokio::test]
-async fn config_connect_anthropic_works_with_only_the_oauth_token_set() {
-    let run = |oauth: Option<&str>| {
+async fn config_connect_anthropic_reads_the_api_key_and_not_a_subscription_token() {
+    let run = |var: (&'static str, &'static str)| {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
@@ -518,30 +518,74 @@ async fn config_connect_anthropic_works_with_only_the_oauth_token_set() {
             .env_remove("BUILDER_HOME")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_OAUTH_TOKEN")
+            .env(var.0, var.1)
             .arg("--home")
             .arg(home.path())
             .arg("-C")
             .arg(workspace.path())
             .args(["config", "connect", "anthropic"])
             .stdin(std::process::Stdio::null());
-        if let Some(token) = oauth {
-            command.env("ANTHROPIC_OAUTH_TOKEN", token);
-        }
         async move {
             let output = command.output().await.unwrap();
             let profile = Config::load(home.path()).unwrap().profiles["anthropic"].clone();
             (ok(&output), profile)
         }
     };
-    let (report, profile) = run(Some("sk-ant-oat-test")).await;
-    assert!(!report.contains("none of which is set"), "{report}");
+    let (report, profile) = run(("ANTHROPIC_API_KEY", "sk-ant-api03-test")).await;
+    assert!(!report.contains("not set"), "{report}");
     assert!(profile.api_key_env.is_none(), "{profile:?}");
-    // With neither set, the report names both variables.
-    let (report, _) = run(None).await;
+    let (report, _) = run(("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat-test")).await;
     assert!(
-        report.contains("ANTHROPIC_OAUTH_TOKEN or ANTHROPIC_API_KEY"),
+        report.contains("It reads its key from ANTHROPIC_API_KEY, which is not set"),
         "{report}"
     );
+}
+
+/// `config token` refuses a Claude subscription token before storing it, and
+/// stores an API key.
+#[tokio::test]
+async fn config_token_refuses_a_subscription_token_and_stores_an_api_key() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    ok(&Cli::new(home.path(), workspace.path())
+        .run(&["config", "connect", "anthropic"])
+        .await);
+    let token = |value: &'static str| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_builder"));
+        command
+            .env_remove("BUILDER_HOME")
+            .arg("--home")
+            .arg(home.path())
+            .arg("-C")
+            .arg(workspace.path())
+            .args(["-p", "anthropic", "config", "token"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        async move {
+            let mut child = command.spawn().unwrap();
+            {
+                use tokio::io::AsyncWriteExt;
+                let mut stdin = child.stdin.take().unwrap();
+                stdin
+                    .write_all(format!("{value}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            child.wait_with_output().await.unwrap()
+        }
+    };
+    let error = failed(&token("sk-ant-oat01-test").await);
+    assert!(error.contains("Claude Code and Claude.ai"), "{error}");
+    assert!(!error.contains("sk-ant-oat01-test"), "{error}");
+    let stored = || {
+        Config::load(home.path()).unwrap().profiles["anthropic"]
+            .api_key
+            .clone()
+    };
+    assert!(stored().is_none());
+    ok(&token("sk-ant-api03-test").await);
+    assert!(stored().is_some());
 }
 
 /// `config validate` says what a profile asks that will not reach the model,
