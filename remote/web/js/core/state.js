@@ -3,7 +3,7 @@ export const app = {
   token: '', connection: 0, gatewayMode: false,
   selected: null, states: [], subagents: [], subagentApprovals: [], info: null, epoch: 0,
   items: [], nextBefore: null, viewLimited: false, historyKey: '', metaKey: '',
-  sessionItems: [], newFolder: '', newModel: '', planMode: false, attachments: [], inspectorOpen: false,
+  sessionItems: [], newFolder: '', newModel: '', planMode: false, planFor: '', attachments: [], inspectorOpen: false,
   // The approval the person chose, kept while a chat locked read-only shows its own.
   unlockedApproval: undefined,
   approvalCeiling: undefined,

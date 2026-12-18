@@ -114,7 +114,7 @@ const DIALOGS = ['folder-dialog', 'palette-dialog', 'manage-dialog', 'export-dia
 $('connect').onsubmit = event => { event.preventDefault(); const value = $('token').value.trim(); $('token').value = ''; connect(value, $('remember').checked); };
 $('profile').onchange = () => { app.newModel = ''; syncComposerModels(); };
 $('disconnect').onclick = () => {
-  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
+  app.token = app.gatewayMode ? 'gateway' : ''; rememberToken(''); app.newFolder = ''; app.newModel = ''; app.planMode = false; app.planFor = ''; app.attachments = []; clearCommands(); renderAttachments(); setDrawer(false); setInspector(false);
   resetFiles(); resetModels(); resetSubagents(); $('model').replaceChildren();
   for (const id of DIALOGS) $(id).close();
   app.connection++; app.epoch++; resetSessions(); app.selected = null; app.items = []; app.states = []; app.subagents = []; app.subagentApprovals = []; app.info = null; app.sessionItems = []; drafts.clear(); queued.clear(); posting.clear();
