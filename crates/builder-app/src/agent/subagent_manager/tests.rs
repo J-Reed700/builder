@@ -1,5 +1,6 @@
 use super::*;
 use builder_core::domain::{
+    execution::ToolOutcome,
     protocol::Usage,
     session::{JournalRepository, Reopen, SessionRepository},
     subagent::SubagentRepository,
