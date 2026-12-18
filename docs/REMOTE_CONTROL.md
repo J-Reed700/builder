@@ -218,13 +218,15 @@ The profile and overrides of a chat are stored with the chat, written and read u
 
 | action | fields | result |
 |---|---|---|
-| `rename`, `archive`, `cancel`, `rewind` | as before | as before |
+| `rename`, `archive`, `cancel` | as before | as before |
+| `rewind` | `expected_tip`, `restore_files` (default false), `confirm?` | `{"rewound","draft","uncertain","restored","tip"}`. The terminal's `/rewind`: the last turn is taken back and its prompt returned as `draft` (`null` over 64 KiB; it stays saved for the host's CLI). With `restore_files`, the files the turn changed are restored as undo restores them, under the same ceiling (below). |
+| `clear` | `expected_tip` | `{"cleared","archived","uncertain"}`. The terminal's `/clear`: the conversation is archived and a fresh one starts in the same chat, which keeps its profile, overrides and plan mode. The chat's session grants end. Archived messages stay readable with `include_archived`. |
 | `set_overrides` | `model?`, `set?`, `unset?`, `clear?` (applied in that order) | the `GET` body |
 | `switch_profile` | `profile`, `model?` | the `GET` body. The terminal's `/profile`: another profile is taken whole (the chat's overrides are cleared and its session grants end), while the chat's own profile on the server it was on is reloaded and keeps both. Where routing stands is kept, with the phase starting again on the new profile. Unknown profile 404, non-chat profile 400, and a profile whose `routing.small` cannot be resolved 400. |
 | `escalate` | none | `{"profile","model","overrides_cleared"}`. The router's `/escalate` decision: a move to another endpoint takes the target profile whole and clears overrides and grants (`overrides_cleared: true`); a model swap on the same endpoint keeps both, and the reviewer's model is the routing's, not an override, so the chat's next run takes the review up on it. Nothing to escalate to, and a chat already escalated, are 409 with the reason; a reviewer on another profile than the host fixes is 403. |
 | `undo` | `expected_tip`, `turns` (default 1, at most 100), `restore_files` (default false), `confirm?` | `{"undone","restored","tip"}` |
 
-**What the ceiling gates.** The `--approval` ceiling gates mutation of the workspace, schedules and memories, nothing else. Renaming, archiving, cancelling and rewinding a chat, changing its overrides, `switch_profile` and `escalate` stay available under `read-only`: they touch no workspace file. A profile move can send later chat content to another endpoint, but only one the host's own configuration lists, and a switch still passes the same check (`Config::check_run`) a run does. A host that must not do that fixes the endpoint profile with `--profile`. The `ask` confirmation on undo is a guard against a mis-click in the browser, not a boundary: whoever holds the token is the user and may send `confirm: true` at once.
+**What the ceiling gates.** The `--approval` ceiling gates mutation of the workspace, schedules and memories, nothing else. Renaming, archiving, cancelling, clearing and rewinding a chat (without `restore_files`), changing its overrides, `switch_profile` and `escalate` stay available under `read-only`: they touch no workspace file. A profile move can send later chat content to another endpoint, but only one the host's own configuration lists, and a switch still passes the same check (`Config::check_run`) a run does. A host that must not do that fixes the endpoint profile with `--profile`. The `ask` confirmation on undo and rewind is a guard against a mis-click in the browser, not a boundary: whoever holds the token is the user and may send `confirm: true` at once.
 
 **Overrides.** `model` is chosen only through the `model` field (its `profile/model` grammar is checked); `set: ["model=..."]` is 400. Each `key=value` is at most 4 KiB, a model name at most 256 bytes, and `set` and `unset` together at most 32 per request. Values go through the same validation `/set` uses, so `pipeline.*` budgets and the like keep their ranges. `pipeline.*` is deliberately settable remotely, including the quality gates (`completion_gate`, `verification`, `review`): they describe how the host drives a model, and the token holder is the user.
 
@@ -232,15 +234,17 @@ The profile and overrides of a chat are stored with the chat, written and read u
 
 **Page and token.** The token is stored in the browser's `localStorage` when the user asks to remember it; the page's CSP (`script-src 'self'`) is the defence. The `Host` header is not checked, because the token cannot be read from another origin and a check would break reverse proxies that rewrite it.
 
-### Undo and the host ceiling
+### Undo, rewind and the host ceiling
 
-| host `--approval` | undo without `restore_files` | undo with `restore_files` |
+Undo and rewind restore files under the same rules.
+
+| host `--approval` | without `restore_files` | with `restore_files` |
 |---|---|---|
 | `read-only` | allowed | 403 |
 | `ask` | allowed | 409 `{"error", "needs_confirmation": true, "files": [...]}` until the request is repeated with `confirm: true`; then it restores |
 | `trust` | allowed | restores |
 
-`files` lists only the files a restore would change or delete, compared with what is on disk now. When none would change, `ask` needs no confirmation. A chat started `--approval read-only` (its `approval_locked` is true) is read-only on every host: undo with `restore_files` is 403 for it too.
+`files` lists only the files a restore would change or delete, compared with what is on disk now. When none would change, `ask` needs no confirmation. A chat started `--approval read-only` (its `approval_locked` is true) is read-only on every host: undo or rewind with `restore_files` is 403 for it too.
 
 ### Approvals
 
@@ -267,7 +271,7 @@ Open `http://127.0.0.1:7432`, read the token file path Builder prints, and paste
 
 ## Browser behavior and permissions
 
-The web interface manages saved chats, folders below the workspace root, profiles, drafts, live output, approvals, pause/retry, rename, archive/restore, rewind, explicit compaction, and transcript export. It supports up to four concurrent chats. A session already open in another Builder process remains locked.
+The web interface manages saved chats, folders below the workspace root, profiles, drafts, live output, approvals, pause/retry, rename, archive/restore, rewind and undo (each restoring the turn's files where the host and the chat allow it; a rewind can keep them, as `/rewind --keep-files` does), clear, explicit compaction, and transcript export. It supports up to four concurrent chats. A session already open in another Builder process remains locked.
 
 The host's configured `--approval` mode (`read-only`, `ask`, or `trust`) is a hard ceiling that no browser or API request can raise. Each run may keep the host's mode or tighten it (for example, `trust → ask → read-only`), while attempts to escalate (such as requesting `trust` from a host started with `--approval ask`) are rejected with HTTP 403, and a mode that does not exist (anything other than `ask`, `read-only` or `trust`) with HTTP 400. Gateway ownership authenticates access; it is not an operating-system sandbox. Tool processes use the account running Builder.
 

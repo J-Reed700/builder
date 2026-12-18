@@ -340,7 +340,20 @@ enum ChatChange {
     Cancel {
         expected_tip: i64,
     },
+    /// `/rewind`: the last turn taken back and its prompt returned as the
+    /// chat's draft, with its files restored when `restore_files` (as
+    /// [`ChatChange::Undo`]'s are).
     Rewind {
+        expected_tip: i64,
+        #[serde(default)]
+        restore_files: bool,
+        confirm: Option<bool>,
+    },
+    /// `/clear`: the conversation archived and a fresh one started in the
+    /// same chat ([`Session::clear`]).
+    ///
+    /// [`Session::clear`]: builder_app::session::Session::clear
+    Clear {
         expected_tip: i64,
     },
     SetOverrides {
@@ -393,7 +406,10 @@ async fn manage_chat(
         let _guard = store.lock(&id)?;
         let rewrites = matches!(
             change,
-            ChatChange::Cancel { .. } | ChatChange::Rewind { .. } | ChatChange::Undo { .. }
+            ChatChange::Cancel { .. }
+                | ChatChange::Rewind { .. }
+                | ChatChange::Undo { .. }
+                | ChatChange::Clear { .. }
         );
         let value = apply(&shared, &mut store, &id, change)?;
         // A change to the saved transcript makes the finished run's status
@@ -453,11 +469,37 @@ fn apply(
             builder_app::session::end_stored_workflow(store, id)?;
             json!({"cancelled":true,"uncertain":uncertain})
         }
-        ChatChange::Rewind { expected_tip } => {
+        ChatChange::Rewind {
+            expected_tip,
+            restore_files,
+            confirm,
+        } => {
             check_tip(store, id, expected_tip, "rewinding")?;
-            let (draft, uncertain) = store.rewind(id)?;
+            let rewound = undo(
+                shared,
+                store,
+                id,
+                TakeBack::Rewind,
+                restore_files,
+                confirm == Some(true),
+            )?;
+            // The turn an automated workflow drove was taken back.
             builder_app::session::end_stored_workflow(store, id)?;
-            json!({"rewound":true,"draft":if draft.len()<=65536 {Some(draft)}else{None},"uncertain":uncertain})
+            rewound
+        }
+        ChatChange::Clear { expected_tip } => {
+            check_tip(store, id, expected_tip, "clearing")?;
+            let stored = store.session(id)?;
+            let Admitted { config, chat, .. } =
+                Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
+                    Some(options.chat_profile(&stored).to_owned())
+                })?;
+            let cleared = chat
+                .session(options, &config, store, id)?
+                .clear(store, id)?;
+            // Approvals end with the conversation, as in the terminal.
+            shared.end_grants(id);
+            json!({"cleared":true,"archived":cleared.archived,"uncertain":cleared.uncertain})
         }
         ChatChange::SetOverrides {
             model,
@@ -506,7 +548,7 @@ fn apply(
                 shared,
                 store,
                 id,
-                turns,
+                TakeBack::Undo(turns),
                 restore_files,
                 confirm == Some(true),
             )?;
@@ -619,17 +661,37 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
     }
 }
 
-/// `undo` over `UndoManager::undo_turns`. Restoring files is a mutation the
-/// host's ceiling governs: refused under `read-only`, put to the user as a
-/// confirmation naming the files under `ask`.
+/// What [`undo`] takes back.
+#[derive(Clone, Copy)]
+enum TakeBack {
+    /// The last `n` turns.
+    Undo(usize),
+    /// The last turn, its prompt kept as the chat's draft.
+    Rewind,
+}
+
+impl TakeBack {
+    fn turns(self) -> usize {
+        match self {
+            Self::Undo(turns) => turns,
+            Self::Rewind => 1,
+        }
+    }
+}
+
+/// `undo` and `rewind` over `UndoManager::undo_turns`, as the terminal's are.
+/// Restoring files is a mutation the host's ceiling governs: refused under
+/// `read-only`, put to the user as a confirmation naming the files under
+/// `ask`.
 fn undo(
     shared: &Shared,
     store: &mut Store,
     id: &str,
-    turns: usize,
+    take: TakeBack,
     restore_files: bool,
     confirmed: bool,
 ) -> Result<Value, ApiError> {
+    let turns = take.turns();
     let options = &shared.options;
     let admission = if restore_files {
         // A chat started read-only (in the terminal) stays read-only here, as
@@ -658,22 +720,41 @@ fn undo(
             .files_to_restore(store, id, turns)
             .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
         if !files.is_empty() {
-            return Err(ApiError::conflict(
-                "Undo would restore or delete these files; repeat the request with confirm: true to continue",
-            )
+            let verb = match take {
+                TakeBack::Undo(_) => "Undo",
+                TakeBack::Rewind => "Rewinding",
+            };
+            return Err(ApiError::conflict(format!(
+                "{verb} would restore or delete these files; repeat the request with confirm: true to continue",
+            ))
             .with_body(json!({"needs_confirmation": true, "files": files})));
         }
     }
+    let rewind = matches!(take, TakeBack::Rewind);
     let outcome = UndoManager::new(&workspace)
-        .undo_turns(store, id, turns, restore_files, false)
+        .undo_turns(store, id, turns, restore_files, rewind)
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     let mut restored = outcome.files.restored;
     restored.extend(outcome.files.deleted);
-    Ok(json!({
-        "undone": outcome.turns_undone,
-        "restored": restored,
-        "tip": store.chat_tip(id)?,
-    }))
+    let tip = store.chat_tip(id)?;
+    Ok(if rewind {
+        // The browser takes back a draft of up to 64 KiB; a longer one stays
+        // saved for the host's CLI.
+        let draft = (outcome.prompt.len() <= 65536).then_some(outcome.prompt);
+        json!({
+            "rewound": true,
+            "draft": draft,
+            "uncertain": outcome.uncertain,
+            "restored": restored,
+            "tip": tip,
+        })
+    } else {
+        json!({
+            "undone": outcome.turns_undone,
+            "restored": restored,
+            "tip": tip,
+        })
+    })
 }
 
 #[cfg(test)]

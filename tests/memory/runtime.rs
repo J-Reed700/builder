@@ -130,7 +130,7 @@ async fn findings_refresh_after_source_changes_and_cannot_cross_workspaces_or_re
             .to_string()
             .contains("0.1")
     );
-    store.rewind(&session).unwrap();
+    store.rewind_turns(&session, 1, false, true).unwrap();
     assert!(
         !memory
             .search(&store, &workspace, "shield")

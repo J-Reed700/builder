@@ -24,7 +24,7 @@ const COMMAND_ACTIONS = {
   '/model': () => openSettings(), '/profile': () => openSettings(), '/routing': () => openSettings(),
   '/plan': () => press('plan-toggle'), '/escalate': () => escalate(),
   '/schedule': () => openSchedules(), '/memory': () => openMemory(), '/tasks': () => openTasks(),
-  '/clear': () => openSession(null), '/retry': () => press('retry'),
+  '/clear': () => press('clear-chat'), '/retry': () => press('retry'),
   '/compact': () => press('compact'), '/cancel': () => press('cancel-turn'),
   '/undo': () => press('undo'), '/rewind': () => press('rewind'), '/attach': () => press('attach-open'),
 };

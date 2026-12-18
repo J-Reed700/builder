@@ -2571,7 +2571,8 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
     store.claim_tool(&session, "write_1").unwrap();
     std::fs::write(home.path().join("result.txt"), "keep existing changes").unwrap();
     store.complete_tool(&session, "write_1", "done").unwrap();
-    let (draft, uncertain) = store.rewind(&session).unwrap();
+    let rewound = store.rewind_turns(&session, 1, false, true).unwrap();
+    let (draft, uncertain) = (rewound.prompt, rewound.uncertain);
     assert_eq!(draft, "abandoned task");
     assert_eq!(uncertain, 0);
     agent.submit(&mut store, "revised task").unwrap();
@@ -2691,7 +2692,10 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
     let mut store = Store::open(home.path()).unwrap();
     assert_eq!(store.messages(&session).unwrap(), context);
     assert!(!pending(&context));
-    assert_eq!(store.rewind(&session).unwrap().0, "Verify the tests now.");
+    assert_eq!(
+        store.rewind_turns(&session, 1, false, true).unwrap().prompt,
+        "Verify the tests now."
+    );
     assert!(
         store
             .messages(&session)

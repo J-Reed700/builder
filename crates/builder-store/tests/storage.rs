@@ -9,6 +9,13 @@ use builder_core::domain::session::{
 use builder_core::domain::usage::UsageRepository;
 use builder_store::{Store, ToolRunState, UsageSample};
 
+/// Take back the last turn as `/rewind` does, its prompt kept as the draft:
+/// the prompt, and how many of its tools have an uncertain outcome.
+fn rewind(store: &mut Store, id: &str) -> anyhow::Result<(String, usize)> {
+    let outcome = store.rewind_turns(id, 1, false, true)?;
+    Ok((outcome.prompt, outcome.uncertain))
+}
+
 /// The one per-checkout index database in a test home.
 fn index_database(home: &std::path::Path) -> std::path::PathBuf {
     let mut databases = std::fs::read_dir(home.join("code-index"))
@@ -459,7 +466,7 @@ fn rewind_preserves_originals_and_draft_across_restart() {
     store
         .append(&id, &Message::text(Role::Assistant, "answer to discard"))
         .unwrap();
-    assert_eq!(store.rewind(&id).unwrap(), (prompt.into(), 0));
+    assert_eq!(rewind(&mut store, &id).unwrap(), (prompt.into(), 0));
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
     assert_eq!(store.composer_draft(&id).unwrap().as_deref(), Some(prompt));
@@ -471,9 +478,9 @@ fn rewind_preserves_originals_and_draft_across_restart() {
     store.interrupt_turn(&id, Some("replacement")).unwrap();
     assert!(store.composer_draft(&id).unwrap().is_none());
     assert_eq!(store.archived_messages(&id).unwrap().len(), 2);
-    assert_eq!(store.rewind(&id).unwrap().0, "replacement");
-    assert_eq!(store.rewind(&id).unwrap().0, "first task");
-    assert!(store.rewind(&id).is_err());
+    assert_eq!(rewind(&mut store, &id).unwrap().0, "replacement");
+    assert_eq!(rewind(&mut store, &id).unwrap().0, "first task");
+    assert!(rewind(&mut store, &id).is_err());
 }
 
 #[test]
@@ -487,7 +494,7 @@ fn v2_upgrade_preserves_rewind_draft_and_originals_and_checkpoints_reject_stale_
     store
         .append(&id, &Message::text(Role::User, "original"))
         .unwrap();
-    store.rewind(&id).unwrap();
+    rewind(&mut store, &id).unwrap();
     drop(store);
     // v2 had active message flags and drafts, but no context checkpoints.
     let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
@@ -1406,13 +1413,13 @@ fn turn_context_follows_its_turn_and_never_becomes_the_prompt() {
         .interrupt_turn(&id, Some("and another thing"))
         .unwrap();
     assert_eq!(store.turn_context(&id).unwrap(), None);
-    assert_eq!(store.rewind(&id).unwrap().0, "and another thing");
+    assert_eq!(rewind(&mut store, &id).unwrap().0, "and another thing");
     assert!(store.turn_context(&id).unwrap().is_some());
     // Rewinding the turn the context belongs to takes it away; it survives a restart before that.
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
     assert!(store.turn_context(&id).unwrap().is_some());
-    assert_eq!(store.rewind(&id).unwrap().0, "explain this");
+    assert_eq!(rewind(&mut store, &id).unwrap().0, "explain this");
     assert_eq!(store.turn_context(&id).unwrap(), None);
     // A replacement turn is a new message and starts without it.
     store.interrupt_turn(&id, Some("replacement")).unwrap();

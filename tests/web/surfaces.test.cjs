@@ -114,7 +114,9 @@ describe('command palette', () => {
     await choose('/retry'); expect(text('toast')).toContain('not available');
     await choose('/rewind'); expect(app.get('manage-dialog').open).toBe(true);
     await app.click('dialog-cancel');
-    await choose('/clear'); expect(app.get('title').textContent).toBe('New conversation');
+    await choose('/clear'); expect(text('dialog-title')).toBe('Clear this conversation?');
+    await app.click('dialog-cancel');
+    await app.click('new'); expect(app.get('title').textContent).toBe('New conversation');
     await choose('/escalate'); expect(text('toast')).toContain('Open a chat');
     await choose('/attach'); expect(app.get('file-dialog').open).toBe(false);
   });
@@ -421,12 +423,20 @@ describe('undo and its confirmation', () => {
     expect(text('error')).toContain('not allowed by this host');
     route('/api/sessions/one', { error: 'confirm', needs_confirmation: true, files: ['a'] }, 409, 'POST');
     await app.click('rewind'); await app.submit('manage-form');
-    expect(text('error')).toContain('confirm');
+    // A rewind that restores files is confirmed as an undo is.
+    expect(text('dialog-description')).toBe('Rewinding this turn will restore or delete 1 file(s) in the workspace:');
+    expect(app.get('keep-files-option').hidden).toBe(true);
+    await app.submit('manage-form');
+    expect(post('/api/sessions/one')).toEqual({ action: 'rewind', expected_tip: 2, restore_files: true, confirm: true });
   });
   test.each([['host', { status: { approval_locked: true } }], ['chat', {}]])('a read-only %s undoes the turn without asking to restore files', async (scope, options) => {
     await ready(options);
     if (scope === 'chat') { app.details.get('one').approval_locked = true; await app.open(); }
     expect(text('undo')).toBe('Undo last turn (files are not restored)');
+    expect(text('rewind')).toBe('Rewind last turn (files are not restored)');
+    await app.click('rewind');
+    expect(app.get('keep-files-option').hidden).toBe(true);
+    await app.click('dialog-cancel');
     await app.click('undo');
     expect(text('dialog-title')).toBe('Undo the last turn?');
     expect(text('dialog-description')).toContain(`This ${scope} is read-only, so the files it changed are not restored.`);

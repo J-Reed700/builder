@@ -1185,11 +1185,6 @@ impl TurnRepository for Store {
         Ok(uncertain)
     }
 
-    fn rewind(&mut self, id: &str) -> Result<(String, usize)> {
-        let outcome = self.rewind_turns(id, 1, false, true)?;
-        Ok((outcome.prompt, outcome.uncertain))
-    }
-
     fn rewind_turns(
         &mut self,
         id: &str,

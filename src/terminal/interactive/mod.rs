@@ -598,17 +598,13 @@ pub(crate) async fn run(
             }
             "/clear" => {
                 stop_memory_task(&mut memory_task).await;
-                let uncertain = store.close_pending_turn(&agent.session)?;
-                match store.clear(&agent.session) {
-                    Ok(archived) => {
-                        state.reset_for_new_conversation();
+                match state.clear(store, &agent.session) {
+                    Ok(builder_app::session::Cleared {
+                        archived,
+                        uncertain,
+                    }) => {
                         // The new conversation's model has seen no file.
                         agent.workspace.restore_observed(Default::default());
-                        // `/plan` outlives the conversation; saved now, not
-                        // at the next run.
-                        if let Err(error) = state.save_state(store, agent) {
-                            report(&error);
-                        }
                         if !plain {
                             use crossterm::{
                                 cursor, execute,

@@ -7,6 +7,13 @@ use builder_core::domain::{
 };
 use builder_store::Store;
 
+/// Take back the last turn as `/rewind` does, its prompt kept as the draft:
+/// the prompt, and how many of its tools have an uncertain outcome.
+fn rewind(store: &mut Store, id: &str) -> anyhow::Result<(String, usize)> {
+    let outcome = store.rewind_turns(id, 1, false, true)?;
+    Ok((outcome.prompt, outcome.uncertain))
+}
+
 fn fixture() -> (tempfile::TempDir, Store, String, Memory) {
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
@@ -112,7 +119,7 @@ fn task_and_evidence_origins_cannot_survive_rewind_as_current() {
     };
     store.memory_save_task(&session, &task).unwrap();
     assert!(store.memory_task(&session).unwrap().is_some());
-    store.rewind(&session).unwrap();
+    rewind(&mut store, &session).unwrap();
     assert!(store.memory_task(&session).unwrap().is_none());
     assert!(store.memory_put("checkout", 0, memory).is_err());
     assert!(store.memory_save_task(&session, &task).is_err());
@@ -219,7 +226,7 @@ fn latest_user_survives_long_tool_runs_without_reloading_all_history() {
             .as_deref(),
         Some("Corrected request")
     );
-    store.rewind(&session).unwrap();
+    rewind(&mut store, &session).unwrap();
     assert_eq!(
         store
             .memory_latest_user(&session)
@@ -305,7 +312,7 @@ fn tool_exchange_queries_filter_by_tool_cursor_call_and_limit() {
     );
 
     // Rewinding archives the exchanges.
-    store.rewind(&session).unwrap();
+    rewind(&mut store, &session).unwrap();
     assert!(
         store
             .memory_shell_runs(&session, 0, None, 10)
