@@ -5,6 +5,7 @@ use super::{
     error::ApiError,
     session::{self, Admitted, ChatProfile, OverrideEdit},
 };
+use crate::remote::locked;
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -374,7 +375,7 @@ async fn manage_chat(
     Path(id): Path<String>,
     Json(change): Json<ChatChange>,
 ) -> Response {
-    let current = shared.registry.lock().unwrap().runs.get(&id).cloned();
+    let current = locked(&shared.registry).runs.get(&id).cloned();
     if current
         .as_ref()
         .is_some_and(|run| !run.done.load(Ordering::Acquire))
@@ -399,7 +400,7 @@ async fn manage_chat(
         // stale. A rename or a profile change does not: the run's outcome, and
         // the error of a failed one, stay visible.
         if rewrites {
-            let mut registry = shared.registry.lock().unwrap();
+            let mut registry = locked(&shared.registry);
             registry.runs.remove(&id);
             registry.order.retain(|entry| entry != &id);
         }

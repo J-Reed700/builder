@@ -2,6 +2,7 @@
 //! tasks (`/tasks`), stopping a running subagent, sending follow-up messages
 //! to a child session, and bridging subagent approvals & completion turns.
 use super::{RemoteOptions, Shared, auth::problem, catalog, error::Transient, execution};
+use crate::remote::locked;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -57,7 +58,7 @@ pub(super) fn router() -> Router<Arc<Shared>> {
 /// `shared.subagent_approvals` so live prompts stay visible across `/api/status`
 /// polls until answered or cancelled.
 pub(super) fn drain_approvals(shared: &Shared) {
-    let mut map = shared.subagent_approvals.lock().unwrap();
+    let mut map = locked(&shared.subagent_approvals);
     map.retain(|_, pending| !pending.request.is_cancelled());
     while let Some(request) = shared.subagents.take_approval(None) {
         if !request.is_cancelled() {
@@ -73,7 +74,7 @@ pub(super) fn try_answer_approval(
     allow: bool,
 ) -> Option<Response> {
     let pending = {
-        let mut map = shared.subagent_approvals.lock().unwrap();
+        let mut map = locked(&shared.subagent_approvals);
         map.remove(approval_id)?
     };
     Some(if pending.request.respond(allow) {
@@ -93,7 +94,7 @@ pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
         return;
     }
     let busy: Vec<String> = {
-        let registry = shared.registry.lock().unwrap();
+        let registry = locked(&shared.registry);
         registry
             .runs
             .iter()
@@ -102,7 +103,7 @@ pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
             .collect()
     };
     for parent in shared.subagents.parents_awaiting_delivery() {
-        if busy.contains(&parent) || !shared.delivering.lock().unwrap().insert(parent.clone()) {
+        if busy.contains(&parent) || !locked(&shared.delivering).insert(parent.clone()) {
             continue;
         }
         let shared = Arc::clone(shared);
