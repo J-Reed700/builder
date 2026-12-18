@@ -1,7 +1,6 @@
 //! `/approval`, `/plan` and `/escalate`: the approval mode and the routing
 //! moves the user asks for, carried through a model gate when one is in the way.
 
-use crate::cli::Approval;
 use crate::interactive::{
     TerminalSession,
     overrides::{await_gate_swap, split_args},
@@ -28,12 +27,7 @@ pub(in crate::interactive) fn handle_approval_command(
     agent: &mut Agent<Endpoint>,
     state: &session::Session,
 ) -> Result<()> {
-    use clap::ValueEnum;
-    let modes: Vec<String> = Approval::value_variants()
-        .iter()
-        .filter_map(|mode| mode.to_possible_value())
-        .map(|value| value.get_name().to_owned())
-        .collect();
+    let modes = ApprovalMode::ALL.map(ApprovalMode::name);
     let usage = format!("Usage: /approval [{}]", modes.join("|"));
     let args = split_args(arg_str)?;
     ensure!(args.len() <= 1, "{usage}");
@@ -49,9 +43,9 @@ pub(in crate::interactive) fn handle_approval_command(
         );
         return Ok(());
     };
-    let mode: ApprovalMode = Approval::from_str(arg, true)
-        .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?
-        .into();
+    let mode: ApprovalMode = arg
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?;
     agent.approval = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
         anyhow::anyhow!(
             "This session is locked read-only: it was started with --approval read-only, which /approval cannot lift. Resume it with --approval ask or trust to change the mode."

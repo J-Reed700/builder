@@ -6,6 +6,7 @@ use super::{
     error::ApiError,
     session::{self, ChatProfile, OverrideEdit},
 };
+use crate::remote::locked;
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -56,12 +57,12 @@ pub(super) fn router() -> Router<Arc<Shared>> {
 async fn status(State(shared): State<Arc<Shared>>) -> Response {
     super::subagents::drain_approvals(&shared);
     super::subagents::dispatch_completions(&shared);
-    let registry = shared.registry.lock().unwrap();
+    let registry = locked(&shared.registry);
     let states: Vec<Value> = registry
         .order
         .iter()
         .filter_map(|id| registry.runs.get(id))
-        .map(|run| serde_json::to_value(&*run.snapshot.lock().unwrap()).unwrap())
+        .map(|run| serde_json::to_value(&*locked(&run.snapshot)).unwrap())
         .collect();
     let latest = states
         .last()
@@ -70,7 +71,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     let subagents = shared.subagents.panel_snapshots(None);
     let subagent_version = shared.subagents.version();
     let subagent_approvals: Vec<Value> = {
-        let map = shared.subagent_approvals.lock().unwrap();
+        let map = locked(&shared.subagent_approvals);
         map.values()
             .filter(|p| !p.request.is_cancelled())
             .map(|p| {
@@ -90,8 +91,8 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     Json(json!({
         "workspace": shared.options.workspace,
         "root": shared.options.workspace,
-        "approval_mode": approval_name(shared.options.approval),
-        "approval_ceiling": approval_name(shared.options.approval),
+        "approval_mode": shared.options.approval.name(),
+        "approval_ceiling": shared.options.approval.name(),
         "approval_locked": shared.options.approval == ApprovalMode::ReadOnly,
         "state": latest,
         "states": states,
@@ -143,16 +144,9 @@ fn contended(error: &anyhow::Error) -> bool {
     })
 }
 
-fn approval_name(mode: ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Ask => "ask",
-        ApprovalMode::ReadOnly => "read-only",
-        ApprovalMode::Trust => "trust",
-    }
-}
 #[derive(Debug, PartialEq, Eq)]
 enum ApprovalError {
-    Unknown(String),
+    Unknown(builder_core::domain::session::UnknownApprovalMode),
     Escalation {
         requested: ApprovalMode,
         ceiling: ApprovalMode,
@@ -161,16 +155,13 @@ enum ApprovalError {
 impl ApprovalError {
     fn into_response(self) -> Response {
         match self {
-            Self::Unknown(other) => problem(
-                StatusCode::BAD_REQUEST,
-                &format!("Unknown approval mode {other:?}; use ask, read-only, or trust"),
-            ),
+            Self::Unknown(unknown) => problem(StatusCode::BAD_REQUEST, &unknown.to_string()),
             Self::Escalation { requested, ceiling } => problem(
                 StatusCode::FORBIDDEN,
                 &format!(
                     "Requested approval mode '{}' exceeds the host's configured '--approval {}' ceiling",
-                    approval_name(requested),
-                    approval_name(ceiling)
+                    requested.name(),
+                    ceiling.name()
                 ),
             ),
         }
@@ -185,10 +176,7 @@ fn run_approval(
 ) -> std::result::Result<ApprovalMode, ApprovalError> {
     let mode = match requested {
         None => options.approval,
-        Some("ask") => ApprovalMode::Ask,
-        Some("read-only") => ApprovalMode::ReadOnly,
-        Some("trust" | "auto") => ApprovalMode::Trust,
-        Some(other) => return Err(ApprovalError::Unknown(other.to_owned())),
+        Some(name) => name.parse().map_err(ApprovalError::Unknown)?,
     };
     builder_app::session::admit_approval(mode, Some(options.approval)).map_err(|above| {
         ApprovalError::Escalation {
@@ -299,7 +287,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping");
     }
     {
-        let registry = shared.registry.lock().unwrap();
+        let registry = locked(&shared.registry);
         if registry.requests.contains(&request.request_id) {
             return problem(
                 StatusCode::CONFLICT,
@@ -308,14 +296,14 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         }
     }
     if let Some(id) = &request.session {
-        let current = shared.registry.lock().unwrap().runs.get(id).cloned();
+        let current = locked(&shared.registry).runs.get(id).cloned();
         if let Some(run) = current {
-            let maintaining = run.snapshot.lock().unwrap().phase == Phase::Maintaining;
-            if maintaining && let Some(cancel) = &run.snapshot.lock().unwrap().cancel {
+            let maintaining = locked(&run.snapshot).phase == Phase::Maintaining;
+            if maintaining && let Some(cancel) = &locked(&run.snapshot).cancel {
                 let _ = cancel.send(true);
             }
             if !matches!(
-                run.snapshot.lock().unwrap().phase,
+                locked(&run.snapshot).phase,
                 Phase::Running | Phase::AwaitingApproval
             ) {
                 let _ = tokio::time::timeout(Duration::from_millis(500), async {
@@ -503,12 +491,20 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         // The project's tightenings are part of the config this run reads.
         let config = stack.config().clone();
         // A session started read-only (in the terminal) stays read-only here.
-        let locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
+        let approval_locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
         Ok((
             store,
             guard,
             config,
-            (name, profile, running, small, extraction, admission, locked),
+            (
+                name,
+                profile,
+                running,
+                small,
+                extraction,
+                admission,
+                approval_locked,
+            ),
             session,
             request,
             workspace,
@@ -522,7 +518,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, overrides, small, extraction, admission, locked),
+        (name, profile, overrides, small, extraction, admission, approval_locked),
         session,
         request,
         workspace,
@@ -539,7 +535,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
             );
         }
     };
-    let approval = if locked {
+    let approval = if approval_locked {
         ApprovalMode::ReadOnly
     } else {
         approval
@@ -553,7 +549,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     let run = Arc::new(Run {
         snapshot: Mutex::new(Snapshot {
             phase: Phase::Running,
-            approval_mode: Some(approval_name(approval)),
+            approval_mode: Some(approval.name()),
             operation: Some(operation),
             compacting: false,
             run_id: Some(run_id.clone()),
@@ -564,7 +560,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         done: AtomicBool::new(false),
     });
     {
-        let mut registry = shared.registry.lock().unwrap();
+        let mut registry = locked(&shared.registry);
         registry.remember_request(run_id.clone());
         registry.order.retain(|id| id != &session);
         if registry.runs.len() >= MAX_RETAINED_CHATS
@@ -630,7 +626,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                     "Host worker stopped unexpectedly; inspect the saved session before retrying"
                 ))
             }) {
-                let mut state = worker_run.snapshot.lock().unwrap();
+                let mut state = locked(&worker_run.snapshot);
                 state.phase = Phase::Failed;
                 state.error = Some(format!("{error:#}"));
                 state.approval = None;
@@ -639,7 +635,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         });
     if let Err(error) = spawn {
         run.done.store(true, Ordering::Release);
-        let mut state = run.snapshot.lock().unwrap();
+        let mut state = locked(&run.snapshot);
         state.phase = Phase::Failed;
         state.error = Some("Could not start host worker".into());
         return failure(error.into());
@@ -726,7 +722,7 @@ async fn drive(
     cancel: watch::Receiver<bool>,
     started: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
-    let session = run.snapshot.lock().unwrap().session.clone().unwrap();
+    let session = locked(&run.snapshot).session.clone().unwrap();
     let _forget = ForgetUngranted {
         shared: &shared,
         session: &session,
@@ -757,9 +753,9 @@ async fn drive_run(
         approval,
         attachments,
     } = input;
-    let session = run.snapshot.lock().unwrap().session.clone().unwrap();
+    let session = locked(&run.snapshot).session.clone().unwrap();
     if profile.tools && profile.pipeline.todos {
-        run.snapshot.lock().unwrap().todos = store.todos(&session)?;
+        locked(&run.snapshot).todos = store.todos(&session)?;
     }
     let policy = shared.policy(&session, &config.permissions);
     let workspace = Workspace::open(
@@ -769,7 +765,7 @@ async fn drive_run(
         builder_tools::WorkspacePolicy::of(&config),
     )?;
     {
-        let mut state = run.snapshot.lock().unwrap();
+        let mut state = locked(&run.snapshot);
         for notice in workspace.notices() {
             push_notice(&mut state, notice);
         }
@@ -795,7 +791,7 @@ async fn drive_run(
     match extensions {
         Ok(extensions) => agent = agent.with_extensions(extensions),
         Err(error) => push_notice(
-            &mut run.snapshot.lock().unwrap(),
+            &mut locked(&run.snapshot),
             format!("Extensions unavailable: {error:#}"),
         ),
     }
@@ -834,7 +830,7 @@ async fn drive_run(
         match builder_app::session::plan_mode_for_run(&mut router, &mut agent, on).await {
             Ok(crossed) => {
                 if crossed {
-                    policy.lock().unwrap().clear_session_grants();
+                    locked(&policy).clear_session_grants();
                 }
             }
             Err(error) => {
@@ -882,7 +878,7 @@ async fn drive_run(
         // lock, so no other delivery or recovery takes them again.
         if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
             push_notice(
-                &mut run.snapshot.lock().unwrap(),
+                &mut locked(&run.snapshot),
                 format!(
                     "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
                 ),
@@ -898,13 +894,13 @@ async fn drive_run(
     let _ = started.send(Ok(()));
     let mut emit = |event: AgentEvent| {
         if builder_app::session::ends_grants(&event) {
-            policy.lock().unwrap().clear_session_grants();
+            locked(&policy).clear_session_grants();
         }
         event_update(&run, event)
     };
     let approval_cancel = cancel.clone();
     let mut approve = |asked: &builder_app::agent::Approval<'_>| {
-        let mut policy = policy.lock().unwrap();
+        let mut policy = locked(&policy);
         let mut prompt = |action: &Action, grant: Option<&ShellGrant>| {
             prompt_browser(&run, action, grant, &approval_cancel)
         };
@@ -965,7 +961,7 @@ async fn drive_run(
     };
     let maintenance = phase == Phase::Complete && agent.memory.is_some();
     {
-        let mut state = run.snapshot.lock().unwrap();
+        let mut state = locked(&run.snapshot);
         state.task_outcome = task_outcome;
         if let Some(note) = assessment.as_ref().and_then(|assessment| assessment.note()) {
             push_notice(&mut state, note);
@@ -1029,14 +1025,14 @@ async fn drive_run(
     drop(store);
     drop(guard);
     run.done.store(true, Ordering::Release);
-    let mut state = run.snapshot.lock().unwrap();
+    let mut state = locked(&run.snapshot);
     state.phase = phase;
     state.error = error;
     Ok(())
 }
 
 fn event_update(run: &Run, event: AgentEvent) {
-    let mut state = run.snapshot.lock().unwrap();
+    let mut state = locked(&run.snapshot);
     if !matches!(
         event,
         AgentEvent::Model(Event::Delta(_) | Event::Reasoning(_) | Event::Usage(_))
@@ -1286,7 +1282,7 @@ fn prompt_browser(
     let id = Uuid::new_v4().to_string();
     let (send, receive) = mpsc::sync_channel(1);
     {
-        let mut state = run.snapshot.lock().unwrap();
+        let mut state = locked(&run.snapshot);
         state.phase = Phase::AwaitingApproval;
         state.approval = Some(ApprovalRequest {
             id,
@@ -1314,7 +1310,7 @@ fn prompt_browser(
             Err(mpsc::RecvTimeoutError::Disconnected) => break ApprovalChoice::No,
         }
     };
-    let mut state = run.snapshot.lock().unwrap();
+    let mut state = locked(&run.snapshot);
     state.approval = None;
     state.offered = None;
     state.reply = None;
@@ -1331,7 +1327,7 @@ async fn pause(State(shared): State<Arc<Shared>>, Json(request): Json<RunIdentit
     let Some(run) = find_run(&shared, &request.run_id) else {
         return problem(StatusCode::CONFLICT, "This run is no longer current");
     };
-    let state = run.snapshot.lock().unwrap();
+    let state = locked(&run.snapshot);
     if state.run_id.as_deref() != Some(&request.run_id) {
         return problem(StatusCode::CONFLICT, "This run is no longer current");
     }
@@ -1370,7 +1366,7 @@ async fn approval(
     let Some(run) = find_run(&shared, &request.run_id) else {
         return problem(StatusCode::CONFLICT, "This run is no longer current");
     };
-    let mut state = run.snapshot.lock().unwrap();
+    let mut state = locked(&run.snapshot);
     if state.run_id.as_deref() != Some(&request.run_id)
         || state.approval.as_ref().map(|a| a.id.as_str()) != Some(&request.approval_id)
         || state.cancel.as_ref().is_some_and(|cancel| *cancel.borrow())
@@ -1403,13 +1399,10 @@ async fn approval(
 }
 
 fn find_run(shared: &Shared, id: &str) -> Option<Arc<Run>> {
-    shared
-        .registry
-        .lock()
-        .unwrap()
+    locked(&shared.registry)
         .runs
         .values()
-        .find(|run| run.snapshot.lock().unwrap().run_id.as_deref() == Some(id))
+        .find(|run| locked(&run.snapshot).run_id.as_deref() == Some(id))
         .cloned()
 }
 
@@ -1673,7 +1666,9 @@ mod tests {
 
         assert_eq!(
             run_approval(&ask, Some("superuser")),
-            Err(ApprovalError::Unknown("superuser".into()))
+            Err(ApprovalError::Unknown(
+                builder_core::domain::session::UnknownApprovalMode("superuser".into())
+            ))
         );
     }
 }

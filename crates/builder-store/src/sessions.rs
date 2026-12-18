@@ -1420,16 +1420,13 @@ impl FileCheckpointRepository for Store {
         self.turn_file_checkpoints_from(session_id, 0)
     }
 
-    fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>> {
-        let canonical = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let workspace_str = canonical.to_string_lossy();
+    fn backups_to_keep(&self, session_id: &str) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT c.backup_path
-             FROM turn_file_checkpoints c
-             JOIN sessions s ON s.id = c.session_id
-             WHERE s.workspace=?1 AND c.backup_path IS NOT NULL",
+            "SELECT DISTINCT backup_path FROM turn_file_checkpoints
+             WHERE session_id=?1 AND backup_path IS NOT NULL
+               AND turn_id=(SELECT MAX(turn_id) FROM turn_file_checkpoints WHERE session_id=?1)",
         )?;
-        let rows = stmt.query_map([workspace_str.as_ref()], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 }

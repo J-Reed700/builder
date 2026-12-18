@@ -64,6 +64,24 @@ use tokio::sync::{oneshot, watch};
 /// from the live panel immediately and remain accessible in `/tasks`.
 pub const FAILED_PANEL_RETENTION: Duration = Duration::from_secs(30);
 
+/// Drop the subagents that are over, whose report was handed on, and that the
+/// live panel no longer shows. Their records stay in the store, where `/tasks`
+/// and [`SubagentManager::recover`] read them, so a host that runs for months
+/// keeps only what is running or just ended.
+fn forget_finished(entries: &mut Vec<LiveEntry>) {
+    let now = Instant::now();
+    entries.retain(|entry| {
+        !entry.settled
+            || entry.snapshot.status.is_active()
+            || matches!(
+                entry.snapshot.status,
+                SubagentStatus::Failed | SubagentStatus::Stopped
+            ) && entry
+                .finished_at
+                .is_some_and(|at| now.saturating_duration_since(at) < FAILED_PANEL_RETENTION)
+    });
+}
+
 /// Shared coordinator for all foreground and background subagents in a session
 /// (or remote host). Thread-safe and cheap to share via `Arc`.
 pub struct SubagentManager {
@@ -552,6 +570,7 @@ impl SubagentManager {
 
         {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            forget_finished(&mut entries);
             entries.push(LiveEntry {
                 snapshot,
                 started_at,
@@ -718,6 +737,7 @@ impl SubagentManager {
                 existing.detach = detach_tx;
                 existing.settled = false;
             } else {
+                forget_finished(&mut entries);
                 entries.push(LiveEntry {
                     snapshot: SubagentSnapshot {
                         call_id: call_id.clone(),
