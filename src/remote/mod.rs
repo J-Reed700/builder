@@ -407,12 +407,17 @@ impl RemoteControl {
     }
     pub async fn shutdown(&self) {
         self.cancel();
-        // Wait for every worker's RAII cleanup, not just the last selected chat.
-        let _ = tokio::time::timeout(
+        // Wait for every worker's RAII cleanup, not just the last selected
+        // chat, and for stopped subagents to remove their worktrees.
+        let runs = tokio::time::timeout(
             Duration::from_secs(5),
             self.shared.worker.acquire_many(MAX_RUNS),
-        )
-        .await;
+        );
+        let subagents = self
+            .shared
+            .subagents
+            .wait_until_idle(Duration::from_secs(5));
+        let _ = tokio::join!(runs, subagents);
     }
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
