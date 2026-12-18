@@ -1,8 +1,8 @@
 //! `/status`: the session panel.
 
-use crate::interactive::maintenance::{MemoryTask, configured_index_update_mode};
 use anyhow::Result;
 use builder::terminal::ui;
+use builder_app::maintenance::{IdleWorker, configured_index_update_mode};
 use builder_app::{
     agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
     session,
@@ -15,7 +15,7 @@ pub(in crate::interactive) async fn print_status_panel(
     agent: &Agent<Endpoint>,
     store: &Store,
     state: &session::Session,
-    memory_task: Option<&MemoryTask>,
+    idle_work: Option<&IdleWorker>,
 ) -> Result<()> {
     let messages = store.messages(&agent.session)?;
     let gate_status = agent.provider.gate_status().await;
@@ -26,12 +26,12 @@ pub(in crate::interactive) async fn print_status_panel(
         agent.memory.as_ref().map(|memory| memory.embeddings()),
     )?;
     let query_summary = builder_app::code_index::query_summary(store, &agent.workspace)?;
-    let update_mode = memory_task.map_or_else(
+    let update_mode = idle_work.map_or_else(
         || configured_index_update_mode(&agent.profile),
-        MemoryTask::index_update_description,
+        IdleWorker::index_update_description,
     );
-    let memory_status = memory_task
-        .and_then(MemoryTask::memory_status)
+    let memory_status = idle_work
+        .and_then(IdleWorker::memory_status)
         .unwrap_or_else(|| {
             if agent.memory.is_some() {
                 "enabled; worker idle or paused".into()
