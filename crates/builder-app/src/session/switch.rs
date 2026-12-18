@@ -51,7 +51,12 @@ impl Switch {
     /// `typed` are the session's flags as typed, so a target on the endpoint
     /// they were typed for gets them all, as the session's own utility calls
     /// do.
-    fn utility(&self, config: &Config, typed: &TypedFlags) -> Result<Option<Profile>> {
+    fn utility(
+        &self,
+        config: &Config,
+        typed: &TypedFlags,
+        fixed: Option<&str>,
+    ) -> Result<Option<Profile>> {
         super::targets::utility_target(
             &self.stack,
             config,
@@ -60,12 +65,28 @@ impl Switch {
                 overrides: self.overrides.clone(),
                 flags: typed.clone(),
             },
-            None,
+            fixed,
+        )
+    }
+
+    /// Write the session's record as it is on this profile
+    /// ([`super::save_record`]).
+    pub(super) fn save(
+        &self,
+        store: &mut dyn SessionProfileRepository,
+        session: &str,
+    ) -> Result<()> {
+        super::save_record(
+            store,
+            session,
+            &self.name,
+            self.stack.base(),
+            &self.overrides,
         )
     }
 
     /// The flags that stopped applying, said once the move has happened.
-    fn dropped_notice(&self) -> Option<Notice> {
+    pub(super) fn dropped_notice(&self) -> Option<Notice> {
         builder_config::dropped_flags_notice(&self.name, &self.dropped).map(Notice::Note)
     }
 }
@@ -132,12 +153,7 @@ impl Session {
 
     fn install(&mut self, derived: Switch) {
         self.profile_name = derived.name;
-        self.router.set_admission(super::targets::admission(
-            &derived.stack,
-            &self.config,
-            self.inputs.clone(),
-            None,
-        ));
+        self.router.set_admission(self.admission_on(&derived.stack));
         self.stack = derived.stack;
         self.flags = derived.flags;
         *self.overrides_mut() = derived.overrides;
@@ -164,6 +180,16 @@ impl Session {
         name: &str,
         model: Option<&str>,
     ) -> Result<()> {
+        let derived = self.plan_switch(name, model)?;
+        self.move_to(derived, Moved::Switch, agent, store).await
+    }
+
+    /// The move a user's choice of profile `name` (and `model`) makes, by the
+    /// rules both frontends follow: a reload of the session's own profile on
+    /// the server it was on keeps its overrides, flags and approvals; any
+    /// other choice takes the profile whole. What the session would run must
+    /// be one a session may start on.
+    fn plan_switch(&self, name: &str, model: Option<&str>) -> Result<Switch> {
         // `/profile` naming the profile the session runs reloads it from
         // config.toml and keeps the overrides, the flags and the approvals, but
         // only while it is still on the server it was on; if config.toml moved
@@ -183,7 +209,39 @@ impl Session {
             None => self.derive_switch(name, model, false)?,
         };
         derived.check_run()?;
-        self.move_to(derived, Moved::Switch, agent, store).await
+        Ok(derived)
+    }
+
+    /// [`Self::switch_profile_and_model`] for a chat kept in the store, which
+    /// has no agent to move: the same choice of move, refused for the same
+    /// reasons (a utility target that cannot be resolved among them), then
+    /// the record saved and the routing told the user chose a profile, as the
+    /// terminal's router is. The value is whether the chat's approvals end,
+    /// which only a reload keeps.
+    pub fn switch_stored(
+        &mut self,
+        store: &mut (impl SessionProfileRepository + RoutingRepository),
+        session: &str,
+        name: &str,
+        model: Option<&str>,
+    ) -> Result<bool, NotSwitched> {
+        let derived = self
+            .plan_switch(name, model)
+            .map_err(NotSwitched::Refused)?;
+        derived
+            .utility(&self.config, &self.typed, self.fixed.as_deref())
+            .map_err(NotSwitched::Refused)?;
+        derived.save(store, session).map_err(NotSwitched::Store)?;
+        let ends_grants = derived.ends_grants;
+        let profile = derived.profile.clone();
+        self.notices.extend(derived.dropped_notice());
+        self.adopt(derived);
+        self.router
+            .sync_external_profile_switch(self.profile_name.clone(), profile);
+        self.saved
+            .save_routing(store, session, &self.router)
+            .map_err(NotSwitched::Store)?;
+        Ok(ends_grants)
     }
 
     /// Make `derived` the session's, in the one order every move to another
@@ -202,16 +260,12 @@ impl Session {
         // A target whose utility calls cannot be resolved is refused before
         // anything is written; for a move already made it is reported after.
         let switch_small = match how {
-            Moved::Switch => Some(derived.utility(&self.config, &self.typed)?),
+            Moved::Switch => {
+                Some(derived.utility(&self.config, &self.typed, self.fixed.as_deref())?)
+            }
             _ => None,
         };
-        let record = super::save_record(
-            store,
-            &agent.session,
-            &derived.name,
-            derived.stack.base(),
-            &derived.overrides,
-        );
+        let record = derived.save(store, &agent.session);
         if matches!(how, Moved::Followed) {
             // The agent is already there; a record that could not be written
             // is reported and the session follows anyway.
@@ -301,10 +355,7 @@ impl Session {
     ) {
         // What the session runs, flags included: that is the endpoint the
         // router was built on, not the config's copy of the profile.
-        let running = self
-            .overrides
-            .apply_to(self.stack.base())
-            .unwrap_or_else(|_| self.stack.base().clone());
+        let running = self.running();
         let on_session_endpoint = self.router.on_active_endpoint(&self.profile_name, &running);
         if changes_trust_boundary(on_session_endpoint) {
             // The agent is already where the run ended, so the session
@@ -373,43 +424,10 @@ impl Session {
     }
 }
 
-/// Why [`switch_stored`] did not move the chat.
+/// Why [`Session::switch_stored`] did not move the chat.
 pub enum NotSwitched {
     /// The profile cannot run as chosen; the error says why.
     Refused(anyhow::Error),
-    /// The chat's record could not be written.
+    /// The chat's record or routing could not be written.
     Store(anyhow::Error),
-}
-
-/// Move a chat kept in the store to the profile `stack` was opened on, on
-/// `model` when given (a model of that profile): the profile whole, as
-/// [`Session::switch_profile_and_model`] takes another profile, so the chat's
-/// old overrides end and a chosen model is its one override. `flags` are the
-/// host's flags for that profile. What the chat would run must be one a
-/// session may start on, and only then is the record saved; ending the chat's
-/// grants is the caller's. The chat's routing starts over on the new profile,
-/// as a terminal session's does on a switch: its phases were the old
-/// profile's roles.
-pub fn switch_stored(
-    store: &mut (impl SessionProfileRepository + RoutingRepository),
-    session: &str,
-    stack: &Stack,
-    model: Option<String>,
-    flags: &ProfileOverrides,
-) -> Result<(), NotSwitched> {
-    let mut overrides = ProfileOverrides::default();
-    if let Some(model) = model {
-        overrides.set_model(model).map_err(NotSwitched::Refused)?;
-    }
-    let running = stack
-        .resolve(overrides.clone(), flags)
-        .map_err(NotSwitched::Refused)?
-        .profile;
-    stack
-        .config()
-        .check_run(stack.name(), &running)
-        .map_err(NotSwitched::Refused)?;
-    super::save_record(store, session, stack.name(), stack.base(), &overrides)
-        .map_err(NotSwitched::Store)?;
-    store.forget_routing(session).map_err(NotSwitched::Store)
 }

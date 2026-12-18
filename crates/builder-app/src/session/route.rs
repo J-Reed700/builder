@@ -3,16 +3,15 @@
 //! A proposal is committed only after its transition applied, so a refused
 //! one leaves router, session and store as they were.
 
-use super::{ApplyTransition, Moved, Notice, Session, save_record, targets::HostFixesProfile};
+use super::{ApplyTransition, Moved, Notice, Session, targets::HostFixesProfile};
 use crate::agent::{
     Agent, AgentEvent, MacroPhaseRouter, RouteProposal, RouteTransition, changes_trust_boundary,
 };
 use anyhow::Result;
-use builder_config::{
-    Admission, Config, Profile, ProfileOverrides, SessionProfileRepository, Stack,
-};
+use builder_config::{Admission, Config, Profile, ProfileOverrides, SessionProfileRepository};
 use builder_core::domain::routing::RoutingRepository;
 use builder_provider::Endpoint;
+use std::pin::Pin;
 
 /// The router for a session on profile `name`, running `running`, whose
 /// overrides are `overrides`. A model the session chose (an override) stands
@@ -80,43 +79,119 @@ impl Session {
     }
 }
 
-/// Plan mode as a remote run asks for it, `/plan on` or `/plan off`: a chat
-/// is in plan mode for the runs that ask, so a run that does not ask leaves
-/// the plan mode its restored routing still holds. The router's proposal is
-/// applied to the agent and committed; the run saves the routing. The value
-/// is whether the move went to another endpoint, which ends the session's
-/// grants.
-pub async fn plan_mode_for_run(
-    router: &mut MacroPhaseRouter,
-    agent: &mut Agent<Endpoint>,
-    on: bool,
-) -> Result<bool> {
-    if router.plan_mode() == on {
-        return Ok(false);
+impl Session {
+    /// Plan mode as a run asks for it, `/plan on` or `/plan off`: the router's
+    /// proposal, carried out on the agent as [`Self::carry_out`] carries out
+    /// the terminal's `/plan`, so a move to another endpoint moves the
+    /// session's record with it. A run that does not ask leaves the plan mode
+    /// its restored routing holds. The value is whether the session's
+    /// approvals ended with a move to another endpoint.
+    pub async fn plan_mode_for_run(
+        &mut self,
+        agent: &mut Agent<Endpoint>,
+        store: &mut dyn SessionProfileRepository,
+        on: bool,
+    ) -> Result<bool> {
+        if self.router.plan_mode() == on {
+            return Ok(false);
+        }
+        let proposal = self.router.propose_plan_mode(on)?;
+        let transition = self.carry_out(agent, store, proposal, &Directly).await?;
+        Ok(transition.is_some_and(|transition| changes_trust_boundary(transition.same_endpoint)))
     }
-    let proposal = router.propose_plan_mode(on)?;
-    let transition = proposal.transition().cloned();
-    if let Some(transition) = &transition {
-        agent.apply_transition(transition).await?;
+
+    /// `/escalate` for a chat kept in the store, which has no agent to move:
+    /// the router's decision from where the chat's routing was left
+    /// ([`Self::load_routing`]), with the shape [`Self::carry_out`] gives the
+    /// terminal's. A move to another endpoint takes the reviewer's profile
+    /// whole, so the chat's overrides and approvals end and its record names
+    /// that profile; a model swap on the endpoint in use leaves the record as
+    /// it was. Either way the reviewer's model is the routing's, never one of
+    /// the chat's overrides: the chat's next run takes the review up on it.
+    /// The target is validated as [`Agent::apply_transition`] would, and only
+    /// then is anything saved. A chat already escalated is
+    /// [`NotEscalated::AlreadyThere`].
+    pub fn escalate_stored(
+        &mut self,
+        store: &mut (impl SessionProfileRepository + RoutingRepository),
+        session: &str,
+    ) -> Result<Escalated, NotEscalated> {
+        let proposal = self.router.propose_escalation(None).map_err(|error| {
+            if error.downcast_ref::<HostFixesProfile>().is_some() {
+                NotEscalated::Pinned
+            } else {
+                NotEscalated::Refused(error)
+            }
+        })?;
+        let running = self.running();
+        let Some(transition) = proposal.transition().cloned() else {
+            return Err(NotEscalated::AlreadyThere {
+                profile: self.profile_name.clone(),
+                model: running.model,
+            });
+        };
+        // Escalated already: the chat's next run takes the review up on the
+        // reviewer, as a resumed review does.
+        if self.router.reviewing() {
+            return Err(NotEscalated::AlreadyThere {
+                profile: transition.to_profile,
+                model: transition.to_model,
+            });
+        }
+        transition
+            .resulting_profile(&running)
+            .validate()
+            .map_err(NotEscalated::Refused)?;
+        let crossed = changes_trust_boundary(transition.same_endpoint);
+        if crossed {
+            let derived = self
+                .derive_switch(&transition.to_profile, None, false)
+                .map_err(NotEscalated::Refused)?;
+            derived.check_run().map_err(NotEscalated::Refused)?;
+            derived.save(store, session).map_err(NotEscalated::Store)?;
+            self.router
+                .commit(proposal)
+                .map_err(NotEscalated::Refused)?;
+            if let Some(notice) = derived.dropped_notice() {
+                self.notices.push(notice);
+            }
+            self.adopt(derived);
+        } else {
+            // The record is what the chat runs here: one saved on another
+            // profile than the host fixes moves to it, as its runs move it.
+            self.save_record(store, session)
+                .map_err(NotEscalated::Store)?;
+            self.router
+                .commit(proposal)
+                .map_err(NotEscalated::Refused)?;
+        }
+        // Saved after the record, so the routing never says review while the
+        // chat's record still names the profile it left.
+        self.saved
+            .save_routing(store, session, &self.router)
+            .map_err(NotEscalated::Store)?;
+        Ok(Escalated {
+            profile: transition.to_profile,
+            model: transition.to_model,
+            crossed,
+        })
     }
-    router.commit(proposal)?;
-    Ok(transition
-        .as_ref()
-        .is_some_and(|transition| changes_trust_boundary(transition.same_endpoint)))
 }
 
-/// A chat kept in the store, as an escalation reads it: the stack of its
-/// profile, its stored overrides, and the profile it runs with the host's
-/// flags.
-pub struct StoredChat<'a> {
-    pub session: &'a str,
-    pub config: &'a Config,
-    pub stack: &'a Stack,
-    pub overrides: &'a ProfileOverrides,
-    pub running: &'a Profile,
+/// [`Agent::apply_transition`] as it is, for a move nobody watches.
+struct Directly;
+
+impl ApplyTransition for Directly {
+    fn apply<'a>(
+        &'a self,
+        agent: &'a mut Agent<Endpoint>,
+        transition: &'a RouteTransition,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        Box::pin(agent.apply_transition(transition))
+    }
 }
 
-/// Where [`escalate_stored`] put the chat.
+/// Where [`Session::escalate_stored`] put the chat.
 pub struct Escalated {
     pub profile: String,
     pub model: String,
@@ -124,7 +199,7 @@ pub struct Escalated {
     pub crossed: bool,
 }
 
-/// Why [`escalate_stored`] did not escalate.
+/// Why [`Session::escalate_stored`] did not escalate.
 pub enum NotEscalated {
     /// The router would not, or its target cannot run; the error says why.
     Refused(anyhow::Error),
@@ -135,101 +210,6 @@ pub enum NotEscalated {
     Pinned,
     /// The chat's record could not be written.
     Store(anyhow::Error),
-}
-
-/// `/escalate` for a chat kept in the store: the router's decision as for a
-/// terminal session, with the chat's stored profile standing in for the
-/// session it keeps in memory. The router proposes, the target is validated
-/// as [`Agent::apply_transition`] would, and only then is the proposal
-/// committed and the move saved.
-///
-/// The router starts from where the chat's routing was saved, and its
-/// standing after the move is saved with the record, so the chat's next run
-/// resumes in review. A model the reviewer role chose is stored as the chat's
-/// model override, so that run starts on it. A move to another endpoint takes the target profile whole, so the
-/// old overrides end (and the caller ends the grants); a model swap on the
-/// same endpoint keeps them. A host that fixes its profile says so in
-/// `admission` ([`super::targets::admission`]), whose refusal of the reviewer
-/// is [`NotEscalated::Pinned`].
-pub fn escalate_stored(
-    store: &mut (impl SessionProfileRepository + RoutingRepository),
-    chat: &StoredChat<'_>,
-    admission: Admission,
-) -> Result<Escalated, NotEscalated> {
-    let name = chat.stack.name();
-    let mut router = router_for(name, chat.running, chat.config, chat.overrides, admission);
-    if let Some(saved) = store.routing(chat.session).map_err(NotEscalated::Store)? {
-        router.restore(&saved);
-    }
-    let proposal = router.propose_escalation(None).map_err(|error| {
-        if error.downcast_ref::<HostFixesProfile>().is_some() {
-            NotEscalated::Pinned
-        } else {
-            NotEscalated::Refused(error)
-        }
-    })?;
-    let Some(transition) = proposal.transition().cloned() else {
-        return Err(NotEscalated::AlreadyThere {
-            profile: name.to_owned(),
-            model: chat.running.model.clone(),
-        });
-    };
-    let crossed = changes_trust_boundary(transition.same_endpoint);
-    transition
-        .resulting_profile(chat.running)
-        .validate()
-        .map_err(NotEscalated::Refused)?;
-    router.commit(proposal).map_err(NotEscalated::Refused)?;
-    let escalated = if crossed {
-        // Another endpoint: the target profile whole. A model the reviewer
-        // role chose stays chosen.
-        let mut overrides = ProfileOverrides::default();
-        let configured = chat
-            .config
-            .profiles
-            .get(&transition.to_profile)
-            .map_or(transition.to_model.as_str(), |profile| {
-                profile.model.as_str()
-            });
-        if transition.to_model != configured {
-            overrides
-                .set_model(transition.to_model.clone())
-                .map_err(NotEscalated::Refused)?;
-        }
-        save_record(
-            store,
-            chat.session,
-            &transition.to_profile,
-            &transition.target_profile,
-            &overrides,
-        )
-        .map_err(NotEscalated::Store)?;
-        Escalated {
-            profile: transition.to_profile,
-            model: transition.to_model,
-            crossed,
-        }
-    } else {
-        // A model swap on the endpoint in use keeps the chat's profile,
-        // overrides and approvals; it changes only the model.
-        let mut overrides = chat.overrides.clone();
-        overrides
-            .set_model(transition.to_model.clone())
-            .map_err(NotEscalated::Refused)?;
-        save_record(store, chat.session, name, chat.stack.base(), &overrides)
-            .map_err(NotEscalated::Store)?;
-        Escalated {
-            profile: name.to_owned(),
-            model: transition.to_model,
-            crossed,
-        }
-    };
-    // Saved after the record, so the routing never says review while the
-    // chat's record still names the model it left.
-    store
-        .save_routing(chat.session, &router.record())
-        .map_err(NotEscalated::Store)?;
-    Ok(escalated)
 }
 
 #[cfg(test)]
