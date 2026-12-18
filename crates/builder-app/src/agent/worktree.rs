@@ -7,13 +7,17 @@
 //! processes run with a scrubbed environment (`builder_tools::security::env::scrubbed_env`)
 //! and `GIT_TERMINAL_PROMPT=0`. Dropping an [`IsolatedWorktree`] guarantees
 //! synchronous removal and metadata pruning so zero orphan worktrees leak on
-//! error, timeout, cancellation, or panic.
+//! error, timeout, cancellation, or panic. A process that ends without
+//! dropping one (a crash, a kill) leaves it behind; each worktree holds an
+//! owner lock for as long as it lives, and the next worktree made in the
+//! repository removes those whose lock nobody holds.
 
 use anyhow::{Context, Result};
 use builder_tools::security::env::scrubbed_env;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt,
+    fs::{self, File, OpenOptions, TryLockError},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -221,6 +225,92 @@ impl WorktreeManager {
     }
 }
 
+/// The lock on `.builder/worktrees/<id>.lock`, held by the process that owns
+/// worktree `<id>` for as long as it lives. The operating system releases it
+/// when that process ends, however it ends.
+#[derive(Debug)]
+struct OwnerLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl OwnerLock {
+    fn open(path: PathBuf) -> std::io::Result<(File, PathBuf)> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        Ok((file, path))
+    }
+
+    /// Hold the lock for a worktree about to be made.
+    fn hold(path: PathBuf) -> std::io::Result<Self> {
+        let (file, path) = Self::open(path)?;
+        file.lock()?;
+        Ok(Self { file, path })
+    }
+
+    /// The lock, when no live process holds it.
+    fn claim(path: PathBuf) -> std::io::Result<Option<Self>> {
+        let (file, path) = Self::open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file, path })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn release(self) {
+        drop(self.file);
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Remove the worktrees under `.builder/worktrees` whose owner lock no live
+/// process holds: their process ended without removing them. A worktree with
+/// no lock file was made before owners were kept and is left alone, as it may
+/// belong to an older Builder that is still running.
+fn remove_orphans(repo: &Path) {
+    let dir = repo.join(WORKTREES_REL_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let ids: BTreeSet<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some(
+                name.strip_suffix(".lock")
+                    .map_or(name.clone(), str::to_owned),
+            )
+        })
+        .collect();
+    let mut removed = false;
+    for id in ids {
+        let lock = dir.join(format!("{id}.lock"));
+        if !lock.exists() {
+            continue;
+        }
+        let Ok(Some(owner)) = OwnerLock::claim(lock) else {
+            continue;
+        };
+        let worktree = dir.join(&id);
+        if worktree.exists() {
+            let _ = git_command(repo)
+                .args(["worktree", "remove", "--force"])
+                .arg(&worktree)
+                .output();
+            let _ = fs::remove_dir_all(&worktree);
+        }
+        owner.release();
+        removed = true;
+    }
+    if removed {
+        let _ = git_command(repo).args(["worktree", "prune"]).output();
+    }
+}
+
 /// An isolated detached git worktree owned with RAII cleanup semantics.
 ///
 /// Created at `<repo_root>/.builder/worktrees/<uuid>` via `git worktree add --detach`.
@@ -234,6 +324,7 @@ pub struct IsolatedWorktree {
     workspace_rel: PathBuf,
     base_commit: String,
     cleaned_up: bool,
+    owner: Option<OwnerLock>,
 }
 
 impl IsolatedWorktree {
@@ -269,10 +360,15 @@ impl IsolatedWorktree {
                 String::from_utf8_lossy(&out).trim().to_owned()
             }
         };
+        remove_orphans(&canonical_repo);
         let id = Uuid::new_v4().to_string();
         let worktrees_dir = canonical_repo.join(WORKTREES_REL_DIR);
         fs::create_dir_all(&worktrees_dir).map_err(WorktreeError::Io)?;
         let worktree_path = worktrees_dir.join(&id);
+        // Held before the worktree exists, so no other process takes it for
+        // an orphan.
+        let owner =
+            OwnerLock::hold(worktrees_dir.join(format!("{id}.lock"))).map_err(WorktreeError::Io)?;
 
         let output = git_command(&canonical_repo)
             .args(["worktree", "add", "--detach"])
@@ -284,6 +380,7 @@ impl IsolatedWorktree {
         if !output.status.success() {
             // Best-effort cleanup of empty worktrees parent directory on failure.
             let _ = fs::remove_dir_all(&worktree_path);
+            owner.release();
             let _ = fs::remove_dir(&worktrees_dir);
             return Err(WorktreeError::GitCommandFailed {
                 command: format!(
@@ -307,6 +404,7 @@ impl IsolatedWorktree {
             workspace_rel: workspace_rel.to_path_buf(),
             base_commit,
             cleaned_up: false,
+            owner: Some(owner),
         })
     }
 
@@ -745,6 +843,9 @@ impl IsolatedWorktree {
         let prune_out = git_command(&self.repo_root)
             .args(["worktree", "prune"])
             .output();
+        if let Some(owner) = self.owner.take() {
+            owner.release();
+        }
 
         // Remove `.builder/worktrees` only when empty so sibling concurrent
         // worktrees are never disturbed.
@@ -1130,6 +1231,47 @@ mod tests {
             .expect("expected typed WorktreeError");
         assert!(matches!(typed, WorktreeError::EmptyRepository(_)));
         assert!(!dir.path().join(".builder").exists());
+    }
+
+    #[test]
+    fn a_worktree_whose_process_ended_is_removed_when_the_next_is_made() {
+        let repo = init_git_repo();
+        let worktrees = dunce::canonicalize(repo.path())
+            .unwrap()
+            .join(WORKTREES_REL_DIR);
+        // A process that ended without removing its worktree: the operating
+        // system released its lock, and nothing ran its cleanup.
+        let mut orphan = IsolatedWorktree::create(repo.path()).unwrap();
+        let orphan_path = orphan.path().to_path_buf();
+        drop(orphan.owner.take().unwrap().file);
+        std::mem::forget(orphan);
+        // One made before owners were kept, which may belong to a live process.
+        fs::create_dir_all(worktrees.join("older")).unwrap();
+        // One a live process still owns.
+        let live = IsolatedWorktree::create(repo.path()).unwrap();
+
+        let next = IsolatedWorktree::create(repo.path()).unwrap();
+        assert!(!orphan_path.exists());
+        assert!(
+            !worktrees
+                .join(format!(
+                    "{}.lock",
+                    orphan_path.file_name().unwrap().to_str().unwrap()
+                ))
+                .exists()
+        );
+        assert!(worktrees.join("older").exists());
+        assert!(live.path().exists());
+        assert!(next.path().exists());
+        let listed = String::from_utf8(
+            git_command(repo.path())
+                .args(["worktree", "list", "--porcelain"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(!listed.contains(orphan_path.to_str().unwrap()), "{listed}");
     }
 
     #[test]
