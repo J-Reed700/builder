@@ -97,11 +97,7 @@ fn sorted<'a>(
 
 /// `text` cut to at most `max` bytes, at a character boundary.
 fn clipped(text: &str, max: usize) -> String {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    builder_core::text::clip(text, max).0.to_owned()
 }
 
 impl MemoryRuntime {

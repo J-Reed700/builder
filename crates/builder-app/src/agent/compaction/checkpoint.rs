@@ -164,9 +164,7 @@ pub(super) fn build_fragment_request(
     );
     let mut end = remaining.len().min(available.saturating_mul(2));
     loop {
-        while !remaining.is_char_boundary(end) {
-            end -= 1;
-        }
+        end = remaining.floor_char_boundary(end);
         ensure!(end > 0, "Compaction cannot fit a transcript fragment");
         let request = vec![
             base[0].clone(),

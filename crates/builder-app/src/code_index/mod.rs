@@ -15,15 +15,14 @@ fn scope(workspace: &Workspace) -> String {
     workspace.root().to_string_lossy().into_owned()
 }
 
+/// What ends an excerpt the code index cut, for whoever must tell a cut one
+/// from a whole one.
+pub(crate) const EXCERPT_LIMITED: &str = "\n[excerpt limited]";
+
+/// `text` as an excerpt of at most `limit` bytes, a cut marked with
+/// [`EXCERPT_LIMITED`].
 fn clip(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.into();
-    }
-    let mut end = limit.saturating_sub(24);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[excerpt limited]", &text[..end])
+    builder_core::text::clip_marked(text, limit, EXCERPT_LIMITED).into_owned()
 }
 
 #[cfg(test)]

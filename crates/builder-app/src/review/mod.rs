@@ -18,6 +18,7 @@ mod tests;
 
 use crate::agent::Agent;
 use builder_core::domain::protocol::{Message, Role};
+use builder_core::text::clip;
 use std::path::Path;
 
 /// Opens the request that starts a review, so the run can find where the
@@ -177,17 +178,4 @@ pub fn start(history: &[Message]) -> Option<usize> {
                     .is_some_and(|text| text.starts_with(HEADER))
         })
         .map(|index| index + 1)
-}
-
-/// `text` cut to at most `max` bytes on a character boundary, and whether it
-/// was cut.
-pub(crate) fn clip(text: &str, max: usize) -> (&str, bool) {
-    if text.len() <= max {
-        return (text, false);
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
 }
