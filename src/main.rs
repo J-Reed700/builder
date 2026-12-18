@@ -481,22 +481,15 @@ async fn app(cli: Cli) -> Result<()> {
         builder_core::domain::routing::RoutingRepository::forget_routing(&mut store, &session)?;
     }
     let max_rounds = cli.max_rounds.map(usize::from);
-    let extensions = match builder_app::agent::mcp_bridge::ExtensionRuntime::load(
-        Some(&config_home),
-        workspace.root(),
-        workspace.honored_mcp(),
-    ) {
-        Ok(ext) => Some(ext),
-        Err(error) => {
-            eprintln!(
-                "  {} extensions unavailable: {}",
-                style("!").yellow(),
-                ui::safe(&format!("{error:#}"))
-            );
-            None
-        }
-    };
-    let mut agent = Agent::new(
+    let small = stack.utility_target(
+        &config,
+        &profile,
+        &SessionInputs {
+            overrides: session_overrides.clone(),
+            flags: typed.clone(),
+        },
+    )?;
+    let (mut agent, extensions_failed) = Agent::new(
         provider,
         profile,
         workspace,
@@ -504,16 +497,14 @@ async fn app(cli: Cli) -> Result<()> {
         approval.mode,
         max_rounds,
     )
-    .with_memory(builder_app::memory::MemoryRuntime::from_config(&config)?);
-    if let Some(ext) = extensions {
-        agent = agent.with_extensions(ext);
+    .equip(&config, &config_home, small)?;
+    if let Some(error) = extensions_failed {
+        eprintln!(
+            "  {} extensions unavailable: {}",
+            style("!").yellow(),
+            ui::safe(&format!("{error:#}"))
+        );
     }
-    let inputs = SessionInputs::shared(&session_overrides, typed.clone());
-    agent.route_utility_to(stack.utility_target(
-        &config,
-        &agent.profile,
-        &SessionInputs::read(&inputs),
-    )?)?;
     if let Some(fit) = agent.context_fit().await {
         eprintln!("{}", fit.notice());
     }

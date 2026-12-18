@@ -18,7 +18,6 @@ use axum::{
 use builder_app::{
     agent::{
         Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
-        mcp_bridge::ExtensionRuntime,
         permissions::{ApprovalChoice, ShellGrant},
     },
     memory::MemoryRuntime,
@@ -750,15 +749,8 @@ async fn drive_run(
             push_notice(&mut state, notice);
         }
     }
-    // Workspace MCP servers and skills load through the one trust-gated
-    // loader: an untrusted workspace's `.builder/mcp.json` is ignored, never
-    // spawned. A failure is a notice, as in the terminal.
-    let extensions = ExtensionRuntime::load(
-        Some(&shared.options.config_home),
-        workspace.root(),
-        workspace.honored_mcp(),
-    );
-    let mut agent = Agent::new(
+    // Extensions that fail to load are a notice, as in the terminal.
+    let (mut agent, extensions_failed) = Agent::new(
         Endpoint::new(profile.clone())?,
         profile,
         workspace,
@@ -766,14 +758,12 @@ async fn drive_run(
         approval,
         shared.options.max_rounds,
     )
-    .with_memory(MemoryRuntime::from_config(&config)?);
-    agent.route_utility_to(small)?;
-    match extensions {
-        Ok(extensions) => agent = agent.with_extensions(extensions),
-        Err(error) => push_notice(
+    .equip(&config, &shared.options.config_home, small)?;
+    if let Some(error) = extensions_failed {
+        push_notice(
             &mut locked(&run.snapshot),
             format!("Extensions unavailable: {error:#}"),
-        ),
+        );
     }
     // The chat's routing as its last run or escalation left it, and the file
     // contents its model has seen; this run's workspace is new.
