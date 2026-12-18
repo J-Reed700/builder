@@ -314,7 +314,7 @@ Provider `OutputLimit` is a typed generation failure. `OutputAllowance` (`agent/
 
 ### Bounded source inspection and frontier tools
 
-Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or 1-based line-anchored edits through the same OCC write and `.builder/backups/` backup path. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is trusted (`builder_config::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch, before the user is asked) and `PostToolUse` (one run per call that ran, from the same place in `agent/execution.rs` for every tool: workspace, MCP, skill, subagent and worktree, research including `candidate_apply`, memory and todo tools; `Workspace::post_tool_use` runs the hooks and the agent appends their compact verification feedback to the call's result, in the `hook_feedback` field of a research record; `run_on_error` hooks run for a failed call and their feedback is appended to its error) with scrubbed environments and bounded timeouts (`builder-tools::extensions::hooks`). A hooks file that fails to load blocks every call.
+Whole-file reads return files through 200 lines. A rangeless read of a larger file returns a declaration outline (tree-sitter where a grammar exists, line heuristics otherwise, rows written `L<line> <name>` so they are never parsed as numbered source) and the first 200 lines. All read results are limited to 500 lines and 12 KiB including formatting. An oversized range returns the lines that fit plus the exact continuation line; a single over-budget line is shown cut, with a note that it is not exact source. Every limit is stated in the result, so nothing is clipped silently and no request comes back empty. `write_file` automatically creates missing parent directories inside the workspace root while rejecting symlink escapes and traversal. `multi_edit` applies ordered exact replacements in memory and writes once, so any failed replacement leaves the file untouched. `apply_patch` (`builder-tools::workspace::patch`) applies atomic unified-diff (`@@` hunks with exact and bounded unique fuzzy line-offset matching) or `FileEdit`s through the same OCC write and `.builder/backups/` backup path. `multi_edit` and `apply_patch` share `FileEdit`: by text (`old` → `new`) or by 1-based line range, whichever shape the model sends; `Action::from_call` reads one edit given beside `path`, a lone edit object, and a per-edit `path` naming the call's file as that list. Reads have no file size limit: `read_file`, `search` and research open any text file, binary is refused from its first bytes, and only the output is bounded. `search` supports literal or optional regex, case-insensitive, and context-line queries (`context_lines` 0–10), returning at most 30 matches and 8 KiB with explicit truncation notices. Large shell and search outputs (>12 KiB) spill redacted full transcripts to `.builder/tool-outputs/<id>.log` (auto-pruned, readable via `read_file`) while returning a head+tail excerpt and line count. Background shell daemon tools (`shell_bg`, `shell_logs`, `shell_stop` in `builder-tools::workspace::bg_shell`) manage bounded concurrent background processes with redacted ring buffers and process-group cleanup. Optional `~/.config/builder/hooks.toml` hooks, plus the workspace's `.builder/hooks.toml` only when the workspace is trusted (`builder_config::trust`; the same gate applies to `.builder/mcp.json`), run `PreToolUse` with the whole call as JSON on stdin, never truncated (able to block any tool call, read-only ones included, through the single `Workspace::gate` the agent applies at dispatch, before the user is asked) and `PostToolUse` (one run per call that ran, from the same place in `agent/execution.rs` for every tool: workspace, MCP, skill, subagent and worktree, research including `candidate_apply`, memory and todo tools; `Workspace::post_tool_use` runs the hooks and the agent appends their compact verification feedback to the call's result, in the `hook_feedback` field of a research record; `run_on_error` hooks run for a failed call and their feedback is appended to its error) with scrubbed environments and bounded timeouts (`builder-tools::extensions::hooks`). A hooks file that fails to load blocks every call.
 
 Failed exact-text edits report the match count and keep the file unchanged. When the first nonblank old line has one whitespace-trimmed candidate, the error includes up to eight current source lines (2 KiB) as a diagnostic anchor. This is not fuzzy replacement: only a subsequent unique exact-text request can change the file. Line-number prefixes are omitted from this excerpt to avoid confusing them with source indentation. Edits with identical old/new text are rejected; writes of identical existing contents return UNCHANGED without a backup or write. Neither resets the investigation streak.
 
@@ -333,62 +333,48 @@ system message for Jinja templates that require exactly one. Their text and orde
 are preserved; durable history, non-leading messages, and tool/result ordering
 are unchanged. Retries still send an identical body.
 
-The agent computes a no-progress streak from original unrewound history, not
-the compacted projection. A user message or successful typed edit/write resets it;
-every other completed tool increments it, including shell execution, research and
-memory operations, failed calls, and denied or unchanged mutations. Exit status,
-tool output wording, and model-authored status never establish file progress. At
-the profile's configured `progress_check_calls`, recovery adds request-only
-guidance and narrows broad discovery without changing the active projection.
-Progress and failure recovery never summarize, checkpoint, or archive context.
-Only configured context-pressure compaction and explicit `/compact` do that.
+No call count pauses a tool, nudges the model or ends its run. Some tasks need a long
+investigation before the first edit, and only the model can judge when it knows enough,
+so the tools it is offered at the start of a run are the tools it keeps.
 
-Request-only progress guidance and a clearly labelled runtime continuation message
-are reserved in the context budget. The leading guidance text is identical for every
-guided round; the call count and read history change every round, so they are carried
-only in the trailing continuation, which keeps an endpoint's prompt-prefix cache valid. They are not saved as new user instructions.
-Tool JSON schemas (`definitions`) are built once per run and stay static across
-every round so llama.cpp/Strata and Anthropic prompt-prefix KV caches are never
-invalidated mid-session. After the configured progress threshold, broad `list_files`,
-`search`, and `subagent` discovery is paused via trailing continuation guidance and
-the runtime call guard (`NOT RUN:` / `refuse_call`) until a successful typed file
-change or new user instruction resets the streak. Targeted reads, edits, and
-verification remain available; progress checks never force mutations, and shell must
-not be used to bypass the discovery restriction. The per-response tool limit is
-profile-configured.
-Oversized, malformed, duplicate-ID, and reused-ID batches are rejected before
-persistence or dispatch. Guards otherwise steer rather than stop: a call the guards
-will not run is answered with a `NOT RUN:` result giving the reason, never executed,
-and the run continues so the model can choose differently. A call to a tool the step
-does not offer is answered that way once its response is saved; the rest of its
-batch runs. Normalized shell name/argument pairs are counted from durable original
-history after the latest user instruction or successful file change, and a request
-past the configured identical-shell limit is answered `NOT RUN`. Repeated tool
-failures receive recovery guidance for as long as the streak lasts. A saved pending batch
-is validated before any unclaimed call executes after restart. A previously claimed
-call takes precedence over structural and liveness checks and remains uncertain rather than
-being replayed. An identical execute or mutation request following a denied or
-uncertain outcome is answered `NOT RUN` until a new user instruction resets that
-prohibition; a successful unrelated edit does not erase it. Compaction and restart
-cannot reset either counter. Approval and uncertainty checks are unchanged. The
-last guided round is mechanically tool-free and its continuation text agrees that
-tools are unavailable. Its streamed text is buffered until validation so literal
-tool-control markup cannot leak into the terminal or be accepted as an answer. A
-raw or structured tool request is discarded without execution and gets one
-bounded plain-prose retry; a second rejection closes with a deterministic, honest
-runtime failure instead of looping. Reaching the hard no-progress limit on a later run goes
-directly to that tool-free conclusion instead of restarting the guided sequence
-or requiring another retry.
-Before every saved unclaimed call, the agent recomputes durable progress and policy
-state. The no-progress execution ceiling is the configured progress threshold plus
-the configured recovery rounds, including across batches, compaction, restart, and
-retry. Reaching that limit forces a tool-free final-answer request. A finished result
-omitted by a malformed legacy projection is restored from durable state without
-execution; restored uncertainty pauses before another model request. Durable memory
-and task updates participate in the denied/uncertain replay guard even though their
-approval risk is read-like. A new user message resets the streak.
-Pending batches always resolve before recovery. These controls bound repetitive
-investigation, not total execution time or model competence.
+The agent still computes a no-progress streak from original unrewound history, not the
+compacted projection. A user message or successful typed edit/write resets it; a distinct
+typed inspection result (its normalized request and result both new) also resets it; every
+other completed tool increments it. Exit status, tool output wording, and model-authored
+status never establish file progress. Its only reader is opt-in stall escalation
+(`routing.escalate_on_stall`): a round at or past `progress_check_calls` counts as a stall
+round, and two in a row hand the work to the reviewer. It never changes what the model may
+do.
+
+Tool JSON schemas (`definitions`) are built once per run and stay static across every
+round so llama.cpp/Strata and Anthropic prompt-prefix KV caches are never invalidated
+mid-session. Request-only guidance and a clearly labelled runtime continuation message are
+reserved in the context budget and trail the saved history, so the prefix stays cacheable;
+they are not saved as new user instructions. They are sent only for a real signal: repeated
+tool failures (recovery guidance for as long as the streak lasts), an identical request
+repeated past the configured limit, or tool-call markup written as text.
+
+Oversized, malformed, duplicate-ID, and reused-ID batches are rejected before persistence
+or dispatch. Guards otherwise steer rather than stop: a call the guards will not run is
+answered with a `NOT RUN:` result giving the reason, never executed, and the run continues
+so the model can choose differently. A call to a tool the run does not offer is answered
+that way once its response is saved; the rest of its batch runs. Normalized shell
+name/argument pairs are counted from durable original history after the latest user
+instruction or successful file change, and a request past the configured identical-shell
+limit is answered `NOT RUN`. A saved pending batch is validated before any unclaimed call
+executes after restart. A previously claimed call takes precedence over structural checks
+and remains uncertain rather than being replayed. An identical execute or mutation request
+following a denied or uncertain outcome is answered `NOT RUN` until a new user instruction
+resets that prohibition; a successful unrelated edit does not erase it. Compaction and
+restart cannot reset either counter. A response with no tool calls whose text holds
+tool-call markup is discarded without execution and retried; three in a row end the run
+with an honest error instead of looping. A finished result omitted by a malformed legacy
+projection is restored from durable state without execution; restored uncertainty pauses
+before another model request. Durable memory and task updates participate in the
+denied/uncertain replay guard even though their approval risk is read-like. Pending
+batches always resolve before the next request. Recovery guidance never summarizes,
+checkpoints, or archives context; only configured context-pressure compaction and
+explicit `/compact` do that.
 
 ## Derived memory (schema v4)
 
@@ -420,38 +406,15 @@ writes never become the list. While items remain, each request includes a leadin
 reminder with the checklist and current item, budgeted like other packets; recovery
 continuations name the current item. A successful write emits `TodosUpdated` after its
 `ToolFinished` so each adapter can draw the board. Writes are whole-list replacements with
-no side effects, so they are not replay-guarded. Like every non-edit tool, they consume the
-no-progress budget and never reset it. `pipeline.todos` removes the schema and rejects
-queued writes.
+no side effects, so they are not replay-guarded. `pipeline.todos` removes the schema and
+rejects queued writes.
 
-Planning is nudged, not enforced, because only the model can judge whether it knows enough.
-From half of `progress_check_calls` with no unfinished list, a request-only trailing note
-suggests writing one. At the check, the trailing continuation becomes a decision prompt:
-successful reads since the latest `Changed` outcome (across user turns and compaction, per
-path, with whether the latest result is still in the projection), then ranked choices.
-Writing the list is recommended; a named, targeted read or an answer are the alternatives.
-With a list active, the choices center on its current item. Read-only sessions are asked for
-an answer instead. Tool availability is the same as ordinary progress recovery.
+Planning and following the plan are left to the model. The system prompt suggests writing
+a list for multi-step work and the reminder names the current item, but no count of calls
+on an item pauses a tool or asks for an edit: a step that needs many reads before its
+change gets them.
 
-Executing an unfinished plan is enforced. A distinct read is new evidence, so a model can page
-through new ranges forever without tripping the no-progress streak while its current item never
-reaches an edit. A separate step-focus count, also from original history, counts tool calls since
-the plan last moved: a `Changed` outcome, a todo write that completes an item, or one that changes
-the current item. Reads do not reset it and neither do user messages, because "continue" asks for
-the same work and a new direction shows up as a rewritten plan. At `edit_focus_calls` with a list
-active in an editable session, the runtime guard pauses tools outside `read_file`,
-the edit tools, `shell`, and `todo_write` (while keeping the outbound tool JSON
-schemas static for KV-cache reuse); at twice that, `read_file` is paused too, except
-for the round after a failed edit. The trailing continuation names the item and
-offers the honest exits: make a real change, complete or rewrite the plan, or answer
-with the blocker. The first file change lifts the pause.
-
-Inspection evidence already seen stays seen across user messages until a file changes, so re-reading
-a file after "continue" consumes the no-progress budget instead of resetting it.
-`ProgressNudge` is emitted at each multiple of the check within a run, so the user sees a
-stalling run and its repeated-read count.
-
-## Routing, plan mode and forced conclusions
+## Routing and plan mode
 
 `MacroPhaseRouter` (`agent/routing/`: its decisions in `propose.rs`, the syncs that follow outside changes in `sync.rs`) decides which profile and model answer a round. Its decisions are pure proposals; `Agent::apply_transition` is the single applier (validate first, then ask the host to swap, then switch the provider), used by a run and by `/plan` and `/escalate` alike, and the proposal is committed only after the switch succeeded. A stale proposal (the router changed since it was computed) is refused. A swap on the endpoint already in use changes only the model, so session `/set` overrides and approvals stay; a switch to another profile takes it whole and ends both, at the moment it happens. A phase's target is resolved once, when the phase starts or on an explicit command, so an explicit `/model`, `/profile`, `/escalate` or stall escalation stands until the phase changes; the policy is stated in the module documentation.
 
@@ -471,13 +434,13 @@ Failover is one more proposal, `MacroPhaseRouter::propose_fallback`. It fires on
 
 `MacroPhaseRouter::role_table` reports each role's resolution and its refusal from that same admission; `/routing` and the remote `GET /api/sessions/{id}/routing` both print it, and `MacroPhaseRouter::sync_external_routing` keeps the router's roles equal to the session's after any override change. The `routing.*` keys keep Destination scope (so flags do not follow them to another endpoint) and are remotely settable through one named exception, `ROUTING_KEYS`, in `ProfileOverrides::is_remotely_settable`. `routing.small` is not routed. `Agent::utility` is an agent of its own on the same session and workspace, built from `Profile::resolve_small` (the one `RoleTarget::resolve` that routing roles and fallbacks use) where an agent starts and when `/profile` changes the profile; compaction sends its summary requests through it. A host started with `--profile` does not use a `routing.small` or a `memory.extraction_profile` that names another profile (`RemoteOptions::utility_target` and `extraction_target`), as its admission refuses the move for the other roles; the chat's own profile serves its utility calls, and extraction falls back to them. A utility or extraction target on another profile is derived like a role switch to it (`Stack::utility_target` and `extraction_target`, through `Stack::target_profile`). Memory extraction takes `memory.extraction_profile`, else `Agent::utility_profile`.
 
-Plan mode has one source (the router) and is enforced at one point: a tool call that is a write or an execute is admitted already refused, so no hook runs for it and the model is told to wait for `/plan off`. Tool schemas never change within a profile, to keep prompt caches valid; a forced conclusion keeps them and sends `tool_choice: none`; a server that rejects the field with 400 or 422 is sent the request again without it, as a request of its own, and not sent it again.
+Plan mode has one source (the router) and is enforced at one point: a tool call that is a write or an execute is admitted already refused, so no hook runs for it and the model is told to wait for `/plan off`. Tool schemas never change within a profile, to keep prompt caches valid. A request that must be answered without tools keeps them and sends `tool_choice: none`; a server that rejects the field with 400 or 422 is sent the request again without it, as a request of its own, and not sent it again.
 
 ## Parallel execution and subagents
 
-A tool batch is processed as consecutive groups. Admission, claiming and committing stay sequential and durable; only execution is concurrent. A group is either one call, or a run of side-effect-free calls (list, read, search, subagent) up to `parallel_tools`. The first call of a group keeps the original stop-and-explain checks. A later call that would cross the no-progress limit, or any call that is not side-effect free, ends the group and waits to lead the next one. Inspections run on blocking threads with a cloned `Workspace`. Results are committed and reported in call order, so the journal is identical to sequential execution. Such calls are claimed with `side_effect_free=1` (schema v13). An interrupted side-effect-free claim closes as a retryable failure, both when the agent resumes and inside `interrupt_turn`/`rewind`, instead of pausing for inspection. Legacy and mutating claims keep the uncertain path.
+A tool batch is processed as consecutive groups. Admission, claiming and committing stay sequential and durable; only execution is concurrent. A group is either one call, or a run of side-effect-free calls (list, read, search, subagent) up to `parallel_tools`. The first call of a group keeps the original stop-and-explain checks. A call that is not side-effect free ends the group and waits to lead the next one. Inspections run on blocking threads with a cloned `Workspace`. Results are committed and reported in call order, so the journal is identical to sequential execution. Such calls are claimed with `side_effect_free=1` (schema v13). An interrupted side-effect-free claim closes as a retryable failure, both when the agent resumes and inside `interrupt_turn`/`rewind`, instead of pausing for inspection. Legacy and mutating claims keep the uncertain path.
 
-`subagent` runs a complete `Agent` in a child session, created atomically with a `subagent_sessions` link to the parent session and call ID; one call starts at most one child. The child uses its own `Store` connection to the same journal. It gets the parent's profile with the research workflow, todos, subagents and automatic compaction disabled, a later focus guard, no round budget, no memory runtime, and `ApprovalMode::ReadOnly`. Its provider is `subagent::Delegated`, a view over the parent's model through the object-safe `builder_provider::DynProvider`. That view exposes only inspection tool schemas, and every nested agent has the same concrete type, so the recursive run is boxed once instead of instantiating an unbounded generic tower. Read-only approval independently denies anything a model requests outside that view. A semaphore bounds concurrent subagents. Children forward `SubagentProgress` events through a `RefCell` borrowed only for synchronous callbacks. The parent journal receives only the bounded report. It runs with `BudgetEnd::Report`: when its context reaches the compaction point (less room for the report and one larger retry), the run returns instead of compacting. When the child has not answered on its own, because its context filled or its run failed, its pending calls are closed and one tool-free request asks for a report. That request is retried once with a larger output allowance. If it still fails, the parent receives the child's evidence instead of an error: the paths it read, and each search or listing with what it found. Child sessions are excluded from session and chat listings, but `resolve` finds them for export.
+`subagent` runs a complete `Agent` in a child session, created atomically with a `subagent_sessions` link to the parent session and call ID; one call starts at most one child. The child uses its own `Store` connection to the same journal. It gets the parent's profile with the research workflow, todos, subagents and automatic compaction disabled, no round budget, no memory runtime, and `ApprovalMode::ReadOnly`. Its provider is `subagent::Delegated`, a view over the parent's model through the object-safe `builder_provider::DynProvider`. That view exposes only inspection tool schemas, and every nested agent has the same concrete type, so the recursive run is boxed once instead of instantiating an unbounded generic tower. Read-only approval independently denies anything a model requests outside that view. A semaphore bounds concurrent subagents. Children forward `SubagentProgress` events through a `RefCell` borrowed only for synchronous callbacks. The parent journal receives only the bounded report. It runs with `BudgetEnd::Report`: when its context reaches the compaction point (less room for the report and one larger retry), the run returns instead of compacting. When the child has not answered on its own, because its context filled or its run failed, its pending calls are closed and one tool-free request asks for a report. That request is retried once with a larger output allowance. If it still fails, the parent receives the child's evidence instead of an error: the paths it read, and each search or listing with what it found. Child sessions are excluded from session and chat listings, but `resolve` finds them for export.
 
 A worktree subagent applies its changes to the parent in two phases. Validation
 covers every changed file before anything is written: drift, path confinement,
@@ -496,7 +459,7 @@ that fails transiently fails a swap only on a server that has answered
 `/gate/status` before; elsewhere it means there is no gate.
 
 
-Compaction emits `CompactionProgress` with an estimated fraction of the older transcript: completed fragments plus the current fragment's progress. Within a fragment, reported prompt processing counts for 60%, and output is measured against the handoff byte ceiling. The estimate never reaches 100% before the checkpoint is validated. The OpenAI-compatible transport turns llama.cpp `prompt_progress` stream chunks into `Event::PromptProgress`; other servers never send them. Each streamed tool-call delta also emits `Event::ToolProgress` (latest call name, call count, cumulative argument bytes), so the terminal can restore a live status after streamed prose cleared it; the enforced conclusion suppresses it with the other streamed output.
+Compaction emits `CompactionProgress` with an estimated fraction of the older transcript: completed fragments plus the current fragment's progress. Within a fragment, reported prompt processing counts for 60%, and output is measured against the handoff byte ceiling. The estimate never reaches 100% before the checkpoint is validated. The OpenAI-compatible transport turns llama.cpp `prompt_progress` stream chunks into `Event::PromptProgress`; other servers never send them. Each streamed tool-call delta also emits `Event::ToolProgress` (latest call name, call count, cumulative argument bytes), so the terminal can restore a live status after streamed prose cleared it.
 
 ## Evidence-driven research runtime
 
@@ -528,11 +491,7 @@ Unplanned ordinary conversations retain their previous completion behavior. Runt
 
 Phase-specific procedures are derived from the newest 256 completed research
 records. Retrieval revalidates proof at use time and withholds stale procedure
-text. Original records remain accessible through explicit paginated history reads.
-Candidate attempts are counted from durable claims after the active user message;
-compaction and restart do not reset their bound. Candidate application rechecks
-source preconditions and never replays uncertain side effects. See
-[RESEARCH_RUNTIME.md](docs/RESEARCH_RUNTIME.md) for operations, limits and evaluation.
+text. Original records remain accessible through explicit paginated history reads. Candidate application rechecks source preconditions and never replays uncertain side effects. See [RESEARCH_RUNTIME.md](docs/RESEARCH_RUNTIME.md) for operations, limits and evaluation.
 
 ### Profile-local pipeline policy
 
@@ -550,22 +509,17 @@ the existing library API; the agent uses explicit policy-aware entry points.
 Disabling the completion gate changes final-answer enforcement, never source
 freshness or side-effect permission rules. Disabling review removes the model-review
 requirement, while a verified finish still requires current measured checks.
-Budgets flow to source snapshots, subprocess/LSP lifetimes, submodel generation,
-durable candidate counters and explicit history/retrieval pages. A smaller retrieval
-window cannot hide the acceptance plan; unavailable proof fails closed.
+Budgets flow to subprocess/LSP lifetimes, submodel generation, code indexing and explicit history/retrieval pages. A smaller retrieval window cannot hide the acceptance plan; unavailable proof fails closed.
 
 ### Repeated tool failures
 
 Consecutive error results reaching `pipeline.failure_check_calls` (default 3)
 trigger request-only tool-failure recovery guidance (emitting `ExplorationRecovery`
 once) for as long as the failure streak lasts, using original unrewound history and
-surviving restart. Failure recovery never summarizes, checkpoints, or archives
-context; it has no separate retired 3-round cap and remains bounded by the normal
-no-progress execution ceiling (`progress_check_calls + progress_recovery_rounds`). An
-already active investigation recovery keeps its existing bound instead of starting a
-second recovery. Successful tool results or new user instructions reset the failure
-streak. Exhaustion moves to the tool-free conclusion and never invents successful
-completion or replays an uncertain claim. Research requests and artifact selectors
+surviving restart. Any call that succeeds or changes a file, or a new user instruction,
+ends the streak. The guidance is a message only: it pauses no tool, never ends the run,
+never summarizes, checkpoints, or archives context, never invents successful completion
+and never replays an uncertain claim. Research requests and artifact selectors
 advertise disjoint schemas with operation-specific required fields and no extra
 properties; runtime decoding and permissions remain independently enforced.
 Committed research results include their session-qualified record_id for follow-up

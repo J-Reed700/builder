@@ -1,4 +1,4 @@
-use crate::workspace::LineEdit;
+use crate::workspace::FileEdit;
 use anyhow::Result;
 use builder_core::domain::protocol::ToolCall;
 use serde::{Deserialize, Serialize};
@@ -60,16 +60,18 @@ pub enum Action {
         #[serde(alias = "new_text", alias = "new_string")]
         new: String,
     },
+    /// Its edits and `apply_patch`'s are the same [`FileEdit`]: by text or
+    /// by line, whichever the model sends (see [`place_edits`]).
     MultiEdit {
         path: String,
-        edits: Vec<Replacement>,
+        edits: Vec<FileEdit>,
     },
     ApplyPatch {
         path: String,
         #[serde(default)]
         patch: Option<String>,
         #[serde(default)]
-        edits: Option<Vec<LineEdit>>,
+        edits: Option<Vec<FileEdit>>,
     },
     MemorySearch {
         query: String,
@@ -145,6 +147,30 @@ pub enum Action {
     },
 }
 
+/// Each edit as the approval prompt shows it: where it applies, then the
+/// old text (when given) and the new.
+fn describe_edits(edits: &[FileEdit]) -> String {
+    let mut text = String::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let lines = match edit.line_range() {
+            Some((start, end)) if start != end => format!(" lines {start}–{end}"),
+            Some((line, _)) => format!(" line {line}"),
+            None => String::new(),
+        };
+        let all = if edit.replace_all {
+            " (every match)"
+        } else {
+            ""
+        };
+        text.push_str(&format!("\n[{}]{lines}{all}", index + 1));
+        if let Some(old) = &edit.old {
+            text.push_str(&format!("\n--- old\n{old}"));
+        }
+        text.push_str(&format!("\n+++ new\n{}", edit.new));
+    }
+    text
+}
+
 /// Outcome signaled by the model when calling `phase_handoff` during an
 /// automated `/plan execute --auto` Implement <-> Review workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -167,21 +193,7 @@ impl PhaseHandoffOutcome {
     }
 }
 
-/// One exact-text replacement within a `multi_edit`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Replacement {
-    /// Also read as `old_text` or `old_string`, as in `edit_file`.
-    #[serde(alias = "old_text", alias = "old_string")]
-    pub old: String,
-    /// Also read as `new_text` or `new_string`, as in `edit_file`.
-    #[serde(alias = "new_text", alias = "new_string")]
-    pub new: String,
-    #[serde(default)]
-    pub replace_all: bool,
-}
-
-pub const MAX_EDITS: usize = 50;
+pub const MAX_EDITS: usize = crate::MAX_PATCH_EDITS;
 pub const SUBAGENT_TOOL: &str = "subagent";
 /// The tool a `/review` ends with, offered only during one.
 pub const REVIEW_TOOL: &str = "review_report";
@@ -227,6 +239,105 @@ fn place_research_operation(arguments: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// The argument names a [`FileEdit`] reads.
+const EDIT_FIELDS: [&str; 10] = [
+    "start_line",
+    "end_line",
+    "old",
+    "old_text",
+    "old_string",
+    "expected_old",
+    "new",
+    "new_text",
+    "new_string",
+    "replace_all",
+];
+
+/// `multi_edit` and `apply_patch` take a list of edits of one file. The
+/// shapes models send instead are read as that list:
+///
+/// * one edit's fields beside `path` (as `edit_file` takes them), or a lone
+///   edit object as `edits`, is a list of one;
+/// * a `path` inside each edit is the call's path: it fills a missing one,
+///   and is dropped when it names the same file. Edits naming different
+///   files are refused, since one call writes one file.
+/// * an empty `patch` or `edits` beside the other is left out.
+fn place_edits(tool: &str, arguments: &mut Value) -> Result<()> {
+    let Some(object) = arguments.as_object_mut() else {
+        return Ok(());
+    };
+    let empty = |value: Option<&Value>| match value {
+        Some(Value::String(text)) => text.trim().is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(Value::Null) => true,
+        _ => false,
+    };
+    for (key, other) in [("patch", "edits"), ("edits", "patch")] {
+        if object.contains_key(other) && empty(object.get(key)) && !empty(object.get(other)) {
+            object.remove(key);
+        }
+    }
+    if let Some(Value::Object(_)) = object.get("edits") {
+        let edit = object.remove("edits").unwrap_or_default();
+        object.insert("edits".into(), Value::Array(vec![edit]));
+    }
+    if !object.contains_key("edits") && !object.contains_key("patch") {
+        let edit: serde_json::Map<String, Value> = EDIT_FIELDS
+            .iter()
+            .filter_map(|key| object.remove(*key).map(|value| ((*key).to_owned(), value)))
+            .collect();
+        if !edit.is_empty() {
+            object.insert("edits".into(), Value::Array(vec![Value::Object(edit)]));
+        }
+    }
+    let Some(Value::Array(edits)) = object.get_mut("edits") else {
+        return Ok(());
+    };
+    let mut named: Vec<(usize, String)> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        if let Some(raw_path) = edit.get("path") {
+            let Some(path) = raw_path.as_str() else {
+                anyhow::bail!("{tool} edit {} has a non-string `path`", index + 1);
+            };
+            named.push((index, path.to_owned()));
+        }
+    }
+    if named.is_empty() {
+        return Ok(());
+    }
+    for edit in edits.iter_mut() {
+        if let Some(edit) = edit.as_object_mut() {
+            edit.remove("path");
+        }
+    }
+    let path = match object.get("path") {
+        Some(Value::String(path)) => path.clone(),
+        Some(Value::Null) | None => {
+            let path = named[0].1.clone();
+            object.insert("path".into(), Value::String(path.clone()));
+            path
+        }
+        Some(_) => anyhow::bail!("{tool} `path` must be a string"),
+    };
+    let same = |a: &str, b: &str| {
+        let parts = |p: &str| {
+            std::path::Path::new(p)
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .map(|c| c.as_os_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        parts(a) == parts(b)
+    };
+    if let Some((index, other)) = named.iter().find(|(_, other)| !same(other, &path)) {
+        anyhow::bail!(
+            "{tool} writes one file per call: edit {} names {other}, but the call is for {path}. Make one call per file.",
+            index + 1
+        );
+    }
+    Ok(())
+}
+
 impl Action {
     pub fn from_call(call: &ToolCall) -> Result<Self> {
         if crate::extensions::mcp::is_mcp_tool_name(&call.function.name) {
@@ -242,8 +353,10 @@ impl Action {
         }
         anyhow::ensure!(call.function.name != "mcp_tool", "Unknown tool: mcp_tool");
         let mut arguments = serde_json::from_str::<Value>(&call.function.arguments)?;
-        if call.function.name == "research" {
-            place_research_operation(&mut arguments)?;
+        match call.function.name.as_str() {
+            "research" => place_research_operation(&mut arguments)?,
+            tool @ ("multi_edit" | "apply_patch") => place_edits(tool, &mut arguments)?,
+            _ => {}
         }
         Ok(serde_json::from_value(json!({
             "name": call.function.name,
@@ -423,37 +536,21 @@ impl Action {
                 format!("edit · {path}\n--- old\n{old}\n+++ new\n{new}")
             }
             Self::MultiEdit { path, edits } => {
-                let mut text = format!("edit · {path} ({} edits)", edits.len());
-                for (index, edit) in edits.iter().enumerate() {
-                    let all = if edit.replace_all {
-                        " (every match)"
-                    } else {
-                        ""
-                    };
-                    text.push_str(&format!(
-                        "\n[{}]{all}\n--- old\n{}\n+++ new\n{}",
-                        index + 1,
-                        edit.old,
-                        edit.new
-                    ));
-                }
-                text
+                format!(
+                    "edit · {path} ({} edits){}",
+                    edits.len(),
+                    describe_edits(edits)
+                )
             }
             Self::ApplyPatch { path, patch, edits } => {
                 if let Some(diff) = patch {
                     format!("patch · {path}\n{diff}")
                 } else if let Some(edits) = edits {
-                    let mut text = format!("patch · {path} ({} line edits)", edits.len());
-                    for (index, edit) in edits.iter().enumerate() {
-                        text.push_str(&format!(
-                            "\n[{}] lines {}–{}\n+++ new\n{}",
-                            index + 1,
-                            edit.start_line,
-                            edit.end_line,
-                            edit.new_text
-                        ));
-                    }
-                    text
+                    format!(
+                        "patch · {path} ({} edits){}",
+                        edits.len(),
+                        describe_edits(edits)
+                    )
                 } else {
                     format!("patch · {path}")
                 }

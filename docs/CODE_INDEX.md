@@ -24,9 +24,10 @@ repository's publication or vector build never contends with another's. Conversa
 separate authoritative `builder.sqlite3` database, so a bulk index publication
 cannot block a user message, tool claim, or tool result. Sidecar initialization
 or integrity failure disables code enrichment for that Store with an explicit
-notice while journal operations continue. A failed or over-limit scan records
-the failure and leaves the last complete generation queryable. Removed files
-disappear when the next generation is published.
+notice while journal operations continue. A failed scan records the failure and
+leaves the last generation queryable: `code_search` answers from it and names the
+failure as `refresh_error`. Removed files disappear when the next generation is
+published.
 
 One checkout-scoped advisory lock covers capture, publication, history refresh,
 and vector maintenance, and every index write API requires holding it, so each
@@ -126,8 +127,11 @@ Open `/settings` in a chat to configure every code-index feature and budget:
 | `code_history_timeout_secs` | 5 | Bounded local Git capture deadline |
 
 The same menu exposes maximum file count, per-file bytes, total source bytes, and
-chunk count. Exceeding a complete-generation bound fails the refresh instead of
-publishing a partial tree.
+chunk count. They bound what one build reads and stores, in path order: a file past
+one of them is left out and counted as skipped, and so is a file that cannot be
+read (removed mid-build, no permission). The index of what fits is still
+published, and its status in every `code_search` result says how many files it
+skipped, so a missing symbol there is a reason to use `search`, not proof.
 
 `/status` reports generation, file and chunk counts, skipped files, vector
 coverage for the configured embedding fingerprint, refresh status and time, and

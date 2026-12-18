@@ -1,8 +1,7 @@
 //! Current workflow projections, reference packets, and procedure recall.
 use super::{
     evidence::{
-        current_procedures, identifier, latest_run, lookup, objections, procedure_fresh,
-        verification_fresh,
+        current_procedures, identifier, latest_run, lookup, procedure_fresh, verification_fresh,
     },
     scope,
 };
@@ -71,7 +70,7 @@ pub fn status_with_settings(
         .iter()
         .any(|r| matches!(r.request, Request::Verify { .. } | Request::Finish { .. }))
     {
-        Snapshot::capture_with_settings(workspace, settings).ok()
+        Snapshot::capture(workspace).ok()
     } else {
         None
     };
@@ -84,7 +83,7 @@ pub fn status_with_settings(
         })
         .unwrap_or_default();
     let mut seen = HashSet::new();
-    let checks = current.iter().filter(|r| matches!(r.request, Request::Verify{..}) && seen.insert(r.result["criterion"].to_string())).take(8).map(|r|json!({"id":identifier(r),"criterion":r.result["criterion"],"fresh_passing":verification_fresh(r,workspace,hash,&records),"last_run_passed":latest_run(r,&records).passed()})).collect::<Vec<_>>();
+    let checks = current.iter().filter(|r| matches!(r.request, Request::Verify{..}) && seen.insert(r.result["criterion"].to_string())).map(|r|json!({"id":identifier(r),"criterion":r.result["criterion"],"fresh_passing":verification_fresh(r,workspace,hash,&records),"last_run_passed":latest_run(r,&records).passed()})).collect::<Vec<_>>();
     let missing = criteria
         .iter()
         .filter(|criterion| {
@@ -100,9 +99,6 @@ pub fn status_with_settings(
         r.result["verdict"]=="adequate" && hash.is_some_and(|h|r.result["snapshot"]["hash"]==h) &&
         matches!(&r.request, Request::Review{verification_ids} if checks.iter().filter(|c|criteria.iter().any(|criterion|c["criterion"]==criterion.as_str())).all(|c|verification_ids.iter().any(|id|lookup(&records,&r.session,id).is_ok_and(|proof|c["id"]==identifier(proof)))))
     });
-    let reviews_left = settings
-        .review_rounds
-        .saturating_sub(objections(current.iter().copied()).len());
     let ready = settings.verification
         && !criteria.is_empty()
         && missing.is_empty()
@@ -119,7 +115,7 @@ pub fn status_with_settings(
         _ => false,
     });
     Ok(
-        json!({"workflow_active":plan.is_some(),"plan_answers_earlier_message":earlier,"completion_gate_enabled":plan.is_some()&&settings.enabled&&settings.planning&&settings.completion_gate,"review_required":settings.review,"criteria":criteria,"missing_criteria":missing,"checks":checks,"independent_review_fresh":review_fresh,"review_rounds_left":reviews_left,"ready_to_finish_verified":ready,"finish_valid":finish_valid,"outcome":finished.map(|r|r.result["outcome"].clone()),"meaning":"A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. A check made stale by an edit is brought current with recheck. Unavailable evidence, or a review limit reached, requires an explicit unverified/blocked finish."}),
+        json!({"workflow_active":plan.is_some(),"plan_answers_earlier_message":earlier,"completion_gate_enabled":plan.is_some()&&settings.enabled&&settings.planning&&settings.completion_gate,"review_required":settings.review,"criteria":criteria,"missing_criteria":missing,"checks":checks,"independent_review_fresh":review_fresh,"ready_to_finish_verified":ready,"finish_valid":finish_valid,"outcome":finished.map(|r|r.result["outcome"].clone()),"meaning":"A fresh passing check covers only its stated criterion and source scope. Review is a model assessment, not proof. A check made stale by an edit is brought current with recheck. A needs_work review is answered by fixing the gap, rechecking and reviewing again. Unavailable evidence requires an explicit unverified/blocked finish."}),
     )
 }
 
@@ -240,7 +236,7 @@ pub(super) fn recall(
     let snapshot = if current_procedures(records).is_empty() {
         None
     } else {
-        Snapshot::capture_with_settings(workspace, settings).ok()
+        Snapshot::capture(workspace).ok()
     };
     let words = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')

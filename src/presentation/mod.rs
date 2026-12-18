@@ -123,40 +123,6 @@ pub fn tool_progress_line(name: &str, calls: usize, bytes: usize) -> String {
     format!("Preparing {action}{batch} · {written} chars written")
 }
 
-/// The user-facing record of a progress nudge. Shared with remote clients.
-pub fn edit_focus_line(calls: usize, step: (usize, usize), reads: bool) -> String {
-    let (number, total) = step;
-    let paused = if reads {
-        "search paused until it edits"
-    } else {
-        "only edits, shell, checks and plan updates allowed"
-    };
-    format!("{calls} actions on todo step {number} of {total} without a file change · {paused}")
-}
-
-pub fn nudge_line(
-    calls: usize,
-    step: Option<(usize, usize)>,
-    repeated_reads: usize,
-    planning: bool,
-) -> String {
-    let mut line = format!("{calls} actions without new evidence or a file change");
-    if repeated_reads > 0 {
-        line.push_str(&format!(
-            " · {repeated_reads} repeated read{}",
-            if repeated_reads == 1 { "" } else { "s" }
-        ));
-    }
-    match step {
-        Some((number, total)) => {
-            line.push_str(&format!(" · nudged back to todo step {number} of {total}"))
-        }
-        None if planning => line.push_str(" · no plan yet, nudged to write a todo list"),
-        None => line.push_str(" · nudged to act on what it found"),
-    }
-    line
-}
-
 /// Format a context window compactly for badges and status lines (e.g. `254k ctx`).
 pub fn format_context_compact(tokens: usize) -> String {
     if tokens >= 1024 && tokens.is_multiple_of(1024) {
@@ -368,34 +334,6 @@ mod tests {
         assert_eq!(subagent_round(3, false), "round 3");
         assert_eq!(subagent_round(0, true), "writing its report");
         assert_eq!(subagent_round(9, true), "writing its report");
-    }
-
-    #[test]
-    fn focus_line_names_the_step_and_what_is_paused() {
-        assert_eq!(
-            edit_focus_line(16, (9, 12), true),
-            "16 actions on todo step 9 of 12 without a file change · search paused until it edits"
-        );
-        assert_eq!(
-            edit_focus_line(32, (1, 1), false),
-            "32 actions on todo step 1 of 1 without a file change · only edits, shell, checks and plan updates allowed"
-        );
-    }
-
-    #[test]
-    fn nudge_line_reports_repeats_and_where_the_model_was_sent() {
-        assert_eq!(
-            nudge_line(12, Some((2, 5)), 0, true),
-            "12 actions without new evidence or a file change · nudged back to todo step 2 of 5"
-        );
-        assert_eq!(
-            nudge_line(12, None, 1, true),
-            "12 actions without new evidence or a file change · 1 repeated read · no plan yet, nudged to write a todo list"
-        );
-        assert_eq!(
-            nudge_line(24, None, 3, false),
-            "24 actions without new evidence or a file change · 3 repeated reads · nudged to act on what it found"
-        );
     }
 
     #[test]

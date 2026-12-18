@@ -288,6 +288,13 @@ impl Stack {
                 }
             }
             for (key, value) in &config.pipeline {
+                if let Some(reason) = crate::PipelineSettings::retired_reason(key) {
+                    skipped.push(format!(
+                        "Ignoring retired pipeline.{key} in {}: {reason}",
+                        path.display()
+                    ));
+                    continue;
+                }
                 let value = match value {
                     toml::Value::Boolean(value) => value.to_string(),
                     toml::Value::Integer(value) => value.to_string(),

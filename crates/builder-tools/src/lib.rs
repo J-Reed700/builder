@@ -11,7 +11,7 @@ pub mod security;
 
 pub use extensions::hooks::{HookConfig, HookContext, HookRunner, PostToolOutput, PreToolDecision};
 pub use registry::action::{
-    Action, MAX_EDITS, PHASE_HANDOFF_TOOL, PhaseHandoffOutcome, REVIEW_TOOL, Replacement, Risk,
+    Action, MAX_EDITS, PHASE_HANDOFF_TOOL, PhaseHandoffOutcome, REVIEW_TOOL, Risk,
     SUBAGENT_DESCRIPTION_BYTES, SUBAGENT_EVIDENCE, SUBAGENT_PROMPT_BYTES, SUBAGENT_TOOL,
 };
 pub use registry::display::{call_summary, result_note};
@@ -25,8 +25,8 @@ pub use security::sandbox::SandboxPolicy;
 pub use text::nearest;
 pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
-    BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileMutationRecord,
-    LineEdit, MAX_FILE, MAX_PATCH_EDITS, Recorded, SPILL_THRESHOLD_BYTES, ShellFailure,
+    BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileEdit,
+    FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, Recorded, SPILL_THRESHOLD_BYTES, ShellFailure,
     ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, is_sensitive_path,
     validate_backup_path,
 };

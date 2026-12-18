@@ -687,7 +687,7 @@ fn result_note_reports_failure_and_nonzero_exit() {
 
 #[tokio::test]
 async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
-    use builder_tools::Replacement;
+    use builder_tools::FileEdit;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rate.ts");
     std::fs::write(&path, "const rate = 1;\nconst cap = rate;\nlog(rate);\n").unwrap();
@@ -696,10 +696,9 @@ async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
         path: "rate.ts".into(),
         edits: edits
             .into_iter()
-            .map(|(old, new, replace_all)| Replacement {
-                old: old.into(),
-                new: new.into(),
+            .map(|(old, new, replace_all)| FileEdit {
                 replace_all,
+                ..FileEdit::text(old, new)
             })
             .collect(),
     };
@@ -926,4 +925,46 @@ async fn reading_an_image_says_what_it_is_and_how_to_send_it() {
         !error.contains("/image"),
         "web users have no /image: {error}"
     );
+}
+
+#[tokio::test]
+async fn apply_patch_and_multi_edit_carry_out_text_and_line_edits_alike() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    for tool in ["apply_patch", "multi_edit"] {
+        std::fs::write(&path, "fn a() {\n    1\n}\nfn b() {\n    2\n}\n").unwrap();
+        workspace
+            .execute(&Action::ReadFile {
+                path: "lib.rs".into(),
+                start_line: None,
+                end_line: None,
+            })
+            .await
+            .unwrap();
+        let call = builder_core::domain::protocol::ToolCall {
+            id: "call-1".into(),
+            kind: "function".into(),
+            function: builder_core::domain::protocol::Function {
+                name: tool.into(),
+                arguments: serde_json::json!({
+                    "path": "lib.rs",
+                    "edits": [
+                        {"old": "    2", "new": "    20"},
+                        {"start_line": 2, "old": "1", "new": "10"}
+                    ]
+                })
+                .to_string(),
+            },
+        };
+        workspace
+            .execute(&Action::from_call(&call).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fn a() {\n    10\n}\nfn b() {\n    20\n}\n",
+            "{tool}"
+        );
+    }
 }

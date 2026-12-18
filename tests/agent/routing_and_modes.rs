@@ -1620,7 +1620,6 @@ async fn a_stall_escalation_gives_the_reviewer_a_fresh_prompt_with_tools() {
     local.routing.planner = None;
     local.routing.implementer = None;
     local.pipeline.progress_check_calls = 2;
-    local.pipeline.progress_recovery_rounds = 2;
     let reads = (1..=4).map(|n| tool_call_msg(&format!("r{n}"), "read_file", read_a()));
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
     let mut fixture = routed_fixture(local, reads.chain([answer_msg("reviewed")]).collect());
@@ -1749,11 +1748,10 @@ async fn an_interrupted_reviewer_that_is_retried_still_does_not_inherit_the_stal
 }
 
 #[tokio::test]
-async fn a_forced_conclusion_withholds_tool_use_with_tool_choice_none() {
+async fn a_stall_never_withholds_tool_use() {
     let mut local = routed_local_profile();
     local.routing = RoleRouting::default();
     local.pipeline.progress_check_calls = 1;
-    local.pipeline.progress_recovery_rounds = 3;
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
     let mut batch = tool_call_msg("b0", "read_file", read_a());
     for n in 1..5 {
@@ -1766,20 +1764,19 @@ async fn a_forced_conclusion_withholds_tool_use_with_tool_choice_none() {
     let state = fixture.state.lock().unwrap();
     assert_eq!(
         state.tool_choices_seen,
-        [ToolChoice::Auto, ToolChoice::None]
+        [ToolChoice::Auto, ToolChoice::Auto]
     );
 }
 
 #[tokio::test]
-async fn a_hard_stop_is_one_stall_round_not_a_pile_of_them() {
-    // Five identical reads in one response reach the hard stop in a single
-    // round. That must count as one stall recovery for routing, not as the
-    // whole recovery budget, so it does not by itself escalate to the cloud.
+async fn one_stalled_batch_is_one_stall_round_not_a_pile_of_them() {
+    // Five identical reads in one response pass the stall count in a single
+    // round. That must count as one stall round for routing, not five, so it
+    // does not by itself escalate to the cloud.
     let mut local = routed_local_profile();
     local.routing.planner = None;
     local.routing.implementer = None;
     local.pipeline.progress_check_calls = 1;
-    local.pipeline.progress_recovery_rounds = 3;
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
     let mut batch = tool_call_msg("b0", "read_file", read_a());
     for n in 1..5 {
@@ -1801,7 +1798,6 @@ fn stalling_profile() -> Profile {
     local.routing.planner = None;
     local.routing.implementer = None;
     local.pipeline.progress_check_calls = 2;
-    local.pipeline.progress_recovery_rounds = 2;
     local
 }
 

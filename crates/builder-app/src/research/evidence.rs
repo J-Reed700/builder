@@ -151,18 +151,6 @@ pub(super) fn verification_fresh(
         .any(|later| later.command() == run.command() && !later.passed());
     !voided && run.passes_on(workspace, hash)
 }
-/// The reviews among `work` whose reviewer returned needs_work: the review
-/// rounds the work has spent. A review past the limit runs no reviewer and
-/// only restates the standing objection, so it spends no round.
-pub(super) fn objections<'a>(work: impl IntoIterator<Item = &'a Record>) -> Vec<&'a Record> {
-    work.into_iter()
-        .filter(|r| {
-            matches!(r.request, Request::Review { .. })
-                && r.result["verdict"] == "needs_work"
-                && r.result["limit_reached"] != true
-        })
-        .collect()
-}
 pub(super) fn current_procedures(records: &[Record]) -> Vec<&Record> {
     let mut seen = HashSet::new();
     records
