@@ -985,11 +985,23 @@ fn v16_upgrade_adds_turn_file_checkpoints_and_keeps_earliest_pre_turn_state() {
     );
     assert_eq!(cps[0].before_sha256.as_deref(), Some("hash0"));
     assert_eq!(cps[0].after_sha256.as_deref(), Some("hash2"));
-    let refs = migrated
-        .referenced_backup_paths_for_workspace(home.path())
+    let kept = migrated.backups_to_keep(&session).unwrap();
+    assert!(kept.contains(".builder/backups/first"));
+    assert!(!kept.contains(".builder/backups/second"));
+    // A later turn that changes files is the one whose backups are kept.
+    migrated
+        .record_turn_file_checkpoint(&TurnFileCheckpointInput {
+            session_id: &session,
+            turn_id: 5,
+            path: "src/main.rs",
+            existed: true,
+            backup_path: Some(".builder/backups/third"),
+            before_sha256: Some("hash3"),
+            after_sha256: Some("hash4"),
+        })
         .unwrap();
-    assert!(refs.contains(".builder/backups/first"));
-    assert!(!refs.contains(".builder/backups/second"));
+    let kept = migrated.backups_to_keep(&session).unwrap();
+    assert_eq!(kept, [".builder/backups/third".to_owned()].into());
 }
 
 fn sample(conversation: usize, overhead: usize, accepted: usize) -> UsageSample {
