@@ -3,6 +3,7 @@
 //! body, and how a response (streamed or not) becomes a validated [`Reply`].
 //! Transport, retries, and capability probes stay in [`crate::Endpoint`].
 mod anthropic;
+pub use anthropic::refuse_subscription_token;
 pub(crate) mod effort;
 mod gemini;
 mod openai;
@@ -120,7 +121,7 @@ pub(crate) struct Request {
 pub(crate) enum Protocol {
     OpenAi,
     OpenAiResponses,
-    Anthropic { oauth: bool },
+    Anthropic,
     Gemini,
 }
 
@@ -137,9 +138,10 @@ impl Protocol {
                 openai::authorize(profile, headers)?;
                 Self::OpenAiResponses
             }
-            Api::Anthropic => Self::Anthropic {
-                oauth: anthropic::authorize(profile, headers)?,
-            },
+            Api::Anthropic => {
+                anthropic::authorize(profile, headers)?;
+                Self::Anthropic
+            }
             Api::Gemini => {
                 gemini::authorize(profile, headers)?;
                 Self::Gemini
@@ -204,9 +206,7 @@ impl Protocol {
         match self {
             Self::OpenAi => openai::encode(runtime, messages, tools, options),
             Self::OpenAiResponses => openai_responses::encode(runtime, messages, tools, options),
-            Self::Anthropic { oauth } => {
-                anthropic::encode(runtime, messages, tools, options, oauth)
-            }
+            Self::Anthropic => anthropic::encode(runtime, messages, tools, options),
             Self::Gemini => gemini::encode(runtime, messages, tools, options),
         }
     }
@@ -515,7 +515,7 @@ mod tests {
         let with = Message::text(Role::User, "what is this?").with_images(vec![picture()]);
         let data = "AQID";
         assert_eq!(
-            encoded(Protocol::Anthropic { oauth: false }, with.clone())["messages"][0],
+            encoded(Protocol::Anthropic, with.clone())["messages"][0],
             json!({"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
                 {"type": "text", "text": "what is this?", "cache_control": {"type": "ephemeral"}}]})
@@ -547,10 +547,7 @@ mod tests {
             encoded(Protocol::OpenAi, plain.clone())["messages"][0],
             json!({"role": "user", "content": "hi"})
         );
-        assert!(
-            encoded(Protocol::Anthropic { oauth: false }, plain)["messages"][0]["content"][1]
-                .is_null()
-        );
+        assert!(encoded(Protocol::Anthropic, plain)["messages"][0]["content"][1].is_null());
     }
 
     #[test]
@@ -576,7 +573,7 @@ mod tests {
         protocol.decode(response, true, &stamp(), &mut |_| {}).await
     }
 
-    const ANTHROPIC: Protocol = Protocol::Anthropic { oauth: false };
+    const ANTHROPIC: Protocol = Protocol::Anthropic;
 
     fn responses_stream(tail: &str) -> Vec<u8> {
         format!(
@@ -608,7 +605,7 @@ mod tests {
     }
 
     /// What `config connect` makes of each preset reads the vendor's own
-    /// variables, so a subscription token or a Google key works as it does
+    /// variables, so a Google key works as it does
     /// for a profile written by hand.
     #[test]
     fn a_connected_preset_reads_every_ambient_variable_of_its_vendor() {
@@ -616,7 +613,6 @@ mod tests {
         let only =
             |var: &'static str| move |name: &str| (name == var).then(|| "the-key".to_owned());
         for (preset, var) in [
-            ("anthropic", "ANTHROPIC_OAUTH_TOKEN"),
             ("anthropic", "ANTHROPIC_API_KEY"),
             ("gemini", "GOOGLE_API_KEY"),
             ("gemini", "GEMINI_API_KEY"),

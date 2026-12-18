@@ -1,6 +1,5 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
-//! Authenticates like pi and Claude Code: API keys as `x-api-key`, Claude
-//! Pro/Max OAuth tokens as a bearer token with the OAuth beta and identity.
+//! Authenticates with an API key sent as `x-api-key`.
 use super::{
     Descriptor, Options, Progress, Request, in_stream_error, read_events, resolve_credential,
     sensitive, split_system, tool_parts,
@@ -11,67 +10,49 @@ use crate::{
     protocol::effort,
     protocol::reply::{Reply, validate},
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use builder_config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, ProviderState, Role, ToolCall, Usage};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(super) const VERSION: &str = "2023-06-01";
 /// Claude Pro/Max subscription tokens carry this marker; API keys never do.
-const OAUTH_MARKER: &str = "sk-ant-oat";
-const OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
-/// Subscription tokens are only accepted from requests that identify as
-/// Claude Code (same identity pi sends).
-const OAUTH_USER_AGENT: &str = "claude-cli/2.1.280";
-const OAUTH_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const SUBSCRIPTION_MARKER: &str = "sk-ant-oat";
 
-/// Adds Anthropic auth and version headers. Returns whether the credential is
-/// a subscription OAuth token, which changes the request body.
-pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<bool> {
+/// Refuse a Claude Pro/Max subscription token: Anthropic permits those only
+/// in Claude Code and Claude.ai. Checked on every connection, and when a key
+/// is stored, so the person learns it before the first run.
+pub fn refuse_subscription_token(token: &str) -> Result<()> {
+    ensure!(
+        !token.contains(SUBSCRIPTION_MARKER),
+        "This is a Claude Pro/Max subscription token, which Anthropic permits only in Claude Code and Claude.ai. Use an API key from console.anthropic.com instead"
+    );
+    Ok(())
+}
+
+/// Adds Anthropic auth and version headers.
+pub(super) fn authorize(profile: &Profile, headers: &mut HeaderMap) -> Result<()> {
     headers
         .entry(HeaderName::from_static("anthropic-version"))
         .or_insert(HeaderValue::from_static(VERSION));
     // Explicit proxy auth wins, as for OpenAI-compatible profiles.
     if headers.contains_key(AUTHORIZATION) || headers.contains_key("x-api-key") {
-        return Ok(false);
+        return Ok(());
     }
     let Some(token) = resolve_credential(profile)? else {
         bail!(
-            "No Claude credential. Set `api_key` or `api_key_env` on the profile, or, for api.anthropic.com, ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN"
+            "No Claude credential. Set `api_key` or `api_key_env` on the profile, or, for api.anthropic.com, ANTHROPIC_API_KEY"
         );
     };
     let token = token.trim();
-    if !token.contains(OAUTH_MARKER) {
-        headers.insert(
-            HeaderName::from_static("x-api-key"),
-            sensitive(token, "Claude credential")?,
-        );
-        return Ok(false);
-    }
+    refuse_subscription_token(token)?;
     headers.insert(
-        AUTHORIZATION,
-        sensitive(&format!("Bearer {token}"), "Claude credential")?,
+        HeaderName::from_static("x-api-key"),
+        sensitive(token, "Claude credential")?,
     );
-    let beta = HeaderName::from_static("anthropic-beta");
-    match headers.get(&beta).and_then(|v| v.to_str().ok()) {
-        Some(existing) if existing.contains("oauth-2025-04-20") => {}
-        Some(existing) => {
-            let merged = format!("{OAUTH_BETAS},{existing}");
-            headers.insert(beta, HeaderValue::from_str(&merged)?);
-        }
-        None => {
-            headers.insert(beta, HeaderValue::from_static(OAUTH_BETAS));
-        }
-    }
-    headers
-        .entry(USER_AGENT)
-        .or_insert(HeaderValue::from_static(OAUTH_USER_AGENT));
-    headers
-        .entry(HeaderName::from_static("x-app"))
-        .or_insert(HeaderValue::from_static("cli"));
-    Ok(true)
+    Ok(())
 }
 
 /// Anthropic tool IDs must match `^[a-zA-Z0-9_-]+$`; history written by other
@@ -235,16 +216,11 @@ pub(super) fn encode(
     messages: &[Message],
     tools: &[Value],
     options: &Options,
-    oauth: bool,
 ) -> Result<Request> {
     let (system_texts, conversation) = split_system(messages)?;
     let thinking = thinking_for(runtime, messages, options);
     let thinking_on = effort::claude_thinks(&runtime.model, thinking.as_ref());
-    let mut system: Vec<Value> = Vec::new();
-    if oauth {
-        system.push(text_block(OAUTH_IDENTITY));
-    }
-    system.extend(system_texts.into_iter().map(text_block));
+    let mut system: Vec<Value> = system_texts.into_iter().map(text_block).collect();
     let mut wire: Vec<Value> = Vec::with_capacity(messages.len());
     for message in conversation {
         let text = message.content.as_deref().filter(|t| !t.trim().is_empty());
@@ -881,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_history_tools_oauth_and_rolling_history_cache_breakpoint() {
+    fn maps_history_tools_and_rolling_history_cache_breakpoint() {
         let profile = Profile {
             model: "claude-sonnet-4-5".into(),
             ..Default::default()
@@ -904,13 +880,12 @@ mod tests {
         let tools = vec![
             json!({"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object"}}}),
         ];
-        let body = encode(&runtime, &messages, &tools, &options(), true)
+        let body = encode(&runtime, &messages, &tools, &options())
             .unwrap()
             .body;
-        assert_eq!(body["system"][0]["text"], OAUTH_IDENTITY);
-        assert_eq!(body["system"][1]["text"], "policy");
+        assert_eq!(body["system"][0]["text"], "policy");
         assert_eq!(
-            body["system"][1]["cache_control"],
+            body["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
         let wire = body["messages"].as_array().unwrap();
@@ -930,10 +905,6 @@ mod tests {
             body["tools"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
-        let plain = encode(&runtime, &messages, &[], &options(), false)
-            .unwrap()
-            .body;
-        assert_eq!(plain["system"][0]["text"], "policy");
     }
 
     #[test]
@@ -948,7 +919,7 @@ mod tests {
         with_call.tool_calls = vec![call("call_1", "{}")];
         let mut history = vec![Message::text(Role::User, "hi")];
         let thinking = |messages: &[Message]| {
-            encode(&runtime, messages, &[], &options(), false)
+            encode(&runtime, messages, &[], &options())
                 .unwrap()
                 .body
                 .get("thinking")
@@ -976,19 +947,17 @@ mod tests {
         ];
         let messages = [Message::text(Role::User, "hi")];
         let mut runtime = SessionRuntimeConfig::from(&Profile::default());
-        let auto = encode(&runtime, &messages, &tools, &options(), false)
+        let auto = encode(&runtime, &messages, &tools, &options())
             .unwrap()
             .body;
         assert!(auto.get("tool_choice").is_none());
         runtime.tool_choice = ToolChoice::None;
-        let none = encode(&runtime, &messages, &tools, &options(), false)
+        let none = encode(&runtime, &messages, &tools, &options())
             .unwrap()
             .body;
         assert_eq!(none["tool_choice"], json!({"type": "none"}));
         assert_eq!(none["tools"], auto["tools"], "the cached prefix is kept");
-        let bare = encode(&runtime, &messages, &[], &options(), false)
-            .unwrap()
-            .body;
+        let bare = encode(&runtime, &messages, &[], &options()).unwrap().body;
         assert!(bare.get("tool_choice").is_none());
     }
 
@@ -1002,13 +971,13 @@ mod tests {
     }
 
     #[test]
-    fn auth_uses_x_api_key_or_oauth_bearer() {
+    fn auth_sends_an_api_key_and_refuses_a_subscription_token() {
         let mut headers = HeaderMap::new();
         let profile = Profile {
             api_key: Some(Secret::Literal("sk-ant-api03-test".into())),
             ..Default::default()
         };
-        assert!(!authorize(&profile, &mut headers).unwrap());
+        authorize(&profile, &mut headers).unwrap();
         assert_eq!(headers["x-api-key"], "sk-ant-api03-test");
         assert_eq!(headers["anthropic-version"], VERSION);
         assert!(!headers.contains_key(AUTHORIZATION));
@@ -1018,14 +987,10 @@ mod tests {
             api_key: Some(Secret::Literal("sk-ant-oat01-test".into())),
             ..Default::default()
         };
-        assert!(authorize(&profile, &mut headers).unwrap());
-        assert_eq!(headers[AUTHORIZATION], "Bearer sk-ant-oat01-test");
-        assert!(
-            headers["anthropic-beta"]
-                .to_str()
-                .unwrap()
-                .contains("oauth-2025-04-20")
-        );
+        let error = authorize(&profile, &mut headers).unwrap_err().to_string();
+        assert!(error.contains("Claude Code and Claude.ai"), "{error}");
+        assert!(!error.contains("sk-ant-oat01-test"), "{error}");
+        assert!(!headers.contains_key(AUTHORIZATION));
         assert!(!headers.contains_key("x-api-key"));
     }
 
@@ -1112,7 +1077,6 @@ mod tests {
             &[Message::text(Role::User, "hi")],
             &[],
             &thinking_options(max),
-            false,
         )
         .unwrap()
         .body
@@ -1310,7 +1274,7 @@ mod tests {
             assistant,
             Message::tool("c1", "r".into()),
         ];
-        let body = encode(&runtime, &messages, &[], &thinking_options(16_384), false)
+        let body = encode(&runtime, &messages, &[], &thinking_options(16_384))
             .unwrap()
             .body;
         assert!(body.get("thinking").is_none());
@@ -1419,7 +1383,6 @@ mod tests {
             &tool_loop("claude-sonnet-4-5"),
             &[],
             &thinking_options(16_384),
-            false,
         )
         .unwrap()
         .body;
@@ -1448,7 +1411,6 @@ mod tests {
             &tool_loop("claude-sonnet-4-5"),
             &[],
             &thinking_options(16_384),
-            false,
         )
         .unwrap()
         .body;
@@ -1456,21 +1418,15 @@ mod tests {
         assert!(!body.to_string().contains("SIG-1"));
         assert_eq!(body["top_k"], 40);
         // History from before the model was recorded is treated the same.
-        let body = encode(
-            &runtime,
-            &tool_loop(""),
-            &[],
-            &thinking_options(16_384),
-            false,
-        )
-        .unwrap()
-        .body;
+        let body = encode(&runtime, &tool_loop(""), &[], &thinking_options(16_384))
+            .unwrap()
+            .body;
         assert!(body.get("thinking").is_none() && !body.to_string().contains("SIG-1"));
         // After a final answer the next turn thinks again, with no old blocks sent.
         let mut next = tool_loop("claude-sonnet-4-5").to_vec();
         next.push(Message::text(Role::Assistant, "Done."));
         next.push(Message::text(Role::User, "more"));
-        let body = encode(&runtime, &next, &[], &thinking_options(16_384), false)
+        let body = encode(&runtime, &next, &[], &thinking_options(16_384))
             .unwrap()
             .body;
         assert_eq!(body["thinking"]["budget_tokens"], 10_240);
@@ -1504,7 +1460,7 @@ mod tests {
             bare_call_turn("c2"),
             Message::tool("c2", "r".into()),
         ];
-        let body = encode(&sonnet(), &messages, &[], &thinking_options(16_384), false)
+        let body = encode(&sonnet(), &messages, &[], &thinking_options(16_384))
             .unwrap()
             .body;
         assert_eq!(body["thinking"]["budget_tokens"], 10_240);
@@ -1525,7 +1481,7 @@ mod tests {
             thinking_turn("claude-sonnet-4-5"),
             Message::tool("c1", "r".into()),
         ];
-        let body = encode(&sonnet(), &messages, &[], &thinking_options(16_384), false)
+        let body = encode(&sonnet(), &messages, &[], &thinking_options(16_384))
             .unwrap()
             .body;
         assert!(body.get("thinking").is_none());
@@ -1541,10 +1497,10 @@ mod tests {
             thinking_turn("claude-sonnet-4-5"),
             Message::tool("c1", "r".into()),
         ];
-        let same = encode(&runtime, &messages, &[], &thinking_options(16_384), false).unwrap();
+        let same = encode(&runtime, &messages, &[], &thinking_options(16_384)).unwrap();
         assert!(same.body.to_string().contains("SIG-1"));
         runtime.endpoint = "https://gateway.example/v1".into();
-        let other = encode(&runtime, &messages, &[], &thinking_options(16_384), false)
+        let other = encode(&runtime, &messages, &[], &thinking_options(16_384))
             .unwrap()
             .body;
         assert!(other.get("thinking").is_none() && !other.to_string().contains("SIG-1"));

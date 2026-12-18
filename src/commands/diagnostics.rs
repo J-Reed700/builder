@@ -366,7 +366,7 @@ mod tests {
         let preset = find_preset("anthropic").unwrap().to_profile();
         assert_eq!(
             credential_source(&preset),
-            "the first set of ANTHROPIC_OAUTH_TOKEN, ANTHROPIC_API_KEY"
+            "the first set of ANTHROPIC_API_KEY"
         );
         let gateway = Profile {
             base_url: "https://gateway.corp.example/v1".into(),
