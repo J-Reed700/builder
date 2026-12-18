@@ -195,6 +195,9 @@ struct Snapshot {
 
 const MAX_RUNS: u32 = 4;
 const MAX_RETAINED_CHATS: usize = 64;
+/// Accepted request IDs remembered so that a resent request is not run twice.
+/// A client resends within seconds, so the oldest are forgotten first.
+const REMEMBERED_REQUESTS: usize = 4096;
 
 struct Run {
     snapshot: Mutex<Snapshot>,
@@ -211,6 +214,22 @@ struct Registry {
     runs: HashMap<String, Arc<Run>>,
     order: VecDeque<String>,
     requests: HashSet<String>,
+    /// The same IDs as `requests`, oldest first.
+    request_order: VecDeque<String>,
+}
+
+impl Registry {
+    fn remember_request(&mut self, id: String) {
+        if !self.requests.insert(id.clone()) {
+            return;
+        }
+        self.request_order.push_back(id);
+        if self.request_order.len() > REMEMBERED_REQUESTS
+            && let Some(oldest) = self.request_order.pop_front()
+        {
+            self.requests.remove(&oldest);
+        }
+    }
 }
 
 struct Shared {
@@ -388,12 +407,17 @@ impl RemoteControl {
     }
     pub async fn shutdown(&self) {
         self.cancel();
-        // Wait for every worker's RAII cleanup, not just the last selected chat.
-        let _ = tokio::time::timeout(
+        // Wait for every worker's RAII cleanup, not just the last selected
+        // chat, and for stopped subagents to remove their worktrees.
+        let runs = tokio::time::timeout(
             Duration::from_secs(5),
             self.shared.worker.acquire_many(MAX_RUNS),
-        )
-        .await;
+        );
+        let subagents = self
+            .shared
+            .subagents
+            .wait_until_idle(Duration::from_secs(5));
+        let _ = tokio::join!(runs, subagents);
     }
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
@@ -415,6 +439,24 @@ impl Drop for RemoteControl {
 mod tests {
     use super::*;
     use builder_config::{Profile, ReasoningHistory, Stack};
+
+    #[test]
+    fn accepted_requests_are_remembered_without_ever_filling_up() {
+        let mut registry = Registry::default();
+        for n in 0..REMEMBERED_REQUESTS + 10 {
+            registry.remember_request(n.to_string());
+        }
+        registry.remember_request((REMEMBERED_REQUESTS + 9).to_string());
+        assert_eq!(registry.requests.len(), REMEMBERED_REQUESTS);
+        assert_eq!(registry.request_order.len(), REMEMBERED_REQUESTS);
+        assert!(!registry.requests.contains("9"));
+        assert!(registry.requests.contains("10"));
+        assert!(
+            registry
+                .requests
+                .contains(&(REMEMBERED_REQUESTS + 9).to_string())
+        );
+    }
 
     fn options(profile: Option<&str>, assignments: &[&str]) -> RemoteOptions {
         let mut overrides = ProfileOverrides::default();

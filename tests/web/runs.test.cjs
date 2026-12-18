@@ -17,7 +17,7 @@ test('a message carries a fresh UUID, folder, profile and explicit permission mo
   expect(app.posts()[0].body).toEqual({
     request_id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
     session: null, profile: 'other', workspace: '', approval: 'read-only',
-    operation: { action: 'message', prompt: '  preserve whitespace and 🦀\nsecond line  ' },
+    operation: { action: 'message', prompt: '  preserve whitespace and 🦀\nsecond line  ' }, plan_mode: false,
   });
   expect(app.get('prompt').value).toBe('');
   expect(app.get('title').textContent).toBe('First chat');

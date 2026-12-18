@@ -188,7 +188,7 @@ Besides `request_id`, `session`, `operation`, `profile`, `workspace` and `approv
 
 - `model`: a model for the chat, in the grammar of `/model` on the chat's own profile. It is saved as the chat's `model` override. A `<profile>/<model>` that names another profile is a 400; use `switch_profile`.
 - `overrides`: `["key=value", ...]`, saved with the chat. Keys that are refused (below) are a 400 that names the key, and nothing is created or saved.
-- `plan_mode`: plan mode for this run. Writes and shell execution are blocked, as with `/plan on`. Each run sets it from its own request. Where routing stands after a run, plan mode included, is saved with the chat (as the terminal saves it), so `builder resume` continues from there.
+- `plan_mode`: `true` or `false` turns plan mode on or off from this run on, as `/plan on` and `/plan off` do; while it is on, writes and shell execution are blocked. Left out, the chat keeps the plan mode it has, as a terminal message does, and `auto_execute` turns it off. Where routing stands after a run, plan mode included, is saved with the chat (as the terminal saves it), so `builder resume` continues from there.
 - `auto_execute`: start the automated Implement and Review workflow, as `/plan execute --auto` does (400 with `plan_mode`). The workflow is saved with the chat's routing: a `retry` goes on with a paused one, also after a host restart, and a new message ends it. A background subagent report delivered by the host does not.
 - `approval` tightens or keeps the host's mode for this run and is not saved with the chat. A chat started in the terminal with `--approval read-only` is locked: its runs are read-only whatever `approval` asks, and the run's `approval_mode` says so.
 
@@ -210,7 +210,7 @@ The profile and overrides of a chat are stored with the chat, written and read u
 
 ### `GET /api/sessions/{id}` and `POST /api/sessions/{id}`
 
-`GET` adds `id`, `title`, `profile`, `model` (the effective model), `overrides` (`[{"key","value"}]`, header values redacted), `override_warnings` (what restoring the saved overrides dropped, worded as the terminal prints it on resume), `archived`, `tip`, `approval_locked` (the chat was started `--approval read-only`, so every run is read-only) and `todos` (the saved todo list, or `null`, so a reload shows it before a run's snapshot does) to the existing fields. `profile_error` appears instead of `model` when the profile no longer resolves.
+`GET` adds `id`, `title`, `profile`, `model` (the effective model), `overrides` (`[{"key","value"}]`, header values redacted), `override_warnings` (what restoring the saved overrides dropped, worded as the terminal prints it on resume), `archived`, `tip`, `approval_locked` (the chat was started `--approval read-only`, so every run is read-only), `plan_mode` (as the chat's last run left it) and `todos` (the saved todo list, or `null`, so a reload shows it before a run's snapshot does) to the existing fields. `profile_error` appears instead of `model` when the profile no longer resolves.
 
 `POST` takes an `action`. A chat that is running answers every one with 409.
 

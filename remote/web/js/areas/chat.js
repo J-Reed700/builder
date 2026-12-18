@@ -28,6 +28,8 @@ export async function run(action, options = {}) {
   async function accepted(result) {
     if (action.action === 'message' && drafts.get(key) === submittedDraft) { drafts.delete(key); if (draftKey() === key) $('prompt').value = ''; }
     if (queuedSend && queued.get(key) === submittedDraft) queued.delete(key);
+    // A new chat keeps the plan mode it was sent with: the host saves it when the run ends.
+    if (!id) app.planFor = result.session;
     if (app.selected === id) await openSession(result.session);
     await sessions(); await refresh();
   }
@@ -36,7 +38,7 @@ export async function run(action, options = {}) {
     request_id, session: id, profile: id ? null : $('profile').value, workspace: id ? null : app.newFolder,
     approval: $('approval-mode').value, operation: action,
     ...(!id && app.newModel ? { model: app.newModel } : {}),
-    ...(app.planMode ? { plan_mode: true } : {}),
+    plan_mode: app.planMode,
     ...(options.auto_execute ? { auto_execute: true } : {}),
     ...(sendsMessage && app.attachments.length ? { attachments: [...app.attachments] } : {}),
   };
@@ -72,7 +74,7 @@ async function approve(allow, scope) {
 $('allow').onclick = () => approve(true, 'once'); $('deny').onclick = () => approve(false);
 $('allow-grant').onclick = () => approve(true, 'grant');
 document.querySelectorAll('[data-prompt]').forEach(button => { button.onclick = () => { $('prompt').value = button.dataset.prompt; saveDraft(); $('prompt').focus(); }; });
-// Plan mode is a flag on each run from this tab; the host keeps no plan state.
+// Plan mode is saved with the chat: the toggle starts from it, and each run sends it.
 $('plan-toggle').onclick = () => { app.planMode = !app.planMode; controls(); };
 $('execute-plan').onclick = () => { app.planMode = false; controls(); };
 $('auto-execute-plan').onclick = () => {

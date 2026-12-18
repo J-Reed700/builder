@@ -93,12 +93,12 @@ impl LogRing {
         if line.len() > MAX_SINGLE_LINE {
             line = truncate_bytes(&line, MAX_SINGLE_LINE);
         }
-        self.bytes += line.len() + 1;
+        self.bytes += line_cost(&line);
         self.lines.push_back(line);
         self.total_lines += 1;
         while self.bytes > RING_BUFFER_BYTES && self.lines.len() > 1 {
             if let Some(old) = self.lines.pop_front() {
-                self.bytes = self.bytes.saturating_sub(old.len() + 1);
+                self.bytes = self.bytes.saturating_sub(line_cost(&old));
                 self.dropped_lines += 1;
             }
         }
@@ -521,6 +521,12 @@ fn complete_prefix_len(bytes: &[u8]) -> usize {
         break;
     }
     bytes.len()
+}
+
+/// What a kept line costs the ring: its text and the `String` holding it, so
+/// a flood of empty lines is bounded like one of long ones.
+fn line_cost(line: &str) -> usize {
+    line.len() + std::mem::size_of::<String>()
 }
 
 fn prune_finished(jobs: &mut HashMap<String, Arc<BgJob>>) {
