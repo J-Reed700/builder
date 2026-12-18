@@ -22,7 +22,7 @@ pub mod targets;
 
 pub use approval::{AboveCeiling, admit_approval};
 pub use overrides::effective_profile;
-pub use route::{Escalated, NotEscalated, ends_grants, router_for};
+pub use route::{Escalated, NotEscalated, router_for};
 pub use state::{SavedState, StartingApproval, end_stored_workflow, starting_approval};
 pub use switch::{ApplyTransition, Moved, NotSwitched, Switch};
 

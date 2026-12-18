@@ -860,9 +860,7 @@ async fn drive_run(
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
     let mut emit = |event: AgentEvent| {
-        if builder_app::session::ends_grants(&event) {
-            locked(&policy).clear_session_grants();
-        }
+        locked(&policy).end_grants_on(&event);
         event_update(&run, event)
     };
     let approval_cancel = cancel.clone();

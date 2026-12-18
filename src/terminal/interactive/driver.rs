@@ -83,9 +83,7 @@ async fn drive_with_options(
     let mut interrupted = false;
     let result = {
         let mut emit = |event: AgentEvent| {
-            if session::ends_grants(&event) {
-                permissions.borrow_mut().clear_session_grants();
-            }
+            permissions.borrow_mut().end_grants_on(&event);
             renderer.borrow_mut().event(event)
         };
         let mut approve = |approval: &Approval<'_>| {

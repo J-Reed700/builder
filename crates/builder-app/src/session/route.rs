@@ -5,7 +5,7 @@
 
 use super::{ApplyTransition, Moved, Notice, Session, targets::HostFixesProfile};
 use crate::agent::{
-    Agent, AgentEvent, MacroPhaseRouter, RouteProposal, RouteTransition, changes_trust_boundary,
+    Agent, MacroPhaseRouter, RouteProposal, RouteTransition, changes_trust_boundary,
 };
 use anyhow::Result;
 use builder_config::{Admission, Config, Profile, ProfileOverrides, SessionProfileRepository};
@@ -26,15 +26,6 @@ pub fn router_for(
     MacroPhaseRouter::new(name.to_owned(), running.clone(), config.profiles.clone())
         .starting_on_chosen_model(overrides, &running.model)
         .with_admission(admission)
-}
-
-/// Whether `event` ends the session's grants. They were granted for the
-/// profile that was running; a route to another endpoint changes the trust
-/// boundary ([`changes_trust_boundary`]), so they end at that moment, not when
-/// the run returns. A model swap on the same endpoint keeps them, and grants
-/// made afterwards are for the new profile and stay.
-pub fn ends_grants(event: &AgentEvent) -> bool {
-    matches!(event, AgentEvent::PhaseRouted { same_endpoint, .. } if changes_trust_boundary(*same_endpoint))
 }
 
 impl Session {
@@ -210,71 +201,4 @@ pub enum NotEscalated {
     Pinned,
     /// The chat's record could not be written.
     Store(anyhow::Error),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent::permissions::{ApprovalChoice, PermissionPolicy};
-    use crate::agent::{ApprovalMode, MacroPhase, TransitionReason};
-    use builder_config::PermissionsConfig;
-    use builder_tools::Action;
-
-    fn routed(same_endpoint: bool) -> AgentEvent {
-        AgentEvent::PhaseRouted {
-            phase: MacroPhase::Review,
-            profile: "cloud".into(),
-            model: "cloud-model".into(),
-            same_endpoint,
-            reason: TransitionReason::StallEscalation,
-        }
-    }
-
-    fn granted() -> PermissionPolicy {
-        let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
-        let edit = Action::EditFile {
-            path: "a.rs".into(),
-            old: "a".into(),
-            new: "b".into(),
-        };
-        policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
-        assert!(policy.session_summary().is_some());
-        policy
-    }
-
-    /// What both frontends do with an event: end the grants it ends.
-    fn settle(event: &AgentEvent, policy: &mut PermissionPolicy) {
-        if ends_grants(event) {
-            policy.clear_session_grants();
-        }
-    }
-
-    #[test]
-    fn grants_end_when_a_run_moves_to_another_profile_but_not_on_a_model_swap() {
-        let mut policy = granted();
-        settle(&routed(true), &mut policy);
-        assert!(
-            policy.session_summary().is_some(),
-            "same endpoint keeps them"
-        );
-        settle(&AgentEvent::MemoryNotice("x".into()), &mut policy);
-        assert!(policy.session_summary().is_some());
-        settle(&routed(false), &mut policy);
-        assert_eq!(policy.session_summary(), None);
-    }
-
-    #[test]
-    fn a_grant_made_after_the_transition_survives_the_end_of_the_run() {
-        // The order a run produces: the profile changes, then the user grants
-        // for the new one while the run goes on.
-        let mut policy = granted();
-        settle(&routed(false), &mut policy);
-        let edit = Action::EditFile {
-            path: "b.rs".into(),
-            old: "a".into(),
-            new: "b".into(),
-        };
-        policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
-        assert!(policy.session_summary().is_some());
-    }
 }
