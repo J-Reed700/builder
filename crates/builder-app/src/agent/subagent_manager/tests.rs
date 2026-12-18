@@ -317,6 +317,72 @@ fn stop_requires_exact_parent_and_exact_id_no_prefix_or_cross_chat() {
 }
 
 #[test]
+fn waiting_after_stop_all_leaves_no_worktree_behind() {
+    let (dir, store, parent, ws) = test_env();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let manager = SubagentManager::new(true);
+    let entered = Arc::new(Barrier::new(2));
+    manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.clone(),
+                call_id: "call-worktree".into(),
+                description: "isolated task".into(),
+                prompt: "work".into(),
+                isolation: SubagentIsolation::Worktree,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                provider: Box::new(HangingProvider {
+                    entered: Arc::clone(&entered),
+                }),
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    entered.wait();
+    let worktrees = dir.path().join(".builder/worktrees");
+    let count = || std::fs::read_dir(&worktrees).map_or(0, |entries| entries.count());
+    assert_eq!(count(), 1);
+
+    manager.stop_all();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(manager.wait_until_idle(Duration::from_secs(10)));
+
+    assert_eq!(manager.active_count(None), 0);
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
     let (_dir, store, parent, ws) = test_env();
     let manager = SubagentManager::new(true);
