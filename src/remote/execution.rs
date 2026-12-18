@@ -91,8 +91,8 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     Json(json!({
         "workspace": shared.options.workspace,
         "root": shared.options.workspace,
-        "approval_mode": approval_name(shared.options.approval),
-        "approval_ceiling": approval_name(shared.options.approval),
+        "approval_mode": shared.options.approval.name(),
+        "approval_ceiling": shared.options.approval.name(),
         "approval_locked": shared.options.approval == ApprovalMode::ReadOnly,
         "state": latest,
         "states": states,
@@ -144,16 +144,9 @@ fn contended(error: &anyhow::Error) -> bool {
     })
 }
 
-fn approval_name(mode: ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Ask => "ask",
-        ApprovalMode::ReadOnly => "read-only",
-        ApprovalMode::Trust => "trust",
-    }
-}
 #[derive(Debug, PartialEq, Eq)]
 enum ApprovalError {
-    Unknown(String),
+    Unknown(builder_core::domain::session::UnknownApprovalMode),
     Escalation {
         requested: ApprovalMode,
         ceiling: ApprovalMode,
@@ -167,8 +160,8 @@ impl ApprovalError {
                 StatusCode::FORBIDDEN,
                 &format!(
                     "Requested approval mode '{}' exceeds the host's configured '--approval {}' ceiling",
-                    approval_name(requested),
-                    approval_name(ceiling)
+                    requested.name(),
+                    ceiling.name()
                 ),
             ),
         }
@@ -183,10 +176,7 @@ fn run_approval(
 ) -> std::result::Result<ApprovalMode, ApprovalError> {
     let mode = match requested {
         None => options.approval,
-        Some("ask") => ApprovalMode::Ask,
-        Some("read-only") => ApprovalMode::ReadOnly,
-        Some("trust" | "auto") => ApprovalMode::Trust,
-        Some(other) => return Err(ApprovalError::Unknown(other.to_owned())),
+        Some(name) => name.parse().map_err(ApprovalError::Unknown)?,
     };
     builder_app::session::admit_approval(mode, Some(options.approval)).map_err(|above| {
         ApprovalError::Escalation {
@@ -559,7 +549,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
     let run = Arc::new(Run {
         snapshot: Mutex::new(Snapshot {
             phase: Phase::Running,
-            approval_mode: Some(approval_name(approval)),
+            approval_mode: Some(approval.name()),
             operation: Some(operation),
             compacting: false,
             run_id: Some(run_id.clone()),
@@ -1676,7 +1666,9 @@ mod tests {
 
         assert_eq!(
             run_approval(&ask, Some("superuser")),
-            Err(ApprovalError::Unknown("superuser".into()))
+            Err(ApprovalError::Unknown(
+                builder_core::domain::session::UnknownApprovalMode("superuser".into())
+            ))
         );
     }
 }

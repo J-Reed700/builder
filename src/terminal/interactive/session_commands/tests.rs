@@ -765,12 +765,13 @@ fn approval_changes_the_mode_unless_the_session_started_read_only() {
     for (text, mode) in [
         ("trust", ApprovalMode::Trust),
         ("READ-ONLY", ApprovalMode::ReadOnly),
+        ("auto", ApprovalMode::Trust),
         ("ask", ApprovalMode::Ask),
     ] {
         handle_approval_command(text, &mut agent, &state).unwrap();
         assert_eq!(agent.approval, mode);
     }
-    let error = handle_approval_command("auto", &mut agent, &state).unwrap_err();
+    let error = handle_approval_command("superuser", &mut agent, &state).unwrap_err();
     assert!(
         format!("{error}").contains("ask|read-only|trust"),
         "{error}"
