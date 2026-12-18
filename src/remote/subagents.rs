@@ -106,11 +106,34 @@ pub(super) fn dispatch_completions(shared: &Arc<Shared>) {
         if busy.contains(&parent) || !locked(&shared.delivering).insert(parent.clone()) {
             continue;
         }
-        let shared = Arc::clone(shared);
+        let mut delivery = Delivery {
+            shared: Arc::clone(shared),
+            parent,
+            in_flight: Vec::new(),
+        };
         tokio::spawn(async move {
-            deliver_reports(&shared, &parent).await;
-            shared.delivering.lock().unwrap().remove(&parent);
+            deliver_reports(&delivery.shared, &delivery.parent, &mut delivery.in_flight).await;
         });
+    }
+}
+
+/// One chat's delivery. However it ends, a panic included, it releases the
+/// reports it took and did not settle, and the chat is free for the next
+/// delivery: the store still holds those reports as undelivered, and the
+/// chat's next run queues them again ([`SubagentManager::recover`]).
+///
+/// [`SubagentManager::recover`]: builder_app::agent::SubagentManager::recover
+struct Delivery {
+    shared: Arc<Shared>,
+    parent: String,
+    /// The sessions of the reports taken for this delivery and not settled.
+    in_flight: Vec<String>,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.shared.subagents.settle(&self.in_flight);
+        locked(&self.shared.delivering).remove(&self.parent);
     }
 }
 
@@ -123,7 +146,7 @@ enum Readiness {
     Gone,
 }
 
-async fn deliver_reports(shared: &Arc<Shared>, parent: &str) {
+async fn deliver_reports(shared: &Arc<Shared>, parent: &str, in_flight: &mut Vec<String>) {
     let readiness = {
         let shared = Arc::clone(shared);
         let parent = parent.to_owned();
@@ -158,6 +181,7 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str) {
         return;
     }
     let ids = session_ids(&items);
+    in_flight.clone_from(&ids);
     let prompt = format_subagent_completion_prompt(&items);
     let response = execution::trigger_background_followup(
         Arc::clone(shared),
@@ -181,6 +205,7 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str) {
         // finds them ([`SubagentManager::recover`]).
         shared.subagents.settle(&ids);
     }
+    in_flight.clear();
 }
 
 fn session_ids(items: &[builder_app::agent::SubagentCompletion]) -> Vec<String> {
@@ -368,5 +393,40 @@ async fn message_subagent(
     match result {
         Ok(()) => Json(json!({ "accepted": true })).into_response(),
         Err(response) => *response,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{RemoteControl, RemoteOptions};
+    use builder_app::agent::ApprovalMode;
+
+    #[test]
+    fn a_delivery_that_panics_frees_its_chat_for_the_next_one() {
+        let home = tempfile::tempdir().unwrap();
+        let control = RemoteControl::new(RemoteOptions {
+            home: home.path().into(),
+            config_home: home.path().into(),
+            workspace: home.path().into(),
+            profile: None,
+            flags: Default::default(),
+            approval: ApprovalMode::Ask,
+            max_rounds: None,
+            origin: "http://127.0.0.1:7432".into(),
+        })
+        .unwrap();
+        let shared = control.shared.clone();
+        assert!(locked(&shared.delivering).insert("chat".into()));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _delivery = Delivery {
+                shared: Arc::clone(&shared),
+                parent: "chat".into(),
+                in_flight: vec!["child".into()],
+            };
+            panic!("the delivery panicked");
+        }));
+        assert!(panicked.is_err());
+        assert!(locked(&shared.delivering).insert("chat".into()));
     }
 }
