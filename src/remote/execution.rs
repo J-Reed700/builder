@@ -1203,7 +1203,18 @@ fn event_update(run: &Run, event: AgentEvent) {
                     state.todos = Some(list);
                     return;
                 }
-                AgentEvent::Model(_)
+                // Every model event but activity was taken above; each is
+                // named so that a new one has to be placed here or there.
+                AgentEvent::Model(
+                    Event::Prompt { .. }
+                    | Event::Attempt { .. }
+                    | Event::Delta(_)
+                    | Event::Reasoning(_)
+                    | Event::Retry { .. }
+                    | Event::PromptProgress { .. }
+                    | Event::ToolProgress { .. }
+                    | Event::Usage(_),
+                )
                 | AgentEvent::PromptSize { .. }
                 | AgentEvent::CompactionProgress { .. } => return,
             };
