@@ -7,6 +7,7 @@ mod gate_support;
 mod images;
 mod maintenance;
 mod model_menu;
+mod once;
 mod overrides;
 mod permissions;
 mod review;
@@ -14,8 +15,8 @@ mod routing;
 mod session_commands;
 mod tasks;
 
-pub(crate) use driver::drive;
 pub(crate) use model_menu::pick as pick_model;
+pub(crate) use once::run_once;
 pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 
 use self::{
