@@ -11,7 +11,7 @@
 //! - An absolute [`ApprovalMode::ReadOnly`] ceiling that allowlists can never
 //!   override.
 
-use super::ApprovalMode;
+use super::{AgentEvent, ApprovalMode, changes_trust_boundary};
 use builder_config::PermissionsConfig;
 use builder_tools::{Action, Risk, command_words, security::permission_rules::starts_with_words};
 use std::collections::BTreeSet;
@@ -172,6 +172,19 @@ impl PermissionPolicy {
         self.session_shell_prefixes.clear();
         self.session_exact_commands.clear();
         self.session_tools.clear();
+    }
+
+    /// End the grants if `event` ends them. They were granted for the profile
+    /// that was running; a route to another endpoint changes the trust
+    /// boundary ([`changes_trust_boundary`]), so they end at that moment, not
+    /// when the run returns. A model swap on the same endpoint keeps them, and
+    /// grants made afterwards are for the new profile and stay. Every frontend
+    /// hands the policy each event of a run.
+    pub fn end_grants_on(&mut self, event: &AgentEvent) {
+        if matches!(event, AgentEvent::PhaseRouted { same_endpoint, .. } if changes_trust_boundary(*same_endpoint))
+        {
+            self.clear_session_grants();
+        }
     }
 
     /// Evaluate policy without prompting.
@@ -921,5 +934,61 @@ mod tests {
             policy.evaluate(ApprovalMode::Ask, &edit("a.rs")),
             PolicyDecision::Allow
         );
+    }
+
+    mod ending_grants {
+        use super::*;
+        use crate::agent::{MacroPhase, TransitionReason};
+
+        fn routed(same_endpoint: bool) -> AgentEvent {
+            AgentEvent::PhaseRouted {
+                phase: MacroPhase::Review,
+                profile: "cloud".into(),
+                model: "cloud-model".into(),
+                same_endpoint,
+                reason: TransitionReason::StallEscalation,
+            }
+        }
+
+        fn granted() -> PermissionPolicy {
+            let mut policy = PermissionPolicy::from_config(&PermissionsConfig::default());
+            let edit = Action::EditFile {
+                path: "a.rs".into(),
+                old: "a".into(),
+                new: "b".into(),
+            };
+            policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
+            assert!(policy.session_summary().is_some());
+            policy
+        }
+
+        #[test]
+        fn grants_end_when_a_run_moves_to_another_profile_but_not_on_a_model_swap() {
+            let mut policy = granted();
+            policy.end_grants_on(&routed(true));
+            assert!(
+                policy.session_summary().is_some(),
+                "same endpoint keeps them"
+            );
+            policy.end_grants_on(&AgentEvent::MemoryNotice("x".into()));
+            assert!(policy.session_summary().is_some());
+            policy.end_grants_on(&routed(false));
+            assert_eq!(policy.session_summary(), None);
+        }
+
+        #[test]
+        fn a_grant_made_after_the_transition_survives_the_end_of_the_run() {
+            // The order a run produces: the profile changes, then the user grants
+            // for the new one while the run goes on.
+            let mut policy = granted();
+            policy.end_grants_on(&routed(false));
+            let edit = Action::EditFile {
+                path: "b.rs".into(),
+                old: "a".into(),
+                new: "b".into(),
+            };
+            policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
+            assert!(policy.session_summary().is_some());
+        }
     }
 }
