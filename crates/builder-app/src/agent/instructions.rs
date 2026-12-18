@@ -477,12 +477,12 @@ impl Instructions {
                     section.label
                 ));
             } else {
-                let mut keep = len - over - TRUNCATION_MARKER.len();
-                while !section.content.is_char_boundary(keep) {
-                    keep -= 1;
-                }
-                section.content.truncate(keep);
-                section.content.push_str(TRUNCATION_MARKER);
+                section.content = builder_core::text::clip_marked(
+                    &section.content,
+                    len - over,
+                    TRUNCATION_MARKER,
+                )
+                .into_owned();
                 total = total - len + section.content.len();
                 self.warnings.push(format!(
                     "{} truncated: over the dynamic instruction budget",

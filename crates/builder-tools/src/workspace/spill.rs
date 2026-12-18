@@ -7,8 +7,8 @@
 //! inspect specific slices via `read_file` without losing data or blowing KV
 //! context.
 
-use crate::text::head_tail_excerpt;
 use anyhow::{Result, ensure};
+use builder_core::text::{clip, excerpt};
 use std::{
     path::{Path, PathBuf},
     time::SystemTime,
@@ -76,7 +76,7 @@ pub(crate) fn maybe_spill(
     let relative_path = format!("{TOOL_OUTPUTS_REL_DIR}/{filename}");
 
     // Bound disk write to MAX_SPILL_FILE_BYTES on a valid UTF-8 boundary.
-    let to_write = &redacted[..redacted.floor_char_boundary(MAX_SPILL_FILE_BYTES)];
+    let (to_write, _) = clip(redacted, MAX_SPILL_FILE_BYTES);
     std::fs::write(&full_path, to_write.as_bytes())?;
 
     let total_lines = to_write.lines().count();
@@ -109,7 +109,7 @@ fn build_head_tail_excerpt(
     let marker = format!(
         "\n[... middle truncated — full output ({total_lines} lines, {total_bytes} bytes) saved to {relative_path}; use read_file with start_line/end_line to inspect ...]\n"
     );
-    head_tail_excerpt(text, inline_limit, &marker)
+    excerpt(text, inline_limit, &marker).into_owned()
 }
 
 /// Validate that a requested read path is a safe spill artifact under

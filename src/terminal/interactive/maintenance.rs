@@ -75,8 +75,7 @@ fn start_code_watch(
             Some(watch)
         }
         Err(error) => {
-            let mut text = error.to_string().replace(['\r', '\n'], " ");
-            text.truncate(text.floor_char_boundary(160));
+            let text = builder_core::text::one_line(&error.to_string(), 160);
             if let Ok(mut state) = state.lock() {
                 *state = IndexUpdateState::WatchUnavailable(text);
             }
