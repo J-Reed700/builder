@@ -82,11 +82,12 @@ fn patterns() -> &'static SecretPatterns {
 
 /// Redact known secret formats and high-entropy secret assignments from `input`.
 ///
-/// This is the single redaction engine: every read path redacts the whole text
-/// before splitting it into lines, so multi-line secrets cannot slip through.
-/// Redaction never changes the number of line breaks; a private key block's
-/// replacement is followed by the block's newlines, so line numbers in the
-/// redacted text still match the source.
+/// This is the single redaction engine. Text redacted whole also catches an
+/// assignment whose value is on the next line; file reads and searches stream
+/// line by line through [`LineRedactor`], which carries only private key
+/// blocks across lines. Redaction never changes the number of line breaks; a
+/// private key block's replacement is followed by the block's newlines, so
+/// line numbers in the redacted text still match the source.
 pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     if input.is_empty() {
         return Cow::Borrowed(input);

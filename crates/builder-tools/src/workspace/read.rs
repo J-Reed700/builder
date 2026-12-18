@@ -43,6 +43,9 @@ struct OpenedTextFile {
 
 impl OpenedTextFile {
     fn open(path: &Path, max_bytes: Option<u64>) -> Result<Self> {
+        // Checked before opening as well as after: opening a named pipe for
+        // reading blocks until something writes to it.
+        ensure!(path.is_file(), "Not a regular file");
         let mut file = std::fs::File::open(path).context("Cannot open source file")?;
         let meta = file.metadata()?;
         ensure!(meta.is_file(), "Not a regular file");
@@ -326,10 +329,14 @@ impl Workspace {
                 header.push_str(&outline(path, &outline_text));
             }
             end = end.min(WHOLE_FILE_LINES);
-            notes.push(
-                "large file: this whole-file request returns only its opening lines; choose the next range from the outline, code_search, or search instead of paging through the file"
-                    .to_owned(),
-            );
+            let next = if collect_outline {
+                "the outline, code_search, or search"
+            } else {
+                "code_search or search"
+            };
+            notes.push(format!(
+                "large file: this whole-file request returns only its opening lines; choose the next range from {next} instead of paging through the file"
+            ));
         }
         if start > 1 {
             notes.push(format!("lines 1–{} precede this range", start - 1));
@@ -708,6 +715,25 @@ mod tests {
             workspace.read(&temp.path().join("t.txt")).unwrap(),
             "GIF89a is a format\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let pipe = temp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let workspace = Workspace::unenforced(temp.path()).unwrap();
+        let error = workspace.read_range("pipe", None, None).unwrap_err();
+        assert!(error.to_string().contains("Not a regular file"), "{error}");
+        let error = workspace
+            .read_bounded(&pipe, Some(super::super::MAX_FILE))
+            .unwrap_err();
+        assert!(error.to_string().contains("Not a regular file"), "{error}");
     }
 
     #[test]
