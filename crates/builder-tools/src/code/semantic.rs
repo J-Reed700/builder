@@ -83,7 +83,15 @@ struct QueryParams<'a> {
 }
 
 impl LspSession {
-    async fn spawn(workspace_root: &Path, server: &str, args: &[String]) -> Result<Self> {
+    /// Start `server` and initialize it. Its process and pipes belong to
+    /// `runtime` when there is one (the pool's, [`LspPool`]), else to the
+    /// runtime of the caller.
+    async fn spawn(
+        workspace_root: &Path,
+        server: &str,
+        args: &[String],
+        runtime: Option<&tokio::runtime::Handle>,
+    ) -> Result<Self> {
         let root_uri = url::Url::from_directory_path(workspace_root)
             .map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?
             .to_string();
@@ -100,9 +108,12 @@ impl LspSession {
         #[cfg(unix)]
         command.process_group(0);
 
-        let mut child = command
-            .spawn()
-            .context("Cannot start language server; provide an installed stdio server")?;
+        let mut child = {
+            let _owner = runtime.map(tokio::runtime::Handle::enter);
+            command
+                .spawn()
+                .context("Cannot start language server; provide an installed stdio server")?
+        };
         #[cfg(unix)]
         let group = crate::workspace::ProcessGroup(child.id().context("Missing server PID")?);
         let mut stdin = child.stdin.take().context("Missing server stdin")?;
@@ -289,6 +300,22 @@ pub struct LspPool {
     shutdowns: std::sync::Mutex<JoinSet<()>>,
     idle_timeout: Duration,
     max_sessions: usize,
+    /// The runtime every session's process and pipes belong to, so a warm
+    /// session outlives the run that started it: a remote run and a subagent
+    /// each drive their work on a runtime of their own, which ends with them.
+    /// Detached shutdowns and the idle reaper run here too. `None` when it
+    /// could not be started: a session then belongs to the runtime of the
+    /// query that started it.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for LspPool {
+    fn drop(&mut self) {
+        // Dropping a runtime blocks, which an async caller may not do.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl Default for LspPool {
@@ -305,7 +332,35 @@ impl LspPool {
             shutdowns: std::sync::Mutex::new(JoinSet::new()),
             idle_timeout,
             max_sessions: max_sessions.max(1),
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("builder-lsp")
+                .enable_all()
+                .build()
+                .ok(),
         }
+    }
+
+    fn runtime(&self) -> Option<&tokio::runtime::Handle> {
+        self.runtime.as_ref().map(tokio::runtime::Runtime::handle)
+    }
+
+    /// Retire idle sessions on the pool's runtime for as long as the pool
+    /// lives, so a warm server is shut down once idle even when no further
+    /// query comes to retire it ([`Self::evict_idle`]).
+    fn start_reaping(&'static self) {
+        let Some(runtime) = self.runtime() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let mut tick =
+                tokio::time::interval((self.idle_timeout / 4).max(Duration::from_millis(10)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                self.evict_idle().await;
+            }
+        });
     }
 
     /// Number of currently live warm sessions in this pool.
@@ -371,7 +426,10 @@ impl LspPool {
         // Collect finished shutdowns so the set does not grow with every eviction.
         while shutdowns.try_join_next().is_some() {}
         for session in sessions {
-            shutdowns.spawn(session.graceful_shutdown());
+            match self.runtime() {
+                Some(runtime) => shutdowns.spawn_on(session.graceful_shutdown(), runtime),
+                None => shutdowns.spawn(session.graceful_shutdown()),
+            };
         }
     }
 
@@ -524,7 +582,8 @@ impl LspPool {
     ) -> Result<Value> {
         let run = async {
             let mut session =
-                LspSession::spawn(&key.workspace_root, &key.server, &key.args).await?;
+                LspSession::spawn(&key.workspace_root, &key.server, &key.args, self.runtime())
+                    .await?;
             let val = session.run_feature(params).await?;
             Ok::<_, anyhow::Error>((session, val))
         };
@@ -584,10 +643,14 @@ fn take_least_recently_used(map: &mut HashMap<LspKey, SessionSlot>) -> Option<Ls
     map.remove(&oldest)?.try_lock().ok()?.take()
 }
 
-/// Process-wide persistent workspace LSP pool used by [`query`] and [`query_with_settings`].
+/// Process-wide persistent workspace LSP pool used by [`query`] and
+/// [`query_with_settings`], which retires its idle sessions on a timer.
 pub fn global_pool() -> &'static LspPool {
     static POOL: OnceLock<LspPool> = OnceLock::new();
-    POOL.get_or_init(LspPool::default)
+    static REAPING: std::sync::Once = std::sync::Once::new();
+    let pool = POOL.get_or_init(LspPool::default);
+    REAPING.call_once(|| pool.start_reaping());
+    pool
 }
 
 /// Gracefully shut down every session in [`global_pool`]. Statics are never
@@ -1168,6 +1231,59 @@ while True:
             .unwrap();
         assert_eq!(spawn_count(&mock), 2, "idle session was reused");
         pool.shutdown_all().await;
+    }
+
+    /// A remote run, and a subagent, drives its work on a runtime of its own.
+    fn on_a_runtime_of_its_own<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_session_outlives_the_runtime_of_the_run_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_secs(60), 4);
+        let settings = builder_config::PipelineSettings::default();
+        let req = definition_request(&mock);
+
+        for _ in 0..2 {
+            on_a_runtime_of_its_own(pool.query_with_settings(&workspace, &req, &settings)).unwrap();
+        }
+        assert_eq!(
+            spawn_count(&mock),
+            1,
+            "the next run started the server again"
+        );
+        on_a_runtime_of_its_own(pool.shutdown_all());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_idle_session_is_shut_down_without_a_further_query() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let pool: &'static LspPool =
+            Box::leak(Box::new(LspPool::new(Duration::from_millis(100), 4)));
+        pool.start_reaping();
+        let settings = builder_config::PipelineSettings::default();
+
+        on_a_runtime_of_its_own(async {
+            pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
+                .await
+                .unwrap();
+            assert_eq!(pool.active_count().await, 1);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(pool.active_count().await, 0, "the idle session is still up");
+        });
     }
 
     fn key(name: &str) -> LspKey {
