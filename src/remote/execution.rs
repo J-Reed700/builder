@@ -819,11 +819,7 @@ async fn drive_run(
         // Saved, though the turn waits for an inspection: the message is in
         // the journal, so the caller is told it was accepted, and the run
         // ends with the reason.
-        let in_journal = match &submitted {
-            Ok(()) => true,
-            Err(error) => error.is::<builder_app::agent::SavedAwaitingInspection>(),
-        };
-        if !in_journal {
+        if !builder_app::agent::in_journal(&submitted) {
             let error = submitted.unwrap_err();
             let _ = started.send(Err(format!("{error:#}")));
             return Err(error);

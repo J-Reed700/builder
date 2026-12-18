@@ -26,7 +26,9 @@ pub use route::{Escalated, NotEscalated, router_for};
 pub use state::{SavedState, StartingApproval, end_stored_workflow, starting_approval};
 pub use switch::{ApplyTransition, Moved, NotSwitched, Switch};
 
-use crate::agent::{Agent, ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
+use crate::agent::{
+    Agent, ApprovalMode, MacroPhaseRouter, in_journal, permissions::PermissionPolicy,
+};
 use anyhow::{Context, Result};
 use builder_config::{
     Admission, Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack,
@@ -330,6 +332,15 @@ impl Session {
     pub fn note_model_choice(&mut self, before: &str, now: &str) {
         if before != now {
             self.router.sync_external_model(now.to_owned());
+        }
+    }
+
+    /// A message from the person, as saving it went: once it is in the
+    /// journal ([`in_journal`]), the automated workflow a paused turn was in
+    /// ends. Plan mode and a review stand.
+    pub fn person_sent(&mut self, sent: &Result<()>) {
+        if in_journal(sent) {
+            self.router.end_workflow();
         }
     }
 
