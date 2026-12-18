@@ -15,6 +15,7 @@
 use super::catalog::{chat_folder, scoped_session};
 use super::error::ApiError;
 use super::{RemoteOptions, Shared};
+use crate::remote::locked;
 use anyhow::Result;
 use axum::{
     Json, Router,
@@ -202,7 +203,7 @@ impl Policy {
 
     /// The ignore rules of the folder `directory` (inside the root), cached.
     fn rules_of(&self, directory: &Path) -> Arc<Gitignore> {
-        let mut cache = self.rules.lock().unwrap();
+        let mut cache = locked(&self.rules);
         cache
             .entry(directory.to_owned())
             .or_insert_with(|| {

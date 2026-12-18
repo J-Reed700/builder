@@ -10,6 +10,7 @@
 //! within `WatchdogSec`.
 //!
 //! Outside systemd (no `NOTIFY_SOCKET`) all of this is inert.
+use crate::remote::locked;
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -46,7 +47,7 @@ impl Health {
     /// its connection, whether or not the gateway is reachable yet.
     pub(super) fn enter(&self, within: Duration, status: &str) {
         let ready = {
-            let mut phase = self.state.lock().unwrap();
+            let mut phase = locked(&self.state);
             phase.deadline = Instant::now() + within;
             !std::mem::replace(&mut phase.ready_sent, true)
         };
@@ -63,7 +64,7 @@ impl Health {
     /// Moves the current deadline forward without changing the status line;
     /// called for every frame on an established link.
     pub(super) fn extend(&self, within: Duration) {
-        self.state.lock().unwrap().deadline = Instant::now() + within;
+        locked(&self.state).deadline = Instant::now() + within;
     }
 
     /// Runs until dropped. Inert unless systemd asked for a watchdog.
@@ -76,7 +77,7 @@ impl Health {
             let mut overran = false;
             loop {
                 ticks.tick().await;
-                let deadline = state.lock().unwrap().deadline;
+                let deadline = locked(&state).deadline;
                 if Instant::now() <= deadline + GRACE {
                     overran = false;
                     notifier.send("WATCHDOG=1");
