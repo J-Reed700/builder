@@ -18,7 +18,7 @@ test.each(['rewind', 'cancel'])('%s includes an optimistic history tip and repor
   await ready(); await app.click(action === 'rewind' ? 'rewind' : 'cancel-turn');
   app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({ draft: 'recovered instruction', uncertain: 1 }));
   await app.submit('manage-form');
-  expect(app.posts('/api/sessions/one')[0].body).toEqual({ action, expected_tip: 2 });
+  expect(app.posts('/api/sessions/one')[0].body).toEqual(action === 'rewind' ? { action, expected_tip: 2, restore_files: true } : { action, expected_tip: 2 });
   if (action === 'rewind') expect(app.get('prompt').value).toBe('recovered instruction');
   expect(app.get('error').textContent).toContain('uncertain tool execution');
 });
@@ -44,10 +44,32 @@ test('a rewind confirmed after switching chats returns its prompt to that chat, 
   await ready(); await app.click('rewind'); await app.open('two'); await app.type('prompt', 'second draft');
   app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({ draft: 'recovered' }));
   await app.submit('manage-form');
-  expect(app.posts('/api/sessions/one')[0].body).toEqual({ action: 'rewind', expected_tip: 2 });
+  expect(app.posts('/api/sessions/one')[0].body).toEqual({ action: 'rewind', expected_tip: 2, restore_files: true });
   expect(app.get('title').textContent).toBe('Second chat');
   expect(app.get('prompt').value).toBe('second draft');
   await app.open(); expect(app.get('prompt').value).toBe('recovered');
+});
+
+test('a rewind can keep the files its turn changed, as --keep-files does', async () => {
+  await ready(); await app.click('rewind');
+  expect(app.get('keep-files-option').hidden).toBe(false);
+  app.get('keep-files').checked = true;
+  app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({ rewound: true, draft: 'again', restored: [] }));
+  await app.submit('manage-form');
+  expect(app.posts('/api/sessions/one')[0].body).toEqual({ action: 'rewind', expected_tip: 2, restore_files: false });
+  // The next rewind starts from restoring them again.
+  await app.click('rewind'); expect(app.get('keep-files').checked).toBe(false);
+});
+
+test('clearing archives the conversation in the same chat after a confirmation', async () => {
+  await ready(); await app.click('clear-chat');
+  expect(app.get('dialog-title').textContent).toBe('Clear this conversation?');
+  expect(app.get('keep-files-option').hidden).toBe(true);
+  app.override(c => c.path === '/api/sessions/one' && c.method === 'POST', () => response({ cleared: true, archived: 3, uncertain: 0 }));
+  await app.submit('manage-form');
+  expect(app.posts('/api/sessions/one')[0].body).toEqual({ action: 'clear', expected_tip: 2 });
+  expect(app.get('toast').textContent).toBe('Conversation cleared (3 message(s) archived); starting fresh.');
+  expect(app.get('title').textContent).toBe('First chat');
 });
 
 test('an untitled chat renames from an empty field and exports under a generic title', async () => {

@@ -707,7 +707,7 @@ async fn history_pages_keep_compacted_and_rewound_originals() {
             .iter()
             .all(|e| e["message"]["content"] != "summary")
     );
-    store.rewind(&id).unwrap();
+    store.rewind_turns(&id, 1, false, true).unwrap();
     let mut cursor = None;
     let mut entries = Vec::new();
     loop {
@@ -3609,6 +3609,70 @@ async fn undo_restoring_files_follows_the_host_ceiling() {
 }
 
 #[tokio::test]
+async fn rewind_restores_files_as_undo_does_and_returns_the_prompt() {
+    let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    let state = host.approval(None).await;
+    host.answer(&run, &state, true, None).await;
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let file = host.workspace.path().join("result.txt");
+    let tip = host.tip(&id).await;
+    let rewind = json!({"action":"rewind","expected_tip":tip,"restore_files":true});
+
+    // Under `ask` the files are put to the person first, and nothing changes.
+    let response = host.chat(&id, rewind.clone()).await;
+    assert_eq!(response.status(), 409);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["files"], json!(["result.txt"]));
+    assert!(file.exists());
+
+    let mut confirmed = rewind;
+    confirmed["confirm"] = json!(true);
+    let done = host.chat_ok(&id, confirmed).await;
+    assert_eq!(done["rewound"], true);
+    assert_eq!(done["draft"], "Do the fixture task");
+    assert_eq!(done["restored"], json!(["result.txt"]));
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn clearing_a_chat_archives_its_conversation_and_keeps_the_chat() {
+    let host = Host::new(vec![answer("first")], ApprovalMode::Ask).await;
+    let run = host.start(None).await;
+    host.phase(&["complete"]).await;
+    let id = run["session"].as_str().unwrap().to_owned();
+    let tip = host.tip(&id).await;
+    let cleared = host
+        .chat_ok(&id, json!({"action":"clear","expected_tip":tip}))
+        .await;
+    assert_eq!(cleared["cleared"], true);
+    let store = Store::open(host.home.path()).unwrap();
+    assert!(
+        store
+            .history_messages(&id)
+            .unwrap()
+            .iter()
+            .all(|message| message.role == Role::System),
+        "only the system message stays active"
+    );
+    // The chat is still listed, and a stale tip is refused.
+    assert!(
+        host.get("sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| chat["id"] == id.as_str())
+    );
+    assert_eq!(
+        host.chat(&id, json!({"action":"clear","expected_tip":tip}))
+            .await
+            .status(),
+        409
+    );
+}
+
+#[tokio::test]
 async fn undo_without_restoring_files_is_open_to_every_ceiling_and_keeps_them() {
     let host = Host::new(vec![write_call(), answer("Saved")], ApprovalMode::Ask).await;
     let run = host.start(None).await;
@@ -3859,6 +3923,26 @@ async fn core_routes_match_the_contract_fixtures() {
         &stable(&host, &host.chat_ok(undo_id, confirmed).await),
     );
 
+    // Rewind: the turn taken back and its prompt returned as the draft.
+    host.start(Some(undo_id)).await;
+    host.phase(&["complete"]).await;
+    let tip = host.tip(undo_id).await;
+    let rewound = host
+        .chat_ok(
+            undo_id,
+            json!({"action":"rewind","expected_tip":tip,"restore_files":true}),
+        )
+        .await;
+    assert_fixture("rewind", &stable(&host, &rewound));
+
+    // Clear: the conversation archived, the chat kept.
+    host.start(Some(undo_id)).await;
+    host.phase(&["complete"]).await;
+    let tip = host.tip(undo_id).await;
+    let cleared = host
+        .chat_ok(undo_id, json!({"action":"clear","expected_tip":tip}))
+        .await;
+    assert_fixture("clear", &stable(&host, &cleared));
     server.abort();
 }
 

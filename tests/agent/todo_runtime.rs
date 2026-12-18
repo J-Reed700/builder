@@ -202,7 +202,7 @@ async fn a_recorded_list_is_shown_and_reminds_every_later_request() {
     );
 
     // Rewinding the turn retracts the plan along with the calls that wrote it.
-    f.store.rewind(&f.session).unwrap();
+    f.store.rewind_turns(&f.session, 1, false, true).unwrap();
     assert!(f.store.todos(&f.session).unwrap().is_none());
 }
 
