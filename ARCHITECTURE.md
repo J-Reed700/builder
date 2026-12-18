@@ -133,8 +133,9 @@ Agent context assembly lives in `agent/request.rs`, separate from the round loop
 Compaction, instruction memory, and child-agent execution live beneath the agent
 that owns them. The outbound connection is reached only as `remote::connection`;
 the earlier `subagent` path is gone (use `agent::subagent`).
-Agents started by the terminal, `builder run` and `builder remote` load the
-workspace's MCP servers and skills through the one trust-gated loader
+Agents started by the terminal, `builder run` and `builder remote` are equipped
+by one step, `Agent::equip`: memory, the utility target, and the workspace's MCP
+servers and skills through the one trust-gated loader
 (`ExtensionRuntime::load`), so an untrusted workspace's `.builder/mcp.json` is
 never spawned. Scheduled agents have no extensions (`extensions: None`).
 
