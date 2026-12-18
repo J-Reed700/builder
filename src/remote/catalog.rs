@@ -15,7 +15,7 @@ use axum::{
     routing::get,
 };
 use builder_app::agent::undo::UndoManager;
-use builder_app::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
+use builder_app::session::{NotEscalated, NotSwitched};
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::session::{
     ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
@@ -488,42 +488,7 @@ fn apply(
             )?;
             session::view(options, &config, store, &store.session(id)?)?
         }
-        ChatChange::SwitchProfile { profile, model } => {
-            let config = Config::load(&options.config_home)?;
-            let Some(base) = config.profiles.get(&profile) else {
-                return Err(ApiError::not_found(format!("Unknown profile '{profile}'")));
-            };
-            if !base.supports_chat() {
-                return Err(ApiError::bad_request(format!(
-                    "Profile '{profile}' is not a chat profile"
-                )));
-            }
-            if options.fixes_another_than(&profile) {
-                return Err(ApiError::forbidden("The host fixes the endpoint profile"));
-            }
-            let gate = builder_config::Gate::read(
-                &store.session(id)?.workspace,
-                &config.trusted_workspaces,
-            )?;
-            let stack = ChatProfile::open(&config, &gate, Some(&profile))
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            let model = model
-                .as_deref()
-                .map(|text| session::model_on(&stack, &profile, text))
-                .transpose()?;
-            let flags = options
-                .flags_for(stack.config(), &profile)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            match switch_stored(store, id, &stack, model, &flags) {
-                Ok(()) => {}
-                Err(NotSwitched::Refused(error)) => {
-                    return Err(ApiError::bad_request(format!("{error:#}")));
-                }
-                Err(NotSwitched::Store(error)) => return Err(error.into()),
-            }
-            shared.end_grants(id);
-            session::view(options, &config, store, &store.session(id)?)?
-        }
+        ChatChange::SwitchProfile { profile, model } => switch(shared, store, id, &profile, model)?,
         ChatChange::Escalate => escalate(shared, store, id)?,
         ChatChange::Undo {
             expected_tip,
@@ -552,10 +517,78 @@ fn apply(
     })
 }
 
-/// `/escalate` for a chat ([`escalate_stored`]), with the admission every run
-/// of the chat has ([`builder_app::session::targets::admission`]). A host
-/// that fixes its profile answers a move to another one with 403; every other
-/// refusal is a conflict.
+/// `/profile` for a chat ([`Session::switch_stored`]): the terminal's rules,
+/// so naming the chat's own profile on the server it was on reloads it and
+/// keeps its overrides and approvals, and a profile whose utility target
+/// cannot be resolved is refused. A chat whose own profile no longer loads
+/// (it was removed from the config, say) is taken whole to `profile`.
+///
+/// [`Session::switch_stored`]: builder_app::session::Session::switch_stored
+fn switch(
+    shared: &Shared,
+    store: &mut Store,
+    id: &str,
+    profile: &str,
+    model: Option<String>,
+) -> Result<Value, ApiError> {
+    let options = &shared.options;
+    let config = Config::load(&options.config_home)?;
+    let Some(base) = config.profiles.get(profile) else {
+        return Err(ApiError::not_found(format!("Unknown profile '{profile}'")));
+    };
+    if !base.supports_chat() {
+        return Err(ApiError::bad_request(format!(
+            "Profile '{profile}' is not a chat profile"
+        )));
+    }
+    if options.fixes_another_than(profile) {
+        return Err(ApiError::forbidden("The host fixes the endpoint profile"));
+    }
+    let stored = store.session(id)?;
+    let gate = builder_config::Gate::read(&stored.workspace, &config.trusted_workspaces)?;
+    let model = match model {
+        Some(text) => {
+            let stack = ChatProfile::open(&config, &gate, Some(profile))
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            Some(session::model_on(&stack, profile, &text)?)
+        }
+        None => None,
+    };
+    let current = ChatProfile::resolve(
+        options,
+        &config,
+        Some((&*store, id)),
+        &gate,
+        Some(options.chat_profile(&stored)),
+    );
+    let (chat, lost) = match current {
+        Ok(chat) => (chat, false),
+        Err(_) => (
+            ChatProfile::resolve(options, &config, None, &gate, Some(profile))
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?,
+            true,
+        ),
+    };
+    let mut state = chat.session(options, &config, store, id)?;
+    match state.switch_stored(store, id, profile, model.as_deref()) {
+        Ok(ends_grants) => {
+            if ends_grants || lost {
+                shared.end_grants(id);
+            }
+        }
+        Err(NotSwitched::Refused(error)) => {
+            return Err(ApiError::bad_request(format!("{error:#}")));
+        }
+        Err(NotSwitched::Store(error)) => return Err(error.into()),
+    }
+    Ok(session::view(options, &config, store, &store.session(id)?)?)
+}
+
+/// `/escalate` for a chat ([`Session::escalate_stored`]), routed as every run
+/// of the chat is. A host that fixes its profile answers a move to another one
+/// with 403; every other refusal is a conflict.
+///
+/// [`Session::escalate_stored`]: builder_app::session::Session::escalate_stored
 fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiError> {
     let options = &shared.options;
     let stored = store.session(id)?;
@@ -563,20 +596,8 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
         Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
             Some(options.chat_profile(&stored).to_owned())
         })?;
-    let admission = builder_app::session::targets::admission(
-        &chat.stack,
-        &config,
-        builder_config::SessionInputs::shared(&chat.overrides, options.typed_flags(&config)),
-        options.profile.as_deref(),
-    );
-    let stored = StoredChat {
-        session: id,
-        config: &config,
-        stack: &chat.stack,
-        overrides: &chat.overrides,
-        running: &chat.effective,
-    };
-    match escalate_stored(store, &stored, admission) {
+    let mut state = chat.session(options, &config, store, id)?;
+    match state.escalate_stored(store, id) {
         Ok(escalated) => {
             if escalated.crossed {
                 shared.end_grants(id);
@@ -883,7 +904,16 @@ mod tests {
             overrides.get("stream").is_some(),
             "the user's setting stays"
         );
-        assert!(overrides.get("model").is_some());
+        // The reviewer's model is the routing's, as a terminal escalation's
+        // is: the chat's next run takes the review up on it.
+        assert!(
+            overrides.get("model").is_none(),
+            "never the user's override"
+        );
+        let routing = builder_core::domain::routing::RoutingRepository::routing(&f.store, &f.id)
+            .unwrap()
+            .unwrap();
+        assert!(routing.escalated && routing.reviewing);
         assert!(granted(&f), "a model swap keeps approvals");
         // The next escalation has nothing further to do.
         let again = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();

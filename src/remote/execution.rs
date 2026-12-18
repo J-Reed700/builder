@@ -474,37 +474,24 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         if !profile.supports_chat() {
             return Err(ApiError::conflict("Select a chat profile"));
         }
-        // The router proposes only moves the session could start on, as every
-        // other run does (the user's config, with the chat's overrides and the
-        // flags as the host was given them), and utility and extraction calls
-        // run under the same derivation.
-        let inputs =
-            builder_config::SessionInputs::shared(&overrides, options.typed_flags(&config));
-        let snapshot = builder_config::SessionInputs::read(&inputs);
-        let fixed = options.profile.as_deref();
-        let small = builder_app::session::targets::utility_target(
-            &stack, &config, &profile, &snapshot, fixed,
-        )?;
-        let extraction =
-            builder_app::session::targets::extraction_target(&stack, &config, &snapshot, fixed)?;
-        let admission = builder_app::session::targets::admission(&stack, &config, inputs, fixed);
-        // The project's tightenings are part of the config this run reads.
-        let config = stack.config().clone();
         // A session started read-only (in the terminal) stays read-only here.
         let approval_locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
+        // The project's tightenings are part of the config this run reads.
+        let run_config = stack.config().clone();
+        // The chat as the session service holds it, as a terminal session is:
+        // the router proposes only moves the session could start on (the
+        // user's config, with the chat's overrides and the flags as the host
+        // was given them), and utility and extraction calls run under the
+        // same derivation.
+        let state = super::session::chat_session(options, &config, stack, running, &profile)
+            .locked_read_only(approval_locked);
+        let small = state.utility_for(&profile)?;
+        let extraction = state.extraction_target()?;
         Ok((
             store,
             guard,
-            config,
-            (
-                name,
-                profile,
-                running,
-                small,
-                extraction,
-                admission,
-                approval_locked,
-            ),
+            run_config,
+            (state, profile, small, extraction, approval_locked),
             session,
             request,
             workspace,
@@ -518,7 +505,7 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         store,
         guard,
         config,
-        (name, profile, overrides, small, extraction, admission, approval_locked),
+        (state, profile, small, extraction, approval_locked),
         session,
         request,
         workspace,
@@ -597,12 +584,10 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                             store,
                             guard,
                             config,
-                            profile_name: name,
+                            state,
                             profile,
-                            overrides,
                             small,
                             extraction,
-                            admission,
                             request,
                             workspace,
                             trust_gate,
@@ -679,19 +664,16 @@ struct RunInput {
     /// Held for the whole run and released before its terminal phase is published.
     guard: SessionGuard,
     config: Config,
-    profile_name: String,
+    /// The chat as the session service holds it: its profile, its overrides
+    /// with the project's values and the host's flags attached (a model
+    /// chosen in any of them, the host's `--model` too, stands against the
+    /// router's first move, as in the terminal), and the router.
+    state: builder_app::session::Session,
     profile: builder_config::Profile,
-    /// What the chat runs on top of its profile: its stored overrides with the
-    /// project's values and the host's flags attached. A model chosen in any
-    /// of them (the host's `--model` too) stands against the router's first
-    /// move, as in the terminal.
-    overrides: ProfileOverrides,
     /// Where the agent's utility calls go (`routing.small`).
     small: Option<builder_config::Profile>,
     /// The profile `memory.extraction_profile` names, derived like a role target.
     extraction: Option<builder_config::Profile>,
-    /// What the router may move the run to ([`builder_config::Stack::admission`]).
-    admission: builder_config::Admission,
     request: RunRequest,
     workspace: PathBuf,
     /// The workspace's gated files as read when the run was prepared.
@@ -741,12 +723,10 @@ async fn drive_run(
         mut store,
         guard,
         config,
-        profile_name,
+        mut state,
         profile,
-        overrides,
         small,
         extraction,
-        admission,
         request,
         workspace,
         trust_gate,
@@ -795,27 +775,12 @@ async fn drive_run(
             format!("Extensions unavailable: {error:#}"),
         ),
     }
-    let mut router = builder_app::session::router_for(
-        &profile_name,
-        &agent.profile,
-        &config,
-        &overrides,
-        admission,
-    );
     // The chat's routing as its last run or escalation left it, and the file
     // contents its model has seen; this run's workspace is new.
-    let mut saved = match builder_app::session::SavedState::restore(
-        &store,
-        &session,
-        &mut router,
-        &agent.workspace,
-    ) {
-        Ok(saved) => saved,
-        Err(error) => {
-            let _ = started.send(Err(format!("{error:#}")));
-            return Err(error);
-        }
-    };
+    if let Err(error) = state.resume_state(&store, &agent) {
+        let _ = started.send(Err(format!("{error:#}")));
+        return Err(error);
+    }
     // Plan mode is the router's, set by the person's runs: the same proposal
     // `/plan on` (or `/plan off`) makes, applied before the message is sent.
     // A run that does not say leaves it as it stands, as do a compaction and
@@ -827,7 +792,9 @@ async fn drive_run(
         request.plan_mode
     };
     if by_person && let Some(on) = plan_mode {
-        match builder_app::session::plan_mode_for_run(&mut router, &mut agent, on).await {
+        let carried = state.plan_mode_for_run(&mut agent, &mut store, on).await;
+        tell(&run, &mut state);
+        match carried {
             Ok(crossed) => {
                 if crossed {
                     locked(&policy).clear_session_grants();
@@ -844,12 +811,12 @@ async fn drive_run(
     // message from the person ends it. Subagent reports are not one.
     if request.auto_execute {
         let workflow = AutomatedPlanWorkflow::new(
-            router.routing().max_review_cycles,
-            router.routing().reviewer.is_some(),
+            state.router.routing().max_review_cycles,
+            state.router.routing().reviewer.is_some(),
         );
-        router.start_workflow(workflow);
+        state.router.start_workflow(workflow);
     } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
-        router.end_workflow();
+        state.router.end_workflow();
     }
     // The browser's context meter shows the fitted window through the
     // compaction events, so no separate notice is needed here.
@@ -886,7 +853,7 @@ async fn drive_run(
         }
         if let Err(error) = submitted {
             let _ = started.send(Ok(()));
-            saved.save(&mut store, &session, &router, &agent.workspace, None)?;
+            state.save_state(&mut store, &agent)?;
             return Err(error);
         }
     }
@@ -899,6 +866,7 @@ async fn drive_run(
         event_update(&run, event)
     };
     let approval_cancel = cancel.clone();
+    let switches_before = state.router.profile_switches();
     let mut approve = |asked: &builder_app::agent::Approval<'_>| {
         let mut policy = locked(&policy);
         let mut prompt = |action: &Action, grant: Option<&ShellGrant>| {
@@ -924,7 +892,7 @@ async fn drive_run(
                         &mut emit,
                         &mut approve,
                         RunOptions {
-                            router: Some(&mut router),
+                            router: Some(&mut state.router),
                             subagents: Some(Arc::clone(&shared.subagents)),
                         },
                     )
@@ -933,8 +901,14 @@ async fn drive_run(
         }) => Some(result.context("Run exceeded its one-hour deadline; inspect before retrying").and_then(|r| r)),
     };
     store.interrupt_attempts(&session)?;
-    // A remote run's approval mode is the request's, not the chat's to keep.
-    saved.save(&mut store, &session, &router, &agent.workspace, None)?;
+    // A run whose routing left the chat's endpoint makes where it ended the
+    // chat's profile, as in the terminal; then what changed is saved (a remote
+    // run's approval mode is the request's, not the chat's to keep).
+    state
+        .sync_after_run(&mut agent, &mut store, switches_before)
+        .await;
+    tell(&run, &mut state);
+    state.save_state(&mut store, &agent)?;
     let assessment =
         if matches!(result, Some(Ok(()))) && !matches!(request.operation, RunAction::Compact) {
             Some(builder_app::agent::completion::assess_in_detail(
@@ -1029,6 +1003,24 @@ async fn drive_run(
     state.phase = phase;
     state.error = error;
     Ok(())
+}
+
+/// Show what the session's use cases had to say as the run's notices.
+fn tell(run: &Run, state: &mut builder_app::session::Session) {
+    let notices = state.take_notices();
+    if notices.is_empty() {
+        return;
+    }
+    let mut snapshot = locked(&run.snapshot);
+    for notice in notices {
+        push_notice(
+            &mut snapshot,
+            match notice {
+                builder_app::session::Notice::Note(note) => note,
+                builder_app::session::Notice::Problem(error) => format!("{error:#}"),
+            },
+        );
+    }
 }
 
 fn event_update(run: &Run, event: AgentEvent) {
@@ -1474,14 +1466,20 @@ mod tests {
         let (_cancel, receiver) = watch::channel(false);
         let (started, _ready) = tokio::sync::oneshot::channel();
         // The gate was read for another folder, so the workspace will not open.
+        let stack = builder_config::Stack::open(&config, &[], Some("local")).unwrap();
+        let state = crate::remote::session::chat_session(
+            &control.shared.options,
+            &config,
+            stack,
+            ProfileOverrides::default(),
+            &profile,
+        );
         let input = RunInput {
             store,
             guard,
-            admission: builder_config::Admission::new(|_, _, _| Ok(())),
             config,
-            profile_name: "local".into(),
+            state,
             profile,
-            overrides: ProfileOverrides::default(),
             small: None,
             extraction: None,
             request: serde_json::from_value(json!({
