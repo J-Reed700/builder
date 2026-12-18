@@ -1,6 +1,7 @@
 //! Bounded request relay. Ambiguous mutations are never replayed.
 use super::security::{identity, peer_ip, problem, require_origin};
 use super::{MAX_PENDING_REQUESTS, PendingRequest, REQUEST_TIMEOUT, Shared};
+use crate::locked;
 use axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
@@ -22,7 +23,7 @@ struct PendingResponse<'a> {
 
 impl Drop for PendingResponse<'_> {
     fn drop(&mut self) {
-        self.shared.pending.lock().unwrap().remove(self.request_id);
+        locked(&self.shared.pending).remove(self.request_id);
     }
 }
 
@@ -64,14 +65,14 @@ pub(super) async fn proxy(State(shared): State<Arc<Shared>>, request: Request) -
             );
         }
     };
-    let connection = shared.connection.lock().unwrap().clone();
+    let connection = locked(&shared.connection).clone();
     let Some(connection) = connection.filter(|connection| connection.owner == owner) else {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "Builder host is offline");
     };
     let request_id = Uuid::new_v4().to_string();
     let (reply, response) = oneshot::channel();
     {
-        let mut pending = shared.pending.lock().unwrap();
+        let mut pending = locked(&shared.pending);
         if pending.len() >= MAX_PENDING_REQUESTS {
             return problem(
                 StatusCode::TOO_MANY_REQUESTS,

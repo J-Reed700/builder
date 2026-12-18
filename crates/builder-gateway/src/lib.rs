@@ -30,6 +30,16 @@ use std::{
 use storage::{DeviceRecord, create_private_directory, load_device};
 use tokio::sync::{mpsc, oneshot};
 
+/// The gateway's shared state, read through a poisoned lock: every critical section inserts,
+/// removes or replaces whole values, so a panic caught elsewhere leaves
+/// nothing half-written and the gateway keeps serving (ARCHITECTURE.md, Ownership
+/// and cancellation).
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const INVITATION_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_INVITATIONS: usize = 32;

@@ -1,6 +1,7 @@
 //! Host WebSocket lifecycle, heartbeats, and connection generation ownership.
 use super::pairing::authenticate_host;
 use super::{Connection, DeviceResponse, MAX_PENDING_REQUESTS, Shared};
+use crate::locked;
 use anyhow::{Result, ensure};
 use axum::{
     extract::{
@@ -96,7 +97,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
     let generation = Uuid::new_v4().to_string();
     let (outgoing, mut requests) = mpsc::channel(MAX_PENDING_REQUESTS);
     {
-        let mut connection = shared.connection.lock().unwrap();
+        let mut connection = locked(&shared.connection);
         *connection = Some(Connection {
             generation: generation.clone(),
             device_id,
@@ -129,7 +130,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
                         match serde_json::from_str::<HostMessage>(&text) {
                             Ok(HostMessage::Response { request_id, status, body }) if body.len() <= MAX_RESPONSE_BODY => {
                                 let pending = {
-                                    let mut pending = shared.pending.lock().unwrap();
+                                    let mut pending = locked(&shared.pending);
                                     if pending.get(&request_id).is_some_and(|request| request.generation == generation) {
                                         pending.remove(&request_id)
                                     } else {
@@ -153,7 +154,7 @@ async fn host_socket(shared: Arc<Shared>, mut socket: WebSocket) {
         }
     }
     let removed = {
-        let mut connection = shared.connection.lock().unwrap();
+        let mut connection = locked(&shared.connection);
         if connection
             .as_ref()
             .is_some_and(|current| current.generation == generation)
@@ -203,17 +204,9 @@ async fn send_message(socket: &mut WebSocket, message: Message, deadline: Durati
 }
 
 fn fail_generation(shared: &Shared, generation: &str) {
-    shared
-        .pending
-        .lock()
-        .unwrap()
-        .retain(|_, pending| pending.generation != generation);
+    locked(&shared.pending).retain(|_, pending| pending.generation != generation);
 }
 
 fn fail_other_generations(shared: &Shared, generation: &str) {
-    shared
-        .pending
-        .lock()
-        .unwrap()
-        .retain(|_, pending| pending.generation == generation);
+    locked(&shared.pending).retain(|_, pending| pending.generation == generation);
 }
