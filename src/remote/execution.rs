@@ -15,12 +15,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_app::{
-    agent::{
-        Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
-        permissions::{ApprovalChoice, ShellGrant},
-    },
-    memory::MemoryRuntime,
+use builder_app::agent::{
+    Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
+    permissions::{ApprovalChoice, ShellGrant},
 };
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::execution::ExecutionRepository;
@@ -248,24 +245,16 @@ impl RunRequest {
 }
 
 async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest>) -> Response {
-    if Uuid::parse_str(&request.request_id).is_err() {
-        return problem(StatusCode::BAD_REQUEST, "request_id must be a UUID");
-    }
-    if request.plan_mode == Some(true) && request.auto_execute {
-        return problem(
-            StatusCode::BAD_REQUEST,
-            "auto_execute cannot be combined with plan_mode",
-        );
-    }
-    if let RunAction::Message { prompt } = &request.operation
-        && (prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES)
-    {
-        return problem(StatusCode::BAD_REQUEST, "Prompt must contain 1–65536 bytes");
-    }
-    if let Err(error) = session::check_edit(&request.edit()) {
-        return error.into_response();
-    }
-    let attachments = match super::files::load_attachments(
+    start_run(shared, request)
+        .await
+        .unwrap_or_else(|refused| refused)
+}
+
+/// Accept a run: check the request, prepare its chat and start the worker
+/// that drives it. `Err` is the response that refuses it.
+async fn start_run(shared: Arc<Shared>, request: RunRequest) -> Result<Response, Response> {
+    check_request(&request).map_err(IntoResponse::into_response)?;
+    let attachments = super::files::load_attachments(
         &shared,
         matches!(request.operation, RunAction::Message { .. }),
         request.session.as_deref(),
@@ -273,329 +262,412 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
         &request.attachments,
     )
     .await
-    {
-        Ok(attachments) => attachments,
-        Err(error) => return error.into_response(),
-    };
+    .map_err(IntoResponse::into_response)?;
     // Serialize only admission/storage preparation. Model runs remain independent.
-    let gate = match shared.starts.clone().acquire_owned().await {
-        Ok(gate) => gate,
-        Err(_) => return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping"),
-    };
+    let gate = shared
+        .starts
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| stopping())?;
     if shared.closing.load(Ordering::Acquire) {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping");
+        return Err(stopping());
     }
+    if locked(&shared.registry)
+        .requests
+        .contains(&request.request_id)
     {
-        let registry = locked(&shared.registry);
-        if registry.requests.contains(&request.request_id) {
-            return problem(
-                StatusCode::CONFLICT,
-                "Request already accepted; inspect status",
-            );
-        }
+        return Err(problem(
+            StatusCode::CONFLICT,
+            "Request already accepted; inspect status",
+        ));
     }
     if let Some(id) = &request.session {
-        let current = locked(&shared.registry).runs.get(id).cloned();
-        if let Some(run) = current {
-            let maintaining = locked(&run.snapshot).phase == Phase::Maintaining;
-            if maintaining && let Some(cancel) = &locked(&run.snapshot).cancel {
-                let _ = cancel.send(true);
-            }
-            if !matches!(
-                locked(&run.snapshot).phase,
-                Phase::Running | Phase::AwaitingApproval
-            ) {
-                let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                    while !run.done.load(Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await;
-            }
-            if !run.done.load(Ordering::Acquire) {
-                return ApiError::transient(
-                    "This chat is running; pause it before sending a follow-up",
-                )
-                .into_response();
-            }
-        }
+        settle_last_run(&shared, id).await?;
     }
-    let approval = match run_approval(&shared.options, request.approval.as_deref()) {
-        Ok(approval) => approval,
-        Err(error) => return error.into_response(),
-    };
-    let permit = match shared.worker.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return ApiError::transient("Four chats are running; pause one or wait for completion")
-                .into_response();
-        }
-    };
+    let approval = run_approval(&shared.options, request.approval.as_deref())
+        .map_err(ApprovalError::into_response)?;
+    let permit = shared.worker.clone().try_acquire_owned().map_err(|_| {
+        ApiError::transient("Four chats are running; pause one or wait for completion")
+            .into_response()
+    })?;
     let worker_shared = shared.clone();
-    let prepared = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let options = &worker_shared.options;
-        let mut store = Store::open(&options.home)?;
-        let config = Config::load(&options.config_home)?;
-        let existing = request
-            .session
-            .as_deref()
-            .map(|id| scoped_session(&store, options, id))
-            .transpose()?;
-        if let Some(session) = &existing
-            && store.chat_archived(&session.id)?
-        {
-            return Err(ApiError::transient(
-                "Restore this archived chat before continuing",
+    // The gate and the permit are held until preparation ends, even when the
+    // request that asked for it is dropped meanwhile.
+    let prepared = tokio::task::spawn_blocking(move || {
+        let prepared = prepare(&worker_shared, request, approval, attachments);
+        (prepared, permit, gate)
+    })
+    .await;
+    let (session, input, permit, gate) = match prepared {
+        Ok((Ok((session, input)), permit, gate)) => (session, input, permit, gate),
+        Ok((Err(error), ..)) => return Err(error.into_response()),
+        Err(_) => {
+            return Err(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not prepare session",
             ));
         }
-        if request
-            .profile
-            .as_deref()
-            .is_some_and(|selected| options.fixes_another_than(selected))
-        {
-            return Err(ApiError::conflict("The host fixes the endpoint profile"));
-        }
-        // A saved chat runs on its own profile, which only `switch_profile`
-        // changes; a new chat takes the one it asks for.
-        if let (Some(session), Some(selected)) = (&existing, &request.profile)
-            && &session.profile != selected
-            && options.profile.is_none()
-        {
-            return Err(ApiError::bad_request(
-                "A saved chat keeps its profile; change it with switch_profile",
-            ));
-        }
-        // A saved chat is pinned to the folder it was created in; a new chat
-        // resolves its folder from the request (the host root when omitted).
-        let workspace = match &existing {
-            Some(session) => {
-                if request.workspace.is_some()
-                    && chat_folder(options, request.workspace.as_deref())? != session.workspace
-                {
-                    return Err(ApiError::conflict("A saved chat keeps its folder"));
-                }
-                session.workspace.clone()
+    };
+    let run_id = input.request.request_id.clone();
+    let (cancel, receiver) = watch::channel(false);
+    if shared.closing.load(Ordering::Acquire) {
+        return Err(stopping());
+    }
+    let run = register(&shared, &session, &input, cancel);
+    drop(gate);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    if let Err(error) = spawn_worker(shared, run.clone(), input, receiver, started, permit) {
+        run.done.store(true, Ordering::Release);
+        let mut state = locked(&run.snapshot);
+        state.phase = Phase::Failed;
+        state.error = Some("Could not start host worker".into());
+        return Err(failure(error.into()));
+    }
+    match ready.await {
+        Ok(Ok(())) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"run_id":run_id,"session":session})),
+        )
+            .into_response()),
+        Ok(Err(error)) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":error,"run_id":run_id,"session":session})),
+        )
+            .into_response()),
+        Err(_) => Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Host failed to start; inspect status before resubmitting",
+        )),
+    }
+}
+
+/// The refusal while the host shuts down.
+fn stopping() -> Response {
+    problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping")
+}
+
+/// What a request must say before anything is opened for it.
+fn check_request(request: &RunRequest) -> Result<(), ApiError> {
+    if Uuid::parse_str(&request.request_id).is_err() {
+        return Err(ApiError::bad_request("request_id must be a UUID"));
+    }
+    if request.plan_mode == Some(true) && request.auto_execute {
+        return Err(ApiError::bad_request(
+            "auto_execute cannot be combined with plan_mode",
+        ));
+    }
+    if let RunAction::Message { prompt } = &request.operation
+        && (prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES)
+    {
+        return Err(ApiError::bad_request("Prompt must contain 1–65536 bytes"));
+    }
+    session::check_edit(&request.edit())
+}
+
+/// Let the chat's last run end before another starts: idle maintenance is
+/// cancelled and given a moment to stop; a run still going refuses the new
+/// one.
+async fn settle_last_run(shared: &Shared, id: &str) -> Result<(), Response> {
+    let Some(run) = locked(&shared.registry).runs.get(id).cloned() else {
+        return Ok(());
+    };
+    let maintaining = locked(&run.snapshot).phase == Phase::Maintaining;
+    if maintaining && let Some(cancel) = &locked(&run.snapshot).cancel {
+        let _ = cancel.send(true);
+    }
+    if !matches!(
+        locked(&run.snapshot).phase,
+        Phase::Running | Phase::AwaitingApproval
+    ) {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while !run.done.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            None => chat_folder(options, request.workspace.as_deref())?,
-        };
-        // Read once here; the run's workspace is opened from the same bytes.
-        let trust_gate = builder_config::Gate::read(&workspace, &config.trusted_workspaces)?;
-        let requested = match &existing {
-            Some(chat) => Some(options.chat_profile(chat)),
-            None => options.profile.as_deref().or(request.profile.as_deref()),
-        };
-        let stack = ChatProfile::open(&config, &trust_gate, requested)?;
-        let name = stack.name().to_owned();
-        let edit = request.edit();
-        let changes = request.model.is_some() || request.overrides.is_some();
-        let (session, guard, overrides) = if let Some(session) = existing {
-            // Read the overrides under the lock, so a change made through
-            // `set_overrides` meanwhile is not overwritten by this run's.
-            let guard = store.lock(&session.id).map_err(|error| {
-                if contended(&error) {
-                    ApiError::transient(format!("{error:#}"))
-                } else {
-                    error.into()
-                }
-            })?;
-            // Subagents a stopped host left running are interrupted, and the
-            // reports the chat never received are queued for it again.
-            worker_shared.subagents.recover(&mut store, &session.id)?;
-            if !request.reports.is_empty()
-                && builder_app::agent::pending(&store.messages(&session.id)?)
-            {
-                return Err(ApiError::transient(
-                    "This chat is paused on a turn; its subagent reports wait for it",
-                ));
-            }
-            let (mut overrides, _warnings) =
-                builder_app::bootstrap::startup::saved_overrides(&store, &session.id, &stack)?;
-            if changes {
-                session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
-            }
-            // A chat saved on another profile than the host fixes moves to it,
-            // as a resumed terminal session does, so its record and the
-            // routes that read it agree on what it runs.
-            if changes || session.profile != name {
-                builder_app::session::save_record(
-                    &mut store,
-                    &session.id,
-                    &name,
-                    stack.base(),
-                    &overrides,
-                )?;
-            }
-            // Its routing was the other profile's.
-            if session.profile != name {
-                builder_core::domain::routing::RoutingRepository::forget_routing(
-                    &mut store,
-                    &session.id,
-                )?;
-            }
-            (session.id, guard, overrides)
-        } else {
-            // Everything is checked before the chat exists: a refused override
-            // or an unrunnable profile creates nothing.
-            let mut overrides = ProfileOverrides::default();
-            if changes {
-                session::edit_overrides(options, &config, &stack, &mut overrides, &edit)?;
-            }
-            let profile = ChatProfile::resolved(options, &stack, &overrides)?.profile;
-            stack.config().check_run(&name, &profile)?;
-            let RunAction::Message { prompt } = &request.operation else {
-                return Err(ApiError::conflict("Retry requires a saved session"));
-            };
-            let system = builder_app::bootstrap::startup::system_prompt(
-                &stack,
-                &workspace,
-                &options.config_home,
-                None,
-            );
-            let id = store.create(prompt, &name, &workspace, &system)?;
-            let guard = store.lock(&id)?;
-            if changes {
-                builder_app::session::save_record(
-                    &mut store,
-                    &id,
-                    &name,
-                    stack.base(),
-                    &overrides,
-                )?;
-            }
-            (id, guard, overrides)
-        };
-        let builder_config::Resolved {
-            profile,
-            overrides: running,
-            ..
-        } = ChatProfile::resolved(options, &stack, &overrides)?;
-        stack.config().check_run(&name, &profile)?;
-        if !profile.supports_chat() {
-            return Err(ApiError::conflict("Select a chat profile"));
-        }
-        // A session started read-only (in the terminal) stays read-only here.
-        let approval_locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
-        // The project's tightenings are part of the config this run reads.
-        let run_config = stack.config().clone();
-        // The chat as the session service holds it, as a terminal session is:
-        // the router proposes only moves the session could start on (the
-        // user's config, with the chat's overrides and the flags as the host
-        // was given them), and utility and extraction calls run under the
-        // same derivation.
-        let state = super::session::chat_session(options, &config, stack, running, &profile)
-            .locked_read_only(approval_locked);
-        let small = state.utility_for(&profile)?;
-        let extraction = state.extraction_target()?;
-        Ok((
+        })
+        .await;
+    }
+    if !run.done.load(Ordering::Acquire) {
+        return Err(ApiError::transient(
+            "This chat is running; pause it before sending a follow-up",
+        )
+        .into_response());
+    }
+    Ok(())
+}
+
+/// Open the chat a request runs, saved or new, locked, on the profile it
+/// runs, as the session service holds it: what its worker takes, and the
+/// chat's id.
+fn prepare(
+    shared: &Shared,
+    request: RunRequest,
+    approval: ApprovalMode,
+    attachments: super::files::Attachments,
+) -> Result<(String, RunInput), ApiError> {
+    let options = &shared.options;
+    let mut store = Store::open(&options.home)?;
+    let config = Config::load(&options.config_home)?;
+    let (existing, workspace) = admit_chat(options, &store, &request)?;
+    // Read once here; the run's workspace is opened from the same bytes.
+    let trust_gate = builder_config::Gate::read(&workspace, &config.trusted_workspaces)?;
+    let requested = match &existing {
+        Some(chat) => Some(options.chat_profile(chat)),
+        None => options.profile.as_deref().or(request.profile.as_deref()),
+    };
+    let stack = ChatProfile::open(&config, &trust_gate, requested)?;
+    let (session, guard, overrides) = match existing {
+        Some(saved) => continue_chat(shared, &mut store, &config, &stack, saved, &request)?,
+        None => new_chat(options, &mut store, &config, &stack, &workspace, &request)?,
+    };
+    let builder_config::Resolved {
+        profile,
+        overrides: running,
+        ..
+    } = ChatProfile::resolved(options, &stack, &overrides)?;
+    stack.config().check_run(stack.name(), &profile)?;
+    if !profile.supports_chat() {
+        return Err(ApiError::conflict("Select a chat profile"));
+    }
+    // A session started read-only (in the terminal) stays read-only here.
+    let approval_locked = store.approval(&session)?.is_some_and(|saved| saved.locked);
+    // The project's tightenings are part of the config this run reads.
+    let run_config = stack.config().clone();
+    // The chat as the session service holds it, as a terminal session is:
+    // the router proposes only moves the session could start on (the user's
+    // config, with the chat's overrides and the flags as the host was given
+    // them), and utility and extraction calls run under the same derivation.
+    let state = super::session::chat_session(options, &config, stack, running, &profile)
+        .locked_read_only(approval_locked);
+    let small = state.utility_for(&profile)?;
+    let extraction = state.extraction_target()?;
+    Ok((
+        session,
+        RunInput {
             store,
             guard,
-            run_config,
-            (state, profile, small, extraction, approval_locked),
-            session,
+            config: run_config,
+            state,
+            profile,
+            small,
+            extraction,
             request,
             workspace,
             trust_gate,
-            permit,
-            gate,
-        ))
-    })
-    .await;
-    let (
-        store,
-        guard,
-        config,
-        (state, profile, small, extraction, approval_locked),
-        session,
-        request,
-        workspace,
-        trust_gate,
-        permit,
-        gate,
-    ) = match prepared {
-        Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => return error.into_response(),
-        Err(_) => {
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not prepare session",
-            );
-        }
-    };
-    let approval = if approval_locked {
-        ApprovalMode::ReadOnly
-    } else {
-        approval
-    };
-    let run_id = request.request_id.clone();
-    let operation = operation_name(&request.operation);
-    let (cancel, receiver) = watch::channel(false);
-    if shared.closing.load(Ordering::Acquire) {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, "Host is stopping");
+            approval: if approval_locked {
+                ApprovalMode::ReadOnly
+            } else {
+                approval
+            },
+            attachments,
+        },
+    ))
+}
+
+/// The saved chat a request continues, if it names one, and the folder the
+/// run works in: a saved chat's own, or the one a new chat asks for.
+fn admit_chat(
+    options: &RemoteOptions,
+    store: &Store,
+    request: &RunRequest,
+) -> Result<(Option<builder_core::domain::session::Session>, PathBuf), ApiError> {
+    let existing = request
+        .session
+        .as_deref()
+        .map(|id| scoped_session(store, options, id))
+        .transpose()?;
+    if let Some(session) = &existing
+        && store.chat_archived(&session.id)?
+    {
+        return Err(ApiError::transient(
+            "Restore this archived chat before continuing",
+        ));
     }
+    if request
+        .profile
+        .as_deref()
+        .is_some_and(|selected| options.fixes_another_than(selected))
+    {
+        return Err(ApiError::conflict("The host fixes the endpoint profile"));
+    }
+    // A saved chat runs on its own profile, which only `switch_profile`
+    // changes; a new chat takes the one it asks for.
+    if let (Some(session), Some(selected)) = (&existing, &request.profile)
+        && &session.profile != selected
+        && options.profile.is_none()
+    {
+        return Err(ApiError::bad_request(
+            "A saved chat keeps its profile; change it with switch_profile",
+        ));
+    }
+    // A saved chat is pinned to the folder it was created in; a new chat
+    // resolves its folder from the request (the host root when omitted).
+    let workspace = match &existing {
+        Some(session) => {
+            if request.workspace.is_some()
+                && chat_folder(options, request.workspace.as_deref())? != session.workspace
+            {
+                return Err(ApiError::conflict("A saved chat keeps its folder"));
+            }
+            session.workspace.clone()
+        }
+        None => chat_folder(options, request.workspace.as_deref())?,
+    };
+    Ok((existing, workspace))
+}
+
+/// Lock a saved chat for the run and bring its record in line with the
+/// request: its id, its lock, and its own overrides.
+fn continue_chat(
+    shared: &Shared,
+    store: &mut Store,
+    config: &Config,
+    stack: &builder_config::Stack,
+    session: builder_core::domain::session::Session,
+    request: &RunRequest,
+) -> Result<(String, SessionGuard, ProfileOverrides), ApiError> {
+    let name = stack.name();
+    // Read the overrides under the lock, so a change made through
+    // `set_overrides` meanwhile is not overwritten by this run's.
+    let guard = store.lock(&session.id).map_err(|error| {
+        if contended(&error) {
+            ApiError::transient(format!("{error:#}"))
+        } else {
+            error.into()
+        }
+    })?;
+    // Subagents a stopped host left running are interrupted, and the reports
+    // the chat never received are queued for it again.
+    shared.subagents.recover(store, &session.id)?;
+    if !request.reports.is_empty() && builder_app::agent::pending(&store.messages(&session.id)?) {
+        return Err(ApiError::transient(
+            "This chat is paused on a turn; its subagent reports wait for it",
+        ));
+    }
+    let (mut overrides, _warnings) =
+        builder_app::bootstrap::startup::saved_overrides(store, &session.id, stack)?;
+    let changes = request.model.is_some() || request.overrides.is_some();
+    if changes {
+        session::edit_overrides(
+            &shared.options,
+            config,
+            stack,
+            &mut overrides,
+            &request.edit(),
+        )?;
+    }
+    // A chat saved on another profile than the host fixes moves to it, as a
+    // resumed terminal session does, so its record and the routes that read
+    // it agree on what it runs.
+    if changes || session.profile != name {
+        builder_app::session::save_record(store, &session.id, name, stack.base(), &overrides)?;
+    }
+    // Its routing was the other profile's.
+    if session.profile != name {
+        builder_core::domain::routing::RoutingRepository::forget_routing(store, &session.id)?;
+    }
+    Ok((session.id, guard, overrides))
+}
+
+/// Create the chat a request's first message starts, locked for the run: its
+/// id, its lock, and its own overrides. Everything is checked before the chat
+/// exists: a refused override or an unrunnable profile creates nothing.
+fn new_chat(
+    options: &RemoteOptions,
+    store: &mut Store,
+    config: &Config,
+    stack: &builder_config::Stack,
+    workspace: &std::path::Path,
+    request: &RunRequest,
+) -> Result<(String, SessionGuard, ProfileOverrides), ApiError> {
+    let name = stack.name();
+    let mut overrides = ProfileOverrides::default();
+    let changes = request.model.is_some() || request.overrides.is_some();
+    if changes {
+        session::edit_overrides(options, config, stack, &mut overrides, &request.edit())?;
+    }
+    let profile = ChatProfile::resolved(options, stack, &overrides)?.profile;
+    stack.config().check_run(name, &profile)?;
+    let RunAction::Message { prompt } = &request.operation else {
+        return Err(ApiError::conflict("Retry requires a saved session"));
+    };
+    let system = builder_app::bootstrap::startup::system_prompt(
+        stack,
+        workspace,
+        &options.config_home,
+        None,
+    );
+    let id = store.create(prompt, name, workspace, &system)?;
+    let guard = store.lock(&id)?;
+    if changes {
+        builder_app::session::save_record(store, &id, name, stack.base(), &overrides)?;
+    }
+    Ok((id, guard, overrides))
+}
+
+/// Record the run as the chat's current one, so status reports it and its
+/// request is not accepted twice; the oldest finished chat is forgotten past
+/// the host's bound.
+fn register(
+    shared: &Shared,
+    session: &str,
+    input: &RunInput,
+    cancel: watch::Sender<bool>,
+) -> Arc<Run> {
+    let run_id = input.request.request_id.clone();
     let run = Arc::new(Run {
         snapshot: Mutex::new(Snapshot {
             phase: Phase::Running,
-            approval_mode: Some(approval.name()),
-            operation: Some(operation),
+            approval_mode: Some(input.approval.name()),
+            operation: Some(operation_name(&input.request.operation)),
             compacting: false,
             run_id: Some(run_id.clone()),
-            session: Some(session.clone()),
+            session: Some(session.to_owned()),
             cancel: Some(cancel),
             ..Default::default()
         }),
         done: AtomicBool::new(false),
     });
+    let mut registry = locked(&shared.registry);
+    registry.remember_request(run_id);
+    registry.order.retain(|id| id != session);
+    if registry.runs.len() >= MAX_RETAINED_CHATS
+        && !registry.runs.contains_key(session)
+        && let Some(index) = registry
+            .order
+            .iter()
+            .position(|id| registry.runs[id].done.load(Ordering::Acquire))
     {
-        let mut registry = locked(&shared.registry);
-        registry.remember_request(run_id.clone());
-        registry.order.retain(|id| id != &session);
-        if registry.runs.len() >= MAX_RETAINED_CHATS
-            && !registry.runs.contains_key(&session)
-            && let Some(index) = registry
-                .order
-                .iter()
-                .position(|id| registry.runs[id].done.load(Ordering::Acquire))
-        {
-            let old = registry.order.remove(index).unwrap();
-            registry.runs.remove(&old);
-        }
-        registry.order.push_back(session.clone());
-        registry.runs.insert(session.clone(), run.clone());
+        let old = registry.order.remove(index).unwrap();
+        registry.runs.remove(&old);
     }
-    drop(gate);
-    let worker_shared = shared.clone();
-    let worker_run = run.clone();
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let spawn = std::thread::Builder::new()
+    registry.order.push_back(session.to_owned());
+    registry.runs.insert(session.to_owned(), run.clone());
+    run
+}
+
+/// Drive `input` on a thread and runtime of its own, holding the host's
+/// `permit` until it ends; `started` says whether the message was accepted.
+fn spawn_worker(
+    shared: Arc<Shared>,
+    run: Arc<Run>,
+    input: RunInput,
+    cancel: watch::Receiver<bool>,
+    started: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
         .name("builder-remote".into())
         .spawn(move || {
-            let finish = FinishRun(worker_run.clone());
+            let finish = FinishRun(run.clone());
             let _permit = permit;
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    let result = runtime.block_on(drive(
-                        worker_shared.clone(),
-                        worker_run.clone(),
-                        RunInput {
-                            store,
-                            guard,
-                            config,
-                            state,
-                            profile,
-                            small,
-                            extraction,
-                            request,
-                            workspace,
-                            trust_gate,
-                            approval,
-                            attachments,
-                        },
-                        receiver,
-                        started,
-                    ));
+                    let result =
+                        runtime.block_on(drive(shared, run.clone(), input, cancel, started));
                     // Local inference may finish on a blocking worker after its
                     // caller is cancelled. It must not retain the session lock
                     // or delay the next foreground run while the runtime drops.
@@ -610,41 +682,14 @@ async fn start(State(shared): State<Arc<Shared>>, Json(request): Json<RunRequest
                     "Host worker stopped unexpectedly; inspect the saved session before retrying"
                 ))
             }) {
-                let mut state = locked(&worker_run.snapshot);
+                let mut state = locked(&run.snapshot);
                 state.phase = Phase::Failed;
                 state.error = Some(format!("{error:#}"));
                 state.approval = None;
                 state.reply = None;
             }
-        });
-    if let Err(error) = spawn {
-        run.done.store(true, Ordering::Release);
-        let mut state = locked(&run.snapshot);
-        state.phase = Phase::Failed;
-        state.error = Some("Could not start host worker".into());
-        return failure(error.into());
-    }
-    match ready.await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error":error,"run_id":run_id,"session":session})),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Host failed to start; inspect status before resubmitting",
-            );
-        }
-    }
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"run_id":run_id,"session":session})),
-    )
-        .into_response()
+        })
+        .map(drop)
 }
 
 async fn cancelled(receiver: &mut watch::Receiver<bool>) {
@@ -737,118 +782,47 @@ async fn drive_run(
         locked(&run.snapshot).todos = store.todos(&session)?;
     }
     let policy = shared.policy(&session, &config.permissions);
-    let workspace = Workspace::open(
+    let opened = Workspace::open(
         &workspace,
         &trust_gate,
         &shared.options.config_home,
         builder_tools::WorkspacePolicy::of(&config),
-    )?;
+    )
+    .and_then(|workspace| {
+        open_agent(
+            shared, &config, workspace, profile, small, &session, approval,
+        )
+    });
+    let (mut agent, notices) = opened?;
     {
         let mut state = locked(&run.snapshot);
-        for notice in workspace.notices() {
+        for notice in notices {
             push_notice(&mut state, notice);
         }
     }
-    // Extensions that fail to load are a notice, as in the terminal.
-    let (mut agent, extensions_failed) = Agent::new(
-        Endpoint::new(profile.clone())?,
-        profile,
-        workspace,
-        session.clone(),
-        approval,
-        shared.options.max_rounds,
+    let begun = begin(
+        &run,
+        &mut state,
+        &mut agent,
+        &mut store,
+        &policy,
+        &request,
+        &attachments,
     )
-    .equip(&config, &shared.options.config_home, small)?;
-    if let Some(error) = extensions_failed {
-        push_notice(
-            &mut locked(&run.snapshot),
-            format!("Extensions unavailable: {error:#}"),
-        );
-    }
-    // The chat's routing as its last run or escalation left it, and the file
-    // contents its model has seen; this run's workspace is new.
-    if let Err(error) = state.resume_state(&store, &agent) {
-        let _ = started.send(Err(format!("{error:#}")));
-        return Err(error);
-    }
-    // Plan mode is the router's, set by the person's runs: the same proposal
-    // `/plan on` (or `/plan off`) makes, applied before the message is sent.
-    // A run that does not say leaves it as it stands, as do a compaction and
-    // a delivery of subagent reports; executing a plan ends it.
-    let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
-    let plan_mode = if request.auto_execute {
-        Some(false)
-    } else {
-        request.plan_mode
-    };
-    if by_person && let Some(on) = plan_mode {
-        let carried = state.plan_mode_for_run(&mut agent, &mut store, on).await;
-        tell(&run, &mut state);
-        match carried {
-            Ok(crossed) => {
-                if crossed {
-                    locked(&policy).clear_session_grants();
-                }
-            }
-            Err(error) => {
-                let _ = started.send(Err(format!("{error:#}")));
-                return Err(error);
-            }
-        }
-    }
-    // The workflow is the router's and saved with the chat's routing:
-    // `auto_execute` starts one, a retry goes on with a paused one, and a new
-    // message from the person ends it. Subagent reports are not one.
-    if request.auto_execute {
-        let workflow = AutomatedPlanWorkflow::new(
-            state.router.routing().max_review_cycles,
-            state.router.routing().reviewer.is_some(),
-        );
-        state.router.start_workflow(workflow);
-    } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
-        state.router.end_workflow();
-    }
-    // The browser's context meter shows the fitted window through the
-    // compaction events, so no separate notice is needed here.
-    if let RunAction::Message { prompt } = &request.operation {
-        let submitted = attachments.attach_images().and_then(|images| {
-            agent.submit_with_images_and_context(
-                &mut store,
-                prompt,
-                images,
-                attachments.context().as_deref(),
-            )
-        });
-        // Saved, though the turn waits for an inspection: the message is in
-        // the journal, so the caller is told it was accepted, and the run
-        // ends with the reason.
-        let in_journal = match &submitted {
-            Ok(()) => true,
-            Err(error) => error.is::<builder_app::agent::SavedAwaitingInspection>(),
-        };
-        if !in_journal {
-            let error = submitted.unwrap_err();
+    .await;
+    let waiting = match begun {
+        Ok(waiting) => waiting,
+        Err(error) => {
             let _ = started.send(Err(format!("{error:#}")));
             return Err(error);
         }
-        // Delivered with the message that carries them, under the chat's
-        // lock, so no other delivery or recovery takes them again.
-        if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
-            push_notice(
-                &mut locked(&run.snapshot),
-                format!(
-                    "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
-                ),
-            );
-        }
-        if let Err(error) = submitted {
-            let _ = started.send(Ok(()));
-            state.save_state(&mut store, &agent)?;
-            return Err(error);
-        }
-    }
+    };
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
+    if let Some(error) = waiting {
+        state.save_state(&mut store, &agent)?;
+        return Err(error);
+    }
     let mut emit = |event: AgentEvent| {
         locked(&policy).end_grants_on(&event);
         event_update(&run, event)
@@ -908,70 +882,23 @@ async fn drive_run(
         } else {
             None
         };
-    let task_outcome = assessment.as_ref().map(|assessment| assessment.outcome);
-    let (phase, error) = match &result {
-        None => (Phase::Paused, None),
-        Some(Ok(())) if task_outcome.is_some_and(|outcome| outcome.requires_attention()) => (
-            Phase::Failed,
-            Some(format!(
-                "Task outcome: {:?}. Inspect the saved evidence before retrying.",
-                task_outcome.unwrap()
-            )),
-        ),
-        Some(Ok(())) => (Phase::Complete, None),
-        Some(Err(error)) => (Phase::Failed, Some(format!("{error:#}"))),
-    };
-    let maintenance = phase == Phase::Complete && agent.memory.is_some();
-    {
-        let mut state = locked(&run.snapshot);
-        state.task_outcome = task_outcome;
-        if let Some(note) = assessment.as_ref().and_then(|assessment| assessment.note()) {
-            push_notice(&mut state, note);
-        }
-        state.approval = None;
-        state.reply = None;
-        state.compacting = false;
-        // A preview is never represented as a committed answer.
-        state.preview.clear();
-        state.preview_limited = false;
-        state.thinking.clear();
-        if maintenance {
-            state.phase = Phase::Maintaining;
-        }
-    }
-    if maintenance && let Some(memory) = &agent.memory {
-        let (extraction_profile, separate_endpoint) =
-            builder_app::memory::resolve_extraction_profile(
-                extraction.as_ref(),
-                &agent.profile,
-                agent.utility_profile(),
-            )?;
-        let extraction_profile = extraction_profile.clone();
-        let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
+    let ending = Ending::of(result, assessment.as_ref());
+    let maintenance = ending.phase == Phase::Complete && agent.memory.is_some();
+    ending.show(&run, assessment.as_ref(), maintenance);
+    if maintenance {
+        // A completed run stays complete when its upkeep cannot start; the
+        // chat says why, as the terminal's status does.
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => {},
-            _ = tokio::time::timeout(Duration::from_secs(105), async {
-                let guard = builder_app::memory::check_idle_extraction_guard(
-                    &extraction_provider,
-                    &extraction_profile,
-                    separate_endpoint,
-                )
-                .await;
-                if guard.should_extract() {
-                    let _ = memory
-                        .maintain(
-                            &extraction_provider,
-                            &mut store,
-                            &session,
-                            &agent.workspace,
-                            &extraction_profile,
-                        )
-                        .await;
-                } else {
-                    memory.maintain_index(&mut store, &agent.workspace).await;
+            passed = idle_pass(&agent, extraction.as_ref(), &mut store, &session) => {
+                if let Err(error) = passed {
+                    push_notice(
+                        &mut locked(&run.snapshot),
+                        format!("Memory maintenance could not start: {error:#}"),
+                    );
                 }
-            }) => {},
+            },
         }
     }
     // A terminal phase tells the browser the chat can be managed or continued,
@@ -988,8 +915,198 @@ async fn drive_run(
     drop(guard);
     run.done.store(true, Ordering::Release);
     let mut state = locked(&run.snapshot);
-    state.phase = phase;
-    state.error = error;
+    state.phase = ending.phase;
+    state.error = ending.error;
+    Ok(())
+}
+
+/// The chat's agent on `workspace`, with its memory, utility routing and
+/// extensions, and what the chat is told about them: the workspace's notices,
+/// and extensions that failed to load, as in the terminal.
+fn open_agent(
+    shared: &Shared,
+    config: &Config,
+    workspace: Workspace,
+    profile: builder_config::Profile,
+    small: Option<builder_config::Profile>,
+    session: &str,
+    approval: ApprovalMode,
+) -> Result<(Agent<Endpoint>, Vec<String>)> {
+    let mut notices = workspace.notices();
+    let (agent, extensions_failed) = Agent::new(
+        Endpoint::new(profile.clone())?,
+        profile,
+        workspace,
+        session.to_owned(),
+        approval,
+        shared.options.max_rounds,
+    )
+    .equip(config, &shared.options.config_home, small)?;
+    if let Some(error) = extensions_failed {
+        notices.push(format!("Extensions unavailable: {error:#}"));
+    }
+    Ok((agent, notices))
+}
+
+/// Bring the chat to where the request starts its run: its routing and the
+/// files its model has seen restored, plan mode and the workflow as the
+/// request has them, and its message saved. `Err` refuses the request;
+/// `Ok(Some)` is a message saved while its turn waits for an inspection, the
+/// reason the run ends at once.
+async fn begin(
+    run: &Run,
+    state: &mut builder_app::session::Session,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    policy: &Mutex<builder_app::agent::permissions::PermissionPolicy>,
+    request: &RunRequest,
+    attachments: &super::files::Attachments,
+) -> Result<Option<anyhow::Error>> {
+    // The chat's routing as its last run or escalation left it, and the file
+    // contents its model has seen; this run's workspace is new.
+    state.resume_state(store, agent)?;
+    // Plan mode is the router's, set by the person's runs: the same proposal
+    // `/plan on` (or `/plan off`) makes, applied before the message is sent.
+    // A run that does not say leaves it as it stands, as do a compaction and
+    // a delivery of subagent reports; executing a plan ends it.
+    let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
+    let plan_mode = if request.auto_execute {
+        Some(false)
+    } else {
+        request.plan_mode
+    };
+    if by_person && let Some(on) = plan_mode {
+        let carried = state.plan_mode_for_run(agent, store, on).await;
+        tell(run, state);
+        if carried? {
+            locked(policy).clear_session_grants();
+        }
+    }
+    // The workflow is the router's and saved with the chat's routing:
+    // `auto_execute` starts one, a retry goes on with a paused one, and a new
+    // message from the person ends it. Subagent reports are not one.
+    if request.auto_execute {
+        let workflow = AutomatedPlanWorkflow::new(
+            state.router.routing().max_review_cycles,
+            state.router.routing().reviewer.is_some(),
+        );
+        state.router.start_workflow(workflow);
+    } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
+        state.router.end_workflow();
+    }
+    // The browser's context meter shows the fitted window through the
+    // compaction events, so no separate notice is needed here.
+    let RunAction::Message { prompt } = &request.operation else {
+        return Ok(None);
+    };
+    let submitted = attachments.attach_images().and_then(|images| {
+        agent.submit_with_images_and_context(
+            store,
+            prompt,
+            images,
+            attachments.context().as_deref(),
+        )
+    });
+    // Saved, though the turn waits for an inspection: the message is in the
+    // journal, so the caller is told it was accepted, and the run ends with
+    // the reason.
+    if !builder_app::agent::in_journal(&submitted) {
+        return Err(submitted.unwrap_err());
+    }
+    // Delivered with the message that carries them, under the chat's lock, so
+    // no other delivery or recovery takes them again.
+    if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
+        push_notice(
+            &mut locked(&run.snapshot),
+            format!(
+                "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
+            ),
+        );
+    }
+    Ok(submitted.err())
+}
+
+/// Where a finished run leaves the chat.
+struct Ending {
+    phase: Phase,
+    error: Option<String>,
+    task_outcome: Option<builder_app::agent::completion::Outcome>,
+}
+
+impl Ending {
+    /// The end of a run that came to `result` (`None` when it was paused),
+    /// as its completion `assessment` judged it.
+    fn of(
+        result: Option<Result<()>>,
+        assessment: Option<&builder_app::agent::completion::Assessment>,
+    ) -> Self {
+        let task_outcome = assessment.map(|assessment| assessment.outcome);
+        let (phase, error) = match result {
+            None => (Phase::Paused, None),
+            Some(Ok(())) if task_outcome.is_some_and(|outcome| outcome.requires_attention()) => (
+                Phase::Failed,
+                Some(format!(
+                    "Task outcome: {:?}. Inspect the saved evidence before retrying.",
+                    task_outcome.unwrap()
+                )),
+            ),
+            Some(Ok(())) => (Phase::Complete, None),
+            Some(Err(error)) => (Phase::Failed, Some(format!("{error:#}"))),
+        };
+        Self {
+            phase,
+            error,
+            task_outcome,
+        }
+    }
+
+    /// Show the run's outcome and clear what only a live run shows; the phase
+    /// is published once the chat is released, or now as maintaining when
+    /// idle `maintenance` follows.
+    fn show(
+        &self,
+        run: &Run,
+        assessment: Option<&builder_app::agent::completion::Assessment>,
+        maintenance: bool,
+    ) {
+        let mut state = locked(&run.snapshot);
+        state.task_outcome = self.task_outcome;
+        if let Some(note) = assessment.and_then(|assessment| assessment.note()) {
+            push_notice(&mut state, note);
+        }
+        state.approval = None;
+        state.reply = None;
+        state.compacting = false;
+        // A preview is never represented as a committed answer.
+        state.preview.clear();
+        state.preview_limited = false;
+        state.thinking.clear();
+        if maintenance {
+            state.phase = Phase::Maintaining;
+        }
+    }
+}
+
+/// One idle memory pass after a completed run, within a deadline.
+async fn idle_pass(
+    agent: &Agent<Endpoint>,
+    extraction: Option<&builder_config::Profile>,
+    store: &mut Store,
+    session: &str,
+) -> Result<()> {
+    let Some(memory) = &agent.memory else {
+        return Ok(());
+    };
+    let idle = builder_app::memory::IdleExtraction::new(
+        extraction,
+        &agent.profile,
+        agent.utility_profile(),
+    )?;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(105),
+        memory.idle_pass(&idle, store, session, &agent.workspace),
+    )
+    .await;
     Ok(())
 }
 
@@ -1182,7 +1299,18 @@ fn event_update(run: &Run, event: AgentEvent) {
                     state.todos = Some(list);
                     return;
                 }
-                AgentEvent::Model(_)
+                // Every model event but activity was taken above; each is
+                // named so that a new one has to be placed here or there.
+                AgentEvent::Model(
+                    Event::Prompt { .. }
+                    | Event::Attempt { .. }
+                    | Event::Delta(_)
+                    | Event::Reasoning(_)
+                    | Event::Retry { .. }
+                    | Event::PromptProgress { .. }
+                    | Event::ToolProgress { .. }
+                    | Event::Usage(_),
+                )
                 | AgentEvent::PromptSize { .. }
                 | AgentEvent::CompactionProgress { .. } => return,
             };

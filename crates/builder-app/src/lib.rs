@@ -7,6 +7,7 @@ pub mod agent;
 pub mod bootstrap;
 pub mod code_index;
 pub mod diagnostics;
+pub mod maintenance;
 pub mod memory;
 pub mod research;
 pub mod retrieval;

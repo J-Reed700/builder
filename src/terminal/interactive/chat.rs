@@ -1,0 +1,787 @@
+//! An interactive session from its start to the person leaving it: what the
+//! composer reads between turns, and what each line asks for.
+
+use super::{
+    Attach, SessionOptions, approval_label,
+    compaction::{CompactionTask, start_compaction, wait_for_compaction},
+    composer_status, cost,
+    driver::drive_foreground,
+    handle_memory_command, handle_settings_command,
+    overrides::{handle_effort_command, handle_model_command, handle_set_command},
+    permissions::prompt_subagent_approval,
+    prepare_images, print_help_request, report, restored_answer, review,
+    routing::handle_routing_command,
+    session_commands::{
+        handle_approval_command, handle_connect_command, handle_escalate_command,
+        handle_plan_command, handle_profile_command, handle_rewind_command, handle_undo_command,
+        print_status_panel,
+    },
+    session_routing, start_idle_work, submit_prepared,
+    tasks::{InteractivePoll, handle_tasks_command, inspect_subagent_transcript},
+};
+use anyhow::Result;
+use builder::terminal::{
+    input::{Composer, Input, unknown_command},
+    ui,
+};
+use builder_app::{
+    agent::{
+        Agent, SubagentManager, estimate_history_tokens, format_subagent_completion_prompt,
+        in_journal, pending,
+    },
+    maintenance::{self, IdleWorker},
+    session,
+};
+use builder_core::domain::protocol::Role;
+use builder_core::domain::session::{JournalRepository, TurnRepository};
+use builder_core::domain::subagent::SubagentRepository;
+use builder_provider::Endpoint;
+use builder_store::Store;
+use console::style;
+use std::{
+    io::{self, IsTerminal},
+    sync::Arc,
+};
+
+/// Said when a turn closed with a tool whose outcome is not known.
+const UNCERTAIN_TOOL: &str =
+    "An interrupted tool has an uncertain outcome. Inspect the workspace before continuing.";
+
+/// An interactive session between its start and the person leaving it.
+pub(super) struct Chat<'a> {
+    agent: &'a mut Agent<Endpoint>,
+    store: &'a mut Store,
+    state: session::Session,
+    /// Idle maintenance running until the next turn ([`maintenance`]).
+    idle_work: Option<IdleWorker>,
+    /// A `/compact` running in the background; a message waits for it.
+    compaction: Option<CompactionTask>,
+    subagents: Arc<SubagentManager>,
+    editor: Composer,
+    /// Lines are read without the full-screen composer.
+    plain: bool,
+    /// A delivery of subagent reports that failed waits for the person's next
+    /// input before it is tried again, rather than failing at every prompt.
+    deliveries_held: bool,
+}
+
+/// Whether the chat goes on after a line.
+enum Flow {
+    Continue,
+    Leave,
+}
+
+impl<'a> Chat<'a> {
+    /// Open the session where it was left, and say what it holds.
+    pub(super) fn open(
+        agent: &'a mut Agent<Endpoint>,
+        store: &'a mut Store,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let SessionOptions {
+            home,
+            config_home,
+            config,
+            stack,
+            typed,
+            overrides,
+            plain_requested,
+            approval_locked,
+        } = options;
+        let mut state = session::Session::new(
+            home,
+            config_home,
+            config,
+            stack,
+            typed,
+            overrides,
+            &agent.profile,
+        )
+        .locked_read_only(approval_locked);
+        // Where the routing stood and which files the model had seen, as the
+        // session was left.
+        state.resume_state(store, agent)?;
+        ui::banner(
+            &state.profile_name,
+            &agent.profile.model,
+            agent.workspace.root(),
+            &agent.session,
+            approval_label(agent.approval),
+        );
+        if let Some(line) = session_routing(state.overrides()) {
+            eprintln!("  {}", style(ui::safe(&line)).dim());
+        }
+        show_restored(agent, store)?;
+        let subagents = SubagentManager::new(true);
+        // Subagents the last process left running are interrupted, and
+        // reports this session never received are queued; they are delivered
+        // as the composer goes idle, like any background report.
+        match subagents.recover(store, &agent.session) {
+            Ok(0) => {}
+            Ok(waiting) => eprintln!(
+                "  {waiting} subagent report{} from before the restart will be delivered.",
+                if waiting == 1 { "" } else { "s" }
+            ),
+            Err(error) => report(&error),
+        }
+        let plain = plain_requested
+            || std::env::var("TERM").is_ok_and(|term| term == "dumb")
+            || !io::stdout().is_terminal();
+        Ok(Self {
+            agent,
+            store,
+            state,
+            idle_work: None,
+            compaction: None,
+            subagents,
+            editor: Composer::default(),
+            plain,
+            deliveries_held: false,
+        })
+    }
+
+    /// Send the prompt the session was started with. It came from the command
+    /// line or a pipe, so only `--image` attaches; a file that cannot be used
+    /// leaves it unsent, and the session opens.
+    pub(super) async fn send_initial(&mut self, prompt: &str, images: &[String]) {
+        self.say(prompt, Attach::Flags(images)).await;
+    }
+
+    /// Put back in the composer a message the last process left there.
+    pub(super) fn restore_draft(&mut self) -> Result<()> {
+        if let Some(draft) = self.store.composer_draft(&self.agent.session)? {
+            self.editor.set_draft(&draft)?;
+            eprintln!("  Previous message restored as a draft; Enter sends it.");
+        }
+        Ok(())
+    }
+
+    /// Read and carry out lines until the person leaves.
+    pub(super) async fn converse(&mut self) -> Result<()> {
+        while let Some(prompt) = self.next_prompt().await? {
+            if let Flow::Leave = self.carry_out(&prompt).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop what runs in the background, and save where the session stands.
+    pub(super) async fn close(mut self) {
+        self.subagents.stop_all();
+        self.subagents
+            .wait_until_idle(std::time::Duration::from_secs(5))
+            .await;
+        maintenance::stop(&mut self.idle_work).await;
+        if let Err(error) = self.state.save_state(self.store, self.agent) {
+            report(&error);
+        }
+        eprintln!(
+            "\n  {} builder resume {}\n",
+            style("Saved. Continue with").dim(),
+            &self.agent.session[..8]
+        );
+    }
+
+    /// The next line the person sends, once what waits for them is done:
+    /// approvals subagents ask for, reports to deliver, help, and a
+    /// compaction the line has to wait for. `None` once they leave.
+    async fn next_prompt(&mut self) -> Result<Option<String>> {
+        loop {
+            let prompt = match self.read().await? {
+                Input::Submit(prompt) => {
+                    self.deliveries_held = false;
+                    prompt
+                }
+                Input::SubagentApproval => {
+                    self.answer_approval();
+                    continue;
+                }
+                Input::SubagentCompleted => {
+                    self.deliver_reports().await;
+                    continue;
+                }
+                Input::InspectSubagent(session_id) => {
+                    if let Err(error) = inspect_subagent_transcript(
+                        self.agent,
+                        self.store,
+                        &self.subagents,
+                        &session_id,
+                        self.plain,
+                    ) {
+                        report(&error);
+                    }
+                    continue;
+                }
+                Input::StopSubagent(call_id) => {
+                    if self.subagents.stop(&self.agent.session, &call_id) {
+                        println!("\n  Stopped subagent.");
+                    }
+                    continue;
+                }
+                Input::Exit => {
+                    self.cancel_compaction().await;
+                    return Ok(None);
+                }
+                // An interrupt stops a compaction, or else leaves.
+                Input::Interrupt => {
+                    if self.compaction.is_none() {
+                        return Ok(None);
+                    }
+                    self.cancel_compaction().await;
+                    continue;
+                }
+            };
+            let line = prompt.trim();
+            if line.is_empty() {
+                continue;
+            }
+            // Any help request (`/help`, `/help <cmd>`, `<cmd> help|--help|-h`,
+            // `<cmd> <subcmd> --help|-h`) renders immediately without queuing
+            // behind compaction or running the command.
+            if let Some(request) = ui::parse_help_request(line) {
+                print_help_request(request);
+                continue;
+            }
+            self.await_compaction().await;
+            return Ok(Some(prompt));
+        }
+    }
+
+    /// What the person does next, once the session is saved, a subagent's
+    /// approval is answered and idle work started.
+    async fn read(&mut self) -> Result<Input> {
+        loop {
+            maintenance::reap(&mut self.idle_work);
+            if let Err(error) = self.state.save_state(self.store, self.agent) {
+                report(&error);
+            }
+            if self.answer_approval() {
+                continue;
+            }
+            let session = &self.agent.session;
+            let messages = self.store.messages(session)?;
+            if self.idle_work.is_none()
+                && self.compaction.is_none()
+                && self.subagents.active_count(Some(session)) == 0
+                && !pending(&messages)
+            {
+                self.idle_work = start_idle_work(self.agent, &self.state);
+            }
+            let window = self.agent.effective_context().await;
+            let status = composer_status(
+                self.agent,
+                &self.state,
+                window,
+                &messages,
+                self.compaction.as_ref(),
+            );
+            // A paused turn waits for the person's /retry, /cancel, /rewind
+            // or follow-up; a report is none of those.
+            let deliver = !self.deliveries_held && !pending(&messages);
+            if self.plain {
+                // A line prompt cannot be interrupted while it waits, so a
+                // report that arrived since is delivered before the next one.
+                if deliver && self.subagents.has_pending_completions(Some(session)) {
+                    return Ok(Input::SubagentCompleted);
+                }
+                return Ok(self.editor.read_plain()?);
+            }
+            let mut poll = InteractivePoll {
+                parent_session: session.clone(),
+                main_context_used: estimate_history_tokens(&messages, &self.agent.profile),
+                main_context_window: window,
+                compaction: self.compaction.as_ref(),
+                subagents: Arc::clone(&self.subagents),
+                deliver,
+            };
+            return Ok(self.editor.read_interactive(&status, &mut poll)?);
+        }
+    }
+
+    /// Carry out one line from the person: a command, or a message.
+    async fn carry_out(&mut self, prompt: &str) -> Result<Flow> {
+        let line = prompt.trim();
+        match line {
+            "/exit" | "/quit" => return Ok(Flow::Leave),
+            "/tasks" => reported(handle_tasks_command(
+                self.agent,
+                self.store,
+                &self.subagents,
+                self.plain,
+            )),
+            "/trust" => self.trust(),
+            "/settings" | "/pipeline" => {
+                self.pause_upkeep().await;
+                reported(
+                    handle_settings_command(self.agent, self.store, &mut self.state, self.plain)
+                        .await,
+                );
+            }
+            "/status" => reported(
+                print_status_panel(self.agent, self.store, &self.state, self.idle_work.as_ref())
+                    .await,
+            ),
+            "/cost" => reported(cost::print_cost_panel(self.agent, self.store)),
+            "/history" => self.history(false)?,
+            "/history archived" => self.history(true)?,
+            "/todo" => match self.store.todos(&self.agent.session)? {
+                Some(list) => ui::print_todos(&list),
+                None => println!(
+                    "No todo list yet. The agent writes one when it is ready to implement multi-step work."
+                ),
+            },
+            "/cancel" => self.cancel().await,
+            "/compact" => self.compact().await,
+            "/clear" => self.clear().await,
+            // An automated workflow the paused turn was in goes on.
+            "/retry" => self.drive().await,
+            _ if arguments(line, "/schedule").is_some() => {
+                use crate::commands::schedules;
+                reported(schedules::parse_slash(line).and_then(|args| {
+                    schedules::handle(
+                        &args,
+                        self.store,
+                        &self.state.config,
+                        self.agent.workspace.root(),
+                        Some(&self.state.profile_name),
+                    )
+                }));
+            }
+            _ if let Some(args) = arguments(line, "/memory") => {
+                self.pause_upkeep().await;
+                handle_memory_command(
+                    args.trim(),
+                    self.agent,
+                    self.store,
+                    &mut self.state,
+                    self.plain,
+                )
+                .await;
+            }
+            _ if let Some(args) = arguments(line, "/model") => {
+                self.pause_upkeep().await;
+                let before = self.agent.profile.model.clone();
+                let chosen =
+                    handle_model_command(args, self.plain, self.agent, self.store, &mut self.state)
+                        .await;
+                self.chose_model(&before, chosen);
+            }
+            _ if let Some(args) = arguments(line, "/set") => {
+                self.pause_upkeep().await;
+                let before = self.agent.profile.model.clone();
+                let chosen =
+                    handle_set_command(args, self.agent, self.store, &mut self.state).await;
+                self.chose_model(&before, chosen);
+            }
+            _ if let Some(args) = arguments(line, "/profile") => {
+                self.pause_upkeep().await;
+                reported(
+                    handle_profile_command(args, self.agent, self.store, &mut self.state).await,
+                );
+            }
+            _ if let Some(args) = arguments(line, "/connect") => {
+                reported(handle_connect_command(args, &mut self.state));
+            }
+            _ if let Some(args) = arguments(line, "/approval") => {
+                reported(handle_approval_command(args, self.agent, &self.state));
+            }
+            _ if let Some(args) = arguments(line, "/plan") => self.plan(args).await,
+            _ if let Some(args) = arguments(line, "/escalate") => {
+                self.pause_upkeep().await;
+                reported(
+                    handle_escalate_command(args, self.agent, self.store, &mut self.state).await,
+                );
+            }
+            _ if let Some(args) = arguments(line, "/effort") => {
+                self.pause_upkeep().await;
+                reported(
+                    handle_effort_command(args, self.agent, self.store, &mut self.state).await,
+                );
+            }
+            _ if let Some(args) = arguments(line, "/routing") => {
+                self.pause_upkeep().await;
+                reported(
+                    handle_routing_command(args, self.agent, self.store, &mut self.state).await,
+                );
+            }
+            _ if arguments(line, "/rewind").is_some() => {
+                self.pause_upkeep().await;
+                let rewound = handle_rewind_command(line, self.agent, self.store, &mut self.editor);
+                self.took_back(rewound);
+            }
+            _ if arguments(line, "/undo").is_some() => {
+                self.pause_upkeep().await;
+                let undone = handle_undo_command(line, self.agent, self.store);
+                self.took_back(undone);
+            }
+            _ if let Some(path) = line.strip_prefix("/attach ")
+                && !line.contains('\n') =>
+            {
+                self.attach(path.trim()).await;
+            }
+            _ if let Some(args) = arguments(line, "/review") => reported(
+                review::handle_review_command(
+                    args,
+                    self.agent,
+                    self.store,
+                    &mut self.state,
+                    &mut self.idle_work,
+                )
+                .await,
+            ),
+            _ if let Some(args) = arguments(line, "/image") => {
+                self.pause_upkeep().await;
+                self.say(args, Attach::Command).await;
+            }
+            _ if let Some(problem) = unknown_command(line) => eprintln!("{problem}"),
+            _ => {
+                self.pause_upkeep().await;
+                self.say(prompt, Attach::Composer).await;
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Save `text` as the person's message, with the pictures `attach` finds
+    /// in it, and drive the turn it starts.
+    async fn say(&mut self, text: &str, attach: Attach<'_>) {
+        let sent = prepare_images(self.agent, text, attach)
+            .and_then(|prepared| submit_prepared(self.agent, self.store, prepared));
+        self.send(sent).await;
+    }
+
+    /// Drive the turn a message from the person started, as saving it went
+    /// ([`session::Session::person_sent`]).
+    async fn send(&mut self, sent: Result<()>) {
+        self.state.person_sent(&sent);
+        match sent {
+            Ok(()) => self.drive().await,
+            Err(error) => report(&error),
+        }
+    }
+
+    /// Drive the session's turn to its end; a failure is shown, and the chat
+    /// goes on.
+    async fn drive(&mut self) {
+        reported(
+            drive_foreground(
+                self.agent,
+                self.store,
+                true,
+                &mut self.state,
+                &mut self.idle_work,
+                Some(Arc::clone(&self.subagents)),
+            )
+            .await,
+        );
+    }
+
+    /// Stop idle maintenance before a command that changes the session or
+    /// reaches its model.
+    async fn pause_upkeep(&mut self) {
+        maintenance::stop(&mut self.idle_work).await;
+    }
+
+    /// Put a subagent's request for approval to the person; whether there was
+    /// one.
+    fn answer_approval(&self) -> bool {
+        let Some(request) = self.subagents.take_approval(Some(&self.agent.session)) else {
+            return false;
+        };
+        if !request.is_cancelled() {
+            let allowed = prompt_subagent_approval(&request);
+            let _ = request.respond(allowed);
+        }
+        true
+    }
+
+    /// Deliver the reports of subagents that finished in the background, as
+    /// a message that starts a turn.
+    async fn deliver_reports(&mut self) {
+        let completed = self.subagents.take_completions(Some(&self.agent.session));
+        if completed.is_empty() {
+            return;
+        }
+        self.pause_upkeep().await;
+        let note = format_subagent_completion_prompt(&completed);
+        println!(
+            "\n  {} {}",
+            style("◐").cyan(),
+            style(format!(
+                "{} background subagent{} finished — delivering report…",
+                completed.len(),
+                if completed.len() == 1 { "" } else { "s" }
+            ))
+            .dim()
+        );
+        let ids: Vec<String> = completed
+            .iter()
+            .map(|item| item.session_id.clone())
+            .collect();
+        let submitted = self.agent.submit(self.store, &note);
+        if !in_journal(&submitted) {
+            // Not saved: queued again, for after the next input.
+            self.subagents.requeue(completed);
+            self.deliveries_held = true;
+            reported(submitted);
+            return;
+        }
+        // In the journal now, so delivered, even when the turn waits for an
+        // inspection.
+        let marked = self.store.set_subagents_delivered(&ids, true);
+        self.subagents.settle(&ids);
+        if let Err(error) = marked {
+            report(&error.context(
+                "The reports were delivered but could not be marked so; a restart may deliver them again",
+            ));
+        }
+        match submitted {
+            Ok(()) => self.drive().await,
+            Err(error) => report(&error),
+        }
+    }
+
+    /// Stop a running compaction and wait for it to end.
+    async fn cancel_compaction(&mut self) {
+        let Some(task) = self.compaction.as_mut() else {
+            return;
+        };
+        task.cancel();
+        if let Err(error) = wait_for_compaction(&mut self.compaction).await {
+            report(&error);
+        }
+    }
+
+    /// Hold a line until a running compaction ends.
+    async fn await_compaction(&mut self) {
+        if self.compaction.is_none() {
+            return;
+        }
+        println!("\n  Message queued until context compaction finishes.");
+        match wait_for_compaction(&mut self.compaction).await {
+            Ok(true) => println!("  Context compacted · sending queued message."),
+            Ok(false) => println!("  Compaction finished · sending queued message."),
+            Err(error) => {
+                report(&error);
+                eprintln!("  Sending the queued message with the original context.");
+            }
+        }
+    }
+
+    /// `/trust`: the same review and question as `builder trust`.
+    fn trust(&mut self) {
+        use crate::commands::trust;
+        let said = trust::grant(
+            &mut self.state.config,
+            None,
+            &self.state.config_home,
+            self.agent.workspace.root(),
+            &mut trust::Prompt {
+                yes: false,
+                can_prompt: trust::may_prompt(
+                    io::stdin().is_terminal(),
+                    io::stderr().is_terminal(),
+                ),
+                input: &mut io::stdin().lock(),
+                output: &mut io::stderr(),
+            },
+        );
+        match said {
+            Ok(trust::Granted::Declined) => println!("{}", trust::Granted::Declined.message()),
+            Ok(pinned) => println!("{} It applies at the next start.", pinned.message()),
+            Err(error) => report(&error),
+        }
+    }
+
+    /// `/history`: the conversation's messages, or with `archived` those
+    /// `/clear` archived.
+    fn history(&self, archived: bool) -> Result<()> {
+        let history = if archived {
+            self.store.archived_messages(&self.agent.session)?
+        } else {
+            self.store.history_messages(&self.agent.session)?
+        };
+        for message in history.iter().filter(|m| m.role != Role::System) {
+            println!(
+                "\n{}\n{}",
+                style(&message.role).bold(),
+                ui::safe(message.content.as_deref().unwrap_or("[tool call]"))
+            );
+        }
+        Ok(())
+    }
+
+    /// `/plan`: plan mode on or off, or the plan executed in an automated
+    /// workflow.
+    async fn plan(&mut self, args: &str) {
+        self.pause_upkeep().await;
+        match handle_plan_command(args, self.agent, self.store, &mut self.state).await {
+            Ok(Some(auto)) => {
+                let sent = self.agent.submit(self.store, &auto.prompt);
+                // The workflow is the router's: it lasts through a pause and
+                // `/retry`, and is saved with the routing, until its turn ends.
+                if in_journal(&sent) {
+                    self.state.router.start_workflow(auto.workflow);
+                }
+                match sent {
+                    Ok(()) => self.drive().await,
+                    Err(error) => report(&error),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => report(&error),
+        }
+    }
+
+    /// A model the person chose (`/model`, `/set model`), once `chosen`
+    /// succeeded, is the one the router keeps to.
+    fn chose_model(&mut self, before: &str, chosen: Result<()>) {
+        match chosen {
+            Ok(()) => self
+                .state
+                .note_model_choice(before, &self.agent.profile.model),
+            Err(error) => report(&error),
+        }
+    }
+
+    /// `/cancel`: the turn left pending is closed.
+    async fn cancel(&mut self) {
+        self.pause_upkeep().await;
+        let cancelled = self.store.interrupt_turn(&self.agent.session, None);
+        if let Ok(uncertain) = &cancelled {
+            println!("Pending response cancelled. Send your next instruction when ready.");
+            if *uncertain > 0 {
+                eprintln!("{UNCERTAIN_TOOL}");
+            }
+        }
+        self.took_back(cancelled.map(|_| ()));
+    }
+
+    /// The turn an automated workflow drove was cancelled or taken back, once
+    /// `taken` succeeded: the workflow ends.
+    fn took_back(&mut self, taken: Result<()>) {
+        match taken {
+            Ok(()) => self.state.router.end_workflow(),
+            Err(error) => report(&error),
+        }
+    }
+
+    /// `/compact`: the conversation compacted in the background.
+    async fn compact(&mut self) {
+        self.pause_upkeep().await;
+        match start_compaction(self.agent, &self.state.home, &self.state.config) {
+            Ok(task) => {
+                self.compaction = Some(task);
+                println!("Compaction started · enter a message to queue it.");
+            }
+            Err(error) => report(&error),
+        }
+    }
+
+    /// `/clear`: a fresh conversation on the same session
+    /// ([`session::Session::clear`]).
+    async fn clear(&mut self) {
+        self.pause_upkeep().await;
+        let session::Cleared {
+            archived,
+            uncertain,
+        } = match self.state.clear(self.store, &self.agent.session) {
+            Ok(cleared) => cleared,
+            Err(error) => return report(&error),
+        };
+        // The new conversation's model has seen no file.
+        self.agent.workspace.restore_observed(Default::default());
+        if !self.plain {
+            use crossterm::{
+                cursor, execute,
+                terminal::{Clear, ClearType},
+            };
+            let _ = execute!(io::stdout(), cursor::MoveTo(0, 0), Clear(ClearType::All));
+        }
+        println!(
+            "Conversation cleared ({archived} messages archived); starting fresh. The transcript remains in /history archived. Workspace changes are not undone."
+        );
+        if uncertain > 0 {
+            eprintln!("{UNCERTAIN_TOOL}");
+        }
+    }
+
+    /// `/attach PATH`: the file sent as a message for the model to
+    /// acknowledge before the task.
+    async fn attach(&mut self, path: &str) {
+        self.pause_upkeep().await;
+        let read = self
+            .agent
+            .workspace
+            .execute(&builder_tools::Action::ReadFile {
+                path: path.into(),
+                start_line: None,
+                end_line: None,
+            })
+            .await;
+        let content = match read {
+            Ok(content) => content,
+            Err(error) => return report(&error),
+        };
+        let text = format!(
+            "{}{path}\n\n{content}\n\nPlease acknowledge this file; I will send my task next.",
+            builder_core::domain::markers::ATTACHMENT_HEADER
+        );
+        let sent = self.agent.submit(self.store, &text);
+        self.send(sent).await;
+    }
+}
+
+/// What the session held when it was left: how many messages, the last
+/// answer, an unfinished todo list and a paused turn.
+fn show_restored(agent: &Agent<Endpoint>, store: &Store) -> Result<()> {
+    let existing = store.messages(&agent.session)?;
+    if existing.len() > 1 {
+        eprintln!(
+            "  {}",
+            style(format!("Restored {} messages from disk", existing.len())).dim()
+        );
+        if let Some(answer) = restored_answer(&existing) {
+            println!("\n{}\n", ui::safe(answer));
+        }
+        if let Some(list) = store
+            .todos(&agent.session)?
+            .filter(|list| !list.is_finished())
+        {
+            ui::print_todos(&list);
+        }
+    }
+    if pending(&existing) {
+        eprintln!("  Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
+    }
+    Ok(())
+}
+
+/// The arguments of `line` when it is the command `name`: what follows the
+/// name, from the space on.
+fn arguments<'l>(line: &'l str, name: &str) -> Option<&'l str> {
+    let rest = line.strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
+}
+
+/// Show a command's failure; the chat goes on.
+fn reported<T>(result: Result<T>) {
+    if let Err(error) = result {
+        report(&error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arguments;
+
+    #[test]
+    fn a_command_takes_what_follows_its_name_from_the_space_on() {
+        assert_eq!(arguments("/model", "/model"), Some(""));
+        assert_eq!(arguments("/model qwen", "/model"), Some(" qwen"));
+        assert_eq!(arguments("/settings", "/set"), None);
+        assert_eq!(arguments("/models", "/model"), None);
+        assert_eq!(arguments("hello /model", "/model"), None);
+    }
+}

@@ -7,7 +7,9 @@ use crate::retrieval::embedding::EmbeddingRuntime;
 use anyhow::{Result, ensure};
 use builder_config::PipelineSettings;
 use builder_core::domain::{
-    code_index::{CodeChunk, CodeIndexRepository, CodeQuerySource, CodeQueryTelemetry},
+    code_index::{
+        CodeChunk, CodeHistoryEntry, CodeIndexRepository, CodeQuerySource, CodeQueryTelemetry,
+    },
     memory::{MemoryRepository, cosine},
     protocol::{Message, Role},
 };
@@ -54,218 +56,39 @@ pub async fn search_with_trace(
         "Code search query needs 1–1000 bytes"
     );
     let scope = scope(workspace);
-    // A foreground index query publishes a current lexical generation before
-    // ranking when no other holder is writing this checkout; background
-    // refresh makes this normally a content-hash no-op. The writer lock is
-    // released before ranking so maintenance is never held behind a search.
-    let history_available = match store.try_code_index_lock(&scope)? {
-        Some(writer) => {
-            refresh_locked(store, &writer, workspace, settings)?;
-            if settings.code_history {
-                Some(refresh_history_locked(store, &writer, workspace, settings).await)
-            } else {
-                None
-            }
-        }
-        None if settings.code_history => Some(store.code_history_available(&scope)),
-        None => None,
-    };
+    let history_available = refresh(store, &scope, workspace, settings).await?;
     let terms = query_terms(query);
     ensure!(
         !terms.is_empty(),
         "Code search query needs an identifier or word"
     );
-    let lexical =
-        store.code_index_lexical(&scope, &terms, settings.code_index_lexical_candidates)?;
-    let mut ranked: HashMap<String, Ranked> = HashMap::new();
-    for (rank, (chunk, bm25)) in lexical.into_iter().enumerate() {
-        let entry = ranked
-            .entry(chunk.id.clone())
-            .or_insert_with(|| Ranked::new(chunk));
-        entry.score += reciprocal(rank, 1.0);
-        entry.lexical_rank = Some(rank + 1);
-        entry.bm25 = Some(bm25);
-    }
-    for (rank, (chunk, symbol, role)) in store
-        .code_index_symbol_chunks(&scope, &terms, settings.code_index_exact_candidates)?
-        .into_iter()
-        .enumerate()
-    {
-        let entry = ranked
-            .entry(chunk.id.clone())
-            .or_insert_with(|| Ranked::new(chunk));
-        if entry.exact_rank.is_none() {
-            entry.score += reciprocal(rank, 1.35);
-            entry.exact_rank = Some(rank + 1);
-            entry.exact_symbol = Some(symbol);
-            entry.exact_role = Some(role);
-        }
-    }
 
-    let (history_hits, history_error) = match history_available {
-        Some(available) => match available {
-            Ok(true) => (
-                store.code_history_lexical(&scope, &terms, settings.code_index_history_results)?,
-                None,
-            ),
-            Ok(false) => (Vec::new(), None),
-            Err(error) => (Vec::new(), Some(clip(&error.to_string(), 300))),
-        },
-        None => (Vec::new(), None),
-    };
-    let mut history_paths = HashMap::<String, usize>::new();
-    for (rank, (entry, _)) in history_hits.iter().enumerate() {
-        for path in &entry.paths {
-            history_paths
-                .entry(path.clone())
-                .and_modify(|old| *old = (*old).min(rank + 1))
-                .or_insert(rank + 1);
-        }
-    }
-    let mut paths = history_paths
-        .iter()
-        .map(|(path, rank)| (path.clone(), *rank))
-        .collect::<Vec<_>>();
-    paths.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
-    let paths = paths
-        .into_iter()
-        .take(settings.code_index_history_results)
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
-    for chunk in
-        store.code_index_chunks_for_paths(&scope, &paths, settings.code_index_chunks_per_file)?
-    {
-        let rank = history_paths[&chunk.path];
-        let entry = ranked
-            .entry(chunk.id.clone())
-            .or_insert_with(|| Ranked::new(chunk));
-        entry.score += reciprocal(rank - 1, 0.7);
-        entry.history_rank = Some(rank);
-    }
-
+    let mut ranked = Candidates::new();
+    rank_lexical(&*store, &scope, &terms, settings, &mut ranked)?;
+    let history = rank_history(
+        &*store,
+        &scope,
+        &terms,
+        settings,
+        history_available,
+        &mut ranked,
+    )?;
     let semantic_fingerprint = embeddings.and_then(EmbeddingRuntime::fingerprint);
     let semantic_coverage = semantic_fingerprint
         .map(|fingerprint| store.code_index_vector_coverage(&scope, fingerprint))
         .transpose()?;
-    let mut semantic_available = false;
-    let mut dense_seed = Vec::new();
-    if settings.code_index_semantic
-        && let Some(embeddings) = embeddings
-        && let Some(fingerprint) = embeddings.fingerprint()
-        && let Some(query_vector) = embeddings.embed(query, true).await
-    {
-        semantic_available = true;
-        let minimum = settings.code_index_min_similarity_percent as f64 / 100.0;
-        let mut dense = store
-            .code_index_dense(&scope, fingerprint, settings.code_index_max_chunks)?
-            .into_iter()
-            .filter_map(|(chunk, vector)| {
-                cosine(&query_vector, &vector)
-                    .ok()
-                    .map(|score| (chunk, score))
-            })
-            .filter(|(_, score)| *score >= minimum)
-            .collect::<Vec<_>>();
-        dense.sort_by(|left, right| {
-            right
-                .1
-                .total_cmp(&left.1)
-                .then_with(|| left.0.path.cmp(&right.0.path))
-                .then_with(|| left.0.start_line.cmp(&right.0.start_line))
-                .then_with(|| left.0.id.cmp(&right.0.id))
-        });
-        dense.truncate(settings.code_index_dense_candidates);
-        dense_seed.extend(dense.iter().take(4).map(|(chunk, _)| chunk.clone()));
-        for (rank, (chunk, similarity)) in dense.into_iter().enumerate() {
-            let entry = ranked
-                .entry(chunk.id.clone())
-                .or_insert_with(|| Ranked::new(chunk));
-            entry.score += reciprocal(rank, 1.0);
-            entry.semantic_rank = Some(rank + 1);
-            entry.similarity = Some(similarity);
-        }
-    }
+    let dense_seed =
+        rank_semantic(&*store, &scope, embeddings, settings, query, &mut ranked).await?;
+    let semantic_available = dense_seed.is_some();
+    expand_graph(
+        &*store,
+        &scope,
+        settings,
+        dense_seed.as_deref().unwrap_or_default(),
+        &mut ranked,
+    )?;
+    count_exact_hits(&terms, &mut ranked);
 
-    let mut preliminary = ranked.values().collect::<Vec<_>>();
-    preliminary.sort_by(|left, right| compare_ranked(left, right));
-    let mut frontier = preliminary
-        .into_iter()
-        .filter(|candidate| {
-            candidate.lexical_rank.is_some()
-                || candidate.exact_rank.is_some()
-                || candidate.semantic_rank.is_some()
-        })
-        .map(|candidate| &candidate.chunk)
-        .chain(dense_seed.iter())
-        .flat_map(|chunk| chunk.symbols.iter())
-        .filter(|symbol| symbol.len() >= 3)
-        .take(settings.code_index_graph_symbols)
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut expanded = BTreeSet::new();
-    for hop in 1..=settings.code_index_graph_hops {
-        let graph_terms = frontier
-            .into_iter()
-            .filter(|symbol| expanded.insert(symbol.clone()))
-            .take(settings.code_index_graph_symbols)
-            .collect::<Vec<_>>();
-        if graph_terms.is_empty() {
-            break;
-        }
-        let mut next = BTreeSet::new();
-        for (rank, (chunk, symbol, role)) in store
-            .code_index_symbol_chunks(&scope, &graph_terms, settings.code_index_graph_candidates)?
-            .into_iter()
-            .enumerate()
-        {
-            next.extend(
-                chunk
-                    .symbols
-                    .iter()
-                    .chain(&chunk.references)
-                    .filter(|symbol| symbol.len() >= 3 && !expanded.contains(*symbol))
-                    .take(settings.code_index_graph_symbols)
-                    .cloned(),
-            );
-            let entry = ranked
-                .entry(chunk.id.clone())
-                .or_insert_with(|| Ranked::new(chunk));
-            if entry.graph_hop.is_none() {
-                entry.score += reciprocal(rank, 0.45 / hop as f64);
-                entry.graph_rank = Some(rank + 1);
-                entry.graph_hop = Some(hop);
-                entry.graph_symbol = Some(symbol);
-                entry.graph_role = Some(role);
-            }
-        }
-        frontier = next;
-    }
-
-    let normalized_terms = terms
-        .iter()
-        .map(|term| term.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    for candidate in ranked.values_mut() {
-        let exact_symbols = candidate
-            .chunk
-            .symbols
-            .iter()
-            .filter(|symbol| {
-                normalized_terms.contains(&symbol.to_ascii_lowercase())
-                    || identifier_parts(symbol)
-                        .iter()
-                        .any(|part| normalized_terms.contains(part))
-            })
-            .count();
-        let path = candidate.chunk.path.to_ascii_lowercase();
-        let path_hits = normalized_terms
-            .iter()
-            .filter(|term| path.contains(term.as_str()))
-            .count();
-        candidate.exact_hits = exact_symbols + path_hits;
-        // Exact matches already contribute through their ranked retrieval
-        // channel. Count metadata hits for diagnostics without a second vote.
-    }
     let mut candidates = ranked.into_values().collect::<Vec<_>>();
     candidates.sort_by(compare_ranked);
     let candidate_count = candidates.len();
@@ -276,56 +99,11 @@ pub async fn search_with_trace(
         "exact_rank": candidate.exact_rank, "graph_rank": candidate.graph_rank, "graph_hop": candidate.graph_hop,
         "score": candidate.score,
     })).collect();
-
     let limit = requested_limit
         .unwrap_or(settings.code_search_results)
         .clamp(1, settings.code_search_results.min(20));
-    let mut file_counts = HashMap::<String, usize>::new();
-    let mut results = Vec::new();
-    let mut stale_paths = BTreeSet::new();
-    for candidate in candidates {
-        if results.len() == limit {
-            break;
-        }
-        let count = file_counts.entry(candidate.chunk.path.clone()).or_default();
-        if *count >= settings.code_index_chunks_per_file {
-            continue;
-        }
-        let fresh = workspace
-            .source_hash(&candidate.chunk.path)
-            .is_ok_and(|hash| hash == candidate.chunk.file_hash);
-        if !fresh {
-            stale_paths.insert(candidate.chunk.path.clone());
-            continue;
-        }
-        *count += 1;
-        let reasons = json!({
-            "exact_hits":candidate.exact_hits,
-            "exact_rank":candidate.exact_rank,
-            "exact_symbol":candidate.exact_symbol,
-            "exact_role":candidate.exact_role,
-            "lexical_rank":candidate.lexical_rank,
-            "semantic_rank":candidate.semantic_rank,
-            "graph_rank":candidate.graph_rank,
-            "graph_hop":candidate.graph_hop,
-            "graph_symbol":candidate.graph_symbol,
-            "graph_role":candidate.graph_role,
-            "history_rank":candidate.history_rank,
-            "cosine_similarity":candidate.similarity,
-            "rrf_score":candidate.score,
-        });
-        results.push(json!({
-            "path":candidate.chunk.path,
-            "lines":[candidate.chunk.start_line,candidate.chunk.end_line],
-            "language":candidate.chunk.language,
-            "kind":candidate.chunk.kind,
-            "symbols":candidate.chunk.symbols,
-            "source_hash":candidate.chunk.file_hash,
-            "freshness":"validated_against_current_workspace",
-            "ranking":reasons,
-            "excerpt":clip(&candidate.chunk.content, 1400),
-        }));
-    }
+    let (results, stale_paths) = select(candidates, workspace, settings, limit);
+
     // Stale pruning and telemetry are optional writes: when another holder is
     // publishing, validated results are already correct without them.
     let writer = store.try_code_index_lock(&scope)?;
@@ -379,8 +157,8 @@ pub async fn search_with_trace(
         },
         "history":{
             "enabled":settings.code_history,
-            "error":history_error,
-            "matches":history_hits.iter().take(8).map(|(entry,bm25)|json!({
+            "error":history.error,
+            "matches":history.hits.iter().take(8).map(|(entry,bm25)|json!({
                 "revision":entry.revision,
                 "unix_time":entry.unix_time,
                 "subject":entry.subject,
@@ -397,6 +175,336 @@ pub async fn search_with_trace(
         "usage":"Navigation evidence only. Read the returned current range before editing; tests and runtime checks establish behavior.",
     });
     Ok((serde_json::to_string(&value)?, trace))
+}
+
+/// The chunks every retrieval channel has found so far, by chunk id; each
+/// channel adds its reciprocal-rank vote to the chunk's score.
+type Candidates = HashMap<String, Ranked>;
+
+/// The candidate for `chunk`, added when no channel found it before.
+fn candidate(ranked: &mut Candidates, chunk: CodeChunk) -> &mut Ranked {
+    ranked
+        .entry(chunk.id.clone())
+        .or_insert_with(|| Ranked::new(chunk))
+}
+
+/// Publish a current lexical generation before ranking when no other holder
+/// is writing this checkout; background refresh makes this normally a
+/// content-hash no-op. The writer lock is released before ranking so
+/// maintenance is never held behind a search. When commit history is on,
+/// whether it can be searched comes back.
+async fn refresh(
+    store: &mut impl CodeIndexRepository,
+    scope: &str,
+    workspace: &Workspace,
+    settings: &PipelineSettings,
+) -> Result<Option<Result<bool>>> {
+    Ok(match store.try_code_index_lock(scope)? {
+        Some(writer) => {
+            refresh_locked(store, &writer, workspace, settings)?;
+            if settings.code_history {
+                Some(refresh_history_locked(store, &writer, workspace, settings).await)
+            } else {
+                None
+            }
+        }
+        None if settings.code_history => Some(store.code_history_available(scope)),
+        None => None,
+    })
+}
+
+/// Rank the chunks whose text matches the query's terms, and those that
+/// define or use a symbol it names.
+fn rank_lexical(
+    store: &impl CodeIndexRepository,
+    scope: &str,
+    terms: &[String],
+    settings: &PipelineSettings,
+    ranked: &mut Candidates,
+) -> Result<()> {
+    let lexical = store.code_index_lexical(scope, terms, settings.code_index_lexical_candidates)?;
+    for (rank, (chunk, bm25)) in lexical.into_iter().enumerate() {
+        let entry = candidate(ranked, chunk);
+        entry.score += reciprocal(rank, 1.0);
+        entry.lexical_rank = Some(rank + 1);
+        entry.bm25 = Some(bm25);
+    }
+    let symbols =
+        store.code_index_symbol_chunks(scope, terms, settings.code_index_exact_candidates)?;
+    for (rank, (chunk, symbol, role)) in symbols.into_iter().enumerate() {
+        let entry = candidate(ranked, chunk);
+        if entry.exact_rank.is_none() {
+            entry.score += reciprocal(rank, 1.35);
+            entry.exact_rank = Some(rank + 1);
+            entry.exact_symbol = Some(symbol);
+            entry.exact_role = Some(role);
+        }
+    }
+    Ok(())
+}
+
+/// The commits that match a query, and why history could not be searched
+/// when it could not.
+struct History {
+    hits: Vec<(CodeHistoryEntry, f64)>,
+    error: Option<String>,
+}
+
+/// Rank the chunks of the files that the commits matching the query
+/// changed, each by the best commit that changed it.
+fn rank_history(
+    store: &impl CodeIndexRepository,
+    scope: &str,
+    terms: &[String],
+    settings: &PipelineSettings,
+    available: Option<Result<bool>>,
+    ranked: &mut Candidates,
+) -> Result<History> {
+    let (hits, error) = match available {
+        Some(Ok(true)) => (
+            store.code_history_lexical(scope, terms, settings.code_index_history_results)?,
+            None,
+        ),
+        Some(Err(error)) => (Vec::new(), Some(clip(&error.to_string(), 300))),
+        Some(Ok(false)) | None => (Vec::new(), None),
+    };
+    let mut best = HashMap::<String, usize>::new();
+    for (rank, (entry, _)) in hits.iter().enumerate() {
+        for path in &entry.paths {
+            best.entry(path.clone())
+                .and_modify(|old| *old = (*old).min(rank + 1))
+                .or_insert(rank + 1);
+        }
+    }
+    let mut paths = best
+        .iter()
+        .map(|(path, rank)| (path.clone(), *rank))
+        .collect::<Vec<_>>();
+    paths.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    let paths = paths
+        .into_iter()
+        .take(settings.code_index_history_results)
+        .map(|(path, _)| path)
+        .collect::<Vec<_>>();
+    for chunk in
+        store.code_index_chunks_for_paths(scope, &paths, settings.code_index_chunks_per_file)?
+    {
+        let rank = best[&chunk.path];
+        let entry = candidate(ranked, chunk);
+        entry.score += reciprocal(rank - 1, 0.7);
+        entry.history_rank = Some(rank);
+    }
+    Ok(History { hits, error })
+}
+
+/// Rank the chunks whose embeddings lie nearest the query's, when semantic
+/// search is on and the query could be embedded. The nearest few come back
+/// to seed the symbol graph; `None` when the channel was not used.
+async fn rank_semantic(
+    store: &impl CodeIndexRepository,
+    scope: &str,
+    embeddings: Option<&EmbeddingRuntime>,
+    settings: &PipelineSettings,
+    query: &str,
+    ranked: &mut Candidates,
+) -> Result<Option<Vec<CodeChunk>>> {
+    if !settings.code_index_semantic {
+        return Ok(None);
+    }
+    let Some(embeddings) = embeddings else {
+        return Ok(None);
+    };
+    let Some(fingerprint) = embeddings.fingerprint() else {
+        return Ok(None);
+    };
+    let Some(query_vector) = embeddings.embed(query, true).await else {
+        return Ok(None);
+    };
+    let minimum = settings.code_index_min_similarity_percent as f64 / 100.0;
+    let mut dense = store
+        .code_index_dense(scope, fingerprint, settings.code_index_max_chunks)?
+        .into_iter()
+        .filter_map(|(chunk, vector)| {
+            cosine(&query_vector, &vector)
+                .ok()
+                .map(|score| (chunk, score))
+        })
+        .filter(|(_, score)| *score >= minimum)
+        .collect::<Vec<_>>();
+    dense.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.path.cmp(&right.0.path))
+            .then_with(|| left.0.start_line.cmp(&right.0.start_line))
+            .then_with(|| left.0.id.cmp(&right.0.id))
+    });
+    dense.truncate(settings.code_index_dense_candidates);
+    let seed = dense
+        .iter()
+        .take(4)
+        .map(|(chunk, _)| chunk.clone())
+        .collect();
+    for (rank, (chunk, similarity)) in dense.into_iter().enumerate() {
+        let entry = candidate(ranked, chunk);
+        entry.score += reciprocal(rank, 1.0);
+        entry.semantic_rank = Some(rank + 1);
+        entry.similarity = Some(similarity);
+    }
+    Ok(Some(seed))
+}
+
+/// Follow the symbols of the direct matches and the semantic `seed` through
+/// the chunks that define or reference them, for a bounded number of hops;
+/// each hop's vote counts for less.
+fn expand_graph(
+    store: &impl CodeIndexRepository,
+    scope: &str,
+    settings: &PipelineSettings,
+    seed: &[CodeChunk],
+    ranked: &mut Candidates,
+) -> Result<()> {
+    let mut preliminary = ranked.values().collect::<Vec<_>>();
+    preliminary.sort_by(|left, right| compare_ranked(left, right));
+    let mut frontier = preliminary
+        .into_iter()
+        .filter(|candidate| {
+            candidate.lexical_rank.is_some()
+                || candidate.exact_rank.is_some()
+                || candidate.semantic_rank.is_some()
+        })
+        .map(|candidate| &candidate.chunk)
+        .chain(seed)
+        .flat_map(|chunk| chunk.symbols.iter())
+        .filter(|symbol| symbol.len() >= 3)
+        .take(settings.code_index_graph_symbols)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut expanded = BTreeSet::new();
+    for hop in 1..=settings.code_index_graph_hops {
+        let graph_terms = frontier
+            .into_iter()
+            .filter(|symbol| expanded.insert(symbol.clone()))
+            .take(settings.code_index_graph_symbols)
+            .collect::<Vec<_>>();
+        if graph_terms.is_empty() {
+            break;
+        }
+        let mut next = BTreeSet::new();
+        let linked = store.code_index_symbol_chunks(
+            scope,
+            &graph_terms,
+            settings.code_index_graph_candidates,
+        )?;
+        for (rank, (chunk, symbol, role)) in linked.into_iter().enumerate() {
+            next.extend(
+                chunk
+                    .symbols
+                    .iter()
+                    .chain(&chunk.references)
+                    .filter(|symbol| symbol.len() >= 3 && !expanded.contains(*symbol))
+                    .take(settings.code_index_graph_symbols)
+                    .cloned(),
+            );
+            let entry = candidate(ranked, chunk);
+            if entry.graph_hop.is_none() {
+                entry.score += reciprocal(rank, 0.45 / hop as f64);
+                entry.graph_rank = Some(rank + 1);
+                entry.graph_hop = Some(hop);
+                entry.graph_symbol = Some(symbol);
+                entry.graph_role = Some(role);
+            }
+        }
+        frontier = next;
+    }
+    Ok(())
+}
+
+/// Count each candidate's symbols and path that name a query term. Exact
+/// matches already contribute through their ranked retrieval channel; the
+/// count is for diagnostics, without a second vote.
+fn count_exact_hits(terms: &[String], ranked: &mut Candidates) {
+    let normalized_terms = terms
+        .iter()
+        .map(|term| term.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for candidate in ranked.values_mut() {
+        let exact_symbols = candidate
+            .chunk
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                normalized_terms.contains(&symbol.to_ascii_lowercase())
+                    || identifier_parts(symbol)
+                        .iter()
+                        .any(|part| normalized_terms.contains(part))
+            })
+            .count();
+        let path = candidate.chunk.path.to_ascii_lowercase();
+        let path_hits = normalized_terms
+            .iter()
+            .filter(|term| path.contains(term.as_str()))
+            .count();
+        candidate.exact_hits = exact_symbols + path_hits;
+    }
+}
+
+/// The best `limit` candidates, a bounded number from each file, each
+/// checked against its file as it is now. The paths whose index was stale
+/// come back with them.
+fn select(
+    candidates: Vec<Ranked>,
+    workspace: &Workspace,
+    settings: &PipelineSettings,
+    limit: usize,
+) -> (Vec<serde_json::Value>, BTreeSet<String>) {
+    let mut file_counts = HashMap::<String, usize>::new();
+    let mut results = Vec::new();
+    let mut stale_paths = BTreeSet::new();
+    for candidate in candidates {
+        if results.len() == limit {
+            break;
+        }
+        let count = file_counts.entry(candidate.chunk.path.clone()).or_default();
+        if *count >= settings.code_index_chunks_per_file {
+            continue;
+        }
+        let fresh = workspace
+            .source_hash(&candidate.chunk.path)
+            .is_ok_and(|hash| hash == candidate.chunk.file_hash);
+        if !fresh {
+            stale_paths.insert(candidate.chunk.path.clone());
+            continue;
+        }
+        *count += 1;
+        let reasons = json!({
+            "exact_hits":candidate.exact_hits,
+            "exact_rank":candidate.exact_rank,
+            "exact_symbol":candidate.exact_symbol,
+            "exact_role":candidate.exact_role,
+            "lexical_rank":candidate.lexical_rank,
+            "semantic_rank":candidate.semantic_rank,
+            "graph_rank":candidate.graph_rank,
+            "graph_hop":candidate.graph_hop,
+            "graph_symbol":candidate.graph_symbol,
+            "graph_role":candidate.graph_role,
+            "history_rank":candidate.history_rank,
+            "cosine_similarity":candidate.similarity,
+            "rrf_score":candidate.score,
+        });
+        results.push(json!({
+            "path":candidate.chunk.path,
+            "lines":[candidate.chunk.start_line,candidate.chunk.end_line],
+            "language":candidate.chunk.language,
+            "kind":candidate.chunk.kind,
+            "symbols":candidate.chunk.symbols,
+            "source_hash":candidate.chunk.file_hash,
+            "freshness":"validated_against_current_workspace",
+            "ranking":reasons,
+            "excerpt":clip(&candidate.chunk.content, 1400),
+        }));
+    }
+    (results, stale_paths)
 }
 
 /// A nonblocking foreground packet. It only reads an already published lexical

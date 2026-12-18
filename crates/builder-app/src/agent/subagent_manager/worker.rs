@@ -4,7 +4,7 @@ use super::{
     SubagentManager,
     approvals::ApprovalRequestMeta,
     format::{excerpt, format_activity},
-    types::{ActiveWorkerGuard, FinalizePayload, WorkerMetrics},
+    types::{ActiveWorkerGuard, WorkerEnd, WorkerMetrics},
 };
 use crate::agent::{
     Agent, AgentEvent, Approval, ApprovalMode, Repositories,
@@ -124,9 +124,7 @@ pub(super) struct SpawnWorkerContext<'a> {
     pub(super) approval_mode: ApprovalMode,
     pub(super) endpoint_key: &'a str,
     pub(super) slot_budget: usize,
-    pub(super) started_at: Instant,
     pub(super) cancel_rx: watch::Receiver<bool>,
-    pub(super) detach_rx: &'a watch::Receiver<bool>,
 }
 
 pub(super) fn run_spawned_worker<S: Repositories>(
@@ -143,31 +141,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
         Ok(rt) => rt,
         Err(err) => {
             let msg = format!("Failed to start subagent runtime: {err:#}");
-            let fg_tx = guard.take_fg_tx();
-            guard.disarm();
-            manager.finalize_entry(
-                child_store,
-                FinalizePayload {
-                    session_id: ctx.session_id,
-                    call_id: ctx.call_id,
-                    parent_id: ctx.parent_session,
-                    description: ctx.description,
-                    model: &ctx.profile.model,
-                    isolation: ctx.isolation,
-                    status: SubagentStatus::Failed,
-                    actions: 0,
-                    context_used: 0,
-                    context_window: Some(ctx.profile.context_tokens),
-                    total_tokens: 0,
-                    elapsed: ctx.started_at.elapsed(),
-                    summary: None,
-                    error: Some(&msg),
-                    report: format!("ERROR: {msg}"),
-                    tool_outcome: ToolOutcome::Failed,
-                },
-                fg_tx,
-                ctx.detach_rx,
-            );
+            guard.fail(child_store, &msg);
             return;
         }
     };
@@ -178,18 +152,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             .acquire_slot(ctx.endpoint_key, ctx.slot_budget, &mut ctx.cancel_rx)
             .await
         else {
-            finalize_stopped(
-                manager,
-                child_store,
-                guard,
-                &ctx,
-                WorkerMetrics {
-                    actions: 0,
-                    context_used: 0,
-                    context_window: ctx.profile.context_tokens,
-                    total_tokens: 0,
-                },
-            );
+            guard.stop(child_store, None);
             return;
         };
         if !manager
@@ -197,18 +160,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             .wait_for_inflight_switch(ctx.endpoint_key, &mut ctx.cancel_rx)
             .await
         {
-            finalize_stopped(
-                manager,
-                child_store,
-                guard,
-                &ctx,
-                WorkerMetrics {
-                    actions: 0,
-                    context_used: 0,
-                    context_window: ctx.profile.context_tokens,
-                    total_tokens: 0,
-                },
-            );
+            guard.stop(child_store, None);
             return;
         }
 
@@ -218,31 +170,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
                 Ok(wt) => Some(wt),
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    let fg_tx = guard.take_fg_tx();
-                    guard.disarm();
-                    manager.finalize_entry(
-                        child_store,
-                        FinalizePayload {
-                            session_id: ctx.session_id,
-                            call_id: ctx.call_id,
-                            parent_id: ctx.parent_session,
-                            description: ctx.description,
-                            model: &ctx.profile.model,
-                            isolation: ctx.isolation,
-                            status: SubagentStatus::Failed,
-                            actions: 0,
-                            context_used: 0,
-                            context_window: Some(ctx.profile.context_tokens),
-                            total_tokens: 0,
-                            elapsed: ctx.started_at.elapsed(),
-                            summary: None,
-                            error: Some(&msg),
-                            report: format!("ERROR: {msg}"),
-                            tool_outcome: ToolOutcome::Failed,
-                        },
-                        fg_tx,
-                        ctx.detach_rx,
-                    );
+                    guard.fail(child_store, &msg);
                     return;
                 }
             },
@@ -259,31 +187,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
                     let _ = wt.cleanup();
                 }
                 let msg = format!("{err:#}");
-                let fg_tx = guard.take_fg_tx();
-                guard.disarm();
-                manager.finalize_entry(
-                    child_store,
-                    FinalizePayload {
-                        session_id: ctx.session_id,
-                        call_id: ctx.call_id,
-                        parent_id: ctx.parent_session,
-                        description: ctx.description,
-                        model: &ctx.profile.model,
-                        isolation: ctx.isolation,
-                        status: SubagentStatus::Failed,
-                        actions: 0,
-                        context_used: 0,
-                        context_window: Some(ctx.profile.context_tokens),
-                        total_tokens: 0,
-                        elapsed: ctx.started_at.elapsed(),
-                        summary: None,
-                        error: Some(&msg),
-                        report: format!("ERROR: {msg}"),
-                        tool_outcome: ToolOutcome::Failed,
-                    },
-                    fg_tx,
-                    ctx.detach_rx,
-                );
+                guard.fail(child_store, &msg);
                 return;
             }
         };
@@ -369,17 +273,14 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             if let Some(wt) = worktree.as_mut() {
                 let _ = wt.cleanup();
             }
-            finalize_stopped(
-                manager,
+            guard.stop(
                 child_store,
-                guard,
-                &ctx,
-                WorkerMetrics {
+                Some(WorkerMetrics {
                     actions: progress.actions,
                     context_used: progress.context_used,
                     context_window,
                     total_tokens: progress.total_tokens,
-                },
+                }),
             );
             return;
         }
@@ -482,30 +383,21 @@ pub(super) fn run_spawned_worker<S: Repositories>(
                     Err(err) => {
                         let _ = wt.cleanup();
                         let msg = format!("{err:#}");
-                        let fg_tx = guard.take_fg_tx();
-                        guard.disarm();
-                        manager.finalize_entry(
+                        guard.finish(
                             child_store,
-                            FinalizePayload {
-                                session_id: ctx.session_id,
-                                call_id: ctx.call_id,
-                                parent_id: ctx.parent_session,
-                                description: ctx.description,
-                                model: &ctx.profile.model,
-                                isolation: ctx.isolation,
+                            WorkerEnd {
                                 status: SubagentStatus::Failed,
-                                actions: calls,
-                                context_used: ctx_used,
-                                context_window: Some(context_window),
-                                total_tokens,
-                                elapsed: ctx.started_at.elapsed(),
+                                metrics: Some(WorkerMetrics {
+                    actions: calls,
+                    context_used: ctx_used,
+                    context_window,
+                    total_tokens,
+                }),
                                 summary: None,
                                 error: Some(&msg),
                                 report: format!("ERROR: Worktree subagent stopped before reporting: {msg}"),
                                 tool_outcome: ToolOutcome::Failed,
                             },
-                            fg_tx,
-                            ctx.detach_rx,
                         );
                         return;
                     }
@@ -556,82 +448,34 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             }
         };
 
-        let fg_tx = guard.take_fg_tx();
-        guard.disarm();
-        manager.finalize_entry(
+        guard.finish(
             child_store,
-            FinalizePayload {
-                session_id: ctx.session_id,
-                call_id: ctx.call_id,
-                parent_id: ctx.parent_session,
-                description: ctx.description,
-                model: &ctx.profile.model,
-                isolation: ctx.isolation,
+            WorkerEnd {
                 status,
-                actions: calls,
-                context_used: ctx_used,
-                context_window: Some(context_window),
-                total_tokens,
-                elapsed: ctx.started_at.elapsed(),
+                metrics: Some(WorkerMetrics {
+                    actions: calls,
+                    context_used: ctx_used,
+                    context_window,
+                    total_tokens,
+                }),
                 summary: summary.as_deref(),
                 error: error_text.as_deref(),
                 report: report_text,
                 tool_outcome,
             },
-            fg_tx,
-            ctx.detach_rx,
         );
     });
 }
 
-fn finalize_stopped<S: Repositories>(
-    manager: &SubagentManager,
-    child_store: &mut S,
-    guard: &mut ActiveWorkerGuard,
-    ctx: &SpawnWorkerContext<'_>,
-    metrics: WorkerMetrics,
-) {
-    let msg = "Stopped by user";
-    let fg_tx = guard.take_fg_tx();
-    guard.disarm();
-    manager.finalize_entry(
-        child_store,
-        FinalizePayload {
-            session_id: ctx.session_id,
-            call_id: ctx.call_id,
-            parent_id: ctx.parent_session,
-            description: ctx.description,
-            model: &ctx.profile.model,
-            isolation: ctx.isolation,
-            status: SubagentStatus::Stopped,
-            actions: metrics.actions,
-            context_used: metrics.context_used,
-            context_window: Some(metrics.context_window),
-            total_tokens: metrics.total_tokens,
-            elapsed: ctx.started_at.elapsed(),
-            summary: None,
-            error: Some(msg),
-            report: format!("Subagent stopped by user · {}", ctx.description),
-            tool_outcome: ToolOutcome::Failed,
-        },
-        fg_tx,
-        ctx.detach_rx,
-    );
-}
-
 pub(super) struct FollowupWorkerContext<'a> {
     pub(super) child_session: &'a str,
-    pub(super) call_id: &'a str,
-    pub(super) parent_session: &'a str,
     pub(super) description: &'a str,
     pub(super) child_profile: &'a Profile,
     pub(super) workspace: &'a Workspace,
     pub(super) provider: Box<dyn DynProvider + Send + Sync>,
     pub(super) endpoint_key: &'a str,
     pub(super) slot_budget: usize,
-    pub(super) started_at: Instant,
     pub(super) cancel_rx: watch::Receiver<bool>,
-    pub(super) detach_rx: &'a watch::Receiver<bool>,
 }
 
 pub(super) fn run_followup_worker<S: Repositories>(
@@ -647,30 +491,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
         Ok(rt) => rt,
         Err(err) => {
             let msg = format!("Failed to start follow-up runtime: {err:#}");
-            guard.disarm();
-            manager.finalize_entry(
-                child_store,
-                FinalizePayload {
-                    session_id: ctx.child_session,
-                    call_id: ctx.call_id,
-                    parent_id: ctx.parent_session,
-                    description: ctx.description,
-                    model: &ctx.child_profile.model,
-                    isolation: SubagentIsolation::ReadOnly,
-                    status: SubagentStatus::Failed,
-                    actions: 0,
-                    context_used: 0,
-                    context_window: Some(ctx.child_profile.context_tokens),
-                    total_tokens: 0,
-                    elapsed: ctx.started_at.elapsed(),
-                    summary: None,
-                    error: Some(&msg),
-                    report: format!("ERROR: {msg}"),
-                    tool_outcome: ToolOutcome::Failed,
-                },
-                None,
-                ctx.detach_rx,
-            );
+            guard.fail(child_store, &msg);
             return;
         }
     };
@@ -681,30 +502,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
             .acquire_slot(ctx.endpoint_key, ctx.slot_budget, &mut ctx.cancel_rx)
             .await
         else {
-            guard.disarm();
-            manager.finalize_entry(
-                child_store,
-                FinalizePayload {
-                    session_id: ctx.child_session,
-                    call_id: ctx.call_id,
-                    parent_id: ctx.parent_session,
-                    description: ctx.description,
-                    model: &ctx.child_profile.model,
-                    isolation: SubagentIsolation::ReadOnly,
-                    status: SubagentStatus::Stopped,
-                    actions: 0,
-                    context_used: 0,
-                    context_window: Some(ctx.child_profile.context_tokens),
-                    total_tokens: 0,
-                    elapsed: ctx.started_at.elapsed(),
-                    summary: None,
-                    error: Some("Stopped by user"),
-                    report: format!("Subagent stopped by user · {}", ctx.description),
-                    tool_outcome: ToolOutcome::Failed,
-                },
-                None,
-                ctx.detach_rx,
-            );
+            guard.stop(child_store, None);
             return;
         };
         if !manager
@@ -712,30 +510,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
             .wait_for_inflight_switch(ctx.endpoint_key, &mut ctx.cancel_rx)
             .await
         {
-            guard.disarm();
-            manager.finalize_entry(
-                child_store,
-                FinalizePayload {
-                    session_id: ctx.child_session,
-                    call_id: ctx.call_id,
-                    parent_id: ctx.parent_session,
-                    description: ctx.description,
-                    model: &ctx.child_profile.model,
-                    isolation: SubagentIsolation::ReadOnly,
-                    status: SubagentStatus::Stopped,
-                    actions: 0,
-                    context_used: 0,
-                    context_window: Some(ctx.child_profile.context_tokens),
-                    total_tokens: 0,
-                    elapsed: ctx.started_at.elapsed(),
-                    summary: None,
-                    error: Some("Stopped by user"),
-                    report: format!("Subagent stopped by user · {}", ctx.description),
-                    tool_outcome: ToolOutcome::Failed,
-                },
-                None,
-                ctx.detach_rx,
-            );
+            guard.stop(child_store, None);
             return;
         }
 
@@ -743,30 +518,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
             Ok(ws) => ws,
             Err(err) => {
                 let msg = format!("{err:#}");
-                guard.disarm();
-                manager.finalize_entry(
-                    child_store,
-                    FinalizePayload {
-                        session_id: ctx.child_session,
-                        call_id: ctx.call_id,
-                        parent_id: ctx.parent_session,
-                        description: ctx.description,
-                        model: &ctx.child_profile.model,
-                        isolation: SubagentIsolation::ReadOnly,
-                        status: SubagentStatus::Failed,
-                        actions: 0,
-                        context_used: 0,
-                        context_window: Some(ctx.child_profile.context_tokens),
-                        total_tokens: 0,
-                        elapsed: ctx.started_at.elapsed(),
-                        summary: None,
-                        error: Some(&msg),
-                        report: format!("ERROR: {msg}"),
-                        tool_outcome: ToolOutcome::Failed,
-                    },
-                    None,
-                    ctx.detach_rx,
-                );
+                guard.fail(child_store, &msg);
                 return;
             }
         };
@@ -872,22 +624,16 @@ pub(super) fn run_followup_worker<S: Repositories>(
                 )
             }
         };
-        guard.disarm();
-        manager.finalize_entry(
+        guard.finish(
             child_store,
-            FinalizePayload {
-                session_id: ctx.child_session,
-                call_id: ctx.call_id,
-                parent_id: ctx.parent_session,
-                description: ctx.description,
-                model: &ctx.child_profile.model,
-                isolation: SubagentIsolation::ReadOnly,
+            WorkerEnd {
                 status,
-                actions: progress.actions,
-                context_used: progress.context_used,
-                context_window: Some(context_window),
-                total_tokens: progress.total_tokens,
-                elapsed: ctx.started_at.elapsed(),
+                metrics: Some(WorkerMetrics {
+                    actions: progress.actions,
+                    context_used: progress.context_used,
+                    context_window,
+                    total_tokens: progress.total_tokens,
+                }),
                 summary: summary.as_deref(),
                 error: error.as_deref(),
                 report,
@@ -897,8 +643,6 @@ pub(super) fn run_followup_worker<S: Repositories>(
                     ToolOutcome::Failed
                 },
             },
-            None,
-            ctx.detach_rx,
         );
     });
 }

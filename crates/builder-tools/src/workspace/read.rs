@@ -2,8 +2,9 @@
 //! the side-effect-free inspection entry.
 
 use super::{MAX_FILE, MAX_OUTPUT, SPILL_THRESHOLD_BYTES, Workspace, maybe_spill, truncate};
-use crate::{Action, security::redact, text::truncate_bytes};
+use crate::{Action, security::redact};
 use anyhow::{Context, Result, bail, ensure};
+use builder_core::text::{ELLIPSIS, clip_marked};
 use globset::Glob;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -175,7 +176,7 @@ impl Workspace {
             if body.len() + cost > budget {
                 if shown < start {
                     // A single minified or generated line: show its head.
-                    body.push_str(&truncate_bytes(&numbered, budget.saturating_sub(1)));
+                    body.push_str(&clip_marked(&numbered, budget, ELLIPSIS));
                     shown = index + 1;
                     notes.push(format!(
                         "line {shown} exceeds the {MAX_READ_OUTPUT}-byte output budget and was cut at …; that line is not exact source, so use search to locate the needed part"

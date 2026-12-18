@@ -616,6 +616,15 @@ impl std::fmt::Display for SavedAwaitingInspection {
 
 impl std::error::Error for SavedAwaitingInspection {}
 
+/// Whether a message is in the journal: sent, or saved while its turn waits
+/// for an inspection ([`SavedAwaitingInspection`]).
+pub fn in_journal(sent: &Result<()>) -> bool {
+    match sent {
+        Ok(()) => true,
+        Err(error) => error.is::<SavedAwaitingInspection>(),
+    }
+}
+
 /// Context kept free beyond the prompt and the output allowance, for the
 /// runtime block and tokenizer drift.
 const CONTEXT_HEADROOM: usize = 1024;
