@@ -161,6 +161,30 @@ async fn a_remote_run_never_moves_to_a_fallback_a_session_could_not_start_on() {
 }
 
 #[tokio::test]
+async fn a_chat_whose_run_fell_back_to_another_endpoint_stays_there() {
+    // The primary is down; its fallback is a profile on another server.
+    let host = Host::new(vec![json!("unavailable")], ApprovalMode::Ask).await;
+    let (url, hits, _server) = counting_server().await;
+    add_profile(&host, "spare", &url);
+    let mut config = Config::load(host.home.path()).unwrap();
+    let name = config.default_profile.clone();
+    config.profiles.get_mut(&name).unwrap().fallback = vec![builder_config::RoleTarget {
+        profile: Some("spare".into()),
+        model: None,
+    }];
+    config.save(host.home.path()).unwrap();
+    host.start(None).await;
+    let state = host.phase(&["failed", "complete"]).await;
+    assert_eq!(state["phase"], "complete", "{state}");
+    assert!(!hits.lock().unwrap().is_empty(), "the fallback answered");
+    // The chat is where its run ended, as a terminal session is after one:
+    // its next run starts there.
+    let id = state["session"].as_str().unwrap();
+    let store = Store::open(host.home.path()).unwrap();
+    assert_eq!(store.session(id).unwrap().profile, "spare");
+}
+
+#[tokio::test]
 async fn prompt_limit_is_in_utf8_bytes_and_accepts_the_exact_boundary() {
     let host = Host::new(vec![answer("boundary accepted")], ApprovalMode::Ask).await;
     // Keep the API byte boundary independent of the model context-budget limit.
@@ -3834,6 +3858,7 @@ async fn core_routes_match_the_contract_fixtures() {
         "undo",
         &stable(&host, &host.chat_ok(undo_id, confirmed).await),
     );
+
     server.abort();
 }
 

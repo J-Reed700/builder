@@ -192,7 +192,9 @@ Besides `request_id`, `session`, `operation`, `profile`, `workspace` and `approv
 - `auto_execute`: start the automated Implement and Review workflow, as `/plan execute --auto` does (400 with `plan_mode`). The workflow is saved with the chat's routing: a `retry` goes on with a paused one, also after a host restart, and a new message ends it. A background subagent report delivered by the host does not.
 - `approval` tightens or keeps the host's mode for this run and is not saved with the chat. A chat started in the terminal with `--approval read-only` is locked: its runs are read-only whatever `approval` asks, and the run's `approval_mode` says so.
 
-A saved chat runs on its own profile. Sending a different `profile` for it is a 400 that points to `switch_profile`.
+A saved chat runs on its own profile. Sending a different `profile` for it is a 400 that points to `switch_profile`. A run whose routing left the chat's endpoint (a role on another profile, or a fallback after the primary kept failing) makes the profile it ended on the chat's, as a terminal session follows its run: the chat's overrides and session grants end with the old endpoint, and its next run starts there. A chat that cannot follow (that profile no longer loads, say) stays where it was, and the run's notices say why.
+
+Every chat change and every run is carried out by the same session service the terminal uses (`builder_app::session::Session`), loaded from the chat's record for each request, so a chat follows the terminal's rules for each.
 
 ### Subagents
 
@@ -218,8 +220,8 @@ The profile and overrides of a chat are stored with the chat, written and read u
 |---|---|---|
 | `rename`, `archive`, `cancel`, `rewind` | as before | as before |
 | `set_overrides` | `model?`, `set?`, `unset?`, `clear?` (applied in that order) | the `GET` body |
-| `switch_profile` | `profile`, `model?` | the `GET` body. Takes the profile whole: its overrides are cleared and the chat's session grants end. Unknown profile 404, non-chat profile 400. |
-| `escalate` | none | `{"profile","model","overrides_cleared"}`. The router's `/escalate` decision: a move to another endpoint takes the target profile whole and clears overrides and grants (`overrides_cleared: true`); a model swap on the same endpoint keeps both. Nothing to escalate to is a 409 with the router's message. |
+| `switch_profile` | `profile`, `model?` | the `GET` body. The terminal's `/profile`: another profile is taken whole (the chat's overrides are cleared and its session grants end), while the chat's own profile on the server it was on is reloaded and keeps both. Where routing stands is kept, with the phase starting again on the new profile. Unknown profile 404, non-chat profile 400, and a profile whose `routing.small` cannot be resolved 400. |
+| `escalate` | none | `{"profile","model","overrides_cleared"}`. The router's `/escalate` decision: a move to another endpoint takes the target profile whole and clears overrides and grants (`overrides_cleared: true`); a model swap on the same endpoint keeps both, and the reviewer's model is the routing's, not an override, so the chat's next run takes the review up on it. Nothing to escalate to, and a chat already escalated, are 409 with the reason; a reviewer on another profile than the host fixes is 403. |
 | `undo` | `expected_tip`, `turns` (default 1, at most 100), `restore_files` (default false), `confirm?` | `{"undone","restored","tip"}` |
 
 **What the ceiling gates.** The `--approval` ceiling gates mutation of the workspace, schedules and memories, nothing else. Renaming, archiving, cancelling and rewinding a chat, changing its overrides, `switch_profile` and `escalate` stay available under `read-only`: they touch no workspace file. A profile move can send later chat content to another endpoint, but only one the host's own configuration lists, and a switch still passes the same check (`Config::check_run`) a run does. A host that must not do that fixes the endpoint profile with `--profile`. The `ask` confirmation on undo is a guard against a mis-click in the browser, not a boundary: whoever holds the token is the user and may send `confirm: true` at once.

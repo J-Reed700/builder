@@ -135,6 +135,21 @@ impl SavedState {
         self.observed = None;
     }
 
+    /// Save the routing if it changed since the last save.
+    pub fn save_routing(
+        &mut self,
+        store: &mut impl RoutingRepository,
+        session: &str,
+        router: &MacroPhaseRouter,
+    ) -> Result<()> {
+        let routing = router.record();
+        if self.routing.as_ref() != Some(&routing) {
+            store.save_routing(session, &routing)?;
+            self.routing = Some(routing);
+        }
+        Ok(())
+    }
+
     /// Save what changed since the last save. `approval` is `None` where the
     /// session's mode is not its own to keep (a remote run's is the
     /// request's).
@@ -146,11 +161,7 @@ impl SavedState {
         workspace: &Workspace,
         approval: Option<SessionApproval>,
     ) -> Result<()> {
-        let routing = router.record();
-        if self.routing.as_ref() != Some(&routing) {
-            store.save_routing(session, &routing)?;
-            self.routing = Some(routing);
-        }
+        self.save_routing(store, session, router)?;
         if let Some(approval) = approval
             && self.approval != Some(approval)
         {
