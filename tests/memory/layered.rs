@@ -177,7 +177,7 @@ async fn repeated_updates_restart_retrieval_and_rewind_keep_sources_and_bound_co
     );
     let prior = store.user_sources(&session)?;
     store.append(&session, &Message::text(Role::User, "Deployment approved."))?;
-    store.rewind(&session)?;
+    store.rewind_turns(&session, 1, false, true)?;
     assert_eq!(
         store.user_sources(&session)?,
         prior,

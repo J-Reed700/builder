@@ -319,10 +319,6 @@ pub trait TurnRepository {
         next: Option<Message>,
         context: Option<&str>,
     ) -> Result<usize>;
-    /// Archive the last user turn, retaining the original prompt as a durable
-    /// composer draft. Workspace side effects and tool claims are never undone
-    /// by the store layer itself; use `UndoManager` to restore tracked files.
-    fn rewind(&mut self, id: &str) -> Result<(String, usize)>;
     /// Archive the last `turns` user turns atomically in the journal and clear
     /// their `turn_file_checkpoints`.
     ///

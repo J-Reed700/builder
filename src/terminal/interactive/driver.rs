@@ -9,7 +9,6 @@ use builder_app::{
     agent::{Agent, AgentEvent, Approval, MacroPhaseRouter, RunOptions, SubagentManager, pending},
     session,
 };
-use builder_config::PermissionsConfig;
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::session::JournalRepository;
 use builder_provider::Endpoint;
@@ -26,19 +25,7 @@ pub(super) async fn drive_foreground(
     subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
     stop_memory_task(memory_task).await;
-    let switches_before = state.router.profile_switches();
-    let (router, permissions) = (&mut state.router, &mut state.permissions);
-    let result = drive_with_options(
-        agent,
-        store,
-        interactive,
-        permissions,
-        Some(router),
-        subagents,
-    )
-    .await;
-    state.sync_after_run(agent, store, switches_before).await;
-    state.tell();
+    let result = drive_session(agent, store, interactive, state, subagents).await;
     reap_memory_task(memory_task);
     // A `/review` runs in a checkout it removes when it ends: background
     // upkeep starts again once the session is back in the user's checkout.
@@ -54,15 +41,30 @@ pub(super) async fn drive_foreground(
     result
 }
 
-pub(crate) async fn drive(
+/// Drive the session's run to its end, then bring the session into line with
+/// where its routing left the agent ([`session::Session::sync_after_run`]) and
+/// show what it had to say.
+pub(super) async fn drive_session(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     interactive: bool,
-    permissions_config: &PermissionsConfig,
-    router: Option<&mut MacroPhaseRouter>,
+    state: &mut session::Session,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> Result<()> {
-    let mut permissions = PermissionPolicy::from_config(permissions_config);
-    drive_with_options(agent, store, interactive, &mut permissions, router, None).await
+    let switches_before = state.router.profile_switches();
+    let (router, permissions) = (&mut state.router, &mut state.permissions);
+    let result = drive_with_options(
+        agent,
+        store,
+        interactive,
+        permissions,
+        Some(router),
+        subagents,
+    )
+    .await;
+    state.sync_after_run(agent, store, switches_before).await;
+    state.tell();
+    result
 }
 
 async fn drive_with_options(
@@ -81,9 +83,7 @@ async fn drive_with_options(
     let mut interrupted = false;
     let result = {
         let mut emit = |event: AgentEvent| {
-            if session::ends_grants(&event) {
-                permissions.borrow_mut().clear_session_grants();
-            }
+            permissions.borrow_mut().end_grants_on(&event);
             renderer.borrow_mut().event(event)
         };
         let mut approve = |approval: &Approval<'_>| {
@@ -183,6 +183,7 @@ mod tests {
     use super::*;
     use builder_app::agent::ApprovalMode;
     use builder_app::agent::permissions::ApprovalChoice;
+    use builder_config::PermissionsConfig;
     use builder_tools::Action;
 
     /// The agent says whether a `[permissions]` ask applies; the driver sends an

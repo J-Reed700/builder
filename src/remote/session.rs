@@ -67,6 +67,24 @@ impl ChatProfile {
         })
     }
 
+    /// The chat as the session service carries out its use cases on it
+    /// ([`chat_session`]), its routing as the chat's last run or change left
+    /// it.
+    pub(super) fn session(
+        self,
+        options: &RemoteOptions,
+        config: &Config,
+        store: &Store,
+        id: &str,
+    ) -> Result<builder_app::session::Session> {
+        let Resolved {
+            profile, overrides, ..
+        } = Self::resolved(options, &self.stack, &self.overrides)?;
+        let mut session = chat_session(options, config, self.stack, overrides, &profile);
+        session.load_routing(store, id)?;
+        Ok(session)
+    }
+
     /// The chat on `stack` with its stored `overrides`, the project's values
     /// and the host's flags for that profile: the profile it runs, and the
     /// overrides that make it, which the router reads a chosen model from.
@@ -103,6 +121,33 @@ impl From<Refused> for ApiError {
     fn from(refused: Refused) -> Self {
         refused.into_error().into()
     }
+}
+
+/// A chat as the session service holds it, the same [`Session`] a terminal
+/// session is, so a use case on a chat follows the terminal's rules: on
+/// `stack` with `overrides` (its own, the project's values and the host's
+/// flags), running `running`, confined to the profile the host fixes, and with
+/// an approval mode each run's own.
+///
+/// [`Session`]: builder_app::session::Session
+pub(super) fn chat_session(
+    options: &RemoteOptions,
+    config: &Config,
+    stack: Stack,
+    overrides: ProfileOverrides,
+    running: &Profile,
+) -> builder_app::session::Session {
+    builder_app::session::Session::new(
+        options.home.clone(),
+        options.config_home.clone(),
+        config.clone(),
+        stack,
+        options.typed_flags(config),
+        overrides,
+        running,
+    )
+    .on_host_profile(options.profile.as_deref())
+    .approval_per_run()
 }
 
 /// What every remote handler that looks at a chat's profile needs, read in one

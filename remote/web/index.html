@@ -136,11 +136,12 @@
 <button id="rename" class="quiet">Rename</button>
 <button id="export" class="quiet">Export transcript</button>
 <button id="archive-chat" class="quiet">Archive</button>
-<button id="rewind" class="quiet">Rewind last turn</button>
+<button id="rewind" class="quiet">Rewind last turn and restore files</button>
 <button id="undo" class="quiet">Undo last turn and restore files</button>
+<button id="clear-chat" class="quiet">Clear conversation</button>
 <button id="compact" class="quiet">Compact context</button>
 <label class="archive" id="archive-option" hidden>
-<input id="archived" type="checkbox"> Include rewound messages</label>
+<input id="archived" type="checkbox"> Include rewound and cleared messages</label>
 </div>
 </details>
 </div>
@@ -291,6 +292,8 @@
 <input id="chat-name" maxlength="80" autocomplete="off">
 <ul id="dialog-files" hidden>
 </ul>
+<label class="archive" id="keep-files-option" hidden>
+<input id="keep-files" type="checkbox"> Keep the files it changed</label>
 <div class="dialog-actions">
 <button id="dialog-cancel" class="quiet" type="button">Keep chat</button>
 <button id="dialog-confirm" type="submit">Save</button>

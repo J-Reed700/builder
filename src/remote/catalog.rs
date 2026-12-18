@@ -15,7 +15,7 @@ use axum::{
     routing::get,
 };
 use builder_app::agent::undo::UndoManager;
-use builder_app::session::{NotEscalated, NotSwitched, StoredChat, escalate_stored, switch_stored};
+use builder_app::session::{NotEscalated, NotSwitched};
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::session::{
     ChatListRepository, JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
@@ -340,7 +340,20 @@ enum ChatChange {
     Cancel {
         expected_tip: i64,
     },
+    /// `/rewind`: the last turn taken back and its prompt returned as the
+    /// chat's draft, with its files restored when `restore_files` (as
+    /// [`ChatChange::Undo`]'s are).
     Rewind {
+        expected_tip: i64,
+        #[serde(default)]
+        restore_files: bool,
+        confirm: Option<bool>,
+    },
+    /// `/clear`: the conversation archived and a fresh one started in the
+    /// same chat ([`Session::clear`]).
+    ///
+    /// [`Session::clear`]: builder_app::session::Session::clear
+    Clear {
         expected_tip: i64,
     },
     SetOverrides {
@@ -393,7 +406,10 @@ async fn manage_chat(
         let _guard = store.lock(&id)?;
         let rewrites = matches!(
             change,
-            ChatChange::Cancel { .. } | ChatChange::Rewind { .. } | ChatChange::Undo { .. }
+            ChatChange::Cancel { .. }
+                | ChatChange::Rewind { .. }
+                | ChatChange::Undo { .. }
+                | ChatChange::Clear { .. }
         );
         let value = apply(&shared, &mut store, &id, change)?;
         // A change to the saved transcript makes the finished run's status
@@ -453,11 +469,37 @@ fn apply(
             builder_app::session::end_stored_workflow(store, id)?;
             json!({"cancelled":true,"uncertain":uncertain})
         }
-        ChatChange::Rewind { expected_tip } => {
+        ChatChange::Rewind {
+            expected_tip,
+            restore_files,
+            confirm,
+        } => {
             check_tip(store, id, expected_tip, "rewinding")?;
-            let (draft, uncertain) = store.rewind(id)?;
+            let rewound = undo(
+                shared,
+                store,
+                id,
+                TakeBack::Rewind,
+                restore_files,
+                confirm == Some(true),
+            )?;
+            // The turn an automated workflow drove was taken back.
             builder_app::session::end_stored_workflow(store, id)?;
-            json!({"rewound":true,"draft":if draft.len()<=65536 {Some(draft)}else{None},"uncertain":uncertain})
+            rewound
+        }
+        ChatChange::Clear { expected_tip } => {
+            check_tip(store, id, expected_tip, "clearing")?;
+            let stored = store.session(id)?;
+            let Admitted { config, chat, .. } =
+                Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
+                    Some(options.chat_profile(&stored).to_owned())
+                })?;
+            let cleared = chat
+                .session(options, &config, store, id)?
+                .clear(store, id)?;
+            // Approvals end with the conversation, as in the terminal.
+            shared.end_grants(id);
+            json!({"cleared":true,"archived":cleared.archived,"uncertain":cleared.uncertain})
         }
         ChatChange::SetOverrides {
             model,
@@ -488,42 +530,7 @@ fn apply(
             )?;
             session::view(options, &config, store, &store.session(id)?)?
         }
-        ChatChange::SwitchProfile { profile, model } => {
-            let config = Config::load(&options.config_home)?;
-            let Some(base) = config.profiles.get(&profile) else {
-                return Err(ApiError::not_found(format!("Unknown profile '{profile}'")));
-            };
-            if !base.supports_chat() {
-                return Err(ApiError::bad_request(format!(
-                    "Profile '{profile}' is not a chat profile"
-                )));
-            }
-            if options.fixes_another_than(&profile) {
-                return Err(ApiError::forbidden("The host fixes the endpoint profile"));
-            }
-            let gate = builder_config::Gate::read(
-                &store.session(id)?.workspace,
-                &config.trusted_workspaces,
-            )?;
-            let stack = ChatProfile::open(&config, &gate, Some(&profile))
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            let model = model
-                .as_deref()
-                .map(|text| session::model_on(&stack, &profile, text))
-                .transpose()?;
-            let flags = options
-                .flags_for(stack.config(), &profile)
-                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-            match switch_stored(store, id, &stack, model, &flags) {
-                Ok(()) => {}
-                Err(NotSwitched::Refused(error)) => {
-                    return Err(ApiError::bad_request(format!("{error:#}")));
-                }
-                Err(NotSwitched::Store(error)) => return Err(error.into()),
-            }
-            shared.end_grants(id);
-            session::view(options, &config, store, &store.session(id)?)?
-        }
+        ChatChange::SwitchProfile { profile, model } => switch(shared, store, id, &profile, model)?,
         ChatChange::Escalate => escalate(shared, store, id)?,
         ChatChange::Undo {
             expected_tip,
@@ -541,7 +548,7 @@ fn apply(
                 shared,
                 store,
                 id,
-                turns,
+                TakeBack::Undo(turns),
                 restore_files,
                 confirm == Some(true),
             )?;
@@ -552,10 +559,78 @@ fn apply(
     })
 }
 
-/// `/escalate` for a chat ([`escalate_stored`]), with the admission every run
-/// of the chat has ([`builder_app::session::targets::admission`]). A host
-/// that fixes its profile answers a move to another one with 403; every other
-/// refusal is a conflict.
+/// `/profile` for a chat ([`Session::switch_stored`]): the terminal's rules,
+/// so naming the chat's own profile on the server it was on reloads it and
+/// keeps its overrides and approvals, and a profile whose utility target
+/// cannot be resolved is refused. A chat whose own profile no longer loads
+/// (it was removed from the config, say) is taken whole to `profile`.
+///
+/// [`Session::switch_stored`]: builder_app::session::Session::switch_stored
+fn switch(
+    shared: &Shared,
+    store: &mut Store,
+    id: &str,
+    profile: &str,
+    model: Option<String>,
+) -> Result<Value, ApiError> {
+    let options = &shared.options;
+    let config = Config::load(&options.config_home)?;
+    let Some(base) = config.profiles.get(profile) else {
+        return Err(ApiError::not_found(format!("Unknown profile '{profile}'")));
+    };
+    if !base.supports_chat() {
+        return Err(ApiError::bad_request(format!(
+            "Profile '{profile}' is not a chat profile"
+        )));
+    }
+    if options.fixes_another_than(profile) {
+        return Err(ApiError::forbidden("The host fixes the endpoint profile"));
+    }
+    let stored = store.session(id)?;
+    let gate = builder_config::Gate::read(&stored.workspace, &config.trusted_workspaces)?;
+    let model = match model {
+        Some(text) => {
+            let stack = ChatProfile::open(&config, &gate, Some(profile))
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+            Some(session::model_on(&stack, profile, &text)?)
+        }
+        None => None,
+    };
+    let current = ChatProfile::resolve(
+        options,
+        &config,
+        Some((&*store, id)),
+        &gate,
+        Some(options.chat_profile(&stored)),
+    );
+    let (chat, lost) = match current {
+        Ok(chat) => (chat, false),
+        Err(_) => (
+            ChatProfile::resolve(options, &config, None, &gate, Some(profile))
+                .map_err(|error| ApiError::bad_request(format!("{error:#}")))?,
+            true,
+        ),
+    };
+    let mut state = chat.session(options, &config, store, id)?;
+    match state.switch_stored(store, id, profile, model.as_deref()) {
+        Ok(ends_grants) => {
+            if ends_grants || lost {
+                shared.end_grants(id);
+            }
+        }
+        Err(NotSwitched::Refused(error)) => {
+            return Err(ApiError::bad_request(format!("{error:#}")));
+        }
+        Err(NotSwitched::Store(error)) => return Err(error.into()),
+    }
+    Ok(session::view(options, &config, store, &store.session(id)?)?)
+}
+
+/// `/escalate` for a chat ([`Session::escalate_stored`]), routed as every run
+/// of the chat is. A host that fixes its profile answers a move to another one
+/// with 403; every other refusal is a conflict.
+///
+/// [`Session::escalate_stored`]: builder_app::session::Session::escalate_stored
 fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiError> {
     let options = &shared.options;
     let stored = store.session(id)?;
@@ -563,20 +638,8 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
         Admitted::open(options, Some((&*store, id)), &stored.workspace, |_| {
             Some(options.chat_profile(&stored).to_owned())
         })?;
-    let admission = builder_app::session::targets::admission(
-        &chat.stack,
-        &config,
-        builder_config::SessionInputs::shared(&chat.overrides, options.typed_flags(&config)),
-        options.profile.as_deref(),
-    );
-    let stored = StoredChat {
-        session: id,
-        config: &config,
-        stack: &chat.stack,
-        overrides: &chat.overrides,
-        running: &chat.effective,
-    };
-    match escalate_stored(store, &stored, admission) {
+    let mut state = chat.session(options, &config, store, id)?;
+    match state.escalate_stored(store, id) {
         Ok(escalated) => {
             if escalated.crossed {
                 shared.end_grants(id);
@@ -598,17 +661,37 @@ fn escalate(shared: &Shared, store: &mut Store, id: &str) -> Result<Value, ApiEr
     }
 }
 
-/// `undo` over `UndoManager::undo_turns`. Restoring files is a mutation the
-/// host's ceiling governs: refused under `read-only`, put to the user as a
-/// confirmation naming the files under `ask`.
+/// What [`undo`] takes back.
+#[derive(Clone, Copy)]
+enum TakeBack {
+    /// The last `n` turns.
+    Undo(usize),
+    /// The last turn, its prompt kept as the chat's draft.
+    Rewind,
+}
+
+impl TakeBack {
+    fn turns(self) -> usize {
+        match self {
+            Self::Undo(turns) => turns,
+            Self::Rewind => 1,
+        }
+    }
+}
+
+/// `undo` and `rewind` over `UndoManager::undo_turns`, as the terminal's are.
+/// Restoring files is a mutation the host's ceiling governs: refused under
+/// `read-only`, put to the user as a confirmation naming the files under
+/// `ask`.
 fn undo(
     shared: &Shared,
     store: &mut Store,
     id: &str,
-    turns: usize,
+    take: TakeBack,
     restore_files: bool,
     confirmed: bool,
 ) -> Result<Value, ApiError> {
+    let turns = take.turns();
     let options = &shared.options;
     let admission = if restore_files {
         // A chat started read-only (in the terminal) stays read-only here, as
@@ -637,22 +720,41 @@ fn undo(
             .files_to_restore(store, id, turns)
             .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
         if !files.is_empty() {
-            return Err(ApiError::conflict(
-                "Undo would restore or delete these files; repeat the request with confirm: true to continue",
-            )
+            let verb = match take {
+                TakeBack::Undo(_) => "Undo",
+                TakeBack::Rewind => "Rewinding",
+            };
+            return Err(ApiError::conflict(format!(
+                "{verb} would restore or delete these files; repeat the request with confirm: true to continue",
+            ))
             .with_body(json!({"needs_confirmation": true, "files": files})));
         }
     }
+    let rewind = matches!(take, TakeBack::Rewind);
     let outcome = UndoManager::new(&workspace)
-        .undo_turns(store, id, turns, restore_files, false)
+        .undo_turns(store, id, turns, restore_files, rewind)
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     let mut restored = outcome.files.restored;
     restored.extend(outcome.files.deleted);
-    Ok(json!({
-        "undone": outcome.turns_undone,
-        "restored": restored,
-        "tip": store.chat_tip(id)?,
-    }))
+    let tip = store.chat_tip(id)?;
+    Ok(if rewind {
+        // The browser takes back a draft of up to 64 KiB; a longer one stays
+        // saved for the host's CLI.
+        let draft = (outcome.prompt.len() <= 65536).then_some(outcome.prompt);
+        json!({
+            "rewound": true,
+            "draft": draft,
+            "uncertain": outcome.uncertain,
+            "restored": restored,
+            "tip": tip,
+        })
+    } else {
+        json!({
+            "undone": outcome.turns_undone,
+            "restored": restored,
+            "tip": tip,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -883,7 +985,16 @@ mod tests {
             overrides.get("stream").is_some(),
             "the user's setting stays"
         );
-        assert!(overrides.get("model").is_some());
+        // The reviewer's model is the routing's, as a terminal escalation's
+        // is: the chat's next run takes the review up on it.
+        assert!(
+            overrides.get("model").is_none(),
+            "never the user's override"
+        );
+        let routing = builder_core::domain::routing::RoutingRepository::routing(&f.store, &f.id)
+            .unwrap()
+            .unwrap();
+        assert!(routing.escalated && routing.reviewing);
         assert!(granted(&f), "a model swap keeps approvals");
         // The next escalation has nothing further to do.
         let again = escalate(&f.control.shared, &mut f.store, &f.id).unwrap_err();

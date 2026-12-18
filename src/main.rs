@@ -12,10 +12,7 @@ use builder::{
 };
 use builder_app::agent::Agent;
 use builder_config::{self as config, Config, ProfileOverrides, SessionInputs, TypedFlags};
-use builder_core::domain::session::{
-    JournalRepository, SessionLocks, SessionRepository, SessionStateRepository,
-};
-use builder_core::domain::subagent::SubagentRepository;
+use builder_core::domain::session::{SessionLocks, SessionRepository, SessionStateRepository};
 use builder_provider::Endpoint;
 use builder_store::Store;
 use builder_tools::{Workspace, WorkspacePolicy};
@@ -484,22 +481,15 @@ async fn app(cli: Cli) -> Result<()> {
         builder_core::domain::routing::RoutingRepository::forget_routing(&mut store, &session)?;
     }
     let max_rounds = cli.max_rounds.map(usize::from);
-    let extensions = match builder_app::agent::mcp_bridge::ExtensionRuntime::load(
-        Some(&config_home),
-        workspace.root(),
-        workspace.honored_mcp(),
-    ) {
-        Ok(ext) => Some(ext),
-        Err(error) => {
-            eprintln!(
-                "  {} extensions unavailable: {}",
-                style("!").yellow(),
-                ui::safe(&format!("{error:#}"))
-            );
-            None
-        }
-    };
-    let mut agent = Agent::new(
+    let small = stack.utility_target(
+        &config,
+        &profile,
+        &SessionInputs {
+            overrides: session_overrides.clone(),
+            flags: typed.clone(),
+        },
+    )?;
+    let (mut agent, extensions_failed) = Agent::new(
         provider,
         profile,
         workspace,
@@ -507,96 +497,38 @@ async fn app(cli: Cli) -> Result<()> {
         approval.mode,
         max_rounds,
     )
-    .with_memory(builder_app::memory::MemoryRuntime::from_config(&config)?);
-    if let Some(ext) = extensions {
-        agent = agent.with_extensions(ext);
+    .equip(&config, &config_home, small)?;
+    if let Some(error) = extensions_failed {
+        eprintln!(
+            "  {} extensions unavailable: {}",
+            style("!").yellow(),
+            ui::safe(&format!("{error:#}"))
+        );
     }
-    let inputs = SessionInputs::shared(&session_overrides, typed.clone());
-    agent.route_utility_to(stack.utility_target(
-        &config,
-        &agent.profile,
-        &SessionInputs::read(&inputs),
-    )?)?;
     if let Some(fit) = agent.context_fit().await {
         eprintln!("{}", fit.notice());
     }
+    let options = interactive::SessionOptions {
+        home,
+        config_home,
+        config,
+        stack,
+        typed,
+        overrides: resolved.overrides,
+        plain_requested: cli.plain,
+        approval_locked: approval.locked,
+    };
     if !interactive {
-        // A path written in the prompt is just text; `--image` attaches, and
-        // one that cannot be used fails the run before anything is sent.
-        let prepared = interactive::prepare_images(
-            &agent,
-            initial_prompt.as_deref().context("Missing prompt")?,
-            interactive::Attach::Flags(&initial_images),
-        )?;
-        let mut router = builder_app::session::router_for(
-            &profile_name,
-            &agent.profile,
-            &config,
-            &resolved.overrides,
-            builder_app::session::targets::admission(&stack, &config, inputs, None),
-        );
-        // Where the session's routing stood and which files its model had
-        // seen; subagents a stopped process left running are interrupted.
-        // Their reports wait for the next interactive resume to deliver them.
-        let mut saved = builder_app::session::SavedState::restore(
-            &store,
-            &agent.session,
-            &mut router,
-            &agent.workspace,
-        )?;
-        store.interrupt_subagents(&agent.session, &[])?;
-        // The prompt is a new instruction: a paused automated workflow ends
-        // once it is saved. Plan mode and a review stand.
-        let sent = interactive::submit_prepared(&agent, &mut store, prepared);
-        if interactive::in_journal(&sent) {
-            router.end_workflow();
-        }
-        let run_result = match sent {
-            Ok(()) => {
-                interactive::drive(
-                    &mut agent,
-                    &mut store,
-                    false,
-                    &stack.config().permissions,
-                    Some(&mut router),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        let saved_state = saved.save(
-            &mut store,
-            &agent.session,
-            &router,
-            &agent.workspace,
-            Some(approval),
-        );
-        if let Some(ext) = &agent.extensions {
-            ext.shutdown().await;
-        }
-        run_result?;
-        saved_state?;
-        if let Some(message) = store.messages(&agent.session)?.last() {
-            println!("{}", ui::safe(message.content.as_deref().unwrap_or("")));
-        }
-        eprintln!("Session saved: {}", &agent.session[..8]);
-        return Ok(());
+        let prompt = initial_prompt.context("Missing prompt")?;
+        return interactive::run_once(&mut agent, &mut store, &prompt, &initial_images, options)
+            .await;
     }
     let interactive_result = interactive::run(
         &mut agent,
         &mut store,
         initial_prompt,
         initial_images,
-        interactive::SessionOptions {
-            home,
-            config_home,
-            config,
-            stack,
-            typed,
-            overrides: resolved.overrides,
-            plain_requested: cli.plain,
-            approval_locked: approval.locked,
-        },
+        options,
     )
     .await;
     if let Some(ext) = &agent.extensions {

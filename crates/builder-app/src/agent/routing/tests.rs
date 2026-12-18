@@ -1062,6 +1062,26 @@ fn a_resumed_review_takes_the_reviewer_again_and_stays() {
     assert_eq!(resumed.phase(), MacroPhase::Review);
 }
 
+#[test]
+fn a_resumed_review_takes_the_reviewer_over_a_model_the_session_chose() {
+    let mut first = router();
+    let proposal = first.propose_escalation(None).unwrap();
+    first.commit(proposal).unwrap();
+    let record = first.record();
+
+    // The session's own model override stands in every other phase; the
+    // escalation came after it, so the review goes back to the reviewer.
+    let (local, profiles) = local_and_cloud_profiles();
+    let mut overrides = ProfileOverrides::default();
+    overrides.set_model("my-model").unwrap();
+    let mut resumed = MacroPhaseRouter::new("local".into(), local, profiles)
+        .starting_on_chosen_model(&overrides, "my-model");
+    resumed.restore(&record);
+    let transition = observe(&mut resumed, planning(Phase::Locate)).expect("back on the reviewer");
+    assert_eq!(transition.to_profile, "claude");
+    assert_eq!(transition.reason, TransitionReason::Resumed);
+}
+
 /// The local profile and `claude`, with a third, `gpt`, that no role names;
 /// `reviewer` is the local profile's reviewer role.
 fn with_unrouted_gpt(reviewer: Option<RoleTarget>) -> (Profile, BTreeMap<String, Profile>) {
