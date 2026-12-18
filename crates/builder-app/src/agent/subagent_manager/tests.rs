@@ -430,8 +430,9 @@ fn waiting_after_stop_all_leaves_no_worktree_behind() {
         .unwrap();
     entered.wait();
     let worktrees = dir.path().join(".builder/worktrees");
+    // Worktree directories, and the owner locks beside them.
     let count = || std::fs::read_dir(&worktrees).map_or(0, |entries| entries.count());
-    assert_eq!(count(), 1);
+    assert_eq!(count(), 2);
 
     manager.stop_all();
     tokio::runtime::Builder::new_current_thread()
