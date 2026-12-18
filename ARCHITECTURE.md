@@ -133,8 +133,10 @@ Agent context assembly lives in `agent/request.rs`, separate from the round loop
 Compaction, instruction memory, and child-agent execution live beneath the agent
 that owns them. The outbound connection is reached only as `remote::connection`;
 the earlier `subagent` path is gone (use `agent::subagent`).
-Agents started by `builder remote` and by the scheduler have no extensions
-(`extensions: None`): they start no MCP servers and load no skills.
+Agents started by the terminal, `builder run` and `builder remote` load the
+workspace's MCP servers and skills through the one trust-gated loader
+(`ExtensionRuntime::load`), so an untrusted workspace's `.builder/mcp.json` is
+never spawned. Scheduled agents have no extensions (`extensions: None`).
 
 The organization applies SOLID principles pragmatically:
 
@@ -237,9 +239,9 @@ a drop guard. Normal completion, timeout, dispatch failure, and cancellation
 release capacity. Dropping a response future does not cancel or replay a host
 mutation; a late response is ignored after its registry entry is removed.
 
-Tools bound file sizes and returned output. A shell command has no deadline unless the model requests one or `command_timeout_secs` caps it, so long builds and test suites finish. On Unix, a shell tool owns a process-group guard that terminates non-detached descendants on cancellation, timeout, or completion. `kill_on_drop` protects the direct child as well. File operations are synchronous and bounded; large directory searches may delay cancellation. A worker pool is a possible later optimization, but cancellation must still leave mutations explicitly uncertain.
-
 A panic unwinds: a remote run, a subagent and a manual compaction each run under `catch_unwind`, so one failure ends that piece of work and not the process. A lock held across that panic is poisoned. Shared state is read through a poisoned lock (`unwrap_or_else(PoisonError::into_inner)`; the remote host and the gateway spell it `locked`) rather than unwrapped: every critical section inserts, removes or replaces whole values, so nothing is left half-written, and a host that refused every later request after one caught panic would be worse than the panic. Tests unwrap their own locks.
+
+Tools bound file sizes and returned output. A shell command has no deadline unless the model requests one or `command_timeout_secs` caps it, so long builds and test suites finish. On Unix, a shell tool owns a process-group guard that terminates non-detached descendants on cancellation, timeout, or completion. `kill_on_drop` protects the direct child as well. File operations are synchronous and bounded; large directory searches may delay cancellation. A worker pool is a possible later optimization, but cancellation must still leave mutations explicitly uncertain.
 
 ## Protocol and configuration
 

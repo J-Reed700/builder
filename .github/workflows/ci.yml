@@ -67,6 +67,17 @@ jobs:
           name: web-coverage-${{ matrix.os }}
           path: coverage/web/
           retention-days: 14
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Fails on a dependency with a published vulnerability; an unmaintained
+      # crate is reported without failing.
+      - name: Dependency advisories
+        run: cargo audit
   browser:
     runs-on: ubuntu-latest
     steps:
