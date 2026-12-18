@@ -175,6 +175,68 @@ fn panel_snapshots_hide_completed_and_keep_recent_failures() {
 }
 
 #[test]
+fn finished_subagents_are_forgotten_once_settled_and_off_the_panel() {
+    let manager = SubagentManager::new(true);
+    let now = Instant::now();
+    {
+        let mut entries = manager.entries.lock().unwrap();
+        let make =
+            |id: &str, status: SubagentStatus, finished_at: Option<Instant>, settled: bool| {
+                let (cancel, _) = watch::channel(false);
+                let (detach, _) = watch::channel(true);
+                LiveEntry {
+                    snapshot: SubagentSnapshot {
+                        call_id: id.into(),
+                        session_id: format!("sess-{id}"),
+                        parent_id: "parent-1".into(),
+                        description: format!("task {id}"),
+                        model: "test-model".into(),
+                        isolation: SubagentIsolation::ReadOnly,
+                        mode: SubagentMode::Background,
+                        status,
+                        activity: "working".into(),
+                        actions: 2,
+                        round: 1,
+                        reporting: false,
+                        context_used: 1200,
+                        context_window: Some(64000),
+                        total_tokens: 1500,
+                        elapsed_ms: 1000,
+                        finished_at_epoch_ms: None,
+                        summary: None,
+                        error: None,
+                    },
+                    started_at: now,
+                    finished_at,
+                    cancel,
+                    detach,
+                    settled,
+                }
+            };
+        entries.push(make("run", SubagentStatus::Running, None, false));
+        entries.push(make("ok", SubagentStatus::Completed, Some(now), true));
+        entries.push(make(
+            "ok-unsettled",
+            SubagentStatus::Completed,
+            Some(now),
+            false,
+        ));
+        entries.push(make("fail-recent", SubagentStatus::Failed, Some(now), true));
+        entries.push(make(
+            "fail-old",
+            SubagentStatus::Stopped,
+            now.checked_sub(Duration::from_secs(35)),
+            true,
+        ));
+        forget_finished(&mut entries);
+    }
+    // What is running, what has not handed its report on, and what the panel
+    // still shows stay; the store keeps the rest for `/tasks`.
+    let kept: Vec<_> = manager.snapshots().into_iter().map(|s| s.call_id).collect();
+    assert_eq!(kept, ["run", "ok-unsettled", "fail-recent"]);
+}
+
+#[test]
 fn background_all_foreground_promotes_only_active_foreground_agents() {
     let manager = SubagentManager::new(false);
     let (cancel, _) = watch::channel(false);
