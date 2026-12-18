@@ -929,8 +929,7 @@ impl<P: Provider> Agent<P> {
         let before = mutation_path.and_then(|path| self.workspace.source_hash(path).ok());
         let mut mutations = Vec::new();
         if mutation_path.is_some()
-            && let Ok(referenced) =
-                store.referenced_backup_paths_for_workspace(self.workspace.root())
+            && let Ok(referenced) = store.backups_to_keep(&self.session)
         {
             self.workspace.set_protected_backups(referenced);
         }
@@ -1046,10 +1045,7 @@ impl<P: Provider> Agent<P> {
                         "apply_patch is only supported when isolation is \"worktree\""
                     ))
                 } else {
-                    if *apply_patch
-                        && let Ok(referenced) =
-                            store.referenced_backup_paths_for_workspace(self.workspace.root())
-                    {
+                    if *apply_patch && let Ok(referenced) = store.backups_to_keep(&self.session) {
                         self.workspace.set_protected_backups(referenced);
                     }
                     let managed = if let Some(manager) = policy.subagents {
@@ -1234,7 +1230,7 @@ impl<P: Provider> Agent<P> {
                 failures.push((edit.path, format!("{error:#}")));
             }
         }
-        if let Ok(referenced) = store.referenced_backup_paths_for_workspace(self.workspace.root()) {
+        if let Ok(referenced) = store.backups_to_keep(&self.session) {
             self.workspace.set_protected_backups(referenced.clone());
             let _ = self.workspace.prune_backups(&referenced);
         }

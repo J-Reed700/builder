@@ -779,14 +779,14 @@ pub(super) async fn apply_worktree_changes(
             before_sha256: checkpoint.before_sha256.as_deref(),
             after_sha256: checkpoint.after_sha256.as_deref(),
         })?;
-        let referenced = store.referenced_backup_paths_for_workspace(parent_workspace.root())?;
+        let referenced = store.backups_to_keep(parent_session)?;
         parent_workspace.set_protected_backups(referenced);
         Ok(())
     };
     let outcome = worktree
         .apply_to_parent(parent_workspace, &mut record)
         .await;
-    if let Ok(referenced) = store.referenced_backup_paths_for_workspace(parent_workspace.root()) {
+    if let Ok(referenced) = store.backups_to_keep(parent_session) {
         let _ = parent_workspace.prune_backups(&referenced);
     }
     outcome
