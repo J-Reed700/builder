@@ -383,9 +383,11 @@ pub trait FileCheckpointRepository {
         &self,
         session_id: &str,
     ) -> Result<Vec<TurnFileCheckpoint>>;
-    /// Return all backup paths still referenced by active turn checkpoints for
-    /// sessions targeting `workspace`, so backup pruning never evicts them.
-    fn referenced_backup_paths_for_workspace(&self, workspace: &Path) -> Result<HashSet<String>>;
+    /// The backups of `session_id`'s newest turn that changed files. Pruning
+    /// keeps them, so that turn can always be undone or rewound; every other
+    /// backup ages out under the retention caps, oldest first, and undoing a
+    /// turn whose backup is gone says so instead of restoring.
+    fn backups_to_keep(&self, session_id: &str) -> Result<HashSet<String>>;
 }
 
 /// What a session decided that outlives the process running it, besides its
