@@ -514,6 +514,10 @@ source fingerprints, AST navigation, disposable candidate copies and checks;
 `gopls` from workspace markers, reuses warm initialized servers with
 `didOpen`/`didChange` document synchronization, runs with scrubbed child
 environments, restarts on crash, and cleanly evicts idle servers via `shutdown`/`exit`.
+The servers' processes and pipes belong to a runtime the pool owns, so a warm server
+outlives the run that started it (a remote run and a subagent each drive their work on a
+runtime of their own), and a reaper there shuts idle servers down without waiting for the
+next query.
 `builder_app::research` owns evidence policy, procedural retrieval, independent model
 analysis/review and completion criteria. The crate graph remains acyclic.
 
