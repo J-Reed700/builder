@@ -3,6 +3,7 @@ pub mod consolidation;
 mod evidence;
 mod extraction;
 pub mod guard;
+mod idle;
 pub mod ops;
 mod retrieval;
 mod tools;
@@ -22,6 +23,7 @@ pub use guard::{
     IdleExtractionDecision, IdleExtractionGuardInput, check_idle_extraction_guard,
     evaluate_idle_extraction_guard, resolve_extraction_profile,
 };
+pub use idle::{IdleExtraction, IdlePass};
 pub use tools::{definitions, is_memory};
 
 pub struct MemoryRuntime {

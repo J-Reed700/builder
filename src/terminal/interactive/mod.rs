@@ -5,7 +5,6 @@ mod driver;
 #[path = "../../../tests/support/mod.rs"]
 mod gate_support;
 mod images;
-mod maintenance;
 mod model_menu;
 mod once;
 mod overrides;
@@ -22,7 +21,6 @@ pub(crate) use overrides::{prewarm_gate_if_needed, served_ids};
 use self::{
     compaction::{CompactionTask, start_compaction, wait_for_compaction},
     driver::drive_foreground,
-    maintenance::{reap_memory_task, start_memory_task, stop_memory_task},
     overrides::{handle_effort_command, handle_model_command, handle_set_command},
     permissions::prompt_subagent_approval,
     routing::handle_routing_command,
@@ -36,6 +34,7 @@ use self::{
 use crate::commands;
 use anyhow::{Context, Result, ensure};
 use builder::terminal::ui;
+use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{
         Agent, ApprovalMode, SubagentManager, estimate_history_tokens,
@@ -135,7 +134,7 @@ pub(crate) async fn run(
     if pending(&existing) {
         eprintln!("  Paused turn restored. Send a follow-up, /retry, /cancel, or /rewind.");
     }
-    let mut memory_task = None;
+    let mut idle_work = None;
     let mut compaction_task = None;
     let subagents = SubagentManager::new(true);
     // Subagents the last process left running are interrupted, and reports
@@ -165,7 +164,7 @@ pub(crate) async fn run(
                     store,
                     true,
                     &mut state,
-                    &mut memory_task,
+                    &mut idle_work,
                     Some(std::sync::Arc::clone(&subagents)),
                 )
                 .await
@@ -188,7 +187,7 @@ pub(crate) async fn run(
     // input before it is tried again, rather than failing at every prompt.
     let mut deliveries_held = false;
     loop {
-        reap_memory_task(&mut memory_task);
+        maintenance::reap(&mut idle_work);
         if let Err(error) = state.save_state(store, agent) {
             report(&error);
         }
@@ -200,13 +199,12 @@ pub(crate) async fn run(
             continue;
         }
         let messages = store.messages(&agent.session)?;
-        if memory_task.is_none()
+        if idle_work.is_none()
             && compaction_task.is_none()
             && subagents.active_count(Some(&agent.session)) == 0
             && !pending(&messages)
         {
-            memory_task =
-                start_memory_task(agent, &state.home, &state.config, state.extraction_target());
+            idle_work = start_idle_work(agent, &state);
         }
         let window = agent.effective_context().await;
         let status = composer_status(agent, &state, window, &messages, compaction_task.as_ref());
@@ -248,7 +246,7 @@ pub(crate) async fn run(
             builder::terminal::input::Input::SubagentCompleted => {
                 let completed = subagents.take_completions(Some(&agent.session));
                 if !completed.is_empty() {
-                    stop_memory_task(&mut memory_task).await;
+                    maintenance::stop(&mut idle_work).await;
                     let note = format_subagent_completion_prompt(&completed);
                     println!(
                         "\n  {} {}",
@@ -290,7 +288,7 @@ pub(crate) async fn run(
                         store,
                         true,
                         &mut state,
-                        &mut memory_task,
+                        &mut idle_work,
                         Some(std::sync::Arc::clone(&subagents)),
                     )
                     .await
@@ -412,18 +410,18 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/memory" || command.starts_with("/memory ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let args = command.strip_prefix("/memory").unwrap_or("").trim();
                 handle_memory_command(args, agent, store, &mut state, plain).await;
             }
             "/settings" | "/pipeline" => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 if let Err(error) = handle_settings_command(agent, store, &mut state, plain).await {
                     report(&error);
                 }
             }
             command if command == "/model" || command.starts_with("/model ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/model").unwrap_or("");
                 let model_before = agent.profile.model.clone();
                 if let Err(error) =
@@ -435,7 +433,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/profile" || command.starts_with("/profile ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/profile").unwrap_or("");
                 if let Err(error) = handle_profile_command(arg_str, agent, store, &mut state).await
                 {
@@ -455,7 +453,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/plan" || command.starts_with("/plan ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/plan").unwrap_or("");
                 match handle_plan_command(arg_str, agent, store, &mut state).await {
                     Ok(Some(auto)) => {
@@ -474,7 +472,7 @@ pub(crate) async fn run(
                                 store,
                                 true,
                                 &mut state,
-                                &mut memory_task,
+                                &mut idle_work,
                                 Some(std::sync::Arc::clone(&subagents)),
                             )
                             .await
@@ -488,7 +486,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/escalate" || command.starts_with("/escalate ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/escalate").unwrap_or("");
                 if let Err(error) = handle_escalate_command(arg_str, agent, store, &mut state).await
                 {
@@ -496,14 +494,14 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/effort" || command.starts_with("/effort ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/effort").unwrap_or("");
                 if let Err(error) = handle_effort_command(arg_str, agent, store, &mut state).await {
                     report(&error);
                 }
             }
             command if command == "/routing" || command.starts_with("/routing ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/routing").unwrap_or("");
                 if let Err(error) = handle_routing_command(arg_str, agent, store, &mut state).await
                 {
@@ -511,7 +509,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/set" || command.starts_with("/set ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let arg_str = command.strip_prefix("/set").unwrap_or("");
                 let model_before = agent.profile.model.clone();
                 if let Err(error) = handle_set_command(arg_str, agent, store, &mut state).await {
@@ -522,7 +520,7 @@ pub(crate) async fn run(
             }
             "/status" => {
                 if let Err(error) =
-                    print_status_panel(agent, store, &state, memory_task.as_ref()).await
+                    print_status_panel(agent, store, &state, idle_work.as_ref()).await
                 {
                     report(&error);
                 }
@@ -553,7 +551,7 @@ pub(crate) async fn run(
                 ),
             },
             "/cancel" => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 match store.interrupt_turn(&agent.session, None) {
                     Ok(uncertain) => {
                         // The turn the workflow drove is over.
@@ -571,7 +569,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/rewind" || command.starts_with("/rewind ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 match handle_rewind_command(command, agent, store, &mut editor) {
                     // The turn the workflow drove was taken back.
                     Ok(()) => state.router.end_workflow(),
@@ -579,7 +577,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/undo" || command.starts_with("/undo ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 match handle_undo_command(command, agent, store) {
                     // The turn the workflow drove was undone.
                     Ok(()) => state.router.end_workflow(),
@@ -587,7 +585,7 @@ pub(crate) async fn run(
                 }
             }
             "/compact" => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 match start_compaction(agent, &state.home, &state.config) {
                     Ok(task) => {
                         compaction_task = Some(task);
@@ -597,7 +595,7 @@ pub(crate) async fn run(
                 }
             }
             "/clear" => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 match state.clear(store, &agent.session) {
                     Ok(builder_app::session::Cleared {
                         archived,
@@ -633,7 +631,7 @@ pub(crate) async fn run(
                     store,
                     true,
                     &mut state,
-                    &mut memory_task,
+                    &mut idle_work,
                     Some(std::sync::Arc::clone(&subagents)),
                 )
                 .await
@@ -642,7 +640,7 @@ pub(crate) async fn run(
                 }
             }
             _ if line.starts_with("/attach ") && !line.contains('\n') => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let path = line.trim_start_matches("/attach ").trim();
                 match agent
                     .workspace
@@ -669,7 +667,7 @@ pub(crate) async fn run(
                                     store,
                                     true,
                                     &mut state,
-                                    &mut memory_task,
+                                    &mut idle_work,
                                     Some(std::sync::Arc::clone(&subagents)),
                                 )
                                 .await
@@ -690,7 +688,7 @@ pub(crate) async fn run(
                     agent,
                     store,
                     &mut state,
-                    &mut memory_task,
+                    &mut idle_work,
                 )
                 .await
                 {
@@ -698,7 +696,7 @@ pub(crate) async fn run(
                 }
             }
             command if command == "/image" || command.starts_with("/image ") => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let args = command.strip_prefix("/image").unwrap_or("");
                 let sent = prepare_images(agent, args, Attach::Command)
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
@@ -712,7 +710,7 @@ pub(crate) async fn run(
                             store,
                             true,
                             &mut state,
-                            &mut memory_task,
+                            &mut idle_work,
                             Some(std::sync::Arc::clone(&subagents)),
                         )
                         .await
@@ -727,7 +725,7 @@ pub(crate) async fn run(
                 eprintln!("{problem}")
             }
             _ => {
-                stop_memory_task(&mut memory_task).await;
+                maintenance::stop(&mut idle_work).await;
                 let sent = prepare_images(agent, &prompt, Attach::Composer)
                     .and_then(|prepared| submit_prepared(agent, store, prepared));
                 if in_journal(&sent) {
@@ -740,7 +738,7 @@ pub(crate) async fn run(
                             store,
                             true,
                             &mut state,
-                            &mut memory_task,
+                            &mut idle_work,
                             Some(std::sync::Arc::clone(&subagents)),
                         )
                         .await
@@ -757,7 +755,7 @@ pub(crate) async fn run(
     subagents
         .wait_until_idle(std::time::Duration::from_secs(5))
         .await;
-    stop_memory_task(&mut memory_task).await;
+    maintenance::stop(&mut idle_work).await;
     if let Err(error) = state.save_state(store, agent) {
         report(&error);
     }
@@ -787,6 +785,15 @@ fn approval_label(mode: ApprovalMode) -> &'static str {
         ApprovalMode::ReadOnly => "read only",
         ApprovalMode::Trust => "auto · all tools approved",
     }
+}
+
+/// Idle maintenance for `agent`'s session until its next turn, on stores
+/// opened on the session's home.
+fn start_idle_work(agent: &Agent<Endpoint>, state: &session::Session) -> Option<IdleWorker> {
+    let home = state.home.clone();
+    maintenance::start(agent, &state.config, state.extraction_target(), move || {
+        Store::open(&home)
+    })
 }
 
 fn composer_status(

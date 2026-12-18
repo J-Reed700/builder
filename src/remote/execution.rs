@@ -15,12 +15,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use builder_app::{
-    agent::{
-        Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
-        permissions::{ApprovalChoice, ShellGrant},
-    },
-    memory::MemoryRuntime,
+use builder_app::agent::{
+    Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, RunOptions, SubagentActivity,
+    permissions::{ApprovalChoice, ShellGrant},
 };
 use builder_config::{Config, ProfileOverrides};
 use builder_core::domain::execution::ExecutionRepository;
@@ -940,38 +937,18 @@ async fn drive_run(
         }
     }
     if maintenance && let Some(memory) = &agent.memory {
-        let (extraction_profile, separate_endpoint) =
-            builder_app::memory::resolve_extraction_profile(
-                extraction.as_ref(),
-                &agent.profile,
-                agent.utility_profile(),
-            )?;
-        let extraction_profile = extraction_profile.clone();
-        let extraction_provider = MemoryRuntime::extraction_provider(&extraction_profile)?;
+        let idle = builder_app::memory::IdleExtraction::new(
+            extraction.as_ref(),
+            &agent.profile,
+            agent.utility_profile(),
+        )?;
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => {},
-            _ = tokio::time::timeout(Duration::from_secs(105), async {
-                let guard = builder_app::memory::check_idle_extraction_guard(
-                    &extraction_provider,
-                    &extraction_profile,
-                    separate_endpoint,
-                )
-                .await;
-                if guard.should_extract() {
-                    let _ = memory
-                        .maintain(
-                            &extraction_provider,
-                            &mut store,
-                            &session,
-                            &agent.workspace,
-                            &extraction_profile,
-                        )
-                        .await;
-                } else {
-                    memory.maintain_index(&mut store, &agent.workspace).await;
-                }
-            }) => {},
+            _ = tokio::time::timeout(
+                Duration::from_secs(105),
+                memory.idle_pass(&idle, &mut store, &session, &agent.workspace),
+            ) => {},
         }
     }
     // A terminal phase tells the browser the chat can be managed or continued,

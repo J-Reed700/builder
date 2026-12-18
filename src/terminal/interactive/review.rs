@@ -3,12 +3,10 @@
 //! accepted (see [`builder_app::review`]). `/review lesson TEXT` adds to the
 //! project's checklist.
 
-use super::{
-    driver::drive_foreground,
-    maintenance::{MemoryTask, start_memory_task, stop_memory_task},
-};
+use super::{driver::drive_foreground, start_idle_work};
 use anyhow::{Result, ensure};
 use builder::terminal::ui;
+use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
     agent::{Agent, pending},
     review::{self, Brief, checklist, derive, intake},
@@ -28,7 +26,7 @@ pub(super) async fn handle_review_command(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
-    memory_task: &mut Option<MemoryTask>,
+    idle_work: &mut Option<IdleWorker>,
 ) -> Result<()> {
     let arguments = arguments.trim();
     if let Some(lesson) = lesson(arguments) {
@@ -44,7 +42,7 @@ pub(super) async fn handle_review_command(
         agent.profile.tools,
         "/review needs tools, and this profile has them off"
     );
-    stop_memory_task(memory_task).await;
+    maintenance::stop(idle_work).await;
     let target = intake::Target::parse(arguments)?;
     eprintln!(
         "{}",
@@ -98,7 +96,7 @@ pub(super) async fn handle_review_command(
             // No subagent manager: a managed subagent may go on in the
             // background, past the checkout this review removes when it
             // ends. Without one each subagent runs inside the turn.
-            drive_foreground(agent, store, true, state, memory_task, None).await
+            drive_foreground(agent, store, true, state, idle_work, None).await
         }
         Err(error) => Err(error),
     };
@@ -127,9 +125,8 @@ pub(super) async fn handle_review_command(
             ui::safe(&command)
         );
     }
-    if memory_task.is_none() {
-        *memory_task =
-            start_memory_task(agent, &state.home, &state.config, state.extraction_target());
+    if idle_work.is_none() {
+        *idle_work = start_idle_work(agent, state);
     }
     result
 }
