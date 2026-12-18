@@ -782,114 +782,47 @@ async fn drive_run(
         locked(&run.snapshot).todos = store.todos(&session)?;
     }
     let policy = shared.policy(&session, &config.permissions);
-    let workspace = Workspace::open(
+    let opened = Workspace::open(
         &workspace,
         &trust_gate,
         &shared.options.config_home,
         builder_tools::WorkspacePolicy::of(&config),
-    )?;
+    )
+    .and_then(|workspace| {
+        open_agent(
+            shared, &config, workspace, profile, small, &session, approval,
+        )
+    });
+    let (mut agent, notices) = opened?;
     {
         let mut state = locked(&run.snapshot);
-        for notice in workspace.notices() {
+        for notice in notices {
             push_notice(&mut state, notice);
         }
     }
-    // Extensions that fail to load are a notice, as in the terminal.
-    let (mut agent, extensions_failed) = Agent::new(
-        Endpoint::new(profile.clone())?,
-        profile,
-        workspace,
-        session.clone(),
-        approval,
-        shared.options.max_rounds,
+    let begun = begin(
+        &run,
+        &mut state,
+        &mut agent,
+        &mut store,
+        &policy,
+        &request,
+        &attachments,
     )
-    .equip(&config, &shared.options.config_home, small)?;
-    if let Some(error) = extensions_failed {
-        push_notice(
-            &mut locked(&run.snapshot),
-            format!("Extensions unavailable: {error:#}"),
-        );
-    }
-    // The chat's routing as its last run or escalation left it, and the file
-    // contents its model has seen; this run's workspace is new.
-    if let Err(error) = state.resume_state(&store, &agent) {
-        let _ = started.send(Err(format!("{error:#}")));
-        return Err(error);
-    }
-    // Plan mode is the router's, set by the person's runs: the same proposal
-    // `/plan on` (or `/plan off`) makes, applied before the message is sent.
-    // A run that does not say leaves it as it stands, as do a compaction and
-    // a delivery of subagent reports; executing a plan ends it.
-    let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
-    let plan_mode = if request.auto_execute {
-        Some(false)
-    } else {
-        request.plan_mode
-    };
-    if by_person && let Some(on) = plan_mode {
-        let carried = state.plan_mode_for_run(&mut agent, &mut store, on).await;
-        tell(&run, &mut state);
-        match carried {
-            Ok(crossed) => {
-                if crossed {
-                    locked(&policy).clear_session_grants();
-                }
-            }
-            Err(error) => {
-                let _ = started.send(Err(format!("{error:#}")));
-                return Err(error);
-            }
-        }
-    }
-    // The workflow is the router's and saved with the chat's routing:
-    // `auto_execute` starts one, a retry goes on with a paused one, and a new
-    // message from the person ends it. Subagent reports are not one.
-    if request.auto_execute {
-        let workflow = AutomatedPlanWorkflow::new(
-            state.router.routing().max_review_cycles,
-            state.router.routing().reviewer.is_some(),
-        );
-        state.router.start_workflow(workflow);
-    } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
-        state.router.end_workflow();
-    }
-    // The browser's context meter shows the fitted window through the
-    // compaction events, so no separate notice is needed here.
-    if let RunAction::Message { prompt } = &request.operation {
-        let submitted = attachments.attach_images().and_then(|images| {
-            agent.submit_with_images_and_context(
-                &mut store,
-                prompt,
-                images,
-                attachments.context().as_deref(),
-            )
-        });
-        // Saved, though the turn waits for an inspection: the message is in
-        // the journal, so the caller is told it was accepted, and the run
-        // ends with the reason.
-        if !builder_app::agent::in_journal(&submitted) {
-            let error = submitted.unwrap_err();
+    .await;
+    let waiting = match begun {
+        Ok(waiting) => waiting,
+        Err(error) => {
             let _ = started.send(Err(format!("{error:#}")));
             return Err(error);
         }
-        // Delivered with the message that carries them, under the chat's
-        // lock, so no other delivery or recovery takes them again.
-        if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
-            push_notice(
-                &mut locked(&run.snapshot),
-                format!(
-                    "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
-                ),
-            );
-        }
-        if let Err(error) = submitted {
-            let _ = started.send(Ok(()));
-            state.save_state(&mut store, &agent)?;
-            return Err(error);
-        }
-    }
+    };
     // The caller receives 202 only after the submitted user message is durable.
     let _ = started.send(Ok(()));
+    if let Some(error) = waiting {
+        state.save_state(&mut store, &agent)?;
+        return Err(error);
+    }
     let mut emit = |event: AgentEvent| {
         locked(&policy).end_grants_on(&event);
         event_update(&run, event)
@@ -949,50 +882,23 @@ async fn drive_run(
         } else {
             None
         };
-    let task_outcome = assessment.as_ref().map(|assessment| assessment.outcome);
-    let (phase, error) = match &result {
-        None => (Phase::Paused, None),
-        Some(Ok(())) if task_outcome.is_some_and(|outcome| outcome.requires_attention()) => (
-            Phase::Failed,
-            Some(format!(
-                "Task outcome: {:?}. Inspect the saved evidence before retrying.",
-                task_outcome.unwrap()
-            )),
-        ),
-        Some(Ok(())) => (Phase::Complete, None),
-        Some(Err(error)) => (Phase::Failed, Some(format!("{error:#}"))),
-    };
-    let maintenance = phase == Phase::Complete && agent.memory.is_some();
-    {
-        let mut state = locked(&run.snapshot);
-        state.task_outcome = task_outcome;
-        if let Some(note) = assessment.as_ref().and_then(|assessment| assessment.note()) {
-            push_notice(&mut state, note);
-        }
-        state.approval = None;
-        state.reply = None;
-        state.compacting = false;
-        // A preview is never represented as a committed answer.
-        state.preview.clear();
-        state.preview_limited = false;
-        state.thinking.clear();
-        if maintenance {
-            state.phase = Phase::Maintaining;
-        }
-    }
-    if maintenance && let Some(memory) = &agent.memory {
-        let idle = builder_app::memory::IdleExtraction::new(
-            extraction.as_ref(),
-            &agent.profile,
-            agent.utility_profile(),
-        )?;
+    let ending = Ending::of(result, assessment.as_ref());
+    let maintenance = ending.phase == Phase::Complete && agent.memory.is_some();
+    ending.show(&run, assessment.as_ref(), maintenance);
+    if maintenance {
+        // A completed run stays complete when its upkeep cannot start; the
+        // chat says why, as the terminal's status does.
         tokio::select! {
             biased;
             _ = cancelled(&mut cancel) => {},
-            _ = tokio::time::timeout(
-                Duration::from_secs(105),
-                memory.idle_pass(&idle, &mut store, &session, &agent.workspace),
-            ) => {},
+            passed = idle_pass(&agent, extraction.as_ref(), &mut store, &session) => {
+                if let Err(error) = passed {
+                    push_notice(
+                        &mut locked(&run.snapshot),
+                        format!("Memory maintenance could not start: {error:#}"),
+                    );
+                }
+            },
         }
     }
     // A terminal phase tells the browser the chat can be managed or continued,
@@ -1009,8 +915,198 @@ async fn drive_run(
     drop(guard);
     run.done.store(true, Ordering::Release);
     let mut state = locked(&run.snapshot);
-    state.phase = phase;
-    state.error = error;
+    state.phase = ending.phase;
+    state.error = ending.error;
+    Ok(())
+}
+
+/// The chat's agent on `workspace`, with its memory, utility routing and
+/// extensions, and what the chat is told about them: the workspace's notices,
+/// and extensions that failed to load, as in the terminal.
+fn open_agent(
+    shared: &Shared,
+    config: &Config,
+    workspace: Workspace,
+    profile: builder_config::Profile,
+    small: Option<builder_config::Profile>,
+    session: &str,
+    approval: ApprovalMode,
+) -> Result<(Agent<Endpoint>, Vec<String>)> {
+    let mut notices = workspace.notices();
+    let (agent, extensions_failed) = Agent::new(
+        Endpoint::new(profile.clone())?,
+        profile,
+        workspace,
+        session.to_owned(),
+        approval,
+        shared.options.max_rounds,
+    )
+    .equip(config, &shared.options.config_home, small)?;
+    if let Some(error) = extensions_failed {
+        notices.push(format!("Extensions unavailable: {error:#}"));
+    }
+    Ok((agent, notices))
+}
+
+/// Bring the chat to where the request starts its run: its routing and the
+/// files its model has seen restored, plan mode and the workflow as the
+/// request has them, and its message saved. `Err` refuses the request;
+/// `Ok(Some)` is a message saved while its turn waits for an inspection, the
+/// reason the run ends at once.
+async fn begin(
+    run: &Run,
+    state: &mut builder_app::session::Session,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    policy: &Mutex<builder_app::agent::permissions::PermissionPolicy>,
+    request: &RunRequest,
+    attachments: &super::files::Attachments,
+) -> Result<Option<anyhow::Error>> {
+    // The chat's routing as its last run or escalation left it, and the file
+    // contents its model has seen; this run's workspace is new.
+    state.resume_state(store, agent)?;
+    // Plan mode is the router's, set by the person's runs: the same proposal
+    // `/plan on` (or `/plan off`) makes, applied before the message is sent.
+    // A run that does not say leaves it as it stands, as do a compaction and
+    // a delivery of subagent reports; executing a plan ends it.
+    let by_person = request.reports.is_empty() && !matches!(request.operation, RunAction::Compact);
+    let plan_mode = if request.auto_execute {
+        Some(false)
+    } else {
+        request.plan_mode
+    };
+    if by_person && let Some(on) = plan_mode {
+        let carried = state.plan_mode_for_run(agent, store, on).await;
+        tell(run, state);
+        if carried? {
+            locked(policy).clear_session_grants();
+        }
+    }
+    // The workflow is the router's and saved with the chat's routing:
+    // `auto_execute` starts one, a retry goes on with a paused one, and a new
+    // message from the person ends it. Subagent reports are not one.
+    if request.auto_execute {
+        let workflow = AutomatedPlanWorkflow::new(
+            state.router.routing().max_review_cycles,
+            state.router.routing().reviewer.is_some(),
+        );
+        state.router.start_workflow(workflow);
+    } else if matches!(request.operation, RunAction::Message { .. }) && by_person {
+        state.router.end_workflow();
+    }
+    // The browser's context meter shows the fitted window through the
+    // compaction events, so no separate notice is needed here.
+    let RunAction::Message { prompt } = &request.operation else {
+        return Ok(None);
+    };
+    let submitted = attachments.attach_images().and_then(|images| {
+        agent.submit_with_images_and_context(
+            store,
+            prompt,
+            images,
+            attachments.context().as_deref(),
+        )
+    });
+    // Saved, though the turn waits for an inspection: the message is in the
+    // journal, so the caller is told it was accepted, and the run ends with
+    // the reason.
+    if !builder_app::agent::in_journal(&submitted) {
+        return Err(submitted.unwrap_err());
+    }
+    // Delivered with the message that carries them, under the chat's lock, so
+    // no other delivery or recovery takes them again.
+    if let Err(error) = store.set_subagents_delivered(&request.reports, true) {
+        push_notice(
+            &mut locked(&run.snapshot),
+            format!(
+                "Subagent reports were delivered but could not be marked so; a restart may deliver them again: {error:#}"
+            ),
+        );
+    }
+    Ok(submitted.err())
+}
+
+/// Where a finished run leaves the chat.
+struct Ending {
+    phase: Phase,
+    error: Option<String>,
+    task_outcome: Option<builder_app::agent::completion::Outcome>,
+}
+
+impl Ending {
+    /// The end of a run that came to `result` (`None` when it was paused),
+    /// as its completion `assessment` judged it.
+    fn of(
+        result: Option<Result<()>>,
+        assessment: Option<&builder_app::agent::completion::Assessment>,
+    ) -> Self {
+        let task_outcome = assessment.map(|assessment| assessment.outcome);
+        let (phase, error) = match result {
+            None => (Phase::Paused, None),
+            Some(Ok(())) if task_outcome.is_some_and(|outcome| outcome.requires_attention()) => (
+                Phase::Failed,
+                Some(format!(
+                    "Task outcome: {:?}. Inspect the saved evidence before retrying.",
+                    task_outcome.unwrap()
+                )),
+            ),
+            Some(Ok(())) => (Phase::Complete, None),
+            Some(Err(error)) => (Phase::Failed, Some(format!("{error:#}"))),
+        };
+        Self {
+            phase,
+            error,
+            task_outcome,
+        }
+    }
+
+    /// Show the run's outcome and clear what only a live run shows; the phase
+    /// is published once the chat is released, or now as maintaining when
+    /// idle `maintenance` follows.
+    fn show(
+        &self,
+        run: &Run,
+        assessment: Option<&builder_app::agent::completion::Assessment>,
+        maintenance: bool,
+    ) {
+        let mut state = locked(&run.snapshot);
+        state.task_outcome = self.task_outcome;
+        if let Some(note) = assessment.and_then(|assessment| assessment.note()) {
+            push_notice(&mut state, note);
+        }
+        state.approval = None;
+        state.reply = None;
+        state.compacting = false;
+        // A preview is never represented as a committed answer.
+        state.preview.clear();
+        state.preview_limited = false;
+        state.thinking.clear();
+        if maintenance {
+            state.phase = Phase::Maintaining;
+        }
+    }
+}
+
+/// One idle memory pass after a completed run, within a deadline.
+async fn idle_pass(
+    agent: &Agent<Endpoint>,
+    extraction: Option<&builder_config::Profile>,
+    store: &mut Store,
+    session: &str,
+) -> Result<()> {
+    let Some(memory) = &agent.memory else {
+        return Ok(());
+    };
+    let idle = builder_app::memory::IdleExtraction::new(
+        extraction,
+        &agent.profile,
+        agent.utility_profile(),
+    )?;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(105),
+        memory.idle_pass(&idle, store, session, &agent.workspace),
+    )
+    .await;
     Ok(())
 }
 
