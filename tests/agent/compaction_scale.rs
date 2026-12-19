@@ -107,7 +107,7 @@ async fn many_user_turns_keep_active_context_bounded() -> Result<()> {
         let agent = Agent::new(
             SmallSummary,
             Profile {
-                context_tokens: 163840,
+                context_tokens: Some(163840),
                 max_output_tokens: 16384,
                 ..Profile::default()
             },

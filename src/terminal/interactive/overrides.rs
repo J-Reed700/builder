@@ -582,7 +582,13 @@ async fn apply_model_selection(
     }
     state.save_record(store, &agent.session)?;
 
-    print_model_switch_summary(agent, saved_label, fit.is_some(), gate.as_ref()).await;
+    print_model_switch_summary(
+        agent,
+        saved_label,
+        fit.is_some_and(|fit| fit.lowered()),
+        gate.as_ref(),
+    )
+    .await;
     if let Some(gate) = &gate
         && !gate.switcher_models.is_empty()
         && !gate
@@ -618,7 +624,13 @@ async fn reset_model_override(
     *state.overrides_mut() = candidate;
     state.save_record(store, &agent.session)?;
     let gate = agent.provider.gate_status().await;
-    print_model_switch_summary(agent, "reset to config.toml", fit.is_some(), gate.as_ref()).await;
+    print_model_switch_summary(
+        agent,
+        "reset to config.toml",
+        fit.is_some_and(|fit| fit.lowered()),
+        gate.as_ref(),
+    )
+    .await;
     Ok(())
 }
 

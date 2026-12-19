@@ -725,7 +725,7 @@ async fn idle_kv_cache_and_gate_swap_guard_blocks_unsafe_and_permits_safe_endpoi
 
 fn window(context_tokens: usize) -> Profile {
     Profile {
-        context_tokens,
+        context_tokens: Some(context_tokens),
         ..Profile::default()
     }
 }

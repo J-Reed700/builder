@@ -40,7 +40,7 @@ pub struct ProfilePatch {
     pub stream: Option<bool>,
     pub stream_usage: Option<bool>,
     pub tools: Option<bool>,
-    pub context_tokens: Option<usize>,
+    pub context_tokens: Option<FieldPatch<usize>>,
     pub max_output_tokens: Option<usize>,
     pub auto_compact: Option<bool>,
     pub compact_at_percent: Option<u8>,
@@ -563,7 +563,7 @@ mod tests {
         Profile {
             base_url: "http://127.0.0.1:11435/v1".into(),
             model: "qwen3.8-flash-next".into(),
-            context_tokens: 196_608,
+            context_tokens: Some(196_608),
             max_output_tokens: 8_192,
             completion: CompletionOptions {
                 temperature: Some(0.6),
@@ -632,7 +632,10 @@ mod tests {
         );
         assert_eq!(overrides.patch().api, Some(Api::Anthropic));
         assert_eq!(overrides.patch().stream, Some(false));
-        assert_eq!(overrides.patch().context_tokens, Some(260_096));
+        assert_eq!(
+            overrides.patch().context_tokens,
+            Some(FieldPatch::Set(260_096))
+        );
         assert_eq!(overrides.patch().max_attempts, Some(8));
         assert_eq!(
             overrides.patch().reasoning_history,
@@ -647,7 +650,7 @@ mod tests {
         assert_eq!(effective.api, Api::Anthropic);
         assert!(!effective.stream);
         assert!(!effective.tools);
-        assert_eq!(effective.context_tokens, 260_096);
+        assert_eq!(effective.context_tokens, Some(260_096));
         assert_eq!(effective.max_output_tokens, 16_384);
         assert!(!effective.auto_compact);
         assert_eq!(effective.compact_at_percent, 80);
@@ -1026,7 +1029,7 @@ mod tests {
         // Valid alone, but the profile it now lands on cannot take it.
         let stored = r#"{"entries":{"max_output_tokens":{"action":"set","value":"900000"}}}"#;
         let mut profile = sample_profile();
-        profile.context_tokens = 8192;
+        profile.context_tokens = Some(8192);
         let (restored, dropped) = ProfileOverrides::restore(stored, &profile).unwrap();
         assert!(restored.is_empty());
         assert_eq!(dropped.len(), 1, "{dropped:?}");
@@ -1208,7 +1211,7 @@ mod tests {
         // The base has a large context and output budget. A 4096 context alone
         // cannot hold that output budget, but it can hold the 2048 one.
         let mut base = sample_profile();
-        base.context_tokens = 196_608;
+        base.context_tokens = Some(196_608);
         base.max_output_tokens = 8192;
         let alone = r#"{"entries":{"context_tokens":{"action":"set","value":"4096"}}}"#;
         assert_eq!(ProfileOverrides::restore(alone, &base).unwrap().1.len(), 1);
@@ -1220,7 +1223,7 @@ mod tests {
             let (restored, dropped) = ProfileOverrides::restore(&stored, &base).unwrap();
             assert!(dropped.is_empty(), "{stored} dropped {dropped:?}");
             let effective = restored.apply_to(&base).unwrap();
-            assert_eq!(effective.context_tokens, 4096);
+            assert_eq!(effective.context_tokens, Some(4096));
             assert_eq!(effective.max_output_tokens, 2048);
         }
     }
@@ -1228,7 +1231,7 @@ mod tests {
     #[test]
     fn restore_drops_only_the_entry_that_cannot_be_valid() {
         let mut base = sample_profile();
-        base.context_tokens = 196_608;
+        base.context_tokens = Some(196_608);
         base.max_output_tokens = 8192;
         let stored = r#"{"entries":{
             "context_tokens":{"action":"set","value":"4096"},
@@ -1240,7 +1243,7 @@ mod tests {
         assert_eq!(dropped.len(), 1, "{dropped:?}");
         assert!(dropped[0].starts_with("max_attempts:"), "{dropped:?}");
         let effective = restored.apply_to(&base).unwrap();
-        assert_eq!(effective.context_tokens, 4096);
+        assert_eq!(effective.context_tokens, Some(4096));
         assert_eq!(effective.max_output_tokens, 2048);
         assert_eq!(effective.completion.temperature, Some(0.3));
     }
@@ -1408,7 +1411,7 @@ mod tests {
     #[test]
     fn restore_is_a_fixpoint_and_order_free_over_the_new_keys() {
         let mut base = sample_profile();
-        base.context_tokens = 196_608;
+        base.context_tokens = Some(196_608);
         base.max_output_tokens = 8192;
         let mut every_key: Vec<String> = STACK_KEYS.iter().map(|k| (*k).into()).collect();
         // Keys that are valid only together sit among them.
@@ -1450,7 +1453,7 @@ mod tests {
                     restored.apply_to(&base).unwrap().headers.len(),
                     expected.headers.len()
                 );
-                assert_eq!(restored.apply_to(&base).unwrap().context_tokens, 4096);
+                assert_eq!(restored.apply_to(&base).unwrap().context_tokens, Some(4096));
                 // Restoring what restore returned changes nothing.
                 let (again, dropped) = ProfileOverrides::restore(&wire(&restored), &base).unwrap();
                 assert!(dropped.is_empty());

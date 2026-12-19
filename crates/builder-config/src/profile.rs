@@ -10,6 +10,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The window a profile assumes when it sets no `context_tokens` and its
+/// server reports none.
+pub const DEFAULT_CONTEXT_TOKENS: usize = 65_536;
+
+/// The smallest window a server's report may set. Anything below this is a
+/// misreport, not a usable context.
+const MIN_REPORTED_CONTEXT: usize = 4096;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
@@ -62,7 +70,13 @@ pub struct Profile {
     /// real prompt), so automatic compaction starts earlier.
     pub stream_usage: bool,
     pub tools: bool,
-    pub context_tokens: usize,
+    /// The most context a request may fill, when you want a ceiling. Left
+    /// out, the window is what the server reports for the model it has
+    /// loaded, or [`DEFAULT_CONTEXT_TOKENS`] when it reports none. Set, the
+    /// server's report can lower it but never raise it. See
+    /// [`Profile::context_window`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<usize>,
     pub max_output_tokens: usize,
     pub auto_compact: bool,
     pub compact_at_percent: u8,
@@ -97,7 +111,7 @@ impl Default for Profile {
             stream: true,
             stream_usage: true,
             tools: true,
-            context_tokens: 65536,
+            context_tokens: None,
             max_output_tokens: 16384,
             auto_compact: true,
             compact_at_percent: 75,
@@ -263,11 +277,37 @@ impl Profile {
 
     fn validate_budget(&self) -> Result<()> {
         ensure!(
-            self.max_output_tokens > 0
-                && self.context_tokens.saturating_sub(self.max_output_tokens) > 1024,
-            "Context budget must exceed output budget by more than 1024 tokens"
+            self.max_output_tokens > 0,
+            "The output budget must be positive"
         );
+        // A window only the server knows is fitted when it is known (see
+        // `fit_output`); one set here must leave the prompt room.
+        if let Some(context) = self.context_tokens {
+            ensure!(
+                context.saturating_sub(self.max_output_tokens) > 1024,
+                "Context budget must exceed output budget by more than 1024 tokens"
+            );
+        }
         Ok(())
+    }
+
+    /// The window a request of this profile may fill, given what its server
+    /// reports for the loaded model (`None` when it reports nothing): the
+    /// report, within `context_tokens` when that is set. Without a usable
+    /// report it is `context_tokens`, or [`DEFAULT_CONTEXT_TOKENS`].
+    pub fn context_window(&self, reported: Option<usize>) -> usize {
+        self.known_window(reported)
+            .unwrap_or(DEFAULT_CONTEXT_TOKENS)
+    }
+
+    /// [`Self::context_window`] when something gives it, for showing: `None`
+    /// when the profile sets no window and the server reports none.
+    pub fn known_window(&self, reported: Option<usize>) -> Option<usize> {
+        let reported = reported.filter(|tokens| *tokens >= MIN_REPORTED_CONTEXT);
+        match (self.context_tokens, reported) {
+            (Some(ceiling), Some(reported)) => Some(ceiling.min(reported)),
+            (ceiling, reported) => ceiling.or(reported),
+        }
     }
 
     /// This profile as it runs `model`: the per-model entry in

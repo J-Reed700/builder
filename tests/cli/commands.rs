@@ -985,7 +985,7 @@ async fn config_commands_add_select_show_and_update_profiles() {
     assert!(!hosted.tools);
     assert_eq!(
         (hosted.context_tokens, hosted.max_output_tokens),
-        (65536, 8192)
+        (Some(65536), 8192)
     );
 
     let text = failed(
@@ -1257,7 +1257,9 @@ async fn run_loads_workspace_instructions_fits_the_context_and_reads_stdin_promp
     let notes = stderr(&output);
     assert!(notes.contains("Session saved:"), "{notes}");
     assert!(
-        notes.contains("Context window: the server reports 20480 tokens per request; using that instead of the profile's 65536. Output budget lowered to 5120."),
+        // The profile sets no window, so the server's is the window; the
+        // budget that no longer fits it is lowered and said.
+        notes.contains("Output budget lowered to 5120 to leave the prompt room in the 20480-token context window."),
         "{notes}"
     );
     let store = Store::open(home.path()).unwrap();
