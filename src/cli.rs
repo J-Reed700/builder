@@ -272,8 +272,10 @@ pub enum ConfigCommand {
         no_stream: bool,
         #[arg(long)]
         no_tools: bool,
-        #[arg(long, default_value_t = 65536)]
-        context_tokens: usize,
+        /// The most context a request may fill. Left out, it is what the
+        /// server reports for its loaded model (65536 when it reports none).
+        #[arg(long)]
+        context_tokens: Option<usize>,
         #[arg(long, default_value_t = 16384)]
         max_output_tokens: usize,
     },

@@ -359,7 +359,7 @@ fn write_config(
             model: model.into(),
             stream: false,
             tools: false,
-            context_tokens,
+            context_tokens: Some(context_tokens),
             max_output_tokens: 4096,
             idle_timeout_secs,
             completion: CompletionOptions {

@@ -1165,7 +1165,7 @@ async fn indexed_navigation_is_supplied_to_the_agent_without_memory_or_discovery
 
 fn window(context_tokens: usize) -> Profile {
     Profile {
-        context_tokens,
+        context_tokens: Some(context_tokens),
         ..Profile::default()
     }
 }

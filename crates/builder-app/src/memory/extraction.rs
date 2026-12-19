@@ -330,18 +330,18 @@ impl MemoryRuntime {
             ),
             Message::text(Role::User, serde_json::to_string(&payload)?),
         ];
+        let window = profile.context_window(provider.context_capacity().await);
         ensure!(
-            crate::agent::estimate_tokens(&request) + 2048 <= profile.context_tokens,
+            crate::agent::estimate_tokens(&request) + 2048 <= window,
             "Extraction input exceeds profile context budget; deferred"
         );
         let call = structured::Call {
             messages: &request,
             output_tokens: 2048,
-            output_ceiling: profile
-                .context_tokens
+            output_ceiling: window
                 .saturating_sub(crate::agent::estimate_tokens(&request))
                 .clamp(2048, 4096),
-            context_tokens: profile.context_tokens,
+            context_tokens: window,
         };
         let mut tally = usage::Tally::default();
         let reply = tokio::time::timeout(

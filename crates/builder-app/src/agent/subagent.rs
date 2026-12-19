@@ -389,7 +389,7 @@ impl<P: Provider> Agent<P> {
                     model: &profile.model,
                     isolation,
                     mode: SubagentMode::Foreground,
-                    context_window: Some(profile.context_tokens),
+                    context_window: profile.context_tokens,
                 },
             );
             self.seed_calibration(
@@ -1404,7 +1404,7 @@ mod child_model_tests {
         let session = store.create("s", "local", home.path(), "system").unwrap();
         let mut profile = Profile {
             model: "small".into(),
-            context_tokens: 60_000,
+            context_tokens: Some(60_000),
             max_output_tokens: 8_000,
             ..Profile::default()
         };

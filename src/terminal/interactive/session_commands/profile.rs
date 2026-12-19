@@ -51,7 +51,7 @@ pub(in crate::interactive) async fn switch_profile_and_model(
     let window = agent.effective_context().await;
     let output = agent.fitted_output(window);
     let api_label = agent.profile.api.as_str();
-    let fitted_note = if fit.is_some() {
+    let fitted_note = if fit.is_some_and(|fit| fit.lowered()) {
         " (server-fitted)"
     } else {
         ""

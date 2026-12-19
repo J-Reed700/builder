@@ -93,7 +93,7 @@ impl ModelSettings {
     /// Put every setting this entry makes onto `profile`.
     pub(super) fn apply_to(&self, profile: &mut Profile) {
         if let Some(value) = self.context_tokens {
-            profile.context_tokens = value;
+            profile.context_tokens = Some(value);
         }
         if let Some(value) = self.max_output_tokens {
             profile.max_output_tokens = value;
@@ -151,7 +151,7 @@ added = true
         assert_eq!(small.model, "small");
         assert_eq!(
             (small.context_tokens, small.max_output_tokens),
-            (16384, 2048)
+            (Some(16384), 2048)
         );
         assert!(!small.stream);
         assert_eq!(small.reasoning_history, ReasoningHistory::Send);
@@ -164,16 +164,19 @@ added = true
         // A model with no entry gets the profile's own settings, renamed.
         let other = profile.effective_for_model("unlisted");
         assert_eq!(other.model, "unlisted");
-        assert_eq!(other.context_tokens, 65536);
+        assert_eq!(other.context_tokens, Some(65536));
         // The profile is not changed by asking.
-        assert_eq!(profile.context_tokens, 65536);
+        assert_eq!(profile.context_tokens, Some(65536));
         assert_eq!(profile.model, "big");
     }
 
     #[test]
     fn a_model_entry_whose_budget_does_not_fit_the_profile_is_rejected() {
         // Valid alone, invalid once laid over a 65536-token profile.
-        let mut profile = Profile::default();
+        let mut profile = Profile {
+            context_tokens: Some(65_536),
+            ..Profile::default()
+        };
         profile.models.insert(
             "wide".into(),
             ModelSettings {
