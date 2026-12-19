@@ -277,6 +277,17 @@ impl SubagentManager {
         self.bump();
     }
 
+    /// Wait up to `limit` for every subagent to finish. A stopped worktree
+    /// subagent removes its worktree before it stops counting as active, so
+    /// waiting here after [`Self::stop_all`] keeps an exit from leaving
+    /// worktrees behind.
+    pub async fn wait_until_idle(&self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.active_count(None) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     fn deliveries(&self) -> std::sync::MutexGuard<'_, Deliveries> {
         self.deliveries.lock().unwrap_or_else(|e| e.into_inner())
     }

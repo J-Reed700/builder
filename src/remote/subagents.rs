@@ -11,7 +11,7 @@ use axum::{
 };
 use builder_app::agent::{
     FollowupSubagentRequest, SubagentApprovalRequest, SubagentSnapshot,
-    format_subagent_completion_prompt, pending,
+    format_subagent_completion_prompt,
 };
 use builder_core::domain::{
     session::{ChatListRepository, JournalRepository, Reopen, SessionLocks, SessionRepository},
@@ -132,7 +132,7 @@ async fn deliver_reports(shared: &Arc<Shared>, parent: &str) {
                 return Ok(Readiness::Gone);
             }
             Ok(
-                if store.chat_archived(&parent)? || pending(&store.messages(&parent)?) {
+                if store.chat_archived(&parent)? || store.chat_pending(&parent)? {
                     Readiness::Waiting
                 } else {
                     Readiness::Ready
