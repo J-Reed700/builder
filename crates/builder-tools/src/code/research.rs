@@ -545,15 +545,9 @@ pub fn passed(output: &str) -> bool {
         .next()
         .is_some_and(|line| line == "exit: exit status: 0" || line == "exit: exit code: 0")
 }
+/// `text` as a preview of at most `limit` bytes, a cut marked as one.
 pub fn clip(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.into();
-    }
-    let mut end = limit.saturating_sub(40);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[preview limited]", &text[..end])
+    builder_core::text::clip_marked(text, limit, "\n[preview limited]").into_owned()
 }
 
 pub fn symbols(workspace: &Workspace, query: &str, glob: Option<&str>) -> Result<Value> {

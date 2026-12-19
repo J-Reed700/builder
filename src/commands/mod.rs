@@ -7,4 +7,5 @@ pub(super) mod remote;
 pub(super) mod schedules;
 pub(super) mod service;
 pub(super) mod sessions;
+pub(super) mod start;
 pub(super) mod trust;

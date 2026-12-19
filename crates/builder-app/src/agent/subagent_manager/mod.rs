@@ -41,7 +41,6 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use builder_config::Profile;
 use builder_core::domain::{
-    execution::ToolOutcome,
     protocol::{Message, Role},
     subagent::{
         SavedReport, SubagentFinishMeta, SubagentIsolation, SubagentMode, SubagentRepository,
@@ -625,39 +624,13 @@ impl SubagentManager {
                             approval_mode,
                             endpoint_key: &endpoint_key,
                             slot_budget,
-                            started_at,
                             cancel_rx,
-                            detach_rx: &detach_for_thread,
                         },
                     );
                 }));
                 if let Err(payload) = panic_result {
                     let msg = format!("Subagent worker crashed: {}", panic_message(&payload));
-                    let fg_tx = guard.take_fg_tx();
-                    guard.disarm();
-                    manager.finalize_entry(
-                        &mut child_store,
-                        FinalizePayload {
-                            session_id: &session_for_thread,
-                            call_id: &req.call_id,
-                            parent_id: &req.parent_session,
-                            description: req.description.trim(),
-                            model: &profile.model,
-                            isolation: req.isolation,
-                            status: SubagentStatus::Failed,
-                            actions: 0,
-                            context_used: 0,
-                            context_window: Some(profile.context_tokens),
-                            total_tokens: 0,
-                            elapsed: started_at.elapsed(),
-                            summary: None,
-                            error: Some(&msg),
-                            report: format!("ERROR: {msg}"),
-                            tool_outcome: ToolOutcome::Failed,
-                        },
-                        fg_tx,
-                        &detach_for_thread,
-                    );
+                    guard.fail(&mut child_store, &msg);
                 }
             });
 
@@ -797,17 +770,13 @@ impl SubagentManager {
                         &mut guard,
                         FollowupWorkerContext {
                             child_session: &child_session,
-                            call_id: &call_id,
-                            parent_session: &parent_session,
                             description: &description,
                             child_profile: &child_profile,
                             workspace: &req.workspace,
                             provider: req.provider,
                             endpoint_key: &endpoint_key,
                             slot_budget,
-                            started_at,
                             cancel_rx,
-                            detach_rx: &detach_rx,
                         },
                     );
                 }));
@@ -816,30 +785,7 @@ impl SubagentManager {
                         "Subagent follow-up worker crashed: {}",
                         panic_message(&payload)
                     );
-                    guard.disarm();
-                    manager.finalize_entry(
-                        &mut child_store,
-                        FinalizePayload {
-                            session_id: &child_session,
-                            call_id: &call_id,
-                            parent_id: &parent_session,
-                            description: &description,
-                            model: &model_name,
-                            isolation: SubagentIsolation::ReadOnly,
-                            status: SubagentStatus::Failed,
-                            actions: 0,
-                            context_used: 0,
-                            context_window: Some(context_tokens),
-                            total_tokens: 0,
-                            elapsed: started_at.elapsed(),
-                            summary: None,
-                            error: Some(&msg),
-                            report: format!("ERROR: {msg}"),
-                            tool_outcome: ToolOutcome::Failed,
-                        },
-                        None,
-                        &detach_rx,
-                    );
+                    guard.fail(&mut child_store, &msg);
                 }
             });
 

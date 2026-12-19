@@ -22,6 +22,7 @@ use builder_core::domain::{
     },
     usage::UsageRepository,
 };
+use builder_core::text::{clip_marked, one_line};
 use builder_provider::{Activity, DynProvider, Event, Provider};
 use serde_json::Value;
 use std::{
@@ -896,15 +897,9 @@ pub(super) fn describe_apply(
     }
 }
 
-fn clip_diff(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[diff truncated at {limit} bytes]", &text[..end])
+/// `diff` within `limit` bytes, a cut marked with the limit.
+fn clip_diff(diff: &str, limit: usize) -> String {
+    clip_marked(diff, limit, &format!("\n[diff truncated to {limit} bytes]")).into_owned()
 }
 
 /// The child's own answer, when its run ended with one.
@@ -953,7 +948,7 @@ pub(super) fn evidence(
             }
         } else {
             findings.push((
-                clip_line(&format!("{name} {summary}"), EVIDENCE_REQUEST_BYTES),
+                one_line(&format!("{name} {summary}"), EVIDENCE_REQUEST_BYTES),
                 result,
             ));
         }
@@ -963,7 +958,7 @@ pub(super) fn evidence(
         builder_tools::SUBAGENT_EVIDENCE,
         description.trim(),
         &session[..8],
-        clip_line(reason, 300)
+        one_line(reason, 300)
     );
     if !reads.is_empty() {
         text.push_str(&format!("\nRead ({}): {}\n", reads.len(), reads.join(", ")));
@@ -995,7 +990,7 @@ pub(super) fn evidence(
             text.push_str(&format!(
                 "{}. {request} → {}\n",
                 number + 1,
-                clip_line(lines[0], 160)
+                one_line(lines[0], 160)
             ));
             continue;
         }
@@ -1007,7 +1002,7 @@ pub(super) fn evidence(
         ));
         let mut room = share;
         for (shown, line) in lines.iter().enumerate() {
-            let line = clip_line(line, 160);
+            let line = one_line(line, 160);
             if line.len() + 4 > room {
                 text.push_str(&format!("   … {} more\n", lines.len() - shown));
                 break;
@@ -1019,28 +1014,14 @@ pub(super) fn evidence(
     text
 }
 
-/// One line of at most `limit` bytes.
-fn clip_line(text: &str, limit: usize) -> String {
-    let text = text.trim().replace('\n', " ");
-    if text.len() <= limit {
-        return text;
-    }
-    let mut end = limit.saturating_sub(1);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
-pub(super) fn clip(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[report truncated at {limit} bytes]", &text[..end])
+/// A report within `limit` bytes, a cut marked with the limit.
+pub(super) fn clip(report: &str, limit: usize) -> String {
+    clip_marked(
+        report,
+        limit,
+        &format!("\n[report truncated to {limit} bytes]"),
+    )
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -1182,15 +1163,13 @@ mod evidence_tests {
     }
 
     #[test]
-    fn clipping_keeps_char_boundaries_and_marks_truncation() {
-        assert_eq!(clip_line("  short\nline  ", 100), "short line");
-        let clipped = clip_line(&"é".repeat(100), 11);
-        assert_eq!(clipped, format!("{}…", "é".repeat(5)));
+    fn a_clipped_report_says_where_it_was_cut_within_the_limit() {
         assert_eq!(clip("short", 10), "short");
-        let clipped = clip(&"é".repeat(10), 7);
-        assert_eq!(
-            clipped,
-            format!("{}\n[report truncated at 7 bytes]", "é".repeat(3))
+        let clipped = clip(&"é".repeat(100), 60);
+        assert!(clipped.len() <= 60, "{}", clipped.len());
+        assert!(
+            clipped.ends_with("\n[report truncated to 60 bytes]"),
+            "{clipped}"
         );
     }
 

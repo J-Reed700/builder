@@ -1,5 +1,6 @@
 use crate::OutputLimit;
 use crate::protocol::reply::{MalformedToolCall, MissingResponse};
+use builder_core::text::{ELLIPSIS, clip_marked};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 
@@ -221,8 +222,7 @@ pub(crate) fn extract_http_error_detail(bytes: &[u8]) -> Option<String> {
     if collapsed.len() <= MAX_LEN {
         Some(collapsed)
     } else {
-        let end = collapsed.floor_char_boundary(MAX_LEN);
-        Some(format!("{}…", &collapsed[..end]))
+        Some(clip_marked(&collapsed, MAX_LEN, ELLIPSIS).into_owned())
     }
 }
 

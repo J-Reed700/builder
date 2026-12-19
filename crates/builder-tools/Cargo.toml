@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 # Grammar-constrained tool calling needs the operation discriminator before its
 # variant's arguments; alphabetical map serialization makes branches unreachable.
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["process", "io-util", "time", "macros", "sync", "rt"] }
+tokio = { version = "1", features = ["process", "io-util", "time", "macros", "sync", "rt", "rt-multi-thread"] }
 toml = "0.9"
 uuid = { version = "1", features = ["v4"] }
 tree-sitter = "0.25"

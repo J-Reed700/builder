@@ -23,9 +23,10 @@
 //! Hook output is untrusted text bound for the model, so it is redacted before
 //! it leaves this module.
 
-use crate::{security::env, security::redact, text::truncate_bytes};
+use crate::{security::env, security::redact};
 use anyhow::{Context, Result, ensure};
 use builder_config::{Gated, trust::HOOKS_FILE};
+use builder_core::text::{ELLIPSIS, clip_marked};
 use globset::Glob;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -632,7 +633,7 @@ fn extract_reason(stdout: &str, stderr: &str) -> Option<String> {
     if trimmed.is_empty() {
         None
     } else {
-        Some(truncate_bytes(trimmed, 512))
+        Some(clip_marked(trimmed, 512, ELLIPSIS).into_owned())
     }
 }
 
@@ -645,7 +646,7 @@ fn combine_outputs(stdout: &str, stderr: &str) -> String {
         (true, false) => err.to_owned(),
         (false, false) => format!("{out}\n{err}"),
     };
-    truncate_bytes(&combined, MAX_HOOK_OUTPUT_BYTES)
+    clip_marked(&combined, MAX_HOOK_OUTPUT_BYTES, ELLIPSIS).into_owned()
 }
 
 #[cfg(all(test, unix))]
