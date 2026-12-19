@@ -35,7 +35,11 @@ export async function metadata() {
   const id = app.selected, version = app.epoch, result = await api(`sessions/${id}`);
   if (id !== app.selected || version !== app.epoch) return;
   const first = app.info?.id !== id;
-  app.info = result; $('title').textContent = app.info.title; controls();
+  app.info = result;
+  // The chat's saved plan mode is taken when it opens; after that the toggle
+  // is this tab's, and every run sends it.
+  if (app.planFor !== id) { app.planFor = id; app.planMode = Boolean(result.plan_mode); }
+  $('title').textContent = app.info.title; controls();
   // Said when the chat opens, not on every refresh of its state; together,
   // since each notice replaces the one before.
   const warnings = result.override_warnings || [];
@@ -45,6 +49,7 @@ export async function openSession(id, title) {
   if (!saveDraft()) return;
   setDrawer(false);
   $('chat-tools').open = false;
+  if (!id) { app.planMode = false; app.planFor = ''; }
   app.selected = id; app.epoch++; app.info = null; app.newModel = ''; app.viewLimited = false; app.items = []; app.nextBefore = null; app.historyKey = ''; app.metaKey = ''; app.attachments = []; renderAttachments();
   $('prompt').value = drafts.get(draftKey()) || ''; $('title').textContent = title || 'New conversation';
   renderMessages(); renderSessions();

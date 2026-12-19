@@ -757,6 +757,9 @@ pub(crate) async fn run(
         }
     }
     subagents.stop_all();
+    subagents
+        .wait_until_idle(std::time::Duration::from_secs(5))
+        .await;
     stop_memory_task(&mut memory_task).await;
     if let Err(error) = state.save_state(store, agent) {
         report(&error);
