@@ -101,7 +101,7 @@ pub struct RoutingRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_profile: Option<String>,
     /// The journal length at which a stall escalation handed the conversation
-    /// to the reviewer; the no-progress budget counts from there.
+    /// to the reviewer; the stall count starts from there.
     pub stall_handoff: usize,
     pub workflow: Option<WorkflowRecord>,
 }

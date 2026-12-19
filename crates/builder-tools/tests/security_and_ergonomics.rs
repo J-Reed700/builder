@@ -5,7 +5,7 @@ use builder_config::{Gate, TrustedWorkspace};
 #[cfg(unix)]
 use builder_tools::security::env;
 use builder_tools::{
-    Action, LineEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions,
+    Action, FileEdit, Risk, SandboxPolicy, Workspace, WorkspacePolicy, definitions,
     security::redact,
 };
 
@@ -301,11 +301,9 @@ async fn apply_patch_supports_unified_diff_and_line_edits_with_backups_and_occ()
         .execute(&Action::ApplyPatch {
             path: "app.rs".into(),
             patch: None,
-            edits: Some(vec![LineEdit {
-                start_line: 5,
-                end_line: 7,
-                new_text: "fn two() -> i32 {\n    20\n}".into(),
-                expected_old: Some("fn two() -> i32 {\n    2\n}".into()),
+            edits: Some(vec![FileEdit {
+                old: Some("fn two() -> i32 {\n    2\n}".into()),
+                ..FileEdit::lines(5, 7, "fn two() -> i32 {\n    20\n}")
             }]),
         })
         .await
@@ -1128,5 +1126,59 @@ async fn file_tools_refuse_gated_and_git_paths_in_any_case() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join(".git/config")).unwrap(),
         "[core]\n"
+    );
+}
+
+/// A research snapshot covers every source file whatever its size, and a
+/// symlink by its target, instead of failing the whole capture; the candidate
+/// copy holds exactly what was hashed.
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_hashes_large_files_and_symlinks_and_the_candidate_copy_keeps_them() {
+    use builder_core::domain::{memory::digest, research::Patch};
+    use builder_tools::code::research::{self, Snapshot};
+    let dir = tempfile::tempdir().unwrap();
+    // Larger than the 2 MiB per-file limit that used to fail every verify.
+    let big = "x".repeat(3 * 1024 * 1024);
+    std::fs::write(dir.path().join("big.txt"), &big).unwrap();
+    std::fs::write(dir.path().join("file.txt"), "old\n").unwrap();
+    std::os::unix::fs::symlink("file.txt", dir.path().join("link")).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+
+    let before = Snapshot::capture(&workspace).unwrap();
+    assert_eq!(before.summary()["files"], 3);
+    std::fs::write(dir.path().join("big.txt"), format!("{big}y")).unwrap();
+    let edited = Snapshot::capture(&workspace).unwrap();
+    assert_ne!(
+        before.hash, edited.hash,
+        "the large file is part of the hash"
+    );
+    std::fs::remove_file(dir.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("big.txt", dir.path().join("link")).unwrap();
+    assert_ne!(
+        edited.hash,
+        Snapshot::capture(&workspace).unwrap().hash,
+        "a symlink counts by its target"
+    );
+
+    let patches = vec![Patch {
+        path: "file.txt".into(),
+        source_hash: digest(b"old\n"),
+        old: "old".into(),
+        new: "new".into(),
+    }];
+    let result = research::candidate(
+        &workspace,
+        &patches,
+        "test \"$(wc -c < big.txt)\" -gt 3145728 && test -L link && test \"$(readlink link)\" = big.txt && grep -q new file.txt",
+        Some(30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["passed"], true, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("file.txt")).unwrap(),
+        "old\n",
+        "the candidate ran on a copy"
     );
 }

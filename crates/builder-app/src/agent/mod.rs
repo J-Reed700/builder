@@ -212,8 +212,7 @@ pub struct Agent<P> {
     pub session: String,
     pub approval: ApprovalMode,
     /// An explicit cap on model rounds for one run, such as `--max-rounds`.
-    /// `None` runs until the work is done, the user stops it, or a loop guard
-    /// ends a run that has stalled.
+    /// `None` runs until the work is done or the user stops it.
     pub max_rounds: Option<usize>,
     /// Where utility calls go (compaction and the user-memory handoff that
     /// comes with it): the `routing.small` target, which routing never moves

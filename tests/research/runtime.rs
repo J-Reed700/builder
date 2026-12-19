@@ -574,7 +574,7 @@ async fn later_failed_check_overrides_an_old_pass_even_with_unchanged_source() {
 }
 
 #[tokio::test]
-async fn candidate_attempt_limit_survives_reopen_and_failed_commands() {
+async fn candidate_tests_are_not_limited_per_turn() {
     let mut f = Fixture::new();
     f.run(
         "observe",
@@ -606,7 +606,8 @@ async fn candidate_attempt_limit_survives_reopen_and_failed_commands() {
         command: "exit 1".into(),
         timeout_secs: Some(1),
     };
-    for n in 0..3 {
+    // Past the retired limit of three per user turn: every attempt runs.
+    for n in 0..5 {
         assert_eq!(
             f.run(&format!("candidate{n}"), request.clone())
                 .await
@@ -614,15 +615,6 @@ async fn candidate_attempt_limit_survives_reopen_and_failed_commands() {
             false
         );
     }
-    let reopened = Store::open(f._home.path()).unwrap();
-    assert_eq!(reopened.research_candidate_attempts(&f.session).unwrap(), 3);
-    assert!(
-        f.run("candidate4", request)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("Candidate attempt limit (3)")
-    );
 }
 
 struct Replies(std::sync::Mutex<Vec<Message>>);
@@ -1037,61 +1029,8 @@ async fn cancelled_language_server_cannot_leave_its_process_group_running() {
 }
 
 #[tokio::test]
-async fn configured_candidate_and_completion_retry_limits_use_durable_state() {
-    use builder_config::PipelineSettings;
+async fn configured_completion_retry_limit_uses_durable_state() {
     let mut f = Fixture::new();
-    f.run(
-        "observe",
-        Request::Observe {
-            artifacts: vec![artifact()],
-        },
-    )
-    .await
-    .unwrap();
-    f.run(
-        "hyp",
-        Request::Hypothesis {
-            claim: "value changes".into(),
-            falsification: "regression fails".into(),
-            evidence_ids: vec!["observe".into()],
-        },
-    )
-    .await
-    .unwrap();
-    let request = Request::CandidateTest {
-        hypothesis_id: "hyp".into(),
-        criterion: "response".into(),
-        patches: vec![builder_core::domain::research::Patch {
-            path: "contract.json".into(),
-            source_hash: f.workspace.source_hash("contract.json").unwrap(),
-            old: "\"value\":1".into(),
-            new: "\"value\":2".into(),
-        }],
-        command: "exit 1".into(),
-        timeout_secs: Some(1),
-    };
-    f.run("first", request.clone()).await.unwrap();
-    f.queue("second", &request);
-    f.store.claim_tool(&f.session, "second").unwrap();
-    let settings = PipelineSettings {
-        candidate_attempts: 1,
-        ..Default::default()
-    };
-    let error = research::execute_with_settings(
-        &NoModel,
-        &f.store,
-        &f.session,
-        &f.workspace,
-        &request,
-        32768,
-        &settings,
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("limit (1)"));
-    f.store
-        .complete_tool(&f.session, "second", &format!("ERROR: {error}"))
-        .unwrap();
     f.run(
         "plan",
         Request::Plan {
@@ -1358,72 +1297,97 @@ async fn a_check_call_that_failed_is_cleared_by_the_same_call_passing() {
 }
 
 #[tokio::test]
-async fn reviews_stop_after_the_configured_needs_work_rounds_and_the_last_objection_stands() {
+async fn a_needs_work_review_can_run_again_after_every_fix() {
     let mut f = Fixture::new();
-    let settings = PipelineSettings {
-        review_rounds: 1,
-        ..PipelineSettings::default()
-    };
+    let settings = PipelineSettings::default();
     f.run("plan", plan()).await.unwrap();
     f.run("check", verify("test -f consumer.rs")).await.unwrap();
-    let objection = || {
+    let reviewer = |verdict: &str, reason: &str| {
         Replies(std::sync::Mutex::new(vec![Message::text(
             Role::Assistant,
-            "{\"verdict\":\"needs_work\",\"reason\":\"File existence does not test the contract\"}",
+            json!({"verdict": verdict, "reason": reason}).to_string(),
         )]))
     };
     let review = || Request::Review {
         verification_ids: vec!["check".into()],
     };
-    let first = f
-        .run_with(&objection(), &settings, "review", review())
-        .await
-        .unwrap();
-    assert_eq!(first["verdict"], "needs_work");
+    // Past the retired budget of two needs_work verdicts, a reviewer still
+    // runs each time, so the work can still finish verified.
+    for (id, verdict) in [
+        ("review1", "needs_work"),
+        ("review2", "needs_work"),
+        ("review3", "needs_work"),
+        ("review4", "adequate"),
+    ] {
+        let result = f
+            .run_with(&reviewer(verdict, id), &settings, id, review())
+            .await
+            .unwrap();
+        assert_eq!(result["verdict"], verdict, "{result}");
+        assert_eq!(result["reason"], id, "{result}");
+        assert!(result.get("limit_reached").is_none(), "{result}");
+    }
     let status =
         research::status_with_settings(&f.store, &f.session, &f.workspace, &settings).unwrap();
-    assert_eq!(status["review_rounds_left"], 0);
+    assert_eq!(status["independent_review_fresh"], true, "{status}");
+    assert!(status.get("review_rounds_left").is_none(), "{status}");
+}
 
-    // No reviewer is asked again: NoModel fails any model call.
-    let spent = f
-        .run_with(&NoModel, &settings, "review2", review())
-        .await
-        .unwrap();
-    assert_eq!(spent["limit_reached"], true);
-    assert_eq!(spent["verdict"], "needs_work");
-    assert_eq!(spent["reason"], "File existence does not test the contract");
-    // Restating the objection spent no round: one more allowed runs a reviewer.
-    let raised = PipelineSettings {
-        review_rounds: 2,
-        ..PipelineSettings::default()
-    };
-    let status =
-        research::status_with_settings(&f.store, &f.session, &f.workspace, &raised).unwrap();
-    assert_eq!(status["review_rounds_left"], 1);
-
-    f.run_with(
-        &NoModel,
-        &settings,
-        "finish",
-        Request::Finish {
-            outcome: builder_core::domain::research::Completion::Unverified,
-            explanation: "the reviewer's objection stands: no contract test".into(),
+#[tokio::test]
+async fn a_plan_takes_every_criterion_the_task_has_and_status_tracks_every_check() {
+    let mut f = Fixture::new();
+    // More than the eight criteria a plan used to be capped at.
+    let criteria = (1..=10)
+        .map(|n| format!("criterion {n}"))
+        .collect::<Vec<_>>();
+    f.run(
+        "plan",
+        Request::Plan {
+            criteria: criteria.clone(),
         },
     )
     .await
     .unwrap();
-    f.store
-        .append(
-            &f.session,
-            &Message::text(Role::Assistant, "Done; one objection open."),
+    for (n, criterion) in criteria.iter().enumerate() {
+        f.run(
+            &format!("check{n}"),
+            Request::Verify {
+                hypothesis_id: None,
+                criterion: criterion.clone(),
+                command: "test -f contract.json".into(),
+                dependencies: vec![artifact()],
+                timeout_secs: Some(3),
+            },
         )
+        .await
         .unwrap();
-    let outcome =
-        builder_app::agent::completion::assess(&f.store, &f.session, &f.workspace, &settings)
-            .unwrap();
-    assert_eq!(
-        outcome,
-        builder_app::agent::completion::Outcome::Failed,
-        "the honest finish ends the work, but the reviewer's objection still stands"
-    );
+    }
+    let status = research::status_with_settings(
+        &f.store,
+        &f.session,
+        &f.workspace,
+        &PipelineSettings::default(),
+    )
+    .unwrap();
+    assert_eq!(status["criteria"].as_array().unwrap().len(), 10);
+    assert_eq!(status["checks"].as_array().unwrap().len(), 10, "{status}");
+    assert_eq!(status["missing_criteria"], json!([]), "{status}");
+
+    // A review can cite every one of them.
+    let reviewer = Replies(std::sync::Mutex::new(vec![Message::text(
+        Role::Assistant,
+        r#"{"verdict":"adequate","reason":"each criterion has a check"}"#,
+    )]));
+    let review = f
+        .run_with(
+            &reviewer,
+            &PipelineSettings::default(),
+            "review",
+            Request::Review {
+                verification_ids: (0..10).map(|n| format!("check{n}")).collect(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(review["verdict"], "adequate", "{review}");
 }

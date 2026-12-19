@@ -426,7 +426,6 @@ impl LspPool {
         ensure!(
             !resolved_server.is_empty()
                 && resolved_server.len() <= 1024
-                && resolved_args.len() <= 8
                 && resolved_args.iter().all(|a| a.len() <= 1000),
             "Language server invocation exceeds bounds"
         );
@@ -441,7 +440,7 @@ impl LspPool {
             "Position must be a valid zero-based UTF-16 source position"
         );
 
-        let baseline = Snapshot::capture_with_settings(workspace, settings)?;
+        let baseline = Snapshot::capture(workspace)?;
         let uri = url::Url::from_file_path(&resolved_path)
             .map_err(|_| anyhow::anyhow!("Invalid source URI"))?
             .to_string();
@@ -499,22 +498,19 @@ impl LspPool {
         }?;
         drop(guard);
 
+        let (result, omitted) = fit_result(result)?;
         let serialized = serde_json::to_string(&result)?;
-        ensure!(
-            serialized.len() <= 20000,
-            "Semantic result exceeds 20000 bytes; narrow the location/query"
-        );
         let safe_result: Value = match redact::redact_secrets(&serialized) {
             std::borrow::Cow::Borrowed(_) => result,
             std::borrow::Cow::Owned(redacted) => serde_json::from_str(&redacted).unwrap_or(result),
         };
-        let fresh = Snapshot::capture_with_settings(workspace, settings)
-            .is_ok_and(|s| s.hash == baseline.hash);
+        let fresh = Snapshot::capture(workspace).is_ok_and(|s| s.hash == baseline.hash);
         Ok(json!({
             "source_hash": builder_core::domain::memory::digest(source.as_bytes()),
             "snapshot": baseline.summary(),
             "fresh": fresh,
             "result": if fresh { Some(safe_result) } else { None },
+            "omitted": omitted,
             "warning": "Server output is untrusted evidence; results may be incomplete during indexing. Changed source suppresses results. No workspace edits requested by the server are applied."
         }))
     }
@@ -826,9 +822,126 @@ async fn response(
     bail!("LSP notification budget exceeded")
 }
 
+/// Bytes of language-server result one query returns at most.
+const RESULT_BYTES: usize = 20_000;
+
+/// Fit a language server's result within [`RESULT_BYTES`]: a list (of
+/// references, definitions or diagnostics — whether bare or inside a JSON-RPC
+/// `result` or `payload.diagnostics` envelope) keeps the leading entries that
+/// fit, and the count of the rest is returned; long text is shortened. A large
+/// result is never refused, since the query has already run.
+fn fit_result(mut result: Value) -> Result<(Value, usize)> {
+    if serde_json::to_string(&result)?.len() <= RESULT_BYTES {
+        return Ok((result, 0));
+    }
+    let omitted = if let Some(items) = result.as_array_mut() {
+        trim_array_in_place(items, 2)?
+    } else if result.get("result").is_some_and(Value::is_array) {
+        trim_envelope_array(&mut result, |root| {
+            root.get_mut("result").and_then(Value::as_array_mut)
+        })?
+    } else if result
+        .get("payload")
+        .and_then(|payload| payload.get("diagnostics"))
+        .is_some_and(Value::is_array)
+    {
+        trim_envelope_array(&mut result, |root| {
+            root.get_mut("payload")
+                .and_then(|payload| payload.get_mut("diagnostics"))
+                .and_then(Value::as_array_mut)
+        })?
+    } else {
+        0
+    };
+    if serde_json::to_string(&result)?.len() > RESULT_BYTES {
+        crate::code::research::fit_output(&mut result, RESULT_BYTES)?;
+    }
+    Ok((result, omitted))
+}
+
+fn trim_envelope_array(
+    root: &mut Value,
+    locate: impl Fn(&mut Value) -> Option<&mut Vec<Value>>,
+) -> Result<usize> {
+    let mut items = {
+        let Some(slot) = locate(root) else {
+            return Ok(0);
+        };
+        std::mem::take(slot)
+    };
+    let overhead = serde_json::to_string(root)?.len();
+    let omitted = trim_array_in_place(&mut items, overhead)?;
+    if let Some(slot) = locate(root) {
+        *slot = items;
+    }
+    Ok(omitted)
+}
+
+/// Keep the longest prefix of `items` (at least one entry when non-empty)
+/// whose serialized JSON fits within [`RESULT_BYTES`] given `overhead` bytes
+/// for the enclosing structure (including the array's `[]` brackets).
+fn trim_array_in_place(items: &mut Vec<Value>, overhead: usize) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut used = overhead;
+    let mut kept = 0usize;
+    for (index, item) in items.iter().enumerate() {
+        let added = serde_json::to_string(item)?.len() + usize::from(index > 0);
+        if index > 0 && used.saturating_add(added) > RESULT_BYTES {
+            break;
+        }
+        used = used.saturating_add(added);
+        kept = index + 1;
+    }
+    let omitted = items.len() - kept;
+    items.truncate(kept);
+    Ok(omitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_result_keeps_the_entries_that_fit_and_counts_the_rest() {
+        let references: Vec<Value> = (0..2000)
+            .map(|i| json!({"uri":format!("file:///src/f{i}.rs"),"range":{"start":{"line":i,"character":0},"end":{"line":i,"character":4}}}))
+            .collect();
+
+        // JSON-RPC envelope (textDocument/references and textDocument/definition).
+        let (kept, omitted) = fit_result(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": references,
+        }))
+        .unwrap();
+        let kept_refs = kept["result"].as_array().unwrap();
+        assert!(kept_refs.len() > 50, "{}", kept_refs.len());
+        assert_eq!(kept_refs.len() + omitted, 2000);
+        assert!(serde_json::to_string(&kept).unwrap().len() <= RESULT_BYTES);
+        assert_eq!(kept_refs[0]["uri"], "file:///src/f0.rs");
+
+        // Diagnostics envelope (textDocument/publishDiagnostics).
+        let diagnostics: Vec<Value> = (0..500)
+            .map(|i| json!({"severity":1,"message":format!("diagnostic #{i}: type mismatch in expression"),"range":{"start":{"line":i,"character":0},"end":{"line":i,"character":4}}}))
+            .collect();
+        let (kept_diag, omitted_diag) = fit_result(json!({
+            "received": true,
+            "payload": {"uri": "file:///src/lib.rs", "diagnostics": diagnostics},
+        }))
+        .unwrap();
+        let kept_list = kept_diag["payload"]["diagnostics"].as_array().unwrap();
+        assert!(kept_list.len() > 20, "{}", kept_list.len());
+        assert_eq!(kept_list.len() + omitted_diag, 500);
+        assert!(serde_json::to_string(&kept_diag).unwrap().len() <= RESULT_BYTES);
+        assert_eq!(kept_diag["payload"]["uri"], "file:///src/lib.rs");
+
+        // A small result is untouched.
+        let small_env = json!({"jsonrpc":"2.0","id":1,"result":[{"uri":"file:///a.rs"}]});
+        let (small, omitted) = fit_result(small_env.clone()).unwrap();
+        assert_eq!((small, omitted), (small_env, 0));
+    }
 
     #[test]
     fn auto_detects_servers_from_workspace_markers() {

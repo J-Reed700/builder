@@ -77,14 +77,11 @@ async fn server(replies: Vec<(StatusCode, String)>) -> Server {
         )
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut profile = Profile {
+    let profile = Profile {
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         max_attempts: 3,
         ..Profile::default()
     };
-    // Most resilience fixtures exercise the original compact 12 + 8 liveness
-    // boundary. Product defaults allow up to 100 no-progress calls.
-    profile.pipeline.progress_recovery_rounds = 8;
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -150,7 +147,7 @@ fn seed_investigation(store: &mut Store, session: &str) {
 }
 
 #[tokio::test]
-async fn progress_check_preserves_large_context_and_clears_after_edit() {
+async fn a_long_investigation_gets_no_runtime_note_and_its_edit_runs() {
     let mut write = tool_message();
     write.tool_calls[0].id = "progress_write".into();
     let server = server(vec![
@@ -186,23 +183,12 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
         ApprovalMode::Trust,
         Some(4),
     );
-    let mut notices = 0;
     agent
-        .run(
-            &mut store,
-            &mut |e| {
-                if matches!(
-                    e,
-                    builder_app::agent::AgentEvent::ProgressNudge { calls: 12, .. }
-                ) {
-                    notices += 1;
-                }
-            },
-            &mut |_| panic!("auto already authorized"),
-        )
+        .run(&mut store, &mut |_| {}, &mut |_| {
+            panic!("auto already authorized")
+        })
         .await
         .unwrap();
-    assert_eq!(notices, 1);
     assert_eq!(
         std::fs::read_to_string(home.path().join("result.txt")).unwrap(),
         "done"
@@ -217,54 +203,20 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
             .iter()
             .any(|m| m["role"] == "user" && m["content"] == "Fix the located rate")
     );
-    assert!(
-        recovered.last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("Builder runtime continuation")
-    );
-    assert!(!store.history_messages(&session).unwrap().iter().any(|m| {
-        m.content
-            .as_deref()
-            .unwrap_or("")
-            .contains("Builder runtime continuation")
-    }));
+    // Twelve reads of one file: no count is reported, no tool is paused and
+    // no continuation is added.
+    for request in requests.iter() {
+        let prompt = request["messages"].to_string();
+        for phrase in [
+            "Builder runtime continuation",
+            "Progress check",
+            "Runtime progress check",
+            "is paused",
+        ] {
+            assert!(!prompt.contains(phrase), "{phrase:?} in {prompt}");
+        }
+    }
     assert!(store.archived_messages(&session).unwrap().is_empty());
-    assert!(
-        requests[0]["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("system")
-    );
-    assert!(requests[0]["messages"].as_array().unwrap().iter().any(|m| {
-        m["content"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Runtime progress check: the configured number")
-    }));
-    // The count and the read history change every round, so they travel in
-    // the trailing continuation instead of the cached leading system block.
-    let nudge = recovered.last().unwrap()["content"].as_str().unwrap();
-    assert!(
-        nudge.contains("Progress check: 12 calls without new inspection evidence"),
-        "{nudge}"
-    );
-    assert!(
-        nudge.contains("12 successful reads of 1 file, 11 of them repeats: rate.ts ×12"),
-        "{nudge}"
-    );
-    assert!(nudge.contains("call todo_write now"), "{nudge}");
-    assert!(
-        !requests[1]["messages"]
-            .to_string()
-            .contains("Runtime progress check")
-    );
-    assert!(!store.history_messages(&session).unwrap().iter().any(|m| {
-        m.content
-            .as_deref()
-            .unwrap_or("")
-            .contains("Runtime progress check")
-    }));
 }
 
 #[tokio::test]
@@ -323,7 +275,7 @@ async fn twelve_distinct_successful_reads_keep_discovery_tools_available() {
 }
 
 #[tokio::test]
-async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
+async fn unique_shell_commands_after_restart_get_no_runtime_note() {
     let server = server(vec![text_reply(
         "Answered from the existing command results without another tool.",
     )])
@@ -376,37 +328,26 @@ async fn unique_shell_commands_consume_durable_liveness_budget_after_restart() {
         ApprovalMode::Trust,
         Some(3),
     );
-    let mut recoveries = 0;
     agent
-        .run(
-            &mut store,
-            &mut |event| {
-                if matches!(
-                    event,
-                    builder_app::agent::AgentEvent::ProgressNudge { calls: 12, .. }
-                ) {
-                    recoveries += 1;
-                }
-            },
-            &mut |_| panic!("no new tool should execute"),
-        )
+        .run(&mut store, &mut |_| {}, &mut |_| {
+            panic!("no new tool should execute")
+        })
         .await
         .unwrap();
-    assert_eq!(recoveries, 1);
     assert!(!pending(&store.messages(&session).unwrap()));
     let requests = server.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0]["tools"].is_array());
     assert!(
-        requests[0]["messages"]
+        !requests[0]["messages"]
             .to_string()
-            .contains("Progress check: 12 calls without new inspection evidence")
+            .contains("Progress check")
     );
 }
 
 #[tokio::test]
-async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit() {
-    let server = server(vec![]).await;
+async fn a_saved_shell_batch_runs_every_call_after_a_long_stall() {
+    let server = server(vec![text_reply("Recorded every marker.")]).await;
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
@@ -443,46 +384,32 @@ async fn saved_unique_shell_batch_stops_at_durable_no_progress_execution_limit()
         ApprovalMode::Trust,
         Some(3),
     );
-    let error = agent
+    // Twelve repeated reads, then sixteen shell commands that are never new
+    // evidence: far past the retired 20-call limit, and every call runs.
+    agent
         .run(&mut store, &mut |_| {}, &mut |_| false)
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("configured limit of 20"), "{error}");
-    assert!(error.contains("remains unclaimed"), "{error}");
+        .unwrap();
     assert_eq!(
         std::fs::read_to_string(home.path().join("bounded-marker"))
             .unwrap()
             .lines()
             .count(),
-        8
+        16
     );
-    assert_eq!(store.tool_outcomes(&session).unwrap().len(), 20);
-    for (index, call) in batch.tool_calls.iter().enumerate() {
+    assert_eq!(store.tool_outcomes(&session).unwrap().len(), 28);
+    for call in &batch.tool_calls {
         assert_eq!(
             store.tool_run_state(&session, &call.id).unwrap(),
-            if index < 8 {
-                ToolRunState::Finished
-            } else {
-                ToolRunState::Unclaimed
-            }
+            ToolRunState::Finished
         );
     }
-    let retry_error = agent
-        .run(&mut store, &mut |_| {}, &mut |_| false)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        retry_error.contains("configured limit of 20"),
-        "{retry_error}"
-    );
-    assert_eq!(store.tool_outcomes(&session).unwrap().len(), 20);
-    assert!(server.mock.requests.lock().unwrap().is_empty());
+    assert_eq!(server.mock.requests.lock().unwrap().len(), 1);
+    assert!(!pending(&store.messages(&session).unwrap()));
 }
 
 #[tokio::test]
-async fn ignored_progress_check_forces_a_tool_free_conclusion() {
+async fn repeated_denials_never_force_a_tool_free_conclusion() {
     let replies = (0..7)
         .map(|i| {
             (
@@ -544,16 +471,14 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
     assert!(!pending(&store.messages(&session).unwrap()));
     assert_eq!(server.mock.requests.lock().unwrap().len(), 8);
     let requests = server.mock.requests.lock().unwrap();
-    // Tool schemas stay 100% static across every round (including recovery and
-    // enforced conclusion) to preserve server KV prefix caches.
+    // Tool schemas stay static across every round to preserve server KV
+    // prefix caches, and no round is turned into a tool-free conclusion.
     for request in requests.iter() {
         assert_eq!(request["tools"], requests[0]["tools"]);
+        let prompt = request["messages"].to_string();
+        assert!(!prompt.contains("conclusion round"), "{prompt}");
+        assert!(!prompt.contains("Conclude the original task"), "{prompt}");
     }
-    assert!(
-        requests[7]["messages"]
-            .to_string()
-            .contains("enforced conclusion round")
-    );
     let names = requests[0]["tools"]
         .as_array()
         .unwrap()
@@ -564,7 +489,7 @@ async fn ignored_progress_check_forces_a_tool_free_conclusion() {
 }
 
 #[tokio::test]
-async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_execution() {
+async fn tool_markup_after_a_long_investigation_is_repaired_without_execution() {
     let server = server(vec![
         text_reply(
             "<tool_call>\n<function=search>\n<parameter=query>playerX</parameter>\n</function>\n</tool_call>",
@@ -617,16 +542,20 @@ async fn tool_markup_at_progress_boundary_is_hidden_and_repaired_without_executi
         .await
         .unwrap();
 
-    assert_eq!(visible, r#"{"status":"blocked"}"#);
-    assert!(!visible.contains("<tool_call>"));
+    // An ordinary round streams as it arrives, so the discarded draft was
+    // shown before the markup was recognized; the saved answer is the retry.
+    assert!(visible.ends_with(r#"{"status":"blocked"}"#), "{visible}");
     assert_eq!(server.mock.requests.lock().unwrap().len(), 2);
     let requests = server.mock.requests.lock().unwrap();
     for request in requests.iter() {
         assert_eq!(request["tools"], requests[0]["tools"]);
-        let prompt = request["messages"].to_string();
-        assert!(prompt.contains("JSON-only"));
-        assert!(!prompt.contains("prose only"));
+        assert!(!request["messages"].to_string().contains("prose only"));
     }
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("Runtime tool-call check")
+    );
     assert_eq!(
         store
             .messages(&session)
@@ -3536,7 +3465,7 @@ async fn failed_model_request_during_progress_recovery_preserves_full_context() 
 }
 
 #[tokio::test]
-async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_permission() {
+async fn a_queued_batch_resolves_and_keeps_denials_without_granting_permission() {
     let mut write = tool_message();
     write.tool_calls[0].id = "after_recovery".into();
     write.tool_calls[0].function.arguments =
@@ -3553,7 +3482,7 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
         .create("recovery permission", "local", home.path(), "system")
         .unwrap();
     seed_investigation(&mut store, &session);
-    // This queued mutation must resolve before recovery guidance is generated.
+    // This queued mutation must resolve before the next request is built.
     store.append(&session, &tool_message()).unwrap();
     let agent = Agent::new(
         Endpoint::new(server.profile.clone()).unwrap(),
@@ -3584,14 +3513,12 @@ async fn recovery_resolves_queued_batch_and_retains_denials_without_granting_per
     assert!(!home.path().join("result.txt").exists());
     let requests = server.mock.requests.lock().unwrap();
     assert!(requests[0]["messages"].to_string().contains("DENIED:"));
-    // Runtime guidance is request-only and trails the saved history (it is
-    // regenerated every round; the prefix stays cacheable).
-    assert!(requests[1]["messages"].as_array().unwrap().iter().any(|m| {
-        m["content"]
-            .as_str()
-            .unwrap_or("")
+    // Twelve repeated reads and two denials: no call count is reported.
+    assert!(
+        !requests[1]["messages"]
+            .to_string()
             .contains("Runtime progress check")
-    }));
+    );
     assert!(store.archived_messages(&session).unwrap().is_empty());
     assert!(!pending(&store.messages(&session).unwrap()));
 }
@@ -3841,7 +3768,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
 }
 
 #[tokio::test]
-async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() {
+async fn a_memory_search_loop_keeps_its_tools_and_retains_originals() {
     for recovers in [true, false] {
         let memory_call = |id: &str, query: &str| -> Message {
             serde_json::from_value(json!({"role":"assistant","tool_calls":[{
@@ -3930,18 +3857,13 @@ async fn successful_memory_loop_recovers_or_concludes_with_originals_retained() 
         );
         let requests = server.mock.requests.lock().unwrap();
         assert_eq!(requests.len(), if recovers { 2 } else { 8 });
-        assert!(
-            requests[0]["messages"]
-                .to_string()
-                .contains("stop rephrasing the query")
-        );
-        if !recovers {
-            assert!(
-                requests.last().unwrap()["messages"]
-                    .to_string()
-                    .contains("enforced conclusion round")
-            );
-            assert_eq!(requests.last().unwrap()["tools"], requests[0]["tools"]);
+        // The model decides when its searching is done: no round is told to
+        // stop or turned into a tool-free conclusion.
+        for request in requests.iter() {
+            let prompt = request["messages"].to_string();
+            assert!(!prompt.contains("stop rephrasing the query"), "{prompt}");
+            assert!(!prompt.contains("conclusion round"), "{prompt}");
+            assert_eq!(request["tools"], requests[0]["tools"]);
         }
         if recovers {
             assert!(

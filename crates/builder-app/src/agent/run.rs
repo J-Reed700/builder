@@ -1,23 +1,20 @@
 //! Model-round orchestration. Persist only complete, validated responses.
 use super::execution::ToolRunPolicy;
 use super::guard::{
-    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files, step_focus,
+    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
 };
-use super::progress::{
-    Focus, FocusStage, Nudge, ReadLog, edit_focus, planning_reminder, progress_guidance,
-    progress_nudge, todo_continuation, todo_packet,
-};
+use super::progress::{todo_continuation, todo_packet};
 use super::routing::{MacroPhase, MacroPhaseRouter, RoundSignal, RouteProposal, TransitionReason};
 use super::usage;
 use super::workflow::{AutomatedPlanWorkflow, WorkflowDecision};
 use super::{
-    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, RunOptions,
-    SubagentManager, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, Approval, CONTEXT_HEADROOM, Repositories, RunOptions, SubagentManager,
+    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
-use builder_config::{Profile, SessionRuntimeConfig, ToolChoice};
+use builder_config::{Profile, SessionRuntimeConfig};
 use builder_core::domain::routing::RoutingRepository;
 use builder_core::domain::{
     execution::{AttemptOutcome, ExecutionRepository, ToolOutcome},
@@ -27,7 +24,6 @@ use builder_core::domain::{
     todo::List as TodoList,
 };
 use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
-use builder_tools::Action;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -65,7 +61,7 @@ impl<P> Access<'_, P> {
         }
     }
 
-    /// The journal length the no-progress budget counts from: the router's
+    /// The journal length the stall count starts from: the router's
     /// record of where a stall escalation handed over, so that an interrupted
     /// run on the reviewer, retried, does not hand it the stall again.
     fn stall_handoff(&self) -> usize {
@@ -127,14 +123,11 @@ impl<P> Access<'_, P> {
 /// counters it first started from, so each completed round counts once.
 #[derive(Default, Clone, Copy)]
 struct Counters {
-    exploration_rounds: usize,
-    /// Consecutive rounds that issued progress-stall guidance. Unlike
-    /// `exploration_rounds`, which is set to its cap when a hard stop is
-    /// reached, this counts rounds and is what routing reads.
+    /// Consecutive rounds at or past `pipeline.progress_check_calls` without
+    /// new evidence or a file change. Only stall escalation routing reads it;
+    /// it never changes what the model may do.
     stall_recoveries: usize,
     failure_recoveries: usize,
-    nudged: usize,
-    focused: Option<FocusStage>,
 }
 
 #[derive(Default)]
@@ -144,7 +137,6 @@ struct LoopState {
     /// length of the journal that round was analyzed against.
     round: Option<(usize, Counters)>,
     verification_recoveries: usize,
-    conclusion_rejections: usize,
     /// Responses sent back since the last accepted one for writing a tool
     /// call as text ([`contains_tool_call_markup`]).
     markup_rejections: usize,
@@ -157,15 +149,11 @@ struct LoopState {
 struct RunSetup {
     runtime: SessionRuntimeConfig,
     /// Tool JSON schemas, built once per setup and never filtered or mutated
-    /// within it. Filtering them on phase_routing, plan_mode,
-    /// restrict_discovery, edit_focus, or force_conclusion would invalidate
-    /// Strata/llama.cpp and Anthropic KV prefix caches; all constraints are
-    /// enforced via trailing runtime context and runtime call guards. Only a
-    /// change of profile, which changes the model and so the cache, rebuilds
-    /// them. A forced conclusion also sets `tool_choice` to none on that
-    /// request, which keeps the definitions in the prompt; Anthropic counts a
-    /// change of `tool_choice` against its cached message content, so that
-    /// one request pays for it, and the next round's `auto` pays again.
+    /// within it. Filtering them on phase_routing or plan_mode would
+    /// invalidate Strata/llama.cpp and Anthropic KV prefix caches; all
+    /// constraints are enforced via trailing runtime context and runtime call
+    /// guards. Only a change of profile, which changes the model and so the
+    /// cache, rebuilds them.
     definitions: Vec<Value>,
     parallel_notice: Option<Message>,
 }
@@ -200,12 +188,11 @@ impl RunSetup {
 /// The durable facts about a round that both routing and the round's guidance
 /// read, computed once.
 struct RoundFacts<'a> {
-    messages: &'a [Message],
     history: &'a [Message],
     outcomes: &'a HashMap<String, ToolOutcome>,
     phase: Phase,
     todos: Option<TodoList>,
-    /// Where the no-progress budget starts counting (see
+    /// Where the stall count starts (see
     /// [`Access::stall_handoff`]): a reviewer inherits the evidence, not the
     /// stall that brought it in.
     stall_handoff: usize,
@@ -214,13 +201,11 @@ struct RoundFacts<'a> {
 impl<'a> RoundFacts<'a> {
     fn new<P>(
         agent: &Agent<P>,
-        messages: &'a [Message],
         history: &'a [Message],
         outcomes: &'a HashMap<String, ToolOutcome>,
         stall_handoff: usize,
     ) -> Self {
         Self {
-            messages,
             history,
             outcomes,
             stall_handoff,
@@ -244,21 +229,9 @@ impl<'a> RoundFacts<'a> {
 }
 
 struct RoundPlan {
-    no_progress_calls: usize,
-    max_no_progress_calls: usize,
-    focus_meta: Option<FocusMeta>,
-    force_conclusion: bool,
-    restrict_discovery: bool,
     guidance: Option<Message>,
     continuation: Option<Message>,
     todo_packet: Option<Message>,
-}
-
-struct FocusMeta {
-    stage: FocusStage,
-    step: (usize, usize),
-    item: String,
-    edit_failed: bool,
 }
 
 impl<P: Provider> Agent<P> {
@@ -287,7 +260,6 @@ impl<P: Provider> Agent<P> {
             Some(router) => {
                 let mode = Mode {
                     plan: router.plan_mode(),
-                    review: router.reviewing() || self.review.is_some(),
                 };
                 (
                     Access::Routed {
@@ -297,13 +269,7 @@ impl<P: Provider> Agent<P> {
                     mode,
                 )
             }
-            None => (
-                Access::Fixed(self),
-                Mode {
-                    review: self.review.is_some(),
-                    ..Mode::default()
-                },
-            ),
+            None => (Access::Fixed(self), Mode::default()),
         };
         run_loop(
             access,
@@ -336,10 +302,7 @@ impl<P: Provider> Agent<P> {
             allowance,
             LoopConfig {
                 budget_end,
-                mode: Mode {
-                    review: self.review.is_some(),
-                    ..Mode::default()
-                },
+                mode: Mode::default(),
                 subagents: None,
             },
         )
@@ -413,14 +376,12 @@ async fn route_round<P: Provider>(
     Ok(true)
 }
 
-/// What the user has set the session to do, as the router holds it. Both
-/// stand for the whole run: `/plan` and `/escalate` are typed between runs.
+/// What the user has set the session to do, as the router holds it. It
+/// stands for the whole run: `/plan` is typed between runs.
 #[derive(Debug, Clone, Copy, Default)]
 struct Mode {
     /// `/plan`: writes and shell execution are refused.
     plan: bool,
-    /// `/escalate`: the user asked for a review of the work.
-    review: bool,
 }
 
 /// Per-run loop configuration passed to [`run_loop`].
@@ -474,7 +435,6 @@ async fn run_loop<P: Provider>(
                 ToolRunPolicy {
                     plan_mode: mode.plan,
                     implementation_handoff: access.implementation_handoff(),
-                    no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
                     workflow: access.workflow(),
                 },
@@ -556,13 +516,8 @@ async fn run_loop<P: Provider>(
         }
         let history = store.history_messages(&access.agent().session)?;
         let outcomes = store.tool_outcomes(&access.agent().session)?;
-        let mut facts = RoundFacts::new(
-            access.agent(),
-            &messages,
-            &history,
-            &outcomes,
-            access.stall_handoff(),
-        );
+        let mut facts =
+            RoundFacts::new(access.agent(), &history, &outcomes, access.stall_handoff());
         // A round analyzed again, after an output-limit retry or a rejected
         // response, starts from the counters its first analysis started from
         // and does not repeat the events that analysis announced; otherwise
@@ -576,9 +531,7 @@ async fn run_loop<P: Provider>(
         let analysis = analyze_round(
             access.agent(),
             &facts,
-            mode,
             round_start,
-            state.conclusion_rejections,
             state.markup_rejections > 0,
         );
         state.counters = analysis.counters;
@@ -611,11 +564,9 @@ async fn run_loop<P: Provider>(
                 // profile that will answer it. Analyze again from the counters
                 // the round began with; its events were already announced. A
                 // reviewer brought in by a stall starts from a clean slate, not
-                // from the stall that brought it, and a forced conclusion that
-                // withheld tools from the stalled model does not carry over.
+                // from the stall that brought it.
                 let mut counters = round_start;
                 if stall_escalation {
-                    counters.exploration_rounds = 0;
                     counters.stall_recoveries = 0;
                     counters.failure_recoveries = 0;
                     if let Access::Routed { router, .. } = &mut access {
@@ -623,19 +574,12 @@ async fn run_loop<P: Provider>(
                     }
                     access.save_routing(store)?;
                 }
-                facts = RoundFacts::new(
-                    access.agent(),
-                    &messages,
-                    &history,
-                    &outcomes,
-                    access.stall_handoff(),
-                );
+                facts =
+                    RoundFacts::new(access.agent(), &history, &outcomes, access.stall_handoff());
                 let reanalysis = analyze_round(
                     access.agent(),
                     &facts,
-                    mode,
                     counters,
-                    state.conclusion_rejections,
                     state.markup_rejections > 0,
                 );
                 state.counters = reanalysis.counters;
@@ -658,23 +602,9 @@ async fn run_loop<P: Provider>(
         }
 
         let remaining = access.agent().max_rounds.map(|cap| cap - round);
-        // A review that still owes its report ends with that report, also
-        // when the run is out of exploration: such a round keeps the tools
-        // offered (definitions never change within a setup) and asks for
-        // review_report instead of withholding them for a prose answer the
-        // review gate would only send back.
         let owes_report = access.agent().review.is_some()
             && !crate::review::report::standing(&history, &outcomes).1;
-        let report_now = round_plan.force_conclusion && owes_report;
-        if report_now {
-            round_plan.guidance = Some(Message::text(
-                Role::System,
-                "Runtime progress check: the review is out of exploration. Do not read or search further. Call review_report now with the evidence you have: settle every item you could not check as not_checked with a note saying why, and report only findings the calls you made show.",
-            ));
-            round_plan.continuation = None;
-            // Not a tool-free conclusion: the report is a tool call.
-            round_plan.force_conclusion = false;
-        } else if owes_report && state.review_answers_rejected > 0 {
+        if owes_report && state.review_answers_rejected > 0 {
             // The rejected answer left the journal as it was: without this
             // the request would be the one that produced it.
             let note = Message::text(
@@ -722,15 +652,6 @@ async fn run_loop<P: Provider>(
         let attempt = store.begin_attempt(&access.agent().session)?;
         let mut reported = None;
         let mut tally = usage::Tally::default();
-        let force_conclusion = round_plan.force_conclusion;
-        // A forced conclusion keeps the tool definitions, so the definitions
-        // part of the prompt stays as it was, and tells the server not to call
-        // them (see `RunSetup::definitions` for what that costs Anthropic).
-        setup.runtime.tool_choice = if force_conclusion {
-            ToolChoice::None
-        } else {
-            ToolChoice::Auto
-        };
         let result = access
             .agent()
             .provider
@@ -748,14 +669,7 @@ async fn run_loop<P: Provider>(
                     {
                         reported = Some(usize::try_from(tokens).unwrap_or(usize::MAX));
                     }
-                    if force_conclusion {
-                        match event {
-                            Event::Delta(_) | Event::ToolProgress { .. } => {}
-                            event => emit(AgentEvent::Model(event)),
-                        }
-                    } else {
-                        emit(AgentEvent::Model(event));
-                    }
+                    emit(AgentEvent::Model(event));
                 },
             )
             .await;
@@ -798,9 +712,6 @@ async fn run_loop<P: Provider>(
                         attempt,
                         message,
                         definitions: &setup.definitions,
-                        round_plan: &round_plan,
-                        remaining,
-                        budget_end,
                     },
                     &mut state,
                     emit,
@@ -901,7 +812,6 @@ async fn run_loop<P: Provider>(
                 ToolRunPolicy {
                     plan_mode: mode.plan,
                     implementation_handoff: access.implementation_handoff(),
-                    no_progress_since: access.stall_handoff(),
                     subagents: subagents.as_ref(),
                     workflow: access.workflow(),
                 },
@@ -977,29 +887,29 @@ struct Analysis {
     events: Vec<AgentEvent>,
 }
 
-/// Work out a round's guidance and limits from the journal and the counters
-/// it starts from. Pure: it announces nothing and changes nothing, so a round
-/// can be analyzed again for another profile and the first result dropped.
+/// Work out a round's guidance from the journal and the counters it starts
+/// from. Pure: it announces nothing and changes nothing, so a round can be
+/// analyzed again for another profile and the first result dropped. Nothing
+/// here takes a tool away from the model: guidance answers real signals
+/// (failed calls, an identical repeated request, a tool call written as
+/// text), and the stall count only informs opt-in stall escalation routing.
 fn analyze_round<P>(
     agent: &Agent<P>,
     facts: &RoundFacts,
-    mode: Mode,
     mut counters: Counters,
-    conclusion_rejections: usize,
     markup_rejected: bool,
 ) -> Analysis {
     let mut events = Vec::new();
     let RoundFacts {
-        messages,
-        history,
-        outcomes,
-        ..
+        history, outcomes, ..
     } = *facts;
-    let no_progress_calls = no_progress_streak(history, outcomes, facts.stall_handoff);
-    let progress_check_calls = agent.profile.pipeline.progress_check_calls;
-    let progress_recovery_rounds = agent.profile.pipeline.progress_recovery_rounds;
-    let max_no_progress_calls = agent.profile.pipeline.max_no_progress_calls();
-    let identical_shell_calls = agent.profile.pipeline.identical_shell_calls;
+    let pipeline = &agent.profile.pipeline;
+    if no_progress_streak(history, outcomes, facts.stall_handoff) >= pipeline.progress_check_calls {
+        counters.stall_recoveries += 1;
+    } else {
+        counters.stall_recoveries = 0;
+    }
+    let identical_shell_calls = pipeline.identical_shell_calls;
     let tool_guards = tool_guard_state(history, outcomes);
     let repeated = tool_guards
         .repetitions
@@ -1007,61 +917,9 @@ fn analyze_round<P>(
         .filter(|repetition| repetition.count >= identical_shell_calls)
         .max_by_key(|repetition| repetition.count);
     let failed_calls = failed_tool_streak(history, outcomes);
-    if failed_calls < agent.profile.pipeline.failure_check_calls {
-        // A streak that ends (a file change, a new message) closes
-        // its recovery; the next streak is announced afresh.
-        counters.failure_recoveries = 0;
-    }
     let todos = facts.todos.as_ref();
-    let reads = ReadLog::new(history, outcomes, messages);
-    // The guards push toward edits only where the user expects them: edits
-    // are allowed (not read-only, not plan mode) and the user has not asked
-    // for a review, which reads and judges before it changes anything.
-    let edits_expected = agent.approval != ApprovalMode::ReadOnly && !mode.plan && !mode.review;
-    let step = step_focus(history, outcomes);
-    let edit_focus_calls = agent.profile.pipeline.edit_focus_calls;
-    let focus = todos
-        .filter(|_| edits_expected && step.calls >= edit_focus_calls)
-        .and_then(|list| {
-            let (number, item) = list.current()?;
-            let stage = if step.calls >= edit_focus_calls.saturating_mul(2) {
-                FocusStage::Edit
-            } else {
-                FocusStage::Read
-            };
-            Some(Focus {
-                stage,
-                calls: step.calls,
-                step: (number, list.items.len()),
-                item: item.content.trim(),
-                edit_failed: step.edit_failed,
-                reads: &reads,
-            })
-        });
-    if let Some(focus) = &focus
-        && Some(focus.stage) > counters.focused
-    {
-        events.push(AgentEvent::EditFocus {
-            calls: focus.calls,
-            step: focus.step,
-            reads: focus.stage == FocusStage::Read,
-        });
-    }
-    counters.focused = focus.as_ref().map(|focus| focus.stage);
 
-    let mut force_conclusion = false;
-    let mut guidance = if no_progress_calls >= max_no_progress_calls {
-        force_conclusion = true;
-        counters.exploration_rounds = progress_recovery_rounds;
-        counters.stall_recoveries += 1;
-        Some(progress_guidance(
-            no_progress_calls,
-            true,
-            conclusion_rejections > 0,
-        ))
-    } else if failed_calls >= agent.profile.pipeline.failure_check_calls
-        && counters.exploration_rounds == 0
-    {
+    let mut guidance = if failed_calls >= pipeline.failure_check_calls {
         if counters.failure_recoveries == 0 {
             events.push(AgentEvent::ExplorationRecovery {
                 calls: failed_calls,
@@ -1072,35 +930,10 @@ fn analyze_round<P>(
             Role::System,
             "Runtime tool failure recovery: repeated calls have failed. Read the recorded error and the operation-specific schema before trying again. For a failed exact-text edit, use current source from a targeted read to rebuild a minimal replacement; historical snippets are not current source. Preserve unrelated current values. A successful read does not erase earlier edit failures. Do not repeat identical invalid arguments. For research finish, supply only operation, outcome and explanation; verification_ids belong to review/learn. If no research plan is active, report completed work and actual results directly. A tool error is not successful evidence. If unable to correct the request, report unfinished work and the concrete blocker. Denials and uncertain outcomes remain binding.",
         ))
-    } else if no_progress_calls >= progress_check_calls {
-        let bucket = no_progress_calls / progress_check_calls;
-        if bucket > counters.nudged && focus.is_none() {
-            counters.nudged = bucket;
-            events.push(AgentEvent::ProgressNudge {
-                calls: no_progress_calls,
-                step: todos.and_then(|list| list.current().map(|(n, _)| (n, list.items.len()))),
-                repeated_reads: reads.repeats(),
-                planning: todos.is_none()
-                    && agent.profile.tools
-                    && agent.profile.pipeline.todos
-                    && edits_expected,
-            });
-        }
-        force_conclusion = no_progress_calls >= max_no_progress_calls
-            || counters.exploration_rounds + 1 >= progress_recovery_rounds;
-        counters.exploration_rounds = counters
-            .exploration_rounds
-            .saturating_add(1)
-            .min(progress_recovery_rounds);
-        counters.stall_recoveries += 1;
-        Some(progress_guidance(
-            no_progress_calls,
-            force_conclusion,
-            conclusion_rejections > 0,
-        ))
     } else {
-        counters.exploration_rounds = 0;
-        counters.stall_recoveries = 0;
+        // A streak that ends (any successful call, a file change, or a new
+        // message) closes its recovery; the next streak is announced afresh.
+        counters.failure_recoveries = 0;
         None
     };
 
@@ -1114,86 +947,43 @@ fn analyze_round<P>(
             "Runtime repetition check: the identical {} request already completed {} times since the latest user instruction or successful file edit. Do not request it again. Use its recorded result, choose a materially different action, or answer the user. A further identical request will not be run.",
             repeated.name, repeated.count
         );
-        guidance = Some(match guidance {
-            Some(mut message) => {
-                let content = message.content.get_or_insert_with(String::new);
-                content.push_str("\n\n");
-                content.push_str(&warning);
-                message
-            }
-            None => Message::text(Role::System, warning),
-        });
+        guidance = Some(append_guidance(guidance, &warning));
     }
 
-    if markup_rejected && !force_conclusion {
+    if markup_rejected {
         let warning = "Runtime tool-call check: your previous response wrote a tool call as text (<tool_call> or <function=...> markup), so it was not run and was not shown. Request tools only through the tool-calling interface, or answer in plain prose without tool markup.";
-        guidance = Some(match guidance {
-            Some(mut message) => {
-                let content = message.content.get_or_insert_with(String::new);
-                content.push_str("\n\n");
-                content.push_str(warning);
-                message
-            }
-            None => Message::text(Role::System, warning),
-        });
+        guidance = Some(append_guidance(guidance, warning));
     }
 
-    let restrict_discovery = !force_conclusion && no_progress_calls >= progress_check_calls;
-    let planning = agent.profile.tools && agent.profile.pipeline.todos && edits_expected;
-    let continuation = if let Some(focus) = focus.as_ref().filter(|_| !force_conclusion) {
-        Some(Message::text(Role::User, edit_focus(focus)))
-    } else if guidance.is_some() {
-        let mut text = if force_conclusion {
-            "[Builder runtime continuation, not a new user request] Conclude the original task now using only the recorded evidence. Tools are unavailable in this request. Honor the user's requested final-answer format, including JSON-only when requested: do not output tool-call tags, function syntax, XML control markup, or a proposed tool request. State honestly what was completed, what remains unresolved, and any concrete blocker.".to_owned()
-        } else if restrict_discovery {
-            progress_nudge(&Nudge {
-                calls: no_progress_calls,
-                check: progress_check_calls,
-                todos,
-                planning,
-                edits_expected,
-                reads: &reads,
-            })
-        } else {
-            "[Builder runtime continuation, not a new user request] Continue the unfinished task from the handoff and existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. Take the single next action identified in the handoff. If exact source is needed, read only that location, then apply the justified change. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned()
-        };
-        if let Some(list) = todos
-            && (force_conclusion || !restrict_discovery)
-        {
-            text.push_str(&todo_continuation(list, force_conclusion));
+    let continuation = guidance.is_some().then(|| {
+        let mut text = "[Builder runtime continuation, not a new user request] Continue the unfinished task from the existing results. The original user instruction above is preserved verbatim; it is not a request to start the investigation again. Follow its actual constraints, not contradictory interpretations in a lossy summary. All configured tools remain available, including reads and verification. Never make placeholder or unrelated edits merely to demonstrate progress. Preserve the original user's requested final-answer format. If you cannot proceed, explain the specific blocker within that format.".to_owned();
+        if let Some(list) = todos {
+            text.push_str(&todo_continuation(list));
         }
-        Some(Message::text(Role::User, text))
-    } else if planning && todos.is_none() && no_progress_calls >= (progress_check_calls / 2).max(1)
-    {
-        Some(Message::text(
-            Role::User,
-            planning_reminder(no_progress_calls, progress_check_calls, &reads),
-        ))
-    } else {
-        None
-    };
-
-    let todo_packet = todos.map(|list| todo_packet(list, force_conclusion));
-    let focus_meta = focus.map(|focus| FocusMeta {
-        stage: focus.stage,
-        step: focus.step,
-        item: focus.item.to_owned(),
-        edit_failed: focus.edit_failed,
+        Message::text(Role::User, text)
     });
 
     Analysis {
         plan: RoundPlan {
-            no_progress_calls,
-            max_no_progress_calls,
-            focus_meta,
-            force_conclusion,
-            restrict_discovery,
             guidance,
             continuation,
-            todo_packet,
+            todo_packet: todos.map(todo_packet),
         },
         counters,
         events,
+    }
+}
+
+/// `guidance` with `warning` appended, or `warning` alone.
+fn append_guidance(guidance: Option<Message>, warning: &str) -> Message {
+    match guidance {
+        Some(mut message) => {
+            let content = message.content.get_or_insert_with(String::new);
+            content.push_str("\n\n");
+            content.push_str(warning);
+            message
+        }
+        None => Message::text(Role::System, warning),
     }
 }
 
@@ -1204,15 +994,11 @@ enum ResponseOutcome {
 }
 
 /// A model's finished response and what it is judged against: the attempt it
-/// belongs to, the tools offered, the round's plan, and how many rounds and
-/// what kind of ending the run has left.
+/// belongs to and the tools offered.
 struct Response<'a> {
     attempt: i64,
     message: Message,
     definitions: &'a [Value],
-    round_plan: &'a RoundPlan,
-    remaining: Option<usize>,
-    budget_end: BudgetEnd,
 }
 
 fn handle_model_response<P: Provider>(
@@ -1226,42 +1012,7 @@ fn handle_model_response<P: Provider>(
         attempt,
         message,
         definitions,
-        round_plan,
-        remaining,
-        budget_end,
     } = response;
-    if round_plan.force_conclusion
-        && (!message.tool_calls.is_empty()
-            || message.content.as_deref().is_some_and(|content| {
-                looks_like_tool_control_markup(content) || contains_tool_call_markup(content)
-            }))
-    {
-        store.finish_attempt(
-            attempt,
-            AttemptOutcome::Failed,
-            "Enforced conclusion returned tool-control syntax",
-        )?;
-        state.conclusion_rejections += 1;
-        if state.conclusion_rejections == 1 && remaining.is_none_or(|left| left > 1) {
-            emit(AgentEvent::MemoryNotice(
-                "The model returned a tool request during the tool-free conclusion; it was not shown or executed. Retrying once for plain prose."
-                    .into(),
-            ));
-            return Ok(ResponseOutcome::Continue);
-        }
-        if budget_end == BudgetEnd::Report {
-            bail!("The model requested tools in a tool-free conclusion round");
-        }
-        let fallback = Message::text(
-            Role::Assistant,
-            "Builder stopped this response because the model kept requesting tools after the no-progress safety boundary. No calls from the rejected response were executed. I could not verify that the requested task was completed.",
-        );
-        if let Some(content) = fallback.content.clone() {
-            emit(AgentEvent::Model(Event::Delta(content)));
-        }
-        store.append(&agent.session, &fallback)?;
-        return Ok(ResponseOutcome::Done);
-    }
     if message.tool_calls.len() > agent.profile.pipeline.tool_calls_per_response {
         store.finish_attempt(
             attempt,
@@ -1288,20 +1039,14 @@ fn handle_model_response<P: Provider>(
             "Model returned a malformed tool call. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
         );
     }
-    // A call to a tool not offered or paused in this phase/focus/plan step is
-    // answered with a crisp redirection once the response is saved; it does not
-    // end the run and keeps tool schemas 100% static for KV prefix caching.
+    // A call to a tool not offered in this phase is answered with a crisp
+    // redirection once the response is saved; it does not end the run and
+    // keeps tool schemas 100% static for KV prefix caching.
     let unavailable: Vec<(ToolCall, String)> = message
         .tool_calls
         .iter()
         .filter_map(|call| {
-            disallowed_tool_reason(
-                call,
-                definitions,
-                round_plan.focus_meta.as_ref(),
-                round_plan.restrict_discovery,
-            )
-            .map(|reason| (call.clone(), reason))
+            disallowed_tool_reason(call, definitions).map(|reason| (call.clone(), reason))
         })
         .collect();
     if let Some(id) = invalid_tool_call_id(&message.tool_calls) {
@@ -1320,32 +1065,10 @@ fn handle_model_response<P: Provider>(
         store.finish_attempt(attempt, AttemptOutcome::Failed, "Reused tool call ID")?;
         bail!("Model reused a previous tool call ID; refusing ambiguous execution");
     }
-    // A review out of exploration may still file its report.
-    let only_report = agent.review.is_some()
-        && message
-            .tool_calls
-            .iter()
-            .all(|call| call.function.name == builder_tools::REVIEW_TOOL);
-    if !message.tool_calls.is_empty()
-        && !only_report
-        && round_plan.no_progress_calls >= round_plan.max_no_progress_calls
-    {
-        store.finish_attempt(
-            attempt,
-            AttemptOutcome::Failed,
-            "Durable no-progress tool execution limit reached",
-        )?;
-        bail!(
-            "Stopped tool execution after {} calls without new inspection evidence or a successful file edit since the latest user instruction. The configured limit is {}; the entire response was rejected before execution. Existing evidence is preserved. Retry only to let the model answer without tools, or send a new instruction to continue a narrowed task.",
-            round_plan.no_progress_calls,
-            round_plan.max_no_progress_calls
-        );
-    }
     // A tool call the server did not parse arrives as text. Taken as the
     // answer it would end the run with raw markup and the call never made.
     if message.tool_calls.is_empty()
         && agent.profile.tools
-        && !round_plan.force_conclusion
         && message
             .content
             .as_deref()
@@ -1432,11 +1155,6 @@ fn handle_model_response<P: Provider>(
         );
         return Ok(ResponseOutcome::Continue);
     }
-    if round_plan.force_conclusion
-        && let Some(content) = message.content.clone()
-    {
-        emit(AgentEvent::Model(Event::Delta(content)));
-    }
     store.append(&agent.session, &message)?;
     store.finish_attempt(attempt, AttemptOutcome::Complete, "")?;
     for (call, reason) in &unavailable {
@@ -1448,60 +1166,17 @@ fn handle_model_response<P: Provider>(
     Ok(ResponseOutcome::Committed)
 }
 
-/// Why a call to a tool that is known but not offered this round is not run.
-/// Plan mode is not decided here: [`Agent::execute`] refuses a write or
-/// execute call, whatever its source, at the one point where it would run.
-fn disallowed_tool_reason(
-    call: &ToolCall,
-    definitions: &[Value],
-    focus: Option<&FocusMeta>,
-    restrict_discovery: bool,
-) -> Option<String> {
+/// Why a call to a tool not offered this round is not run. Plan mode is not
+/// decided here: [`Agent::execute`] refuses a write or execute call, whatever
+/// its source, at the one point where it would run.
+fn disallowed_tool_reason(call: &ToolCall, definitions: &[Value]) -> Option<String> {
     let name = call.function.name.as_str();
     let known = definitions
         .iter()
         .any(|d| d["function"]["name"].as_str() == Some(name));
-    if !known {
-        return Some(format!(
-            "NOT RUN: {name} is not available for this step. Use one of the tools you were given; the step's instructions say which are paused and why."
-        ));
-    }
-    if let Some(focus) = focus {
-        let reads = focus.stage == FocusStage::Read || focus.edit_failed;
-        // A call that does not decode fails with its own error when it runs.
-        if let Ok(action) = Action::from_call(call)
-            && !(focus.stage.offers(&action)
-                || (reads && matches!(action, Action::ReadFile { .. })))
-        {
-            let reads_note = if reads {
-                " (read_file is also allowed for targeted ranges)"
-            } else {
-                ""
-            };
-            return Some(format!(
-                "NOT RUN: {name} is paused during edit focus for todo item {} of {} ({}). Make the change with edit_file, multi_edit, apply_patch or write_file, update the plan with todo_write, run builds/tests with shell, or record checks, a review and the finish with research{reads_note}.",
-                focus.step.0, focus.step.1, focus.item
-            ));
-        }
-    } else if restrict_discovery
-        && Action::from_call(call).is_ok_and(|action| {
-            matches!(
-                action,
-                Action::ListFiles { .. } | Action::Search { .. } | Action::Subagent { .. }
-            )
-        })
-    {
-        return Some(format!(
-            "NOT RUN: {name} is paused during progress recovery because broad discovery has stalled. Use read_file on an established path, make an edit, write a plan with todo_write, or answer the user."
-        ));
-    }
-    None
-}
-
-fn looks_like_tool_control_markup(content: &str) -> bool {
-    let content = content.trim_start();
-    (content.starts_with("<tool_call>") || content.starts_with("<function="))
-        && content.contains("<function=")
+    (!known).then(|| {
+        format!("NOT RUN: {name} is not available here. Use one of the tools you were given.")
+    })
 }
 
 /// How many responses in a row may write a tool call as text before the run
@@ -1636,20 +1311,5 @@ mod markup_tests {
         assert!(contains_tool_call_markup(
             "```\nexample\n```\n<function=shell>\n<parameter=command>ls</parameter>\n</function>"
         ));
-    }
-
-    #[test]
-    fn a_conclusion_with_a_call_in_either_form_is_tool_control() {
-        use super::looks_like_tool_control_markup;
-        let concluded = |content: &str| {
-            looks_like_tool_control_markup(content) || contains_tool_call_markup(content)
-        };
-        assert!(concluded(
-            "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {}}\n</tool_call>"
-        ));
-        assert!(concluded(
-            "Let me check one more file.\n<function=read_file>\n<parameter=path>a</parameter>\n</function>"
-        ));
-        assert!(!concluded("Done: items 1 and 2 are complete; 3 remains."));
     }
 }

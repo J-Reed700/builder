@@ -58,9 +58,14 @@ pub async fn search_with_trace(
     // ranking when no other holder is writing this checkout; background
     // refresh makes this normally a content-hash no-op. The writer lock is
     // released before ranking so maintenance is never held behind a search.
+    // A refresh that fails leaves the last published generation in place, and
+    // the search answers from it, saying why it may be behind.
+    let mut refresh_error = None;
     let history_available = match store.try_code_index_lock(&scope)? {
         Some(writer) => {
-            refresh_locked(store, &writer, workspace, settings)?;
+            if let Err(error) = refresh_locked(store, &writer, workspace, settings) {
+                refresh_error = Some(clip(&format!("{error:#}"), 300));
+            }
             if settings.code_history {
                 Some(refresh_history_locked(store, &writer, workspace, settings).await)
             } else {
@@ -390,6 +395,7 @@ pub async fn search_with_trace(
             })).collect::<Vec<_>>(),
         },
         "index":status,
+        "refresh_error":refresh_error,
         "stale_paths_suppressed":stale_paths,
         "stale_paths_removed":stale_paths_removed,
         "telemetry":telemetry_status,

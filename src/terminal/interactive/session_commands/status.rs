@@ -219,11 +219,10 @@ pub(in crate::interactive) async fn print_status_panel(
         ui::panel::field("Status", ui::safe(&memory_status)),
         ui::panel::section("Guards"),
         ui::panel::field(
-            "Progress",
+            "Stall",
             format!(
-                "focus after {} tool calls; tool-free conclusion at {}; full context preserved",
-                pipeline.progress_check_calls,
-                pipeline.max_no_progress_calls()
+                "escalation (when routing asks for it) after {} tool calls without new evidence",
+                pipeline.progress_check_calls
             ),
         ),
         ui::panel::field(

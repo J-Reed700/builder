@@ -8,7 +8,7 @@ use builder_core::{
     domain::protocol::{Message, Role, ToolCall},
 };
 use builder_tools::{Action, Workspace, security::redact};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A captured explicit user correction or persistent preference with durable provenance.
 #[derive(Debug, Clone)]
@@ -38,11 +38,15 @@ impl MemoryRuntime {
         ids: &[String],
     ) -> Result<Vec<Evidence>> {
         ensure!(
-            !ids.is_empty() && ids.len() <= 8,
-            "Findings need 1–8 successful read_file evidence IDs"
+            !ids.is_empty(),
+            "Findings need at least one successful read_file evidence ID"
         );
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
             let reads = store.memory_source_reads(session, 0, Some(id), 1)?;
             let (seq, result, call) = reads.first().context(
                 "Evidence is not an active durable source read; read the relevant range again",

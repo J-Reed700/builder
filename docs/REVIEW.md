@@ -48,7 +48,7 @@ A report is sent back at most twice. The third report is accepted as it stands:
 
 A final answer before an accepted report is sent back, just as research's completion gate sends back a final answer without a finish. The next request says the answer was sent back. After `completion_retries` rounds the run stops pending.
 
-When a review runs out of exploration (Builder's no-progress limit), the next round does not withhold tools as it would for other work. It keeps them, tells the model to stop reading, and asks for `review_report` now: items it could not check are settled as `not_checked`.
+A review is never cut short by a count of calls: it reads and checks as long as it needs, then files `review_report`. Items it could not check are settled as `not_checked`.
 
 If you pause the review with Ctrl+C, or it stops before an accepted report, Builder closes the turn and removes the checkout. Otherwise a follow-up would run as an ordinary turn in your checkout, not on the change. Run `/review` again to restart it.
 
@@ -57,7 +57,6 @@ While a review runs:
 - **File writes are refused** in every approval mode, `--auto` and trusted included. That covers `write_file`, `edit_file`, `delete_file`, patches and write-capable subagents. A review reports what should change; it changes nothing. Shell commands still go through your normal approvals, since reviews need `git` and `rg`.
 - **Subagents run inside the turn.** A subagent cannot be sent to the background, where it could outlive the checkout the review removes.
 - **Background upkeep pauses.** Memory and code-index upkeep don't run in the review's checkout, and start again in yours when the review ends. Memory is set aside, so nothing learned in a disposable checkout is saved as project memory.
-- **The edit-focus guard is off**, as it is for `/escalate`.
 - **The model stays the same.** The review runs on the model the session is on. To review with your `routing.reviewer` model, `/escalate` first.
 
 The accepted report is the tool's result, and the model's last message presents it to you. Findings are sorted by severity, each with its evidence ids and second-check verdict, followed by every checklist item with its status.

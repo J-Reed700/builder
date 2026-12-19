@@ -67,16 +67,16 @@ max_output_tokens = 1024
             terminal.send("/settings\r")
             terminal.expect_row("Research pipeline", "Off", mark)
             # The filter reaches a setting without counting arrow presses.
-            terminal.send(b"/candidate attempts")
-            terminal.expect_row("Candidate attempts", "3", mark)
+            terminal.send(b"/failure check")
+            terminal.expect_row("Failure check after calls", "3", mark)
             terminal.send(b"\r\r0\r")
-            terminal.expect("must be between 1 and 20", mark)
-            assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["candidate_attempts"] == 3
+            terminal.expect("must be between 1 and 100", mark)
+            assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["failure_check_calls"] == 3
             terminal.send(b"\x7f5\r")
-            terminal.expect_row("Candidate attempts", "5", mark)
+            terminal.expect_row("Failure check after calls", "5", mark)
             terminal.send(b"\x1b[F\r")
             terminal.expect("Pipeline settings saved", mark)
-            assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["candidate_attempts"] == 5
+            assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["failure_check_calls"] == 5
             assert len(Endpoint.requests) == 1
             terminal.expect("Ask Builder", terminal.output.find(b"applied to this session", mark) + len(b"applied to this session"))
             mark = len(terminal.output)
@@ -85,10 +85,10 @@ max_output_tokens = 1024
             terminal.send(b" ")
             terminal.expect_row("Research pipeline", "On", mark)
             terminal.expect("unsaved", mark)
-            path.write_text(path.read_text().replace("candidate_attempts = 5", "candidate_attempts = 6"))
+            path.write_text(path.read_text().replace("failure_check_calls = 5", "failure_check_calls = 6"))
             terminal.send(b"\x1b[F\r")
             terminal.expect("Pipeline settings changed elsewhere", mark)
-            assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["candidate_attempts"] == 6
+            assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["failure_check_calls"] == 6
             assert not tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["enabled"]
             terminal.send(b"\x1b")
             terminal.expect("Settings unchanged", mark)
@@ -116,13 +116,13 @@ max_output_tokens = 1024
             plain.send(f"{budget_index}\r")
             plain.expect("New value", mark)
             plain.send("25\r")
-            plain.expect_row("Progress check after calls", "25", mark)
+            plain.expect_row("Stall escalation after calls", "25", mark)
             plain.send("s\r")
             plain.expect("Pipeline settings saved", mark)
             assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["enabled"]
             assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["progress_check_calls"] == 25
             plain.send("/status\r")
-            plain.expect_row("Progress", "focus after 25 tool calls", mark)
+            plain.expect_row("Stall", "escalation (when routing asks for it) after 25 tool calls", mark)
             plain.send("/exit\r")
             plain.expect("Saved. Continue with", mark)
             print("PASS: numbered settings menu in plain terminals")

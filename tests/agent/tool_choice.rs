@@ -1,4 +1,4 @@
-//! A forced conclusion asks the server not to call tools with `tool_choice`;
+//! A tool-free request asks the server not to call tools with `tool_choice`;
 //! a server that rejects that optional field must not lose the response.
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
 use builder_config::{Profile, SessionRuntimeConfig, ToolChoice};

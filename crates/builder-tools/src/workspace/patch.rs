@@ -2,8 +2,8 @@
 //!
 //! Designed for high edit reliability with local 27B/35B models: supports both
 //! standard unified-diff hunks (`@@ -old +new @@`) with bounded unique-offset
-//! fuzz recovery, and explicit 1-based line-anchored replacements (`LineEdit`)
-//! with optional `expected_old` verification and clear mismatch diagnostics.
+//! fuzz recovery, and [`FileEdit`]s: exact-text or 1-based line-anchored
+//! replacements, with optional verification and clear mismatch diagnostics.
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -13,24 +13,96 @@ pub const MAX_PATCH_EDITS: usize = 50;
 /// Maximum line offset distance when searching for a unique fuzzy hunk match.
 const MAX_FUZZ_OFFSET: usize = 50;
 
-/// One 1-based inclusive line-range replacement within `apply_patch`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// One edit of a file, in either of two shapes, for `multi_edit` and
+/// `apply_patch` alike: models carry one tool's argument names to the other,
+/// and a different shape is no reason to fail.
+///
+/// * By text: `old` is replaced by `new`, once and uniquely, or at every
+///   match with `replace_all`.
+/// * By line: `start_line..=end_line` (1-based, inclusive) is replaced by
+///   `new`. Either bound may be left out: it is inferred from the lines `old`
+///   spans, or the edit covers one line. `old`, when given, must be those
+///   lines, or occur within them (then only that text is replaced), so a
+///   stale line number fails instead of changing the wrong lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct LineEdit {
-    /// 1-based first line to replace (inclusive).
-    pub start_line: usize,
-    /// 1-based last line to replace (inclusive). Must be `>= start_line`.
-    pub end_line: usize,
-    /// Replacement text for lines `start_line..=end_line` (may span multiple lines or be empty to delete).
-    /// Also read as `new`, the sibling edit tools' name for it.
-    #[serde(alias = "new")]
-    pub new_text: String,
-    /// Optional verification snapshot of the lines currently at `start_line..=end_line`.
-    /// Also read as `old`, the sibling edit tools' name for it, and as
-    /// `old_text`, the name `new_text` suggests: models carry field names
-    /// from one edit tool to the next, and a synonym is no reason to fail.
-    #[serde(default, alias = "old", alias = "old_text")]
-    pub expected_old: Option<String>,
+pub struct FileEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    /// Also read as `old_text`, `old_string` and `expected_old`, the names
+    /// other edit tools give it.
+    #[serde(
+        default,
+        alias = "old_text",
+        alias = "old_string",
+        alias = "expected_old",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub old: Option<String>,
+    /// Also read as `new_text` or `new_string`. Empty deletes.
+    #[serde(alias = "new_text", alias = "new_string")]
+    pub new: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_all: bool,
+}
+
+impl FileEdit {
+    /// An edit of `old` text, once.
+    pub fn text(old: impl Into<String>, new: impl Into<String>) -> Self {
+        Self {
+            old: Some(old.into()),
+            new: new.into(),
+            ..Self::default()
+        }
+    }
+
+    /// An edit of lines `start..=end`.
+    pub fn lines(start: usize, end: usize, new: impl Into<String>) -> Self {
+        Self {
+            start_line: Some(start),
+            end_line: Some(end),
+            new: new.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn by_line(&self) -> bool {
+        self.start_line.is_some() || self.end_line.is_some()
+    }
+
+    /// `old` as the text a line edit checks, without at most one trailing line
+    /// terminator: an empty `old` checks nothing, while `"\n"` checks a blank
+    /// line.
+    fn expected(&self) -> Option<String> {
+        let raw = self.old.as_deref()?;
+        if raw.is_empty() {
+            return None;
+        }
+        let normalized = raw.replace("\r\n", "\n");
+        Some(
+            normalized
+                .strip_suffix('\n')
+                .unwrap_or(&normalized)
+                .to_owned(),
+        )
+    }
+
+    /// Resolved 1-based inclusive `(start, end)` line range for a line-anchored
+    /// edit, inferring a missing bound from `old` using saturating arithmetic.
+    pub fn line_range(&self) -> Option<(usize, usize)> {
+        let spanned = self
+            .expected()
+            .as_ref()
+            .map_or(1, |old| old.split('\n').count());
+        match (self.start_line, self.end_line) {
+            (Some(start), Some(end)) => Some((start, end)),
+            (Some(start), None) => Some((start, start.saturating_add(spanned - 1))),
+            (None, Some(end)) => Some((end.saturating_sub(spanned - 1), end)),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Summary of an applied patch produced in memory before atomic write.
@@ -202,96 +274,142 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<PatchOutcome> {
     })
 }
 
-/// Apply 1-based inclusive line-anchored edits atomically to `original`.
-pub fn apply_line_edits(original: &str, edits: &[LineEdit]) -> Result<PatchOutcome> {
+/// Apply `edits` atomically to `original`: the line edits first, all
+/// numbered against `original`, then the text edits in order, each to the
+/// result of the one before. Any failure applies none.
+pub fn apply_edits(original: &str, edits: &[FileEdit]) -> Result<PatchOutcome> {
     ensure!(
         (1..=MAX_PATCH_EDITS).contains(&edits.len()),
-        "apply_patch edits takes 1–{MAX_PATCH_EDITS} line edits"
+        "Takes 1–{MAX_PATCH_EDITS} edits"
     );
+    let mut content = apply_line_edits(original, edits)?;
+    for (index, edit) in edits.iter().enumerate().filter(|(_, e)| !e.by_line()) {
+        let Some(old) = edit.old.as_deref() else {
+            bail!(
+                "Edit {} has neither `old` (the exact text to replace) nor start_line/end_line (the lines to replace)",
+                index + 1
+            );
+        };
+        content =
+            super::edit::replace(&content, old, &edit.new, edit.replace_all).map_err(|error| {
+                anyhow::anyhow!(
+                    "Edit {} of {} failed, so none were applied: {error:#}",
+                    index + 1,
+                    edits.len()
+                )
+            })?;
+    }
+    Ok(PatchOutcome {
+        content,
+        hunks_applied: edits.len(),
+        fuzzy_hunks: 0,
+    })
+}
+
+/// A line edit resolved against the file: the lines it replaces and the
+/// text that replaces them.
+struct LineSpan {
+    index: usize,
+    start: usize,
+    end: usize,
+    text: String,
+    /// True when `text` came from replacing a substring inside `actual`
+    /// (which has no trailing line terminator), so a trailing `\n` is a real
+    /// blank line and an empty string is an emptied line rather than a deletion.
+    in_place_substring: bool,
+}
+
+/// Apply the line edits among `edits` to `original`; text edits are left for
+/// [`apply_edits`].
+fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
     let mut lines = split_lines(original);
     let layout = Layout::detect(original, &lines);
     let total_lines = lines.len();
 
-    // Validate all ranges first and reject overlaps.
-    let mut indexed: Vec<(usize, &LineEdit)> = edits.iter().enumerate().collect();
-    for (idx, edit) in &indexed {
+    // Resolve and validate every range first, then reject overlaps.
+    let mut spans = Vec::new();
+    for (index, edit) in edits.iter().enumerate().filter(|(_, e)| e.by_line()) {
+        let expected = edit.expected();
+        let (start, end) = edit.line_range().expect("a line edit names a line");
+        let number = index + 1;
         ensure!(
-            edit.start_line >= 1,
-            "Edit {} has invalid start_line {} (must be >= 1)",
-            idx + 1,
-            edit.start_line
+            start >= 1,
+            "Edit {number} has invalid start_line {start} (must be >= 1)"
         );
         ensure!(
-            edit.end_line >= edit.start_line,
-            "Edit {} has end_line {} before start_line {}",
-            idx + 1,
-            edit.end_line,
-            edit.start_line
+            end >= start,
+            "Edit {number} has end_line {end} before start_line {start}"
         );
         ensure!(
-            edit.end_line <= total_lines,
-            "Edit {} targets lines {}–{}, but file only has {} lines",
-            idx + 1,
-            edit.start_line,
-            edit.end_line,
-            total_lines
+            end <= total_lines,
+            "Edit {number} targets lines {start}–{end}, but file only has {total_lines} lines"
         );
-        if let Some(expected) = &edit.expected_old {
-            let actual = lines[edit.start_line - 1..edit.end_line]
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let expected_norm = expected.replace("\r\n", "\n");
-            let expected_norm = expected_norm.trim_end_matches('\n');
-            if actual != expected_norm {
-                bail!(
-                    "Edit {} failed verification at lines {}–{}.\nExpected:\n{}\nActual:\n{}",
-                    idx + 1,
-                    edit.start_line,
-                    edit.end_line,
-                    expected_norm,
-                    actual
-                );
+        let actual = lines[start - 1..end]
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (text, in_place_substring) = match expected {
+            None => (edit.new.clone(), false),
+            Some(old) if old == actual => (edit.new.clone(), false),
+            Some(old) => {
+                let matches = actual.matches(old.as_str()).count();
+                if matches == 1 || (edit.replace_all && matches > 0) {
+                    (actual.replace(old.as_str(), &edit.new), true)
+                } else {
+                    bail!(
+                        "Edit {number} failed verification at lines {start}–{end}: `old` is neither those lines nor text found {} in them.\nExpected:\n{old}\nActual:\n{actual}",
+                        if matches > 1 { "once" } else { "anywhere" }
+                    );
+                }
             }
-        }
+        };
+        spans.push(LineSpan {
+            index,
+            start,
+            end,
+            text,
+            in_place_substring,
+        });
+    }
+    if spans.is_empty() {
+        return Ok(original.to_owned());
     }
 
-    indexed.sort_by_key(|(_, e)| (e.start_line, e.end_line));
-    for pair in indexed.windows(2) {
-        let (_, a) = pair[0];
-        let (_, b) = pair[1];
+    spans.sort_by_key(|span| (span.start, span.end));
+    for pair in spans.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
         ensure!(
-            a.end_line < b.start_line,
-            "Overlapping line edits: {}–{} overlaps {}–{}",
-            a.start_line,
-            a.end_line,
-            b.start_line,
-            b.end_line
+            a.end < b.start,
+            "Overlapping line edits: edit {} ({}–{}) overlaps edit {} ({}–{})",
+            a.index + 1,
+            a.start,
+            a.end,
+            b.index + 1,
+            b.start,
+            b.end
         );
     }
 
     // Apply from bottom to top so earlier line numbers stay valid.
-    for (_, edit) in indexed.into_iter().rev() {
-        let start = edit.start_line - 1;
-        let end = edit.end_line;
-        let replacement: Vec<Line> = if edit.new_text.is_empty() {
+    for span in spans.into_iter().rev() {
+        let replacement: Vec<Line> = if span.in_place_substring {
+            span.text
+                .split('\n')
+                .map(|l| Line::new(l.strip_suffix('\r').unwrap_or(l)))
+                .collect()
+        } else if span.text.is_empty() {
             Vec::new()
         } else {
-            let stripped = edit.new_text.strip_suffix('\n').unwrap_or(&edit.new_text);
+            let stripped = span.text.strip_suffix('\n').unwrap_or(&span.text);
             stripped
                 .split('\n')
                 .map(|l| Line::new(l.strip_suffix('\r').unwrap_or(l)))
                 .collect()
         };
-        lines.splice(start..end, replacement);
+        lines.splice(span.start - 1..span.end, replacement);
     }
-
-    Ok(PatchOutcome {
-        content: layout.join(&lines),
-        hunks_applied: edits.len(),
-        fuzzy_hunks: 0,
-    })
+    Ok(layout.join(&lines))
 }
 
 /// The lines a hunk leaves in place of the `old` lines it matched. Context
@@ -533,68 +651,116 @@ mod tests {
     }
 
     #[test]
-    fn line_edits_read_the_field_names_of_the_sibling_edit_tools() {
+    fn edits_read_the_field_names_of_every_edit_tool() {
         for fields in [
             r#"{"start_line": 1, "end_line": 1, "new": "x", "old": "y"}"#,
             r#"{"start_line": 1, "end_line": 1, "new_text": "x", "old_text": "y"}"#,
             r#"{"start_line": 1, "end_line": 1, "new_text": "x", "expected_old": "y"}"#,
+            r#"{"start_line": 1, "end_line": 1, "new_string": "x", "old_string": "y"}"#,
         ] {
-            let edit: LineEdit = serde_json::from_str(fields).unwrap();
-            assert_eq!(edit.new_text, "x");
-            assert_eq!(edit.expected_old.as_deref(), Some("y"));
+            let edit: FileEdit = serde_json::from_str(fields).unwrap();
+            assert_eq!(edit.new, "x");
+            assert_eq!(edit.old.as_deref(), Some("y"));
         }
+        let edit: FileEdit = serde_json::from_str(r#"{"old": "y", "new": "x"}"#).unwrap();
+        assert_eq!(edit, FileEdit::text("y", "x"));
+        assert!(serde_json::from_str::<FileEdit>(r#"{"old":"a","new":"b","all":true}"#).is_err());
+    }
+
+    #[test]
+    fn an_edit_works_by_text_by_line_or_by_both() {
+        let original = "one\ntwo\nthree\nfour\nfive\n";
+        let applied = |edits: Vec<FileEdit>| apply_edits(original, &edits).map(|out| out.content);
+
+        // By text alone: no line numbers needed.
+        assert_eq!(
+            applied(vec![FileEdit::text("three", "THREE")]).unwrap(),
+            "one\ntwo\nTHREE\nfour\nfive\n"
+        );
+        // A start line and old text: the end is where the old text ends.
+        let edit = FileEdit {
+            start_line: Some(2),
+            old: Some("two\nthree".into()),
+            new: "2-3".into(),
+            ..FileEdit::default()
+        };
+        assert_eq!(applied(vec![edit]).unwrap(), "one\n2-3\nfour\nfive\n");
+        // An end line alone covers that one line.
+        let edit = FileEdit {
+            end_line: Some(5),
+            new: "FIVE".into(),
+            ..FileEdit::default()
+        };
+        assert_eq!(
+            applied(vec![edit]).unwrap(),
+            "one\ntwo\nthree\nfour\nFIVE\n"
+        );
+        // Old text within the named line replaces only that text.
+        let edit = FileEdit {
+            start_line: Some(4),
+            old: Some("ou".into()),
+            new: "OU".into(),
+            ..FileEdit::default()
+        };
+        assert_eq!(
+            applied(vec![edit]).unwrap(),
+            "one\ntwo\nthree\nfOUr\nfive\n"
+        );
+        // Line and text edits mix: lines count from the original.
+        assert_eq!(
+            applied(vec![
+                FileEdit::text("five", "5"),
+                FileEdit::lines(1, 1, "1")
+            ])
+            .unwrap(),
+            "1\ntwo\nthree\nfour\n5\n"
+        );
+        // An edit that names neither says what it needs.
+        let error = applied(vec![FileEdit {
+            new: "x".into(),
+            ..FileEdit::default()
+        }])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("neither `old`"), "{error}");
+        // Old text at neither the lines nor within them is a stale line number.
+        let edit = FileEdit {
+            start_line: Some(1),
+            old: Some("three".into()),
+            new: "x".into(),
+            ..FileEdit::default()
+        };
+        let error = applied(vec![edit]).unwrap_err().to_string();
+        assert!(error.contains("failed verification"), "{error}");
     }
 
     #[test]
     fn line_edits_verify_expected_old_and_reject_overlaps() {
         let original = "one\ntwo\nthree\nfour\nfive\n";
         let edits = vec![
-            LineEdit {
-                start_line: 2,
-                end_line: 2,
-                new_text: "TWO_A\nTWO_B".into(),
-                expected_old: Some("two".into()),
+            FileEdit {
+                old: Some("two".into()),
+                ..FileEdit::lines(2, 2, "TWO_A\nTWO_B")
             },
-            LineEdit {
-                start_line: 4,
-                end_line: 5,
-                new_text: "FOUR_FIVE".into(),
-                expected_old: Some("four\nfive".into()),
+            FileEdit {
+                old: Some("four\nfive".into()),
+                ..FileEdit::lines(4, 5, "FOUR_FIVE")
             },
         ];
-        let out = apply_line_edits(original, &edits).unwrap();
+        let out = apply_edits(original, &edits).unwrap();
         assert_eq!(out.content, "one\nTWO_A\nTWO_B\nthree\nFOUR_FIVE\n");
 
         // Mismatched expected_old fails cleanly with diagnostic.
-        let bad_verify = vec![LineEdit {
-            start_line: 2,
-            end_line: 2,
-            new_text: "x".into(),
-            expected_old: Some("wrong".into()),
+        let bad_verify = vec![FileEdit {
+            old: Some("wrong".into()),
+            ..FileEdit::lines(2, 2, "x")
         }];
-        let err = apply_line_edits(original, &bad_verify)
-            .unwrap_err()
-            .to_string();
+        let err = apply_edits(original, &bad_verify).unwrap_err().to_string();
         assert!(err.contains("failed verification"), "{err}");
 
         // Overlapping edits are rejected atomically.
-        let overlap = vec![
-            LineEdit {
-                start_line: 1,
-                end_line: 3,
-                new_text: "a".into(),
-                expected_old: None,
-            },
-            LineEdit {
-                start_line: 3,
-                end_line: 4,
-                new_text: "b".into(),
-                expected_old: None,
-            },
-        ];
-        let err = apply_line_edits(original, &overlap)
-            .unwrap_err()
-            .to_string();
+        let overlap = vec![FileEdit::lines(1, 3, "a"), FileEdit::lines(3, 4, "b")];
+        let err = apply_edits(original, &overlap).unwrap_err().to_string();
         assert!(err.contains("Overlapping line edits"), "{err}");
     }
 
@@ -617,13 +783,8 @@ mod tests {
 
     #[test]
     fn line_edits_keep_missing_final_newline() {
-        let edits = vec![LineEdit {
-            start_line: 2,
-            end_line: 2,
-            new_text: "c".into(),
-            expected_old: None,
-        }];
-        assert_eq!(apply_line_edits("a\nb", &edits).unwrap().content, "a\nc");
+        let edits = vec![FileEdit::lines(2, 2, "c")];
+        assert_eq!(apply_edits("a\nb", &edits).unwrap().content, "a\nc");
     }
 
     #[test]
@@ -636,15 +797,13 @@ mod tests {
 
     #[test]
     fn line_edits_preserve_crlf_endings_and_lf_files_stay_lf() {
-        let edits = vec![LineEdit {
-            start_line: 2,
-            end_line: 2,
-            new_text: "TWO\nTWO_B".into(),
-            expected_old: Some("two".into()),
+        let edits = vec![FileEdit {
+            old: Some("two".into()),
+            ..FileEdit::lines(2, 2, "TWO\nTWO_B")
         }];
-        let out = apply_line_edits("one\r\ntwo\r\nthree", &edits).unwrap();
+        let out = apply_edits("one\r\ntwo\r\nthree", &edits).unwrap();
         assert_eq!(out.content, "one\r\nTWO\r\nTWO_B\r\nthree");
-        let out = apply_line_edits("one\ntwo\nthree\n", &edits).unwrap();
+        let out = apply_edits("one\ntwo\nthree\n", &edits).unwrap();
         assert_eq!(out.content, "one\nTWO\nTWO_B\nthree\n");
     }
 
@@ -666,17 +825,12 @@ mod tests {
 
     #[test]
     fn line_edits_keep_each_untouched_lines_own_ending() {
-        let edits = vec![LineEdit {
-            start_line: 1,
-            end_line: 1,
-            new_text: "A".into(),
-            expected_old: None,
-        }];
-        let out = apply_line_edits("a\nb\r\nc\r\nd\r\n", &edits).unwrap();
+        let edits = vec![FileEdit::lines(1, 1, "A")];
+        let out = apply_edits("a\nb\r\nc\r\nd\r\n", &edits).unwrap();
         assert_eq!(out.content, "A\r\nb\r\nc\r\nd\r\n");
-        let out = apply_line_edits("a\r\nb\nc\nd\n", &edits).unwrap();
+        let out = apply_edits("a\r\nb\nc\nd\n", &edits).unwrap();
         assert_eq!(out.content, "A\nb\nc\nd\n");
-        let out = apply_line_edits("a\r\nb\nc\nd\r", &edits).unwrap();
+        let out = apply_edits("a\r\nb\nc\nd\r", &edits).unwrap();
         assert_eq!(out.content, "A\nb\nc\nd\r");
     }
 
@@ -690,6 +844,64 @@ mod tests {
             apply_unified_diff("\r\n", diff).unwrap().content,
             "\r\nx\r\n"
         );
+    }
+
+    #[test]
+    fn line_substring_edits_preserve_blank_lines_and_safe_bounds() {
+        // Substring edit inside a span ending with a blank line must keep that blank line.
+        let edit = FileEdit {
+            old: Some("a".into()),
+            ..FileEdit::lines(1, 2, "A")
+        };
+        let out = apply_edits("a\n\nc\n", &[edit]).unwrap();
+        assert_eq!(out.content, "A\n\nc\n");
+
+        // Clearing a substring on the last line of a multi-line span empties that line
+        // rather than deleting it.
+        let edit = FileEdit {
+            old: Some("b".into()),
+            ..FileEdit::lines(1, 2, "")
+        };
+        let out = apply_edits("a\nb\nc\n", &[edit]).unwrap();
+        assert_eq!(out.content, "a\n\nc\n");
+
+        // `old: "\n"` checks a blank line instead of silently disabling verification.
+        let check_blank = FileEdit {
+            start_line: Some(1),
+            end_line: Some(1),
+            old: Some("\n".into()),
+            new: "filled".into(),
+            replace_all: false,
+        };
+        assert!(apply_edits("not blank\n", std::slice::from_ref(&check_blank)).is_err());
+        assert_eq!(
+            apply_edits("\n", &[check_blank]).unwrap().content,
+            "filled\n"
+        );
+
+        // `old: "a\n\n"` spans two lines (line "a" plus a blank line), not one.
+        let two_lines = FileEdit {
+            start_line: Some(1),
+            end_line: None,
+            old: Some("a\n\n".into()),
+            new: "A\nB".into(),
+            replace_all: false,
+        };
+        assert_eq!(two_lines.line_range(), Some((1, 2)));
+        assert_eq!(
+            apply_edits("a\n\nc\n", &[two_lines]).unwrap().content,
+            "A\nB\nc\n"
+        );
+
+        // Huge start_line must return a clean range error rather than overflowing.
+        let huge = FileEdit {
+            start_line: Some(usize::MAX),
+            end_line: None,
+            old: Some("a\nb".into()),
+            new: "x".into(),
+            replace_all: false,
+        };
+        assert!(apply_edits("a\nb\n", &[huge]).is_err());
     }
 
     #[test]

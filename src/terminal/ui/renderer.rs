@@ -1,8 +1,6 @@
 //! Streaming model/tool rendering and RAII progress indicators.
-use super::{nudge_line, print_todo_changes, safe, stream, theme};
-use crate::presentation::{
-    context_trimmed_line, edit_focus_line, subagent_activity, subagent_round,
-};
+use super::{print_todo_changes, safe, stream, theme};
+use crate::presentation::{context_trimmed_line, subagent_activity, subagent_round};
 use builder_app::agent::{AgentEvent, SubagentActivity, SummaryStage, switch_kind};
 use builder_provider::{Activity, Event};
 use console::style;
@@ -277,27 +275,6 @@ impl Renderer {
                     theme::muted(&format!(
                         "Recovering after {calls} failed actions · context preserved"
                     ))
-                );
-            }
-            AgentEvent::ProgressNudge {
-                calls,
-                step,
-                repeated_reads,
-                planning,
-            } => {
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!(
-                    "\n  {}",
-                    theme::warning(&nudge_line(calls, step, repeated_reads, planning))
-                );
-            }
-            AgentEvent::EditFocus { calls, step, reads } => {
-                self.finish_stream();
-                self.clear_spinner();
-                eprintln!(
-                    "\n  {}",
-                    theme::warning(&edit_focus_line(calls, step, reads))
                 );
             }
             AgentEvent::OutputRecovery { budget } => {
@@ -1300,17 +1277,6 @@ mod event_tests {
         assert!(renderer.spinner.is_none());
 
         renderer.event(AgentEvent::ExplorationRecovery { calls: 3 });
-        renderer.event(AgentEvent::ProgressNudge {
-            calls: 12,
-            step: Some((2, 5)),
-            repeated_reads: 1,
-            planning: false,
-        });
-        renderer.event(AgentEvent::EditFocus {
-            calls: 16,
-            step: (2, 5),
-            reads: true,
-        });
         renderer.event(AgentEvent::RepetitionNotice {
             name: "shell".into(),
             count: 3,

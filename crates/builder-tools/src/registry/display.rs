@@ -34,14 +34,36 @@ pub fn call_summary(name: &str, arguments: &str) -> String {
             }
         }
         "write_file" | "edit_file" => field("path").to_owned(),
-        "apply_patch" => match args["edits"].as_array().map(Vec::len) {
-            Some(count) => format!("{} · {count} edits", field("path")),
-            None => field("path").to_owned(),
-        },
-        "multi_edit" => match args["edits"].as_array().map(Vec::len) {
-            Some(count) => format!("{} · {count} edits", field("path")),
-            None => field("path").to_owned(),
-        },
+        "apply_patch" | "multi_edit" => {
+            let path = match field("path") {
+                "" => args["edits"]
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .or_else(|| args["edits"].as_object().map(|_| &args["edits"]))
+                    .and_then(|edit| edit.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim(),
+                path => path,
+            };
+            let count = if let Some(items) = args["edits"].as_array() {
+                Some(items.len())
+            } else if args["edits"].is_object()
+                || (args["patch"].as_str().is_none_or(|p| p.trim().is_empty())
+                    && (args.get("new").is_some()
+                        || args.get("new_text").is_some()
+                        || args.get("new_string").is_some()))
+            {
+                Some(1)
+            } else {
+                None
+            };
+            match count {
+                Some(count) if !path.is_empty() => format!("{path} · {count} edits"),
+                Some(count) => format!("{count} edits"),
+                None => path.to_owned(),
+            }
+        }
         "shell" | "shell_bg" => field("command").to_owned(),
         "shell_logs" | "shell_stop" => field("id").to_owned(),
         "read_skill" => match field("file") {
