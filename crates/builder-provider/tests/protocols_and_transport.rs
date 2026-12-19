@@ -627,7 +627,7 @@ async fn discovery_lists_what_each_chosen_profile_serves_and_falls_back_to_its_c
     let local = Profile {
         base_url: live.url("/v1"),
         model: "qwen-cold".into(),
-        context_tokens: 32_768,
+        context_tokens: Some(32_768),
         max_output_tokens: 8_192,
         ..Profile::default()
     };
@@ -640,7 +640,7 @@ async fn discovery_lists_what_each_chosen_profile_serves_and_falls_back_to_its_c
             api: Api::OpenAiResponses,
             base_url: format!("http://127.0.0.1:{port}/v1"),
             model: "o3".into(),
-            context_tokens: 200_000,
+            context_tokens: Some(200_000),
             max_output_tokens: 32_768,
             ..Profile::default()
         }
@@ -655,7 +655,8 @@ async fn discovery_lists_what_each_chosen_profile_serves_and_falls_back_to_its_c
             .find(|m| m.profile == profile && m.model == model)
             .unwrap_or_else(|| panic!("{profile}/{model} listed: {:?}", catalog.models))
     };
-    assert_eq!(entry("local", "qwen-live").context_tokens, Some(65_536));
+    // The profile's window is a ceiling on what the server lists.
+    assert_eq!(entry("local", "qwen-live").context_tokens, Some(32_768));
     // The profile's own model is always offered, listed or not.
     assert_eq!(entry("local", "qwen-cold").context_tokens, Some(32_768));
     assert_eq!(

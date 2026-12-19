@@ -193,7 +193,7 @@ async fn prompt_limit_is_in_utf8_bytes_and_accepts_the_exact_boundary() {
         .profiles
         .get_mut(&config.default_profile.clone())
         .unwrap()
-        .context_tokens = 131_072;
+        .context_tokens = Some(131_072);
     config.save(host.home.path()).unwrap();
     let prompt = "🦀".repeat(16384);
     assert_eq!(prompt.len(), 65536);
@@ -2717,7 +2717,7 @@ async fn attachments_over_256_kib_in_total_are_413_and_nothing_is_created() {
         .profiles
         .get_mut(&config.default_profile.clone())
         .unwrap()
-        .context_tokens = 131_072;
+        .context_tokens = Some(131_072);
     config.save(host.home.path()).unwrap();
     let root = host.workspace.path();
     std::fs::write(root.join("a.txt"), "a".repeat(150 * 1024)).unwrap();

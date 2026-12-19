@@ -233,7 +233,7 @@ async fn every_current_read_survives_when_the_window_has_room_for_it() {
     // of hash-current reads, and the agent immediately read every dropped file
     // again.
     let mut f = Fixture::new();
-    f.agent.profile.context_tokens = 163_840;
+    f.agent.profile.context_tokens = Some(163_840);
     let line = "    program_id TEXT NOT NULL REFERENCES learning_programs(id),\n";
     for n in 0..4 {
         let path = format!("migration{n}.sql");
@@ -250,7 +250,7 @@ async fn every_current_read_survives_when_the_window_has_room_for_it() {
 #[tokio::test]
 async fn repeated_reads_are_deduplicated_and_working_set_is_bounded() {
     let mut f = Fixture::new();
-    f.agent.profile.context_tokens = 131_072;
+    f.agent.profile.context_tokens = Some(131_072);
     for n in 0..40 {
         let path = format!("file{n}.txt");
         std::fs::write(f.home.path().join(&path), format!("file {n}\n")).unwrap();
@@ -309,7 +309,7 @@ async fn source_is_checked_after_the_summarizer_finishes() {
 #[tokio::test]
 async fn oversized_read_is_omitted_without_truncating_exact_source() {
     let mut f = Fixture::new();
-    f.agent.profile.context_tokens = 32_768;
+    f.agent.profile.context_tokens = Some(32_768);
     f.agent.profile.compact_at_percent = 50;
     std::fs::write(
         f.home.path().join("large.txt"),

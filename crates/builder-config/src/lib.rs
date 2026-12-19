@@ -36,7 +36,10 @@ pub use persistence::ensure_home;
 pub use pipeline::PipelineSettings;
 pub use presets::{ProviderPreset, all_presets, default_api_key_envs_for_profile, find_preset};
 pub(crate) use profile::validate_header_name;
-pub use profile::{MAX_ALIAS_DEPTH, ModelChoice, ModelResolution, Profile, RESERVED_MODEL_WORDS};
+pub use profile::{
+    DEFAULT_CONTEXT_TOKENS, MAX_ALIAS_DEPTH, ModelChoice, ModelResolution, Profile,
+    RESERVED_MODEL_WORDS,
+};
 pub use routing::{
     DEFAULT_MAX_REVIEW_CYCLES, MAX_REVIEW_CYCLES_LIMIT, ModelRole, RoleRouting, RoleTarget,
 };

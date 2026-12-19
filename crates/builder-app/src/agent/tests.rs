@@ -849,7 +849,7 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
 
     let mut next = initial;
     next.model = "qwen4-35b-a3b-ud-q6_k_xl".into();
-    next.context_tokens = 262_144;
+    next.context_tokens = Some(262_144);
     agent
         .reconfigure(next, MockCapProvider(Some(131_072)))
         .await
@@ -858,10 +858,11 @@ async fn reconfigure_swaps_profile_and_provider_and_refits_context() {
         .context_fit()
         .await
         .expect("smaller server window should lower the window");
-    assert_eq!(fit.server, 131_072);
+    assert_eq!(fit.window, 131_072);
+    assert_eq!(fit.lowered_from, Some(262_144));
     assert_eq!(agent.profile.model, "qwen4-35b-a3b-ud-q6_k_xl");
     // The profile keeps what was configured; the window is derived from it.
-    assert_eq!(agent.profile.context_tokens, 262_144);
+    assert_eq!(agent.profile.context_tokens, Some(262_144));
     assert_eq!(agent.effective_context().await, 131_072);
 }
 

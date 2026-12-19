@@ -814,7 +814,7 @@ fn a_preset_is_chosen_by_the_model_the_top_layer_selects() {
     let resolved = stack
         .resolve(session, &ProfileOverrides::default())
         .unwrap();
-    assert_eq!(resolved.profile.context_tokens, 200_000);
+    assert_eq!(resolved.profile.context_tokens, Some(200_000));
     assert_eq!(
         resolved.provenance.get("context_tokens"),
         Some(&Source::Preset("other".into()))

@@ -102,7 +102,7 @@ async fn repeated_updates_restart_retrieval_and_rewind_keep_sources_and_bound_co
             requests: Mutex::new(Vec::new()),
         },
         Profile {
-            context_tokens: 65536,
+            context_tokens: Some(65536),
             max_output_tokens: 4096,
             ..Profile::default()
         },

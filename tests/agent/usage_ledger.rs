@@ -134,7 +134,7 @@ async fn a_round_is_recorded_under_the_model_that_answered() {
 #[tokio::test]
 async fn compaction_records_its_memory_handoff_and_its_summary() {
     let profile = Profile {
-        context_tokens: 16384,
+        context_tokens: Some(16384),
         max_output_tokens: 2048,
         ..Profile::default()
     };
@@ -175,11 +175,11 @@ async fn compaction_runs_on_the_utility_target_and_is_recorded_under_its_model()
     let mut f = fixture(Profile::default(), Scripted::new(&[], a_million_each_way()));
     let small = Profile {
         model: "small-model".into(),
-        context_tokens: 16384,
+        context_tokens: Some(16384),
         max_output_tokens: 2048,
         ..Profile::default()
     };
-    f.agent.profile.context_tokens = 16384;
+    f.agent.profile.context_tokens = Some(16384);
     f.agent.profile.max_output_tokens = 2048;
     f.agent.utility = Some(Box::new(Agent::new(
         Scripted::new(
