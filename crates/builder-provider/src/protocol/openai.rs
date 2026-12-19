@@ -9,7 +9,7 @@ use crate::{
     protocol::effort,
     protocol::reply::{Reply, validate},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use builder_config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
 use builder_core::domain::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
@@ -424,7 +424,7 @@ pub(super) fn parse(
         emit(Event::Usage(u.clone()));
     }
     let choice = &value["choices"][0];
-    check_finish(choice["finish_reason"].as_str()).map_err(Failure::finish)?;
+    check_finish(choice["finish_reason"].as_str())?;
     let mut message: Message = serde_json::from_value(choice["message"].clone())
         .map_err(|e| Failure::permanent(e.to_string()))?;
     normalize_tool_calls(&mut message.tool_calls);
@@ -643,12 +643,16 @@ pub(super) async fn stream(
     }
 }
 
-fn check_finish(reason: Option<&str>) -> Result<()> {
+/// A reply ended for a reason that rules out using it. A missing reason is a
+/// cut-off response, retried as every protocol retries one.
+fn check_finish(reason: Option<&str>) -> std::result::Result<(), Failure> {
     match reason {
         Some("stop" | "tool_calls") => Ok(()),
-        Some("length") => Err(OutputLimit.into()),
-        Some(other) => bail!("Unsupported finish reason: {other}"),
-        None => bail!("Missing finish reason"),
+        Some("length") => Err(Failure::finish(OutputLimit.into())),
+        Some(other) => Err(Failure::permanent(format!(
+            "Unsupported finish reason: {other}"
+        ))),
+        None => Err(Failure::transient("Response ended without a finish reason")),
     }
 }
 
@@ -659,7 +663,7 @@ fn assemble(
     thinking: bool,
     usage: Option<Usage>,
 ) -> std::result::Result<Reply, Failure> {
-    check_finish(reason).map_err(Failure::finish)?;
+    check_finish(reason)?;
     let mut tool_calls: Vec<ToolCall> = calls.into_values().collect();
     normalize_tool_calls(&mut tool_calls);
     message.tool_calls = tool_calls;
@@ -1106,6 +1110,17 @@ mod tests {
             buffered("plan</think>answer", None),
             ("answer".into(), "plan".into())
         );
+    }
+
+    #[test]
+    fn a_reply_without_a_finish_reason_is_retried_and_an_unknown_one_is_not() {
+        let reply = |finish: Value| json!({"choices":[{"message":{"role":"assistant","content":"x"},"finish_reason":finish}]});
+        let missing = parse(&reply(Value::Null), &mut |_| {}).unwrap_err();
+        assert!(missing.retry, "{}", missing.reason);
+        assert!(!missing.output_limit);
+        let unknown = parse(&reply(json!("content_filter")), &mut |_| {}).unwrap_err();
+        assert!(!unknown.retry, "{}", unknown.reason);
+        assert!(unknown.reason.contains("content_filter"));
     }
 
     #[test]

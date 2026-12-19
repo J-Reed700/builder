@@ -72,6 +72,24 @@ impl From<Approval> for ApprovalMode {
         }
     }
 }
+
+#[cfg(test)]
+mod approval_tests {
+    use super::{Approval, ApprovalMode};
+    use clap::ValueEnum;
+
+    /// `--approval` takes the names every other frontend reads.
+    #[test]
+    fn each_approval_flag_value_is_the_mode_of_that_name() {
+        for flag in Approval::value_variants() {
+            let name = flag.to_possible_value().unwrap();
+            let mode = ApprovalMode::from(*flag);
+            assert_eq!(name.get_name(), mode.name());
+            assert_eq!(name.get_name().parse::<ApprovalMode>(), Ok(mode));
+        }
+        assert_eq!(Approval::value_variants().len(), ApprovalMode::ALL.len());
+    }
+}
 #[derive(Subcommand)]
 pub enum Command {
     /// Create and manage persistent local automations.

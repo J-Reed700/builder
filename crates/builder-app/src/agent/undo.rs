@@ -329,9 +329,7 @@ impl<'a> UndoManager<'a> {
                 "Files were restored but the conversation could not be rewound; run the undo again",
             )?;
 
-        if let Ok(mut protected) =
-            store.referenced_backup_paths_for_workspace(self.workspace.root())
-        {
+        if let Ok(mut protected) = store.backups_to_keep(session_id) {
             // Saved copies of external edits have no checkpoint, so protect them
             // explicitly; afterwards they age out under the normal retention caps.
             protected.extend(files.external_backups.iter().map(|(_, b)| b.clone()));
