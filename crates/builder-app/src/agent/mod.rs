@@ -292,45 +292,55 @@ impl<P> Agent<P> {
     }
 }
 
-/// The server reports a smaller context window than the profile configures,
-/// so requests are sized to the server's. The profile itself is never
-/// rewritten: the configured window stays the ceiling, and the fit is derived
-/// from what the server reports each time it is needed.
+/// How the window requests use departs from what the profile sets: the
+/// server reports less than the profile's `context_tokens`, or the window
+/// leaves the profile's output budget too little prompt room. The profile is
+/// never rewritten; the fit is derived from the server's report each time it
+/// is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextFit {
-    pub configured: usize,
-    pub server: usize,
-    /// The output budget, when it also had to shrink to keep the invariant
-    /// that the context exceeds it by more than 1024 tokens.
+    /// The window requests use.
+    pub window: usize,
+    /// The profile's `context_tokens`, when the server's smaller report
+    /// replaced it.
+    pub lowered_from: Option<usize>,
+    /// The output budget, when it had to shrink to keep the window more than
+    /// 1024 tokens larger.
     pub max_output_tokens: Option<usize>,
 }
 
 impl ContextFit {
-    /// What to tell the user when the window was lowered.
+    /// What to tell the user.
     pub fn notice(&self) -> String {
-        format!(
-            "Context window: the server reports {} tokens per request; using that instead of the profile's {}.{}",
-            self.server,
-            self.configured,
-            self.max_output_tokens
-                .map(|n| format!(" Output budget lowered to {n}."))
-                .unwrap_or_default()
-        )
+        let window = self.window;
+        match (self.lowered_from, self.max_output_tokens) {
+            (Some(configured), output) => format!(
+                "Context window: the server reports {window} tokens per request; using that instead of the profile's {configured}.{}",
+                output
+                    .map(|n| format!(" Output budget lowered to {n}."))
+                    .unwrap_or_default()
+            ),
+            (None, Some(output)) => format!(
+                "Output budget lowered to {output} to leave the prompt room in the {window}-token context window."
+            ),
+            (None, None) => format!("Context window: {window} tokens per request."),
+        }
+    }
+
+    /// Whether the server's report replaced the profile's window.
+    pub fn lowered(&self) -> bool {
+        self.lowered_from.is_some()
     }
 }
 
-/// The smallest window a probe may impose. Anything below this is a
-/// misreport, not a usable context.
-const MIN_PROBED_CONTEXT: usize = 4096;
-
 impl<P: Provider> Agent<P> {
-    /// The context window a request may use now: the profile's configured
-    /// `context_tokens`, lowered to what the server reports when that is
-    /// smaller and plausible. The configured value is only a ceiling, so a
-    /// probe never raises it, a deliberately short window is respected, and an
-    /// unreachable or silent server changes nothing. Nothing is written back:
-    /// a model the agent later switches to is measured afresh against the
-    /// configured window.
+    /// The context window a request may use now: what the server reports
+    /// for the model it has loaded, within the profile's `context_tokens`
+    /// when that is set (see [`Profile::context_window`]). A set value is a
+    /// ceiling, so a report never raises it and a deliberately short window
+    /// is respected. Without a report the window is the set value, or the
+    /// default. Nothing is written back: a model the agent later switches to
+    /// is measured afresh.
     ///
     /// This is the only source of the window. The provider caches its probe
     /// per model, so asking is cheap. A run resolves it every round and hands
@@ -338,11 +348,8 @@ impl<P: Provider> Agent<P> {
     /// memory extraction, research and a subagent's report resolve it on
     /// entry.
     pub async fn effective_context(&self) -> usize {
-        let configured = self.profile.context_tokens;
-        match self.provider.context_capacity().await {
-            Some(server) if (MIN_PROBED_CONTEXT..configured).contains(&server) => server,
-            _ => configured,
-        }
+        self.profile
+            .context_window(self.provider.context_capacity().await)
     }
 
     /// The output budget a request of this profile may reserve in a window of
@@ -353,19 +360,17 @@ impl<P: Provider> Agent<P> {
         fit_output(context, self.profile.max_output_tokens)
     }
 
-    /// How the server's window lowers the configured one, if it does, for
+    /// How the window departs from the profile's settings, if it does, for
     /// reporting. See [`Self::effective_context`].
     pub async fn context_fit(&self) -> Option<ContextFit> {
-        let configured = self.profile.context_tokens;
-        let server = self.effective_context().await;
-        if server >= configured {
-            return None;
-        }
-        let fitted = self.fitted_output(server);
-        Some(ContextFit {
-            configured,
-            server,
-            max_output_tokens: (fitted != self.profile.max_output_tokens).then_some(fitted),
+        let window = self.effective_context().await;
+        let lowered_from = self.profile.context_tokens.filter(|set| window < *set);
+        let fitted = self.fitted_output(window);
+        let max_output_tokens = (fitted != self.profile.max_output_tokens).then_some(fitted);
+        (lowered_from.is_some() || max_output_tokens.is_some()).then_some(ContextFit {
+            window,
+            lowered_from,
+            max_output_tokens,
         })
     }
 

@@ -100,7 +100,7 @@ fn test_profile(url: &str, context_tokens: usize) -> Profile {
         base_url: url.into(),
         model: "test-model".into(),
         stream: false,
-        context_tokens,
+        context_tokens: Some(context_tokens),
         max_output_tokens: 1024,
         auto_compact: true,
         compact_at_percent: 75,

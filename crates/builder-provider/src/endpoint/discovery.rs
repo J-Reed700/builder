@@ -64,7 +64,7 @@ async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Opti
         model: profile.model.clone(),
         active: false,
         switching: false,
-        context_tokens: Some(profile.context_tokens),
+        context_tokens: profile.context_tokens,
         max_output_tokens: Some(profile.max_output_tokens),
     };
     let listed = async {
@@ -78,10 +78,12 @@ async fn discover_one(name: &str, profile: &Profile) -> (Vec<ProfileModel>, Opti
                 .into_iter()
                 .map(|entry| ProfileModel {
                     profile: name.to_owned(),
+                    context_tokens: profile
+                        .effective_for_model(&entry.id)
+                        .known_window(entry.context_tokens),
                     model: entry.id,
                     active: entry.active,
                     switching: entry.switching,
-                    context_tokens: entry.context_tokens.or(Some(profile.context_tokens)),
                     max_output_tokens: entry.max_output_tokens.or(Some(profile.max_output_tokens)),
                 })
                 .collect();

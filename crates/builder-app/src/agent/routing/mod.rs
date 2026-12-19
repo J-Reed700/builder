@@ -152,17 +152,17 @@ pub struct RouteTransition {
 
 impl RouteTransition {
     /// The profile a session standing on `current` runs after this transition:
-    /// the same endpoint keeps `current` and swaps its model, another endpoint
-    /// takes the target profile whole. The terminal's [`Agent::apply_transition`]
-    /// and the remote `escalate` both read the rule here.
+    /// the same endpoint keeps `current` and swaps its model, with that
+    /// model's own entry in `models` laid over it (its window, output budget
+    /// and sampling win over what the session carried from the model before);
+    /// another endpoint takes the target profile whole. The terminal's
+    /// [`Agent::apply_transition`] and the remote `escalate` both read the
+    /// rule here.
     ///
     /// [`Agent::apply_transition`]: crate::agent::Agent::apply_transition
     pub fn resulting_profile(&self, current: &Profile) -> Profile {
         if self.same_endpoint {
-            Profile {
-                model: self.to_model.clone(),
-                ..current.clone()
-            }
+            current.effective_for_model(&self.to_model)
         } else {
             self.target_profile.clone()
         }

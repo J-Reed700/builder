@@ -172,7 +172,7 @@ pub(crate) fn print_effective(stack: &Stack, resolved: &Resolved) -> Result<()> 
 /// The settings of `profile` that will not reach the model, as warnings: the
 /// sampling fields its API rejects and a reasoning effort its model ignores.
 fn sampling_issues(scope: &str, profile: &Profile) -> Vec<ConfigIssue> {
-    builder_app::agent::request_notes::notes_for(profile, profile.context_tokens)
+    builder_app::agent::request_notes::notes_for(profile, profile.context_window(None))
         .into_iter()
         .map(|message| ConfigIssue {
             severity: ConfigIssueSeverity::Warning,

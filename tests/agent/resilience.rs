@@ -177,7 +177,7 @@ async fn progress_check_preserves_large_context_and_clears_after_edit() {
     drop(store);
     let mut store = Store::open(home.path()).unwrap();
     let mut profile = server.profile.clone();
-    profile.context_tokens = 163_840;
+    profile.context_tokens = Some(163_840);
     let agent = Agent::new(
         Endpoint::new(server.profile.clone()).unwrap(),
         profile,
@@ -2108,7 +2108,7 @@ async fn context_overflow_preserves_every_message_without_contacting_endpoint() 
         .create("budget", "local", home.path(), "system")
         .unwrap();
     let profile = Profile {
-        context_tokens: 2048,
+        context_tokens: Some(2048),
         max_output_tokens: 512,
         ..server.profile.clone()
     };
@@ -2615,7 +2615,7 @@ async fn auto_compaction_preserves_tool_evidence_originals_and_latest_instructio
         .create("compact", "local", home.path(), "instructions stay exact")
         .unwrap();
     let mut profile = server.profile.clone();
-    profile.context_tokens = 20000;
+    profile.context_tokens = Some(20000);
     profile.max_output_tokens = 1024;
     let agent = Agent::new(
         Endpoint::new(profile.clone()).unwrap(),
@@ -2852,7 +2852,7 @@ async fn oversized_history_is_summarized_in_bounded_fragments_without_losing_byt
             requests: Default::default(),
         },
         Profile {
-            context_tokens: 10000,
+            context_tokens: Some(10000),
             max_output_tokens: 1024,
             ..Profile::default()
         },
@@ -3077,7 +3077,7 @@ async fn compaction_output_limit_retries_once_then_checkpoints_or_continues_unco
             .create("summary retry", "local", home.path(), "system")
             .unwrap();
         let profile = Profile {
-            context_tokens: 81920,
+            context_tokens: Some(81920),
             max_output_tokens: 8192,
             ..server.profile.clone()
         };
@@ -3179,7 +3179,7 @@ async fn compaction_sizes_only_the_handoff_that_will_be_kept() {
         .create("reasoning-safe summary", "local", home.path(), "system")
         .unwrap();
     let profile = Profile {
-        context_tokens: 81920,
+        context_tokens: Some(81920),
         max_output_tokens: 8192,
         ..server.profile.clone()
     };
@@ -3236,7 +3236,7 @@ async fn larger_compaction_generation_budget_does_not_allow_an_oversized_handoff
         .create("summary bound", "local", home.path(), "system")
         .unwrap();
     let profile = Profile {
-        context_tokens: 81920,
+        context_tokens: Some(81920),
         max_output_tokens: 8192,
         ..server.profile.clone()
     };
@@ -3284,7 +3284,7 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
         .create("shorten", "local", home.path(), "exact system")
         .unwrap();
     let profile = Profile {
-        context_tokens: 81920,
+        context_tokens: Some(81920),
         max_output_tokens: 8192,
         ..server.profile.clone()
     };
@@ -3824,7 +3824,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
             &session,
             &agent.workspace,
             &hypothesis,
-            agent.profile.context_tokens
+            agent.effective_context().await
         )
         .await
         .is_ok()
@@ -3837,7 +3837,7 @@ async fn research_results_expose_the_durable_id_for_followup_evidence() {
             &session,
             &agent.workspace,
             &hypothesis,
-            agent.profile.context_tokens
+            agent.effective_context().await
         )
         .await
         .is_err()
@@ -4338,7 +4338,7 @@ async fn a_larger_output_allowance_sticks_and_doubles_once_per_response_up_to_th
         .create("sticky output recovery", "local", home.path(), "system")
         .unwrap();
     let mut profile = server.profile.clone();
-    profile.context_tokens = 131_072;
+    profile.context_tokens = Some(131_072);
     profile.max_output_tokens = 16_384;
     let agent = Agent::new(
         Endpoint::new(profile.clone()).unwrap(),
@@ -4406,7 +4406,7 @@ async fn a_rejected_response_still_ends_the_response_so_the_next_one_may_grow() 
         .create("rejected response", "local", home.path(), "system")
         .unwrap();
     let mut profile = server.profile.clone();
-    profile.context_tokens = 131_072;
+    profile.context_tokens = Some(131_072);
     profile.max_output_tokens = 4_096;
     profile.pipeline.completion_retries = 1;
     let agent = Agent::new(
@@ -4458,7 +4458,7 @@ async fn reported_prompt_usage_keeps_a_half_full_window_from_compacting() {
     let mut profile = server.profile.clone();
     profile.tools = false;
     profile.pipeline.code_index = false;
-    profile.context_tokens = 20_000;
+    profile.context_tokens = Some(20_000);
     profile.max_output_tokens = 1_000;
     profile.compact_at_percent = 75;
     let threshold = 15_000;
@@ -4529,7 +4529,7 @@ fn calibration_profile(server: &Server) -> Profile {
     let mut profile = server.profile.clone();
     profile.tools = false;
     profile.pipeline.code_index = false;
-    profile.context_tokens = 20_000;
+    profile.context_tokens = Some(20_000);
     profile.max_output_tokens = 1_000;
     profile.compact_at_percent = 75;
     profile
@@ -4581,7 +4581,7 @@ async fn calibrated_session_with(
     agent.run(store, &mut |_| {}, &mut |_| true).await.unwrap();
     agent.submit(store, follow_up).unwrap();
     let raw = raw_tokens(store, &session);
-    let threshold = profile.context_tokens * usize::from(profile.compact_at_percent) / 100;
+    let threshold = profile.context_window(None) * usize::from(profile.compact_at_percent) / 100;
     let reserved = profile.max_output_tokens;
     assert!(
         raw + reserved >= threshold,
@@ -4940,7 +4940,7 @@ async fn a_request_that_fits_when_calibrated_is_not_refused_for_its_raw_size() {
     // One token short of the raw estimate: only the server's count fits it.
     let mut tight = profile.clone();
     tight.auto_compact = false;
-    tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens - 1;
+    tight.context_tokens = Some(raw_tokens(&store, &session) + tight.max_output_tokens - 1);
     let fresh = session_agent(&tight, home.path(), &session, 2);
     fresh
         .run(&mut store, &mut |_| {}, &mut |_| true)
@@ -5207,7 +5207,7 @@ async fn a_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_size() {
     // packet (hundreds of tokens) on top; the server's count leaves plenty.
     let mut tight = profile.clone();
     tight.auto_compact = false;
-    tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens + 20;
+    tight.context_tokens = Some(raw_tokens(&store, &session) + tight.max_output_tokens + 20);
     let fresh = session_agent(&tight, home.path(), &session, 2);
     let mut notices = Vec::new();
     fresh
@@ -5243,7 +5243,7 @@ async fn a_memory_packet_that_fits_when_calibrated_is_not_omitted_for_its_raw_si
     let (session, _) = calibrated_session(&profile, &mut store, home.path()).await;
     let mut tight = profile.clone();
     tight.auto_compact = false;
-    tight.context_tokens = raw_tokens(&store, &session) + tight.max_output_tokens + 20;
+    tight.context_tokens = Some(raw_tokens(&store, &session) + tight.max_output_tokens + 20);
     let mut fresh = session_agent(&tight, home.path(), &session, 2);
     fresh.memory = Some(builder_app::memory::MemoryRuntime::lexical());
     let mut notices = Vec::new();
@@ -5309,7 +5309,7 @@ async fn the_stored_count_covers_tool_definitions_as_well_as_the_conversation() 
     profile.pipeline.enabled = false;
     profile.pipeline.todos = false;
     profile.auto_compact = false;
-    profile.context_tokens = 40_000;
+    profile.context_tokens = Some(40_000);
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
@@ -5353,7 +5353,7 @@ async fn the_retry_is_sized_by_the_calibrated_prompt() {
     // estimate the doubled allowance (and the headroom) does not fit, by the
     // server's count (about 7,000 tokens lighter) it does.
     let mut tight = profile.clone();
-    tight.context_tokens = raw_tokens(&store, &session) + budget + budget / 2 + 1_024;
+    tight.context_tokens = Some(raw_tokens(&store, &session) + budget + budget / 2 + 1_024);
     let agent = session_agent(&tight, home.path(), &session, 2);
     let mut recoveries = Vec::new();
     agent

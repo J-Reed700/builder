@@ -535,7 +535,7 @@ impl SubagentManager {
             model: &profile.model,
             isolation: req.isolation,
             mode: req.mode,
-            context_window: Some(profile.context_tokens),
+            context_window: profile.context_tokens,
         };
         let _ = child_store.record_subagent_start(&session_id, &start_meta);
         child_store.append(&session_id, &Message::text(Role::User, &req.prompt))?;
@@ -559,7 +559,7 @@ impl SubagentManager {
             round: 0,
             reporting: false,
             context_used: 0,
-            context_window: Some(profile.context_tokens),
+            context_window: profile.context_tokens,
             total_tokens: 0,
             elapsed_ms: 0,
             finished_at_epoch_ms: None,
@@ -599,7 +599,7 @@ impl SubagentManager {
             description: req.description.trim().to_owned(),
             model: profile.model.clone(),
             isolation: req.isolation,
-            context_window: Some(profile.context_tokens),
+            context_window: profile.context_tokens,
             started_at,
             fg_tx,
             detach_rx: detach_for_thread.clone(),
@@ -726,7 +726,7 @@ impl SubagentManager {
                         round: 0,
                         reporting: false,
                         context_used: 0,
-                        context_window: Some(child_profile.context_tokens),
+                        context_window: child_profile.context_tokens,
                         total_tokens: 0,
                         elapsed_ms: 0,
                         finished_at_epoch_ms: None,
@@ -748,7 +748,6 @@ impl SubagentManager {
         let parent_session = req.parent_session.clone();
         let description = req.description.clone();
         let model_name = child_profile.model.clone();
-        let context_tokens = child_profile.context_tokens;
         let guard = ActiveWorkerGuard {
             manager: Arc::clone(self),
             session_id: child_session.clone(),
@@ -757,7 +756,8 @@ impl SubagentManager {
             description: description.clone(),
             model: model_name.clone(),
             isolation: SubagentIsolation::ReadOnly,
-            context_window: Some(context_tokens),
+            // Until the worker measures the window it is what the profile sets.
+            context_window: child_profile.context_tokens,
             started_at,
             fg_tx: None,
             detach_rx: detach_rx.clone(),
