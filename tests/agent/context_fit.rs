@@ -336,6 +336,17 @@ async fn a_same_endpoint_swap_runs_the_new_model_with_its_own_settings() {
     assert_eq!(agent.profile.max_output_tokens, 6000);
     // The entry's window is a ceiling on what the server reports.
     assert_eq!(agent.effective_context().await, 100_000);
+
+    // Swapping back to a model with no `models` entry must not inherit
+    // `reviewer`'s cap or output budget.
+    agent
+        .apply_transition(&transition(&local, "planner", true, local.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.model, "planner");
+    assert_eq!(agent.profile.context_tokens, None);
+    assert_eq!(agent.profile.max_output_tokens, local.max_output_tokens);
+    assert_eq!(agent.effective_context().await, 131_072);
 }
 
 #[tokio::test]

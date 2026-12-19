@@ -208,6 +208,12 @@ pub struct Agent<P> {
     pub memory: Option<crate::memory::MemoryRuntime>,
     pub extensions: Option<crate::agent::mcp_bridge::ExtensionRuntime>,
     pub profile: Profile,
+    /// The profile the session is running on this endpoint before any routed
+    /// model's `models.<name>` entry is laid over it. Updated on start,
+    /// `/set`, `/model`, `/profile`, and cross-endpoint switches; left intact
+    /// by same-endpoint model swaps so one routed model's per-model settings
+    /// never leak onto the next model.
+    endpoint_profile: Profile,
     pub workspace: Workspace,
     pub session: String,
     pub approval: ApprovalMode,
@@ -256,6 +262,7 @@ impl<P> Agent<P> {
             provider,
             memory: None,
             extensions: None,
+            endpoint_profile: profile.clone(),
             profile,
             workspace,
             session,
@@ -425,6 +432,7 @@ impl<P: Provider> Agent<P> {
     pub async fn reconfigure(&mut self, profile: Profile, provider: P) -> Result<()> {
         profile.validate()?;
         provider.sync_runtime(&SessionRuntimeConfig::from_profile(&profile));
+        self.endpoint_profile = profile.clone();
         self.profile = profile;
         self.provider = provider;
         Ok(())
@@ -439,6 +447,7 @@ impl<P: Provider> Agent<P> {
     pub async fn switch_profile(&mut self, profile: Profile) -> Result<()> {
         profile.validate()?;
         self.provider.switch_profile(&profile).await?;
+        self.endpoint_profile = profile.clone();
         self.profile = profile;
         Ok(())
     }
@@ -473,7 +482,7 @@ impl<P: Provider> Agent<P> {
         subagents: Option<&SubagentManager>,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool> {
-        let profile = transition.resulting_profile(&self.profile);
+        let profile = transition.resulting_profile(&self.endpoint_profile);
         profile.validate()?;
         let mut gate_active = false;
         let mut waiting = false;
@@ -527,7 +536,12 @@ impl<P: Provider> Agent<P> {
         } else {
             false
         };
-        self.switch_profile(profile).await?;
+        if transition.same_endpoint {
+            self.provider.switch_profile(&profile).await?;
+            self.profile = profile;
+        } else {
+            self.switch_profile(profile).await?;
+        }
         if let Some(permit) = switch_permit {
             permit.commit(&transition.to_model, gate_active || gate_switched);
         }
