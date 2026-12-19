@@ -462,7 +462,7 @@ async fn a_run_has_no_round_budget_unless_one_is_requested() {
             requests: Mutex::new(Vec::new()),
         },
         Profile {
-            context_tokens: 400_000,
+            context_tokens: Some(400_000),
             auto_compact: false,
             ..Profile::default()
         },

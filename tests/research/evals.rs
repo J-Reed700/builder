@@ -225,7 +225,7 @@ async fn same_model_baseline_memory_and_research_ablation() -> Result<()> {
                         &session,
                         &agent.workspace,
                         &plan,
-                        agent.profile.context_tokens,
+                        agent.effective_context().await,
                     )
                     .await?;
                     store.complete_tool(&session, "eval_plan", &result)?;

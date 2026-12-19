@@ -25,6 +25,14 @@ impl Provider for Reports {
 }
 
 fn agent(server: Option<usize>, context_tokens: usize, max_output_tokens: usize) -> Agent<Reports> {
+    agent_with(server, Some(context_tokens), max_output_tokens)
+}
+
+fn agent_with(
+    server: Option<usize>,
+    context_tokens: Option<usize>,
+    max_output_tokens: usize,
+) -> Agent<Reports> {
     let dir = tempfile::tempdir().unwrap();
     Agent::new(
         Reports(server),
@@ -46,14 +54,14 @@ async fn a_smaller_server_window_lowers_the_window_not_the_profile() {
     assert_eq!(
         agent.context_fit().await,
         Some(ContextFit {
-            configured: 163_840,
-            server: 131_072,
+            window: 131_072,
+            lowered_from: Some(163_840),
             max_output_tokens: None,
         })
     );
     assert_eq!(agent.effective_context().await, 131_072);
     // What was configured stays; the fit is derived each time it is needed.
-    assert_eq!(agent.profile.context_tokens, 163_840);
+    assert_eq!(agent.profile.context_tokens, Some(163_840));
     assert_eq!(agent.profile.max_output_tokens, 8192);
 }
 
@@ -87,6 +95,49 @@ async fn an_implausibly_small_report_is_ignored() {
     let agent = agent(Some(512), 32_768, 4096);
     assert_eq!(agent.context_fit().await, None);
     assert_eq!(agent.effective_context().await, 32_768);
+}
+
+#[tokio::test]
+async fn a_profile_that_sets_no_window_uses_the_servers_however_large() {
+    let agent = agent_with(Some(262_144), None, 32_768);
+    assert_eq!(agent.effective_context().await, 262_144);
+    assert_eq!(
+        agent.context_fit().await,
+        None,
+        "nothing departs from the profile"
+    );
+}
+
+#[tokio::test]
+async fn without_a_window_or_a_report_the_default_applies() {
+    for server in [None, Some(512)] {
+        let agent = agent_with(server, None, 16_384);
+        assert_eq!(
+            agent.effective_context().await,
+            builder_config::DEFAULT_CONTEXT_TOKENS,
+            "{server:?}"
+        );
+        assert_eq!(agent.context_fit().await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_reported_window_too_small_for_the_output_budget_lowers_the_budget() {
+    let agent = agent_with(Some(8192), None, 16_384);
+    let fit = agent.context_fit().await.unwrap();
+    assert_eq!(
+        fit,
+        ContextFit {
+            window: 8192,
+            lowered_from: None,
+            max_output_tokens: Some(2048),
+        }
+    );
+    assert!(!fit.lowered());
+    assert_eq!(
+        fit.notice(),
+        "Output budget lowered to 2048 to leave the prompt room in the 8192-token context window."
+    );
 }
 
 /// A server whose window depends on the model it has loaded.
@@ -139,7 +190,7 @@ fn transition(
 async fn a_swap_to_a_model_with_a_larger_window_gets_the_larger_window() {
     let planner = Profile {
         model: "planner".into(),
-        context_tokens: 131_072,
+        context_tokens: Some(131_072),
         max_output_tokens: 8192,
         ..Profile::default()
     };
@@ -177,6 +228,32 @@ async fn a_swap_to_a_model_with_a_larger_window_gets_the_larger_window() {
         .await
         .unwrap();
     assert_eq!(agent.effective_context().await, 131_072);
+}
+
+#[tokio::test]
+async fn a_swap_on_a_profile_that_sets_no_window_gets_each_models_full_window() {
+    let planner = Profile {
+        model: "planner".into(),
+        max_output_tokens: 8192,
+        ..Profile::default()
+    };
+    let mut agent = Agent::new(
+        Gate {
+            loaded: "planner".to_owned().into(),
+            windows: [("planner", 196_608), ("reviewer", 262_144)].into(),
+        },
+        planner.clone(),
+        Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
+        "test".into(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+    assert_eq!(agent.effective_context().await, 196_608);
+    agent
+        .apply_transition(&transition(&planner, "reviewer", true, planner.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.effective_context().await, 262_144);
 }
 
 #[tokio::test]
@@ -225,6 +302,40 @@ async fn a_same_endpoint_swap_keeps_the_sessions_settings_and_another_profile_is
     assert_eq!(agent.profile.model, "cloud-model");
     assert_eq!(agent.profile.completion.temperature, Some(0.9));
     assert_eq!(agent.profile.max_output_tokens, cloud.max_output_tokens);
+}
+
+#[tokio::test]
+async fn a_same_endpoint_swap_runs_the_new_model_with_its_own_settings() {
+    let mut local = Profile {
+        model: "planner".into(),
+        ..Profile::default()
+    };
+    local.models.insert(
+        "reviewer".into(),
+        builder_config::ModelSettings {
+            context_tokens: Some(100_000),
+            max_output_tokens: Some(6000),
+            ..Default::default()
+        },
+    );
+    let mut agent = Agent::new(
+        Gate {
+            loaded: "planner".to_owned().into(),
+            windows: [("planner", 131_072), ("reviewer", 262_144)].into(),
+        },
+        local.clone(),
+        Workspace::unenforced(tempfile::tempdir().unwrap().path()).unwrap(),
+        "test".into(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+    agent
+        .apply_transition(&transition(&local, "reviewer", true, local.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.profile.max_output_tokens, 6000);
+    // The entry's window is a ceiling on what the server reports.
+    assert_eq!(agent.effective_context().await, 100_000);
 }
 
 #[tokio::test]
@@ -332,7 +443,7 @@ async fn a_run_lowers_its_output_allowance_to_a_window_the_server_shrank_to() {
     // 8,192, which leaves no room for the configured 8,192 output tokens.
     let home = tempfile::tempdir().unwrap();
     let profile = Profile {
-        context_tokens: 32_768,
+        context_tokens: Some(32_768),
         max_output_tokens: 8192,
         tools: false,
         ..Profile::default()
@@ -354,7 +465,7 @@ async fn compaction_sizes_its_requests_to_the_servers_window_not_the_configured_
     const SERVER: usize = 12_000;
     let home = tempfile::tempdir().unwrap();
     let profile = Profile {
-        context_tokens: 100_000,
+        context_tokens: Some(100_000),
         max_output_tokens: 2000,
         ..Profile::default()
     };

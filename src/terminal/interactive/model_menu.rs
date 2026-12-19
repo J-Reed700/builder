@@ -79,9 +79,9 @@ pub(crate) fn picker_catalog(
             None => {
                 models.extend(profile.known_models().into_iter().map(|model| ModelOption {
                     favorite: is_favorite(name, &model),
+                    context_tokens: profile.effective_for_model(&model).context_tokens,
                     id: model,
                     profile: name.clone(),
-                    context_tokens: Some(profile.context_tokens),
                     max_output_tokens: Some(profile.max_output_tokens),
                     ..ModelOption::default()
                 }));

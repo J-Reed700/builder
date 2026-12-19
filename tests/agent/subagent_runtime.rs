@@ -480,7 +480,7 @@ fn crowded(f: &Fixture) -> Profile {
         std::fs::write(f.root.path().join(name), line.repeat(150)).unwrap();
     }
     Profile {
-        context_tokens: 24576,
+        context_tokens: Some(24576),
         max_output_tokens: 4096,
         ..Profile::default()
     }
@@ -584,7 +584,7 @@ async fn a_subagent_starts_from_the_parents_prompt_calibration() {
     let max_output_tokens = (threshold - raw).div_ceil(2);
     let reserved = 2 * max_output_tokens;
     let profile = Profile {
-        context_tokens,
+        context_tokens: Some(context_tokens),
         max_output_tokens,
         compact_at_percent: compact_at_percent as u8,
         auto_compact: false,

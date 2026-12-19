@@ -616,7 +616,7 @@ mod tests {
         let local = effective(&host, &config, "local");
         assert_eq!(local.model, "local-override");
         assert_eq!(local.base_url, "http://127.0.0.1:9000/v1");
-        assert_eq!(local.context_tokens, 32768);
+        assert_eq!(local.context_tokens, Some(32768));
         assert!(!local.stream);
 
         // A chat on another profile keeps its own endpoint, model, window and
