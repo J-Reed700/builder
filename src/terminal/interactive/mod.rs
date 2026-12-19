@@ -533,7 +533,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let base_profile = Profile {
             base_url: format!("http://{addr}/v1"),
-            context_tokens: 196_608,
+            context_tokens: Some(196_608),
             max_output_tokens: 8_192,
             ..Profile::default()
         };
@@ -564,7 +564,8 @@ mod tests {
         );
 
         let fit = agent.context_fit().await.expect("server props should fit");
-        assert_eq!(fit.server, 16_384);
+        assert_eq!(fit.window, 16_384);
+        assert_eq!(fit.lowered_from, Some(196_608));
         assert_eq!(agent.effective_context().await, 16_384);
 
         let mut updated_pipeline = base_profile.pipeline.clone();
@@ -578,7 +579,7 @@ mod tests {
 
         // The profile keeps the configured window; the server's is applied on
         // top of it however the profile is rebuilt.
-        assert_eq!(agent.profile.context_tokens, 196_608);
+        assert_eq!(agent.profile.context_tokens, Some(196_608));
         assert_eq!(agent.effective_context().await, 16_384);
         assert!(!agent.profile.pipeline.planning);
         assert!(state.overrides().get("pipeline.subagents").is_none());

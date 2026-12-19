@@ -192,7 +192,7 @@ fn convert_continue(mut config: Continue) -> Result<Imported> {
             ..Profile::default()
         };
         if let Some(tokens) = completion.context_length {
-            profile.context_tokens = tokens;
+            profile.context_tokens = Some(tokens);
         }
         if let Some(tokens) = completion.max_tokens {
             profile.max_output_tokens = tokens;
@@ -318,7 +318,7 @@ fn convert_opencode(mut config: OpenCode) -> Result<Imported> {
                 ..Profile::default()
             };
             if let Some(tokens) = model.limit.context {
-                profile.context_tokens = tokens;
+                profile.context_tokens = Some(tokens);
             }
             if let Some(tokens) = model.limit.output {
                 profile.max_output_tokens = tokens;

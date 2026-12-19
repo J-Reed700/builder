@@ -41,7 +41,7 @@ fn continue_import_preserves_real_world_settings_and_embedding_roles() {
     assert!(result.warnings.is_empty());
     assert_eq!(result.config.default_profile, "Qwen");
     let p = &result.config.profiles["Qwen"];
-    assert_eq!(p.context_tokens, 163840);
+    assert_eq!(p.context_tokens, Some(163840));
     assert_eq!(p.max_output_tokens, 8192);
     assert_eq!(p.request_timeout_secs, 1800);
     assert_eq!(p.idle_timeout_secs, 1800);

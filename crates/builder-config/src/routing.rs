@@ -84,8 +84,10 @@ impl RoleTarget {
                 .cloned()
                 .with_context(|| format!("Target profile '{name}' does not exist in config"))?
         };
+        // A model named here runs with its own settings (its window, output
+        // budget and sampling in `models`), as a model chosen any other way.
         if let Some(model) = &self.model {
-            profile.model.clone_from(model);
+            profile = profile.effective_for_model(model);
         }
         profile
             .validate()

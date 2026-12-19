@@ -240,7 +240,9 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
     scalar_spec!("stream", Host, "Stream responses via SSE (true or false)", stream, parse_bool),
     scalar_spec!("stream_usage", Model, "Ask streamed OpenAI-compatible responses for token usage (true or false)", stream_usage, parse_bool),
     scalar_spec!("tools", Host, "Send workspace tool schemas (true or false)", tools, parse_bool),
-    scalar_spec!("context_tokens", Model, "Per-request context window token limit", context_tokens, parse_int::<usize>),
+    opt_field_spec!("context_tokens", Model, Scalar, "Most context a request may fill (or auto for what the server reports)", context_tokens,
+        parse: parse_int::<usize>, format: ToString::to_string, clears: is_unset_or_auto,
+        read: |p| p.context_tokens, write: |p, v| p.context_tokens = v),
     scalar_spec!("max_output_tokens", Model, "Reserved output token budget", max_output_tokens, parse_int::<usize>),
     scalar_spec!("auto_compact", Host, "Automatically compact history near threshold (true or false)", auto_compact, parse_bool),
     scalar_spec!("compact_at_percent", Host, "Auto-compaction trigger threshold (50..=90)", compact_at_percent, parse_int::<u8>),
@@ -449,7 +451,7 @@ fn validate_field(key: &str, apply: impl FnOnce(&mut Profile)) -> Result<()> {
     if key == "context_tokens" {
         scratch.max_output_tokens = 1;
     } else if key == "max_output_tokens" {
-        scratch.context_tokens = usize::MAX / 2;
+        scratch.context_tokens = Some(usize::MAX / 2);
     }
     apply(&mut scratch);
     scratch.validate()

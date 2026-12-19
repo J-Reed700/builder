@@ -679,6 +679,67 @@ fn the_small_target_resolves_like_any_other_with_its_model_laid_over_its_profile
 }
 
 #[test]
+fn a_targets_model_runs_with_its_own_settings() {
+    let mut home = Profile {
+        model: "big".into(),
+        context_tokens: Some(196_608),
+        ..Profile::default()
+    };
+    home.models.insert(
+        "glimmer".into(),
+        ModelSettings {
+            context_tokens: Some(262_144),
+            max_output_tokens: Some(8192),
+            ..ModelSettings::default()
+        },
+    );
+    let target = RoleTarget {
+        profile: None,
+        model: Some("glimmer".into()),
+    };
+    let (name, profile) = target.resolve("local", &home, &BTreeMap::new()).unwrap();
+    assert_eq!(name, "local");
+    assert_eq!(profile.model, "glimmer");
+    assert_eq!(profile.context_tokens, Some(262_144));
+    assert_eq!(profile.max_output_tokens, 8192);
+}
+
+#[test]
+fn a_window_left_out_is_the_servers_and_a_window_set_is_a_ceiling() {
+    let unset = Profile::default();
+    assert_eq!(unset.context_tokens, None);
+    assert_eq!(unset.context_window(Some(262_144)), 262_144);
+    assert_eq!(unset.context_window(None), DEFAULT_CONTEXT_TOKENS);
+    // A report too small to be a real window is not one.
+    assert_eq!(unset.context_window(Some(512)), DEFAULT_CONTEXT_TOKENS);
+    assert_eq!(unset.known_window(None), None);
+    let set = Profile {
+        context_tokens: Some(196_608),
+        ..Profile::default()
+    };
+    assert_eq!(set.context_window(Some(262_144)), 196_608);
+    assert_eq!(set.context_window(Some(131_072)), 131_072);
+    assert_eq!(set.context_window(None), 196_608);
+    // An output budget is checked against a window only when one is set.
+    let wide_output = Profile {
+        max_output_tokens: 100_000,
+        ..Profile::default()
+    };
+    wide_output.validate().unwrap();
+    assert!(
+        Profile {
+            context_tokens: Some(65_536),
+            ..wide_output
+        }
+        .validate()
+        .is_err()
+    );
+    // A saved profile without a window stays without one.
+    let text = toml::to_string(&unset).unwrap();
+    assert!(!text.contains("context_tokens"), "{text}");
+}
+
+#[test]
 fn an_unresolvable_small_target_is_an_error_and_never_the_active_profile() {
     let (mut local, mut profiles) = small_profiles();
     profiles.remove("tiny");
