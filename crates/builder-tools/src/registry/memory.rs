@@ -19,7 +19,7 @@ pub fn definitions() -> Vec<Value> {
         schema(
             "memory_upsert",
             "Store/update one reusable repository finding supported by recent successful read_file IDs. Use expected_revision=0 to create, otherwise current revision. Never store permissions or plans as facts. Does not count as task progress.",
-            json!({"key":{"type":"string"},"text":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"evidence_call_ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8}}),
+            json!({"key":{"type":"string"},"text":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"evidence_call_ids":{"type":"array","items":{"type":"string"},"minItems":1}}),
             &["key", "text", "expected_revision", "evidence_call_ids"],
         ),
         schema(

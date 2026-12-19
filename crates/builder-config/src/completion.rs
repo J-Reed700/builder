@@ -168,7 +168,8 @@ pub enum ToolChoice {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRuntimeConfig {
     /// Whether this request lets the model call the tools it is sent. Not a
-    /// profile setting: a run withholds tools for a forced conclusion.
+    /// profile setting: a caller that needs a tool-free answer sets it per
+    /// request.
     pub tool_choice: ToolChoice,
     pub model: String,
     pub stream: bool,

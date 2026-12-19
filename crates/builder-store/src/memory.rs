@@ -197,10 +197,6 @@ impl MemoryRepository for Store {
             "Memory key/text exceeds limits or is empty"
         );
         ensure!(
-            memory.evidence.len() <= 8,
-            "At most eight evidence references"
-        );
-        ensure!(
             (scope == "@user"
                 && memory.kind == MemoryKind::Preference
                 && memory.origin_session.is_empty())

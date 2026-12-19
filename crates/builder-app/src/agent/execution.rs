@@ -1,14 +1,14 @@
 use super::{
     Agent, AgentEvent, ApprovalMode, AutomatedPlanWorkflow, Repositories, SubagentManager,
     guard::{
-        ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id, no_progress_streak,
+        ToolGuardViolation, blocked_outcome_name, invalid_tool_call_id,
         structurally_valid_tool_call, tool_guard_state, tool_guard_violation,
     },
     subagent::WorktreeSubagentRequest,
     subagent_manager::SpawnSubagentRequest,
     subagent_slots, usage,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use builder_core::{
     domain::execution::{ExecutionRepository, ToolOutcome, ToolRunState},
     domain::protocol::{Message, Role, ToolCall},
@@ -52,7 +52,6 @@ pub(super) struct ToolRunPolicy<'a> {
     /// ([`super::IMPLEMENTATION_HANDOFF_REFUSAL`] while planning,
     /// [`super::REVIEW_HANDOFF_REFUSAL`] in a review).
     pub implementation_handoff: Option<&'static str>,
-    pub no_progress_since: usize,
     pub subagents: Option<&'a Arc<SubagentManager>>,
     pub workflow: Option<&'a AutomatedPlanWorkflow>,
 }
@@ -248,7 +247,6 @@ impl<P: Provider> Agent<P> {
                 // A `/review` judges the change and never edits it, here or
                 // in the checkout it reads, whatever the approval mode.
                 policy.blocks(self.review.is_some()),
-                policy.no_progress_since,
                 emit,
             )?;
             next += admitted.len();
@@ -430,7 +428,6 @@ impl<P: Provider> Agent<P> {
         store: &mut (impl JournalRepository + ExecutionRepository),
         calls: &[&'a ToolCall],
         blocks: Blocks,
-        no_progress_since: usize,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<(
         Vec<Admitted<'a>>,
@@ -438,9 +435,7 @@ impl<P: Provider> Agent<P> {
     )> {
         let history = store.history_messages(&self.session)?;
         let outcomes = store.tool_outcomes(&self.session)?;
-        let no_progress = no_progress_streak(&history, &outcomes, no_progress_since);
         let guards = tool_guard_state(&history, &outcomes);
-        let max_no_progress_calls = self.profile.pipeline.max_no_progress_calls();
         // Whether an earlier call of this batch, admitted in an earlier group,
         // was handed to the implementer: its result is among the batch's
         // results so far, which follow the response that asked for them.
@@ -461,18 +456,11 @@ impl<P: Provider> Agent<P> {
             if let Some(first) = admitted.first() {
                 let group_open = self.parallel_safe(&first.action)
                     && self.parallel_safe(&action)
-                    && admitted.len() < self.profile.pipeline.parallel_tools
-                    && no_progress + admitted.len() < max_no_progress_calls;
+                    && admitted.len() < self.profile.pipeline.parallel_tools;
                 if !group_open {
                     break;
                 }
             } else {
-                ensure!(
-                    no_progress < max_no_progress_calls,
-                    "Stopped before executing saved {} call {}: {no_progress} tool calls have completed without new inspection evidence or a successful file edit since the latest user instruction, reaching the configured limit of {max_no_progress_calls}. This call remains unclaimed. Existing evidence is preserved; send a new instruction to continue a narrowed task or /cancel to discard saved calls.",
-                    call.function.name,
-                    call.id
-                );
                 // A request the guards will not run is answered with the
                 // reason instead of ending the run, so the model can adapt.
                 if let Some(violation) = tool_guard_violation(
@@ -1561,7 +1549,7 @@ mod tests {
         ];
         let refs: Vec<&ToolCall> = calls.iter().collect();
         let (admitted, _) = agent
-            .admit(&mut store, &refs, Blocks::default(), 0, &mut |_| {})
+            .admit(&mut store, &refs, Blocks::default(), &mut |_| {})
             .unwrap();
         assert_eq!(admitted.len(), 3, "one group, not three rounds");
         // Interrupted before it finished, it changed nothing, so it closes as a

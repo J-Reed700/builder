@@ -55,10 +55,6 @@ pub(super) const WORKTREE_TOOLS: [&str; 9] = [
 pub(super) const MAX_REPORT_BYTES: usize = 16 * 1024;
 const MAX_WORKTREE_DIFF_BYTES: usize = 12 * 1024;
 pub(super) const MAX_WORKTREE_REPORT_BYTES: usize = 24 * 1024;
-/// Exploration is a subagent's whole job, so its focus guard starts later
-/// than the parent's and ends in a tool-free report.
-pub(super) const FOCUS_CALLS: usize = 40;
-pub(super) const FOCUS_RECOVERY_CALLS: usize = 16;
 const CONCLUDE: &str = "[Builder runtime, not a new request] Stop investigating: tools are no longer available. Write your final report now from what you already found. Answer the delegated question as far as the evidence allows, cite paths with line numbers, and state what remains unknown.";
 /// Longest request summary in an evidence report.
 const EVIDENCE_REQUEST_BYTES: usize = 200;
@@ -348,9 +344,6 @@ impl<P: Provider> Agent<P> {
         pipeline.enabled = false;
         pipeline.todos = false;
         pipeline.subagents = false;
-        pipeline.progress_check_calls = pipeline.progress_check_calls.max(FOCUS_CALLS);
-        pipeline.progress_recovery_rounds =
-            pipeline.progress_recovery_rounds.min(FOCUS_RECOVERY_CALLS);
         let outcome = body(profile).await;
         if switched {
             let _ = self.provider.switch_model(&self.profile.model).await;
@@ -417,8 +410,7 @@ impl<P: Provider> Agent<P> {
                 workspace,
                 session.clone(),
                 approval,
-                // It investigates until it answers, its context is full, or the
-                // focus guard ends a stalled search; then it reports.
+                // It investigates until it answers or its context is full; then it reports.
                 None,
             );
 

@@ -63,16 +63,15 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
         Some(8),
     );
     let mut calls = 0;
-    let mut notices = 0;
     let started = std::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(180),
         agent.run(
             &mut store,
-            &mut |event| match event {
-                AgentEvent::ToolStarted { .. } => calls += 1,
-                AgentEvent::ProgressNudge { .. } => notices += 1,
-                _ => {}
+            &mut |event| {
+                if let AgentEvent::ToolStarted { .. } = event {
+                    calls += 1
+                }
             },
             &mut |action| matches!(&**action, Action::EditFile { path, .. } if path == "rates.js"),
         ),
@@ -84,7 +83,6 @@ async fn compacted_investigation_reaches_a_real_edit() -> anyhow::Result<()> {
         expected
     );
     assert!(!pending(&store.messages(&session)?));
-    assert_eq!(notices, 1);
     eprintln!(
         "Live compacted fixture: correct edit, {calls} tool calls, {:.1}s, original session untouched",
         started.elapsed().as_secs_f64()

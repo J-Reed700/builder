@@ -26,7 +26,9 @@ pub(super) fn failed_tool_streak(
                     {
                         failures += 1;
                     }
-                    Some(ToolOutcome::Changed) => failures = 0,
+                    // Consecutive failures only: any call that worked ends
+                    // the streak.
+                    Some(ToolOutcome::Changed | ToolOutcome::Succeeded) => failures = 0,
                     _ => {}
                 }
             }
@@ -87,93 +89,6 @@ pub(super) fn no_progress_streak(
         }
     }
     count
-}
-
-/// Calls spent on the current todo item since the plan last moved: a file
-/// change, a completed item, a new current item, or a new user instruction.
-/// Reads never reset it, so paging through new ranges cannot look like
-/// progress, and neither does a bare "continue", which asks for the same work.
-/// Anything else the user says may change what the step needs, and a model
-/// stripped of its tools cannot look at what the user just pointed to.
-/// Checking work (verify, recheck, review, finish) is not spent on the item:
-/// it neither counts nor resets, so measuring a finished step cannot push the
-/// model into an edit the step does not need. The no-progress guard still
-/// bounds it.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct StepFocus {
-    pub(super) calls: usize,
-    /// The latest result was a failed file mutation; retrying it needs the
-    /// file's current text.
-    pub(super) edit_failed: bool,
-}
-
-pub(super) fn step_focus(
-    history: &[Message],
-    outcomes: &std::collections::HashMap<String, ToolOutcome>,
-) -> StepFocus {
-    use builder_core::domain::todo::List;
-    let current = |list: &List| {
-        list.current()
-            .map(|(_, item)| item.content.trim().to_owned())
-    };
-    let mut calls = std::collections::HashMap::new();
-    let mut plan: Option<List> = None;
-    let mut focus = StepFocus::default();
-    for message in history {
-        if message.role == Role::User && !resumes(message) {
-            focus = StepFocus::default();
-        }
-        for call in &message.tool_calls {
-            calls.insert(call.id.as_str(), call);
-        }
-        let Some(id) = message.tool_call_id.as_deref() else {
-            continue;
-        };
-        let Some(call) = calls.remove(id) else {
-            continue;
-        };
-        let action = Action::from_call(call);
-        if action.as_ref().is_ok_and(Action::is_verification) {
-            continue;
-        }
-        let outcome = outcomes.get(id);
-        focus.edit_failed = false;
-        if outcome == Some(&ToolOutcome::Changed) {
-            focus.calls = 0;
-            continue;
-        }
-        if outcome == Some(&ToolOutcome::Succeeded)
-            && let Some(list) = List::from_call(call)
-        {
-            let moved = plan.as_ref().is_none_or(|old| {
-                list.completed() > old.completed() || current(&list) != current(old)
-            });
-            plan = Some(list);
-            if moved {
-                focus.calls = 0;
-                continue;
-            }
-        }
-        focus.edit_failed = outcome == Some(&ToolOutcome::Failed)
-            && action.is_ok_and(|action| action.is_file_mutation());
-        focus.calls += 1;
-    }
-    focus
-}
-
-/// A message that only asks to resume, as typed after an interruption.
-fn resumes(message: &Message) -> bool {
-    let text = message
-        .content
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches(['.', '!'])
-        .to_ascii_lowercase();
-    matches!(
-        text.as_str(),
-        "continue" | "go on" | "keep going" | "carry on" | "resume" | "proceed"
-    )
 }
 
 type InspectionEvidence = (String, String);
@@ -496,74 +411,6 @@ pub(super) fn blocked_outcome_name(outcome: ToolOutcome) -> &'static str {
 mod tests {
     use super::*;
     use builder_core::domain::protocol::Function;
-
-    #[test]
-    fn a_new_instruction_gives_a_stalled_step_its_tools_back() {
-        let mut history = vec![Message::text(Role::User, "fix the course cascade")];
-        let outcomes = std::collections::HashMap::new();
-        for id in ["r1", "r2", "r3"] {
-            let mut request = Message::text(Role::Assistant, "");
-            request.tool_calls.push(ToolCall {
-                id: id.into(),
-                kind: "function".into(),
-                function: Function {
-                    name: "read_file".into(),
-                    arguments: serde_json::json!({"path": "a.sql"}).to_string(),
-                },
-            });
-            history.push(request);
-            history.push(Message::tool(id, "create table".into()));
-        }
-        for resume in ["continue", "Continue.", " keep going! "] {
-            history.push(Message::text(Role::User, resume));
-            assert_eq!(
-                step_focus(&history, &outcomes).calls,
-                3,
-                "{resume:?} asks for the same work"
-            );
-        }
-        history.push(Message::text(
-            Role::User,
-            "hold on, I have existing data... make sure you're accounting for this",
-        ));
-        assert_eq!(step_focus(&history, &outcomes), StepFocus::default());
-    }
-
-    #[test]
-    fn checking_work_neither_spends_nor_resets_the_step_budget() {
-        let mut history = vec![Message::text(Role::User, "fix the course cascade")];
-        let outcomes = std::collections::HashMap::new();
-        let mut answer = |id: &str, name: &str, arguments: serde_json::Value| {
-            let mut request = Message::text(Role::Assistant, "");
-            request.tool_calls.push(ToolCall {
-                id: id.into(),
-                kind: "function".into(),
-                function: Function {
-                    name: name.into(),
-                    arguments: arguments.to_string(),
-                },
-            });
-            history.push(request);
-            history.push(Message::tool(id, "ok".into()));
-            step_focus(&history, &outcomes).calls
-        };
-        assert_eq!(
-            answer("r1", "read_file", serde_json::json!({"path": "a.sql"})),
-            1
-        );
-        let recheck = builder_core::domain::research::Request::Recheck {
-            verification_id: "check".into(),
-        };
-        assert_eq!(
-            answer("v1", "research", serde_json::json!({"request": recheck})),
-            1,
-            "a recheck is not a step's work"
-        );
-        assert_eq!(
-            answer("r2", "read_file", serde_json::json!({"path": "b.sql"})),
-            2
-        );
-    }
 
     #[test]
     fn only_the_newest_round_of_a_turn_tells_whether_files_changed() {

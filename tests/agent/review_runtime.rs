@@ -271,7 +271,7 @@ async fn without_a_review_the_report_is_not_offered() {
 }
 
 #[tokio::test]
-async fn a_review_out_of_exploration_still_files_its_report() {
+async fn a_review_that_rereads_is_never_cut_short_and_files_its_report() {
     let home = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("picker.rs"), "let shown = updated_at;\n").unwrap();
@@ -289,7 +289,6 @@ async fn a_review_out_of_exploration_still_files_its_report() {
     let read = |id: &str| call(id, "read_file", json!({"path":"picker.rs"}));
     let mut profile = Profile::default();
     profile.pipeline.progress_check_calls = 1;
-    profile.pipeline.progress_recovery_rounds = 1;
     let mut agent = Agent::new(
         Replies {
             replies: Mutex::new(vec![
@@ -323,15 +322,17 @@ async fn a_review_out_of_exploration_still_files_its_report() {
         .await
         .unwrap();
 
-    // The repeated read used up exploration. The next round asked for the
-    // report rather than a tool-free answer, and the report was filed.
+    // The repeated read passes the stall count, which no longer cuts a
+    // review short: the model files its report when it is ready.
     let requests = agent.provider.requests.lock().unwrap();
     assert!(
-        requests[2].0.iter().any(|message| message
-            .content
-            .as_deref()
-            .is_some_and(|text| text.contains("the review is out of exploration"))),
-        "the forced round asks for review_report"
+        requests
+            .iter()
+            .all(|request| request.0.iter().all(|message| !message
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("out of exploration")))),
+        "no round tells the review it is out of exploration"
     );
     let outcomes = store.tool_outcomes(&session).unwrap();
     assert_eq!(outcomes["report"], ToolOutcome::Succeeded);

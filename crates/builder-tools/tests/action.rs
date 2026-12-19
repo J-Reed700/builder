@@ -1,6 +1,6 @@
 //! Typed decoding of model tool calls, their risk class, and what the user sees.
 use builder_core::domain::protocol::{Function, ToolCall};
-use builder_tools::{Action, MAX_EDITS, Replacement, Risk, SUBAGENT_TOOL};
+use builder_tools::{Action, FileEdit, MAX_EDITS, Risk, SUBAGENT_TOOL};
 use serde_json::{Value, json};
 
 fn call(name: &str, arguments: &str) -> ToolCall {
@@ -462,14 +462,10 @@ fn descriptions_show_the_user_what_each_action_will_do() {
 
 #[test]
 fn replacements_default_to_one_match_and_reject_unknown_fields() {
-    let one: Replacement = serde_json::from_value(json!({"old":"a","new":"b"})).unwrap();
-    assert_eq!(
-        (one.old.as_str(), one.new.as_str(), one.replace_all),
-        ("a", "b", false)
-    );
-    assert!(
-        serde_json::from_value::<Replacement>(json!({"old":"a","new":"b","all":true})).is_err()
-    );
+    let one: FileEdit = serde_json::from_value(json!({"old":"a","new":"b"})).unwrap();
+    assert_eq!(one, FileEdit::text("a", "b"));
+    assert!(!one.replace_all);
+    assert!(serde_json::from_value::<FileEdit>(json!({"old":"a","new":"b","all":true})).is_err());
     assert_eq!(MAX_EDITS, 50);
     assert_eq!(SUBAGENT_TOOL, "subagent");
 }
@@ -492,8 +488,8 @@ fn edits_read_the_names_other_tools_give_old_and_new() {
             panic!("edit_file");
         };
         assert_eq!((o.as_str(), n.as_str()), ("a", "b"));
-        let one: Replacement = serde_json::from_value(json!({old: "a", new: "b"})).unwrap();
-        assert_eq!((one.old.as_str(), one.new.as_str()), ("a", "b"));
+        let one: FileEdit = serde_json::from_value(json!({old: "a", new: "b"})).unwrap();
+        assert_eq!(one, FileEdit::text("a", "b"));
     }
 }
 
@@ -592,4 +588,95 @@ fn read_skill_and_mcp_tools_decode_with_expected_risk_and_names() {
     // Non-object MCP arguments and literal `mcp_tool` must be rejected.
     assert!(Action::from_call(&call("mcp__demo__greet", "[]")).is_err());
     assert!(Action::from_call(&call("mcp_tool", r#"{"name":"x","arguments":{}}"#)).is_err());
+}
+
+#[test]
+fn edit_tools_take_an_edit_by_text_or_by_line_in_whatever_shape_it_comes() {
+    let edits = |tool: &str, arguments: Value| match action(tool, arguments) {
+        Action::MultiEdit { path, edits } => (path, edits),
+        Action::ApplyPatch {
+            path,
+            patch: None,
+            edits: Some(edits),
+        } => (path, edits),
+        other => panic!("{other:?}"),
+    };
+    for tool in ["apply_patch", "multi_edit"] {
+        // By text, the shape that once failed apply_patch with
+        // "missing field `start_line`".
+        assert_eq!(
+            edits(tool, json!({"path":"a.rs","edits":[{"old":"a","new":"b"}]})),
+            ("a.rs".into(), vec![FileEdit::text("a", "b")])
+        );
+        // By line, the shape that once failed multi_edit.
+        assert_eq!(
+            edits(
+                tool,
+                json!({"path":"a.rs","edits":[{"start_line":2,"end_line":3,"new_text":"x"}]})
+            ),
+            ("a.rs".into(), vec![FileEdit::lines(2, 3, "x")])
+        );
+        // One edit beside the path, as edit_file takes it.
+        assert_eq!(
+            edits(
+                tool,
+                json!({"path":"a.rs","old_string":"a","new_string":"b"})
+            ),
+            ("a.rs".into(), vec![FileEdit::text("a", "b")])
+        );
+        // A lone edit object as `edits`.
+        assert_eq!(
+            edits(tool, json!({"path":"a.rs","edits":{"old":"a","new":"b"}})),
+            ("a.rs".into(), vec![FileEdit::text("a", "b")])
+        );
+        // A path in each edit: dropped when it is the call's, used when the
+        // call has none.
+        assert_eq!(
+            edits(
+                tool,
+                json!({"path":"src/a.rs","edits":[{"path":"./src/a.rs","old":"a","new":"b"}]})
+            ),
+            ("src/a.rs".into(), vec![FileEdit::text("a", "b")])
+        );
+        assert_eq!(
+            edits(
+                tool,
+                json!({"edits":[{"path":"a.rs","old":"a","new":"b"},{"path":"a.rs","old":"c","new":"d"}]})
+            ),
+            (
+                "a.rs".into(),
+                vec![FileEdit::text("a", "b"), FileEdit::text("c", "d")]
+            )
+        );
+        // Edits of two files are refused with what to do instead.
+        let error = Action::from_call(&call(
+            tool,
+            &json!({"path":"a.rs","edits":[{"old":"a","new":"b"},{"path":"b.rs","old":"c","new":"d"}]})
+                .to_string(),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("edit 2 names b.rs"), "{error}");
+        assert!(error.contains("one call per file"), "{error}");
+    }
+    // An empty patch beside real edits, or empty edits beside a real patch,
+    // is left out.
+    assert_eq!(
+        edits(
+            "apply_patch",
+            json!({"path":"a.rs","patch":"","edits":[{"old":"a","new":"b"}]})
+        ),
+        ("a.rs".into(), vec![FileEdit::text("a", "b")])
+    );
+    assert!(matches!(
+        action(
+            "apply_patch",
+            json!({"path":"a.rs","patch":"@@ -1 +1 @@\n-a\n+b\n","edits":[]})
+        ),
+        Action::ApplyPatch {
+            patch: Some(_),
+            edits: None,
+            ..
+        }
+    ));
 }

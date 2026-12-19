@@ -37,11 +37,18 @@ const TOKEN_RULES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Identifier names whose assigned value is treated as a secret.
+const SECRET_KEY_NAME: &str = r"[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|BASIC_AUTH|AUTH_TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY)";
+
 struct SecretPatterns {
     pem_private_key: Regex,
+    pem_begin: Regex,
+    pem_end: Regex,
     tokens: Vec<(Regex, &'static str)>,
     url_userinfo: Regex,
     env_assignment: Regex,
+    /// A line that ends in `KEY:` or `KEY=` with its value on a later line.
+    dangling_assignment: Regex,
 }
 
 fn patterns() -> &'static SecretPatterns {
@@ -54,6 +61,10 @@ fn patterns() -> &'static SecretPatterns {
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*)",
         )
         .expect("valid private key block regex"),
+        pem_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("valid private key begin regex"),
+        pem_end: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("valid private key end regex"),
         tokens: TOKEN_RULES
             .iter()
             .map(|(pattern, label)| (Regex::new(pattern).expect("valid token regex"), *label))
@@ -67,20 +78,23 @@ fn patterns() -> &'static SecretPatterns {
         // assignments (an optional closing quote sits between key and
         // separator) for secret-bearing identifier names. Value filtering
         // further rejects placeholders and source expressions.
-        env_assignment: Regex::new(
-            r#"(?i)\b([A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|BASIC_AUTH|AUTH_TOKEN|SECRET|TOKEN|PASSWORD|PASSWD|KEY))(["']?\s*[:=]\s*)(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"'`,;)}\]]{8,}))"#,
-        )
+        env_assignment: Regex::new(&format!(
+            r#"(?i)\b({SECRET_KEY_NAME})(["']?\s*[:=]\s*)(?:"([^"\r\n]{{8,}})"|'([^'\r\n]{{8,}})'|([^\s"'`,;)}}\]]{{8,}}))"#
+        ))
         .expect("valid secret assignment regex"),
+        dangling_assignment: Regex::new(&format!(r#"(?i)\b{SECRET_KEY_NAME}["']?\s*[:=]\s*$"#))
+            .expect("valid dangling assignment regex"),
     })
 }
 
 /// Redact known secret formats and high-entropy secret assignments from `input`.
 ///
-/// This is the single redaction engine: every read path redacts the whole text
-/// before splitting it into lines, so multi-line secrets cannot slip through.
-/// Redaction never changes the number of line breaks; a private key block's
-/// replacement is followed by the block's newlines, so line numbers in the
-/// redacted text still match the source.
+/// This is the single redaction engine. Text redacted whole also catches an
+/// assignment whose value is on the next line; file reads and searches stream
+/// line by line through [`LineRedactor`], which carries private key blocks and
+/// such an assignment across lines the same way. Redaction never changes the number of line breaks; a
+/// private key block's replacement is followed by the block's newlines, so
+/// line numbers in the redacted text still match the source.
 pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     if input.is_empty() {
         return Cow::Borrowed(input);
@@ -140,6 +154,67 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     });
 
     current
+}
+
+/// Line-by-line secret redactor that redacts what [`redact_secrets`] would
+/// across lines, a private key block and a `KEY:` whose value is on a later
+/// line, without loading an entire file into memory.
+#[derive(Default)]
+pub struct LineRedactor {
+    in_pem: bool,
+    /// The `KEY:` that ended an earlier line, until a non-blank line follows.
+    dangling: Option<String>,
+}
+
+impl LineRedactor {
+    /// Redacts one line, given without its line break.
+    pub fn redact_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        let Some(key) = self.dangling.take() else {
+            return self.redact_own_line(line);
+        };
+        if line.trim().is_empty() {
+            self.dangling = Some(key);
+            return Cow::Borrowed(line);
+        }
+        // Redact the key and this line together, as one text would be, then
+        // keep this line's part: redaction never rewrites a key it keeps.
+        let joined = format!("{key}{line}");
+        match self.redact_own_line(&joined) {
+            Cow::Borrowed(_) => Cow::Borrowed(line),
+            Cow::Owned(redacted) => Cow::Owned(match redacted.strip_prefix(key.as_str()) {
+                Some(rest) => rest.to_owned(),
+                None => redact_secrets(line).into_owned(),
+            }),
+        }
+    }
+
+    fn redact_own_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        let p = patterns();
+        if self.in_pem {
+            if let Some(end) = p.pem_end.find(line) {
+                self.in_pem = false;
+                let rest = &line[end.end()..];
+                return if rest.is_empty() {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Owned(self.redact_line(rest).into_owned())
+                };
+            }
+            return Cow::Borrowed("");
+        }
+        if let Some(begin) = p.pem_begin.find(line) {
+            if p.pem_end.find(&line[begin.end()..]).is_none() {
+                self.in_pem = true;
+            }
+            return redact_secrets(line);
+        }
+        let redacted = redact_secrets(line);
+        self.dangling = p
+            .dangling_assignment
+            .find(&redacted)
+            .map(|key| redacted[key.start()..].to_owned());
+        redacted
+    }
 }
 
 /// Returns true if `redact_secrets(input)` modifies `input`.
@@ -374,6 +449,26 @@ fn shannon_entropy(s: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_redactor_redacts_an_assignment_whose_value_is_on_a_later_line() {
+        let text = "db:\n  password:\n\n    hunter2hunter2\n  name: builder-app-name\n";
+        let whole = redact_secrets(text).into_owned();
+        let mut redactor = LineRedactor::default();
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|line| redactor.redact_line(line).into_owned())
+            .collect();
+        assert_eq!(lines.join("\n"), whole);
+        assert!(!whole.contains("hunter2hunter2"), "{whole}");
+        assert!(whole.contains("builder-app-name"), "{whole}");
+
+        // A short or placeholder value on the next line is kept, as it is in whole text.
+        let mut redactor = LineRedactor::default();
+        assert_eq!(redactor.redact_line("token ="), "token =");
+        assert_eq!(redactor.redact_line("  ${TOKEN}"), "  ${TOKEN}");
+        assert_eq!(redactor.redact_line("plain text here"), "plain text here");
+    }
 
     #[test]
     fn redacts_anthropic_openai_github_aws_bearer_and_pem() {
