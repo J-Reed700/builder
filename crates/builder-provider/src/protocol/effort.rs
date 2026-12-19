@@ -1064,7 +1064,7 @@ mod tests {
         };
         let messages = [Message::text(Role::User, "hi")];
         for max in [4096, 8192] {
-            let anthropic = Protocol::Anthropic { oauth: false }
+            let anthropic = Protocol::Anthropic
                 .encode(&runtime("claude-sonnet-4-5"), &messages, &[], &options(max))
                 .unwrap()
                 .body;

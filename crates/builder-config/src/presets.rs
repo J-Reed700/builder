@@ -34,8 +34,8 @@ impl ProviderPreset {
     /// The variables a profile made from this preset reads its key from when
     /// it names none: the official vendor's own (see
     /// [`default_api_key_envs_for_profile`]), the one table. A preset never
-    /// pins one of them as `api_key_env`, which would hide the others (an
-    /// `ANTHROPIC_OAUTH_TOKEN` of a Claude subscription, `GOOGLE_API_KEY`).
+    /// pins one of them as `api_key_env`, which would hide the others
+    /// (`GOOGLE_API_KEY` beside `GEMINI_API_KEY`).
     pub fn credential_envs(&self) -> &'static [&'static str] {
         default_api_key_envs_for_profile(&self.to_profile())
     }
@@ -78,7 +78,7 @@ const PRESETS: &[ProviderPreset] = &[
         model: "claude-sonnet-4-5",
         context_tokens: 200_000,
         max_output_tokens: 16_384,
-        description: "Anthropic Messages API (API key or Claude Pro/Max OAuth token)",
+        description: "Anthropic Messages API (API key)",
     },
     ProviderPreset {
         id: "gemini",
@@ -228,7 +228,7 @@ const VENDORS: &[Vendor] = &[
     Vendor {
         domain: "anthropic.com",
         apis: &[Api::Anthropic, Api::OpenAi, Api::OpenAiResponses],
-        envs: &["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+        envs: &["ANTHROPIC_API_KEY"],
     },
 ];
 
@@ -325,7 +325,7 @@ mod tests {
         for (id, envs) in [
             ("openai", &["OPENAI_API_KEY"][..]),
             ("openai-responses", &["OPENAI_API_KEY"]),
-            ("anthropic", &["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]),
+            ("anthropic", &["ANTHROPIC_API_KEY"]),
             ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
             ("openrouter", &["OPENROUTER_API_KEY"]),
             ("deepseek", &["DEEPSEEK_API_KEY"]),

@@ -262,9 +262,8 @@ pub enum ConfigCommand {
     /// Choose the default endpoint profile.
     Use { name: String },
     /// Store a credential override on the selected profile (read from stdin,
-    /// never from argv). Accepts a Claude API key (sk-ant-api…) or a Claude
-    /// Pro/Max OAuth token (sk-ant-oat…, from `claude setup-token`). Overrides
-    /// ANTHROPIC_OAUTH_TOKEN / ANTHROPIC_API_KEY and any api_key_env.
+    /// never from argv), such as a Claude API key (sk-ant-api…). Overrides
+    /// ANTHROPIC_API_KEY and any api_key_env.
     Token {
         /// Remove the stored override and fall back to environment variables.
         #[arg(long)]
