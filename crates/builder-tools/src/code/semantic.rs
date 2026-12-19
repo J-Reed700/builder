@@ -1234,6 +1234,7 @@ while True:
     }
 
     /// A remote run, and a subagent, drives its work on a runtime of its own.
+    #[cfg(unix)]
     fn on_a_runtime_of_its_own<T>(work: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
