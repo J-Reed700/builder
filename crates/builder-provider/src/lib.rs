@@ -15,6 +15,7 @@ pub use endpoint::models::{
 };
 pub use endpoint::{Endpoint, discover_profile_models};
 pub use protocol::effort::{describe as describe_effort, request_notes};
+pub use protocol::refuse_subscription_token;
 pub use protocol::reply::Reply;
 pub use protocol::sse::SseDecoder;
 use serde_json::Value;
