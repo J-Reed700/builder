@@ -1,7 +1,7 @@
 //! The session service: the use cases of a session that both frontends, the
 //! terminal and the remote host, carry out the same way. Moving between
-//! profiles, editing the session's overrides, routing, approval, and taking
-//! turns back all go through here, so the rule for each is written once.
+//! profiles, editing the session's overrides, routing, approval, and clearing
+//! the conversation all go through here, so the rule for each is written once.
 //!
 //! Nothing here prints or answers a request. A use case returns its outcome,
 //! an error, or [`Notice`]s for what it has to say along the way, and each
@@ -9,8 +9,9 @@
 //! the remote keeps its HTTP shapes and status codes.
 //!
 //! A terminal session lives as long as the process ([`Session`]). A remote
-//! chat lives in the store and is read again for every request; the functions
-//! that take a store and a session id serve it.
+//! chat lives in the store: the host loads a [`Session`] for it on every
+//! request ([`Session::load_routing`]), carries out the use case on it the
+//! terminal's way, and the session writes back what changed.
 
 mod approval;
 mod overrides;
@@ -21,21 +22,21 @@ pub mod targets;
 
 pub use approval::{AboveCeiling, admit_approval};
 pub use overrides::effective_profile;
-pub use route::{
-    Escalated, NotEscalated, StoredChat, ends_grants, escalate_stored, plan_mode_for_run,
-    router_for,
-};
+pub use route::{Escalated, NotEscalated, router_for};
 pub use state::{SavedState, StartingApproval, end_stored_workflow, starting_approval};
-pub use switch::{ApplyTransition, Moved, NotSwitched, Switch, switch_stored};
+pub use switch::{ApplyTransition, Moved, NotSwitched, Switch};
 
 use crate::agent::{Agent, ApprovalMode, MacroPhaseRouter, permissions::PermissionPolicy};
 use anyhow::{Context, Result};
 use builder_config::{
-    Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack, TypedFlags,
+    Admission, Config, Profile, ProfileOverrides, SessionInputs, SessionProfileRepository, Stack,
+    TypedFlags,
 };
 use builder_core::domain::execution::ExecutionRepository;
 use builder_core::domain::routing::RoutingRepository;
-use builder_core::domain::session::{JournalRepository, SessionApproval, SessionStateRepository};
+use builder_core::domain::session::{
+    JournalRepository, SessionApproval, SessionStateRepository, TurnRepository,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -85,6 +86,12 @@ pub struct Session {
     /// session started `--approval read-only`, which it may not lift, and no
     /// ceiling otherwise.
     pub approval_ceiling: Option<ApprovalMode>,
+    /// The profile a remote host fixes ([`Self::on_host_profile`]): routing,
+    /// utility and extraction targets never leave it.
+    fixed: Option<String>,
+    /// Whether the agent's approval mode is the session's to save. A remote
+    /// run's is the request's ([`Self::approval_per_run`]).
+    keeps_approval: bool,
     /// The session's overrides and flags as router admission reads them. Kept
     /// equal to `overrides` and `typed` by every write to them.
     pub inputs: Arc<Mutex<SessionInputs>>,
@@ -167,10 +174,57 @@ impl Session {
             router,
             permissions,
             approval_ceiling: None,
+            fixed: None,
+            keeps_approval: true,
             inputs,
             notices: Vec::new(),
             saved: SavedState::default(),
         }
+    }
+
+    /// A session on a remote host that fixes the profile `fixed`, if any: the
+    /// router may not move it to another profile, and utility and extraction
+    /// calls stay on it ([`targets::admission`]).
+    #[must_use]
+    pub fn on_host_profile(mut self, fixed: Option<&str>) -> Self {
+        self.fixed = fixed.map(str::to_owned);
+        self.router.set_admission(self.admission_on(&self.stack));
+        self
+    }
+
+    /// The agent's approval mode is each run's, not the session's to keep: a
+    /// remote run's comes from its request and the host's ceiling.
+    #[must_use]
+    pub fn approval_per_run(mut self) -> Self {
+        self.keeps_approval = false;
+        self
+    }
+
+    /// Router admission for the session on `stack`.
+    fn admission_on(&self, stack: &Stack) -> Admission {
+        targets::admission(
+            stack,
+            &self.config,
+            self.inputs.clone(),
+            self.fixed.as_deref(),
+        )
+    }
+
+    /// Take up the routing a chat kept in the store was left with, for a use
+    /// case carried out on it between runs (a switch, an escalation). A run
+    /// reads it with the rest of the session's state ([`Self::resume_state`]).
+    pub fn load_routing(&mut self, store: &impl RoutingRepository, session: &str) -> Result<()> {
+        if let Some(saved) = store.routing(session)? {
+            self.router.restore(&saved);
+        }
+        Ok(())
+    }
+
+    /// What the session runs: its profile with its overrides and flags.
+    pub fn running(&self) -> Profile {
+        self.overrides
+            .apply_to(self.stack.base())
+            .unwrap_or_else(|_| self.stack.base().clone())
     }
 
     /// A session locked read-only ([`starting_approval`]) stays read-only:
@@ -212,7 +266,7 @@ impl Session {
             &agent.session,
             &self.router,
             &agent.workspace,
-            Some(approval),
+            self.keeps_approval.then_some(approval),
         )
     }
 
@@ -238,7 +292,8 @@ impl Session {
                     self.profile_name
                 )
             })?;
-        let admission = targets::admission(&stack, &latest, self.inputs.clone(), None);
+        let admission =
+            targets::admission(&stack, &latest, self.inputs.clone(), self.fixed.as_deref());
         self.router.refresh_profiles(latest.profiles.clone());
         self.router.set_admission(admission);
         self.config = latest;
@@ -248,13 +303,13 @@ impl Session {
 
     /// The profile utility calls run on when the session runs `profile`
     /// ([`targets::utility_target`]).
-    fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
+    pub fn utility_for(&self, profile: &Profile) -> Result<Option<Profile>> {
         targets::utility_target(
             &self.stack,
             &self.config,
             profile,
             &SessionInputs::read(&self.inputs),
-            None,
+            self.fixed.as_deref(),
         )
     }
 
@@ -265,7 +320,7 @@ impl Session {
             &self.stack,
             &self.config,
             &SessionInputs::read(&self.inputs),
-            None,
+            self.fixed.as_deref(),
         )
     }
 
@@ -278,12 +333,28 @@ impl Session {
         }
     }
 
-    /// Start a new conversation in the same session: routing returns to its
-    /// initial phase and approvals granted in the old conversation end.
-    pub fn reset_for_new_conversation(&mut self) {
+    /// `/clear`: the turn left pending, if any, is closed, the conversation is
+    /// archived and a fresh one starts on the same session
+    /// ([`TurnRepository::clear`]). The session keeps its profile, its
+    /// overrides and `/plan`, which outlive the conversation, so the routing
+    /// is saved again at once; its approvals, and the routing's phase and
+    /// workflow, end with the conversation. A frontend that keeps an agent
+    /// between runs makes it forget the files the model had seen.
+    pub fn clear(
+        &mut self,
+        store: &mut (impl TurnRepository + RoutingRepository),
+        session: &str,
+    ) -> Result<Cleared> {
+        let uncertain = store.close_pending_turn(session)?;
+        let archived = store.clear(session)?;
         self.router.reset_for_new_conversation();
         self.permissions.clear_session_grants();
         self.saved.cleared();
+        self.saved.save_routing(store, session, &self.router)?;
+        Ok(Cleared {
+            archived,
+            uncertain,
+        })
     }
 
     /// What the session's use cases had to say since this was last asked, in
@@ -321,6 +392,15 @@ impl Session {
             &self.overrides,
         )
     }
+}
+
+/// What [`Session::clear`] left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cleared {
+    /// The messages archived.
+    pub archived: usize,
+    /// Tools of the turn it closed whose outcome no one can be sure of.
+    pub uncertain: usize,
 }
 
 /// Write a session's record: its profile, the server that profile points at
@@ -385,5 +465,49 @@ mod tests {
         let shared = session.inputs.lock().unwrap();
         assert_eq!(shared.overrides, *session.overrides());
         assert!(shared.overrides.get("model").is_some());
+    }
+
+    #[test]
+    fn a_cleared_conversation_keeps_plan_mode_and_ends_approvals_and_the_workflow() {
+        use builder_core::domain::session::SessionRepository;
+        let home = tempfile::tempdir().unwrap();
+        let mut store = builder_store::Store::open(home.path()).unwrap();
+        let id = store
+            .create("hello", "local", home.path(), "system")
+            .unwrap();
+        for (role, text) in [
+            (builder_core::domain::protocol::Role::User, "hello"),
+            (builder_core::domain::protocol::Role::Assistant, "hi"),
+        ] {
+            store
+                .append(
+                    &id,
+                    &builder_core::domain::protocol::Message::text(role, text),
+                )
+                .unwrap();
+        }
+        let mut session = session_on(Config::default(), ProfileOverrides::default());
+        let proposal = session.router.propose_plan_mode(true).unwrap();
+        session.router.commit(proposal).unwrap();
+        session
+            .router
+            .start_workflow(crate::agent::AutomatedPlanWorkflow::new(1, false));
+        session.permissions.authorize_with(
+            ApprovalMode::Ask,
+            &builder_tools::Action::EditFile {
+                path: "a.rs".into(),
+                old: "a".into(),
+                new: "b".into(),
+            },
+            |_, _| crate::agent::permissions::ApprovalChoice::Always,
+        );
+
+        let cleared = session.clear(&mut store, &id).unwrap();
+
+        assert_eq!(cleared.archived, 2, "the prompt and the reply");
+        assert_eq!(session.permissions.session_summary(), None);
+        let saved = store.routing(&id).unwrap().expect("saved at once");
+        assert!(saved.plan_mode, "/plan outlives the conversation");
+        assert!(saved.workflow.is_none());
     }
 }
