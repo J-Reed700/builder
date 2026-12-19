@@ -531,6 +531,37 @@ impl<P: Provider> Agent<P> {
 }
 
 impl Agent<Endpoint> {
+    /// Equip a new agent the way every frontend starts one: memory as
+    /// `config` sets it up, utility calls on `small` (the profile
+    /// `routing.small` resolves to, [`Self::route_utility_to`]), and the
+    /// workspace's extensions (MCP servers and skills) through the one
+    /// trust-gated loader, so an untrusted workspace's `.builder/mcp.json` is
+    /// never spawned. Extensions that fail to load leave the agent without
+    /// them and do not stop it: the error comes back beside it, for the
+    /// frontend to show.
+    ///
+    /// # Errors
+    /// A memory runtime or a utility target that cannot be set up.
+    pub fn equip(
+        self,
+        config: &builder_config::Config,
+        config_home: &std::path::Path,
+        small: Option<Profile>,
+    ) -> Result<(Self, Option<anyhow::Error>)> {
+        let mut agent = self.with_memory(crate::memory::MemoryRuntime::from_config(config)?);
+        agent.route_utility_to(small)?;
+        Ok(
+            match mcp_bridge::ExtensionRuntime::load(
+                Some(config_home),
+                agent.workspace.root(),
+                agent.workspace.honored_mcp(),
+            ) {
+                Ok(extensions) => (agent.with_extensions(extensions), None),
+                Err(error) => (agent, Some(error)),
+            },
+        )
+    }
+
     /// Send utility calls to `small`, the profile `routing.small` resolves to
     /// (see [`builder_config::Stack::utility_target`]), or back to this agent's own model
     /// when it is `None`. Call it where an agent starts and whenever the

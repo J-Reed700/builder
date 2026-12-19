@@ -31,10 +31,11 @@ export function controls() {
   $('chat-error').hidden = !s.error; $('chat-error').textContent = s.error || '';
   $('archive-option').hidden = !app.selected;
   $('empty').hidden = app.items.length > 0 || busy(); $('chat-tools').hidden = !app.selected;
-  for (const id of ['rename', 'archive-chat', 'rewind', 'undo', 'compact']) $(id).disabled = pending || busy() || s.phase === 'maintaining' || !app.info;
+  for (const id of ['rename', 'archive-chat', 'rewind', 'undo', 'clear-chat', 'compact']) $(id).disabled = pending || busy() || s.phase === 'maintaining' || !app.info;
   const noUserTurn = !!archived || !app.items.some(e => e.active && e.message.role === 'user');
   $('rewind').disabled ||= noUserTurn;
   $('undo').disabled ||= noUserTurn;
+  $('clear-chat').disabled ||= noUserTurn;
   $('compact').disabled ||= !!archived || !!app.info?.pending;
   $('archive-chat').textContent = archived ? 'Restore chat' : 'Archive';
   // A chat started `--approval read-only` stays read-only on every run. The
@@ -51,7 +52,9 @@ export function controls() {
     app.unlockedApproval = undefined;
   }
   approvalSelect.disabled = !!app.readOnlyHost || chatLocked;
-  $('undo').textContent = app.readOnlyHost || chatLocked ? 'Undo last turn (files are not restored)' : 'Undo last turn and restore files';
+  const keepsFiles = app.readOnlyHost || chatLocked;
+  $('undo').textContent = keepsFiles ? 'Undo last turn (files are not restored)' : 'Undo last turn and restore files';
+  $('rewind').textContent = keepsFiles ? 'Rewind last turn (files are not restored)' : 'Rewind last turn and restore files';
   approvalSelect.title = chatLocked ? 'This chat was started with --approval read-only, so every run stays read-only' : app.approvalTitle || '';
   $('profile').disabled = !!app.selected || pending;
   $('model').disabled = pending || busy() || !!archived;

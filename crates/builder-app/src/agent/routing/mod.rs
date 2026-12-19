@@ -395,8 +395,10 @@ impl MacroPhaseRouter {
     /// and the profile the session is on stays the active one. A home config
     /// no longer has leaves the router on the session's profile.
     ///
-    /// A review `/escalate <profile>` asked for goes back to that profile. A
-    /// phase whose role the profile no longer names resumes as
+    /// A review `/escalate <profile>` asked for goes back to that profile, and
+    /// a review takes the reviewer again even where the session chose a model
+    /// ([`Self::starting_on_chosen_model`]): the escalation was the later
+    /// choice. A phase whose role the profile no longer names resumes as
     /// implementation, and a workflow without a reviewer to review with goes
     /// on implementing: the record is from when the profile said otherwise.
     pub fn restore(&mut self, saved: &RoutingRecord) {
@@ -431,7 +433,7 @@ impl MacroPhaseRouter {
             plan_mode: saved.plan_mode,
             escalated: saved.escalated && reviewing,
             reviewing: saved.reviewing && reviewing,
-            entered: self.standing.entered,
+            entered: self.standing.entered && !reviewing,
             refusal_told: false,
         };
         self.stall_handoff = saved.stall_handoff;
