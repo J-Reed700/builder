@@ -4,7 +4,9 @@
 //! pre-change state (`existed`, backup path + SHA-256, or `existed = false` for
 //! newly created files) so turn-linked `/undo` and `/rewind` can restore the
 //! workspace cleanly while keeping `.builder/backups/` bounded in count and
-//! disk footprint.
+//! disk footprint. The caps bound every backup: the oldest go first, except
+//! those the caller keeps (the current session's newest turn that changed
+//! files), so undo reaches as far back as the caps allow.
 
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -16,9 +18,9 @@ use std::{
 /// Relative directory inside the workspace where file backup snapshots live.
 pub const BACKUPS_REL_DIR: &str = ".builder/backups";
 /// Default maximum number of backup files retained in `.builder/backups/`.
-pub const DEFAULT_MAX_BACKUP_COUNT: usize = 128;
-/// Default maximum total bytes retained across `.builder/backups/` (32 MiB).
-pub const DEFAULT_MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_BACKUP_COUNT: usize = 1024;
+/// Default maximum total bytes retained across `.builder/backups/` (128 MiB).
+pub const DEFAULT_MAX_BACKUP_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Bounded retention caps for `.builder/backups/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +150,7 @@ pub fn validate_backup_path(workspace_root: &Path, backup_rel: &str) -> Result<P
     Ok(candidate)
 }
 
-/// Prune oldest unreferenced backup files in `.builder/backups/` until both
+/// Prune the oldest backup files in `.builder/backups/` until both
 /// `policy.max_count` and `policy.max_bytes` are satisfied.
 ///
 /// Any backup listed in `protected` (either as `.builder/backups/<name>` or

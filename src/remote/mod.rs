@@ -34,6 +34,16 @@ use std::{
     },
     time::Duration,
 };
+
+/// The host's shared state, read through a poisoned lock: every critical section inserts,
+/// removes or replaces whole values, so a panic caught elsewhere leaves
+/// nothing half-written and the host keeps serving (ARCHITECTURE.md, Ownership
+/// and cancellation).
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 use tokio::sync::{Semaphore, watch};
 
 pub struct RemoteOptions {
@@ -265,38 +275,28 @@ impl Shared {
         session: &str,
         permissions: &PermissionsConfig,
     ) -> Arc<Mutex<PermissionPolicy>> {
-        let policy = self
-            .policies
-            .lock()
-            .unwrap()
+        let policy = locked(&self.policies)
             .entry(session.to_owned())
             .or_default()
             .clone();
-        policy.lock().unwrap().reload_config(permissions);
+        locked(&policy).reload_config(permissions);
         policy
     }
     /// End every grant of `session`: they were given for the profile it was
     /// on.
     fn end_grants(&self, session: &str) {
-        if let Some(policy) = self.policies.lock().unwrap().get(session) {
-            policy.lock().unwrap().clear_session_grants();
+        if let Some(policy) = locked(&self.policies).get(session) {
+            locked(policy).clear_session_grants();
         }
     }
     /// Drop `session`'s policy when it holds no grant, so a chat that never
     /// asked for one leaves nothing in the map.
     fn forget_ungranted(&self, session: &str) {
         // Poisoned locks are read through: this runs while a panic unwinds.
-        let mut policies = self
-            .policies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ungranted = policies.get(session).is_some_and(|policy| {
-            policy
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .session_summary()
-                .is_none()
-        });
+        let mut policies = locked(&self.policies);
+        let ungranted = policies
+            .get(session)
+            .is_some_and(|policy| locked(policy).session_summary().is_none());
         if ungranted {
             policies.remove(session);
         }
@@ -304,7 +304,7 @@ impl Shared {
     /// Drop `session`'s policy, with its grants, when the chat is archived or
     /// gone, so the map follows the chats that can still run.
     fn forget_grants(&self, session: &str) {
-        self.policies.lock().unwrap().remove(session);
+        locked(&self.policies).remove(session);
     }
 }
 
@@ -422,8 +422,8 @@ impl RemoteControl {
     fn cancel(&self) {
         self.shared.closing.store(true, Ordering::Release);
         self.shared.subagents.stop_all();
-        for run in self.shared.registry.lock().unwrap().runs.values() {
-            if let Some(cancel) = &run.snapshot.lock().unwrap().cancel {
+        for run in locked(&self.shared.registry).runs.values() {
+            if let Some(cancel) = &locked(&run.snapshot).cancel {
                 let _ = cancel.send(true);
             }
         }

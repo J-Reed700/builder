@@ -4,6 +4,7 @@ use super::security::{
 };
 use super::storage::{DeviceRecord, save_device};
 use super::{CompletedEnrollment, INVITATION_LIFETIME, Invitation, MAX_INVITATIONS, Shared};
+use crate::locked;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
@@ -24,14 +25,14 @@ pub(super) async fn gateway_status(
         Ok(owner) => owner,
         Err(response) => return *response,
     };
-    let device = shared.device.lock().unwrap().clone();
+    let device = locked(&shared.device).clone();
     if device.as_ref().is_some_and(|device| device.owner != owner) {
         return problem(
             StatusCode::FORBIDDEN,
             "This gateway belongs to another user",
         );
     }
-    let connection = shared.connection.lock().unwrap().clone();
+    let connection = locked(&shared.connection).clone();
     let connected = match (&device, &connection) {
         (Some(device), Some(connection)) => {
             device.id == connection.device_id && connection.owner == owner
@@ -60,10 +61,7 @@ pub(super) async fn create_invitation(
     if let Err(response) = require_origin(&headers, &shared) {
         return *response;
     }
-    if shared
-        .device
-        .lock()
-        .unwrap()
+    if locked(&shared.device)
         .as_ref()
         .is_some_and(|device| device.owner != owner)
     {
@@ -74,7 +72,7 @@ pub(super) async fn create_invitation(
     }
     let code = secret();
     let now = Instant::now();
-    let mut invitations = shared.invitations.lock().unwrap();
+    let mut invitations = locked(&shared.invitations);
     invitations.retain(|_, invitation| invitation.expires > now);
     if invitations.len() >= MAX_INVITATIONS {
         return problem(StatusCode::TOO_MANY_REQUESTS, "Too many open invitations");
@@ -112,7 +110,7 @@ pub(super) fn authenticate_host(
     match credential {
         Credential::Enroll { code } => {
             ensure!(is_hex_secret(&code), "Pairing code is invalid or expired");
-            let mut invitations = shared.invitations.lock().unwrap();
+            let mut invitations = locked(&shared.invitations);
             let invitation = invitations
                 .get_mut(&hash(&code))
                 .filter(|invitation| invitation.expires > Instant::now())
@@ -136,7 +134,7 @@ pub(super) fn authenticate_host(
                 token_hash: hash(&token),
             };
             save_device(&shared.device_path, &device)?;
-            *shared.device.lock().unwrap() = Some(device);
+            *locked(&shared.device) = Some(device);
             invitation.enrollment = Some(CompletedEnrollment {
                 device_id: device_id.into(),
                 token: token.clone(),
@@ -148,10 +146,7 @@ pub(super) fn authenticate_host(
         }
         Credential::Device { token } => {
             ensure!(is_hex_secret(&token), "Device credential was rejected");
-            let device = shared
-                .device
-                .lock()
-                .unwrap()
+            let device = locked(&shared.device)
                 .clone()
                 .context("Pair this computer from the Builder dashboard")?;
             ensure!(device.id == device_id, "Device credential was rejected");
