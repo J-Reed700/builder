@@ -1,5 +1,6 @@
 //! Model-round orchestration. Persist only complete, validated responses.
-use super::execution::ToolRunPolicy;
+use super::calibration::{Calibration, RequestSize};
+use super::execution::{ToolRunPolicy, WorkflowHandoffSignal};
 use super::guard::{
     failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
@@ -391,19 +392,14 @@ struct LoopConfig {
     subagents: Option<Arc<SubagentManager>>,
 }
 
-async fn run_loop<P: Provider>(
-    mut access: Access<'_, P>,
-    store: &mut impl Repositories,
+async fn run_loop<P: Provider, S: Repositories>(
+    access: Access<'_, P>,
+    store: &mut S,
     emit: &mut dyn FnMut(AgentEvent),
     approve: &mut dyn FnMut(&Approval<'_>) -> bool,
     allowance: &mut OutputAllowance,
     config: LoopConfig,
 ) -> Result<()> {
-    let LoopConfig {
-        budget_end,
-        mode,
-        subagents,
-    } = config;
     if !pending(&store.messages(&access.agent().session)?) {
         return Ok(());
     }
@@ -411,7 +407,7 @@ async fn run_loop<P: Provider>(
         memory.reset_network();
     }
     let include_phase_handoff = access.workflow().is_some();
-    let mut setup = RunSetup::build(access.agent(), include_phase_handoff).await;
+    let setup = RunSetup::build(access.agent(), include_phase_handoff).await;
     let window = access.agent().effective_context().await;
     super::request_notes::announce(
         &access.agent().notes_shown,
@@ -419,247 +415,382 @@ async fn run_loop<P: Provider>(
         window,
         emit,
     );
-    let mut state = LoopState::default();
-    let mut reported_warnings = ReportedWarnings::default();
+    Turn {
+        access,
+        store,
+        emit,
+        approve,
+        allowance,
+        config,
+        include_phase_handoff,
+        setup,
+        state: LoopState::default(),
+        reported_warnings: ReportedWarnings::default(),
+    }
+    .run()
+    .await
+}
 
-    for round in 0.. {
-        if access.agent().max_rounds.is_some_and(|cap| round >= cap) {
-            break;
+/// Whether the loop goes on to another round or the turn is over.
+#[derive(PartialEq, Eq)]
+enum Next {
+    Round,
+    Done,
+}
+
+/// One run of the loop: the agent, its journal and the caller's callbacks,
+/// and what its rounds carry from one to the next.
+struct Turn<'t, 'a, P, S> {
+    access: Access<'a, P>,
+    store: &'t mut S,
+    emit: &'t mut dyn FnMut(AgentEvent),
+    approve: &'t mut dyn FnMut(&Approval<'_>) -> bool,
+    allowance: &'t mut OutputAllowance,
+    config: LoopConfig,
+    include_phase_handoff: bool,
+    setup: RunSetup,
+    state: LoopState,
+    reported_warnings: ReportedWarnings,
+}
+
+impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
+    async fn run(mut self) -> Result<()> {
+        for round in 0.. {
+            if self
+                .access
+                .agent()
+                .max_rounds
+                .is_some_and(|cap| round >= cap)
+            {
+                break;
+            }
+            let handoff = self.recover_tools().await?;
+            if self.hand_off(handoff).await? == Next::Done {
+                return Ok(());
+            }
+            let messages = self.store.messages(&self.access.agent().session)?;
+            if !pending(&messages) {
+                self.access.finish_turn(self.store)?;
+                return Ok(());
+            }
+            let history = self.store.history_messages(&self.access.agent().session)?;
+            let outcomes = self.store.tool_outcomes(&self.access.agent().session)?;
+            let (facts, mut round_plan) = self.plan_round(&history, &outcomes).await?;
+
+            let effective_context_tokens = self.access.agent().effective_context().await;
+            self.allowance.fit_to(effective_context_tokens);
+            // Room for the answer and its one larger retry.
+            if self.config.budget_end == BudgetEnd::Report
+                && self
+                    .access
+                    .agent()
+                    .tool_free_tokens(&*self.store, &messages)
+                    .saturating_add(self.allowance.largest_output())
+                    >= effective_context_tokens
+                        * usize::from(self.access.agent().profile.compact_at_percent)
+                        / 100
+            {
+                return Ok(());
+            }
+
+            let remaining = self.access.agent().max_rounds.map(|cap| cap - round);
+            self.ask_for_report(&mut round_plan, &history, &outcomes);
+            let workflow_guidance = self
+                .access
+                .workflow()
+                .filter(|wf| !wf.is_finished())
+                .map(AutomatedPlanWorkflow::runtime_guidance);
+            let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
+            let (request_messages, raw) = self
+                .access
+                .agent()
+                .prepare_request(
+                    self.store,
+                    RequestContext {
+                        messages: messages.clone(),
+                        history: &history,
+                        outcomes: &outcomes,
+                        definitions: &self.setup.definitions,
+                        parallel_notice: self.setup.parallel_notice.as_ref(),
+                        remaining,
+                        phase: &facts.phase,
+                        guidance,
+                        continuation: round_plan.continuation.take(),
+                        todo_packet: round_plan.todo_packet.take(),
+                        effective_context_tokens,
+                        plan_mode: self.config.mode.plan,
+                        reported_warnings: &mut self.reported_warnings,
+                    },
+                    self.allowance.tokens(),
+                    self.emit,
+                )
+                .await?;
+            let attempt = self.store.begin_attempt(&self.access.agent().session)?;
+            let (result, reported) = self.complete(&request_messages).await;
+            let recorded = self.calibrate(raw, reported);
+
+            match result {
+                Ok(message) => {
+                    // A response that completes ends here, whether it is saved
+                    // or rejected for another try: the next one earns its own
+                    // retry.
+                    self.allowance.next_response();
+                    match handle_model_response(
+                        self.access.agent(),
+                        self.store,
+                        Response {
+                            attempt,
+                            message,
+                            definitions: &self.setup.definitions,
+                        },
+                        &mut self.state,
+                        self.emit,
+                    )? {
+                        ResponseOutcome::Continue => continue,
+                        ResponseOutcome::Done => {
+                            if self.answered()? == Next::Done {
+                                return Ok(());
+                            }
+                        }
+                        ResponseOutcome::Committed => {}
+                    }
+                }
+                Err(error) => {
+                    self.retry(error, attempt, raw, recorded, effective_context_tokens)
+                        .await?;
+                }
+            }
         }
-        let handoff = access
+        if self.config.budget_end == BudgetEnd::Report {
+            self.recover_tools().await?;
+            return Ok(());
+        }
+        bail!(
+            "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
+            self.access.agent().max_rounds.unwrap_or_default()
+        )
+    }
+
+    /// Settle the tool calls the journal left open; a workflow stage that one
+    /// of them ended comes back as its handoff.
+    async fn recover_tools(&mut self) -> Result<Option<WorkflowHandoffSignal>> {
+        self.access
             .agent()
             .recover_tools(
-                store,
-                emit,
-                approve,
+                self.store,
+                self.emit,
+                self.approve,
                 ToolRunPolicy {
-                    plan_mode: mode.plan,
-                    implementation_handoff: access.implementation_handoff(),
-                    subagents: subagents.as_ref(),
-                    workflow: access.workflow(),
+                    plan_mode: self.config.mode.plan,
+                    implementation_handoff: self.access.implementation_handoff(),
+                    subagents: self.config.subagents.as_ref(),
+                    workflow: self.access.workflow(),
                 },
             )
-            .await?;
-        let decided = match (handoff, &mut access) {
+            .await
+    }
+
+    /// Carry out a route proposal; true when another profile now answers.
+    async fn route(&mut self, proposal: RouteProposal) -> Result<bool> {
+        route_round(
+            &mut self.access,
+            self.store,
+            proposal,
+            &mut self.setup,
+            self.allowance,
+            self.config.subagents.as_deref(),
+            self.include_phase_handoff,
+            self.emit,
+        )
+        .await
+    }
+
+    /// Apply the handoff a workflow stage ended with: on to the workflow's
+    /// next stage, or the turn's end with the workflow's final message.
+    async fn hand_off(&mut self, handoff: Option<WorkflowHandoffSignal>) -> Result<Next> {
+        let decided = match (handoff, &mut self.access) {
             (Some(signal), Access::Routed { router, .. }) => router.workflow_mut().map(|wf| {
                 let decision = wf.apply_handoff(signal.outcome, signal.summary);
                 (decision, wf.stage(), wf.max_review_cycles())
             }),
             _ => None,
         };
-        if let Some((decision, stage, max_cycles)) = decided {
-            match decision {
-                Ok(WorkflowDecision::Transition {
-                    next_stage,
-                    phase,
-                    reason,
-                    handoff_prompt,
-                    banner,
-                    ..
-                }) => {
-                    access.save_routing(store)?;
-                    emit(AgentEvent::WorkflowStageChanged {
-                        stage: next_stage.label().to_owned(),
-                        cycle: next_stage.cycle(),
-                        max_cycles,
-                        detail: banner,
-                    });
-                    if let Access::Routed { router, .. } = &access {
-                        let proposal = router.propose_workflow_phase(phase, reason)?;
-                        route_round(
-                            &mut access,
-                            store,
-                            proposal,
-                            &mut setup,
-                            allowance,
-                            subagents.as_deref(),
-                            include_phase_handoff,
-                            emit,
-                        )
-                        .await?;
-                    }
-                    store.append(
-                        &access.agent().session,
-                        &Message::text(Role::User, handoff_prompt),
-                    )?;
-                    state.counters = Counters::default();
-                    state.round = None;
+        let Some((decision, stage, max_cycles)) = decided else {
+            return Ok(Next::Round);
+        };
+        match decision {
+            Ok(WorkflowDecision::Transition {
+                next_stage,
+                phase,
+                reason,
+                handoff_prompt,
+                banner,
+                ..
+            }) => {
+                self.access.save_routing(self.store)?;
+                (self.emit)(AgentEvent::WorkflowStageChanged {
+                    stage: next_stage.label().to_owned(),
+                    cycle: next_stage.cycle(),
+                    max_cycles,
+                    detail: banner,
+                });
+                if let Access::Routed { router, .. } = &self.access {
+                    let proposal = router.propose_workflow_phase(phase, reason)?;
+                    self.route(proposal).await?;
                 }
-                Ok(WorkflowDecision::Finish {
-                    banner,
-                    final_message,
-                    ..
-                }) => {
-                    emit(AgentEvent::WorkflowStageChanged {
-                        stage: "done".to_owned(),
-                        cycle: stage.cycle(),
-                        max_cycles,
-                        detail: banner,
-                    });
-                    emit(AgentEvent::Model(Event::Delta(final_message.clone())));
-                    store.append(
-                        &access.agent().session,
-                        &Message::text(Role::Assistant, final_message),
-                    )?;
-                    access.finish_turn(store)?;
-                    return Ok(());
-                }
-                Err(reason) => {
-                    emit(AgentEvent::MemoryNotice(reason));
-                }
+                self.store.append(
+                    &self.access.agent().session,
+                    &Message::text(Role::User, handoff_prompt),
+                )?;
+                self.state.counters = Counters::default();
+                self.state.round = None;
             }
+            Ok(WorkflowDecision::Finish {
+                banner,
+                final_message,
+                ..
+            }) => {
+                (self.emit)(AgentEvent::WorkflowStageChanged {
+                    stage: "done".to_owned(),
+                    cycle: stage.cycle(),
+                    max_cycles,
+                    detail: banner,
+                });
+                (self.emit)(AgentEvent::Model(Event::Delta(final_message.clone())));
+                self.store.append(
+                    &self.access.agent().session,
+                    &Message::text(Role::Assistant, final_message),
+                )?;
+                self.access.finish_turn(self.store)?;
+                return Ok(Next::Done);
+            }
+            Err(reason) => (self.emit)(AgentEvent::MemoryNotice(reason)),
         }
-        let messages = store.messages(&access.agent().session)?;
-        if !pending(&messages) {
-            access.finish_turn(store)?;
-            return Ok(());
-        }
-        let history = store.history_messages(&access.agent().session)?;
-        let outcomes = store.tool_outcomes(&access.agent().session)?;
-        let mut facts =
-            RoundFacts::new(access.agent(), &history, &outcomes, access.stall_handoff());
+        Ok(Next::Round)
+    }
+
+    /// Analyze the round against the journal, and route it first when the
+    /// router would have another profile answer it.
+    async fn plan_round<'m>(
+        &mut self,
+        history: &'m [Message],
+        outcomes: &'m HashMap<String, ToolOutcome>,
+    ) -> Result<(RoundFacts<'m>, RoundPlan)> {
+        let mut facts = RoundFacts::new(
+            self.access.agent(),
+            history,
+            outcomes,
+            self.access.stall_handoff(),
+        );
         // A round analyzed again, after an output-limit retry or a rejected
         // response, starts from the counters its first analysis started from
         // and does not repeat the events that analysis announced; otherwise
         // one stalled round would count as several.
-        let reentered = state.round.is_some_and(|(len, _)| len == history.len());
-        let round_start = match state.round {
+        let reentered = self
+            .state
+            .round
+            .is_some_and(|(len, _)| len == history.len());
+        let round_start = match self.state.round {
             Some((len, counters)) if len == history.len() => counters,
-            _ => state.counters,
+            _ => self.state.counters,
         };
-        state.round = Some((history.len(), round_start));
+        self.state.round = Some((history.len(), round_start));
         let analysis = analyze_round(
-            access.agent(),
+            self.access.agent(),
             &facts,
             round_start,
-            state.markup_rejections > 0,
+            self.state.markup_rejections > 0,
         );
-        state.counters = analysis.counters;
+        self.state.counters = analysis.counters;
         if !reentered {
-            analysis.events.into_iter().for_each(&mut *emit);
+            analysis.events.into_iter().for_each(&mut *self.emit);
         }
         let mut round_plan = analysis.plan;
 
         // Evaluate swap-minimizing macro-phase routing BEFORE dispatching the
         // model request, so Planner → (single swap) → Implementer and optional
         // cloud escalation happen cleanly on phase boundaries.
-        if let Access::Routed { router, .. } = &access {
-            let proposal = router.propose_round(facts.signal(&state))?;
-            let stall_escalation = proposal
-                .transition()
-                .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
-            if route_round(
-                &mut access,
-                store,
-                proposal,
-                &mut setup,
-                allowance,
-                subagents.as_deref(),
-                include_phase_handoff,
-                emit,
-            )
-            .await?
-            {
-                // The round's guidance, tools and thresholds must describe the
-                // profile that will answer it. Analyze again from the counters
-                // the round began with; its events were already announced. A
-                // reviewer brought in by a stall starts from a clean slate, not
-                // from the stall that brought it.
-                let mut counters = round_start;
-                if stall_escalation {
-                    counters.stall_recoveries = 0;
-                    counters.failure_recoveries = 0;
-                    if let Access::Routed { router, .. } = &mut access {
-                        router.record_stall_handoff(history.len());
-                    }
-                    access.save_routing(store)?;
+        let Access::Routed { router, .. } = &self.access else {
+            return Ok((facts, round_plan));
+        };
+        let proposal = router.propose_round(facts.signal(&self.state))?;
+        let stall_escalation = proposal
+            .transition()
+            .is_some_and(|transition| transition.reason == TransitionReason::StallEscalation);
+        if self.route(proposal).await? {
+            // The round's guidance, tools and thresholds must describe the
+            // profile that will answer it. Analyze again from the counters
+            // the round began with; its events were already announced. A
+            // reviewer brought in by a stall starts from a clean slate, not
+            // from the stall that brought it.
+            let mut counters = round_start;
+            if stall_escalation {
+                counters.stall_recoveries = 0;
+                counters.failure_recoveries = 0;
+                if let Access::Routed { router, .. } = &mut self.access {
+                    router.record_stall_handoff(history.len());
                 }
-                facts =
-                    RoundFacts::new(access.agent(), &history, &outcomes, access.stall_handoff());
-                let reanalysis = analyze_round(
-                    access.agent(),
-                    &facts,
-                    counters,
-                    state.markup_rejections > 0,
-                );
-                state.counters = reanalysis.counters;
-                round_plan = reanalysis.plan;
+                self.access.save_routing(self.store)?;
             }
+            facts = RoundFacts::new(
+                self.access.agent(),
+                history,
+                outcomes,
+                self.access.stall_handoff(),
+            );
+            let reanalysis = analyze_round(
+                self.access.agent(),
+                &facts,
+                counters,
+                self.state.markup_rejections > 0,
+            );
+            self.state.counters = reanalysis.counters;
+            round_plan = reanalysis.plan;
         }
+        Ok((facts, round_plan))
+    }
 
-        let effective_context_tokens = access.agent().effective_context().await;
-        allowance.fit_to(effective_context_tokens);
-        // Room for the answer and its one larger retry.
-        if budget_end == BudgetEnd::Report
-            && access
-                .agent()
-                .tool_free_tokens(store, &messages)
-                .saturating_add(allowance.largest_output())
-                >= effective_context_tokens * usize::from(access.agent().profile.compact_at_percent)
-                    / 100
-        {
-            return Ok(());
-        }
-
-        let remaining = access.agent().max_rounds.map(|cap| cap - round);
-        let owes_report = access.agent().review.is_some()
-            && !crate::review::report::standing(&history, &outcomes).1;
-        if owes_report && state.review_answers_rejected > 0 {
+    /// A review that still owes its report ends with that report: if a prose
+    /// answer was sent back, remind the model to call `review_report`.
+    fn ask_for_report(
+        &self,
+        round_plan: &mut RoundPlan,
+        history: &[Message],
+        outcomes: &HashMap<String, ToolOutcome>,
+    ) {
+        let owes_report = self.access.agent().review.is_some()
+            && !crate::review::report::standing(history, outcomes).1;
+        if owes_report && self.state.review_answers_rejected > 0 {
             // The rejected answer left the journal as it was: without this
             // the request would be the one that produced it.
+            let rejected = self.state.review_answers_rejected;
             let note = Message::text(
                 Role::System,
                 format!(
-                    "Sent back {} time{}: a final answer does not end a review. Call review_report.",
-                    state.review_answers_rejected,
-                    if state.review_answers_rejected == 1 {
-                        ""
-                    } else {
-                        "s"
-                    }
+                    "Sent back {rejected} time{}: a final answer does not end a review. Call review_report.",
+                    if rejected == 1 { "" } else { "s" }
                 ),
             );
             round_plan.guidance = combine_guidance(Some(note), round_plan.guidance.take());
         }
-        let workflow_guidance = access
-            .workflow()
-            .filter(|wf| !wf.is_finished())
-            .map(AutomatedPlanWorkflow::runtime_guidance);
-        let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
-        let (request_messages, raw) = access
-            .agent()
-            .prepare_request(
-                store,
-                RequestContext {
-                    messages: messages.clone(),
-                    history: &history,
-                    outcomes: &outcomes,
-                    definitions: &setup.definitions,
-                    parallel_notice: setup.parallel_notice.as_ref(),
-                    remaining,
-                    phase: &facts.phase,
-                    guidance,
-                    continuation: round_plan.continuation.take(),
-                    todo_packet: round_plan.todo_packet.take(),
-                    effective_context_tokens,
-                    plan_mode: mode.plan,
-                    reported_warnings: &mut reported_warnings,
-                },
-                allowance.tokens(),
-                emit,
-            )
-            .await?;
-        let attempt = store.begin_attempt(&access.agent().session)?;
+    }
+
+    /// Send the round's request and stream its response, with the prompt
+    /// size the server reported. What the response used is recorded even
+    /// when it is then rejected or cut off.
+    async fn complete(&mut self, request: &[Message]) -> (Result<Message>, Option<usize>) {
         let mut reported = None;
         let mut tally = usage::Tally::default();
-        let result = access
+        let emit = &mut *self.emit;
+        let result = self
+            .access
             .agent()
             .provider
             .complete_with_runtime(
-                &setup.runtime,
-                &request_messages,
-                &setup.definitions,
-                allowance.tokens(),
+                &self.setup.runtime,
+                request,
+                &self.setup.definitions,
+                self.allowance.tokens(),
                 &mut |event| {
                     tally.observe(&event);
                     // A later report without prompt tokens, such as an
@@ -673,156 +804,116 @@ async fn run_loop<P: Provider>(
                 },
             )
             .await;
-        // A response is recorded even when it is then rejected or cut off.
         if let Err(error) = usage::record_usage(
-            store,
-            &access.agent().session,
-            &access.agent().profile,
+            self.store,
+            &self.access.agent().session,
+            &self.access.agent().profile,
             tally,
         ) {
-            emit(AgentEvent::MemoryNotice(format!(
+            (self.emit)(AgentEvent::MemoryNotice(format!(
                 "Model usage not recorded: {error:#}"
             )));
         }
-        // Even a response cut off at the output limit reports its prompt.
-        // Calibration is advisory: failing to save it must not lose the
-        // response.
-        let recorded =
-            reported.and_then(
-                |reported| match access.agent().record_usage(store, raw, reported) {
-                    Ok(calibration) => Some(calibration),
-                    Err(error) => {
-                        emit(AgentEvent::MemoryNotice(format!(
-                            "Prompt-size calibration not saved: {error:#}"
-                        )));
-                        None
-                    }
-                },
-            );
+        (result, reported)
+    }
 
-        match result {
-            Ok(message) => {
-                // A response that completes ends here, whether it is saved or
-                // rejected for another try: the next one earns its own retry.
-                allowance.next_response();
-                match handle_model_response(
-                    access.agent(),
-                    store,
-                    Response {
-                        attempt,
-                        message,
-                        definitions: &setup.definitions,
-                    },
-                    &mut state,
-                    emit,
-                )? {
-                    ResponseOutcome::Continue => continue,
-                    ResponseOutcome::Done => {
-                        let nudge = match &mut access {
-                            Access::Routed { router, .. } => router
-                                .workflow_mut()
-                                .and_then(AutomatedPlanWorkflow::take_plain_text_nudge),
-                            Access::Fixed(_) => None,
-                        };
-                        if let Some(nudge) = nudge {
-                            store.append(
-                                &access.agent().session,
-                                &Message::text(Role::User, nudge),
-                            )?;
-                            continue;
-                        }
-                        access.finish_turn(store)?;
-                        return Ok(());
-                    }
-                    ResponseOutcome::Committed => {}
-                }
-            }
+    /// The calibration the prompt size the server `reported` makes. Even a
+    /// response cut off at the output limit reports its prompt. Calibration
+    /// is advisory: failing to save it must not lose the response.
+    fn calibrate(&mut self, raw: RequestSize, reported: Option<usize>) -> Option<Calibration> {
+        let reported = reported?;
+        match self.access.agent().record_usage(self.store, raw, reported) {
+            Ok(calibration) => Some(calibration),
             Err(error) => {
-                store.finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
-                // The server refused the pictures: remember it, say so once,
-                // and go round again, which sends their markers instead. A
-                // request with no pictures left cannot be refused for them.
-                if error.is::<builder_provider::ImagesRejected>() && access.agent().refuse_images()
-                {
-                    emit(super::images::refusal_notice(&access.agent().profile.model));
-                    continue;
-                }
-                // One bounded retry per response with more generation room.
-                // Partial text and tool calls from the failed attempt stay
-                // discarded.
-                if error.is::<OutputLimit>()
-                    && let Some(budget) = allowance.grow(
-                        effective_context_tokens.saturating_sub(
-                            recorded
-                                .unwrap_or_else(|| access.agent().load_calibration(store))
-                                .count(raw)
-                                .total()
-                                .saturating_add(CONTEXT_HEADROOM),
-                        ),
-                    )
-                {
-                    emit(AgentEvent::OutputRecovery { budget });
-                    continue;
-                }
-                // The endpoint kept failing after its own retries: another
-                // target the user configured may answer.
-                if error.is::<TransientFailure>()
-                    && let Access::Routed { router, .. } = &access
-                {
-                    match router.propose_fallback(&error) {
-                        Ok(Some(proposal)) => {
-                            match route_round(
-                                &mut access,
-                                store,
-                                proposal,
-                                &mut setup,
-                                allowance,
-                                subagents.as_deref(),
-                                include_phase_handoff,
-                                emit,
-                            )
-                            .await
-                            {
-                                Ok(_) => continue,
-                                Err(switch) => {
-                                    return Err(error
-                                        .context(format!("The fallback failed too: {switch:#}")));
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        // The failure that ended the run stays the error; the
-                        // reason no fallback was used goes with it.
-                        Err(why) => {
-                            return Err(error.context(format!("No fallback was used: {why:#}")));
-                        }
-                    }
-                }
-                return Err(error);
+                (self.emit)(AgentEvent::MemoryNotice(format!(
+                    "Prompt-size calibration not saved: {error:#}"
+                )));
+                None
             }
         }
     }
-    if budget_end == BudgetEnd::Report {
-        access
-            .agent()
-            .recover_tools(
-                store,
-                emit,
-                approve,
-                ToolRunPolicy {
-                    plan_mode: mode.plan,
-                    implementation_handoff: access.implementation_handoff(),
-                    subagents: subagents.as_ref(),
-                    workflow: access.workflow(),
-                },
-            )
-            .await?;
-        return Ok(());
+
+    /// The model answered and the turn is over, unless the workflow sends a
+    /// plain-text answer back with a nudge.
+    fn answered(&mut self) -> Result<Next> {
+        let nudge = match &mut self.access {
+            Access::Routed { router, .. } => router
+                .workflow_mut()
+                .and_then(AutomatedPlanWorkflow::take_plain_text_nudge),
+            Access::Fixed(_) => None,
+        };
+        if let Some(nudge) = nudge {
+            self.store.append(
+                &self.access.agent().session,
+                &Message::text(Role::User, nudge),
+            )?;
+            return Ok(Next::Round);
+        }
+        self.access.finish_turn(self.store)?;
+        Ok(Next::Done)
     }
-    bail!(
-        "Stopped at the requested limit of {} model rounds. Work remains pending and saved; /retry continues it.",
-        access.agent().max_rounds.unwrap_or_default()
-    )
+
+    /// Go round again after a failed request when another try can answer:
+    /// without the pictures the server refused, with more room for output, or
+    /// on a fallback target. Otherwise the failure ends the run.
+    async fn retry(
+        &mut self,
+        error: anyhow::Error,
+        attempt: i64,
+        raw: RequestSize,
+        recorded: Option<Calibration>,
+        effective_context_tokens: usize,
+    ) -> Result<()> {
+        self.store
+            .finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
+        // The server refused the pictures: remember it, say so once, and go
+        // round again, which sends their markers instead. A request with no
+        // pictures left cannot be refused for them.
+        if error.is::<builder_provider::ImagesRejected>() && self.access.agent().refuse_images() {
+            (self.emit)(super::images::refusal_notice(
+                &self.access.agent().profile.model,
+            ));
+            return Ok(());
+        }
+        // One bounded retry per response with more generation room. Partial
+        // text and tool calls from the failed attempt stay discarded.
+        if error.is::<OutputLimit>() {
+            let calibration =
+                recorded.unwrap_or_else(|| self.access.agent().load_calibration(&*self.store));
+            let used = calibration
+                .count(raw)
+                .total()
+                .saturating_add(CONTEXT_HEADROOM);
+            if let Some(budget) = self
+                .allowance
+                .grow(effective_context_tokens.saturating_sub(used))
+            {
+                (self.emit)(AgentEvent::OutputRecovery { budget });
+                return Ok(());
+            }
+        }
+        // The endpoint kept failing after its own retries: another target the
+        // user configured may answer.
+        if error.is::<TransientFailure>()
+            && let Access::Routed { router, .. } = &self.access
+        {
+            match router.propose_fallback(&error) {
+                Ok(Some(proposal)) => {
+                    return match self.route(proposal).await {
+                        Ok(_) => Ok(()),
+                        Err(switch) => {
+                            Err(error.context(format!("The fallback failed too: {switch:#}")))
+                        }
+                    };
+                }
+                Ok(None) => {}
+                // The failure that ended the run stays the error; the reason
+                // no fallback was used goes with it.
+                Err(why) => return Err(error.context(format!("No fallback was used: {why:#}"))),
+            }
+        }
+        Err(error)
+    }
 }
 
 fn combine_guidance(workflow: Option<Message>, round: Option<Message>) -> Option<Message> {

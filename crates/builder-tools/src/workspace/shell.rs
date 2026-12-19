@@ -4,10 +4,10 @@
 use crate::{
     security::redact,
     security::sandbox::{self, SandboxPolicy},
-    text::head_tail_excerpt,
     workspace::spill::{self, MAX_SPILL_FILE_BYTES, SPILL_THRESHOLD_BYTES},
 };
 use anyhow::{Context, Result};
+use builder_core::text::excerpt;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -257,11 +257,12 @@ impl Capture {
         saved.extend(&self.tail);
         // Invalid UTF-8 expands to replacement characters. Bound the rendered
         // text too, so one binary stream cannot consume the other's budget.
-        head_tail_excerpt(
+        excerpt(
             &String::from_utf8_lossy(&saved),
             MAX_STREAM_OUTPUT,
             "\n[... middle truncated ...]\n",
         )
+        .into_owned()
     }
 }
 

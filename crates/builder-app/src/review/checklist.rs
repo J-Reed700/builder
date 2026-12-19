@@ -85,7 +85,11 @@ pub fn bullets(markdown: &str) -> Vec<String> {
     }
     items
         .into_iter()
-        .map(|text| super::clip(text.trim(), MAX_ITEM_BYTES).0.to_owned())
+        .map(|text| {
+            builder_core::text::clip(text.trim(), MAX_ITEM_BYTES)
+                .0
+                .to_owned()
+        })
         .filter(|text| !text.is_empty())
         .collect()
 }

@@ -42,9 +42,7 @@ pub(crate) async fn run_once(
     // The prompt is a new instruction: a paused automated workflow ends once
     // it is saved. Plan mode and a review stand.
     let sent = super::submit_prepared(agent, store, prepared);
-    if super::in_journal(&sent) {
-        state.router.end_workflow();
-    }
+    state.person_sent(&sent);
     let run = match sent {
         Ok(()) => drive_session(agent, store, false, &mut state, None).await,
         Err(error) => Err(error),

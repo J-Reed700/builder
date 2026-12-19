@@ -3,6 +3,7 @@ pub mod consolidation;
 mod evidence;
 mod extraction;
 pub mod guard;
+mod idle;
 pub mod ops;
 mod retrieval;
 mod tools;
@@ -22,6 +23,7 @@ pub use guard::{
     IdleExtractionDecision, IdleExtractionGuardInput, check_idle_extraction_guard,
     evaluate_idle_extraction_guard, resolve_extraction_profile,
 };
+pub use idle::{IdleExtraction, IdlePass};
 pub use tools::{definitions, is_memory};
 
 pub struct MemoryRuntime {
@@ -62,13 +64,8 @@ impl MemoryRuntime {
     }
 }
 
+/// `text` within `max` bytes, a cut marked as an excerpt of a message that is
+/// kept whole elsewhere.
 fn bounded(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.into();
-    }
-    let mut end = max.saturating_sub(40);
-    while !text.is_char_boundary(end) {
-        end -= 1
-    }
-    format!("{} [excerpt; original retained]", &text[..end])
+    builder_core::text::clip_marked(text, max, " [excerpt; original retained]").into_owned()
 }

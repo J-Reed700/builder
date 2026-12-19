@@ -564,30 +564,14 @@ fn fold_bulky_tool_output(content: &str, tool_name: Option<&str>, seq: Option<i6
         original_pointer(seq)
     );
 
-    let mut head_end = MICRO_COMPACT_FOLD_HEAD_BYTES.min(content.len());
-    while head_end > 0 && !content.is_char_boundary(head_end) {
-        head_end -= 1;
+    match builder_core::text::head_and_tail(
+        content,
+        MICRO_COMPACT_FOLD_HEAD_BYTES,
+        MICRO_COMPACT_FOLD_TAIL_BYTES,
+    ) {
+        Some((head, tail)) => format!("{head}{marker}{tail}"),
+        None => content.to_owned(),
     }
-    if let Some(nl) = content[..head_end].rfind('\n')
-        && nl >= MICRO_COMPACT_FOLD_HEAD_BYTES / 2
-    {
-        head_end = nl;
-    }
-
-    let mut tail_start = content.len().saturating_sub(MICRO_COMPACT_FOLD_TAIL_BYTES);
-    while tail_start < content.len() && !content.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    if let Some(nl) = content[tail_start..].find('\n')
-        && nl <= MICRO_COMPACT_FOLD_TAIL_BYTES / 2
-    {
-        tail_start = (tail_start + nl + 1).min(content.len());
-    }
-
-    if tail_start <= head_end {
-        return content.to_owned();
-    }
-    format!("{}{marker}{}", &content[..head_end], &content[tail_start..])
 }
 
 #[cfg(test)]
