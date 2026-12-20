@@ -30,6 +30,16 @@ pub(super) struct WorkflowHandoffSignal {
     pub summary: String,
 }
 
+/// Parameters for dispatching a worktree-isolated subagent action.
+struct WorktreeDispatch<'a> {
+    description: &'a str,
+    prompt: &'a str,
+    isolation: Option<&'a str>,
+    apply_patch: bool,
+    model: Option<&'a str>,
+    background: Option<bool>,
+}
+
 /// Parameters for spawning a subagent via [`SubagentManager`].
 struct ManagedSubagentCall<'a> {
     call: &'a ToolCall,
@@ -143,16 +153,7 @@ impl<P: Provider> Agent<P> {
         // before malformed or ambiguous legacy data can disguise it.
         for call in &assistant.tool_calls {
             if store.tool_run_state(&self.session, &call.id)? == ToolRunState::Started {
-                let result = store.tool_result(&self.session, &call.id)?.unwrap_or_else(|| "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into());
-                store.complete_tool_with_outcome(
-                    &self.session,
-                    &call.id,
-                    &result,
-                    ToolOutcome::Uncertain,
-                )?;
-                bail!(
-                    "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
-                );
+                return self.fail_started_tool_uncertain(store, &call.id);
             }
         }
         if let Some(id) = invalid_tool_call_id(&assistant.tool_calls) {
@@ -198,16 +199,7 @@ impl<P: Provider> Agent<P> {
             match store.tool_run_state(&self.session, &call.id)? {
                 ToolRunState::Unclaimed => {}
                 ToolRunState::Started => {
-                    let result = store.tool_result(&self.session, &call.id)?.unwrap_or_else(|| "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into());
-                    store.complete_tool_with_outcome(
-                        &self.session,
-                        &call.id,
-                        &result,
-                        ToolOutcome::Uncertain,
-                    )?;
-                    bail!(
-                        "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
-                    );
+                    return self.fail_started_tool_uncertain(store, &call.id);
                 }
                 ToolRunState::Finished => finished.push(*call),
             }
@@ -295,6 +287,27 @@ impl<P: Provider> Agent<P> {
             tokio::task::yield_now().await;
         }
         Ok(handoff_signal)
+    }
+
+    /// Record an interrupted `Started` tool call as `Uncertain` and halt recovery
+    /// so no subsequent action can replay or mask a possible side effect.
+    fn fail_started_tool_uncertain<T>(
+        &self,
+        store: &mut impl ExecutionRepository,
+        call_id: &str,
+    ) -> Result<T> {
+        let result = store.tool_result(&self.session, call_id)?.unwrap_or_else(|| {
+            "ERROR: Execution uncertain after interruption. This tool will NOT be rerun automatically. Ask the user to inspect any side effects before issuing further mutations.".into()
+        });
+        store.complete_tool_with_outcome(
+            &self.session,
+            call_id,
+            &result,
+            ToolOutcome::Uncertain,
+        )?;
+        bail!(
+            "An interrupted tool has an uncertain outcome. Its status is saved. Inspect the workspace before /retry."
+        )
     }
 
     /// Run the `PreToolUse` hooks for every admitted call. This is the one
@@ -936,41 +949,7 @@ impl<P: Provider> Agent<P> {
         let mut worktree_outcome = ToolOutcome::Succeeded;
         let mut handoff_signal: Option<WorkflowHandoffSignal> = None;
         let execution = match action {
-            Action::Research { request } => {
-                if self.memory.is_none()
-                    && matches!(
-                        request,
-                        builder_core::domain::research::Request::Learn { .. }
-                            | builder_core::domain::research::Request::Recall { .. }
-                    )
-                {
-                    Err(anyhow::anyhow!(
-                        "Memory is disabled; procedural learning/recall is unavailable"
-                    ))
-                } else {
-                    let metered = usage::Metered::new(&self.provider);
-                    let result = crate::research::execute_with_settings(
-                        &metered,
-                        store,
-                        &self.session,
-                        &self.workspace,
-                        request,
-                        self.effective_context().await,
-                        &self.profile.pipeline,
-                    )
-                    .await;
-                    // Recorded even when the analysis was then rejected.
-                    match usage::record_usage(
-                        store,
-                        &self.session,
-                        &self.profile,
-                        metered.into_tally(),
-                    ) {
-                        Ok(()) => result,
-                        Err(error) => result.and(Err(error)),
-                    }
-                }
-            }
+            Action::Research { request } => self.execute_research(store, request).await,
             Action::CodeSearch { query, limit } => {
                 crate::code_index::search(
                     store,
@@ -987,44 +966,17 @@ impl<P: Provider> Agent<P> {
                 summary,
                 items,
                 findings,
-            } => match &self.review {
-                None => Err(anyhow::anyhow!(
-                    "review_report is only available while /review runs"
-                )),
-                Some(brief) => {
-                    let metered = usage::Metered::new(&self.provider);
-                    let result = async {
-                        let history = store.history_messages(&self.session)?;
-                        let outcomes = store.tool_outcomes(&self.session)?;
-                        crate::review::report::submit(
-                            &metered,
-                            crate::review::report::Room {
-                                context_tokens: self.effective_context().await,
-                                settings: &self.profile.pipeline,
-                            },
-                            brief,
-                            &history,
-                            &outcomes,
-                            crate::review::report::Report {
-                                summary,
-                                items,
-                                findings,
-                            },
-                        )
-                        .await
-                    }
-                    .await;
-                    match usage::record_usage(
-                        store,
-                        &self.session,
-                        &self.profile,
-                        metered.into_tally(),
-                    ) {
-                        Ok(()) => result,
-                        Err(error) => result.and(Err(error)),
-                    }
-                }
-            },
+            } => {
+                self.execute_review_report(
+                    store,
+                    crate::review::report::Report {
+                        summary,
+                        items,
+                        findings,
+                    },
+                )
+                .await
+            }
             Action::TodoWrite { .. } if !self.profile.pipeline.todos => Err(anyhow::anyhow!(
                 "The todo list is disabled by pipeline configuration"
             )),
@@ -1036,68 +988,28 @@ impl<P: Provider> Agent<P> {
                 model,
                 background,
             } => {
-                if !self.profile.pipeline.subagents {
-                    Err(anyhow::anyhow!(
-                        "Subagents are disabled by pipeline configuration"
-                    ))
-                } else if isolation.as_deref() != Some("worktree") {
-                    Err(anyhow::anyhow!(
-                        "apply_patch is only supported when isolation is \"worktree\""
-                    ))
-                } else {
-                    if *apply_patch && let Ok(referenced) = store.backups_to_keep(&self.session) {
-                        self.workspace.set_protected_backups(referenced);
+                match self
+                    .execute_worktree_subagent(
+                        store,
+                        entry.call,
+                        policy.subagents,
+                        WorktreeDispatch {
+                            description,
+                            prompt,
+                            isolation: isolation.as_deref(),
+                            apply_patch: *apply_patch,
+                            model: model.as_deref(),
+                            background: *background,
+                        },
+                        emit,
+                    )
+                    .await
+                {
+                    Ok((report, outcome)) => {
+                        worktree_outcome = outcome;
+                        Ok(report)
                     }
-                    let managed = if let Some(manager) = policy.subagents {
-                        let capacity = self.provider.parallel_capacity().await;
-                        self.dispatch_managed_subagent(
-                            store,
-                            manager,
-                            ManagedSubagentCall {
-                                call: entry.call,
-                                description,
-                                prompt,
-                                isolation: SubagentIsolation::Worktree,
-                                apply_patch: *apply_patch,
-                                model: model.as_deref(),
-                                background: *background,
-                                capacity,
-                            },
-                        )
-                        .await
-                    } else {
-                        Ok(None)
-                    };
-                    match managed {
-                        Ok(Some((report, outcome))) => {
-                            worktree_outcome = outcome;
-                            Ok(report)
-                        }
-                        Err(error) => Err(error),
-                        Ok(None) => {
-                            let emit_cell = std::cell::RefCell::new(emit);
-                            match self
-                                .delegate_worktree(
-                                    store,
-                                    entry.call,
-                                    WorktreeSubagentRequest {
-                                        description,
-                                        prompt,
-                                        apply_patch: *apply_patch,
-                                        model: model.as_deref(),
-                                    },
-                                    &emit_cell,
-                                )
-                                .await
-                            {
-                                Ok(outcome) => {
-                                    worktree_outcome = outcome.outcome;
-                                    Ok(outcome.report)
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                    }
+                    Err(error) => Err(error),
                 }
             }
             action if crate::memory::is_memory(action) => match &self.memory {
@@ -1195,6 +1107,136 @@ impl<P: Provider> Agent<P> {
                 )
             }
         }
+    }
+
+    /// Record usage tallied during a metered helper operation, preserving any
+    /// primary error from the operation itself.
+    fn finish_metered<T>(
+        &self,
+        store: &mut impl builder_core::domain::usage::UsageRepository,
+        metered: usage::Metered<'_, P>,
+        result: Result<T>,
+    ) -> Result<T> {
+        match usage::record_usage(store, &self.session, &self.profile, metered.into_tally()) {
+            Ok(()) => result,
+            Err(error) => result.and(Err(error)),
+        }
+    }
+
+    async fn execute_research(
+        &self,
+        store: &mut impl Repositories,
+        request: &builder_core::domain::research::Request,
+    ) -> Result<String> {
+        if self.memory.is_none()
+            && matches!(
+                request,
+                builder_core::domain::research::Request::Learn { .. }
+                    | builder_core::domain::research::Request::Recall { .. }
+            )
+        {
+            bail!("Memory is disabled; procedural learning/recall is unavailable");
+        }
+        let metered = usage::Metered::new(&self.provider);
+        let result = crate::research::execute_with_settings(
+            &metered,
+            store,
+            &self.session,
+            &self.workspace,
+            request,
+            self.effective_context().await,
+            &self.profile.pipeline,
+        )
+        .await;
+        // Recorded even when the analysis was then rejected.
+        self.finish_metered(store, metered, result)
+    }
+
+    async fn execute_review_report(
+        &self,
+        store: &mut impl Repositories,
+        report: crate::review::report::Report<'_>,
+    ) -> Result<String> {
+        let Some(brief) = &self.review else {
+            bail!("review_report is only available while /review runs");
+        };
+        let metered = usage::Metered::new(&self.provider);
+        let result = async {
+            let history = store.history_messages(&self.session)?;
+            let outcomes = store.tool_outcomes(&self.session)?;
+            crate::review::report::submit(
+                &metered,
+                crate::review::report::Room {
+                    context_tokens: self.effective_context().await,
+                    settings: &self.profile.pipeline,
+                },
+                brief,
+                &history,
+                &outcomes,
+                report,
+            )
+            .await
+        }
+        .await;
+        self.finish_metered(store, metered, result)
+    }
+
+    async fn execute_worktree_subagent(
+        &self,
+        store: &mut impl Repositories,
+        call: &ToolCall,
+        subagents: Option<&Arc<SubagentManager>>,
+        req: WorktreeDispatch<'_>,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(String, ToolOutcome)> {
+        if !self.profile.pipeline.subagents {
+            bail!("Subagents are disabled by pipeline configuration");
+        }
+        if req.isolation != Some("worktree") {
+            bail!("apply_patch is only supported when isolation is \"worktree\"");
+        }
+        if req.apply_patch
+            && let Ok(referenced) = store.backups_to_keep(&self.session)
+        {
+            self.workspace.set_protected_backups(referenced);
+        }
+        if let Some(manager) = subagents {
+            let capacity = self.provider.parallel_capacity().await;
+            if let Some(managed) = self
+                .dispatch_managed_subagent(
+                    store,
+                    manager,
+                    ManagedSubagentCall {
+                        call,
+                        description: req.description,
+                        prompt: req.prompt,
+                        isolation: SubagentIsolation::Worktree,
+                        apply_patch: req.apply_patch,
+                        model: req.model,
+                        background: req.background,
+                        capacity,
+                    },
+                )
+                .await?
+            {
+                return Ok(managed);
+            }
+        }
+        let emit_cell = std::cell::RefCell::new(emit);
+        let outcome = self
+            .delegate_worktree(
+                store,
+                call,
+                WorktreeSubagentRequest {
+                    description: req.description,
+                    prompt: req.prompt,
+                    apply_patch: req.apply_patch,
+                    model: req.model,
+                },
+                &emit_cell,
+            )
+            .await?;
+        Ok((outcome.report, outcome.outcome))
     }
 
     /// Record `edits` as undo checkpoints of the latest user turn and protect

@@ -3,6 +3,7 @@
 use super::{
     SubagentManager,
     approvals::ApprovalRequestMeta,
+    endpoint::EndpointSlotPermit,
     format::{excerpt, format_activity},
     types::{ActiveWorkerGuard, WorkerEnd, WorkerMetrics},
 };
@@ -11,105 +12,22 @@ use crate::agent::{
     allowance::OutputAllowance,
     run::BudgetEnd,
     subagent::{
-        INSPECTION_TOOLS, MAX_REPORT_BYTES, MAX_WORKTREE_REPORT_BYTES, Progress, WorktreeReport,
-        apply_worktree_changes, clip, describe_apply, evidence, final_answer,
+        Delegated, FinalizePolicy, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress,
+        WorktreeFinalizeInput, clip, conclude_child_run, final_answer, finalize_readonly_outcome,
+        finalize_worktree_outcome,
     },
-    worktree::{ApplyOutcome, IsolatedWorktree},
+    worktree::IsolatedWorktree,
 };
-use anyhow::{Context, Result};
-use builder_config::{Profile, SessionRuntimeConfig};
+use anyhow::Result;
+use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
-    protocol::Message,
     subagent::{SubagentIsolation, SubagentStatus},
 };
-use builder_provider::{DynProvider, Event, Provider};
+use builder_provider::{DynProvider, Provider};
 use builder_tools::Workspace;
-use serde_json::Value;
 use std::{any::Any, future::Future, pin::Pin, sync::Arc, time::Instant};
 use tokio::sync::watch;
-
-/// Owned, `'static` counterpart to `Delegated<'a>` for subagents running on
-/// their own background thread.
-struct OwnedDelegated {
-    model: Box<dyn DynProvider + Send + Sync>,
-    child_model: String,
-    max_output_tokens: usize,
-    allowed_tools: &'static [&'static str],
-}
-
-impl OwnedDelegated {
-    fn filter_tools(&self, tools: &[Value]) -> Vec<Value> {
-        tools
-            .iter()
-            .filter(|tool| {
-                tool["function"]["name"]
-                    .as_str()
-                    .is_some_and(|name| self.allowed_tools.contains(&name))
-            })
-            .cloned()
-            .collect()
-    }
-}
-
-impl Provider for OwnedDelegated {
-    async fn context_capacity(&self) -> Option<usize> {
-        self.model
-            .context_capacity_for_boxed(&self.child_model)
-            .await
-    }
-
-    fn complete_with_runtime(
-        &self,
-        runtime: &SessionRuntimeConfig,
-        messages: &[Message],
-        tools: &[Value],
-        max_output_tokens: usize,
-        emit: &mut dyn FnMut(Event),
-    ) -> impl Future<Output = Result<Message>> {
-        let tools = self.filter_tools(tools);
-        async move {
-            self.model
-                .complete_with_runtime_boxed(runtime, messages, &tools, max_output_tokens, emit)
-                .await
-        }
-    }
-
-    fn complete_with_budget(
-        &self,
-        messages: &[Message],
-        tools: &[Value],
-        max_output_tokens: usize,
-        emit: &mut dyn FnMut(Event),
-    ) -> impl Future<Output = Result<Message>> {
-        let tools = self.filter_tools(tools);
-        async move {
-            self.model
-                .complete_boxed(messages, &tools, max_output_tokens, emit)
-                .await
-        }
-    }
-
-    async fn complete_json(
-        &self,
-        messages: &[Message],
-        max_output_tokens: usize,
-        emit: &mut dyn FnMut(Event),
-    ) -> Result<Message> {
-        self.model
-            .complete_json_boxed(messages, max_output_tokens, emit)
-            .await
-    }
-
-    fn complete(
-        &self,
-        messages: &[Message],
-        tools: &[Value],
-        emit: &mut dyn FnMut(Event),
-    ) -> impl Future<Output = Result<Message>> {
-        self.complete_with_budget(messages, tools, self.max_output_tokens, emit)
-    }
-}
 
 pub(super) struct SpawnWorkerContext<'a> {
     pub(super) session_id: &'a str,
@@ -134,71 +52,36 @@ pub(super) fn run_spawned_worker<S: Repositories>(
     provider: Box<dyn DynProvider + Send + Sync>,
     mut ctx: SpawnWorkerContext<'_>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            let msg = format!("Failed to start subagent runtime: {err:#}");
-            guard.fail(child_store, &msg);
-            return;
-        }
+    let Some(rt) = build_worker_runtime("subagent", child_store, guard) else {
+        return;
     };
 
     rt.block_on(async move {
-        let Some(_slot) = manager
-            .endpoints
-            .acquire_slot(ctx.endpoint_key, ctx.slot_budget, &mut ctx.cancel_rx)
-            .await
+        let Some(_slot) = acquire_endpoint_gate(
+            manager,
+            ctx.endpoint_key,
+            ctx.slot_budget,
+            &mut ctx.cancel_rx,
+        )
+        .await
         else {
             guard.stop(child_store, None);
             return;
         };
-        if !manager
-            .endpoints
-            .wait_for_inflight_switch(ctx.endpoint_key, &mut ctx.cancel_rx)
-            .await
-        {
-            guard.stop(child_store, None);
+
+        let Some((mut worktree, child_workspace)) =
+            prepare_spawned_workspace(ctx.isolation, ctx.workspace, child_store, guard)
+        else {
             return;
-        }
-
-        let mut worktree = match ctx.isolation {
-            SubagentIsolation::ReadOnly => None,
-            SubagentIsolation::Worktree => match IsolatedWorktree::create(ctx.workspace.root()) {
-                Ok(wt) => Some(wt),
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    guard.fail(child_store, &msg);
-                    return;
-                }
-            },
-        };
-
-        let child_workspace = match &worktree {
-            Some(wt) => ctx.workspace.child_at(&wt.workspace_root()),
-            None => ctx.workspace.child_at(ctx.workspace.root()),
-        };
-        let child_workspace = match child_workspace {
-            Ok(ws) => ws,
-            Err(err) => {
-                if let Some(wt) = worktree.as_mut() {
-                    let _ = wt.cleanup();
-                }
-                let msg = format!("{err:#}");
-                guard.fail(child_store, &msg);
-                return;
-            }
         };
 
         let child = Agent::new(
-            OwnedDelegated {
-                model: provider,
-                child_model: ctx.profile.model.clone(),
-                max_output_tokens: ctx.profile.max_output_tokens,
-                allowed_tools: ctx.tools,
-            },
+            Delegated::owned(
+                provider,
+                ctx.profile.model.clone(),
+                ctx.profile.max_output_tokens,
+                ctx.tools,
+            ),
             ctx.profile.clone(),
             child_workspace,
             ctx.session_id.to_owned(),
@@ -213,24 +96,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
 
         let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
         let mut progress = Progress::new();
-        let mgr_ref = Arc::clone(manager);
-        let sid_ref = ctx.session_id.to_owned();
-        let mut forward = |event: AgentEvent| {
-            if let Some(activity) = progress.observe(event, Instant::now()) {
-                let act_text = format_activity(&activity);
-                let actions = progress.actions;
-                let rounds = progress.rounds;
-                let ctx_used = progress.context_used;
-                let tokens = progress.total_tokens;
-                mgr_ref.update_entry(&sid_ref, |entry| {
-                    entry.snapshot.actions = actions;
-                    entry.snapshot.round = rounds;
-                    entry.snapshot.context_used = ctx_used;
-                    entry.snapshot.total_tokens = tokens;
-                    entry.snapshot.activity = act_text;
-                });
-            }
-        };
+        let mut forward = make_progress_forwarder(manager, ctx.session_id, &mut progress);
 
         let mgr_approve = Arc::clone(manager);
         let call_id_app = ctx.call_id.to_owned();
@@ -251,220 +117,155 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             )
         };
 
-        let mut cancel_watch = ctx.cancel_rx.clone();
-        let run_outcome = {
-            let run_fut: Pin<Box<dyn Future<Output = Result<()>> + '_>> = Box::pin(
-                child.run_until(
-                    child_store,
-                    &mut forward,
-                    &mut approve,
-                    BudgetEnd::Report,
-                    &mut allowance,
-                ),
-            );
-            tokio::select! {
-                res = run_fut => Some(res),
-                _ = wait_cancelled(&mut cancel_watch) => None,
+        let run_outcome = run_child_cancellable(
+            &child,
+            child_store,
+            &mut forward,
+            &mut approve,
+            &mut allowance,
+            ctx.cancel_rx.clone(),
+        )
+        .await;
+
+        let outcome = match run_outcome {
+            Some(outcome) if !*ctx.cancel_rx.borrow() => outcome,
+            _ => {
+                if let Some(wt) = worktree.as_mut() {
+                    let _ = wt.cleanup();
+                }
+                drop(forward);
+                guard.stop(child_store, Some(metrics_of(&progress, context_window)));
+                return;
             }
         };
-
-        let was_stopped = run_outcome.is_none() || *ctx.cancel_rx.borrow();
-        if was_stopped {
-            if let Some(wt) = worktree.as_mut() {
-                let _ = wt.cleanup();
-            }
-            guard.stop(
-                child_store,
-                Some(WorkerMetrics {
-                    actions: progress.actions,
-                    context_used: progress.context_used,
-                    context_window,
-                    total_tokens: progress.total_tokens,
-                }),
-            );
-            return;
-        }
 
         manager.update_entry(ctx.session_id, |entry| {
             entry.snapshot.reporting = true;
             entry.snapshot.activity = "writing report".to_owned();
         });
 
-        let written = match run_outcome.unwrap() {
-            Ok(()) => match final_answer(&child_store.messages(ctx.session_id).unwrap_or_default())
-            {
-                Some(answer) => Ok(answer),
-                None => child.report(child_store, &mut forward, &mut allowance).await,
-            },
-            Err(stopped) => child
-                .report(child_store, &mut forward, &mut allowance)
-                .await
-                .with_context(|| format!("its run had stopped: {stopped:#}")),
-        };
+        // A failed read of the committed answer is no answer: the child is
+        // asked for its report instead.
+        let ended = outcome
+            .map(|()| final_answer(&child_store.messages(ctx.session_id).unwrap_or_default()));
+        let written =
+            conclude_child_run(&child, child_store, ended, &mut forward, &mut allowance).await;
+        drop(forward);
 
-        let calls = progress.actions;
-        let ctx_used = progress.context_used;
-        let total_tokens = progress.total_tokens;
-
-        let (status, report_text, tool_outcome, summary, error_text) = match worktree.as_mut() {
-            None => match written {
-                Ok(report) => {
-                    let trimmed = report.trim();
-                    let full = format!(
-                        "Subagent report · {} · {calls} tool calls · session {}\n\n{}",
-                        ctx.description,
-                        &ctx.session_id[..8.min(ctx.session_id.len())],
-                        clip(trimmed, MAX_REPORT_BYTES)
-                    );
-                    (
-                        SubagentStatus::Completed,
-                        full,
-                        ToolOutcome::Succeeded,
-                        Some(excerpt(trimmed)),
-                        None,
-                    )
-                }
-                Err(err) if calls > 0 => {
-                    let history = child_store
-                        .history_messages(ctx.session_id)
-                        .unwrap_or_default();
-                    let body = clip(
-                        &evidence(
-                            ctx.description,
-                            ctx.session_id,
-                            calls,
-                            &format!("{err:#}"),
-                            &history,
-                        ),
-                        MAX_REPORT_BYTES,
-                    );
-                    (
-                        SubagentStatus::Failed,
-                        body,
-                        ToolOutcome::Failed,
-                        None,
-                        Some(format!("{err:#}")),
-                    )
-                }
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    (
-                        SubagentStatus::Failed,
-                        format!("ERROR: Subagent stopped before reporting: {msg}"),
-                        ToolOutcome::Failed,
-                        None,
-                        Some(msg),
-                    )
-                }
-            },
-            Some(wt) => {
-                let changed_files = wt.changed_files().unwrap_or_default();
-                let raw_diff = wt.diff().unwrap_or_default();
-                let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
-                let finished = written.is_ok();
-                let (prefix, summary_body, err_msg) = match written {
-                    Ok(report) => ("Subagent report", clip(report.trim(), MAX_REPORT_BYTES), None),
-                    Err(err) if calls > 0 || !changed_files.is_empty() => {
-                        let history = child_store
-                            .history_messages(ctx.session_id)
-                            .unwrap_or_default();
-                        (
-                            builder_tools::SUBAGENT_EVIDENCE,
-                            evidence(
-                                ctx.description,
-                                ctx.session_id,
-                                calls,
-                                &format!("{err:#}"),
-                                &history,
-                            ),
-                            Some(format!("{err:#}")),
-                        )
-                    }
-                    Err(err) => {
-                        let _ = wt.cleanup();
-                        let msg = format!("{err:#}");
-                        guard.finish(
-                            child_store,
-                            WorkerEnd {
-                                status: SubagentStatus::Failed,
-                                metrics: Some(WorkerMetrics {
-                    actions: calls,
-                    context_used: ctx_used,
-                    context_window,
-                    total_tokens,
-                }),
-                                summary: None,
-                                error: Some(&msg),
-                                report: format!("ERROR: Worktree subagent stopped before reporting: {msg}"),
-                                tool_outcome: ToolOutcome::Failed,
-                            },
-                        );
-                        return;
-                    }
-                };
-                let apply = if !ctx.apply_patch || changed_files.is_empty() {
-                    ApplyOutcome::default()
-                } else if finished {
-                    apply_worktree_changes(ctx.workspace, ctx.parent_session, child_store, wt).await
-                } else {
-                    ApplyOutcome {
-                        error: Some(anyhow::anyhow!(
-                            "the subagent stopped before reporting, so its unfinished changes were not applied"
-                        )),
-                        ..ApplyOutcome::default()
-                    }
-                };
-                let mut warnings = apply.warnings.clone();
-                if let Err(error) = wt.cleanup() {
-                    warnings.push(format!(
-                        "Worktree cleanup failed ({error:#}); remove {} manually.",
-                        wt.path().display()
-                    ));
-                }
-                let outcome = match (&apply.error, apply.applied.is_empty()) {
-                    (_, false) => ToolOutcome::Changed,
-                    (Some(_), true) => ToolOutcome::Failed,
-                    (None, true) => ToolOutcome::Succeeded,
-                };
-                let report = WorktreeReport {
-                    header_prefix: prefix,
-                    description: ctx.description,
-                    calls,
-                    session: ctx.session_id,
-                    summary: &summary_body,
-                    changed_files: &changed_files,
-                    diff: &redacted_diff,
-                    apply: describe_apply(ctx.apply_patch, &changed_files, &apply),
-                    warnings: &warnings,
-                };
-                let rendered = clip(&report.render(), MAX_WORKTREE_REPORT_BYTES);
-                let st = if finished && apply.error.is_none() {
-                    SubagentStatus::Completed
-                } else {
-                    SubagentStatus::Failed
-                };
-                let err_out = err_msg.or_else(|| apply.error.as_ref().map(|e| format!("{e:#}")));
-                (st, rendered, outcome, Some(excerpt(&summary_body)), err_out)
-            }
-        };
-
-        guard.finish(
+        let metrics = metrics_of(&progress, context_window);
+        finish_spawned_run(
             child_store,
-            WorkerEnd {
-                status,
-                metrics: Some(WorkerMetrics {
-                    actions: calls,
-                    context_used: ctx_used,
-                    context_window,
-                    total_tokens,
-                }),
-                summary: summary.as_deref(),
-                error: error_text.as_deref(),
-                report: report_text,
-                tool_outcome,
-            },
-        );
+            guard,
+            &ctx,
+            worktree.as_mut(),
+            written,
+            metrics,
+        )
+        .await;
     });
+}
+
+fn prepare_spawned_workspace<S: Repositories>(
+    isolation: SubagentIsolation,
+    parent_workspace: &Workspace,
+    child_store: &mut S,
+    guard: &mut ActiveWorkerGuard,
+) -> Option<(Option<IsolatedWorktree>, Workspace)> {
+    let mut worktree = match isolation {
+        SubagentIsolation::ReadOnly => None,
+        SubagentIsolation::Worktree => match IsolatedWorktree::create(parent_workspace.root()) {
+            Ok(wt) => Some(wt),
+            Err(err) => {
+                guard.fail(child_store, &format!("{err:#}"));
+                return None;
+            }
+        },
+    };
+    let child_root = match &worktree {
+        Some(wt) => wt.workspace_root(),
+        None => parent_workspace.root().to_path_buf(),
+    };
+    match parent_workspace.child_at(&child_root) {
+        Ok(ws) => Some((worktree, ws)),
+        Err(err) => {
+            if let Some(wt) = worktree.as_mut() {
+                let _ = wt.cleanup();
+            }
+            guard.fail(child_store, &format!("{err:#}"));
+            None
+        }
+    }
+}
+
+async fn finish_spawned_run<S: Repositories>(
+    child_store: &mut S,
+    guard: &mut ActiveWorkerGuard,
+    ctx: &SpawnWorkerContext<'_>,
+    worktree: Option<&mut IsolatedWorktree>,
+    written: Result<String>,
+    metrics: WorkerMetrics,
+) {
+    let calls = metrics.actions;
+    let finalized = match worktree {
+        None => finalize_readonly_outcome(
+            FinalizePolicy::Lenient,
+            ctx.description,
+            ctx.session_id,
+            calls,
+            written,
+            || child_store.history_messages(ctx.session_id),
+        ),
+        Some(wt) => {
+            finalize_worktree_outcome(
+                WorktreeFinalizeInput {
+                    policy: FinalizePolicy::Lenient,
+                    description: ctx.description,
+                    session: ctx.session_id,
+                    parent_session: ctx.parent_session,
+                    calls,
+                    apply_patch: ctx.apply_patch,
+                    parent_workspace: ctx.workspace,
+                },
+                child_store,
+                wt,
+                written,
+            )
+            .await
+        }
+    };
+    // Under FinalizePolicy::Lenient, post-run reads do not fail the run; this
+    // only keeps an unforeseen error from losing the completion.
+    let (status, report_text, tool_outcome, summary, error_text) = match finalized {
+        Ok(done) => (
+            done.status,
+            done.report,
+            done.outcome,
+            done.summary_source.as_deref().map(excerpt),
+            done.error,
+        ),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            (
+                SubagentStatus::Failed,
+                format!("ERROR: {msg}"),
+                ToolOutcome::Failed,
+                None,
+                Some(msg),
+            )
+        }
+    };
+
+    guard.finish(
+        child_store,
+        WorkerEnd {
+            status,
+            metrics: Some(metrics),
+            summary: summary.as_deref(),
+            error: error_text.as_deref(),
+            report: report_text,
+            tool_outcome,
+        },
+    );
 }
 
 pub(super) struct FollowupWorkerContext<'a> {
@@ -484,52 +285,38 @@ pub(super) fn run_followup_worker<S: Repositories>(
     guard: &mut ActiveWorkerGuard,
     mut ctx: FollowupWorkerContext<'_>,
 ) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            let msg = format!("Failed to start follow-up runtime: {err:#}");
-            guard.fail(child_store, &msg);
-            return;
-        }
+    let Some(rt) = build_worker_runtime("follow-up", child_store, guard) else {
+        return;
     };
 
     rt.block_on(async move {
-        let Some(_slot) = manager
-            .endpoints
-            .acquire_slot(ctx.endpoint_key, ctx.slot_budget, &mut ctx.cancel_rx)
-            .await
+        let Some(_slot) = acquire_endpoint_gate(
+            manager,
+            ctx.endpoint_key,
+            ctx.slot_budget,
+            &mut ctx.cancel_rx,
+        )
+        .await
         else {
             guard.stop(child_store, None);
             return;
         };
-        if !manager
-            .endpoints
-            .wait_for_inflight_switch(ctx.endpoint_key, &mut ctx.cancel_rx)
-            .await
-        {
-            guard.stop(child_store, None);
-            return;
-        }
 
         let child_ws = match ctx.workspace.child_at(ctx.workspace.root()) {
             Ok(ws) => ws,
             Err(err) => {
-                let msg = format!("{err:#}");
-                guard.fail(child_store, &msg);
+                guard.fail(child_store, &format!("{err:#}"));
                 return;
             }
         };
 
         let child = Agent::new(
-            OwnedDelegated {
-                model: ctx.provider,
-                child_model: ctx.child_profile.model.clone(),
-                max_output_tokens: ctx.child_profile.max_output_tokens,
-                allowed_tools: &INSPECTION_TOOLS[..],
-            },
+            Delegated::owned(
+                ctx.provider,
+                ctx.child_profile.model.clone(),
+                ctx.child_profile.max_output_tokens,
+                &INSPECTION_TOOLS[..],
+            ),
             ctx.child_profile.clone(),
             child_ws,
             ctx.child_session.to_owned(),
@@ -539,40 +326,19 @@ pub(super) fn run_followup_worker<S: Repositories>(
         let context_window = child.effective_context().await;
         let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);
         let mut progress = Progress::new();
-        let mgr_ref = Arc::clone(manager);
-        let sid_ref = ctx.child_session.to_owned();
-        let mut forward = |event: AgentEvent| {
-            if let Some(activity) = progress.observe(event, Instant::now()) {
-                let act_text = format_activity(&activity);
-                let actions = progress.actions;
-                let rounds = progress.rounds;
-                let ctx_used = progress.context_used;
-                let tokens = progress.total_tokens;
-                mgr_ref.update_entry(&sid_ref, |entry| {
-                    entry.snapshot.actions = actions;
-                    entry.snapshot.round = rounds;
-                    entry.snapshot.context_used = ctx_used;
-                    entry.snapshot.total_tokens = tokens;
-                    entry.snapshot.activity = act_text;
-                });
-            }
-        };
+        let mut forward = make_progress_forwarder(manager, ctx.child_session, &mut progress);
         let mut nobody = |_: &Approval<'_>| false;
-        let mut cancel_watch = ctx.cancel_rx.clone();
-        let outcome = {
-            let run_fut: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
-                Box::pin(child.run_until(
-                    child_store,
-                    &mut forward,
-                    &mut nobody,
-                    BudgetEnd::Report,
-                    &mut allowance,
-                ));
-            tokio::select! {
-                res = run_fut => Some(res),
-                _ = wait_cancelled(&mut cancel_watch) => None,
-            }
-        };
+
+        let outcome = run_child_cancellable(
+            &child,
+            child_store,
+            &mut forward,
+            &mut nobody,
+            &mut allowance,
+            ctx.cancel_rx.clone(),
+        )
+        .await;
+
         let (status, summary, error, report) = match outcome {
             None => (
                 SubagentStatus::Stopped,
@@ -603,37 +369,18 @@ pub(super) fn run_followup_worker<S: Repositories>(
                             clip(answer.trim(), MAX_REPORT_BYTES)
                         ),
                     ),
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        (
-                            SubagentStatus::Failed,
-                            None,
-                            Some(msg.clone()),
-                            format!("ERROR: Subagent follow-up failed: {msg}"),
-                        )
-                    }
+                    Err(err) => followup_failure(err),
                 }
             }
-            Some(Err(err)) => {
-                let msg = format!("{err:#}");
-                (
-                    SubagentStatus::Failed,
-                    None,
-                    Some(msg.clone()),
-                    format!("ERROR: Subagent follow-up failed: {msg}"),
-                )
-            }
+            Some(Err(err)) => followup_failure(err),
         };
+        drop(forward);
+
         guard.finish(
             child_store,
             WorkerEnd {
                 status,
-                metrics: Some(WorkerMetrics {
-                    actions: progress.actions,
-                    context_used: progress.context_used,
-                    context_window,
-                    total_tokens: progress.total_tokens,
-                }),
+                metrics: Some(metrics_of(&progress, context_window)),
                 summary: summary.as_deref(),
                 error: error.as_deref(),
                 report,
@@ -645,6 +392,108 @@ pub(super) fn run_followup_worker<S: Repositories>(
             },
         );
     });
+}
+
+fn followup_failure(
+    err: anyhow::Error,
+) -> (SubagentStatus, Option<String>, Option<String>, String) {
+    let msg = format!("{err:#}");
+    (
+        SubagentStatus::Failed,
+        None,
+        Some(msg.clone()),
+        format!("ERROR: Subagent follow-up failed: {msg}"),
+    )
+}
+
+fn build_worker_runtime<S: Repositories>(
+    label: &str,
+    child_store: &mut S,
+    guard: &mut ActiveWorkerGuard,
+) -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Some(rt),
+        Err(err) => {
+            guard.fail(
+                child_store,
+                &format!("Failed to start {label} runtime: {err:#}"),
+            );
+            None
+        }
+    }
+}
+
+async fn acquire_endpoint_gate(
+    manager: &SubagentManager,
+    endpoint_key: &str,
+    slot_budget: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<EndpointSlotPermit> {
+    let slot = manager
+        .endpoints
+        .acquire_slot(endpoint_key, slot_budget, cancel_rx)
+        .await?;
+    if !manager
+        .endpoints
+        .wait_for_inflight_switch(endpoint_key, cancel_rx)
+        .await
+    {
+        return None;
+    }
+    Some(slot)
+}
+
+fn make_progress_forwarder<'a>(
+    manager: &Arc<SubagentManager>,
+    session_id: &str,
+    progress: &'a mut Progress,
+) -> impl FnMut(AgentEvent) + 'a {
+    let mgr_ref = Arc::clone(manager);
+    let sid_ref = session_id.to_owned();
+    move |event: AgentEvent| {
+        if let Some(activity) = progress.observe(event, Instant::now()) {
+            let act_text = format_activity(&activity);
+            let actions = progress.actions;
+            let rounds = progress.rounds;
+            let ctx_used = progress.context_used;
+            let tokens = progress.total_tokens;
+            mgr_ref.update_entry(&sid_ref, |entry| {
+                entry.snapshot.actions = actions;
+                entry.snapshot.round = rounds;
+                entry.snapshot.context_used = ctx_used;
+                entry.snapshot.total_tokens = tokens;
+                entry.snapshot.activity = act_text;
+            });
+        }
+    }
+}
+
+async fn run_child_cancellable<P: Provider, S: Repositories>(
+    child: &Agent<P>,
+    child_store: &mut S,
+    forward: &mut dyn FnMut(AgentEvent),
+    approve: &mut dyn FnMut(&Approval<'_>) -> bool,
+    allowance: &mut OutputAllowance,
+    mut cancel_watch: watch::Receiver<bool>,
+) -> Option<Result<()>> {
+    let run_fut: Pin<Box<dyn Future<Output = Result<()>> + '_>> =
+        Box::pin(child.run_until(child_store, forward, approve, BudgetEnd::Report, allowance));
+    tokio::select! {
+        res = run_fut => Some(res),
+        _ = wait_cancelled(&mut cancel_watch) => None,
+    }
+}
+
+fn metrics_of(progress: &Progress, context_window: usize) -> WorkerMetrics {
+    WorkerMetrics {
+        actions: progress.actions,
+        context_used: progress.context_used,
+        context_window,
+        total_tokens: progress.total_tokens,
+    }
 }
 
 pub(super) fn panic_message(payload: &Box<dyn Any + Send>) -> String {

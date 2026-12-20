@@ -1182,7 +1182,7 @@ fn read_config_file_if_present(parent_dir: &Path, path: &Path) -> Result<Option<
 
 /// Serialized size of a tool's (normalized) `inputSchema`.
 fn schema_bytes(spec: &McpToolSpec) -> usize {
-    serde_json::to_string(&spec.input_schema).map_or(usize::MAX, |s| s.len())
+    builder_core::text::json_byte_len(&spec.input_schema).unwrap_or(usize::MAX)
 }
 
 /// Put one server's valid tools in their final form: sorted by name, one tool

@@ -91,6 +91,23 @@ impl RuntimeBlock {
             )
         })
     }
+
+    fn estimate_tokens(&self) -> usize {
+        self.message()
+            .map_or(0, |m| estimate_tokens(std::slice::from_ref(&m)))
+    }
+}
+
+/// Packets gathered to assemble the trailing [`RuntimeBlock`] for one round.
+struct RuntimeBlockInputs<'a> {
+    journal: &'a [Message],
+    outcomes: &'a HashMap<String, ToolOutcome>,
+    remaining: Option<usize>,
+    phase: &'a Phase,
+    guidance: Option<Message>,
+    todo_packet: Option<Message>,
+    plan_mode: bool,
+    reported_warnings: &'a mut ReportedWarnings,
 }
 
 impl<P: Provider> Agent<P> {
@@ -100,39 +117,22 @@ impl<P: Provider> Agent<P> {
         self.profile.tools && self.profile.pipeline.operation_enabled("history_read")
     }
 
-    pub(super) async fn prepare_request(
+    async fn assemble_runtime_block(
         &self,
-        store: &mut (
-                 impl JournalRepository
-                 + ExecutionRepository
-                 + UsageRepository
-                 + ImageRepository
-                 + MemoryRepository
-                 + ResearchRepository
-                 + CodeIndexRepository
-             ),
-        context: RequestContext<'_>,
-        output_budget: usize,
+        store: &(impl JournalRepository + MemoryRepository + ResearchRepository + CodeIndexRepository),
+        inputs: RuntimeBlockInputs<'_>,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(Vec<Message>, RequestSize)> {
-        let RequestContext {
-            mut messages,
-            history: journal,
+    ) -> Result<RuntimeBlock> {
+        let RuntimeBlockInputs {
+            journal,
             outcomes,
-            definitions,
-            parallel_notice,
             remaining,
             phase,
             guidance,
-            continuation,
             todo_packet,
-            effective_context_tokens,
             plan_mode,
             reported_warnings,
-        } = context;
-        // Pictures are chosen before anything is measured, so the budget and
-        // the calibration only ever see the ones that are sent.
-        self.load_images(store, &mut messages, emit)?;
+        } = inputs;
         let memory_packet = if let Some(memory) = &self.memory {
             match memory
                 .packet_with_todos(
@@ -207,7 +207,7 @@ impl<P: Provider> Agent<P> {
             .review
             .as_ref()
             .map(|brief| crate::review::report::packet(brief, journal, outcomes));
-        let mut block = RuntimeBlock {
+        Ok(RuntimeBlock {
             plan_notice,
             guidance,
             review_packet,
@@ -219,36 +219,83 @@ impl<P: Provider> Agent<P> {
             research_packet,
             todo_packet,
             budget_notice,
-        };
+        })
+    }
+
+    pub(super) async fn prepare_request(
+        &self,
+        store: &mut (
+                 impl JournalRepository
+                 + ExecutionRepository
+                 + UsageRepository
+                 + ImageRepository
+                 + MemoryRepository
+                 + ResearchRepository
+                 + CodeIndexRepository
+             ),
+        context: RequestContext<'_>,
+        output_budget: usize,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(Vec<Message>, RequestSize)> {
+        let RequestContext {
+            mut messages,
+            history: journal,
+            outcomes,
+            definitions,
+            parallel_notice,
+            remaining,
+            phase,
+            guidance,
+            continuation,
+            todo_packet,
+            effective_context_tokens,
+            plan_mode,
+            reported_warnings,
+        } = context;
+        // Pictures are chosen before anything is measured, so the budget and
+        // the calibration only ever see the ones that are sent.
+        self.load_images(store, &mut messages, emit)?;
+        let mut block = self
+            .assemble_runtime_block(
+                store,
+                RuntimeBlockInputs {
+                    journal,
+                    outcomes,
+                    remaining,
+                    phase,
+                    guidance,
+                    todo_packet,
+                    plan_mode,
+                    reported_warnings,
+                },
+                emit,
+            )
+            .await?;
         // Overhead beyond the conversation: the definitions, the capacity
         // notice, the continuation and the runtime block as currently built.
-        let fixed_overhead = serde_json::to_vec(definitions)?.len() / 2
+        let fixed_overhead = builder_core::text::json_byte_len(definitions)? / 2
             + parallel_notice.map_or(0, |m| estimate_tokens(std::slice::from_ref(m)))
             + continuation
                 .as_ref()
                 .map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
-        let overhead = |block: &RuntimeBlock| {
-            fixed_overhead
-                + block
-                    .message()
-                    .map_or(0, |m| estimate_tokens(std::slice::from_ref(&m)))
-        };
+        let mut block_tokens = block.estimate_tokens();
         // The history as it will be sent, reasoning included when it is.
         let history = |messages: &[Message]| estimate_history_text_tokens(messages, &self.profile);
         // The server's last count for this session and model, if any.
         let calibration = self.load_calibration(store);
-        let raw = |messages: &[Message], block: &RuntimeBlock| RequestSize {
+        let raw = |messages: &[Message], block_tokens: usize| RequestSize {
             conversation: history(messages),
-            overhead: overhead(block),
+            overhead: fixed_overhead + block_tokens,
             images: estimate_image_tokens(messages, self.profile.api),
         };
         // The calibrated size of the whole request for the given history and
         // runtime block.
-        let counted =
-            |messages: &[Message], block: &RuntimeBlock| calibration.count(raw(messages, block));
+        let counted = |messages: &[Message], block_tokens: usize| {
+            calibration.count(raw(messages, block_tokens))
+        };
         let threshold =
             effective_context_tokens * usize::from(self.profile.compact_at_percent) / 100;
-        let current_size = counted(&messages, &block);
+        let current_size = counted(&messages, block_tokens);
         // Below the threshold no checkpoint is due, so one that failed earlier
         // is tried again as soon as the request next crosses it, whatever
         // brought it down: a manual /compact, /undo, a larger model.
@@ -268,7 +315,7 @@ impl<P: Provider> Agent<P> {
             );
             let calibrated_excess = (current_size.total() + output_budget).saturating_sub(target);
             let raw_to_shed = calibration
-                .raw_reduction_for(raw(&messages, &block).conversation, calibrated_excess)
+                .raw_reduction_for(raw(&messages, block_tokens).conversation, calibrated_excess)
                 .max(1);
             let tool_seqs = if self.offers_history_read() {
                 store.tool_result_seqs(&self.session)?
@@ -285,7 +332,7 @@ impl<P: Provider> Agent<P> {
             if trimmed {
                 messages = micro_messages;
             }
-            let size = counted(&messages, &block);
+            let size = counted(&messages, block_tokens);
             if trimmed && !self.trim_reported.swap(true, Ordering::Relaxed) {
                 emit(AgentEvent::ContextTrimmed {
                     before: current_size.conversation,
@@ -348,15 +395,16 @@ impl<P: Provider> Agent<P> {
             ),
         ];
         for (slot, notice) in omissions {
-            if counted(&messages, &block).total() + output_budget > effective_context_tokens
+            if counted(&messages, block_tokens).total() + output_budget > effective_context_tokens
                 && slot(&mut block).take().is_some()
             {
+                block_tokens = block.estimate_tokens();
                 emit(AgentEvent::MemoryNotice(notice.into()));
             }
         }
         // Raw, so the server's usage report for this request can anchor it,
         // and measured on what is sent.
-        let estimate = raw(&messages, &block);
+        let estimate = raw(&messages, block_tokens);
         let sending = calibration.count(estimate).total();
         ensure!(
             sending + output_budget <= effective_context_tokens,

@@ -33,6 +33,34 @@ const MAX_OUTLINE_BYTES: u64 = 8 * 1024 * 1024;
 /// sparse file never triggers an unbounded upfront allocation.
 const INITIAL_READ_CAPACITY_CAP: usize = 1024 * 1024;
 
+/// Compile the optional regex matcher for `search_files`; plain case-sensitive
+/// queries use direct substring matching instead of a regex engine.
+fn build_search_matcher(
+    query: &str,
+    is_regex: bool,
+    case_insensitive: bool,
+) -> Result<Option<regex::Regex>> {
+    if is_regex {
+        Ok(Some(
+            RegexBuilder::new(query)
+                .case_insensitive(case_insensitive)
+                .size_limit(1 << 20)
+                .build()
+                .context("Invalid search regex")?,
+        ))
+    } else if case_insensitive {
+        Ok(Some(
+            RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .context("Invalid search query")?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Regular text file opened once, sniffed for images/binary bytes, and ready
 /// for streaming line-by-line or chunked reads without holding the whole file
 /// in memory.
@@ -415,29 +443,17 @@ impl Workspace {
             }
         };
 
-        let matcher = if is_regex {
-            Some(
-                RegexBuilder::new(query)
-                    .case_insensitive(case_insensitive)
-                    .size_limit(1 << 20)
-                    .build()
-                    .context("Invalid search regex")?,
-            )
-        } else if case_insensitive {
-            Some(
-                RegexBuilder::new(&regex::escape(query))
-                    .case_insensitive(true)
-                    .size_limit(1 << 20)
-                    .build()
-                    .context("Invalid search query")?,
-            )
-        } else {
-            None
-        };
+        let matcher = build_search_matcher(query, is_regex, case_insensitive)?;
 
         let mut all_rows: Vec<String> = Vec::new();
         let mut inline_rows: Vec<String> = Vec::new();
         let mut match_count = 0usize;
+        let mut matches_in_inline = 0usize;
+        let inline_limit = if context_lines == 0 {
+            MAX_SEARCH_MATCHES
+        } else {
+            MAX_SEARCH_MATCHES * (2 * context_lines + 1)
+        };
         let mut hit_spill_cap = false;
         let mut raw = Vec::new();
 
@@ -452,12 +468,6 @@ impl Workspace {
             let mut before: VecDeque<(usize, String)> = VecDeque::with_capacity(context_lines);
             let mut after_remaining = 0usize;
             let mut prev_emitted: Option<usize> = None;
-            let mut matches_in_inline = inline_rows.iter().filter(|r| !r.starts_with("--")).count();
-            let inline_limit = if context_lines == 0 {
-                MAX_SEARCH_MATCHES
-            } else {
-                MAX_SEARCH_MATCHES * (2 * context_lines + 1)
-            };
 
             let mut emit = |idx: usize, line: &str, is_match: bool| {
                 if prev_emitted.is_some_and(|prev| idx <= prev) {
@@ -472,25 +482,18 @@ impl Workspace {
                         inline_rows.push("--".to_owned());
                     }
                 }
+                let clipped = clip_marked(line, 1000, "\n[output truncated]");
                 let row = if context_lines == 0 {
-                    format!(
-                        "{rel_disp}:{}: {}",
-                        idx + 1,
-                        truncate(line.to_owned(), 1000)
-                    )
+                    format!("{rel_disp}:{}: {clipped}", idx + 1)
                 } else {
                     let sep = if is_match { ':' } else { '-' };
-                    format!(
-                        "{rel_disp}{sep}{}{sep} {}",
-                        idx + 1,
-                        truncate(line.to_owned(), 1000)
-                    )
+                    format!("{rel_disp}{sep}{}{sep} {clipped}", idx + 1)
                 };
-                all_rows.push(row.clone());
                 if matches_in_inline < inline_limit {
-                    inline_rows.push(row);
+                    inline_rows.push(row.clone());
                     matches_in_inline += 1;
                 }
+                all_rows.push(row);
                 prev_emitted = Some(idx);
             };
 

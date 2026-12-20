@@ -311,72 +311,6 @@ impl<P: Provider> Agent<P> {
     }
 }
 
-/// Apply the router's proposal for this round. When it carries a transition,
-/// switch the agent through [`Agent::apply_transition`] and commit the
-/// proposal the moment that succeeded, before anything slow that could be
-/// cancelled between the two. Then announce the switch, rebuild what the run
-/// derived from the old profile, and start the new profile's output
-/// allowance. Returns whether the profile changed.
-#[allow(clippy::too_many_arguments)]
-async fn route_round<P: Provider>(
-    access: &mut Access<'_, P>,
-    store: &mut impl RoutingRepository,
-    proposal: RouteProposal,
-    setup: &mut RunSetup,
-    allowance: &mut OutputAllowance,
-    subagents: Option<&SubagentManager>,
-    include_phase_handoff: bool,
-    emit: &mut dyn FnMut(AgentEvent),
-) -> Result<bool> {
-    let Access::Routed { agent, router } = access else {
-        return Ok(false);
-    };
-    if let Some(notice) = proposal.notice() {
-        emit(AgentEvent::MemoryNotice(notice.to_owned()));
-    }
-    let transition = proposal.transition().cloned();
-    if let Some(transition) = &transition {
-        // A server that hosts one model at a time loads the next before it
-        // answers, which can take minutes: say why the run went quiet.
-        if transition.same_endpoint {
-            emit(AgentEvent::MemoryNotice(format!(
-                "Loading {} for the {} phase ({})…",
-                transition.to_model,
-                transition.to_phase,
-                transition.reason.label()
-            )));
-        }
-        let applied = agent
-            .apply_transition_gated(transition, subagents, emit)
-            .await?;
-        if !applied {
-            // Deferred while subagents run on this llama-gate endpoint: do not
-            // commit so the router re-proposes the switch once they finish.
-            return Ok(false);
-        }
-    }
-    router.commit(proposal)?;
-    store.save_routing(&agent.session, &router.record())?;
-    let Some(transition) = transition else {
-        return Ok(false);
-    };
-    emit(AgentEvent::PhaseRouted {
-        phase: transition.to_phase,
-        profile: transition.to_profile,
-        model: transition.to_model,
-        same_endpoint: transition.same_endpoint,
-        reason: transition.reason,
-    });
-    if let Some(fit) = agent.context_fit().await {
-        emit(AgentEvent::MemoryNotice(fit.notice()));
-    }
-    *setup = RunSetup::build(agent, include_phase_handoff).await;
-    *allowance = OutputAllowance::new(agent.profile.max_output_tokens);
-    let window = agent.effective_context().await;
-    super::request_notes::announce(&agent.notes_shown, &agent.profile, window, emit);
-    Ok(true)
-}
-
 /// What the user has set the session to do, as the router holds it. It
 /// stands for the whole run: `/plan` is typed between runs.
 #[derive(Debug, Clone, Copy, Default)]
@@ -590,19 +524,60 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             .await
     }
 
-    /// Carry out a route proposal; true when another profile now answers.
+    /// Apply the router's proposal for this round. When it carries a transition,
+    /// switch the agent through [`Agent::apply_transition_gated`] and commit the
+    /// proposal the moment that succeeded, before anything slow that could be
+    /// cancelled between the two. Then announce the switch, rebuild what the run
+    /// derived from the old profile, and start the new profile's output
+    /// allowance. Returns whether the profile changed.
     async fn route(&mut self, proposal: RouteProposal) -> Result<bool> {
-        route_round(
-            &mut self.access,
-            self.store,
-            proposal,
-            &mut self.setup,
-            self.allowance,
-            self.config.subagents.as_deref(),
-            self.include_phase_handoff,
-            self.emit,
-        )
-        .await
+        let Access::Routed { agent, router } = &mut self.access else {
+            return Ok(false);
+        };
+        if let Some(notice) = proposal.notice() {
+            (self.emit)(AgentEvent::MemoryNotice(notice.to_owned()));
+        }
+        let transition = proposal.transition().cloned();
+        if let Some(transition) = &transition {
+            // A server that hosts one model at a time loads the next before it
+            // answers, which can take minutes: say why the run went quiet.
+            if transition.same_endpoint {
+                (self.emit)(AgentEvent::MemoryNotice(format!(
+                    "Loading {} for the {} phase ({})…",
+                    transition.to_model,
+                    transition.to_phase,
+                    transition.reason.label()
+                )));
+            }
+            let applied = agent
+                .apply_transition_gated(transition, self.config.subagents.as_deref(), self.emit)
+                .await?;
+            if !applied {
+                // Deferred while subagents run on this llama-gate endpoint: do not
+                // commit so the router re-proposes the switch once they finish.
+                return Ok(false);
+            }
+        }
+        router.commit(proposal)?;
+        self.store.save_routing(&agent.session, &router.record())?;
+        let Some(transition) = transition else {
+            return Ok(false);
+        };
+        (self.emit)(AgentEvent::PhaseRouted {
+            phase: transition.to_phase,
+            profile: transition.to_profile,
+            model: transition.to_model,
+            same_endpoint: transition.same_endpoint,
+            reason: transition.reason,
+        });
+        if let Some(fit) = agent.context_fit().await {
+            (self.emit)(AgentEvent::MemoryNotice(fit.notice()));
+        }
+        self.setup = RunSetup::build(agent, self.include_phase_handoff).await;
+        *self.allowance = OutputAllowance::new(agent.profile.max_output_tokens);
+        let window = agent.effective_context().await;
+        super::request_notes::announce(&agent.notes_shown, &agent.profile, window, self.emit);
+        Ok(true)
     }
 
     /// Apply the handoff a workflow stage ended with: on to the workflow's
@@ -1092,19 +1067,13 @@ struct Response<'a> {
     definitions: &'a [Value],
 }
 
-fn handle_model_response<P: Provider>(
+fn validate_response_tool_calls<P: Provider>(
     agent: &Agent<P>,
-    store: &mut (impl JournalRepository + ExecutionRepository + ResearchRepository),
-    response: Response,
-    state: &mut LoopState,
-    emit: &mut dyn FnMut(AgentEvent),
-) -> Result<ResponseOutcome> {
-    let Response {
-        attempt,
-        message,
-        definitions,
-    } = response;
-    if message.tool_calls.len() > agent.profile.pipeline.tool_calls_per_response {
+    store: &mut impl ExecutionRepository,
+    attempt: i64,
+    tool_calls: &[ToolCall],
+) -> Result<()> {
+    if tool_calls.len() > agent.profile.pipeline.tool_calls_per_response {
         store.finish_attempt(
             attempt,
             AttemptOutcome::Failed,
@@ -1112,12 +1081,11 @@ fn handle_model_response<P: Provider>(
         )?;
         bail!(
             "Model returned {} tool calls in one response; the configured limit is {}. The entire batch was rejected before execution. Session remains pending; send a follow-up or /retry.",
-            message.tool_calls.len(),
+            tool_calls.len(),
             agent.profile.pipeline.tool_calls_per_response
         );
     }
-    if message
-        .tool_calls
+    if tool_calls
         .iter()
         .any(|call| !structurally_valid_tool_call(call))
     {
@@ -1130,17 +1098,7 @@ fn handle_model_response<P: Provider>(
             "Model returned a malformed tool call. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
         );
     }
-    // A call to a tool not offered in this phase is answered with a crisp
-    // redirection once the response is saved; it does not end the run and
-    // keeps tool schemas 100% static for KV prefix caching.
-    let unavailable: Vec<(ToolCall, String)> = message
-        .tool_calls
-        .iter()
-        .filter_map(|call| {
-            disallowed_tool_reason(call, definitions).map(|reason| (call.clone(), reason))
-        })
-        .collect();
-    if let Some(id) = invalid_tool_call_id(&message.tool_calls) {
+    if let Some(id) = invalid_tool_call_id(tool_calls) {
         store.finish_attempt(
             attempt,
             AttemptOutcome::Failed,
@@ -1152,10 +1110,70 @@ fn handle_model_response<P: Provider>(
     }
     // Never accept reuse of a call ID from an earlier generation.
     let old_ids = store.used_call_ids(&agent.session)?;
-    if message.tool_calls.iter().any(|c| old_ids.contains(&c.id)) {
+    if tool_calls.iter().any(|c| old_ids.contains(&c.id)) {
         store.finish_attempt(attempt, AttemptOutcome::Failed, "Reused tool call ID")?;
         bail!("Model reused a previous tool call ID; refusing ambiguous execution");
     }
+    Ok(())
+}
+
+struct GateRejection<'a> {
+    audit_prefix: &'a str,
+    notice: &'a str,
+    exhausted_msg: String,
+}
+
+fn reject_completion_gate(
+    store: &mut impl ExecutionRepository,
+    attempt: i64,
+    message: &Message,
+    state: &mut LoopState,
+    max_retries: usize,
+    rejection: GateRejection<'_>,
+    emit: &mut dyn FnMut(AgentEvent),
+) -> Result<ResponseOutcome> {
+    store.finish_attempt(
+        attempt,
+        AttemptOutcome::Failed,
+        &format!(
+            "{}: {}",
+            rejection.audit_prefix,
+            serde_json::to_string(message)?
+        ),
+    )?;
+    state.verification_recoveries += 1;
+    emit(AgentEvent::MemoryNotice(rejection.notice.into()));
+    ensure!(
+        state.verification_recoveries <= max_retries,
+        "{}",
+        rejection.exhausted_msg
+    );
+    Ok(ResponseOutcome::Continue)
+}
+
+fn handle_model_response<P: Provider>(
+    agent: &Agent<P>,
+    store: &mut (impl JournalRepository + ExecutionRepository + ResearchRepository),
+    response: Response,
+    state: &mut LoopState,
+    emit: &mut dyn FnMut(AgentEvent),
+) -> Result<ResponseOutcome> {
+    let Response {
+        attempt,
+        message,
+        definitions,
+    } = response;
+    validate_response_tool_calls(agent, store, attempt, &message.tool_calls)?;
+    // A call to a tool not offered in this phase is answered with a crisp
+    // redirection once the response is saved; it does not end the run and
+    // keeps tool schemas 100% static for KV prefix caching.
+    let unavailable: Vec<(ToolCall, String)> = message
+        .tool_calls
+        .iter()
+        .filter_map(|call| {
+            disallowed_tool_reason(call, definitions).map(|reason| (call.clone(), reason))
+        })
+        .collect();
     // A tool call the server did not parse arrives as text. Taken as the
     // answer it would end the run with raw markup and the call never made.
     if message.tool_calls.is_empty()
@@ -1182,69 +1200,60 @@ fn handle_model_response<P: Provider>(
         return Ok(ResponseOutcome::Continue);
     }
     state.markup_rejections = 0;
-    if message.tool_calls.is_empty()
-        && agent.profile.tools
-        && agent.profile.pipeline.enabled
-        && agent.profile.pipeline.planning
-        && agent.profile.pipeline.completion_gate
-    {
-        let research_state = crate::research::status_with_settings(
-            store,
-            &agent.session,
-            &agent.workspace,
-            &agent.profile.pipeline,
-        )?;
-        if research_state["workflow_active"] == true && research_state["finish_valid"] != true {
-            store.finish_attempt(
-                attempt,
-                AttemptOutcome::Failed,
-                &format!(
-                    "Verification gate rejected final proposal: {}",
-                    serde_json::to_string(&message)?
-                ),
+    if message.tool_calls.is_empty() && agent.profile.tools {
+        let max_retries = agent.profile.pipeline.completion_retries;
+        if agent.profile.pipeline.enabled
+            && agent.profile.pipeline.planning
+            && agent.profile.pipeline.completion_gate
+        {
+            let research_state = crate::research::status_with_settings(
+                store,
+                &agent.session,
+                &agent.workspace,
+                &agent.profile.pipeline,
             )?;
-            state.verification_recoveries += 1;
-            emit(AgentEvent::MemoryNotice(
-                "Completion needs a research finish record: verify and review the criteria, or explicitly finish unverified/blocked."
-                    .into(),
-            ));
-            ensure!(
-                state.verification_recoveries <= agent.profile.pipeline.completion_retries,
-                "Completion remains unverified after {} corrective rounds. Session is pending; inspect research status and finish with an honest outcome.",
-                agent.profile.pipeline.completion_retries
-            );
-            return Ok(ResponseOutcome::Continue);
+            if research_state["workflow_active"] == true && research_state["finish_valid"] != true {
+                return reject_completion_gate(
+                    store,
+                    attempt,
+                    &message,
+                    state,
+                    max_retries,
+                    GateRejection {
+                        audit_prefix: "Verification gate rejected final proposal",
+                        notice: "Completion needs a research finish record: verify and review the criteria, or explicitly finish unverified/blocked.",
+                        exhausted_msg: format!(
+                            "Completion remains unverified after {max_retries} corrective rounds. Session is pending; inspect research status and finish with an honest outcome."
+                        ),
+                    },
+                    emit,
+                );
+            }
         }
-    }
-    if message.tool_calls.is_empty()
-        && agent.profile.tools
-        && agent.review.is_some()
-        && !crate::review::report::standing(
-            &store.history_messages(&agent.session)?,
-            &store.tool_outcomes(&agent.session)?,
-        )
-        .1
-    {
-        store.finish_attempt(
-            attempt,
-            AttemptOutcome::Failed,
-            &format!(
-                "Review gate rejected final answer before an accepted review_report: {}",
-                serde_json::to_string(&message)?
-            ),
-        )?;
-        state.verification_recoveries += 1;
-        state.review_answers_rejected += 1;
-        emit(AgentEvent::MemoryNotice(
-            "The review ends with review_report: settle every checklist item and cite the calls behind each finding."
-                .into(),
-        ));
-        ensure!(
-            state.verification_recoveries <= agent.profile.pipeline.completion_retries,
-            "The review still has no accepted review_report after {} corrective rounds. Session is pending; run /review again to restart it.",
-            agent.profile.pipeline.completion_retries
-        );
-        return Ok(ResponseOutcome::Continue);
+        if agent.review.is_some()
+            && !crate::review::report::standing(
+                &store.history_messages(&agent.session)?,
+                &store.tool_outcomes(&agent.session)?,
+            )
+            .1
+        {
+            state.review_answers_rejected += 1;
+            return reject_completion_gate(
+                store,
+                attempt,
+                &message,
+                state,
+                max_retries,
+                GateRejection {
+                    audit_prefix: "Review gate rejected final answer before an accepted review_report",
+                    notice: "The review ends with review_report: settle every checklist item and cite the calls behind each finding.",
+                    exhausted_msg: format!(
+                        "The review still has no accepted review_report after {max_retries} corrective rounds. Session is pending; run /review again to restart it."
+                    ),
+                },
+                emit,
+            );
+        }
     }
     store.append(&agent.session, &message)?;
     store.finish_attempt(attempt, AttemptOutcome::Complete, "")?;

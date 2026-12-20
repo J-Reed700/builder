@@ -180,7 +180,10 @@ impl Screen {
             }
             lines.push(format!(
                 "  {}",
-                paint_hint(&clip(&safe(hint), self.width.saturating_sub(4) as usize))
+                super::menu::paint_hint_with(
+                    &clip(&safe(hint), self.width.saturating_sub(4) as usize),
+                    "  ·  ",
+                )
             ));
             lines.push(format!(
                 "  {}",
@@ -259,18 +262,6 @@ fn paint_status(status: &str) -> String {
     )
 }
 
-fn paint_hint(hint: &str) -> String {
-    hint.split("  ·  ")
-        .map(|part| {
-            if let Some((key, description)) = part.split_once(' ') {
-                format!("{} {}", theme::title(key), theme::muted(description))
-            } else {
-                theme::muted(part)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(&theme::border("  ·  "))
-}
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = execute!(

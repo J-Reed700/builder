@@ -306,20 +306,7 @@ impl MemoryRepository for Store {
     ) -> Result<Option<Vec<f32>>> {
         let bytes:Option<Vec<u8>>=self.conn.query_row("SELECT vector FROM memory_vectors WHERE scope=?1 AND key=?2 AND revision=?3 AND fingerprint=?4",params![scope,key,revision,fingerprint],|r|r.get(0)).optional()?;
         bytes
-            .map(|b| {
-                ensure!(
-                    b.len() % 4 == 0 && b.len() <= 32768,
-                    "Invalid stored vector"
-                );
-                let v = b
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|x| f32::from_le_bytes(*x))
-                    .collect::<Vec<_>>();
-                validate_vector(&v)?;
-                Ok(v)
-            })
+            .map(|b| super::decode_vector(&b, "Invalid stored vector"))
             .transpose()
     }
 
@@ -332,10 +319,8 @@ impl MemoryRepository for Store {
         vector: &[f32],
     ) -> Result<()> {
         validate_vector(vector)?;
-        let bytes = vector
-            .iter()
-            .flat_map(|f| f.to_le_bytes())
-            .collect::<Vec<_>>();
+        let mut bytes = Vec::new();
+        super::encode_vector_into(vector, &mut bytes);
         ensure!(self.conn.execute("INSERT OR REPLACE INTO memory_vectors SELECT scope,key,revision,?4,?5 FROM memories WHERE scope=?1 AND key=?2 AND revision=?3 AND forgotten=0",params![scope,key,revision,fingerprint,bytes])?==1,"Embedding target revision changed or was forgotten");
         Ok(())
     }

@@ -296,46 +296,14 @@ fn footer(state: &ManagerState, inner: usize) -> String {
                     ToastKind::Info => theme::muted(&message),
                 }
             }
-            None => paint_hint(&fit_hint(
-                "↑↓/jk move · tab scope · / filter · p pin · a add · d forget · c consolidate · esc/q exit",
-                inner,
-            )),
+            None => {
+                crate::terminal::input::menu::paint_hint(&crate::terminal::input::menu::fit_hint(
+                    "↑↓/jk move · tab scope · / filter · p pin · a add · d forget · c consolidate · esc/q exit",
+                    inner,
+                ))
+            }
         },
     }
-}
-
-fn fit_hint(hint: &str, width: usize) -> String {
-    if hint.width() <= width {
-        return hint.to_owned();
-    }
-    let parts: Vec<&str> = hint.split(" · ").collect();
-    let Some((last, rest)) = parts.split_last() else {
-        return clip(hint, width);
-    };
-    let mut kept = Vec::new();
-    let mut cells = last.width();
-    for part in rest {
-        let next = cells + part.width() + 3;
-        if next > width {
-            break;
-        }
-        kept.push(*part);
-        cells = next;
-    }
-    kept.push(last);
-    clip(&kept.join(" · "), width)
-}
-
-fn paint_hint(hint: &str) -> String {
-    hint.split(" · ")
-        .map(|part| match part.split_once(' ') {
-            Some((key, description)) => {
-                format!("{} {}", theme::title(key), theme::muted(description))
-            }
-            None => theme::muted(part),
-        })
-        .collect::<Vec<_>>()
-        .join(&theme::border(" · "))
 }
 
 /// A line-oriented view for `--plain` terminals.
