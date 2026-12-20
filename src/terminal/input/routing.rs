@@ -1,0 +1,623 @@
+//! The interactive `/routing` screen, built on [`super::menu`]: every role,
+//! stall escalation and the review cycles on one screen that stays open while
+//! the user changes them.
+//!
+//! A pure view: it shows the routing the caller hands it and returns what the
+//! user asked for as a [`Command`]. The caller makes the change (opening the
+//! model picker for a role, writing the override, saving) and draws the screen
+//! again from the router's own table, so what is shown is what a run would do.
+use super::menu::{self, Row, Value, View};
+use builder_config::MAX_REVIEW_CYCLES_LIMIT;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::io;
+
+/// The profile and model a role's target resolves to, and its endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolved {
+    pub profile: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+/// One role as the router sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleLine {
+    pub role: String,
+    /// The target as written (`model`, `profile/model` or `profile/`), if set.
+    pub target: Option<String>,
+    pub resolved: Option<Resolved>,
+    /// Why the session would not adopt this target, if it would not.
+    pub refusal: Option<String>,
+    /// Set in this session rather than read from config.toml.
+    pub session: bool,
+}
+
+/// The session's routing, as the screen shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutingView {
+    /// The session's profile, whose routing this is.
+    pub profile: String,
+    pub roles: Vec<RoleLine>,
+    pub stall: bool,
+    pub stall_session: bool,
+    pub cycles: u8,
+    pub cycles_session: bool,
+    /// Routing values set in this session: what save writes and reset drops.
+    pub session_changes: usize,
+}
+
+/// What the user asked for. The screen changes nothing itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Choose the role's target from the model menu.
+    Choose(String),
+    Unset(String),
+    Stall(bool),
+    Cycles(u8),
+    Save,
+    Reset,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Role(usize),
+    Stall,
+    Cycles,
+    Save,
+    Reset,
+    Done,
+}
+
+fn entries(view: &RoutingView) -> Vec<Entry> {
+    (0..view.roles.len())
+        .map(Entry::Role)
+        .chain([
+            Entry::Stall,
+            Entry::Cycles,
+            Entry::Save,
+            Entry::Reset,
+            Entry::Done,
+        ])
+        .collect()
+}
+
+/// A role's menu label, what it routes, and what happens while it is unset.
+fn describe(role: &str) -> (&str, &str, &str) {
+    match role {
+        "planner" => (
+            "Planner",
+            "Plan mode and a run's plan phase.",
+            "Unset: runs start implementing and /plan stays on the session's model.",
+        ),
+        "implementer" => (
+            "Implementer",
+            "Implementation turns, and the changes a review asks for.",
+            "Unset: the session's own model implements.",
+        ),
+        "reviewer" => (
+            "Reviewer",
+            "/escalate, stall escalation and automated review passes.",
+            "Unset: /escalate needs a profile named.",
+        ),
+        "small" => (
+            "Small (utility)",
+            "Utility calls: compaction and memory extraction.",
+            "Unset: the session's model answers them.",
+        ),
+        other => (other, "", ""),
+    }
+}
+
+/// The role's name as a sentence starts it.
+pub fn role_label(role: &str) -> &str {
+    describe(role).0
+}
+
+const SESSION: &str = " [session]";
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn role_value(line: &RoleLine) -> Value {
+    let marker = if line.session { SESSION } else { "" };
+    let Some(target) = &line.target else {
+        return Value::Text(format!("unset{marker}"));
+    };
+    match (&line.resolved, &line.refusal) {
+        (Some(resolved), None) => {
+            Value::Number(format!("{} · {}{marker}", resolved.profile, resolved.model))
+        }
+        (Some(resolved), Some(_)) => Value::Text(format!(
+            "{} · {} · refused{marker}",
+            resolved.profile, resolved.model
+        )),
+        (None, _) => Value::Text(format!("{target} · unresolved{marker}")),
+    }
+}
+
+/// The screen's selection and footer note. The routing itself is passed in
+/// on every call, so the screen can never show a stale copy of it.
+#[derive(Debug, Default)]
+pub struct RoutingMenu {
+    selected: usize,
+    scroll: usize,
+    note: String,
+    alert: bool,
+}
+
+impl RoutingMenu {
+    /// Show `note` in the footer until the selection moves: what the last
+    /// command did, or why it failed when `alert` is set.
+    pub fn report(&mut self, note: impl Into<String>, alert: bool) {
+        self.note = note.into();
+        self.alert = alert;
+    }
+
+    /// Draw the screen with `note` while the caller waits on something, such
+    /// as a server listing its models. The caller holds the [`menu::Screen`].
+    pub fn busy(&mut self, view: &RoutingView, note: &str) -> io::Result<()> {
+        self.report(note, false);
+        self.draw(view)
+    }
+
+    /// Draw the screen and read keys until the user asks for a [`Command`].
+    /// The caller holds the [`menu::Screen`] across calls, so the screen stays
+    /// up while the caller acts on each command.
+    pub fn next(&mut self, view: &RoutingView) -> io::Result<Command> {
+        loop {
+            self.draw(view)?;
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if let Some(command) = self.key(key, view) {
+                return Ok(command);
+            }
+        }
+    }
+
+    fn entry(&self, view: &RoutingView) -> Entry {
+        let entries = entries(view);
+        entries[self.selected.min(entries.len() - 1)]
+    }
+
+    fn draw(&mut self, view: &RoutingView) -> io::Result<()> {
+        let (rows, selected) = self.rows(view);
+        let (note, alert) = self.detail(view);
+        let title = format!("Role routing · {}", view.profile);
+        menu::draw(
+            &View {
+                title: &title,
+                subtitle: &subtitle(view),
+                note: &note,
+                alert,
+                hint: hint(self.entry(view)),
+                rows: &rows,
+                selected,
+            },
+            &mut self.scroll,
+        )
+    }
+
+    /// The menu rows, and the index of the highlighted one.
+    fn rows(&self, view: &RoutingView) -> (Vec<Row>, usize) {
+        let current = self.entry(view);
+        let mut rows = Vec::new();
+        let mut selected = 0;
+        let mut push = |rows: &mut Vec<Row>, entry: Entry, row: Row| {
+            if entry == current {
+                selected = rows.len();
+            }
+            rows.push(row);
+        };
+        rows.push(menu::heading("Roles"));
+        for (index, line) in view.roles.iter().enumerate() {
+            let label = role_label(&line.role);
+            push(
+                &mut rows,
+                Entry::Role(index),
+                menu::item(label, role_value(line)),
+            );
+        }
+        rows.push(menu::heading("Review"));
+        let stall = match (view.stall, view.stall_session) {
+            (on, true) => Value::Text(format!("{}{SESSION}", if on { "On" } else { "Off" })),
+            (true, false) => Value::On,
+            (false, false) => Value::Off,
+        };
+        push(
+            &mut rows,
+            Entry::Stall,
+            menu::item("Escalate on stall", stall),
+        );
+        let cycles = if view.cycles_session {
+            Value::Text(format!("{}{SESSION}", view.cycles))
+        } else {
+            Value::Number(view.cycles.to_string())
+        };
+        push(
+            &mut rows,
+            Entry::Cycles,
+            menu::item("Max review cycles", cycles),
+        );
+        rows.push(menu::heading("Apply"));
+        let save = match view.session_changes {
+            0 => Value::Action,
+            n => Value::Text(format!("{n} session change{}", plural(n))),
+        };
+        push(
+            &mut rows,
+            Entry::Save,
+            menu::item("Save to config.toml", save),
+        );
+        push(
+            &mut rows,
+            Entry::Reset,
+            menu::item("Reset to config.toml", Value::Action),
+        );
+        push(&mut rows, Entry::Done, menu::item("Done", Value::Action));
+        (rows, selected)
+    }
+
+    /// The footer: the last command's report, or what the highlighted row
+    /// is. A refused role always alerts.
+    fn detail(&self, view: &RoutingView) -> (String, bool) {
+        if !self.note.is_empty() {
+            return (self.note.clone(), self.alert);
+        }
+        let n = view.session_changes;
+        let text = match self.entry(view) {
+            Entry::Role(index) => {
+                let line = &view.roles[index];
+                let (_, routes, unset) = describe(&line.role);
+                if let Some(reason) = &line.refusal {
+                    return (format!("Refused: {reason}"), true);
+                }
+                match (&line.target, &line.resolved) {
+                    (None, _) => format!("{routes} {unset}"),
+                    (Some(_), Some(resolved)) => format!(
+                        "{} on '{}' @ {}. {routes}",
+                        resolved.model, resolved.profile, resolved.base_url
+                    ),
+                    (Some(target), None) => format!("{target} does not resolve. {routes}"),
+                }
+            }
+            Entry::Stall => "Bring in the reviewer when stall recovery keeps triggering.".into(),
+            Entry::Cycles => format!(
+                "Most implement/review cycles /plan execute --auto runs (1–{MAX_REVIEW_CYCLES_LIMIT})."
+            ),
+            Entry::Save if n > 0 => format!(
+                "Write the {n} routing value{} set in this session to '{}' in config.toml.",
+                plural(n),
+                view.profile
+            ),
+            Entry::Save => "Nothing set in this session; the routing is config.toml's.".into(),
+            Entry::Reset if n > 0 => format!(
+                "Drop the {n} routing value{} set in this session and go back to config.toml.",
+                plural(n)
+            ),
+            Entry::Reset => "Nothing set in this session to drop.".into(),
+            Entry::Done => {
+                "Close. Changes made here apply to this session now; save keeps them.".into()
+            }
+        };
+        (text, false)
+    }
+
+    fn step(&mut self, delta: isize, view: &RoutingView) {
+        let len = entries(view).len();
+        self.selected = (self.selected.min(len - 1) + len).saturating_add_signed(delta) % len;
+        self.report("", false);
+    }
+
+    fn select(&mut self, entry: Entry, view: &RoutingView) {
+        if let Some(index) = entries(view).iter().position(|e| *e == entry) {
+            self.selected = index;
+            self.report("", false);
+        }
+    }
+
+    /// Act on one key: move the highlight, or return the user's request.
+    pub fn key(&mut self, key: KeyEvent, view: &RoutingView) -> Option<Command> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'd'))
+        {
+            return Some(Command::Done);
+        }
+        let entry = self.entry(view);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(Command::Done),
+            KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+                self.step(-1, view);
+                None
+            }
+            KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                self.step(1, view);
+                None
+            }
+            KeyCode::Home => {
+                self.select(Entry::Role(0), view);
+                None
+            }
+            KeyCode::End => {
+                self.select(Entry::Done, view);
+                None
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let index = c as usize - '1' as usize;
+                if index < view.roles.len() {
+                    self.select(Entry::Role(index), view);
+                }
+                None
+            }
+            KeyCode::Char('s') => Some(Command::Save),
+            KeyCode::Char('r') => Some(Command::Reset),
+            KeyCode::Char('u') | KeyCode::Backspace | KeyCode::Delete => self.unset(entry, view),
+            KeyCode::Left | KeyCode::Char('h' | '-') => self.adjust(entry, -1, view),
+            KeyCode::Right | KeyCode::Char('l' | '+' | '=') => self.adjust(entry, 1, view),
+            KeyCode::Enter | KeyCode::Char(' ') => Some(match entry {
+                Entry::Role(index) => Command::Choose(view.roles[index].role.clone()),
+                Entry::Stall => Command::Stall(!view.stall),
+                Entry::Cycles => Command::Cycles(view.cycles % MAX_REVIEW_CYCLES_LIMIT + 1),
+                Entry::Save => Command::Save,
+                Entry::Reset => Command::Reset,
+                Entry::Done => Command::Done,
+            }),
+            _ => None,
+        }
+    }
+
+    fn unset(&mut self, entry: Entry, view: &RoutingView) -> Option<Command> {
+        let Entry::Role(index) = entry else {
+            return None;
+        };
+        let line = &view.roles[index];
+        if line.target.is_none() {
+            self.report(format!("{} is not routed.", role_label(&line.role)), false);
+            return None;
+        }
+        Some(Command::Unset(line.role.clone()))
+    }
+
+    fn adjust(&mut self, entry: Entry, delta: i8, view: &RoutingView) -> Option<Command> {
+        match entry {
+            Entry::Stall => ((delta > 0) != view.stall).then_some(Command::Stall(delta > 0)),
+            Entry::Cycles => {
+                let next = view
+                    .cycles
+                    .saturating_add_signed(delta)
+                    .clamp(1, MAX_REVIEW_CYCLES_LIMIT);
+                if next == view.cycles {
+                    self.report(
+                        format!("Review cycles run from 1 to {MAX_REVIEW_CYCLES_LIMIT}."),
+                        false,
+                    );
+                    return None;
+                }
+                Some(Command::Cycles(next))
+            }
+            Entry::Role(index) if delta > 0 => {
+                Some(Command::Choose(view.roles[index].role.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn subtitle(view: &RoutingView) -> String {
+    match view.session_changes {
+        0 => "as in config.toml".into(),
+        n => format!("{n} session change{} · s saves", plural(n)),
+    }
+}
+
+fn hint(entry: Entry) -> &'static str {
+    match entry {
+        Entry::Role(_) => "↑↓ move · enter choose model · u unset · s save · r reset · esc done",
+        Entry::Stall => "↑↓ move · space toggle · s save · r reset · esc done",
+        Entry::Cycles => "↑↓ move · ←→ change · s save · r reset · esc done",
+        Entry::Save | Entry::Reset | Entry::Done => "↑↓ move · enter select · esc done",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn view() -> RoutingView {
+        let line = |role: &str| RoleLine {
+            role: role.into(),
+            ..RoleLine::default()
+        };
+        RoutingView {
+            profile: "local".into(),
+            roles: vec![
+                line("planner"),
+                line("implementer"),
+                RoleLine {
+                    target: Some("cloud/".into()),
+                    resolved: Some(Resolved {
+                        profile: "cloud".into(),
+                        model: "big".into(),
+                        base_url: "https://cloud.example/v1".into(),
+                    }),
+                    session: true,
+                    ..line("reviewer")
+                },
+                line("small"),
+            ],
+            stall: false,
+            stall_session: false,
+            cycles: 3,
+            cycles_session: false,
+            session_changes: 1,
+        }
+    }
+
+    fn plain(value: &Value) -> String {
+        match value {
+            Value::On => "On".into(),
+            Value::Off => "Off".into(),
+            Value::Number(text) | Value::Text(text) => text.clone(),
+            Value::Action => String::new(),
+        }
+    }
+
+    fn labels(menu: &RoutingMenu, view: &RoutingView) -> Vec<String> {
+        menu.rows(view)
+            .0
+            .iter()
+            .map(|row| match row {
+                Row::Heading(title) => format!("# {title}"),
+                Row::Item { label, value } => format!("{label}: {}", plain(value)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_role_and_setting_is_on_one_screen() {
+        let view = view();
+        let menu = RoutingMenu::default();
+        assert_eq!(
+            labels(&menu, &view),
+            [
+                "# Roles",
+                "Planner: unset",
+                "Implementer: unset",
+                "Reviewer: cloud · big [session]",
+                "Small (utility): unset",
+                "# Review",
+                "Escalate on stall: Off",
+                "Max review cycles: 3",
+                "# Apply",
+                "Save to config.toml: 1 session change",
+                "Reset to config.toml: ",
+                "Done: ",
+            ]
+        );
+        // The highlight starts on the first role, under its heading.
+        assert_eq!(menu.rows(&view).1, 1);
+    }
+
+    #[test]
+    fn enter_on_a_role_asks_for_its_model_and_digits_jump_to_a_role() {
+        let view = view();
+        let mut menu = RoutingMenu::default();
+        assert_eq!(
+            menu.key(key(KeyCode::Enter), &view),
+            Some(Command::Choose("planner".into()))
+        );
+        assert_eq!(menu.key(key(KeyCode::Char('3')), &view), None);
+        assert_eq!(
+            menu.key(key(KeyCode::Char(' ')), &view),
+            Some(Command::Choose("reviewer".into()))
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Right), &view),
+            Some(Command::Choose("reviewer".into()))
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Char('u')), &view),
+            Some(Command::Unset("reviewer".into()))
+        );
+        // An unset role is not unset again; the footer says why nothing happened.
+        menu.key(key(KeyCode::Up), &view);
+        assert_eq!(menu.key(key(KeyCode::Char('u')), &view), None);
+        assert_eq!(menu.detail(&view).0, "Implementer is not routed.");
+        // Moving clears the report.
+        menu.key(key(KeyCode::Down), &view);
+        assert!(menu.detail(&view).0.contains("big on 'cloud'"));
+    }
+
+    #[test]
+    fn stall_toggles_and_cycles_step_within_their_bounds() {
+        let mut view = view();
+        let mut menu = RoutingMenu::default();
+        for _ in 0..4 {
+            menu.key(key(KeyCode::Down), &view);
+        }
+        assert_eq!(
+            menu.key(key(KeyCode::Enter), &view),
+            Some(Command::Stall(true))
+        );
+        assert_eq!(menu.key(key(KeyCode::Left), &view), None, "already off");
+        assert_eq!(
+            menu.key(key(KeyCode::Right), &view),
+            Some(Command::Stall(true))
+        );
+        menu.key(key(KeyCode::Down), &view);
+        assert_eq!(
+            menu.key(key(KeyCode::Right), &view),
+            Some(Command::Cycles(4))
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Left), &view),
+            Some(Command::Cycles(2))
+        );
+        view.cycles = 1;
+        assert_eq!(menu.key(key(KeyCode::Left), &view), None);
+        assert!(menu.detail(&view).0.contains("1 to 10"));
+        view.cycles = MAX_REVIEW_CYCLES_LIMIT;
+        assert_eq!(menu.key(key(KeyCode::Right), &view), None);
+        // Enter steps forward and wraps.
+        assert_eq!(
+            menu.key(key(KeyCode::Enter), &view),
+            Some(Command::Cycles(1))
+        );
+    }
+
+    #[test]
+    fn save_reset_and_leaving_are_one_key_from_anywhere() {
+        let view = view();
+        let mut menu = RoutingMenu::default();
+        assert_eq!(
+            menu.key(key(KeyCode::Char('s')), &view),
+            Some(Command::Save)
+        );
+        assert_eq!(
+            menu.key(key(KeyCode::Char('r')), &view),
+            Some(Command::Reset)
+        );
+        assert_eq!(menu.key(key(KeyCode::Esc), &view), Some(Command::Done));
+        assert_eq!(
+            menu.key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &view
+            ),
+            Some(Command::Done)
+        );
+        // The list wraps both ways, and End lands on Done.
+        menu.key(key(KeyCode::Up), &view);
+        assert_eq!(menu.key(key(KeyCode::Enter), &view), Some(Command::Done));
+        menu.key(key(KeyCode::Home), &view);
+        menu.key(key(KeyCode::End), &view);
+        assert_eq!(menu.key(key(KeyCode::Enter), &view), Some(Command::Done));
+    }
+
+    #[test]
+    fn a_refused_target_alerts_and_says_why() {
+        let mut view = view();
+        view.roles[0] = RoleLine {
+            role: "planner".into(),
+            target: Some("ghost/".into()),
+            refusal: Some("profile 'ghost' does not exist".into()),
+            session: true,
+            ..RoleLine::default()
+        };
+        let menu = RoutingMenu::default();
+        assert_eq!(
+            labels(&menu, &view)[1],
+            "Planner: ghost/ · unresolved [session]"
+        );
+        let (note, alert) = menu.detail(&view);
+        assert!(alert && note.contains("ghost"), "{note}");
+    }
+}

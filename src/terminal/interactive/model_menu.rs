@@ -8,14 +8,13 @@
 use anyhow::Result;
 use builder::{
     presentation::format_gate_subtitle,
-    terminal::{
-        input::model::{Chosen, Current, ModelOption, ModelPick, ModelPickerCatalog, choose},
-        ui,
+    terminal::input::{
+        menu::Screen,
+        model::{Chosen, Current, Framing, ModelOption, ModelPick, ModelPickerCatalog, choose},
     },
 };
 use builder_config::{Config, Profile};
 use builder_provider::{ModelCatalog, ProfileModel, discover_profile_models};
-use console::style;
 use std::collections::BTreeMap;
 
 /// The models of the profiles the user has asked the server of, by profile.
@@ -99,36 +98,45 @@ pub(crate) fn picker_catalog(
 }
 
 /// Show the menu until the user selects a model, resets or cancels, asking
-/// the server of a profile when its row is chosen.
+/// the server of a profile when its row is chosen. `title` heads the menu.
+///
+/// The screen stays up while a server is asked, with a note saying so, and
+/// what the server reported is shown in the menu that follows.
 pub(crate) async fn pick(
     config: &Config,
     active: &str,
     active_catalog: &ModelCatalog,
     current: Current<'_>,
     config_model: Option<&str>,
+    title: &str,
 ) -> Result<ModelPick> {
+    let _screen = Screen::enter()?;
     let mut probed = Probed::new();
+    let mut notice = None;
     loop {
         let catalog = picker_catalog(config, active, active_catalog, &probed);
-        match choose(&catalog, current, config_model)? {
+        let framing = Framing {
+            title,
+            notice: notice.as_deref(),
+        };
+        match choose(&catalog, current, config_model, framing)? {
             Chosen::Probe(name) => {
                 let Some(profile) = config.profiles.get(&name) else {
                     continue;
                 };
-                probe(&name, profile, &mut probed).await;
+                notice = probe(&name, profile, &mut probed).await;
             }
             Chosen::Pick(pick) => return Ok(pick),
         }
     }
 }
 
-async fn probe(name: &str, profile: &Profile, probed: &mut Probed) {
-    eprintln!("  Asking '{}' which models it serves...", ui::safe(name));
+/// List `name`'s models from its server; the value is what went wrong, if
+/// anything did.
+async fn probe(name: &str, profile: &Profile, probed: &mut Probed) -> Option<String> {
     let catalog = discover_profile_models(&[(name, profile)]).await;
-    for warning in &catalog.warnings {
-        eprintln!("  {} {}", style("!").yellow(), ui::safe(warning));
-    }
     probed.insert(name.to_owned(), catalog.models);
+    (!catalog.warnings.is_empty()).then(|| format!("! {}", catalog.warnings.join(" · ")))
 }
 
 #[cfg(test)]
