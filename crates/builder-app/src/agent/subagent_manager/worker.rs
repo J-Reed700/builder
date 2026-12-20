@@ -12,8 +12,9 @@ use crate::agent::{
     allowance::OutputAllowance,
     run::BudgetEnd,
     subagent::{
-        Delegated, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress, WorktreeFinalizeInput, clip,
-        conclude_child_run, final_answer, finalize_readonly_outcome, finalize_worktree_outcome,
+        Delegated, FinalizePolicy, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress,
+        WorktreeFinalizeInput, clip, conclude_child_run, final_answer, finalize_readonly_outcome,
+        finalize_worktree_outcome,
     },
     worktree::IsolatedWorktree,
 };
@@ -21,7 +22,7 @@ use anyhow::Result;
 use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
-    subagent::{SubagentIsolation, SubagentMode, SubagentStatus},
+    subagent::{SubagentIsolation, SubagentStatus},
 };
 use builder_provider::{DynProvider, Provider};
 use builder_tools::Workspace;
@@ -207,7 +208,7 @@ async fn finish_spawned_run<S: Repositories>(
     let calls = metrics.actions;
     let finalized = match worktree {
         None => finalize_readonly_outcome(
-            SubagentMode::Background,
+            FinalizePolicy::Lenient,
             ctx.description,
             ctx.session_id,
             calls,
@@ -217,7 +218,7 @@ async fn finish_spawned_run<S: Repositories>(
         Some(wt) => {
             finalize_worktree_outcome(
                 WorktreeFinalizeInput {
-                    mode: SubagentMode::Background,
+                    policy: FinalizePolicy::Lenient,
                     description: ctx.description,
                     session: ctx.session_id,
                     parent_session: ctx.parent_session,
@@ -232,8 +233,8 @@ async fn finish_spawned_run<S: Repositories>(
             .await
         }
     };
-    // A background child's reads do not fail its run; this only keeps an
-    // unforeseen error from losing the completion.
+    // Under FinalizePolicy::Lenient, post-run reads do not fail the run; this
+    // only keeps an unforeseen error from losing the completion.
     let (status, report_text, tool_outcome, summary, error_text) = match finalized {
         Ok(done) => (
             done.status,

@@ -512,9 +512,10 @@ fn run_background(
     completions.remove(0)
 }
 
-/// A background child's report is all that survives its run, so a worktree
-/// it cannot read back in full costs only the diff, never the report. (In the
-/// foreground the parent's tool call fails with the read error instead.)
+/// Managed workers finalize under `FinalizePolicy::Lenient`: a worktree that
+/// cannot be read back in full costs only the diff, never the report. (By
+/// contrast, direct foreground delegation uses `FinalizePolicy::Strict` and
+/// fails the parent's tool call with the read error.)
 #[cfg(unix)]
 #[test]
 fn a_background_worktree_report_survives_a_diff_that_cannot_be_read() {
