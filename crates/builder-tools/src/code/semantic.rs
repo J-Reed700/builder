@@ -894,7 +894,7 @@ const RESULT_BYTES: usize = 20_000;
 /// fit, and the count of the rest is returned; long text is shortened. A large
 /// result is never refused, since the query has already run.
 fn fit_result(mut result: Value) -> Result<(Value, usize)> {
-    if serde_json::to_string(&result)?.len() <= RESULT_BYTES {
+    if builder_core::text::json_byte_len(&result)? <= RESULT_BYTES {
         return Ok((result, 0));
     }
     let omitted = if let Some(items) = result.as_array_mut() {
@@ -916,7 +916,7 @@ fn fit_result(mut result: Value) -> Result<(Value, usize)> {
     } else {
         0
     };
-    if serde_json::to_string(&result)?.len() > RESULT_BYTES {
+    if builder_core::text::json_byte_len(&result)? > RESULT_BYTES {
         crate::code::research::fit_output(&mut result, RESULT_BYTES)?;
     }
     Ok((result, omitted))
@@ -932,7 +932,7 @@ fn trim_envelope_array(
         };
         std::mem::take(slot)
     };
-    let overhead = serde_json::to_string(root)?.len();
+    let overhead = builder_core::text::json_byte_len(root)?;
     let omitted = trim_array_in_place(&mut items, overhead)?;
     if let Some(slot) = locate(root) {
         *slot = items;
@@ -950,7 +950,7 @@ fn trim_array_in_place(items: &mut Vec<Value>, overhead: usize) -> Result<usize>
     let mut used = overhead;
     let mut kept = 0usize;
     for (index, item) in items.iter().enumerate() {
-        let added = serde_json::to_string(item)?.len() + usize::from(index > 0);
+        let added = builder_core::text::json_byte_len(item)? + usize::from(index > 0);
         if index > 0 && used.saturating_add(added) > RESULT_BYTES {
             break;
         }

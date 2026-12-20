@@ -26,6 +26,7 @@ use builder_core::text::{clip_marked, one_line};
 use builder_provider::{Activity, DynProvider, Event, Provider};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     future::Future,
     mem::Discriminant,
@@ -163,17 +164,68 @@ impl Progress {
     }
 }
 
+/// Borrowed or owned handle to a type-erased [`DynProvider`] for [`Delegated`].
+pub(super) trait DynProviderRef {
+    fn as_dyn(&self) -> &dyn DynProvider;
+}
+
+impl DynProviderRef for &dyn DynProvider {
+    fn as_dyn(&self) -> &dyn DynProvider {
+        *self
+    }
+}
+
+impl DynProviderRef for Box<dyn DynProvider + Send + Sync> {
+    fn as_dyn(&self) -> &dyn DynProvider {
+        self.as_ref()
+    }
+}
+
 /// The parent's model as a subagent sees it: shared, type-erased so nested
 /// agents have one concrete type, and restricted to the subagent's tool allowlist.
-pub struct Delegated<'a> {
-    model: &'a dyn DynProvider,
+/// Defaults to borrowing the parent's provider; background workers construct an
+/// owned `'static` instance via [`Delegated::owned`].
+pub struct Delegated<'a, M = &'a dyn DynProvider> {
+    model: M,
     /// The model the subagent runs, which the host serves for it.
-    child_model: &'a str,
+    child_model: Cow<'a, str>,
     max_output_tokens: usize,
     allowed_tools: &'static [&'static str],
 }
 
-impl Delegated<'_> {
+impl<'a> Delegated<'a> {
+    pub(super) fn borrowed(
+        model: &'a dyn DynProvider,
+        child_model: &'a str,
+        max_output_tokens: usize,
+        allowed_tools: &'static [&'static str],
+    ) -> Self {
+        Self {
+            model,
+            child_model: Cow::Borrowed(child_model),
+            max_output_tokens,
+            allowed_tools,
+        }
+    }
+}
+
+impl Delegated<'static, Box<dyn DynProvider + Send + Sync>> {
+    pub(super) fn owned(
+        model: Box<dyn DynProvider + Send + Sync>,
+        child_model: String,
+        max_output_tokens: usize,
+        allowed_tools: &'static [&'static str],
+    ) -> Self {
+        Self {
+            model,
+            child_model: Cow::Owned(child_model),
+            max_output_tokens,
+            allowed_tools,
+        }
+    }
+}
+
+impl<M> Delegated<'_, M> {
     fn filter_tools(&self, tools: &[Value]) -> Vec<Value> {
         tools
             .iter()
@@ -187,13 +239,14 @@ impl Delegated<'_> {
     }
 }
 
-impl Provider for Delegated<'_> {
+impl<M: DynProviderRef> Provider for Delegated<'_, M> {
     /// The subagent's own model is the one asked, so it sizes its requests to
     /// the window of the model that answers them, which is not the parent's
     /// when the subagent asked for another.
     async fn context_capacity(&self) -> Option<usize> {
         self.model
-            .context_capacity_for_boxed(self.child_model)
+            .as_dyn()
+            .context_capacity_for_boxed(self.child_model.as_ref())
             .await
     }
 
@@ -208,6 +261,7 @@ impl Provider for Delegated<'_> {
         let tools = self.filter_tools(tools);
         async move {
             self.model
+                .as_dyn()
                 .complete_with_runtime_boxed(runtime, messages, &tools, max_output_tokens, emit)
                 .await
         }
@@ -223,6 +277,7 @@ impl Provider for Delegated<'_> {
         let tools = self.filter_tools(tools);
         async move {
             self.model
+                .as_dyn()
                 .complete_boxed(messages, &tools, max_output_tokens, emit)
                 .await
         }
@@ -235,6 +290,7 @@ impl Provider for Delegated<'_> {
         emit: &mut dyn FnMut(Event),
     ) -> Result<Message> {
         self.model
+            .as_dyn()
             .complete_json_boxed(messages, max_output_tokens, emit)
             .await
     }
@@ -401,12 +457,12 @@ impl<P: Provider> Agent<P> {
             child_store.append(&session, &Message::text(Role::User, prompt))?;
 
             let child = Agent::new(
-                Delegated {
-                    model: &self.provider,
-                    child_model: &profile.model,
-                    max_output_tokens: profile.max_output_tokens,
-                    allowed_tools: tools,
-                },
+                Delegated::borrowed(
+                    &self.provider,
+                    &profile.model,
+                    profile.max_output_tokens,
+                    tools,
+                ),
                 profile.clone(),
                 workspace,
                 session.clone(),
@@ -452,20 +508,15 @@ impl<P: Provider> Agent<P> {
             ));
             let outcome = run.await;
             reporting.set(true);
-            let written = match outcome {
-                Ok(()) => match final_answer(&child_store.messages(&session)?) {
-                    Some(answer) => Ok(answer),
-                    None => {
-                        child
-                            .report(&mut child_store, &mut forward, &mut allowance)
-                            .await
-                    }
-                },
-                Err(stopped) => child
-                    .report(&mut child_store, &mut forward, &mut allowance)
-                    .await
-                    .with_context(|| format!("its run had stopped: {stopped:#}")),
-            };
+            let written = conclude_child_run(
+                &child,
+                &mut child_store,
+                &session,
+                outcome,
+                &mut forward,
+                &mut allowance,
+            )
+            .await;
             let (status, summary_str, error_str) = match &written {
                 Ok(text) => (
                     SubagentStatus::Completed,
@@ -542,27 +593,14 @@ impl<P: Provider> Agent<P> {
                 emit,
             )
             .await?;
-        match written {
-            Ok(report) => Ok(format!(
-                "Subagent report · {} · {calls} tool calls · session {}\n\n{}",
-                description.trim(),
-                &session[..8],
-                clip(report.trim(), MAX_REPORT_BYTES)
-            )),
-            // Minutes of gathered evidence are worth more to the parent than
-            // an error, so a missing report never discards them.
-            Err(error) if calls > 0 => Ok(clip(
-                &evidence(
-                    description,
-                    &session,
-                    calls,
-                    &format!("{error:#}"),
-                    &child_store.history_messages(&session)?,
-                ),
-                MAX_REPORT_BYTES,
-            )),
-            Err(error) => Err(error.context("Subagent stopped before reporting")),
-        }
+        let finalized = finalize_readonly_outcome(
+            description,
+            &session,
+            calls,
+            written,
+            &child_store.history_messages(&session)?,
+        )?;
+        Ok(finalized.report)
     }
 
     /// Run a write-capable subagent inside an isolated detached git worktree.
@@ -608,82 +646,24 @@ impl<P: Provider> Agent<P> {
                 emit,
             )
             .await?;
-        let changed_files = worktree.changed_files()?;
-        let raw_diff = worktree.diff()?;
-        let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
-
-        let finished = written.is_ok();
-        let (prefix, summary_body) = match written {
-            Ok(report) => ("Subagent report", clip(report.trim(), MAX_REPORT_BYTES)),
-            Err(error) if calls > 0 || !changed_files.is_empty() => (
-                builder_tools::SUBAGENT_EVIDENCE,
-                evidence(
-                    req.description,
-                    &session,
-                    calls,
-                    &format!("{error:#}"),
-                    &child_store.history_messages(&session)?,
-                ),
-            ),
-            Err(error) => return Err(error.context("Worktree subagent stopped before reporting")),
-        };
-
-        // From here on nothing returns early: a refused or failed apply or
-        // cleanup is reported next to the child's own report and diff. A child
-        // that never produced a report is unfinished, so its changes are only
-        // shown, never applied.
-        let apply = if !req.apply_patch || changed_files.is_empty() {
-            ApplyOutcome::default()
-        } else if finished {
-            self.apply_worktree(&mut child_store, &worktree).await
-        } else {
-            ApplyOutcome {
-                error: Some(anyhow::anyhow!(
-                    "the subagent stopped before reporting, so its unfinished changes were not applied"
-                )),
-                ..ApplyOutcome::default()
-            }
-        };
-        let mut warnings = apply.warnings.clone();
-        if let Err(error) = worktree.cleanup() {
-            warnings.push(format!(
-                "Worktree cleanup failed ({error:#}); remove {} manually.",
-                worktree.path().display()
-            ));
-        }
-
-        let outcome = match (&apply.error, apply.applied.is_empty()) {
-            (_, false) => ToolOutcome::Changed,
-            (Some(_), true) => ToolOutcome::Failed,
-            (None, true) => ToolOutcome::Succeeded,
-        };
-        let report = WorktreeReport {
-            header_prefix: prefix,
-            description: req.description.trim(),
-            calls,
-            session: &session,
-            summary: &summary_body,
-            changed_files: &changed_files,
-            diff: &redacted_diff,
-            apply: describe_apply(req.apply_patch, &changed_files, &apply),
-            warnings: &warnings,
-        };
+        let finalized = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                description: req.description,
+                session: &session,
+                parent_session: &self.session,
+                calls,
+                apply_patch: req.apply_patch,
+                parent_workspace: &self.workspace,
+            },
+            &mut child_store,
+            &mut worktree,
+            written,
+        )
+        .await?;
         Ok(WorktreeSubagentResult {
-            report: clip(&report.render(), MAX_WORKTREE_REPORT_BYTES),
-            outcome,
+            report: finalized.report,
+            outcome: finalized.outcome,
         })
-    }
-
-    /// Apply the worktree to the parent workspace, saving each file's undo
-    /// record as soon as that file is written. A file's record is therefore
-    /// durable before the next one is touched, and `/undo` covers whatever a
-    /// crash or failure leaves behind.
-    async fn apply_worktree(
-        &self,
-        store: &mut (impl JournalRepository + FileCheckpointRepository),
-        worktree: &IsolatedWorktree,
-    ) -> ApplyOutcome {
-        apply_worktree_changes(&self.workspace, &self.session, store, worktree).await
     }
 
     /// The tool-free request for the child's report, after its tool rounds,
@@ -751,6 +731,207 @@ impl<P: Provider> Agent<P> {
             .filter(|text| !text.trim().is_empty())
             .context("Subagent returned an empty report")
     }
+}
+
+/// Produce a child agent's final report text after `run_until` finishes:
+/// returns the committed final assistant answer when present, otherwise asks
+/// the child for a tool-free report from what it gathered.
+pub(super) async fn conclude_child_run<P: Provider>(
+    child: &Agent<P>,
+    store: &mut (impl JournalRepository + ExecutionRepository + TurnRepository + UsageRepository),
+    session: &str,
+    outcome: Result<()>,
+    emit: &mut dyn FnMut(AgentEvent),
+    allowance: &mut OutputAllowance,
+) -> Result<String> {
+    match outcome {
+        Ok(()) => match final_answer(&store.messages(session)?) {
+            Some(answer) => Ok(answer),
+            None => child.report(store, emit, allowance).await,
+        },
+        Err(stopped) => child
+            .report(store, emit, allowance)
+            .await
+            .with_context(|| format!("its run had stopped: {stopped:#}")),
+    }
+}
+
+/// Finalized result of a read-only subagent run (foreground or background).
+pub(super) struct FinalizedReadOnly {
+    pub status: SubagentStatus,
+    pub report: String,
+    pub outcome: ToolOutcome,
+    pub summary_source: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Format a read-only subagent's report, falling back to gathered evidence when
+/// the child ran tools before stopping. Returns `Err` only when the child
+/// stopped before producing a report or making any tool calls.
+pub(super) fn finalize_readonly_outcome(
+    description: &str,
+    session: &str,
+    calls: usize,
+    written: Result<String>,
+    history: &[Message],
+) -> Result<FinalizedReadOnly> {
+    match written {
+        Ok(report) => {
+            let trimmed = report.trim().to_owned();
+            let short = &session[..8.min(session.len())];
+            let full = format!(
+                "Subagent report · {} · {calls} tool calls · session {short}\n\n{}",
+                description.trim(),
+                clip(&trimmed, MAX_REPORT_BYTES)
+            );
+            Ok(FinalizedReadOnly {
+                status: SubagentStatus::Completed,
+                report: full,
+                outcome: ToolOutcome::Succeeded,
+                summary_source: Some(trimmed),
+                error: None,
+            })
+        }
+        // Minutes of gathered evidence are worth more to the parent than
+        // an error, so a missing report never discards them.
+        Err(error) if calls > 0 => {
+            let reason = format!("{error:#}");
+            let body = clip(
+                &evidence(description, session, calls, &reason, history),
+                MAX_REPORT_BYTES,
+            );
+            Ok(FinalizedReadOnly {
+                status: SubagentStatus::Failed,
+                report: body,
+                outcome: ToolOutcome::Failed,
+                summary_source: None,
+                error: Some(reason),
+            })
+        }
+        Err(error) => Err(error.context("Subagent stopped before reporting")),
+    }
+}
+
+/// Inputs for finalizing a completed worktree-isolated subagent run.
+pub(super) struct WorktreeFinalizeInput<'a> {
+    pub description: &'a str,
+    pub session: &'a str,
+    pub parent_session: &'a str,
+    pub calls: usize,
+    pub apply_patch: bool,
+    pub parent_workspace: &'a builder_tools::Workspace,
+}
+
+/// Finalized result of a worktree subagent run (foreground or background).
+pub(super) struct FinalizedWorktree {
+    pub status: SubagentStatus,
+    pub report: String,
+    pub outcome: ToolOutcome,
+    pub summary_body: String,
+    pub error: Option<String>,
+}
+
+/// Capture worktree diff, optionally apply changes with undo checkpoints, clean
+/// up the worktree, and render the bounded report. Shared by foreground and
+/// background worktree subagents so security redaction, apply gating, and
+/// cleanup cannot diverge.
+pub(super) async fn finalize_worktree_outcome(
+    input: WorktreeFinalizeInput<'_>,
+    child_store: &mut (impl JournalRepository + FileCheckpointRepository),
+    worktree: &mut IsolatedWorktree,
+    written: Result<String>,
+) -> Result<FinalizedWorktree> {
+    let changed_files = worktree.changed_files()?;
+    let raw_diff = worktree.diff()?;
+    let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
+
+    let finished = written.is_ok();
+    let (prefix, summary_body, err_msg) = match written {
+        Ok(report) => (
+            "Subagent report",
+            clip(report.trim(), MAX_REPORT_BYTES),
+            None,
+        ),
+        Err(error) if input.calls > 0 || !changed_files.is_empty() => {
+            let reason = format!("{error:#}");
+            let history = child_store.history_messages(input.session)?;
+            (
+                builder_tools::SUBAGENT_EVIDENCE,
+                evidence(
+                    input.description,
+                    input.session,
+                    input.calls,
+                    &reason,
+                    &history,
+                ),
+                Some(reason),
+            )
+        }
+        Err(error) => {
+            let _ = worktree.cleanup();
+            return Err(error.context("Worktree subagent stopped before reporting"));
+        }
+    };
+
+    // From here on nothing returns early: a refused or failed apply or
+    // cleanup is reported next to the child's own report and diff. A child
+    // that never produced a report is unfinished, so its changes are only
+    // shown, never applied.
+    let apply = if !input.apply_patch || changed_files.is_empty() {
+        ApplyOutcome::default()
+    } else if finished {
+        apply_worktree_changes(
+            input.parent_workspace,
+            input.parent_session,
+            child_store,
+            worktree,
+        )
+        .await
+    } else {
+        ApplyOutcome {
+            error: Some(anyhow::anyhow!(
+                "the subagent stopped before reporting, so its unfinished changes were not applied"
+            )),
+            ..ApplyOutcome::default()
+        }
+    };
+    let mut warnings = apply.warnings.clone();
+    if let Err(error) = worktree.cleanup() {
+        warnings.push(format!(
+            "Worktree cleanup failed ({error:#}); remove {} manually.",
+            worktree.path().display()
+        ));
+    }
+
+    let outcome = match (&apply.error, apply.applied.is_empty()) {
+        (_, false) => ToolOutcome::Changed,
+        (Some(_), true) => ToolOutcome::Failed,
+        (None, true) => ToolOutcome::Succeeded,
+    };
+    let report = WorktreeReport {
+        header_prefix: prefix,
+        description: input.description.trim(),
+        calls: input.calls,
+        session: input.session,
+        summary: &summary_body,
+        changed_files: &changed_files,
+        diff: &redacted_diff,
+        apply: describe_apply(input.apply_patch, &changed_files, &apply),
+        warnings: &warnings,
+    };
+    let status = if finished && apply.error.is_none() {
+        SubagentStatus::Completed
+    } else {
+        SubagentStatus::Failed
+    };
+    let error = err_msg.or_else(|| apply.error.as_ref().map(|e| format!("{e:#}")));
+    Ok(FinalizedWorktree {
+        status,
+        report: clip(&report.render(), MAX_WORKTREE_REPORT_BYTES),
+        outcome,
+        summary_body,
+        error,
+    })
 }
 
 pub(super) async fn apply_worktree_changes(

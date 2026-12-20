@@ -108,3 +108,28 @@ fn touch(tx: &Transaction<'_>, id: &str) -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Encode a validated embedding vector into little-endian bytes inside `out`.
+fn encode_vector_into(vector: &[f32], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(std::mem::size_of_val(vector));
+    for value in vector {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Decode and validate a stored little-endian `f32` embedding vector blob.
+fn decode_vector(bytes: &[u8], invalid_msg: &str) -> Result<Vec<f32>> {
+    anyhow::ensure!(
+        bytes.len().is_multiple_of(4) && bytes.len() <= 32768,
+        "{invalid_msg}"
+    );
+    let vector = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|part| f32::from_le_bytes(*part))
+        .collect::<Vec<_>>();
+    builder_core::domain::memory::validate_vector(&vector)?;
+    Ok(vector)
+}

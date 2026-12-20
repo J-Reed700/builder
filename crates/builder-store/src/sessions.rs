@@ -283,15 +283,7 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id,title,profile,workspace,updated_at FROM sessions {filter} ORDER BY updated_at DESC"
         ))?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Session {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                profile: r.get(2)?,
-                workspace: PathBuf::from(r.get::<_, String>(3)?),
-                updated_at: r.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map([], session_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -414,17 +406,19 @@ impl SessionRepository for Store {
     }
 
     fn resolve(&self, prefix: &str) -> Result<Session> {
-        let matches: Vec<_> = self
-            .sessions_where("")?
-            .into_iter()
-            .filter(|s| s.id.starts_with(prefix))
-            .collect();
-        ensure!(
-            matches.len() == 1,
-            "Session prefix must match exactly one session (matched {})",
-            matches.len()
-        );
-        Ok(matches.into_iter().next().unwrap())
+        let mut stmt = self.conn.prepare(
+            "SELECT id,title,profile,workspace,updated_at FROM sessions WHERE substr(id,1,length(?1))=?1",
+        )?;
+        let matches = stmt
+            .query_map([prefix], session_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match <[Session; 1]>::try_from(matches) {
+            Ok([session]) => Ok(session),
+            Err(matches) => bail!(
+                "Session prefix must match exactly one session (matched {})",
+                matches.len()
+            ),
+        }
     }
 
     fn sessions(&self) -> Result<Vec<Session>> {

@@ -74,6 +74,7 @@ pub(super) const GIT_SUBCOMMANDS: &[&str] = &[
     "backfill",
     "check-mailmap",
     "checkout-index",
+    "contacts",
     "credential-cache",
     "credential-netrc",
     "credential-osxkeychain",

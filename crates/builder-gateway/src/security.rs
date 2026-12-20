@@ -144,11 +144,12 @@ pub(super) fn validate_proxy_secret(secret: &str) -> Result<()> {
 }
 
 pub(super) fn validate_origin(origin: &str) -> Result<()> {
-    ensure!(
-        origin.starts_with("http://") || origin.starts_with("https://"),
-        "BUILDER_GATEWAY_ORIGIN must start with http:// or https://"
-    );
-    let authority = origin.split_once("://").unwrap().1;
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        anyhow::bail!("BUILDER_GATEWAY_ORIGIN must start with http:// or https://");
+    };
     ensure!(
         !authority.is_empty()
             && !authority.contains(['/', '?', '#', '@', '"', '\''])
