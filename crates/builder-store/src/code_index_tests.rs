@@ -299,3 +299,14 @@ fn search_terms_are_quoted_as_phrases_so_they_are_never_query_syntax() {
     );
     assert_eq!(match_any(&[]), "");
 }
+
+#[test]
+fn record_failure_clips_multibyte_utf8_without_panicking() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let writer = store.try_code_index_lock("repo").unwrap().unwrap();
+    let detail = format!("{}…tail", "a".repeat(499));
+    store.code_index_record_failure(&writer, &detail).unwrap();
+    let state = store.code_index_status("repo").unwrap().unwrap();
+    assert_eq!(state.status, format!("refresh_failed: {}", "a".repeat(499)));
+}

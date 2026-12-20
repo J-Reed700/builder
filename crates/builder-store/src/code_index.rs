@@ -149,62 +149,66 @@ impl CodeIndexRepository for Store {
         tx.execute("DELETE FROM code_index_fts WHERE scope=?1", [scope])?;
         tx.execute("DELETE FROM code_index_chunks WHERE scope=?1", [scope])?;
         tx.execute("DELETE FROM code_index_files WHERE scope=?1", [scope])?;
-        for file in &snapshot.files {
-            tx.execute(
+        {
+            let mut insert_file = tx.prepare(
                 "INSERT INTO code_index_files(scope,path,generation,hash,source_bytes,language)
                  VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
+            )?;
+            for file in &snapshot.files {
+                insert_file.execute(params![
                     scope,
                     file.path,
                     generation,
                     file.hash,
                     file.source_bytes,
                     file.language
-                ],
-            )?;
+                ])?;
+            }
         }
-        for chunk in &snapshot.chunks {
-            tx.execute(
+        {
+            let mut insert_chunk = tx.prepare(
                 "INSERT INTO code_index_chunks(scope,id,path,generation,content_hash,body)
                  VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
+            )?;
+            let mut insert_fts = tx.prepare(
+                "INSERT INTO code_index_fts(scope,id,path,symbols,\"references\",content)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
+            let mut insert_symbol = tx.prepare(
+                "INSERT OR IGNORE INTO code_index_symbols(scope,normalized,symbol,chunk_id,path,role)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
+            for chunk in &snapshot.chunks {
+                insert_chunk.execute(params![
                     scope,
                     chunk.id,
                     chunk.path,
                     generation,
                     chunk.content_hash,
                     serde_json::to_string(chunk)?
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO code_index_fts(scope,id,path,symbols,\"references\",content)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
+                ])?;
+                insert_fts.execute(params![
                     scope,
                     chunk.id,
                     chunk.path,
                     chunk.symbols.join(" "),
                     chunk.references.join(" "),
                     chunk.content
-                ],
-            )?;
-            for (role, values) in [
-                ("declaration", &chunk.symbols),
-                ("reference", &chunk.references),
-            ] {
-                for symbol in values {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO code_index_symbols(scope,normalized,symbol,chunk_id,path,role)
-                         VALUES(?1,?2,?3,?4,?5,?6)",
-                        params![
+                ])?;
+                for (role, values) in [
+                    ("declaration", &chunk.symbols),
+                    ("reference", &chunk.references),
+                ] {
+                    for symbol in values {
+                        insert_symbol.execute(params![
                             scope,
                             symbol.to_ascii_lowercase(),
                             symbol,
                             chunk.id,
                             chunk.path,
                             role
-                        ],
-                    )?;
+                        ])?;
+                    }
                 }
             }
         }
@@ -285,23 +289,21 @@ impl CodeIndexRepository for Store {
         }
         let mut index = self.index(scope)?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (content_hash, vector) in vectors {
-            ensure!(
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM code_index_chunks WHERE content_hash=?1)",
-                    [content_hash],
-                    |row| row.get::<_, bool>(0),
-                )?,
-                "Code generation changed before its embedding batch completed"
-            );
-            let bytes = vector
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect::<Vec<_>>();
-            tx.execute(
+        {
+            let mut exists_stmt =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM code_index_chunks WHERE content_hash=?1)")?;
+            let mut insert_stmt = tx.prepare(
                 "INSERT OR REPLACE INTO code_index_vectors(content_hash,fingerprint,vector) VALUES(?1,?2,?3)",
-                params![content_hash,fingerprint,bytes],
             )?;
+            let mut bytes = Vec::new();
+            for (content_hash, vector) in vectors {
+                ensure!(
+                    exists_stmt.query_row([content_hash], |row| row.get::<_, bool>(0))?,
+                    "Code generation changed before its embedding batch completed"
+                );
+                super::encode_vector_into(vector, &mut bytes);
+                insert_stmt.execute(params![content_hash, fingerprint, &bytes])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -324,17 +326,7 @@ impl CodeIndexRepository for Store {
         })?;
         rows.map(|row| {
             let (body, bytes) = row?;
-            ensure!(
-                bytes.len() % 4 == 0 && bytes.len() <= 32768,
-                "Invalid stored code vector"
-            );
-            let vector = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|part| f32::from_le_bytes(*part))
-                .collect::<Vec<_>>();
-            validate_vector(&vector)?;
+            let vector = super::decode_vector(&bytes, "Invalid stored code vector")?;
             Ok((serde_json::from_str(&body)?, vector))
         })
         .collect()
@@ -382,10 +374,8 @@ impl CodeIndexRepository for Store {
 
     fn code_index_record_failure(&mut self, writer: &CodeIndexGuard, detail: &str) -> Result<()> {
         let scope = writer.scope();
-        let mut detail = detail.replace(['\r', '\n'], " ");
-        if detail.len() > 500 {
-            detail.truncate(500);
-        }
+        let flat = detail.replace(['\r', '\n'], " ");
+        let detail = builder_core::text::clip(&flat, 500).0;
         let status = format!("refresh_failed: {detail}");
         self.index(scope)?.execute(
             "INSERT INTO code_index_state(scope,generation,snapshot_hash,status,completed_at,files,chunks,source_bytes,skipped)
@@ -509,15 +499,26 @@ impl CodeIndexRepository for Store {
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM code_history_fts WHERE scope=?1", [scope])?;
         tx.execute("DELETE FROM code_history_entries WHERE scope=?1", [scope])?;
-        for entry in &snapshot.entries {
-            tx.execute(
+        {
+            let mut insert_entry = tx.prepare(
                 "INSERT INTO code_history_entries(scope,revision,body) VALUES(?1,?2,?3)",
-                params![scope, entry.revision, serde_json::to_string(entry)?],
             )?;
-            tx.execute(
+            let mut insert_fts = tx.prepare(
                 "INSERT INTO code_history_fts(scope,revision,subject,paths) VALUES(?1,?2,?3,?4)",
-                params![scope, entry.revision, entry.subject, entry.paths.join(" ")],
             )?;
+            for entry in &snapshot.entries {
+                insert_entry.execute(params![
+                    scope,
+                    entry.revision,
+                    serde_json::to_string(entry)?
+                ])?;
+                insert_fts.execute(params![
+                    scope,
+                    entry.revision,
+                    entry.subject,
+                    entry.paths.join(" ")
+                ])?;
+            }
         }
         tx.execute(
             "INSERT INTO code_history_state(scope,head,snapshot_hash,indexed_at,commits)

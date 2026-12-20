@@ -298,7 +298,8 @@ pub(super) fn encode(
         last["cache_control"] = json!({"type": "ephemeral"});
     }
     apply_rolling_history_cache_breakpoint(&mut wire);
-    let prompt_bytes = serde_json::to_vec(&wire)?.len() + serde_json::to_vec(&system)?.len();
+    let prompt_bytes =
+        builder_core::text::json_byte_len(&wire)? + builder_core::text::json_byte_len(&system)?;
     let mut body = json!({
         "model": runtime.model,
         "messages": wire,
@@ -497,7 +498,10 @@ pub(super) fn parse(
             Some("text") => {
                 content_seen = true;
                 let text = block["text"].as_str().unwrap_or_default();
-                message.content.as_mut().unwrap().push_str(text);
+                message
+                    .content
+                    .get_or_insert_with(String::new)
+                    .push_str(text);
                 emit(Event::Delta(text.into()));
             }
             Some("thinking") => {
@@ -625,7 +629,10 @@ impl StreamState {
                 match delta["type"].as_str() {
                     Some("text_delta") => {
                         if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
-                            self.message.content.as_mut().unwrap().push_str(text);
+                            self.message
+                                .content
+                                .get_or_insert_with(String::new)
+                                .push_str(text);
                             emit(Event::Delta(text.into()));
                         }
                     }

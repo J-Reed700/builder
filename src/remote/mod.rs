@@ -317,11 +317,13 @@ impl RemoteControl {
         options.workspace =
             dunce::canonicalize(&options.workspace).context("Workspace does not exist")?;
         ensure!(options.workspace.is_dir(), "Workspace must be a directory");
-        ensure!(
-            options.origin.starts_with("http://") || options.origin.starts_with("https://"),
-            "Origin must start with http:// or https://"
-        );
-        let authority = options.origin.split_once("://").unwrap().1;
+        let Some(authority) = options
+            .origin
+            .strip_prefix("http://")
+            .or_else(|| options.origin.strip_prefix("https://"))
+        else {
+            anyhow::bail!("Origin must start with http:// or https://");
+        };
         ensure!(
             !authority.is_empty()
                 && !authority.contains(['/', '?', '#', '@'])

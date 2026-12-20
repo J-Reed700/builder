@@ -102,7 +102,7 @@ pub(super) fn encode(
         }
         wire.push(value);
     }
-    let prompt_bytes = serde_json::to_vec(&wire)?.len();
+    let prompt_bytes = builder_core::text::json_byte_len(&wire)?;
     let mut body = json!({
         "model": runtime.model,
         "messages": wire,

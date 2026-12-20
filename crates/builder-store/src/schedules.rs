@@ -160,12 +160,13 @@ impl ScheduleRepository for Store {
         let rows = stmt
             .query_map([prefix], schedule_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(
-            rows.len() == 1,
-            "Schedule prefix must match exactly one schedule (matched {})",
-            rows.len()
-        );
-        Ok(rows.into_iter().next().unwrap())
+        match <[Schedule; 1]>::try_from(rows) {
+            Ok([schedule]) => Ok(schedule),
+            Err(rows) => anyhow::bail!(
+                "Schedule prefix must match exactly one schedule (matched {})",
+                rows.len()
+            ),
+        }
     }
 
     fn schedule_pause(&mut self, id: &str, delete: bool, now: i64) -> Result<()> {
