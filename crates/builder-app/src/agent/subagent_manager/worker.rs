@@ -21,7 +21,7 @@ use anyhow::Result;
 use builder_config::Profile;
 use builder_core::domain::{
     execution::ToolOutcome,
-    subagent::{SubagentIsolation, SubagentStatus},
+    subagent::{SubagentIsolation, SubagentMode, SubagentStatus},
 };
 use builder_provider::{DynProvider, Provider};
 use builder_tools::Workspace;
@@ -143,15 +143,12 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             entry.snapshot.activity = "writing report".to_owned();
         });
 
-        let written = conclude_child_run(
-            &child,
-            child_store,
-            ctx.session_id,
-            outcome,
-            &mut forward,
-            &mut allowance,
-        )
-        .await;
+        // A failed read of the committed answer is no answer: the child is
+        // asked for its report instead.
+        let ended = outcome
+            .map(|()| final_answer(&child_store.messages(ctx.session_id).unwrap_or_default()));
+        let written =
+            conclude_child_run(&child, child_store, ended, &mut forward, &mut allowance).await;
         drop(forward);
 
         let metrics = metrics_of(&progress, context_window);
@@ -208,40 +205,19 @@ async fn finish_spawned_run<S: Repositories>(
     metrics: WorkerMetrics,
 ) {
     let calls = metrics.actions;
-    let (status, report_text, tool_outcome, summary, error_text) = match worktree {
-        None => {
-            let history = child_store
-                .history_messages(ctx.session_id)
-                .unwrap_or_default();
-            match finalize_readonly_outcome(
-                ctx.description,
-                ctx.session_id,
-                calls,
-                written,
-                &history,
-            ) {
-                Ok(done) => (
-                    done.status,
-                    done.report,
-                    done.outcome,
-                    done.summary_source.as_deref().map(excerpt),
-                    done.error,
-                ),
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    (
-                        SubagentStatus::Failed,
-                        format!("ERROR: {msg}"),
-                        ToolOutcome::Failed,
-                        None,
-                        Some(msg),
-                    )
-                }
-            }
-        }
+    let finalized = match worktree {
+        None => finalize_readonly_outcome(
+            SubagentMode::Background,
+            ctx.description,
+            ctx.session_id,
+            calls,
+            written,
+            || child_store.history_messages(ctx.session_id),
+        ),
         Some(wt) => {
-            match finalize_worktree_outcome(
+            finalize_worktree_outcome(
                 WorktreeFinalizeInput {
+                    mode: SubagentMode::Background,
                     description: ctx.description,
                     session: ctx.session_id,
                     parent_session: ctx.parent_session,
@@ -254,25 +230,27 @@ async fn finish_spawned_run<S: Repositories>(
                 written,
             )
             .await
-            {
-                Ok(done) => (
-                    done.status,
-                    done.report,
-                    done.outcome,
-                    Some(excerpt(&done.summary_body)),
-                    done.error,
-                ),
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    (
-                        SubagentStatus::Failed,
-                        format!("ERROR: {msg}"),
-                        ToolOutcome::Failed,
-                        None,
-                        Some(msg),
-                    )
-                }
-            }
+        }
+    };
+    // A background child's reads do not fail its run; this only keeps an
+    // unforeseen error from losing the completion.
+    let (status, report_text, tool_outcome, summary, error_text) = match finalized {
+        Ok(done) => (
+            done.status,
+            done.report,
+            done.outcome,
+            done.summary_source.as_deref().map(excerpt),
+            done.error,
+        ),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            (
+                SubagentStatus::Failed,
+                format!("ERROR: {msg}"),
+                ToolOutcome::Failed,
+                None,
+                Some(msg),
+            )
         }
     };
 
