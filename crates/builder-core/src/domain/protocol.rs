@@ -141,14 +141,13 @@ impl Message {
             provider_state: Option<&'a ProviderState>,
         }
 
-        serde_json::to_vec(&PromptMessage {
+        crate::text::json_byte_len(&PromptMessage {
             role: self.role,
             content: self.content.as_deref(),
             tool_calls: &self.tool_calls,
             tool_call_id: self.tool_call_id.as_deref(),
             provider_state: self.provider_state.as_ref(),
         })
-        .map(|bytes| bytes.len())
     }
 }
 

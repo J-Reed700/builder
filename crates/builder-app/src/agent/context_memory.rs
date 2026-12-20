@@ -127,7 +127,8 @@ fn apply(memory: &Memory, update: &Update, sources: &[(i64, Message)]) -> Result
     }
     next.pins.sort_by_key(|p| p.seq);
     ensure!(
-        next.pins.len() <= MAX_PINS && serde_json::to_vec(&next.pins)?.len() <= MEMORY_BYTES,
+        next.pins.len() <= MAX_PINS
+            && builder_core::text::json_byte_len(&next.pins)? <= MEMORY_BYTES,
         "Active user memory exceeds its budget; original context is intact"
     );
     Ok(Applied {
@@ -164,7 +165,7 @@ impl<P: Provider> Agent<P> {
             .filter(|m| m.role == Role::Assistant)
             .and_then(|m| m.content.as_deref())
             .and_then(|s| s.strip_prefix(MEMORY_SNAPSHOT_HEADER));
-        let bytes = serde_json::to_vec(&users)?.len();
+        let bytes = builder_core::text::json_byte_len(&users)?;
         if saved.is_none() && bytes <= VERBATIM_BYTES {
             return Ok(users[..users.len() - tail_users.len()].to_vec());
         }
@@ -278,7 +279,9 @@ impl<P: Provider> Agent<P> {
                     break;
                 }
             }
-            memory.through = batch.last().unwrap().0;
+            if let Some((last_seq, _)) = batch.last() {
+                memory.through = *last_seq;
+            }
             offset += batch.len();
         }
         // Store together with the handoff in the atomic checkpoint. Never accept

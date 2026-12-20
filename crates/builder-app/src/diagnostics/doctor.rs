@@ -365,10 +365,8 @@ fn validate_tool_calls(message: &Message, nonce: &str, slots: &[&str]) -> ProbeS
 }
 
 fn failed(error: anyhow::Error) -> ProbeStatus {
-    let mut reason = error.to_string().replace(['\r', '\n'], " ");
-    if reason.len() > 300 {
-        reason.truncate(300);
-    }
+    let flat = error.to_string().replace(['\r', '\n'], " ");
+    let reason = builder_core::text::clip(&flat, 300).0.to_owned();
     ProbeStatus::Failed { reason }
 }
 
@@ -438,6 +436,16 @@ mod tests {
             report.required_failures(true, 8),
             ["json_object", "native_tool_call", "parallel_tool_calls"]
         );
+    }
+
+    #[test]
+    fn failed_probe_clips_multibyte_utf8_without_panicking() {
+        let err = anyhow::anyhow!("{}…{}", "a".repeat(299), "tail");
+        let ProbeStatus::Failed { reason } = failed(err) else {
+            panic!("expected Failed status");
+        };
+        assert!(reason.len() <= 300);
+        assert_eq!(reason, "a".repeat(299));
     }
 }
 

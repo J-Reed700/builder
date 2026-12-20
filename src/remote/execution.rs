@@ -1041,17 +1041,16 @@ impl Ending {
         assessment: Option<&builder_app::agent::completion::Assessment>,
     ) -> Self {
         let task_outcome = assessment.map(|assessment| assessment.outcome);
-        let (phase, error) = match result {
-            None => (Phase::Paused, None),
-            Some(Ok(())) if task_outcome.is_some_and(|outcome| outcome.requires_attention()) => (
+        let (phase, error) = match (result, task_outcome) {
+            (None, _) => (Phase::Paused, None),
+            (Some(Ok(())), Some(outcome)) if outcome.requires_attention() => (
                 Phase::Failed,
                 Some(format!(
-                    "Task outcome: {:?}. Inspect the saved evidence before retrying.",
-                    task_outcome.unwrap()
+                    "Task outcome: {outcome:?}. Inspect the saved evidence before retrying."
                 )),
             ),
-            Some(Ok(())) => (Phase::Complete, None),
-            Some(Err(error)) => (Phase::Failed, Some(format!("{error:#}"))),
+            (Some(Ok(())), _) => (Phase::Complete, None),
+            (Some(Err(error)), _) => (Phase::Failed, Some(format!("{error:#}"))),
         };
         Self {
             phase,

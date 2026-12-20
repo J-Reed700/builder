@@ -89,7 +89,7 @@ pub(super) fn encode(
         }
     }
     let prompt_bytes =
-        serde_json::to_vec(&input)?.len() + instructions.as_deref().map_or(0, str::len);
+        builder_core::text::json_byte_len(&input)? + instructions.as_deref().map_or(0, str::len);
 
     let mut body = json!({
         "model": runtime.model,
