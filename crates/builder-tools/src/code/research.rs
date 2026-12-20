@@ -222,7 +222,7 @@ pub fn fit_output(value: &mut Value, budget: usize) -> Result<bool> {
             _ => {}
         }
     }
-    let size = |value: &Value| serde_json::to_string(value).map(|text| text.len());
+    let size = |value: &Value| builder_core::text::json_byte_len(value);
     let original_size = size(value)?;
     let max_len = longest(value);
     if original_size <= budget || max_len <= FIT_FLOOR {

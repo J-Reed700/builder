@@ -187,7 +187,7 @@ fn paint_row(row: &Row, selected: bool, width: usize) -> String {
 
 /// Drop middle hints rather than the tail when the terminal is narrow: the key
 /// that leaves the menu is the one a reader most needs to still see.
-fn fit_hint(hint: &str, width: usize) -> String {
+pub(super) fn fit_hint(hint: &str, width: usize) -> String {
     if hint.width() <= width {
         return hint.to_owned();
     }
@@ -209,8 +209,12 @@ fn fit_hint(hint: &str, width: usize) -> String {
     clip(&kept.join(" · "), width)
 }
 
-fn paint_hint(hint: &str) -> String {
-    hint.split(" · ")
+pub(super) fn paint_hint(hint: &str) -> String {
+    paint_hint_with(hint, " · ")
+}
+
+pub(super) fn paint_hint_with(hint: &str, separator: &str) -> String {
+    hint.split(separator)
         .map(|part| match part.split_once(' ') {
             Some((key, description)) => {
                 format!("{} {}", theme::title(key), theme::muted(description))
@@ -218,7 +222,7 @@ fn paint_hint(hint: &str) -> String {
             None => theme::muted(part),
         })
         .collect::<Vec<_>>()
-        .join(&theme::border(" · "))
+        .join(&theme::border(separator))
 }
 
 /// Read one bounded line for the plain-terminal menus. An oversized line is

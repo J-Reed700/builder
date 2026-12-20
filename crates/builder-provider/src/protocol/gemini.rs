@@ -282,7 +282,8 @@ pub(super) fn encode(
             json!({"role": "user", "parts": [{"text": "(continue)"}]}),
         );
     }
-    let prompt_bytes = serde_json::to_vec(&contents)?.len() + system.as_deref().map_or(0, str::len);
+    let prompt_bytes =
+        builder_core::text::json_byte_len(&contents)? + system.as_deref().map_or(0, str::len);
 
     let level = effort::requested(runtime, options.suppress_thinking);
     let thinking =

@@ -2,7 +2,28 @@
 //! here, so none splits a UTF-8 character, and a budget means the same thing at
 //! every call: what comes back, its marker included, fits in it.
 
-use std::borrow::Cow;
+use serde::Serialize;
+use std::{borrow::Cow, io};
+
+/// Serialized JSON byte length of `value` without allocating a buffer.
+pub fn json_byte_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
+    struct ByteCounter(usize);
+
+    impl io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
 
 /// What marks a cut inside a line.
 pub const ELLIPSIS: &str = "…";
@@ -138,5 +159,18 @@ mod tests {
         assert_eq!(excerpt("short", 200, marker), "short");
         // No room around the marker: only the start of the marker survives.
         assert_eq!(excerpt(&text, 4, marker), "\n[cu");
+    }
+
+    #[test]
+    fn json_byte_len_matches_serialized_bytes() {
+        let value = serde_json::json!({
+            "role": "assistant",
+            "content": "héllo\n\"world\" — café",
+            "nested": [1, true, null, {"k": "v"}]
+        });
+        assert_eq!(
+            json_byte_len(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap().len()
+        );
     }
 }

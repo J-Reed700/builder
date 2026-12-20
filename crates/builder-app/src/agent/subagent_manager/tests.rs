@@ -446,6 +446,152 @@ fn waiting_after_stop_all_leaves_no_worktree_behind() {
     assert_eq!(count(), 0);
 }
 
+/// Make `dir` a git repository with one empty commit, so a worktree child can
+/// start from it.
+fn init_git_repo(dir: &std::path::Path) {
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+/// Spawn a background child of `parent` that runs `provider` and wait for its
+/// completion.
+fn run_background(
+    store: &Store,
+    parent: &str,
+    ws: Workspace,
+    isolation: SubagentIsolation,
+    provider: Box<dyn DynProvider + Send + Sync>,
+) -> SubagentCompletion {
+    let manager = SubagentManager::new(true);
+    manager
+        .spawn_subagent(
+            store.reopen().unwrap(),
+            SpawnSubagentRequest {
+                parent_session: parent.to_owned(),
+                call_id: "call-bg".into(),
+                description: "background task".into(),
+                prompt: "work".into(),
+                isolation,
+                apply_patch: false,
+                mode: SubagentMode::Background,
+                profile: Profile::default(),
+                requested_model: None,
+                workspace: ws,
+                provider,
+                parallel_capacity: Some(4),
+                gate_active: false,
+            },
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(20), || {
+        manager.has_pending_completions(Some(parent))
+    }));
+    let mut completions = manager.take_completions(Some(parent));
+    assert_eq!(completions.len(), 1);
+    completions.remove(0)
+}
+
+/// Managed workers finalize under `FinalizePolicy::Lenient`: a worktree that
+/// cannot be read back in full costs only the diff, never the report. (By
+/// contrast, direct foreground delegation uses `FinalizePolicy::Strict` and
+/// fails the parent's tool call with the read error.)
+#[cfg(unix)]
+#[test]
+fn a_background_worktree_report_survives_a_diff_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (dir, store, parent, ws) = test_env();
+    init_git_repo(dir.path());
+    let worktrees = dir.path().join(".builder/worktrees");
+    let unreadable = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&unreadable);
+    // The child leaves a file in its worktree that the diff cannot read.
+    let provider = ScriptedDynProvider::boxed(vec![Box::new(move |_| {
+        for entry in std::fs::read_dir(&worktrees).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let file = path.join("unreadable.txt");
+                std::fs::write(&file, "x").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+                seen.store(std::fs::File::open(&file).is_err(), Ordering::SeqCst);
+            }
+        }
+        Ok(Message::text(Role::Assistant, "Child report text."))
+    })]);
+
+    let completion = run_background(&store, &parent, ws, SubagentIsolation::Worktree, provider);
+    if !unreadable.load(Ordering::SeqCst) {
+        eprintln!("skipped: running as root, so nothing is unreadable");
+        return;
+    }
+
+    let report = &completion.report;
+    assert_eq!(completion.status, SubagentStatus::Completed, "{report}");
+    assert!(report.contains("Child report text."), "{report}");
+    assert!(report.contains("unreadable.txt"), "{report}");
+    let persisted = store.list_subagents(&parent).unwrap();
+    assert_eq!(persisted[0].status, SubagentStatus::Completed);
+    assert_eq!(persisted[0].error, None);
+}
+
+/// A background child that stops before reporting, with nothing gathered,
+/// records its own error; only its report says what stopped.
+#[test]
+fn a_background_child_that_never_reported_records_its_own_error() {
+    for (isolation, stopped) in [
+        (
+            SubagentIsolation::ReadOnly,
+            "Subagent stopped before reporting",
+        ),
+        (
+            SubagentIsolation::Worktree,
+            "Worktree subagent stopped before reporting",
+        ),
+    ] {
+        let (dir, store, parent, ws) = test_env();
+        init_git_repo(dir.path());
+        let offline: Vec<ScriptStep> = (0..8)
+            .map(|_| -> ScriptStep { Box::new(|_| anyhow::bail!("model offline")) })
+            .collect();
+
+        let completion = run_background(
+            &store,
+            &parent,
+            ws,
+            isolation,
+            ScriptedDynProvider::boxed(offline),
+        );
+
+        assert_eq!(completion.status, SubagentStatus::Failed);
+        let persisted = store.list_subagents(&parent).unwrap();
+        let error = persisted[0].error.as_deref().unwrap();
+        assert!(error.contains("model offline"), "{error}");
+        assert!(!error.contains(stopped), "{error}");
+        assert_eq!(completion.report, format!("ERROR: {stopped}: {error}"));
+    }
+}
+
 #[test]
 fn crashed_worker_marks_failed_and_notifies_background_and_foreground() {
     let (_dir, store, parent, ws) = test_env();

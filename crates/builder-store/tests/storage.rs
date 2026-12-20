@@ -1788,3 +1788,134 @@ fn subagent_reports_wait_for_delivery_and_a_restart_interrupts_the_running() {
         .unwrap();
     assert!(store.undelivered_reports(&parent).unwrap().is_empty());
 }
+
+#[test]
+fn resolve_handles_prefix_edge_cases_and_literal_like_metacharacters() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = Store::open(home.path()).unwrap();
+    let conn = rusqlite::Connection::open(home.path().join("builder.sqlite3")).unwrap();
+    let seed = |id: &str, title: &str| {
+        conn.execute(
+            "INSERT INTO sessions(id, title, profile, workspace, updated_at) VALUES (?1,?2,?3,?4,?5)",
+            rusqlite::params![
+                id,
+                title,
+                "local",
+                workspace.path().to_string_lossy(),
+                "2026-01-01T00:00:00Z",
+            ],
+        )
+        .unwrap();
+    };
+
+    // 0 sessions: empty prefix and non-empty prefix both report 0 matches.
+    assert!(
+        store
+            .resolve("")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+    assert!(
+        store
+            .resolve("missing")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+
+    // 1 session: empty prefix, unique prefix, and exact ID all resolve to it.
+    seed("aaaa-1111", "first");
+    assert_eq!(store.resolve("").unwrap().id, "aaaa-1111");
+    assert_eq!(store.resolve("aaaa").unwrap().id, "aaaa-1111");
+    assert_eq!(store.resolve("aaaa-1111").unwrap().id, "aaaa-1111");
+    // Exact BINARY comparison: case mismatch and SQL LIKE wildcards do not match.
+    assert!(
+        store
+            .resolve("AAAA")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+    assert!(
+        store
+            .resolve("%")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+    assert!(
+        store
+            .resolve("_")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+    assert!(
+        store
+            .resolve("a_aa")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+    assert!(
+        store
+            .resolve("a%")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+
+    // 2+ sessions: empty prefix and shared prefix are ambiguous; unique prefix
+    // and exact ID still resolve cleanly.
+    seed("aaaa-2222", "second");
+    seed("bbbb-3333", "third");
+    assert!(
+        store
+            .resolve("")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 3")
+    );
+    assert!(
+        store
+            .resolve("aaaa-")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 2")
+    );
+    assert_eq!(store.resolve("aaaa-1").unwrap().id, "aaaa-1111");
+    assert_eq!(store.resolve("aaaa-2222").unwrap().id, "aaaa-2222");
+    assert_eq!(store.resolve("b").unwrap().id, "bbbb-3333");
+    assert!(
+        store
+            .resolve("zzzz")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+
+    // Literal SQL LIKE metacharacters (`%`, `_`) in session IDs and prefixes
+    // match only their exact literal BINARY prefixes, never acting as wildcards.
+    seed("%pct-session", "percent");
+    seed("_under-session", "underscore");
+    assert_eq!(store.resolve("%").unwrap().id, "%pct-session");
+    assert_eq!(store.resolve("%pct").unwrap().id, "%pct-session");
+    assert_eq!(store.resolve("_").unwrap().id, "_under-session");
+    assert_eq!(store.resolve("_under").unwrap().id, "_under-session");
+    assert!(
+        store
+            .resolve("b%")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+    assert!(
+        store
+            .resolve("b_bb")
+            .unwrap_err()
+            .to_string()
+            .contains("matched 0")
+    );
+}

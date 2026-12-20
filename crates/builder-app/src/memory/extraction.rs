@@ -209,40 +209,9 @@ impl MemoryRuntime {
         context: (&Profile, &mut dyn FnMut(builder_provider::Event)),
     ) -> Result<bool> {
         let (profile, emit) = context;
-        let cursor = store.memory_extraction_cursor(session)?;
-        let reads = store.memory_source_reads(session, cursor, None, 16)?;
-        let user_messages = store.memory_user_messages(session, cursor, 32)?;
-        let shell_runs = store.memory_shell_runs(session, cursor, None, 24)?;
-
-        let file_evidence = reads
-            .iter()
-            .filter_map(|(seq, result, call)| {
-                Self::source_evidence(session, workspace, *seq, result, call).ok()
-            })
-            .collect::<Vec<_>>();
-        let user_corrections = user_messages
-            .iter()
-            .filter_map(|(seq, message)| Self::user_correction_evidence(session, *seq, message))
-            .collect::<Vec<_>>();
-        let shell_resolutions = Self::shell_resolution_evidence(session, &shell_runs);
-
-        let mut evidence = Vec::new();
-        let mut eligible_map: HashMap<String, Evidence> = HashMap::new();
-        for ev in file_evidence {
-            eligible_map.insert(ev.call_id.clone(), ev.clone());
-            evidence.push(ev);
-        }
-        for corr in &user_corrections {
-            eligible_map.insert(corr.evidence.call_id.clone(), corr.evidence.clone());
-            evidence.push(corr.evidence.clone());
-        }
-        for res in &shell_resolutions {
-            eligible_map.insert(res.evidence.call_id.clone(), res.evidence.clone());
-            evidence.push(res.evidence.clone());
-        }
-        if evidence.is_empty() {
+        let Some(batch) = gather_extraction_batch(store, session, workspace)? else {
             return Ok(false);
-        }
+        };
 
         let through = store.memory_latest_seq(session)?;
         if self.extraction_attempt.get() > 0 {
@@ -259,70 +228,15 @@ impl MemoryRuntime {
             store,
             workspace,
             latest_user.as_deref(),
-            &evidence,
-            &user_corrections,
-            &shell_resolutions,
+            &batch.evidence,
+            &batch.user_corrections,
+            &batch.shell_resolutions,
             EXTRACTION_EXISTING_NOTES_LIMIT,
         )?;
 
         self.extraction_attempt.set(through);
 
-        let fragments = reads
-            .iter()
-            .filter(|(_, m, _)| {
-                m.tool_call_id
-                    .as_deref()
-                    .is_some_and(|id| eligible_map.contains_key(id))
-            })
-            .map(|(seq, m, _)| {
-                json!({
-                    "seq": seq,
-                    "call_id": m.tool_call_id,
-                    "text_excerpt": bounded(m.content.as_deref().unwrap_or(""), 1400)
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let correction_fragments = user_corrections
-            .iter()
-            .map(|c| {
-                json!({
-                    "seq": c.evidence.seq,
-                    "call_id": c.evidence.call_id,
-                    "user_message": c.excerpt
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let shell_fragments = shell_resolutions
-            .iter()
-            .map(|r| {
-                json!({
-                    "failed_seq": r.failed_seq,
-                    "failed_call_id": r.failed_call_id,
-                    "failed_command": r.failed_command,
-                    "failed_excerpt": r.failed_excerpt,
-                    "passed_seq": r.evidence.seq,
-                    "call_id": r.evidence.call_id,
-                    "passed_command": r.passed_command,
-                    "passed_excerpt": r.passed_excerpt
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let mut payload = json!({
-            "latest_user": latest_user,
-            "bounded_event_excerpts": fragments,
-            "eligible_evidence": evidence,
-            "existing_findings": snapshot
-        });
-        if !correction_fragments.is_empty() {
-            payload["user_corrections"] = json!(correction_fragments);
-        }
-        if !shell_fragments.is_empty() {
-            payload["shell_resolutions"] = json!(shell_fragments);
-        }
-
+        let payload = build_extraction_payload(&batch, latest_user.as_deref(), &snapshot);
         let request = [
             Message::text(
                 Role::System,
@@ -331,16 +245,15 @@ impl MemoryRuntime {
             Message::text(Role::User, serde_json::to_string(&payload)?),
         ];
         let window = profile.context_window(provider.context_capacity().await);
+        let request_tokens = crate::agent::estimate_tokens(&request);
         ensure!(
-            crate::agent::estimate_tokens(&request) + 2048 <= window,
+            request_tokens + 2048 <= window,
             "Extraction input exceeds profile context budget; deferred"
         );
         let call = structured::Call {
             messages: &request,
             output_tokens: 2048,
-            output_ceiling: window
-                .saturating_sub(crate::agent::estimate_tokens(&request))
-                .clamp(2048, 4096),
+            output_ceiling: window.saturating_sub(request_tokens).clamp(2048, 4096),
             context_tokens: window,
         };
         let mut tally = usage::Tally::default();
@@ -349,7 +262,7 @@ impl MemoryRuntime {
             structured::ask::<Extraction, _>(
                 provider,
                 call,
-                |extraction| sorted(extraction, &eligible_map).1,
+                |extraction| sorted(extraction, &batch.eligible_map).1,
                 &mut |event| {
                     tally.observe(&event);
                     emit(event);
@@ -368,10 +281,30 @@ impl MemoryRuntime {
                 EXTRACTION_DEADLINE.as_secs()
             ),
         };
+        self.persist_extraction(
+            store,
+            session,
+            workspace,
+            through,
+            &extraction,
+            &batch.eligible_map,
+        )?;
+        Ok(true)
+    }
+
+    fn persist_extraction(
+        &self,
+        store: &mut impl MemoryRepository,
+        session: &str,
+        workspace: &Workspace,
+        through: i64,
+        extraction: &Extraction,
+        eligible_map: &HashMap<String, Evidence>,
+    ) -> Result<()> {
         // Store the findings that passed their checks; the source history keeps
         // whatever the rest were about.
         let mut prepared = Vec::new();
-        for finding in sorted(&extraction, &eligible_map).0 {
+        for finding in sorted(extraction, eligible_map).0 {
             let ids: Vec<String> = finding
                 .evidence_call_ids
                 .iter()
@@ -380,7 +313,7 @@ impl MemoryRuntime {
                 .cloned()
                 .collect();
             let evidence =
-                self.resolve_extraction_evidence(store, session, workspace, &ids, &eligible_map)?;
+                self.resolve_extraction_evidence(store, session, workspace, &ids, eligible_map)?;
             if !evidence.is_empty() {
                 prepared.push((finding.key.clone(), finding.text.clone(), evidence));
             }
@@ -391,8 +324,8 @@ impl MemoryRuntime {
             .take(8)
             .map(|question| clipped(question, 400))
             .collect();
-        let next = match extraction.next_action {
-            Some(next) => Some(clipped(&next, 1200)),
+        let next = match &extraction.next_action {
+            Some(next) => Some(clipped(next, 1200)),
             None => store.memory_task(session)?.map(|task| task.next_action),
         };
         let scope = Self::scope(workspace);
@@ -448,8 +381,132 @@ impl MemoryRuntime {
             )?;
         }
         store.memory_extraction_done(session, through)?;
-        Ok(true)
+        Ok(())
     }
+}
+
+struct ExtractionBatch {
+    reads: Vec<(i64, Message, builder_core::domain::protocol::ToolCall)>,
+    user_corrections: Vec<super::evidence::UserCorrectionEvidence>,
+    shell_resolutions: Vec<super::evidence::ShellResolutionEvidence>,
+    evidence: Vec<Evidence>,
+    eligible_map: HashMap<String, Evidence>,
+}
+
+fn gather_extraction_batch(
+    store: &dyn MemoryRepository,
+    session: &str,
+    workspace: &Workspace,
+) -> Result<Option<ExtractionBatch>> {
+    let cursor = store.memory_extraction_cursor(session)?;
+    let reads = store.memory_source_reads(session, cursor, None, 16)?;
+    let user_messages = store.memory_user_messages(session, cursor, 32)?;
+    let shell_runs = store.memory_shell_runs(session, cursor, None, 24)?;
+
+    let file_evidence = reads
+        .iter()
+        .filter_map(|(seq, result, call)| {
+            MemoryRuntime::source_evidence(session, workspace, *seq, result, call).ok()
+        })
+        .collect::<Vec<_>>();
+    let user_corrections = user_messages
+        .iter()
+        .filter_map(|(seq, message)| {
+            MemoryRuntime::user_correction_evidence(session, *seq, message)
+        })
+        .collect::<Vec<_>>();
+    let shell_resolutions = MemoryRuntime::shell_resolution_evidence(session, &shell_runs);
+
+    let mut evidence = Vec::new();
+    let mut eligible_map: HashMap<String, Evidence> = HashMap::new();
+    for ev in file_evidence {
+        eligible_map.insert(ev.call_id.clone(), ev.clone());
+        evidence.push(ev);
+    }
+    for corr in &user_corrections {
+        eligible_map.insert(corr.evidence.call_id.clone(), corr.evidence.clone());
+        evidence.push(corr.evidence.clone());
+    }
+    for res in &shell_resolutions {
+        eligible_map.insert(res.evidence.call_id.clone(), res.evidence.clone());
+        evidence.push(res.evidence.clone());
+    }
+    if evidence.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ExtractionBatch {
+        reads,
+        user_corrections,
+        shell_resolutions,
+        evidence,
+        eligible_map,
+    }))
+}
+
+fn build_extraction_payload(
+    batch: &ExtractionBatch,
+    latest_user: Option<&str>,
+    snapshot: &[Memory],
+) -> serde_json::Value {
+    let fragments = batch
+        .reads
+        .iter()
+        .filter(|(_, m, _)| {
+            m.tool_call_id
+                .as_deref()
+                .is_some_and(|id| batch.eligible_map.contains_key(id))
+        })
+        .map(|(seq, m, _)| {
+            json!({
+                "seq": seq,
+                "call_id": m.tool_call_id,
+                "text_excerpt": bounded(m.content.as_deref().unwrap_or(""), 1400)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let correction_fragments = batch
+        .user_corrections
+        .iter()
+        .map(|c| {
+            json!({
+                "seq": c.evidence.seq,
+                "call_id": c.evidence.call_id,
+                "user_message": c.excerpt
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let shell_fragments = batch
+        .shell_resolutions
+        .iter()
+        .map(|r| {
+            json!({
+                "failed_seq": r.failed_seq,
+                "failed_call_id": r.failed_call_id,
+                "failed_command": r.failed_command,
+                "failed_excerpt": r.failed_excerpt,
+                "passed_seq": r.evidence.seq,
+                "call_id": r.evidence.call_id,
+                "passed_command": r.passed_command,
+                "passed_excerpt": r.passed_excerpt
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut payload = json!({
+        "latest_user": latest_user,
+        "bounded_event_excerpts": fragments,
+        "eligible_evidence": batch.evidence,
+        "existing_findings": snapshot
+    });
+    if !correction_fragments.is_empty() {
+        payload["user_corrections"] = json!(correction_fragments);
+    }
+    if !shell_fragments.is_empty() {
+        payload["shell_resolutions"] = json!(shell_fragments);
+    }
+    payload
 }
 
 fn rank_existing_notes_for_batch(

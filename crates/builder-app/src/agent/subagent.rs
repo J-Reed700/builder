@@ -26,6 +26,7 @@ use builder_core::text::{clip_marked, one_line};
 use builder_provider::{Activity, DynProvider, Event, Provider};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     future::Future,
     mem::Discriminant,
@@ -163,17 +164,68 @@ impl Progress {
     }
 }
 
+/// Borrowed or owned handle to a type-erased [`DynProvider`] for [`Delegated`].
+pub(super) trait DynProviderRef {
+    fn as_dyn(&self) -> &dyn DynProvider;
+}
+
+impl DynProviderRef for &dyn DynProvider {
+    fn as_dyn(&self) -> &dyn DynProvider {
+        *self
+    }
+}
+
+impl DynProviderRef for Box<dyn DynProvider + Send + Sync> {
+    fn as_dyn(&self) -> &dyn DynProvider {
+        self.as_ref()
+    }
+}
+
 /// The parent's model as a subagent sees it: shared, type-erased so nested
 /// agents have one concrete type, and restricted to the subagent's tool allowlist.
-pub struct Delegated<'a> {
-    model: &'a dyn DynProvider,
+/// Defaults to borrowing the parent's provider; background workers construct an
+/// owned `'static` instance via [`Delegated::owned`].
+pub struct Delegated<'a, M = &'a dyn DynProvider> {
+    model: M,
     /// The model the subagent runs, which the host serves for it.
-    child_model: &'a str,
+    child_model: Cow<'a, str>,
     max_output_tokens: usize,
     allowed_tools: &'static [&'static str],
 }
 
-impl Delegated<'_> {
+impl<'a> Delegated<'a> {
+    pub(super) fn borrowed(
+        model: &'a dyn DynProvider,
+        child_model: &'a str,
+        max_output_tokens: usize,
+        allowed_tools: &'static [&'static str],
+    ) -> Self {
+        Self {
+            model,
+            child_model: Cow::Borrowed(child_model),
+            max_output_tokens,
+            allowed_tools,
+        }
+    }
+}
+
+impl Delegated<'static, Box<dyn DynProvider + Send + Sync>> {
+    pub(super) fn owned(
+        model: Box<dyn DynProvider + Send + Sync>,
+        child_model: String,
+        max_output_tokens: usize,
+        allowed_tools: &'static [&'static str],
+    ) -> Self {
+        Self {
+            model,
+            child_model: Cow::Owned(child_model),
+            max_output_tokens,
+            allowed_tools,
+        }
+    }
+}
+
+impl<M> Delegated<'_, M> {
     fn filter_tools(&self, tools: &[Value]) -> Vec<Value> {
         tools
             .iter()
@@ -187,13 +239,14 @@ impl Delegated<'_> {
     }
 }
 
-impl Provider for Delegated<'_> {
+impl<M: DynProviderRef> Provider for Delegated<'_, M> {
     /// The subagent's own model is the one asked, so it sizes its requests to
     /// the window of the model that answers them, which is not the parent's
     /// when the subagent asked for another.
     async fn context_capacity(&self) -> Option<usize> {
         self.model
-            .context_capacity_for_boxed(self.child_model)
+            .as_dyn()
+            .context_capacity_for_boxed(self.child_model.as_ref())
             .await
     }
 
@@ -208,6 +261,7 @@ impl Provider for Delegated<'_> {
         let tools = self.filter_tools(tools);
         async move {
             self.model
+                .as_dyn()
                 .complete_with_runtime_boxed(runtime, messages, &tools, max_output_tokens, emit)
                 .await
         }
@@ -223,6 +277,7 @@ impl Provider for Delegated<'_> {
         let tools = self.filter_tools(tools);
         async move {
             self.model
+                .as_dyn()
                 .complete_boxed(messages, &tools, max_output_tokens, emit)
                 .await
         }
@@ -235,6 +290,7 @@ impl Provider for Delegated<'_> {
         emit: &mut dyn FnMut(Event),
     ) -> Result<Message> {
         self.model
+            .as_dyn()
             .complete_json_boxed(messages, max_output_tokens, emit)
             .await
     }
@@ -401,12 +457,12 @@ impl<P: Provider> Agent<P> {
             child_store.append(&session, &Message::text(Role::User, prompt))?;
 
             let child = Agent::new(
-                Delegated {
-                    model: &self.provider,
-                    child_model: &profile.model,
-                    max_output_tokens: profile.max_output_tokens,
-                    allowed_tools: tools,
-                },
+                Delegated::borrowed(
+                    &self.provider,
+                    &profile.model,
+                    profile.max_output_tokens,
+                    tools,
+                ),
                 profile.clone(),
                 workspace,
                 session.clone(),
@@ -452,20 +508,18 @@ impl<P: Provider> Agent<P> {
             ));
             let outcome = run.await;
             reporting.set(true);
-            let written = match outcome {
-                Ok(()) => match final_answer(&child_store.messages(&session)?) {
-                    Some(answer) => Ok(answer),
-                    None => {
-                        child
-                            .report(&mut child_store, &mut forward, &mut allowance)
-                            .await
-                    }
-                },
-                Err(stopped) => child
-                    .report(&mut child_store, &mut forward, &mut allowance)
-                    .await
-                    .with_context(|| format!("its run had stopped: {stopped:#}")),
+            let ended = match outcome {
+                Ok(()) => Ok(final_answer(&child_store.messages(&session)?)),
+                Err(stopped) => Err(stopped),
             };
+            let written = conclude_child_run(
+                &child,
+                &mut child_store,
+                ended,
+                &mut forward,
+                &mut allowance,
+            )
+            .await;
             let (status, summary_str, error_str) = match &written {
                 Ok(text) => (
                     SubagentStatus::Completed,
@@ -542,27 +596,15 @@ impl<P: Provider> Agent<P> {
                 emit,
             )
             .await?;
-        match written {
-            Ok(report) => Ok(format!(
-                "Subagent report · {} · {calls} tool calls · session {}\n\n{}",
-                description.trim(),
-                &session[..8],
-                clip(report.trim(), MAX_REPORT_BYTES)
-            )),
-            // Minutes of gathered evidence are worth more to the parent than
-            // an error, so a missing report never discards them.
-            Err(error) if calls > 0 => Ok(clip(
-                &evidence(
-                    description,
-                    &session,
-                    calls,
-                    &format!("{error:#}"),
-                    &child_store.history_messages(&session)?,
-                ),
-                MAX_REPORT_BYTES,
-            )),
-            Err(error) => Err(error.context("Subagent stopped before reporting")),
-        }
+        let finalized = finalize_readonly_outcome(
+            FinalizePolicy::Strict,
+            description,
+            &session,
+            calls,
+            written,
+            || child_store.history_messages(&session),
+        )?;
+        Ok(finalized.report)
     }
 
     /// Run a write-capable subagent inside an isolated detached git worktree.
@@ -608,82 +650,25 @@ impl<P: Provider> Agent<P> {
                 emit,
             )
             .await?;
-        let changed_files = worktree.changed_files()?;
-        let raw_diff = worktree.diff()?;
-        let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
-
-        let finished = written.is_ok();
-        let (prefix, summary_body) = match written {
-            Ok(report) => ("Subagent report", clip(report.trim(), MAX_REPORT_BYTES)),
-            Err(error) if calls > 0 || !changed_files.is_empty() => (
-                builder_tools::SUBAGENT_EVIDENCE,
-                evidence(
-                    req.description,
-                    &session,
-                    calls,
-                    &format!("{error:#}"),
-                    &child_store.history_messages(&session)?,
-                ),
-            ),
-            Err(error) => return Err(error.context("Worktree subagent stopped before reporting")),
-        };
-
-        // From here on nothing returns early: a refused or failed apply or
-        // cleanup is reported next to the child's own report and diff. A child
-        // that never produced a report is unfinished, so its changes are only
-        // shown, never applied.
-        let apply = if !req.apply_patch || changed_files.is_empty() {
-            ApplyOutcome::default()
-        } else if finished {
-            self.apply_worktree(&mut child_store, &worktree).await
-        } else {
-            ApplyOutcome {
-                error: Some(anyhow::anyhow!(
-                    "the subagent stopped before reporting, so its unfinished changes were not applied"
-                )),
-                ..ApplyOutcome::default()
-            }
-        };
-        let mut warnings = apply.warnings.clone();
-        if let Err(error) = worktree.cleanup() {
-            warnings.push(format!(
-                "Worktree cleanup failed ({error:#}); remove {} manually.",
-                worktree.path().display()
-            ));
-        }
-
-        let outcome = match (&apply.error, apply.applied.is_empty()) {
-            (_, false) => ToolOutcome::Changed,
-            (Some(_), true) => ToolOutcome::Failed,
-            (None, true) => ToolOutcome::Succeeded,
-        };
-        let report = WorktreeReport {
-            header_prefix: prefix,
-            description: req.description.trim(),
-            calls,
-            session: &session,
-            summary: &summary_body,
-            changed_files: &changed_files,
-            diff: &redacted_diff,
-            apply: describe_apply(req.apply_patch, &changed_files, &apply),
-            warnings: &warnings,
-        };
+        let finalized = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Strict,
+                description: req.description,
+                session: &session,
+                parent_session: &self.session,
+                calls,
+                apply_patch: req.apply_patch,
+                parent_workspace: &self.workspace,
+            },
+            &mut child_store,
+            &mut worktree,
+            written,
+        )
+        .await?;
         Ok(WorktreeSubagentResult {
-            report: clip(&report.render(), MAX_WORKTREE_REPORT_BYTES),
-            outcome,
+            report: finalized.report,
+            outcome: finalized.outcome,
         })
-    }
-
-    /// Apply the worktree to the parent workspace, saving each file's undo
-    /// record as soon as that file is written. A file's record is therefore
-    /// durable before the next one is touched, and `/undo` covers whatever a
-    /// crash or failure leaves behind.
-    async fn apply_worktree(
-        &self,
-        store: &mut (impl JournalRepository + FileCheckpointRepository),
-        worktree: &IsolatedWorktree,
-    ) -> ApplyOutcome {
-        apply_worktree_changes(&self.workspace, &self.session, store, worktree).await
     }
 
     /// The tool-free request for the child's report, after its tool rounds,
@@ -751,6 +736,261 @@ impl<P: Provider> Agent<P> {
             .filter(|text| !text.trim().is_empty())
             .context("Subagent returned an empty report")
     }
+}
+
+/// Produce a child agent's final report text after `run_until` finishes.
+/// `ended` holds the final assistant answer the run committed, `None` when it
+/// committed none, or the error that stopped the run; without an answer the
+/// child is asked for a tool-free report from what it gathered.
+pub(super) async fn conclude_child_run<P: Provider>(
+    child: &Agent<P>,
+    store: &mut (impl JournalRepository + ExecutionRepository + TurnRepository + UsageRepository),
+    ended: Result<Option<String>>,
+    emit: &mut dyn FnMut(AgentEvent),
+    allowance: &mut OutputAllowance,
+) -> Result<String> {
+    match ended {
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) => child.report(store, emit, allowance).await,
+        Err(stopped) => child
+            .report(store, emit, allowance)
+            .await
+            .with_context(|| format!("its run had stopped: {stopped:#}")),
+    }
+}
+
+/// Finalized result of a subagent run (read-only or worktree, foreground or
+/// background).
+pub(super) struct Finalized {
+    pub status: SubagentStatus,
+    pub report: String,
+    pub outcome: ToolOutcome,
+    pub summary_source: Option<String>,
+    pub error: Option<String>,
+}
+
+/// How subagent finalization handles failed post-run reads (transcript or
+/// worktree changes/diff) and runs that stopped before reporting with nothing
+/// gathered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinalizePolicy {
+    /// Direct foreground delegation calls propagate post-run read errors and
+    /// unreported-child errors directly to fail the parent's tool call.
+    Strict,
+    /// Managed workers (including foreground managed workers that may detach
+    /// to the background via Ctrl+B) treat failed post-run reads as empty and
+    /// convert unreported stops into a failed [`Finalized`] outcome so the
+    /// worker's report and completion are never discarded.
+    Lenient,
+}
+
+/// A read of what a finished child left behind: its transcript, or its
+/// worktree's changes and diff. Under [`FinalizePolicy::Strict`] a failed read
+/// fails the parent's tool call. Under [`FinalizePolicy::Lenient`] a managed
+/// worker's report is all that survives its run, so a failed read counts as
+/// empty and the report is kept.
+fn read_left_behind<T: Default>(policy: FinalizePolicy, read: Result<T>) -> Result<T> {
+    match policy {
+        FinalizePolicy::Strict => read,
+        FinalizePolicy::Lenient => Ok(read.unwrap_or_default()),
+    }
+}
+
+/// The end of a child that stopped before reporting and gathered nothing to
+/// return. Under [`FinalizePolicy::Strict`] the parent's tool call fails with
+/// `error` under `stopped`. Under [`FinalizePolicy::Lenient`] `error` is
+/// recorded as it is, and the report says what stopped.
+fn unreported(
+    policy: FinalizePolicy,
+    stopped: &'static str,
+    error: anyhow::Error,
+) -> Result<Finalized> {
+    match policy {
+        FinalizePolicy::Strict => Err(error.context(stopped)),
+        FinalizePolicy::Lenient => {
+            let reason = format!("{error:#}");
+            Ok(Finalized {
+                status: SubagentStatus::Failed,
+                report: format!("ERROR: {stopped}: {reason}"),
+                outcome: ToolOutcome::Failed,
+                summary_source: None,
+                error: Some(reason),
+            })
+        }
+    }
+}
+
+/// Format a read-only subagent's report, falling back to gathered evidence when
+/// the child ran tools before stopping. `history` reads the child's
+/// transcript, which only that evidence needs. `policy` decides what a failed
+/// read, or a child that stopped before reporting or making any tool calls,
+/// does ([`read_left_behind`], [`unreported`]).
+pub(super) fn finalize_readonly_outcome(
+    policy: FinalizePolicy,
+    description: &str,
+    session: &str,
+    calls: usize,
+    written: Result<String>,
+    history: impl FnOnce() -> Result<Vec<Message>>,
+) -> Result<Finalized> {
+    match written {
+        Ok(report) => {
+            let trimmed = report.trim().to_owned();
+            let short = &session[..8.min(session.len())];
+            let full = format!(
+                "Subagent report · {} · {calls} tool calls · session {short}\n\n{}",
+                description.trim(),
+                clip(&trimmed, MAX_REPORT_BYTES)
+            );
+            Ok(Finalized {
+                status: SubagentStatus::Completed,
+                report: full,
+                outcome: ToolOutcome::Succeeded,
+                summary_source: Some(trimmed),
+                error: None,
+            })
+        }
+        // Minutes of gathered evidence are worth more to the parent than
+        // an error, so a missing report never discards them.
+        Err(error) if calls > 0 => {
+            let reason = format!("{error:#}");
+            let history = read_left_behind(policy, history())?;
+            let body = clip(
+                &evidence(description, session, calls, &reason, &history),
+                MAX_REPORT_BYTES,
+            );
+            Ok(Finalized {
+                status: SubagentStatus::Failed,
+                report: body,
+                outcome: ToolOutcome::Failed,
+                summary_source: None,
+                error: Some(reason),
+            })
+        }
+        Err(error) => unreported(policy, "Subagent stopped before reporting", error),
+    }
+}
+
+/// Inputs for finalizing a completed worktree-isolated subagent run.
+pub(super) struct WorktreeFinalizeInput<'a> {
+    /// Decides what a failed read, or a child that stopped with nothing to
+    /// return, does ([`read_left_behind`], [`unreported`]).
+    pub policy: FinalizePolicy,
+    pub description: &'a str,
+    pub session: &'a str,
+    pub parent_session: &'a str,
+    pub calls: usize,
+    pub apply_patch: bool,
+    pub parent_workspace: &'a builder_tools::Workspace,
+}
+
+/// Capture worktree diff, optionally apply changes with undo checkpoints, clean
+/// up the worktree, and render the bounded report. Shared by direct foreground
+/// calls and managed workers so security redaction, apply gating, and cleanup
+/// cannot diverge.
+pub(super) async fn finalize_worktree_outcome(
+    input: WorktreeFinalizeInput<'_>,
+    child_store: &mut (impl JournalRepository + FileCheckpointRepository),
+    worktree: &mut IsolatedWorktree,
+    written: Result<String>,
+) -> Result<Finalized> {
+    let changed_files = read_left_behind(input.policy, worktree.changed_files())?;
+    let raw_diff = read_left_behind(input.policy, worktree.diff())?;
+    let redacted_diff = builder_tools::security::redact::redact_secrets(&raw_diff);
+
+    let finished = written.is_ok();
+    let (prefix, summary_body, err_msg) = match written {
+        Ok(report) => (
+            "Subagent report",
+            clip(report.trim(), MAX_REPORT_BYTES),
+            None,
+        ),
+        Err(error) if input.calls > 0 || !changed_files.is_empty() => {
+            let reason = format!("{error:#}");
+            let history =
+                read_left_behind(input.policy, child_store.history_messages(input.session))?;
+            (
+                builder_tools::SUBAGENT_EVIDENCE,
+                evidence(
+                    input.description,
+                    input.session,
+                    input.calls,
+                    &reason,
+                    &history,
+                ),
+                Some(reason),
+            )
+        }
+        Err(error) => {
+            let _ = worktree.cleanup();
+            return unreported(
+                input.policy,
+                "Worktree subagent stopped before reporting",
+                error,
+            );
+        }
+    };
+
+    // From here on nothing returns early: a refused or failed apply or
+    // cleanup is reported next to the child's own report and diff. A child
+    // that never produced a report is unfinished, so its changes are only
+    // shown, never applied.
+    let apply = if !input.apply_patch || changed_files.is_empty() {
+        ApplyOutcome::default()
+    } else if finished {
+        apply_worktree_changes(
+            input.parent_workspace,
+            input.parent_session,
+            child_store,
+            worktree,
+        )
+        .await
+    } else {
+        ApplyOutcome {
+            error: Some(anyhow::anyhow!(
+                "the subagent stopped before reporting, so its unfinished changes were not applied"
+            )),
+            ..ApplyOutcome::default()
+        }
+    };
+    let mut warnings = apply.warnings.clone();
+    if let Err(error) = worktree.cleanup() {
+        warnings.push(format!(
+            "Worktree cleanup failed ({error:#}); remove {} manually.",
+            worktree.path().display()
+        ));
+    }
+
+    let outcome = match (&apply.error, apply.applied.is_empty()) {
+        (_, false) => ToolOutcome::Changed,
+        (Some(_), true) => ToolOutcome::Failed,
+        (None, true) => ToolOutcome::Succeeded,
+    };
+    let report = WorktreeReport {
+        header_prefix: prefix,
+        description: input.description.trim(),
+        calls: input.calls,
+        session: input.session,
+        summary: &summary_body,
+        changed_files: &changed_files,
+        diff: &redacted_diff,
+        apply: describe_apply(input.apply_patch, &changed_files, &apply),
+        warnings: &warnings,
+    };
+    let status = if finished && apply.error.is_none() {
+        SubagentStatus::Completed
+    } else {
+        SubagentStatus::Failed
+    };
+    let error = err_msg.or_else(|| apply.error.as_ref().map(|e| format!("{e:#}")));
+    let report = clip(&report.render(), MAX_WORKTREE_REPORT_BYTES);
+    Ok(Finalized {
+        status,
+        report,
+        outcome,
+        summary_source: Some(summary_body),
+        error,
+    })
 }
 
 pub(super) async fn apply_worktree_changes(
@@ -1276,6 +1516,540 @@ mod evidence_tests {
             !reads_only.contains("Searches and listings"),
             "{reads_only}"
         );
+    }
+}
+
+#[cfg(test)]
+mod finalize_tests {
+    use super::*;
+    use builder_core::domain::{
+        session::{HistoryPage, TurnFileCheckpoint},
+        todo::List,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    const SESSION: &str = "2bc461f7-0000-4000-8000-000000000000";
+    const PARENT_SESSION: &str = "11111111-0000-4000-8000-000000000000";
+    const POLICIES: [FinalizePolicy; 2] = [FinalizePolicy::Strict, FinalizePolicy::Lenient];
+
+    fn unreadable() -> Result<Vec<Message>> {
+        anyhow::bail!("history unreadable")
+    }
+
+    fn init_git_repo(dir: &std::path::Path) {
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    /// Minimal journal/checkpoint stub whose `history_messages` always fails.
+    struct FailingHistoryStore;
+
+    impl JournalRepository for FailingHistoryStore {
+        fn history_page(&self, _: &str, _: i64, _: bool) -> Result<HistoryPage> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn chat_tip(&self, _: &str) -> Result<i64> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn chat_pending(&self, _: &str) -> Result<bool> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn messages(&self, _: &str) -> Result<Vec<Message>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn history_messages(&self, _: &str) -> Result<Vec<Message>> {
+            unreadable()
+        }
+        fn archived_messages(&self, _: &str) -> Result<Vec<Message>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn checkpoint_messages(&self, _: &str) -> Result<Option<Vec<Message>>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn checkpoint(&mut self, _: &str, _: &[Message], _: &[Message]) -> Result<()> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn append(&mut self, _: &str, _: &Message) -> Result<()> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn user_sources(&self, _: &str) -> Result<Vec<(i64, Message)>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn latest_user_seq(&self, _: &str) -> Result<i64> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn tool_result_seqs(&self, _: &str) -> Result<HashMap<String, i64>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn turn_context(&self, _: &str) -> Result<Option<String>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn todos(&self, _: &str) -> Result<Option<List>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+    }
+
+    impl FileCheckpointRepository for FailingHistoryStore {
+        fn record_turn_file_checkpoint(&mut self, _: &TurnFileCheckpointInput<'_>) -> Result<bool> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn turn_file_checkpoints_from(&self, _: &str, _: i64) -> Result<Vec<TurnFileCheckpoint>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn turn_file_checkpoints_for_session(&self, _: &str) -> Result<Vec<TurnFileCheckpoint>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+        fn backups_to_keep(&self, _: &str) -> Result<HashSet<String>> {
+            unimplemented!("not called by finalize_worktree_outcome")
+        }
+    }
+
+    #[test]
+    fn a_written_report_never_reads_the_childs_history() {
+        for policy in POLICIES {
+            let read = Cell::new(false);
+            let done = finalize_readonly_outcome(
+                policy,
+                "look",
+                SESSION,
+                2,
+                Ok("Found it.".into()),
+                || {
+                    read.set(true);
+                    unreadable()
+                },
+            )
+            .unwrap();
+            assert!(!read.get(), "{policy:?}");
+            assert_eq!(done.status, SubagentStatus::Completed);
+            assert!(done.report.ends_with("\n\nFound it."), "{}", done.report);
+        }
+    }
+
+    /// Evidence needs the history: under `Strict` a failed read fails the call,
+    /// under `Lenient` the evidence is written without it.
+    #[test]
+    fn an_unreadable_history_fails_only_under_strict_policy() {
+        let stopped = || Err(anyhow::anyhow!("output limit"));
+        let error = finalize_readonly_outcome(
+            FinalizePolicy::Strict,
+            "look",
+            SESSION,
+            2,
+            stopped(),
+            unreadable,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(format!("{error:#}"), "history unreadable");
+
+        let done = finalize_readonly_outcome(
+            FinalizePolicy::Lenient,
+            "look",
+            SESSION,
+            2,
+            stopped(),
+            unreadable,
+        )
+        .unwrap();
+        assert_eq!(done.status, SubagentStatus::Failed);
+        assert_eq!(done.error.as_deref(), Some("output limit"));
+        assert!(
+            done.report
+                .starts_with("Subagent evidence · look · 2 tool calls · session 2bc461f7"),
+            "{}",
+            done.report
+        );
+    }
+
+    /// With no report and nothing gathered, `Strict` fails with the error under
+    /// what stopped; `Lenient` records the error as it is.
+    #[test]
+    fn a_child_that_never_reported_or_called_a_tool() {
+        let error = finalize_readonly_outcome(
+            FinalizePolicy::Strict,
+            "look",
+            SESSION,
+            0,
+            Err(anyhow::anyhow!("model offline")),
+            unreadable,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            format!("{error:#}"),
+            "Subagent stopped before reporting: model offline"
+        );
+
+        let done = finalize_readonly_outcome(
+            FinalizePolicy::Lenient,
+            "look",
+            SESSION,
+            0,
+            Err(anyhow::anyhow!("model offline")),
+            unreadable,
+        )
+        .unwrap();
+        assert_eq!(done.status, SubagentStatus::Failed);
+        assert_eq!(done.outcome, ToolOutcome::Failed);
+        assert_eq!(done.error.as_deref(), Some("model offline"));
+        assert_eq!(
+            done.report,
+            "ERROR: Subagent stopped before reporting: model offline"
+        );
+    }
+
+    /// When `worktree.changed_files()` fails, `Strict` propagates the error and
+    /// `Lenient` falls back to empty changes/diff while preserving the report.
+    #[tokio::test]
+    async fn worktree_changed_files_failure_respects_finalize_policy() {
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let workspace = builder_tools::Workspace::unenforced(repo.path()).unwrap();
+
+        // Strict: propagates the changed_files() error.
+        let mut strict_wt = IsolatedWorktree::create(repo.path()).unwrap();
+        std::fs::remove_dir_all(strict_wt.path()).unwrap();
+        let expected = format!("{:#}", strict_wt.changed_files().unwrap_err());
+        let mut store = FailingHistoryStore;
+        let err = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Strict,
+                description: "edit",
+                session: SESSION,
+                parent_session: PARENT_SESSION,
+                calls: 1,
+                apply_patch: false,
+                parent_workspace: &workspace,
+            },
+            &mut store,
+            &mut strict_wt,
+            Ok("Child report text.".into()),
+        )
+        .await
+        .err()
+        .expect("Strict policy must propagate changed_files() failure");
+        assert_eq!(format!("{err:#}"), expected);
+
+        // Lenient: treats failed changed_files()/diff() as empty and keeps the report.
+        let mut lenient_wt = IsolatedWorktree::create(repo.path()).unwrap();
+        std::fs::remove_dir_all(lenient_wt.path()).unwrap();
+        assert!(lenient_wt.changed_files().is_err());
+        let done = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Lenient,
+                description: "edit",
+                session: SESSION,
+                parent_session: PARENT_SESSION,
+                calls: 1,
+                apply_patch: false,
+                parent_workspace: &workspace,
+            },
+            &mut store,
+            &mut lenient_wt,
+            Ok("Child report text.".into()),
+        )
+        .await
+        .expect("Lenient policy must preserve the child report");
+        assert_eq!(done.status, SubagentStatus::Completed);
+        assert_eq!(done.outcome, ToolOutcome::Succeeded);
+        assert_eq!(done.error, None);
+        assert!(
+            done.report.contains("Child report text."),
+            "{}",
+            done.report
+        );
+        assert!(
+            done.report.contains("- Changed files: none"),
+            "{}",
+            done.report
+        );
+    }
+
+    /// When `written` is `Err` and either `calls > 0` or `!changed_files.is_empty()`,
+    /// a failing `child_store.history_messages()` propagates under `Strict` and
+    /// falls back cleanly under `Lenient` while preserving the child's outcome.
+    #[tokio::test]
+    async fn worktree_unreadable_history_respects_finalize_policy() {
+        let repo = tempfile::tempdir().unwrap();
+        init_git_repo(repo.path());
+        let workspace = builder_tools::Workspace::unenforced(repo.path()).unwrap();
+        let mut store = FailingHistoryStore;
+
+        // Branch 1: calls > 0, no changed files.
+        let mut strict_calls_wt = IsolatedWorktree::create(repo.path()).unwrap();
+        let err = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Strict,
+                description: "edit",
+                session: SESSION,
+                parent_session: PARENT_SESSION,
+                calls: 2,
+                apply_patch: false,
+                parent_workspace: &workspace,
+            },
+            &mut store,
+            &mut strict_calls_wt,
+            Err(anyhow::anyhow!("output limit")),
+        )
+        .await
+        .err()
+        .expect("Strict policy must propagate history_messages() failure");
+        assert_eq!(format!("{err:#}"), "history unreadable");
+
+        let mut lenient_calls_wt = IsolatedWorktree::create(repo.path()).unwrap();
+        let done = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Lenient,
+                description: "edit",
+                session: SESSION,
+                parent_session: PARENT_SESSION,
+                calls: 2,
+                apply_patch: false,
+                parent_workspace: &workspace,
+            },
+            &mut store,
+            &mut lenient_calls_wt,
+            Err(anyhow::anyhow!("output limit")),
+        )
+        .await
+        .expect("Lenient policy must fall back when history_messages() fails");
+        assert_eq!(done.status, SubagentStatus::Failed);
+        assert_eq!(done.error.as_deref(), Some("output limit"));
+        assert!(
+            done.report.starts_with(
+                "Subagent evidence · edit · worktree · 2 tool calls · session 2bc461f7"
+            ),
+            "{}",
+            done.report
+        );
+        assert!(done.report.contains("(output limit)"), "{}", done.report);
+
+        // Branch 2: calls == 0, !changed_files.is_empty().
+        let mut strict_files_wt = IsolatedWorktree::create(repo.path()).unwrap();
+        std::fs::write(strict_files_wt.path().join("note.txt"), "draft\n").unwrap();
+        let err = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Strict,
+                description: "edit",
+                session: SESSION,
+                parent_session: PARENT_SESSION,
+                calls: 0,
+                apply_patch: true,
+                parent_workspace: &workspace,
+            },
+            &mut store,
+            &mut strict_files_wt,
+            Err(anyhow::anyhow!("output limit")),
+        )
+        .await
+        .err()
+        .expect("Strict policy must propagate history_messages() failure when files changed");
+        assert_eq!(format!("{err:#}"), "history unreadable");
+
+        let mut lenient_files_wt = IsolatedWorktree::create(repo.path()).unwrap();
+        std::fs::write(lenient_files_wt.path().join("note.txt"), "draft\n").unwrap();
+        let done = finalize_worktree_outcome(
+            WorktreeFinalizeInput {
+                policy: FinalizePolicy::Lenient,
+                description: "edit",
+                session: SESSION,
+                parent_session: PARENT_SESSION,
+                calls: 0,
+                apply_patch: true,
+                parent_workspace: &workspace,
+            },
+            &mut store,
+            &mut lenient_files_wt,
+            Err(anyhow::anyhow!("output limit")),
+        )
+        .await
+        .expect("Lenient policy must preserve child outcome and changed files");
+        assert_eq!(done.status, SubagentStatus::Failed);
+        assert_eq!(done.outcome, ToolOutcome::Failed);
+        assert_eq!(done.error.as_deref(), Some("output limit"));
+        assert!(
+            done.report.starts_with(
+                "Subagent evidence · edit · worktree · 0 tool calls · session 2bc461f7"
+            ),
+            "{}",
+            done.report
+        );
+        assert!(done.report.contains("A note.txt"), "{}", done.report);
+        assert!(
+            done.report.contains("unfinished changes were not applied"),
+            "{}",
+            done.report
+        );
+        assert!(
+            !repo.path().join("note.txt").exists(),
+            "unfinished worktree changes must never be applied to parent"
+        );
+    }
+}
+
+/// Direct delegation uses [`FinalizePolicy::Strict`]: what would cost a
+/// managed worker ([`FinalizePolicy::Lenient`]) only part of its report fails
+/// the parent's tool call.
+#[cfg(test)]
+mod foreground_strictness_tests {
+    use super::*;
+    use builder_core::domain::protocol::Function;
+    use builder_core::domain::session::SessionRepository;
+    use builder_store::Store;
+
+    /// Answers every request, the child's own included, with `answer`.
+    struct Model<F>(F);
+
+    impl<F: Fn() -> Result<Message> + Send + Sync> Provider for Model<F> {
+        async fn context_capacity_for(&self, _: &str) -> Option<usize> {
+            Some(131_072)
+        }
+
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[Value],
+            _: &mut dyn FnMut(Event),
+        ) -> Result<Message> {
+            (self.0)()
+        }
+    }
+
+    fn parent<F: Fn() -> Result<Message> + Send + Sync>(
+        dir: &std::path::Path,
+        answer: F,
+    ) -> (Store, Agent<Model<F>>) {
+        let mut store = Store::open(dir).unwrap();
+        let session = store.create("s", "local", dir, "system").unwrap();
+        let agent = Agent::new(
+            Model(answer),
+            Profile::default(),
+            builder_tools::Workspace::unenforced(dir).unwrap(),
+            session,
+            ApprovalMode::Trust,
+            None,
+        );
+        (store, agent)
+    }
+
+    fn call() -> ToolCall {
+        ToolCall {
+            id: "call-1".into(),
+            kind: "function".into(),
+            function: Function::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_that_never_reported_or_called_a_tool_fails_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, agent) = parent(dir.path(), || anyhow::bail!("model offline"));
+        let mut emit = |_: AgentEvent| {};
+        let emit = RefCell::new(&mut emit as &mut dyn FnMut(AgentEvent));
+
+        let result = agent
+            .delegate(&store, &call(), "look", "find it", None, &emit)
+            .await;
+
+        let error = format!("{:#}", result.expect_err("the call fails"));
+        assert!(
+            error.starts_with("Subagent stopped before reporting: "),
+            "{error}"
+        );
+        assert!(error.contains("model offline"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worktree_that_cannot_be_read_back_fails_the_call() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let worktrees = dir.path().join(".builder/worktrees");
+        let unreadable = AtomicBool::new(false);
+        // The child leaves a file in its worktree that the diff cannot read,
+        // then reports.
+        let (store, agent) = parent(dir.path(), || {
+            for entry in std::fs::read_dir(&worktrees).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    let file = path.join("unreadable.txt");
+                    std::fs::write(&file, "x").unwrap();
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+                        .unwrap();
+                    unreadable.store(std::fs::File::open(&file).is_err(), Ordering::SeqCst);
+                }
+            }
+            Ok(Message::text(Role::Assistant, "Child report text."))
+        });
+        let mut emit = |_: AgentEvent| {};
+        let emit = RefCell::new(&mut emit as &mut dyn FnMut(AgentEvent));
+
+        let result = agent
+            .delegate_worktree(
+                &store,
+                &call(),
+                WorktreeSubagentRequest {
+                    description: "edit",
+                    prompt: "work",
+                    apply_patch: false,
+                    model: None,
+                },
+                &emit,
+            )
+            .await;
+        if !unreadable.load(Ordering::SeqCst) {
+            eprintln!("skipped: running as root, so nothing is unreadable");
+            return;
+        }
+
+        let error = format!("{:#}", result.err().expect("the call fails"));
+        assert!(error.contains("Permission denied"), "{error}");
     }
 }
 
