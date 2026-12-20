@@ -7,15 +7,32 @@ use crossterm::{
     cursor, execute, queue,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::{self, BufRead, Write};
+use std::{
+    io::{self, BufRead, Write},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use unicode_width::UnicodeWidthStr;
 
 /// Raw mode and the alternate screen are restored on every exit path, including
 /// an error unwinding out of the menu loop.
+///
+/// A menu opened from inside another (the model picker from `/routing`) shares
+/// the outer one's screen: only the outermost guard enters and leaves it, so
+/// going back to the outer menu does not flash the terminal behind it.
 pub struct Screen;
+
+/// Live [`Screen`] guards.
+static DEPTH: AtomicUsize = AtomicUsize::new(0);
+
 impl Screen {
     pub fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
+        if DEPTH.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Self);
+        }
+        if let Err(error) = terminal::enable_raw_mode() {
+            DEPTH.fetch_sub(1, Ordering::SeqCst);
+            return Err(error);
+        }
         // Construct the guard before fallible setup, so errors restore raw mode.
         let guard = Self;
         execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)?;
@@ -24,6 +41,9 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
+        if DEPTH.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
         let _ = execute!(io::stdout(), cursor::Show, LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }

@@ -225,32 +225,54 @@ fn build_state(
     }
 }
 
+/// How the picker introduces itself: its title, and a notice shown in place of
+/// the highlighted row's note until the highlight moves (what asking a
+/// profile's server reported, say).
+#[derive(Debug, Clone, Copy)]
+pub struct Framing<'a> {
+    pub title: &'a str,
+    pub notice: Option<&'a str>,
+}
+
+impl Default for Framing<'_> {
+    fn default() -> Self {
+        Self {
+            title: "Select Model",
+            notice: None,
+        }
+    }
+}
+
 /// Present a full-screen picker of discovered server models (and an optional
 /// reset-to-config action when `model` is currently overridden).
+///
+/// Choosing a profile's "list models" row leaves the picker drawn with a note
+/// saying its server is being asked; a caller that holds a [`Screen`] across
+/// calls keeps that on screen while it asks.
 pub fn choose(
     catalog: &ModelPickerCatalog,
     current: Current,
     config_model: Option<&str>,
+    framing: Framing,
 ) -> Result<Chosen> {
     let state = build_state(catalog, current, config_model);
     let _screen = Screen::enter()?;
     let mut selected = state.initial_selected;
     let mut scroll = 0;
+    let mut notice = framing.notice;
 
     loop {
         let (row_index, _) = &state.selectable[selected];
-        menu::draw(
-            &View {
-                title: "Select Model",
-                subtitle: &state.subtitle,
-                note: &state.notes[selected],
-                alert: false,
-                hint: "↑↓ choose · 1–9 jump · enter switch · esc cancel",
-                rows: &state.rows,
-                selected: *row_index,
-            },
-            &mut scroll,
-        )?;
+        let mut view = View {
+            title: framing.title,
+            subtitle: &state.subtitle,
+            note: notice.unwrap_or(&state.notes[selected]),
+            alert: notice.is_some(),
+            hint: "↑↓ choose · 1–9 jump · enter select · esc cancel",
+            rows: &state.rows,
+            selected: *row_index,
+        };
+        menu::draw(&view, &mut scroll)?;
 
         let Event::Key(key) = event::read()? else {
             continue;
@@ -262,15 +284,26 @@ pub fn choose(
             Action::Move(delta) => {
                 let len = state.selectable.len();
                 selected = (selected + len).saturating_add_signed(delta) % len;
+                notice = None;
             }
-            Action::Jump(index) => selected = index,
+            Action::Jump(index) => {
+                selected = index;
+                notice = None;
+            }
             Action::Accept => {
                 return Ok(match &state.selectable[selected].1 {
                     ChoiceTarget::Model(idx) => Chosen::Pick(ModelPick::Selected {
                         profile: catalog.models[*idx].profile.clone(),
                         model: catalog.models[*idx].id.clone(),
                     }),
-                    ChoiceTarget::Probe(idx) => Chosen::Probe(catalog.unprobed[*idx].clone()),
+                    ChoiceTarget::Probe(idx) => {
+                        let profile = &catalog.unprobed[*idx];
+                        let asking = format!("Asking '{profile}' which models it serves…");
+                        view.note = &asking;
+                        view.alert = false;
+                        menu::draw(&view, &mut scroll)?;
+                        Chosen::Probe(profile.clone())
+                    }
                     ChoiceTarget::Reset => Chosen::Pick(ModelPick::ResetToConfig),
                     ChoiceTarget::EmptyNotice => Chosen::Pick(ModelPick::Cancelled),
                 });
