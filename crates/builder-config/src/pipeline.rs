@@ -33,6 +33,11 @@ pub struct PipelineSettings {
     pub candidates: bool,
     pub review: bool,
     pub completion_gate: bool,
+    /// Opt-in zero-LLM pre-completion gate for ordinary coding turns (pending
+    /// current-turn todos, unverified code edits, unresolved failed tests).
+    /// Off by default so finished answers are never silently discarded unless
+    /// explicitly enabled.
+    pub turn_completion_gate: bool,
     pub procedures: bool,
     pub auto_recall: bool,
     pub history: bool,
@@ -156,6 +161,7 @@ impl Default for PipelineSettings {
             candidates: true,
             review: true,
             completion_gate: true,
+            turn_completion_gate: false,
             procedures: true,
             auto_recall: true,
             history: true,

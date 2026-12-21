@@ -172,7 +172,7 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
     let workspace = Workspace::unenforced(&ws_dir).unwrap();
     let session = store.create("routing", "local", &ws_dir, "system").unwrap();
 
-    let mut local = Profile {
+    let local = Profile {
         base_url: "http://127.0.0.1:8080/v1".into(),
         model: "qwen4-27b".into(),
         routing: RoleRouting {
@@ -193,7 +193,6 @@ async fn macro_phase_planner_to_implementer_swaps_once_and_keeps_schemas_static(
         },
         ..Profile::default()
     };
-    local.pipeline.completion_gate = false;
     let claude = Profile {
         base_url: "https://api.anthropic.com/v1".into(),
         model: "claude-sonnet-4-5".into(),
@@ -1495,8 +1494,7 @@ fn read_a() -> Value {
 
 #[tokio::test]
 async fn a_failed_route_switch_leaves_the_router_unchanged_and_is_retried() {
-    let mut local = routed_local_profile();
-    local.pipeline.completion_gate = false;
+    let local = routed_local_profile();
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
     let mut fixture = routed_fixture(
         local,
@@ -1571,8 +1569,7 @@ async fn an_escalation_chosen_in_plan_mode_is_not_undone_by_the_next_round() {
 
 #[tokio::test]
 async fn an_explicit_model_in_implement_is_not_reverted_by_routing() {
-    let mut local = routed_local_profile();
-    local.pipeline.completion_gate = false;
+    let local = routed_local_profile();
     let mut router = MacroPhaseRouter::new("local".into(), local.clone(), routed_profiles(&local));
     let mut fixture = routed_fixture(
         local,

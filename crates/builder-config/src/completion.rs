@@ -95,7 +95,7 @@ pub enum ReasoningHistory {
     /// turns. Preserves interleaved thinking across tool rounds and keeps the
     /// active turn's KV prefix warm without bloating completed history.
     #[default]
-    #[serde(alias = "auto")]
+    #[serde(alias = "auto", alias = "current-turn")]
     CurrentTurn,
     /// Keep the history to visible output across all turns.
     Strip,

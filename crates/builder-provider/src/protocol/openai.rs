@@ -267,10 +267,12 @@ enum Mode {
 ///   persisted result. See the template-opened case below.
 ///
 /// - `<think>` opens reasoning at the start of the content (after optional
-///   whitespace), and for subsequent blocks immediately after `</think>` or at
-///   the start of a new line when the response carries no structured reasoning
-///   field. A literal `<think>` in prose that never opened reasoning, or mid-
-///   line after prose, stays visible.
+///   whitespace), and for immediately consecutive blocks separated purely by
+///   whitespace after `</think>` when the response carries no structured
+///   reasoning field. The moment any non-whitespace answer prose appears
+///   outside `<think>...</think>`, the splitter enters `Mode::Passthrough`
+///   permanently so an answer quoting or discussing `<think>` tags is never
+///   swallowed into reasoning.
 /// - A `</think>` with no opening tag means the template opened the thinking:
 ///   the text before it is reasoning, provided no visible text has been
 ///   emitted yet.
@@ -281,7 +283,6 @@ struct ThinkSplitter {
     mode: Mode,
     pending: String,
     trim_newlines: bool,
-    at_line_start: bool,
     emitted_think: bool,
     last_think_ended_newline: bool,
 }
@@ -326,7 +327,6 @@ impl ThinkSplitter {
                         self.pending.drain(..CLOSE_THINK.len());
                         self.push_think_chunk(before, &mut out);
                         self.mode = Mode::BetweenBlocks;
-                        self.at_line_start = true;
                         self.trim_newlines = true;
                         continue;
                     }
@@ -346,17 +346,11 @@ impl ThinkSplitter {
                     if self.pending.is_empty() {
                         return out;
                     }
-                    if !self.at_line_start {
-                        if let Some(nl) = self.pending.find('\n') {
-                            let line: String = self.pending.drain(..=nl).collect();
-                            self.visible(&line, &mut out);
-                            self.at_line_start = true;
-                            continue;
-                        }
-                        let text = std::mem::take(&mut self.pending);
-                        self.visible(&text, &mut out);
-                        return out;
-                    }
+                    // Only consecutive `<think>...</think>` blocks separated
+                    // purely by whitespace are parsed as reasoning. The instant
+                    // any non-whitespace answer prose appears, switch permanently
+                    // to `Mode::Passthrough` so an answer quoting or explaining
+                    // `<think>` chat templates is never swallowed into reasoning.
                     let ws_len = self.pending.len() - self.pending.trim_start().len();
                     let rest = &self.pending[ws_len..];
                     if rest.is_empty() || OPEN_THINK.starts_with(rest) {
@@ -373,17 +367,9 @@ impl ThinkSplitter {
                         self.mode = Mode::Thinking;
                         continue;
                     }
-                    // Real visible content begins on this line.
-                    if let Some(nl) = rest.find('\n') {
-                        let end = ws_len + nl + 1;
-                        let line: String = self.pending.drain(..end).collect();
-                        self.visible(&line, &mut out);
-                        self.at_line_start = true;
-                        continue;
-                    }
                     let text = std::mem::take(&mut self.pending);
+                    self.mode = Mode::Passthrough;
                     self.visible(&text, &mut out);
-                    self.at_line_start = false;
                     return out;
                 }
             }
@@ -1476,8 +1462,8 @@ mod tests {
     }
 
     #[test]
-    fn think_splitter_handles_multiple_consecutive_and_interleaved_blocks() {
-        let cases: [(&[&str], &str, &str); 3] = [
+    fn think_splitter_handles_multiple_consecutive_blocks_without_swallowing_mid_answer_tags() {
+        let cases: [(&[&str], &str, &str); 4] = [
             (
                 &["<think>part 1</think>\n", "<think>part 2</think>\nFinal."],
                 "Final.",
@@ -1485,15 +1471,27 @@ mod tests {
             ),
             (
                 &[
-                    "<think>step 1</think>\nFirst.\n",
-                    "<thi",
-                    "nk>step 2</th",
-                    "ink>\nSecond.",
+                    "<think>part 1</think>\n  <thi",
+                    "nk>part 2</th",
+                    "ink>\nFinal.",
                 ],
-                "First.\nSecond.",
-                "step 1\nstep 2",
+                "Final.",
+                "part 1\npart 2",
             ),
             (&["<think>a</think><think>b</think>done"], "done", "a\nb"),
+            // Regression: once non-whitespace answer prose begins after `</think>`,
+            // any later `<think>...</think>` in the answer (even at line start)
+            // MUST remain visible prose and never be swallowed into reasoning.
+            (
+                &[
+                    "<think>plan</think>\nUse <think>tags</think> in templates.\n",
+                    "<thi",
+                    "nk>quoted example</th",
+                    "ink>\nDone.",
+                ],
+                "Use <think>tags</think> in templates.\n<think>quoted example</think>\nDone.",
+                "plan",
+            ),
         ];
         for (chunks, expected_visible, expected_reasoning) in cases {
             let expected = (expected_visible.to_owned(), expected_reasoning.to_owned());

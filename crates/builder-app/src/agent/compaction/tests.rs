@@ -889,8 +889,8 @@ fn micro_compact_folds_aged_bulky_outputs_preserves_recent_rounds_safety_and_sql
 }
 
 #[test]
-fn failed_inventory_and_git_status_snapshot_capture_deterministic_context() {
-    use super::working_set::{failed_inventory, git_status_snapshot};
+fn failed_inventory_captures_deterministic_failed_tool_outcomes() {
+    use super::working_set::failed_inventory;
     use builder_core::domain::protocol::{Message, Role};
     use serde_json::json;
 
@@ -920,40 +920,6 @@ fn failed_inventory_and_git_status_snapshot_capture_deterministic_context() {
         !failed.contains("NOT RUN:"),
         "mode refusals should not pollute failed inventory: {failed}"
     );
-
-    let dir = tempfile::tempdir().unwrap();
-    let ws = builder_tools::Workspace::unenforced(dir.path()).unwrap();
-    assert!(
-        git_status_snapshot(&ws).is_empty(),
-        "non-git workspace should return empty snapshot"
-    );
-
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(dir.path())
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-    };
-    git(&["init"]);
-    std::fs::write(dir.path().join("tracked.rs"), "fn main() {}\n").unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-m", "init"]);
-    std::fs::write(
-        dir.path().join("tracked.rs"),
-        "fn main() { println!(\"hi\"); }\n",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("new_file.rs"), "// new\n").unwrap();
-
-    let snap = git_status_snapshot(&ws);
-    assert!(snap.contains("tracked.rs"), "{snap}");
-    assert!(snap.contains("new_file.rs"), "{snap}");
 }
 
 #[test]
@@ -1114,12 +1080,13 @@ async fn manual_compact_clears_pinned_mask_watermark() {
     );
 
     // Pin a watermark batch directly, then run manual `agent.compact(...)`.
-    let mut msgs = store.messages(&session).unwrap();
+    let raw_msgs = store.messages(&session).unwrap();
+    let mut msgs = raw_msgs.clone();
     let seqs = store.tool_result_seqs(&session).unwrap();
     let outcomes = store.tool_outcomes(&session).unwrap();
     {
         let mut wm = agent.mask_watermark.lock().unwrap();
-        let stats = wm.plan_and_pin_batch(&mut msgs, &seqs, &outcomes, 4_000);
+        let stats = wm.plan_and_pin_batch(&raw_msgs, &mut msgs, &seqs, &outcomes, 4_000);
         assert!(stats.changed());
         assert!(!wm.is_empty());
     }

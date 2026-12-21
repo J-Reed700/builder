@@ -61,7 +61,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "edit_file",
-            "Replace one unique occurrence of old with new (or all with replace_all=true), or replace a verified start_anchor/end_anchor line range (\"42:a3\" from read_file hashline=true). Requires approval; original is backed up.",
+            "Replace one unique occurrence of old with new (or all with replace_all=true), or replace a verified start_anchor/end_anchor line range (\"42:a3f9\" from read_file hashline=true). Requires approval; original is backed up.",
             json!({
                 "path":{"type":"string"},
                 "old":{"type":"string"},

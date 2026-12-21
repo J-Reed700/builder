@@ -138,10 +138,8 @@ async fn run(fixture: &mut Fixture, agent: &Agent<Replies>) -> Vec<String> {
 #[tokio::test]
 async fn a_recorded_list_is_shown_and_reminds_every_later_request() {
     let mut f = Fixture::new();
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
     let agent = f.agent(
-        profile,
+        Profile::default(),
         vec![
             call("plan", "todo_write", plan("in_progress", "pending")),
             call(
@@ -212,10 +210,8 @@ async fn a_recorded_list_is_shown_and_reminds_every_later_request() {
 #[tokio::test]
 async fn compaction_cannot_summarize_the_list_away() {
     let mut f = Fixture::new();
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
     let writer = f.agent(
-        profile,
+        Profile::default(),
         vec![
             call("plan", "todo_write", plan("in_progress", "pending")),
             Message::text(Role::Assistant, "Planned."),
@@ -237,10 +233,8 @@ async fn compaction_cannot_summarize_the_list_away() {
             .any(|message| !message.tool_calls.is_empty())
     );
 
-    let mut reader_profile = Profile::default();
-    reader_profile.pipeline.completion_gate = false;
     let reader = f.agent(
-        reader_profile,
+        Profile::default(),
         vec![Message::text(Role::Assistant, "Continuing.")],
     );
     run(&mut f, &reader).await;
@@ -323,10 +317,8 @@ async fn an_unfinished_list_supersedes_extracted_next_actions() {
     use builder_app::memory::MemoryRuntime;
     use builder_core::domain::memory::TaskState;
     let mut f = Fixture::new();
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
     let agent = f.agent(
-        profile,
+        Profile::default(),
         vec![
             call("plan", "todo_write", plan("in_progress", "pending")),
             Message::text(Role::Assistant, "Planned."),
@@ -355,21 +347,24 @@ async fn an_unfinished_list_supersedes_extracted_next_actions() {
 
 #[tokio::test]
 async fn completion_gate_enforces_todos_and_code_verification_and_allows_readonly_qa() {
-    // 1. Read-only Q&A passes straight through with zero gate rounds.
+    let mut gated_profile = Profile::default();
+    gated_profile.pipeline.turn_completion_gate = true;
+
+    // 1. Read-only Q&A passes straight through with zero gate rounds even when opted in.
     let mut qa = Fixture::new();
     let qa_agent = qa.agent(
-        Profile::default(),
+        gated_profile.clone(),
         vec![Message::text(Role::Assistant, "It does X.")],
     );
     run(&mut qa, &qa_agent).await;
     assert_eq!(qa_agent.provider.requests.lock().unwrap().len(), 1);
 
-    // 2. Active pending todo + unverified `.rs` edit blocks premature Done once,
+    // 2. Opt-in active pending todo + unverified `.rs` edit blocks premature Done once,
     //    injects factual receipt, then allows completion once verified & completed.
     let mut f = Fixture::new();
     std::fs::write(f.root.path().join("lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
     let agent = f.agent(
-        Profile::default(),
+        gated_profile,
         vec![
             call("r1", "read_file", json!({"path": "lib.rs"})),
             call("p1", "todo_write", plan("in_progress", "pending")),
