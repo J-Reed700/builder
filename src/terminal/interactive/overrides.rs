@@ -352,7 +352,6 @@ pub(crate) async fn handle_model_command(
                 &catalog,
                 current,
                 config_model,
-                "Select Model",
             )
             .await?
             {

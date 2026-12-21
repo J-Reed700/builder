@@ -102,10 +102,10 @@ fn model_badges(entry: &ModelOption, current: Current, show_profile: bool) -> St
     }
 }
 
-fn entry_note(entry: &ModelOption, current: Current) -> String {
+fn entry_note(entry: &ModelOption, current: Current, current_note: &str) -> String {
     let mut details = Vec::new();
     if current.is(entry) {
-        details.push("Current session model".to_owned());
+        details.push(current_note.to_owned());
     }
     details.push(format!("profile: {}", entry.profile));
     if entry.active {
@@ -135,6 +135,7 @@ fn build_state(
     catalog: &ModelPickerCatalog,
     current: Current,
     config_model: Option<&str>,
+    current_note: &str,
 ) -> PickerState {
     let subtitle = catalog.subtitle.clone().unwrap_or_else(|| {
         format!(
@@ -187,7 +188,7 @@ fn build_state(
                 active_choice = Some(selectable.len());
             }
             selectable.push((row_index, ChoiceTarget::Model(idx)));
-            notes.push(entry_note(entry, current));
+            notes.push(entry_note(entry, current, current_note));
         }
         for (idx, profile) in catalog.unprobed.iter().enumerate() {
             let row_index = rows.len();
@@ -225,12 +226,14 @@ fn build_state(
     }
 }
 
-/// How the picker introduces itself: its title, and a notice shown in place of
-/// the highlighted row's note until the highlight moves (what asking a
-/// profile's server reported, say).
+/// How the picker introduces itself: its title, what the [`Current`] entry
+/// is called in its note, and a notice shown in place of the highlighted
+/// row's note until the highlight moves (what asking a profile's server
+/// reported, say).
 #[derive(Debug, Clone, Copy)]
 pub struct Framing<'a> {
     pub title: &'a str,
+    pub current: &'a str,
     pub notice: Option<&'a str>,
 }
 
@@ -238,6 +241,7 @@ impl Default for Framing<'_> {
     fn default() -> Self {
         Self {
             title: "Select Model",
+            current: "Current session model",
             notice: None,
         }
     }
@@ -255,7 +259,7 @@ pub fn choose(
     config_model: Option<&str>,
     framing: Framing,
 ) -> Result<Chosen> {
-    let state = build_state(catalog, current, config_model);
+    let state = build_state(catalog, current, config_model, framing.current);
     let _screen = Screen::enter()?;
     let mut selected = state.initial_selected;
     let mut scroll = 0;
@@ -378,7 +382,12 @@ mod tests {
             model: "qwen4-35b-a3b-ud-q6_k_xl",
         };
 
-        let state = build_state(&catalog, current, Some("Qwen3.8-27B-Q5_K_S.gguf"));
+        let state = build_state(
+            &catalog,
+            current,
+            Some("Qwen3.8-27B-Q5_K_S.gguf"),
+            "Current",
+        );
         assert!(state.subtitle.contains("llama-gate"));
         assert!(state.subtitle.contains("active: qwen3.8-flash-next"));
         assert_eq!(state.initial_selected, 0);
@@ -416,8 +425,10 @@ mod tests {
             model_badges(&catalog.models[1], current, true),
             "[local] (current)"
         );
-        let state = build_state(&catalog, current, None);
+        let state = build_state(&catalog, current, None, "Reviewer's current target");
         assert_eq!(state.initial_selected, 1);
+        // The marked entry is described as the caller names it.
+        assert!(state.notes[1].starts_with("Reviewer's current target"));
         // Two models, then the row that asks the unasked profile's server.
         assert_eq!(state.selectable.len(), 3);
         assert!(matches!(state.selectable[2].1, ChoiceTarget::Probe(0)));
@@ -435,7 +446,7 @@ mod tests {
             profile: "local",
             model: "qwen3:8b",
         };
-        let state = build_state(&empty, current, None);
+        let state = build_state(&empty, current, None, "Current");
         assert_eq!(state.selectable.len(), 1);
         assert!(matches!(state.selectable[0].1, ChoiceTarget::EmptyNotice));
         assert_eq!(state.initial_selected, 0);

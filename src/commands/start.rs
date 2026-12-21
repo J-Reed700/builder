@@ -457,7 +457,6 @@ impl Selection {
             &catalog,
             current,
             config_model,
-            "Select Model",
         )
         .await?;
         match picked {

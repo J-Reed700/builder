@@ -18,7 +18,7 @@ use builder_provider::{ModelCatalog, ProfileModel, discover_profile_models};
 use std::collections::BTreeMap;
 
 /// The models of the profiles the user has asked the server of, by profile.
-type Probed = BTreeMap<String, Vec<ProfileModel>>;
+pub(crate) type Probed = BTreeMap<String, Vec<ProfileModel>>;
 
 fn option(profile: &str, favorite: bool, model: &ProfileModel) -> ModelOption {
     ModelOption {
@@ -98,33 +98,57 @@ pub(crate) fn picker_catalog(
 }
 
 /// Show the menu until the user selects a model, resets or cancels, asking
-/// the server of a profile when its row is chosen. `title` heads the menu.
-///
-/// The screen stays up while a server is asked, with a note saying so, and
-/// what the server reported is shown in the menu that follows.
+/// the server of a profile when its row is chosen.
 pub(crate) async fn pick(
     config: &Config,
     active: &str,
     active_catalog: &ModelCatalog,
     current: Current<'_>,
     config_model: Option<&str>,
-    title: &str,
+) -> Result<ModelPick> {
+    let framing = Framing::default();
+    let mut probed = Probed::new();
+    pick_with(
+        config,
+        active,
+        active_catalog,
+        current,
+        config_model,
+        framing,
+        &mut probed,
+    )
+    .await
+}
+
+/// [`pick`] framed by the caller, over `probed`: the profiles whose servers
+/// the user has already asked, which a caller that opens the menu several
+/// times (`/routing`, once per role) keeps so a server is asked only once.
+///
+/// The screen stays up while a server is asked, with a note saying so, and
+/// what the server reported is shown in the menu that follows.
+pub(crate) async fn pick_with(
+    config: &Config,
+    active: &str,
+    active_catalog: &ModelCatalog,
+    current: Current<'_>,
+    config_model: Option<&str>,
+    framing: Framing<'_>,
+    probed: &mut Probed,
 ) -> Result<ModelPick> {
     let _screen = Screen::enter()?;
-    let mut probed = Probed::new();
     let mut notice = None;
     loop {
-        let catalog = picker_catalog(config, active, active_catalog, &probed);
+        let catalog = picker_catalog(config, active, active_catalog, probed);
         let framing = Framing {
-            title,
             notice: notice.as_deref(),
+            ..framing
         };
         match choose(&catalog, current, config_model, framing)? {
             Chosen::Probe(name) => {
                 let Some(profile) = config.profiles.get(&name) else {
                     continue;
                 };
-                notice = probe(&name, profile, &mut probed).await;
+                notice = probe(&name, profile, probed).await;
             }
             Chosen::Pick(pick) => return Ok(pick),
         }
