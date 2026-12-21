@@ -718,6 +718,7 @@ impl<'a> Chat<'a> {
                 path: path.into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .await;
         let content = match read {

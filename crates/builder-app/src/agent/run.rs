@@ -1,8 +1,9 @@
 //! Model-round orchestration. Persist only complete, validated responses.
 use super::calibration::{Calibration, RequestSize};
+use super::completion_gate::{CompletionGatePolicy, GateDecision};
 use super::execution::{ToolRunPolicy, WorkflowHandoffSignal};
 use super::guard::{
-    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
+    AgentGuard, failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
 };
 use super::progress::{todo_continuation, todo_packet};
@@ -10,8 +11,8 @@ use super::routing::{MacroPhase, MacroPhaseRouter, RoundSignal, RouteProposal, T
 use super::usage;
 use super::workflow::{AutomatedPlanWorkflow, WorkflowDecision};
 use super::{
-    Agent, AgentEvent, Approval, CONTEXT_HEADROOM, Repositories, RunOptions, SubagentManager,
-    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, RunOptions,
+    SubagentManager, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -26,7 +27,7 @@ use builder_core::domain::{
 };
 use builder_provider::{Event, OutputLimit, Provider, TransientFailure};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// How a run ends at an explicit round cap or, for a reporting run, a full
@@ -143,6 +144,27 @@ struct LoopState {
     markup_rejections: usize,
     /// Final answers a `/review` sent back for having no accepted report.
     review_answers_rejected: usize,
+    /// Per-file SHA-256 history and thrash detector for the active turn.
+    agent_guard: AgentGuard,
+    /// Number of times [`CompletionGatePolicy`] has redirected a premature
+    /// final answer during this user turn (hard-capped at `MAX_GATE_PASSES`).
+    completion_gate_passes: usize,
+    /// Pending factual receipt from [`CompletionGatePolicy`] to inject on the
+    /// next round.
+    completion_gate_notice: Option<Message>,
+}
+
+/// Stable provider prompt-cache key derived from the durable session ID
+/// (capped at 64 ASCII characters for OpenAI Responses API compatibility).
+fn prompt_cache_key_for_session(session: &str) -> String {
+    let prefix = "builder-";
+    let max_suffix = 64 - prefix.len();
+    let suffix: String = session
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(max_suffix)
+        .collect();
+    format!("{prefix}{suffix}")
 }
 
 /// What a run derives from the agent's profile and keeps for its rounds.
@@ -178,8 +200,12 @@ impl RunSetup {
         {
             definitions.extend(extensions.all_extension_tool_definitions().await);
         }
+        let mut runtime = SessionRuntimeConfig::from_profile(&agent.profile);
+        if !agent.session.is_empty() {
+            runtime.prompt_cache_key = Some(prompt_cache_key_for_session(&agent.session));
+        }
         Self {
-            runtime: SessionRuntimeConfig::from_profile(&agent.profile),
+            runtime,
             definitions,
             parallel_notice: build_parallel_notice(&agent.profile, capacity),
         }
@@ -233,6 +259,7 @@ struct RoundPlan {
     guidance: Option<Message>,
     continuation: Option<Message>,
     todo_packet: Option<Message>,
+    stagnation_notice: Option<Message>,
 }
 
 impl<P: Provider> Agent<P> {
@@ -451,6 +478,8 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                         guidance,
                         continuation: round_plan.continuation.take(),
                         todo_packet: round_plan.todo_packet.take(),
+                        stagnation_notice: round_plan.stagnation_notice.take(),
+                        completion_gate_notice: self.state.completion_gate_notice.take(),
                         effective_context_tokens,
                         plan_mode: self.config.mode.plan,
                         reported_warnings: &mut self.reported_warnings,
@@ -476,6 +505,11 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                             attempt,
                             message,
                             definitions: &self.setup.definitions,
+                            history: &history,
+                            outcomes: &outcomes,
+                            todos: facts.todos.as_ref(),
+                            plan_mode: self.config.mode.plan,
+                            remaining,
                         },
                         &mut self.state,
                         self.emit,
@@ -651,6 +685,9 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         history: &'m [Message],
         outcomes: &'m HashMap<String, ToolOutcome>,
     ) -> Result<(RoundFacts<'m>, RoundPlan)> {
+        self.state
+            .agent_guard
+            .sync_from_history(history, outcomes, &self.access.agent().workspace);
         let mut facts = RoundFacts::new(
             self.access.agent(),
             history,
@@ -673,6 +710,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         let analysis = analyze_round(
             self.access.agent(),
             &facts,
+            &self.state.agent_guard,
             round_start,
             self.state.markup_rejections > 0,
         );
@@ -716,6 +754,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
             let reanalysis = analyze_round(
                 self.access.agent(),
                 &facts,
+                &self.state.agent_guard,
                 counters,
                 self.state.markup_rejections > 0,
             );
@@ -962,6 +1001,7 @@ struct Analysis {
 fn analyze_round<P>(
     agent: &Agent<P>,
     facts: &RoundFacts,
+    agent_guard: &AgentGuard,
     mut counters: Counters,
     markup_rejected: bool,
 ) -> Analysis {
@@ -970,11 +1010,21 @@ fn analyze_round<P>(
         history, outcomes, ..
     } = *facts;
     let pipeline = &agent.profile.pipeline;
-    if no_progress_streak(history, outcomes, facts.stall_handoff) >= pipeline.progress_check_calls {
+    let streak = no_progress_streak(history, outcomes, facts.stall_handoff);
+    let mut stagnation_parts = Vec::new();
+    if streak >= pipeline.progress_check_calls {
         counters.stall_recoveries += 1;
+        stagnation_parts.push(format!(
+            "[Stagnation diagnostic] {streak} consecutive tool calls produced no new file edits or novel inspection results. Reassess your hypothesis, inspect a different path or run a diagnostic command, or state the concrete blocker."
+        ));
     } else {
         counters.stall_recoveries = 0;
     }
+    if let Some(thrash) = agent_guard.active_thrash() {
+        stagnation_parts.push(thrash.diagnostic_message());
+    }
+    let stagnation_notice = (!stagnation_parts.is_empty())
+        .then(|| Message::text(Role::System, stagnation_parts.join("\n\n")));
     let identical_shell_calls = pipeline.identical_shell_calls;
     let tool_guards = tool_guard_state(history, outcomes);
     let repeated = tool_guards
@@ -1034,6 +1084,7 @@ fn analyze_round<P>(
             guidance,
             continuation,
             todo_packet: todos.map(todo_packet),
+            stagnation_notice,
         },
         counters,
         events,
@@ -1060,18 +1111,61 @@ enum ResponseOutcome {
 }
 
 /// A model's finished response and what it is judged against: the attempt it
-/// belongs to and the tools offered.
+/// belongs to, the tools offered, and the round facts needed by completion
+/// gates.
 struct Response<'a> {
     attempt: i64,
     message: Message,
     definitions: &'a [Value],
+    history: &'a [Message],
+    outcomes: &'a HashMap<String, ToolOutcome>,
+    todos: Option<&'a TodoList>,
+    plan_mode: bool,
+    remaining: Option<usize>,
+}
+
+/// Deterministically namespace any incoming provider tool-call ID that
+/// collides with an ID already recorded in this session (e.g. local providers
+/// that reset call IDs like `call_1` across rounds). Returns the number of
+/// rewritten IDs.
+pub(super) fn namespace_colliding_call_ids(
+    tool_calls: &mut [ToolCall],
+    used: &HashSet<String>,
+) -> usize {
+    if tool_calls.is_empty() || used.is_empty() {
+        return 0;
+    }
+    let mut reserved = used.clone();
+    for call in tool_calls.iter() {
+        if !used.contains(&call.id) {
+            reserved.insert(call.id.clone());
+        }
+    }
+    let mut remapped = 0usize;
+    for call in tool_calls.iter_mut() {
+        if !used.contains(&call.id) {
+            continue;
+        }
+        let mut suffix = 2usize;
+        let fresh = loop {
+            let candidate = format!("{}__r{suffix}", call.id);
+            if !reserved.contains(&candidate) {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        reserved.insert(fresh.clone());
+        call.id = fresh;
+        remapped += 1;
+    }
+    remapped
 }
 
 fn validate_response_tool_calls<P: Provider>(
     agent: &Agent<P>,
     store: &mut impl ExecutionRepository,
     attempt: i64,
-    tool_calls: &[ToolCall],
+    tool_calls: &mut [ToolCall],
 ) -> Result<()> {
     if tool_calls.len() > agent.profile.pipeline.tool_calls_per_response {
         store.finish_attempt(
@@ -1108,12 +1202,12 @@ fn validate_response_tool_calls<P: Provider>(
             "Model used an empty or duplicate tool call ID {id:?} within one response. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
         );
     }
-    // Never accept reuse of a call ID from an earlier generation.
+    // Providers (especially local OpenAI-compatible servers) occasionally reset
+    // sequential IDs like `call_1` across rounds or after rewinds. Namespace
+    // collisions deterministically on ingress so execution stays unambiguous
+    // without aborting the turn.
     let old_ids = store.used_call_ids(&agent.session)?;
-    if tool_calls.iter().any(|c| old_ids.contains(&c.id)) {
-        store.finish_attempt(attempt, AttemptOutcome::Failed, "Reused tool call ID")?;
-        bail!("Model reused a previous tool call ID; refusing ambiguous execution");
-    }
+    let _ = namespace_colliding_call_ids(tool_calls, &old_ids);
     Ok(())
 }
 
@@ -1160,10 +1254,15 @@ fn handle_model_response<P: Provider>(
 ) -> Result<ResponseOutcome> {
     let Response {
         attempt,
-        message,
+        mut message,
         definitions,
+        history,
+        outcomes,
+        todos,
+        plan_mode,
+        remaining,
     } = response;
-    validate_response_tool_calls(agent, store, attempt, &message.tool_calls)?;
+    validate_response_tool_calls(agent, store, attempt, &mut message.tool_calls)?;
     // A call to a tool not offered in this phase is answered with a crisp
     // redirection once the response is saved; it does not end the run and
     // keeps tool schemas 100% static for KV prefix caching.
@@ -1253,6 +1352,29 @@ fn handle_model_response<P: Provider>(
                 },
                 emit,
             );
+        }
+        if agent.profile.pipeline.enabled
+            && agent.profile.pipeline.completion_gate
+            && !plan_mode
+            && agent.approval != ApprovalMode::ReadOnly
+            && agent.review.is_none()
+            && remaining != Some(1)
+            && let GateDecision::Block(receipt) = CompletionGatePolicy::evaluate(
+                history,
+                outcomes,
+                todos,
+                state.completion_gate_passes,
+            )
+        {
+            store.finish_attempt(
+                attempt,
+                AttemptOutcome::Failed,
+                &format!("Completion gate blocked premature completion: {receipt}"),
+            )?;
+            state.completion_gate_passes += 1;
+            state.completion_gate_notice = Some(Message::text(Role::System, receipt.clone()));
+            emit(AgentEvent::MemoryNotice(receipt));
+            return Ok(ResponseOutcome::Continue);
         }
     }
     store.append(&agent.session, &message)?;
@@ -1411,5 +1533,45 @@ mod markup_tests {
         assert!(contains_tool_call_markup(
             "```\nexample\n```\n<function=shell>\n<parameter=command>ls</parameter>\n</function>"
         ));
+    }
+
+    #[test]
+    fn namespace_colliding_call_ids_rewrites_collisions_deterministically() {
+        use super::namespace_colliding_call_ids;
+        use builder_core::domain::protocol::{Function, ToolCall};
+        use std::collections::HashSet;
+
+        let used: HashSet<String> = ["call_1", "call_1__r2", "call_2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let make = |id: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let mut calls = vec![make("call_1"), make("call_fresh"), make("call_2")];
+        let remapped = namespace_colliding_call_ids(&mut calls, &used);
+        assert_eq!(remapped, 2);
+        assert_eq!(calls[0].id, "call_1__r3");
+        assert_eq!(calls[1].id, "call_fresh");
+        assert_eq!(calls[2].id, "call_2__r2");
+    }
+
+    #[test]
+    fn prompt_cache_key_for_session_is_stable_and_bounded() {
+        use super::prompt_cache_key_for_session;
+
+        let short = prompt_cache_key_for_session("2bc461f7-0000-4000-8000-000000000000");
+        assert_eq!(short, "builder-2bc461f7-0000-4000-8000-000000000000");
+        assert!(short.len() <= 64);
+
+        let long_id = "a".repeat(120);
+        let bounded = prompt_cache_key_for_session(&long_id);
+        assert_eq!(bounded.len(), 64);
+        assert!(bounded.starts_with("builder-"));
     }
 }

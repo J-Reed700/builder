@@ -16,18 +16,20 @@ pub const ATTACHMENT_HEADER: &str = "Attached file: ";
 /// instruction, run unattended rather than typed by a person.
 pub const SCHEDULED_PROMPT_HEADER: &str = "Scheduled task instruction:\n";
 
+/// Whether a user-role message is a runtime-injected marker that does NOT
+/// begin a new user task turn (unlike `SCHEDULED_PROMPT_HEADER`, which starts
+/// a real scheduled task turn).
+pub fn is_non_turn_user_marker(content: &str) -> bool {
+    [RUNTIME_PREFIX, MEMORY_SNAPSHOT_HEADER, ATTACHMENT_HEADER]
+        .iter()
+        .any(|marker| content.starts_with(marker))
+}
+
 /// Whether a user-role message is one the runtime stored on the user's behalf.
 /// Its text is not something the user typed, so it never counts as the user
 /// stating a preference or correcting the agent.
 pub fn is_runtime_synthesized(content: &str) -> bool {
-    [
-        RUNTIME_PREFIX,
-        MEMORY_SNAPSHOT_HEADER,
-        ATTACHMENT_HEADER,
-        SCHEDULED_PROMPT_HEADER,
-    ]
-    .iter()
-    .any(|marker| content.starts_with(marker))
+    is_non_turn_user_marker(content) || content.starts_with(SCHEDULED_PROMPT_HEADER)
 }
 
 #[cfg(test)]

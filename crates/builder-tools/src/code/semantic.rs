@@ -47,6 +47,14 @@ pub struct DetectedServer {
     pub language: &'static str,
 }
 
+/// One error-severity diagnostic returned by an already-warm LSP session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmDiagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LspKey {
     workspace_root: PathBuf,
@@ -68,6 +76,7 @@ struct LspSession {
     stdout: ChildStdout,
     next_id: u64,
     documents: HashMap<String, DocumentState>,
+    languages: std::collections::HashSet<String>,
     last_used: Instant,
 }
 
@@ -166,6 +175,7 @@ impl LspSession {
             stdout,
             next_id: 2,
             documents: HashMap::new(),
+            languages: std::collections::HashSet::new(),
             last_used: Instant::now(),
         })
     }
@@ -175,6 +185,7 @@ impl LspSession {
     }
 
     async fn sync_document(&mut self, uri: &str, language: &str, source: &str) -> Result<()> {
+        self.languages.insert(language.to_owned());
         let hash = builder_core::domain::memory::digest(source.as_bytes());
         match self.documents.get_mut(uri) {
             None => {
@@ -449,6 +460,86 @@ impl LspPool {
         let mut outstanding =
             std::mem::take(&mut *self.shutdowns.lock().unwrap_or_else(|e| e.into_inner()));
         while outstanding.join_next().await.is_some() {}
+    }
+
+    /// Query fresh Error-severity diagnostics from an ALREADY-WARM running LSP
+    /// session for `(workspace_root, resolved_path)` without EVER spawning a
+    /// new language server. Returns `None` immediately if no warm session is
+    /// running for that workspace/language, if its slot is currently busy, or
+    /// if no diagnostics arrive within `timeout`.
+    pub async fn warm_error_diagnostics(
+        &self,
+        workspace_root: &Path,
+        resolved_path: &Path,
+        source: &str,
+        timeout: Duration,
+    ) -> Option<Vec<WarmDiagnostic>> {
+        let language = language_id_for_path(resolved_path);
+        if language == "plaintext" {
+            return None;
+        }
+        let candidates: Vec<(String, SessionSlot)> = {
+            let map = self.slots.lock().await;
+            map.iter()
+                .filter(|(key, _)| key.workspace_root == workspace_root)
+                .map(|(key, slot)| (key.server.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        let mut chosen = None;
+        for (server, slot) in candidates {
+            let Ok(mut guard) = slot.try_lock_owned() else {
+                continue;
+            };
+            let matches = guard.as_mut().is_some_and(|session| {
+                session.is_alive()
+                    && (server_matches_language(&server, language)
+                        || session.languages.contains(language))
+            });
+            if matches {
+                chosen = Some(guard);
+                break;
+            }
+        }
+        let uri = url::Url::from_file_path(resolved_path).ok()?.to_string();
+        let mut guard = chosen?;
+        let mut session = guard.take()?;
+        let id = session.next_id;
+        session.next_id += 1;
+        let query = async {
+            session.sync_document(&uri, language, source).await?;
+            response(&mut session.stdin, &mut session.stdout, id, Some(&uri)).await
+        };
+        let payload = match tokio::time::timeout(timeout, query).await {
+            Ok(Ok(val)) => {
+                session.last_used = Instant::now();
+                *guard = Some(session);
+                val
+            }
+            // Drop the session on protocol error or timeout cancellation: a
+            // cancelled read may have stopped mid-frame on stdout, so never
+            // return a potentially desynchronized stream to the pool.
+            Ok(Err(_)) | Err(_) => return None,
+        };
+        let diags: Vec<WarmDiagnostic> = payload["diagnostics"]
+            .as_array()?
+            .iter()
+            .filter(|d| d["severity"].as_u64() == Some(1))
+            .take(10)
+            .filter_map(|d| {
+                let start = &d["range"]["start"];
+                let line = usize::try_from(start["line"].as_u64()?).ok()? + 1;
+                let col = usize::try_from(start["character"].as_u64()?).ok()? + 1;
+                let raw = d["message"].as_str()?;
+                let message = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (!message.is_empty()).then_some(WarmDiagnostic { line, col, message })
+            })
+            .collect();
+        Some(diags)
     }
 
     /// Execute a semantic query using a warm pooled server (spawning or
@@ -774,6 +865,22 @@ fn command_on_path(name: &str) -> bool {
         }
     }
     false
+}
+
+fn server_matches_language(server: &str, language: &str) -> bool {
+    let lower = Path::new(server)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(server)
+        .to_ascii_lowercase();
+    match language {
+        "rust" => lower.contains("rust-analyzer"),
+        "python" => lower.contains("pyright") || lower.contains("pylsp") || lower.contains("ruff"),
+        "typescript" | "javascript" => lower.contains("typescript") || lower.contains("vtsls"),
+        "go" => lower.contains("gopls"),
+        "c" | "cpp" => lower.contains("clangd"),
+        _ => false,
+    }
 }
 
 fn language_id_for_path(path: &Path) -> &'static str {
@@ -1366,5 +1473,56 @@ while True:
         let events = std::fs::read_to_string(&mock.events_log).unwrap();
         assert!(events.contains("shutdown"), "{events}");
         assert!(pool.shutdowns.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_error_diagnostics_preserves_session_on_bad_uri_and_drops_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_secs(60), 4);
+        let settings = builder_config::PipelineSettings::default();
+
+        // Warm the pool with a normal query.
+        pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
+            .await
+            .unwrap();
+        assert_eq!(pool.slots.lock().await.len(), 1);
+
+        // A relative path fails Url::from_file_path, and MUST NOT take or drop the live warm session.
+        let bad = pool
+            .warm_error_diagnostics(
+                workspace.root(),
+                Path::new("relative/lib.rs"),
+                "fn alpha() {}\n",
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(bad.is_none());
+        let slot = Arc::clone(pool.slots.lock().await.values().next().unwrap());
+        assert!(
+            slot.lock().await.is_some(),
+            "bad URI must not drop the live warm LSP session"
+        );
+
+        // On timeout cancellation (stalled server), the potentially mid-frame
+        // desynchronized session MUST be dropped rather than returned to the pool.
+        let timed_out = pool
+            .warm_error_diagnostics(
+                workspace.root(),
+                &file,
+                "fn alpha() {}\n",
+                Duration::from_millis(1),
+            )
+            .await;
+        assert!(timed_out.is_none());
+        assert!(
+            slot.lock().await.is_none(),
+            "timed-out LSP session must be dropped instead of restored mid-frame"
+        );
+        pool.shutdown_all().await;
     }
 }

@@ -280,6 +280,7 @@ impl Workspace {
         path: &str,
         start_line: Option<usize>,
         end_line: Option<usize>,
+        hashline: bool,
     ) -> Result<String> {
         let resolved = self.resolve_for_read(path)?;
         let start = match (start_line, end_line) {
@@ -338,8 +339,13 @@ impl Workspace {
         let sha256 = hasher.finish();
         self.remember(&resolved, sha256.clone());
 
+        let line_format_note = if hashline {
+            "Line format: number:hash|source. Everything after the first | is exact source indentation; pass start_anchor/end_anchor as \"number:hash\" (e.g. \"42:a3\") or omit the prefix when editing."
+        } else {
+            "Line format: number|source. Everything after the first | is exact source indentation; omit the number and | when editing."
+        };
         let mut header = format!(
-            "File: {} · {total_lines} total lines · {total_bytes} bytes\nSource-SHA256: {sha256}\nLine format: number|source. Everything after the first | is exact source indentation; omit the number and | when editing.",
+            "File: {} · {total_lines} total lines · {total_bytes} bytes\nSource-SHA256: {sha256}\n{line_format_note}",
             serde_json::to_string(path)?,
         );
         if total_lines == 0 {
@@ -381,7 +387,11 @@ impl Workspace {
         let mut body = String::new();
         let mut shown = start - 1;
         for (line_number, line) in window.into_iter().take_while(|(n, _)| *n <= end) {
-            let numbered = format!("{line_number:>5}|{line}");
+            let numbered = if hashline {
+                super::hashline::format_hashline(line_number, &line)
+            } else {
+                format!("{line_number:>5}|{line}")
+            };
             let cost = numbered.len() + usize::from(!body.is_empty());
             if body.len() + cost > budget {
                 if shown < start {
@@ -603,7 +613,8 @@ impl Workspace {
                 path,
                 start_line,
                 end_line,
-            } => self.read_range(path, *start_line, *end_line)?,
+                hashline,
+            } => self.read_range(path, *start_line, *end_line, *hashline)?,
             Action::Search {
                 query,
                 glob,
@@ -732,7 +743,7 @@ mod tests {
             .unwrap();
         assert!(made.success());
         let workspace = Workspace::unenforced(temp.path()).unwrap();
-        let error = workspace.read_range("pipe", None, None).unwrap_err();
+        let error = workspace.read_range("pipe", None, None, false).unwrap_err();
         assert!(error.to_string().contains("Not a regular file"), "{error}");
         let error = workspace
             .read_bounded(&pipe, Some(super::super::MAX_FILE))
@@ -755,7 +766,7 @@ mod tests {
         big.push_str("needle at the end\n");
         std::fs::write(temp.path().join("big.txt"), &big).unwrap();
         let shown = workspace
-            .read_range("big.txt", Some(line + 1), None)
+            .read_range("big.txt", Some(line + 1), None, false)
             .unwrap();
         assert!(shown.contains("needle at the end"), "{shown}");
         let found = workspace
@@ -783,7 +794,7 @@ mod tests {
             .to_string();
         assert!(error.contains("not text"), "{error}");
         let error = workspace
-            .read_range("zeros.bin", None, None)
+            .read_range("zeros.bin", None, None, false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("not text"), "{error}");

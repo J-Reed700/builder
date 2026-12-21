@@ -10,7 +10,9 @@ use crate::{
     protocol::reply::{Reply, validate},
 };
 use anyhow::{Result, ensure};
-use builder_config::{Api, Profile, ReasoningEffort, SessionRuntimeConfig, ToolChoice};
+use builder_config::{
+    Api, Profile, ReasoningEffort, ReasoningHistory, SessionRuntimeConfig, ToolChoice,
+};
 use builder_core::domain::protocol::{Function, Message, Role, Timings, ToolCall, Usage};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -66,11 +68,18 @@ pub(super) fn encode(
         );
         outbound.splice(..leading, [system]);
     }
-    // Earlier-turn reasoning stays transcript-only unless the profile asks
-    // for it; see `builder_config::ReasoningHistory`.
-    let send_reasoning = runtime.sends_reasoning();
+    // Replay reasoning according to `builder_config::ReasoningHistory`:
+    // - `Send`: every assistant message
+    // - `CurrentTurn`: assistant messages after the latest real user turn
+    //   (ignoring trailing ephemeral runtime packets) so interleaved thinking
+    //   survives mid-tool-loop without bloating completed prior turns
+    // - `Strip`: never replay reasoning_content
+    let current_turn_start = outbound
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_ephemeral_runtime_user_message(m))
+        .map_or(0, |idx| idx + 1);
     let mut wire = Vec::with_capacity(outbound.len());
-    for message in &outbound {
+    for (idx, message) in outbound.iter().enumerate() {
         let mut value = serde_json::to_value(message)?;
         let object = value
             .as_object_mut()
@@ -91,7 +100,12 @@ pub(super) fn encode(
             }
             object.insert("content".into(), Value::Array(parts));
         }
-        if send_reasoning
+        let replay_reasoning = match runtime.reasoning_history {
+            ReasoningHistory::Send => true,
+            ReasoningHistory::CurrentTurn => idx >= current_turn_start,
+            ReasoningHistory::Strip => false,
+        };
+        if replay_reasoning
             && message.role == Role::Assistant
             && let Some(text) = message
                 .reasoning
@@ -169,6 +183,17 @@ pub(super) fn encode(
     Ok(Request { body, prompt_bytes })
 }
 
+/// Runtime-injected user-role messages (ephemeral runtime packets, memory
+/// snapshots, and attachment headers) do not begin a new user turn; scheduled
+/// task prompts do.
+fn is_ephemeral_runtime_user_message(message: &Message) -> bool {
+    message.role == Role::User
+        && message
+            .content
+            .as_deref()
+            .is_some_and(builder_core::domain::markers::is_non_turn_user_marker)
+}
+
 /// The llama.cpp chat-template switch for thinking.
 fn switch_thinking_off(body: &mut Value) {
     if !body["chat_template_kwargs"].is_object() {
@@ -221,6 +246,11 @@ enum Mode {
     /// Content began without `<think>` and no visible text has gone out yet,
     /// so a `</think>` still means the chat template opened the thinking.
     Answer,
+    /// After closing at least one real `<think>...</think>` block: another
+    /// `<think>` immediately after `</think>` or at the start of a new line
+    /// opens a subsequent thinking block, while literal inline `<think>`
+    /// mid-line stays visible.
+    BetweenBlocks,
     /// Everything from here on is answer text, `<think>` and `</think>` included.
     Passthrough,
 }
@@ -236,23 +266,24 @@ enum Mode {
 ///   already shown cannot be retracted, so this *display* can differ from the
 ///   persisted result. See the template-opened case below.
 ///
-/// - `<think>` opens reasoning only at the very start of the content (after
-///   optional whitespace), and only when the response carries no structured
-///   reasoning field. A literal `<think>` later in an answer stays visible.
+/// - `<think>` opens reasoning at the start of the content (after optional
+///   whitespace), and for subsequent blocks immediately after `</think>` or at
+///   the start of a new line when the response carries no structured reasoning
+///   field. A literal `<think>` in prose that never opened reasoning, or mid-
+///   line after prose, stays visible.
 /// - A `</think>` with no opening tag means the template opened the thinking:
 ///   the text before it is reasoning, provided no visible text has been
-///   emitted yet. Chunk by chunk, "plan" has already been emitted as visible
-///   text when `</think>` arrives, so a stream's display shows that reasoning
-///   as answer text (and the later `</think>` with it); only the persisted
-///   message is split correctly. Text that itself contains a `<think>` before
-///   the `</think>` is discussing the tags, not reasoning, and stays visible.
-/// - Newlines directly after the closing tag are dropped; other leading
+///   emitted yet.
+/// - Newlines directly after a closing tag are dropped; other leading
 ///   whitespace of real content is kept.
 #[derive(Default)]
 struct ThinkSplitter {
     mode: Mode,
     pending: String,
     trim_newlines: bool,
+    at_line_start: bool,
+    emitted_think: bool,
+    last_think_ended_newline: bool,
 }
 
 impl ThinkSplitter {
@@ -262,7 +293,8 @@ impl ThinkSplitter {
     fn push(&mut self, chunk: &str, reasoning_field: bool) -> Vec<Piece> {
         let mut out = vec![];
         self.pending.push_str(chunk);
-        if reasoning_field && matches!(self.mode, Mode::Start | Mode::Answer) {
+        if reasoning_field && matches!(self.mode, Mode::Start | Mode::Answer | Mode::BetweenBlocks)
+        {
             self.mode = Mode::Passthrough;
         }
         loop {
@@ -292,8 +324,9 @@ impl ThinkSplitter {
                         }
                         let before: String = self.pending.drain(..pos).collect();
                         self.pending.drain(..CLOSE_THINK.len());
-                        push_think(before, &mut out);
-                        self.mode = Mode::Passthrough;
+                        self.push_think_chunk(before, &mut out);
+                        self.mode = Mode::BetweenBlocks;
+                        self.at_line_start = true;
                         self.trim_newlines = true;
                         continue;
                     }
@@ -301,13 +334,57 @@ impl ThinkSplitter {
                     let keep = partial_tag_suffix_len(&self.pending, CLOSE_THINK);
                     let flush: String = self.pending.drain(..self.pending.len() - keep).collect();
                     if self.mode == Mode::Thinking {
-                        push_think(flush, &mut out);
+                        self.push_think_chunk(flush, &mut out);
                         return out;
                     }
                     self.visible(&flush, &mut out);
                     if self.mode == Mode::Answer {
                         return out;
                     }
+                }
+                Mode::BetweenBlocks => {
+                    if self.pending.is_empty() {
+                        return out;
+                    }
+                    if !self.at_line_start {
+                        if let Some(nl) = self.pending.find('\n') {
+                            let line: String = self.pending.drain(..=nl).collect();
+                            self.visible(&line, &mut out);
+                            self.at_line_start = true;
+                            continue;
+                        }
+                        let text = std::mem::take(&mut self.pending);
+                        self.visible(&text, &mut out);
+                        return out;
+                    }
+                    let ws_len = self.pending.len() - self.pending.trim_start().len();
+                    let rest = &self.pending[ws_len..];
+                    if rest.is_empty() || OPEN_THINK.starts_with(rest) {
+                        // Hold whitespace or a partial `<think` until the next chunk clarifies.
+                        return out;
+                    }
+                    if let Some(after_open) = rest.strip_prefix(OPEN_THINK) {
+                        let tail = after_open.to_owned();
+                        self.pending = tail;
+                        self.trim_newlines = false;
+                        if self.emitted_think && !self.last_think_ended_newline {
+                            self.push_think_chunk("\n".to_owned(), &mut out);
+                        }
+                        self.mode = Mode::Thinking;
+                        continue;
+                    }
+                    // Real visible content begins on this line.
+                    if let Some(nl) = rest.find('\n') {
+                        let end = ws_len + nl + 1;
+                        let line: String = self.pending.drain(..end).collect();
+                        self.visible(&line, &mut out);
+                        self.at_line_start = true;
+                        continue;
+                    }
+                    let text = std::mem::take(&mut self.pending);
+                    self.visible(&text, &mut out);
+                    self.at_line_start = false;
+                    return out;
                 }
             }
         }
@@ -318,11 +395,19 @@ impl ThinkSplitter {
         let mut out = vec![];
         let rest = std::mem::take(&mut self.pending);
         if self.mode == Mode::Thinking {
-            push_think(rest, &mut out);
+            self.push_think_chunk(rest, &mut out);
         } else {
             self.visible(&rest, &mut out);
         }
         out
+    }
+
+    fn push_think_chunk(&mut self, text: String, out: &mut Vec<Piece>) {
+        if !text.is_empty() {
+            self.emitted_think = true;
+            self.last_think_ended_newline = text.ends_with('\n');
+            out.push(Piece::Think(text));
+        }
     }
 
     fn visible(&mut self, text: &str, out: &mut Vec<Piece>) {
@@ -360,12 +445,6 @@ fn split_content(content: &str, structured: Option<String>) -> (String, Option<S
         }
     }
     (visible, reasoning)
-}
-
-fn push_think(text: String, out: &mut Vec<Piece>) {
-    if !text.is_empty() {
-        out.push(Piece::Think(text));
-    }
 }
 
 fn partial_tag_suffix_len(haystack: &str, needle: &str) -> usize {
@@ -1328,5 +1407,147 @@ mod tests {
             .body;
         assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn current_turn_replays_active_turn_reasoning_and_strips_prior_turns() {
+        let mut prior_assistant = Message::text(Role::Assistant, "Prior done.");
+        prior_assistant.reasoning = Some("prior turn reasoning".into());
+        let mut active_step = Message::text(Role::Assistant, "");
+        active_step.reasoning = Some("active tool reasoning".into());
+        active_step.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
+            },
+        });
+        let runtime_packet = Message::text(
+            Role::User,
+            format!(
+                "{} context, not a user request] todo packet",
+                builder_core::domain::markers::RUNTIME_PREFIX
+            ),
+        );
+        let messages = [
+            Message::text(Role::System, "You are Builder."),
+            Message::text(Role::User, "Turn 1"),
+            prior_assistant,
+            Message::text(Role::User, "Turn 2"),
+            active_step,
+            Message::tool("c1", "file body".into()),
+            runtime_packet,
+        ];
+        let mut runtime = SessionRuntimeConfig::from(&Profile::default());
+        assert_eq!(runtime.reasoning_history, ReasoningHistory::CurrentTurn);
+
+        let body = encode(&runtime, &messages, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        let wire = body["messages"].as_array().unwrap();
+        assert!(
+            wire[2].get("reasoning_content").is_none(),
+            "prior completed turn reasoning must be stripped"
+        );
+        assert_eq!(
+            wire[4]["reasoning_content"], "active tool reasoning",
+            "active turn reasoning must be replayed even with trailing runtime packet"
+        );
+
+        runtime.reasoning_history = ReasoningHistory::Strip;
+        let stripped = encode(&runtime, &messages, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        assert!(stripped["messages"][4].get("reasoning_content").is_none());
+
+        runtime.reasoning_history = ReasoningHistory::Send;
+        let sent_all = encode(&runtime, &messages, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        assert_eq!(
+            sent_all["messages"][2]["reasoning_content"],
+            "prior turn reasoning"
+        );
+        assert_eq!(
+            sent_all["messages"][4]["reasoning_content"],
+            "active tool reasoning"
+        );
+    }
+
+    #[test]
+    fn think_splitter_handles_multiple_consecutive_and_interleaved_blocks() {
+        let cases: [(&[&str], &str, &str); 3] = [
+            (
+                &["<think>part 1</think>\n", "<think>part 2</think>\nFinal."],
+                "Final.",
+                "part 1\npart 2",
+            ),
+            (
+                &[
+                    "<think>step 1</think>\nFirst.\n",
+                    "<thi",
+                    "nk>step 2</th",
+                    "ink>\nSecond.",
+                ],
+                "First.\nSecond.",
+                "step 1\nstep 2",
+            ),
+            (&["<think>a</think><think>b</think>done"], "done", "a\nb"),
+        ];
+        for (chunks, expected_visible, expected_reasoning) in cases {
+            let expected = (expected_visible.to_owned(), expected_reasoning.to_owned());
+            assert_eq!(streamed(chunks, None), expected, "stream {chunks:?}");
+            assert_eq!(
+                buffered(&chunks.concat(), None),
+                expected,
+                "buffered {chunks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_turn_skips_non_turn_markers_and_keeps_scheduled_prompts_as_turns() {
+        use builder_core::domain::markers::{
+            ATTACHMENT_HEADER, MEMORY_SNAPSHOT_HEADER, RUNTIME_PREFIX, SCHEDULED_PROMPT_HEADER,
+        };
+
+        let mut runtime = SessionRuntimeConfig::from(&Profile::default());
+        runtime.reasoning_history = ReasoningHistory::CurrentTurn;
+
+        // Non-turn user markers (runtime, memory snapshot, attachment) after an
+        // active assistant message do NOT start a new turn, so reasoning replays.
+        for marker in [RUNTIME_PREFIX, MEMORY_SNAPSHOT_HEADER, ATTACHMENT_HEADER] {
+            let mut active = Message::text(Role::Assistant, "working");
+            active.reasoning = Some("active thought".into());
+            let messages = vec![
+                Message::text(Role::User, "real task"),
+                active,
+                Message::text(Role::User, format!("{marker}payload")),
+            ];
+            let body = encode(&runtime, &messages, &[], &effort_options(false))
+                .unwrap()
+                .body;
+            assert_eq!(
+                body["messages"][1]["reasoning_content"], "active thought",
+                "marker {marker:?} should not terminate active turn"
+            );
+        }
+
+        // Scheduled task prompts DO start a new real turn, so prior reasoning strips.
+        let mut prior = Message::text(Role::Assistant, "prior");
+        prior.reasoning = Some("old thought".into());
+        let scheduled = vec![
+            Message::text(Role::User, "turn 1"),
+            prior,
+            Message::text(Role::User, format!("{SCHEDULED_PROMPT_HEADER}run nightly")),
+        ];
+        let body = encode(&runtime, &scheduled, &[], &effort_options(false))
+            .unwrap()
+            .body;
+        assert!(
+            body["messages"][1].get("reasoning_content").is_none(),
+            "scheduled prompt starts a new turn and must strip prior reasoning"
+        );
     }
 }

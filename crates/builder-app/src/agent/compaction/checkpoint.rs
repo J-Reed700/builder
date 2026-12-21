@@ -165,6 +165,16 @@ pub(super) fn build_fragment_request(
     let mut end = remaining.len().min(available.saturating_mul(2));
     loop {
         end = remaining.floor_char_boundary(end);
+        // Prefer splitting on a newline boundary between serialized messages so
+        // multi-chunk compaction keeps individual JSON messages intact whenever
+        // possible, falling back to char boundaries only for single oversized
+        // messages.
+        if end < remaining.len()
+            && let Some(newline) = remaining[..end].rfind('\n')
+            && newline >= end / 4
+        {
+            end = newline + 1;
+        }
         ensure!(end > 0, "Compaction cannot fit a transcript fragment");
         let request = vec![
             base[0].clone(),
@@ -248,6 +258,58 @@ impl CheckpointParts<'_> {
                 "[The completed response is included in the handoff above.]",
             ));
         }
-        context
+        ensure_no_consecutive_assistants(context)
     }
+}
+
+/// Normalize a checkpoint transcript so two `Role::Assistant` messages never
+/// appear consecutively (which strict-alternation Jinja templates reject).
+///
+/// - Adjacent synthetic checkpoint assistant messages (such as active user
+///   instructions followed by the compacted handoff, or the handoff followed
+///   by the synthetic completed-response marker) are merged cleanly without
+///   touching structured `[Source-backed user memory` JSON payloads or any
+///   verbatim tail assistant message (which may carry `reasoning` or
+///   `provider_state`).
+/// - All other consecutive `Role::Assistant` boundaries (such as structured
+///   user memory followed by the handoff, the handoff followed by restored
+///   working-set tool calls, or verbatim tail messages) are separated by a
+///   minimal `RUNTIME_PREFIX` `Role::User` boundary so structured payloads,
+///   turn boundaries, and verbatim tail entries stay intact.
+pub(super) fn ensure_no_consecutive_assistants(messages: Vec<Message>) -> Vec<Message> {
+    let is_synthetic_checkpoint_block = |content: Option<&str>| {
+        content.is_some_and(|c| {
+            c.starts_with("[Compacted handoff")
+                || c.starts_with("[Active user instructions")
+                || c == "[The completed response is included in the handoff above.]"
+        })
+    };
+    let mut normalized: Vec<Message> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if let Some(prev) = normalized.last_mut()
+            && prev.role == Role::Assistant
+            && msg.role == Role::Assistant
+        {
+            if is_synthetic_checkpoint_block(prev.content.as_deref())
+                && is_synthetic_checkpoint_block(msg.content.as_deref())
+                && prev.tool_calls.is_empty()
+                && msg.tool_calls.is_empty()
+                && msg.reasoning.is_none()
+                && msg.provider_state.is_none()
+            {
+                let next_text = msg.content.unwrap_or_default();
+                if !next_text.trim().is_empty() {
+                    let existing = prev.content.get_or_insert_with(String::new);
+                    if !existing.is_empty() {
+                        existing.push_str("\n\n");
+                    }
+                    existing.push_str(&next_text);
+                }
+                continue;
+            }
+            normalized.push(Message::text(Role::User, "[Builder runtime: continue]"));
+        }
+        normalized.push(msg);
+    }
+    normalized
 }

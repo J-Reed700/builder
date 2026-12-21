@@ -6,6 +6,208 @@ use builder_core::{
 };
 use builder_tools::{Action, Risk};
 
+/// Minimum edits to the same file since the last passing verification before
+/// flagging single-file high-churn thrashing.
+pub(super) const HIGH_CHURN_EDIT_THRESHOLD: usize = 4;
+
+/// Structured edit-thrashing signal detected by [`AgentGuard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EditThrashSignal {
+    /// A file returned to a SHA-256 content hash it previously held in this
+    /// turn without an intervening passing verification (A→B→A oscillation).
+    Oscillation { path: String },
+    /// A single file was edited `>= HIGH_CHURN_EDIT_THRESHOLD` times since the
+    /// last passing verification.
+    HighChurn { path: String, edits: usize },
+}
+
+impl EditThrashSignal {
+    pub(super) fn diagnostic_message(&self) -> String {
+        match self {
+            Self::Oscillation { path } => format!(
+                "[Edit-thrash diagnostic] File `{path}` oscillated back to an earlier content state (A->B->A) without passing verification. Stop toggling edits; inspect the root cause and failing output before modifying `{path}` again."
+            ),
+            Self::HighChurn { path, edits } => format!(
+                "[Edit-thrash diagnostic] File `{path}` has been modified {edits} times since the last passing verification. Run a targeted test or inspect diagnostics before making further edits to `{path}`."
+            ),
+        }
+    }
+}
+
+/// Stateful per-run edit-churn & A→B→A SHA-256 oscillation guard.
+///
+/// Tracks per-file SHA-256 snapshots across rounds of the active user turn and
+/// resets churn counters whenever a verification command passes or a new user
+/// turn starts.
+#[derive(Debug, Default)]
+pub(super) struct AgentGuard {
+    /// Number of journal messages already ingested into this guard.
+    ingested_len: usize,
+    /// Per-file chronological SHA-256 digests since latest user message or
+    /// passing verification.
+    file_hashes: std::collections::HashMap<String, Vec<String>>,
+    /// Per-file `ToolOutcome::Changed` edit count since latest user message or
+    /// passing verification.
+    file_edits: std::collections::HashMap<String, usize>,
+    /// Most recent thrash signal detected (cleared on passing verification or
+    /// new user turn).
+    active_thrash: Option<EditThrashSignal>,
+}
+
+impl AgentGuard {
+    /// Record an observed baseline hash (e.g. from `read_file`) for `path` if
+    /// no hashes are recorded yet or the latest hash differs.
+    pub(super) fn record_baseline(&mut self, path: &str, hash: &str) {
+        let norm = super::micro_compact::normalize_tool_path(path);
+        let entry = self.file_hashes.entry(norm).or_default();
+        if entry.last().map(String::as_str) != Some(hash) {
+            entry.push(hash.to_owned());
+        }
+    }
+
+    /// Record a `ToolOutcome::Changed` mutation to `path` with its resulting
+    /// `after_sha256` (or a deterministic fallback fingerprint when the file is
+    /// unavailable). Returns any edit-thrash signal triggered by this edit.
+    pub(super) fn record_edit(
+        &mut self,
+        path: &str,
+        after_sha256: &str,
+    ) -> Option<EditThrashSignal> {
+        let norm = super::micro_compact::normalize_tool_path(path);
+        let edits = self.file_edits.entry(norm.clone()).or_default();
+        *edits += 1;
+        let edit_count = *edits;
+
+        let hashes = self.file_hashes.entry(norm.clone()).or_default();
+        let oscillated = hashes.len() >= 2
+            && hashes.last().map(String::as_str) != Some(after_sha256)
+            && hashes[..hashes.len() - 1]
+                .iter()
+                .any(|prev| prev == after_sha256);
+        if hashes.last().map(String::as_str) != Some(after_sha256) {
+            hashes.push(after_sha256.to_owned());
+        }
+
+        let signal = if oscillated {
+            Some(EditThrashSignal::Oscillation { path: norm })
+        } else if edit_count >= HIGH_CHURN_EDIT_THRESHOLD {
+            Some(EditThrashSignal::HighChurn {
+                path: norm,
+                edits: edit_count,
+            })
+        } else {
+            None
+        };
+        if signal.is_some() {
+            self.active_thrash = signal.clone();
+        }
+        signal
+    }
+
+    /// Clear edit-thrash counters after a verification command/check passes.
+    pub(super) fn record_verification_passed(&mut self) {
+        self.file_edits.clear();
+        for hashes in self.file_hashes.values_mut() {
+            if let Some(latest) = hashes.pop() {
+                hashes.clear();
+                hashes.push(latest);
+            }
+        }
+        self.active_thrash = None;
+    }
+
+    /// Reset all per-turn state when a new user turn begins.
+    pub(super) fn reset_for_turn(&mut self) {
+        self.file_hashes.clear();
+        self.file_edits.clear();
+        self.active_thrash = None;
+    }
+
+    /// Advance this guard over any newly committed messages in `history`,
+    /// reading live SHA-256 digests from `workspace` when files change.
+    pub(super) fn sync_from_history(
+        &mut self,
+        history: &[Message],
+        outcomes: &std::collections::HashMap<String, ToolOutcome>,
+        workspace: &builder_tools::Workspace,
+    ) {
+        if history.len() < self.ingested_len {
+            self.reset_for_turn();
+            self.ingested_len = 0;
+        }
+        if history.len() == self.ingested_len {
+            return;
+        }
+        let calls: std::collections::HashMap<&str, &ToolCall> = history
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+
+        for message in &history[self.ingested_len..] {
+            if message.role == Role::User
+                && !message
+                    .content
+                    .as_deref()
+                    .is_some_and(builder_core::domain::markers::is_runtime_synthesized)
+            {
+                self.reset_for_turn();
+                continue;
+            }
+            if message.role != Role::Tool {
+                continue;
+            }
+            let Some(id) = message.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some(&call) = calls.get(id) else {
+                continue;
+            };
+            let outcome = outcomes.get(id).copied().unwrap_or(ToolOutcome::Unknown);
+            let Ok(action) = Action::from_call(call) else {
+                continue;
+            };
+            if let Action::ReadFile { path, .. } = &action {
+                if outcome == ToolOutcome::Succeeded
+                    && let Some(hash) = message
+                        .content
+                        .as_deref()
+                        .and_then(super::micro_compact::parse_source_hash)
+                {
+                    self.record_baseline(path, hash);
+                }
+                continue;
+            }
+            if action.is_file_mutation() && outcome == ToolOutcome::Changed {
+                if let Some(path) = action.target_path() {
+                    let hash = workspace.source_hash(path).unwrap_or_else(|_| {
+                        builder_core::domain::memory::digest(call.function.arguments.as_bytes())
+                    });
+                    self.record_edit(path, &hash);
+                }
+                continue;
+            }
+            if super::completion_gate::is_verification_call(call)
+                && outcome == ToolOutcome::Succeeded
+            {
+                let failed_payload = message
+                    .content
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                    .is_some_and(|v| v["passed"] == false || v["verdict"] == "needs_work");
+                if !failed_payload {
+                    self.record_verification_passed();
+                }
+            }
+        }
+        self.ingested_len = history.len();
+    }
+
+    pub(super) fn active_thrash(&self) -> Option<&EditThrashSignal> {
+        self.active_thrash.as_ref()
+    }
+}
+
 pub(super) fn failed_tool_streak(
     history: &[Message],
     outcomes: &std::collections::HashMap<String, ToolOutcome>,
@@ -258,11 +460,18 @@ pub(super) struct ToolGuardState {
     pub(super) blocked: std::collections::HashMap<String, ToolOutcome>,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct GuardedCall {
     pub(super) signature: String,
+}
+
+#[derive(Debug)]
+struct TrackedCall {
+    signature: String,
     name: String,
     shell: bool,
+    blockable: bool,
 }
 
 pub(super) enum ToolGuardViolation<'a> {
@@ -302,11 +511,9 @@ pub(super) fn structurally_valid_tool_call(call: &ToolCall) -> bool {
             .is_ok_and(|arguments| arguments.is_object())
 }
 
-pub(super) fn guarded_call(call: &ToolCall) -> Option<GuardedCall> {
+fn tracked_call(call: &ToolCall) -> Option<TrackedCall> {
     let action = Action::from_call(call).ok()?;
-    if action.risk() == Risk::Read && !matches!(&action, Action::MemoryUpsert { .. }) {
-        return None;
-    }
+    let blockable = action.risk() != Risk::Read || matches!(&action, Action::MemoryUpsert { .. });
     let signature = match &action {
         // A timeout changes only how long Builder waits, not the command whose
         // side effects may already have happened.
@@ -316,10 +523,24 @@ pub(super) fn guarded_call(call: &ToolCall) -> Option<GuardedCall> {
         ),
         _ => serde_json::to_string(&action).unwrap_or_else(|_| tool_signature(call)),
     };
-    Some(GuardedCall {
+    Some(TrackedCall {
         signature,
         name: call.function.name.clone(),
         shell: matches!(action, Action::Shell { .. }),
+        blockable,
+    })
+}
+
+/// Calls that can carry binding `Denied`/`Uncertain` execution constraints:
+/// mutations, executions, and memory writes only.
+#[cfg(test)]
+pub(super) fn guarded_call(call: &ToolCall) -> Option<GuardedCall> {
+    let tracked = tracked_call(call)?;
+    if !tracked.blockable {
+        return None;
+    }
+    Some(GuardedCall {
+        signature: tracked.signature,
     })
 }
 
@@ -334,26 +555,27 @@ pub(super) fn tool_guard_violation<'a>(
         .map(|(signature, repetition)| (signature.clone(), repetition.count))
         .collect::<std::collections::HashMap<_, _>>();
     for call in calls {
-        let Some(guarded) = guarded_call(call) else {
+        let Some(tracked) = tracked_call(call) else {
             continue;
         };
-        if let Some(outcome) = state.blocked.get(&guarded.signature) {
+        if tracked.blockable
+            && let Some(outcome) = state.blocked.get(&tracked.signature)
+        {
             return Some(ToolGuardViolation::Blocked {
                 call,
                 outcome: *outcome,
             });
         }
-        if !guarded.shell {
-            continue;
-        }
-        let count = projected.entry(guarded.signature).or_default();
+        let count = projected.entry(tracked.signature).or_default();
         if *count >= identical_shell_calls {
             return Some(ToolGuardViolation::Repeated {
                 call,
                 prior_count: *count,
             });
         }
-        *count += 1;
+        if tracked.shell {
+            *count += 1;
+        }
     }
     None
 }
@@ -370,7 +592,7 @@ pub(super) fn tool_guard_state(
             state = ToolGuardState::default();
         }
         for call in &message.tool_calls {
-            pending.insert(call.id.as_str(), guarded_call(call));
+            pending.insert(call.id.as_str(), tracked_call(call));
         }
         let Some(id) = message.tool_call_id.as_deref() else {
             continue;
@@ -379,9 +601,14 @@ pub(super) fn tool_guard_state(
             continue;
         };
         let outcome = outcomes.get(id).copied().unwrap_or(ToolOutcome::Unknown);
+        let is_non_shell_failure = !call.shell
+            && outcome == ToolOutcome::Failed
+            && !message.content.as_deref().is_some_and(|text| {
+                text.starts_with(super::PLAN_MODE_REFUSAL_PREFIX) || super::handed_off(text)
+            });
         if outcome == ToolOutcome::Changed {
             state.repetitions.clear();
-        } else if call.shell {
+        } else if call.shell || is_non_shell_failure {
             let repetition =
                 state
                     .repetitions
@@ -392,7 +619,7 @@ pub(super) fn tool_guard_state(
                     });
             repetition.count += 1;
         }
-        if matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain) {
+        if call.blockable && matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain) {
             state.blocked.insert(call.signature, outcome);
         }
     }
@@ -454,5 +681,81 @@ mod tests {
         assert!(!round_changed_files(&answered, &outcomes));
         history.push(Message::text(Role::User, "and the tests?"));
         assert!(!round_changed_files(&history, &outcomes));
+    }
+
+    #[test]
+    fn agent_guard_detects_aba_oscillation_and_high_churn_and_resets_on_verification() {
+        let mut guard = AgentGuard::default();
+        guard.record_baseline("src/lib.rs", "hash_A");
+        assert_eq!(guard.record_edit("src/lib.rs", "hash_B"), None);
+        // Reverting back to hash_A triggers A->B->A oscillation immediately.
+        assert_eq!(
+            guard.record_edit("src/lib.rs", "hash_A"),
+            Some(EditThrashSignal::Oscillation {
+                path: "src/lib.rs".into()
+            })
+        );
+        // Passing verification clears active thrash and churn counters.
+        guard.record_verification_passed();
+        assert!(guard.active_thrash().is_none());
+
+        // High-churn >= 4 distinct edits without passing verification triggers HighChurn.
+        assert_eq!(guard.record_edit("src/lib.rs", "h1"), None);
+        assert_eq!(guard.record_edit("src/lib.rs", "h2"), None);
+        assert_eq!(guard.record_edit("src/lib.rs", "h3"), None);
+        assert_eq!(
+            guard.record_edit("src/lib.rs", "h4"),
+            Some(EditThrashSignal::HighChurn {
+                path: "src/lib.rs".into(),
+                edits: 4
+            })
+        );
+    }
+
+    #[test]
+    fn repeated_failing_non_shell_tools_are_detected_and_blocked() {
+        let make_call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: Function {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        };
+        let mut history = vec![Message::text(Role::User, "fix it")];
+        let mut outcomes = std::collections::HashMap::new();
+        let bad_edit = serde_json::json!({"path": "a.rs", "old": "missing", "new": "x"});
+        for i in 0..3 {
+            let id = format!("e{i}");
+            let mut msg = Message::text(Role::Assistant, "");
+            msg.tool_calls
+                .push(make_call(&id, "edit_file", bad_edit.clone()));
+            history.push(msg);
+            history.push(Message::tool(&id, "ERROR: old text not found".into()));
+            outcomes.insert(id, ToolOutcome::Failed);
+        }
+        let state = tool_guard_state(&history, &outcomes);
+        let next = make_call("e3", "edit_file", bad_edit);
+        assert!(matches!(
+            tool_guard_violation([&next], &state, 3),
+            Some(ToolGuardViolation::Repeated { prior_count: 3, .. })
+        ));
+
+        // Succeeding read_file repeats are never blocked by failing-tool repetition.
+        let mut read_history = vec![Message::text(Role::User, "inspect")];
+        let mut read_outcomes = std::collections::HashMap::new();
+        let read_args = serde_json::json!({"path": "a.rs"});
+        for i in 0..5 {
+            let id = format!("r{i}");
+            let mut msg = Message::text(Role::Assistant, "");
+            msg.tool_calls
+                .push(make_call(&id, "read_file", read_args.clone()));
+            read_history.push(msg);
+            read_history.push(Message::tool(&id, "ok".into()));
+            read_outcomes.insert(id, ToolOutcome::Succeeded);
+        }
+        let read_state = tool_guard_state(&read_history, &read_outcomes);
+        let next_read = make_call("r5", "read_file", read_args);
+        assert!(tool_guard_violation([&next_read], &read_state, 3).is_none());
     }
 }

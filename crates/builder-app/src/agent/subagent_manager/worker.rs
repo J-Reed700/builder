@@ -12,8 +12,9 @@ use crate::agent::{
     allowance::OutputAllowance,
     run::BudgetEnd,
     subagent::{
-        Delegated, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress, WorktreeFinalizeInput, clip,
-        conclude_child_run, final_answer, finalize_readonly_outcome, finalize_worktree_outcome,
+        DEFAULT_SUBAGENT_MAX_ROUNDS, Delegated, INSPECTION_TOOLS, MAX_REPORT_BYTES, Progress,
+        WorktreeFinalizeInput, clip, conclude_child_run, final_answer, finalize_readonly_outcome,
+        finalize_worktree_outcome,
     },
     worktree::IsolatedWorktree,
 };
@@ -85,7 +86,7 @@ pub(super) fn run_spawned_worker<S: Repositories>(
             child_workspace,
             ctx.session_id.to_owned(),
             ctx.approval_mode,
-            None,
+            Some(DEFAULT_SUBAGENT_MAX_ROUNDS),
         );
 
         let context_window = child.effective_context().await;
@@ -342,7 +343,7 @@ pub(super) fn run_followup_worker<S: Repositories>(
             child_ws,
             ctx.child_session.to_owned(),
             ApprovalMode::ReadOnly,
-            None,
+            Some(DEFAULT_SUBAGENT_MAX_ROUNDS),
         );
         let context_window = child.effective_context().await;
         let mut allowance = OutputAllowance::new(child.profile.max_output_tokens);

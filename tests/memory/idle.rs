@@ -77,6 +77,7 @@ async fn idle_worker_extracts_while_code_embeddings_are_stalled() {
             path: "shield.rs".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -217,6 +218,7 @@ async fn idle_worker_against_props_server(total_slots: usize) -> IdleRun {
             path: "shield.rs".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -444,6 +446,7 @@ async fn idle_worker_defers_llm_extraction_on_mismatched_llama_gate_model() {
             path: "shield.rs".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();

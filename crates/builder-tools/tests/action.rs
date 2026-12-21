@@ -34,7 +34,7 @@ fn every_tool_name_decodes_to_its_typed_action() {
     ));
     assert!(matches!(
         action("read_file", json!({"path":"a.rs"})),
-        Action::ReadFile { path, start_line: None, end_line: None } if path == "a.rs"
+        Action::ReadFile { path, start_line: None, end_line: None, hashline: false } if path == "a.rs"
     ));
     assert!(matches!(
         action(
@@ -679,4 +679,48 @@ fn edit_tools_take_an_edit_by_text_or_by_line_in_whatever_shape_it_comes() {
             ..
         }
     ));
+}
+
+#[test]
+fn parallel_safe_reads_include_code_memory_logs_and_readonly_research() {
+    for (name, args) in [
+        ("list_files", json!({})),
+        ("read_file", json!({"path": "a.rs"})),
+        ("search", json!({"query": "foo"})),
+        ("code_search", json!({"query": "foo"})),
+        ("memory_search", json!({"query": "foo"})),
+        ("memory_get", json!({"key": "k"})),
+        ("shell_logs", json!({"id": "bg-1"})),
+        ("research", json!({"request": {"operation": "status"}})),
+        (
+            "research",
+            json!({"request": {"operation": "symbols", "query": "foo"}}),
+        ),
+        (
+            "research",
+            json!({"request": {"operation": "history_search", "query": "foo", "include_archived": false}}),
+        ),
+    ] {
+        assert!(
+            action(name, args).is_parallel_safe_read(),
+            "expected {name} to be parallel-safe read"
+        );
+    }
+    for (name, args) in [
+        ("write_file", json!({"path": "a.rs", "content": "x"})),
+        ("edit_file", json!({"path": "a.rs", "old": "x", "new": "y"})),
+        ("shell", json!({"command": "cargo test"})),
+        ("shell_bg", json!({"command": "sleep 1"})),
+        ("shell_stop", json!({"id": "bg-1"})),
+        ("memory_forget", json!({"key": "k", "expected_revision": 1})),
+        (
+            "research",
+            json!({"request": {"operation": "verify", "criterion": "c", "command": "true", "dependencies": []}}),
+        ),
+    ] {
+        assert!(
+            !action(name, args).is_parallel_safe_read(),
+            "expected {name} NOT to be parallel-safe read"
+        );
+    }
 }

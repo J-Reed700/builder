@@ -11,6 +11,7 @@ async fn numbered_reads_preserve_indentation_for_exact_edits() {
             path: "test.ts".into(),
             start_line: Some(1),
             end_line: Some(2),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -28,6 +29,9 @@ async fn numbered_reads_preserve_indentation_for_exact_edits() {
             path: "test.ts".into(),
             old: source.clone(),
             new: source.replace("a | b", "a | c"),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         })
         .await
         .unwrap();
@@ -46,6 +50,9 @@ async fn exact_edits_make_backups_and_reject_ambiguous_matches() {
         path: "test.rs".into(),
         old: "hello".into(),
         new: "world".into(),
+        replace_all: None,
+        start_anchor: None,
+        end_anchor: None,
     };
     assert!(workspace.execute(&action).await.is_err());
     workspace
@@ -53,6 +60,7 @@ async fn exact_edits_make_backups_and_reject_ambiguous_matches() {
             path: "test.rs".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -60,6 +68,9 @@ async fn exact_edits_make_backups_and_reject_ambiguous_matches() {
         path: "test.rs".into(),
         old: "hello hello".into(),
         new: "world".into(),
+        replace_all: None,
+        start_anchor: None,
+        end_anchor: None,
     };
     workspace.execute(&action).await.unwrap();
     assert_eq!(
@@ -85,6 +96,7 @@ async fn stale_observations_reject_writes_and_edits_but_allow_fresh_reads_and_ne
         path: "source.rs".into(),
         start_line: None,
         end_line: None,
+        hashline: false,
     };
 
     let error = workspace
@@ -116,6 +128,9 @@ async fn stale_observations_reject_writes_and_edits_but_allow_fresh_reads_and_ne
             path: "source.rs".into(),
             old: "another newer edit".into(),
             new: "bad overwrite".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         })
         .await
         .unwrap_err();
@@ -151,6 +166,7 @@ async fn independent_workspaces_serialize_writes_and_reject_a_stale_observation(
                 path: "source.rs".into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .await
             .unwrap();
@@ -251,6 +267,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -273,6 +290,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "panel.tsx".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -293,6 +311,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: Some(480),
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -306,6 +325,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: None,
             end_line: Some(20),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -319,6 +339,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: Some(1),
             end_line: Some(900),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -332,6 +353,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: Some(1390),
             end_line: Some(2000),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -342,6 +364,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: Some(2000),
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -353,6 +376,7 @@ async fn large_files_open_with_an_outline_and_ranges_guide_continuation() {
             path: "large.ts".into(),
             start_line: Some(480),
             end_line: Some(510),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -374,6 +398,7 @@ async fn long_unicode_lines_are_rejected_and_search_remains_bounded() {
             path: "long.ts".into(),
             start_line: Some(1),
             end_line: Some(1),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -394,6 +419,7 @@ async fn long_unicode_lines_are_rejected_and_search_remains_bounded() {
             path: "wide.ts".into(),
             start_line: Some(1),
             end_line: Some(100),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -439,6 +465,7 @@ async fn small_whole_file_reads_and_fresh_targeted_reads_still_work() {
         path: "small.rs".into(),
         start_line: None,
         end_line: None,
+        hashline: false,
     };
     let output = workspace.execute(&action).await.unwrap();
     assert!(output.contains("2 total lines"));
@@ -497,6 +524,9 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
             path: "large.ts".into(),
             old: "   allowUltimate = false,\n  ): OrbVariant {".into(),
             new: "incorrect".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         })
         .await
         .unwrap_err()
@@ -515,6 +545,7 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
             path: "large.ts".into(),
             start_line: Some(285),
             end_line: Some(300),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -523,6 +554,9 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
             path: "large.ts".into(),
             old: "  allowUltimate = false,\n): OrbVariant {".into(),
             new: "  allowUltimate = false,\n  shieldDropRateMul?: number,\n): OrbVariant {".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         })
         .await
         .unwrap();
@@ -541,6 +575,9 @@ async fn rejected_edit_gives_bounded_exact_anchor_without_changing_file() {
             path: "long.ts".into(),
             old: "anchor\nmissing".into(),
             new: "unused".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         })
         .await
         .unwrap_err()
@@ -567,7 +604,10 @@ async fn unchanged_writes_and_noop_edits_do_not_claim_progress_or_create_backups
             .execute(&Action::EditFile {
                 path: "same.ts".into(),
                 old: "unchanged".into(),
-                new: "unchanged".into()
+                new: "unchanged".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             })
             .await
             .unwrap_err()
@@ -725,6 +765,7 @@ async fn multi_edit_applies_in_order_atomically_or_not_at_all() {
             path: "rate.ts".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -776,6 +817,7 @@ async fn a_write_whose_directory_cannot_be_flushed_still_succeeds_with_a_warning
             path: "a.txt".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -831,6 +873,9 @@ async fn the_file_tools_refuse_every_file_the_trust_gate_reads() {
                 path: file.into(),
                 old: "original".into(),
                 new: "planted".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
         ] {
             let error = workspace.execute(&action).await.unwrap_err().to_string();
@@ -879,6 +924,7 @@ async fn a_read_only_view_refuses_a_write_and_a_shell_command_and_still_reads() 
         path: "a.txt".into(),
         start_line: None,
         end_line: None,
+        hashline: false,
     };
     assert!(view.execute(&read).await.unwrap().contains("hello"));
     let write = Action::WriteFile {
@@ -915,6 +961,7 @@ async fn reading_an_image_says_what_it_is_and_how_to_send_it() {
             path: "shot.png".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap_err()
@@ -939,6 +986,7 @@ async fn apply_patch_and_multi_edit_carry_out_text_and_line_edits_alike() {
                 path: "lib.rs".into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .await
             .unwrap();
@@ -967,4 +1015,91 @@ async fn apply_patch_and_multi_edit_carry_out_text_and_line_edits_alike() {
             "{tool}"
         );
     }
+}
+
+#[tokio::test]
+async fn hashline_read_anchor_edit_and_post_edit_syntax_diagnostics_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.rs");
+    std::fs::write(
+        &path,
+        "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+    )
+    .unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+
+    // 1. Opt-in hashline read emits line:hh|source anchors.
+    let read_out = workspace
+        .execute(&Action::ReadFile {
+            path: "demo.rs".into(),
+            start_line: None,
+            end_line: None,
+            hashline: true,
+        })
+        .await
+        .unwrap();
+    let line2 = read_out
+        .lines()
+        .find(|line| line.contains("let x = 1;"))
+        .unwrap();
+    let anchor2 = line2.trim_start().split_once('|').unwrap().0.to_owned();
+    assert!(anchor2.starts_with("2:"), "{anchor2}");
+    assert_eq!(anchor2.split_once(':').unwrap().1.len(), 2);
+
+    // 2. Stale anchor is rejected cleanly without mutating the file.
+    let stale_err = workspace
+        .execute(&Action::EditFile {
+            path: "demo.rs".into(),
+            old: String::new(),
+            new: "    let x = 2;".into(),
+            replace_all: None,
+            start_anchor: Some("2:00".into()),
+            end_anchor: Some("2:00".into()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        stale_err.contains("hash") || stale_err.contains("mismatch"),
+        "{stale_err}"
+    );
+
+    // 3. Valid hashline anchor edits cleanly and emits NO syntax error when valid.
+    let ok_receipt = workspace
+        .execute(&Action::EditFile {
+            path: "demo.rs".into(),
+            old: String::new(),
+            new: "    let x = 2;".into(),
+            replace_all: None,
+            start_anchor: Some(anchor2.clone()),
+            end_anchor: Some(anchor2),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !ok_receipt.contains("Post-edit diagnostics"),
+        "{ok_receipt}"
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("let x = 2;")
+    );
+
+    // 4. Introducing a syntax error immediately appends tree-sitter diagnostics to the receipt.
+    let broken_receipt = workspace
+        .execute(&Action::EditFile {
+            path: "demo.rs".into(),
+            old: "    let x = 2;".into(),
+            new: "    let x = ((((;".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        broken_receipt.contains("Post-edit diagnostics") && broken_receipt.contains("syntax error"),
+        "{broken_receipt}"
+    );
 }

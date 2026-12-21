@@ -141,12 +141,148 @@ impl MicroCompactStats {
     }
 }
 
+/// Target percentage of the effective context window when committing a discrete
+/// watermark batch of outbound observation masks (~45–50% leaves 15+ turns of
+/// prefix-stable growth before the next threshold crossing).
+pub const OUTBOUND_MASK_TARGET_PERCENT: usize = 45;
+
+/// Target calibrated prompt size after a discrete watermark observation-mask
+/// batch. Targets ~45–50% of `effective_context_tokens` (always strictly below
+/// `compact_at_percent - 5` and `< threshold`) so subsequent rounds grow
+/// append-only with a byte-identical KV prefix until the threshold is crossed
+/// again.
+pub fn watermark_target_tokens(effective_context_tokens: usize, compact_at_percent: u8) -> usize {
+    let trigger_percent = usize::from(compact_at_percent);
+    let threshold = effective_context_tokens * trigger_percent / 100;
+    let target_percent = OUTBOUND_MASK_TARGET_PERCENT
+        .min(trigger_percent.saturating_sub(5))
+        .max(25);
+    let target = effective_context_tokens * target_percent / 100;
+    target.min(threshold.saturating_sub(1))
+}
+
+/// KV-cache-safe discrete watermark state for outbound observation masking.
+///
+/// Instead of mutating a shifting set of historical message indices on every
+/// turn above `compact_at_percent` (which invalidates `llama.cpp`/Strata/
+/// Anthropic KV prefix caches every round), this struct pins exact replacement
+/// text per `tool_call_id` in discrete batches. Between threshold crossings,
+/// [`Self::apply`] replays the exact pinned bytes every round so the prefix
+/// stays 100% byte-identical.
+#[derive(Debug, Default, Clone)]
+pub struct MaskWatermark {
+    pinned: HashMap<String, String>,
+}
+
+impl MaskWatermark {
+    /// Apply all previously pinned masks onto `messages`, pruning any call IDs
+    /// that no longer appear in `messages` (e.g. after full checkpoint
+    /// compaction or `/undo`). Returns the number of messages masked.
+    pub fn apply(&mut self, messages: &mut [Message]) -> usize {
+        if self.pinned.is_empty() {
+            return 0;
+        }
+        let mut present = HashSet::with_capacity(self.pinned.len());
+        let mut applied = 0usize;
+        for msg in messages.iter_mut() {
+            if msg.role != Role::Tool {
+                continue;
+            }
+            if let Some(id) = msg.tool_call_id.as_deref()
+                && let Some(replacement) = self.pinned.get(id)
+            {
+                present.insert(id.to_owned());
+                msg.content = Some(replacement.clone());
+                applied += 1;
+            }
+        }
+        if present.len() < self.pinned.len() {
+            self.pinned.retain(|id, _| present.contains(id));
+        }
+        applied
+    }
+
+    /// Commit one discrete batch of new observation masks onto `messages`
+    /// (which should already have [`Self::apply`] called on it), skipping any
+    /// tool call IDs already pinned. Newly masked `(tool_call_id, replacement)`
+    /// entries are pinned so subsequent rounds replay the exact same bytes.
+    pub fn plan_and_pin_batch(
+        &mut self,
+        messages: &mut [Message],
+        tool_seqs: &HashMap<String, i64>,
+        outcomes: &HashMap<String, ToolOutcome>,
+        target_shed_tokens: usize,
+    ) -> MicroCompactStats {
+        let before_tokens = estimate_tokens(messages);
+        let policy = MicroCompactPolicy::outbound(target_shed_tokens);
+        if messages.is_empty() || policy.budget.is_met(0) {
+            return MicroCompactStats {
+                before_tokens,
+                after_tokens: before_tokens,
+                ..MicroCompactStats::default()
+            };
+        }
+        let candidates: Vec<EvictionCandidate> =
+            plan_evictions(messages, tool_seqs, outcomes, policy)
+                .into_iter()
+                .filter(|candidate| {
+                    messages[candidate.msg_idx]
+                        .tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| !self.pinned.contains_key(id))
+                })
+                .collect();
+
+        let mut stats = MicroCompactStats {
+            before_tokens,
+            ..MicroCompactStats::default()
+        };
+        let mut shed_tokens = 0usize;
+        for candidate in candidates {
+            if policy.budget.is_met(shed_tokens) {
+                break;
+            }
+            let msg = &mut messages[candidate.msg_idx];
+            let before_msg = estimate_tokens(std::slice::from_ref(msg));
+            if let Some(id) = msg.tool_call_id.clone() {
+                self.pinned.insert(id, candidate.replacement.clone());
+            }
+            msg.content = Some(candidate.replacement);
+            let after_msg = estimate_tokens(std::slice::from_ref(msg));
+            shed_tokens = shed_tokens.saturating_add(before_msg.saturating_sub(after_msg));
+            match candidate.tier {
+                EvictionTier::SupersededRead => stats.superseded_reads += 1,
+                EvictionTier::PriorTurnBulkyOutput
+                | EvictionTier::ActiveTurnBulkyNonRead
+                | EvictionTier::ActiveTurnBulkyRead => {
+                    stats.folded_outputs += 1;
+                }
+            }
+        }
+        stats.after_tokens = estimate_tokens(messages);
+        stats
+    }
+
+    pub fn clear(&mut self) {
+        self.pinned.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pinned.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pinned.len()
+    }
+}
+
 /// Target calibrated prompt size after outbound micro-compaction.
 ///
 /// Aims roughly 15 percentage points below `compact_at_percent`, landing in the
 /// 60–70% sweet spot for typical 75–90% thresholds and always strictly below
 /// the compaction trigger so micro-compaction restores headroom without wiping
 /// recent context unnecessarily.
+#[cfg(test)]
 pub fn outbound_target_tokens(effective_context_tokens: usize, compact_at_percent: u8) -> usize {
     let trigger_percent = usize::from(compact_at_percent);
     let threshold = effective_context_tokens * trigger_percent / 100;
@@ -516,12 +652,21 @@ pub(super) fn parse_source_hash(content: &str) -> Option<&str> {
 }
 
 /// The first and last line number a `read_file` result returned, from its
-/// `{number:>5}|source` body lines. `None` when it has no numbered line.
+/// `{number:>5}|source` or `{number:>5}:{hash}|source` body lines. `None` when
+/// it has no numbered line.
 pub(super) fn parse_returned_line_range(content: &str) -> Option<(usize, usize)> {
     let mut lines = content.lines().filter_map(|line| {
-        let (number, _) = line.trim_start().split_once('|').filter(|(prefix, _)| {
-            !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())
-        })?;
+        let (prefix, _) = line.trim_start().split_once('|')?;
+        let number = match prefix.split_once(':') {
+            Some((num, hash)) if hash.len() == 2 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                num
+            }
+            Some(_) => return None,
+            None => prefix,
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         number.parse::<usize>().ok()
     });
     let first = lines.next()?;
@@ -854,5 +999,56 @@ mod tests {
         assert_eq!(stats.folded_outputs, 0);
         assert!(result(&out, "r_narrow").starts_with("[superseded read of src/a.rs (lines 10-80)"));
         assert_eq!(result(&out, "r_wide"), wide_read.as_str());
+    }
+
+    #[test]
+    fn mask_watermark_pins_discrete_batch_and_keeps_prefix_byte_identical_across_subsequent_rounds()
+    {
+        let mut watermark = MaskWatermark::default();
+        let big = "line-of-verbose-log-output\n".repeat(400);
+        let mut messages = vec![Message::text(Role::User, "turn 1")];
+        round(&mut messages, "c1", "run_command", json!({}), big.clone());
+        round(&mut messages, "c2", "run_command", json!({}), big.clone());
+        round(&mut messages, "c3", "run_command", json!({}), big.clone());
+        messages.push(Message::text(Role::User, "turn 2"));
+        round(&mut messages, "c4", "run_command", json!({}), "ok".into());
+        round(&mut messages, "c5", "run_command", json!({}), "ok".into());
+
+        let outcomes = stored_outcomes(&messages);
+        let seqs: HashMap<String, i64> = ["c1", "c2", "c3", "c4", "c5"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id.to_owned(), (i as i64) + 1))
+            .collect();
+
+        // Cross threshold once: pin a discrete batch shedding ~5_000 tokens.
+        let mut batch1 = messages.clone();
+        let stats = watermark.plan_and_pin_batch(&mut batch1, &seqs, &outcomes, 5_000);
+        assert!(stats.changed());
+        assert!(!watermark.is_empty());
+        let pinned_count = watermark.len();
+
+        // Subsequent round appends new messages without crossing the threshold:
+        // watermark.apply() must reproduce the exact byte-identical prefix!
+        let mut next_round = messages.clone();
+        round(
+            &mut next_round,
+            "c6",
+            "run_command",
+            json!({}),
+            "small".into(),
+        );
+        let applied_count = watermark.apply(&mut next_round);
+        assert_eq!(applied_count, pinned_count);
+        assert_eq!(watermark.len(), pinned_count);
+        for (idx, prev_msg) in batch1.iter().enumerate() {
+            assert_eq!(
+                next_round[idx].content, prev_msg.content,
+                "prefix message {idx} mutated between rounds, which would break KV prefix cache"
+            );
+        }
+        // Clearing watermark on checkpoint resets all pinned entries.
+        watermark.clear();
+        assert!(watermark.is_empty());
     }
 }

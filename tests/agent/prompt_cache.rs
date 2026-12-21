@@ -92,13 +92,51 @@ async fn reasoning_stays_out_of_the_history_by_default_even_on_llama_cpp() {
 }
 
 #[test]
-fn the_old_auto_setting_reads_as_strip() {
+fn the_old_auto_setting_reads_as_current_turn() {
     #[derive(serde::Deserialize)]
     struct Setting {
         reasoning_history: ReasoningHistory,
     }
     let setting: Setting = toml::from_str("reasoning_history = \"auto\"").unwrap();
-    assert_eq!(setting.reasoning_history, ReasoningHistory::Strip);
+    assert_eq!(setting.reasoning_history, ReasoningHistory::CurrentTurn);
+}
+
+#[tokio::test]
+async fn current_turn_replays_active_turn_reasoning_while_stripping_prior_turns() {
+    let (url, requests) = server(false).await;
+    let mut active_assistant = Message::text(Role::Assistant, "Checking file.");
+    active_assistant.reasoning = Some("Active-turn chain of thought.".into());
+    let mut prior_assistant = Message::text(Role::Assistant, "Done earlier.");
+    prior_assistant.reasoning = Some("Old turn reasoning.".into());
+    let messages = vec![
+        Message::text(Role::System, "system"),
+        Message::text(Role::User, "Turn 1"),
+        prior_assistant,
+        Message::text(Role::User, "Turn 2"),
+        active_assistant,
+        Message::tool("c1", "file contents".into()),
+    ];
+    let profile = Profile {
+        base_url: url,
+        stream: false,
+        max_attempts: 1,
+        reasoning_history: ReasoningHistory::CurrentTurn,
+        ..Profile::default()
+    };
+    Endpoint::new(profile)
+        .unwrap()
+        .complete(&messages, &[], &mut |_| {})
+        .await
+        .unwrap();
+    let sent = requests.lock().unwrap().pop().unwrap();
+    let msgs = sent["messages"].as_array().unwrap();
+    let assistants: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "assistant").collect();
+    assert_eq!(assistants.len(), 2);
+    assert!(assistants[0].get("reasoning_content").is_none());
+    assert_eq!(
+        assistants[1]["reasoning_content"],
+        "Active-turn chain of thought."
+    );
 }
 
 #[tokio::test]

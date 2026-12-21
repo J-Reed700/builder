@@ -2428,9 +2428,11 @@ async fn steering_persists_new_prompt_but_halts_for_uncertain_execution_even_in_
     let session = store
         .create("uncertain redirect", "local", home.path(), "system")
         .unwrap();
+    let mut profile = server.profile.clone();
+    profile.pipeline.completion_gate = false;
     let agent = Agent::new(
-        Endpoint::new(server.profile.clone()).unwrap(),
-        server.profile.clone(),
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
         Workspace::unenforced(home.path()).unwrap(),
         session.clone(),
         ApprovalMode::Trust,
@@ -2477,19 +2479,21 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
         json!({"tool_calls":[{"index":0,"id":"write_1","type":"function",
         "function":{"name":"write_file","arguments":"{\"path\":\"result.txt\",\"content\":\"overwritten\"}"}}]}),
     );
-    let server = server(vec![(
-        StatusCode::OK,
-        format!("{call}{}", finish("tool_calls")),
-    )])
+    let server = server(vec![
+        (StatusCode::OK, format!("{call}{}", finish("tool_calls"))),
+        text_reply("Could not overwrite unread file."),
+    ])
     .await;
     let home = tempfile::tempdir().unwrap();
     let mut store = Store::open(home.path()).unwrap();
     let session = store
         .create("rewind", "local", home.path(), "system")
         .unwrap();
+    let mut profile = server.profile.clone();
+    profile.pipeline.completion_gate = false;
     let agent = Agent::new(
-        Endpoint::new(server.profile.clone()).unwrap(),
-        server.profile.clone(),
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
         Workspace::unenforced(home.path()).unwrap(),
         session.clone(),
         ApprovalMode::Trust,
@@ -2505,11 +2509,16 @@ async fn rewind_excludes_abandoned_turn_and_reserves_its_tool_ids() {
     assert_eq!(draft, "abandoned task");
     assert_eq!(uncertain, 0);
     agent.submit(&mut store, "revised task").unwrap();
-    let error = agent
+    // Colliding provider call ID `write_1` is deterministically namespaced to
+    // `write_1__r2` on ingress instead of hard-bailing, while the original
+    // rewound `write_1` remains reserved in `used_call_ids`.
+    agent
         .run(&mut store, &mut |_| {}, &mut |_| true)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("reused"));
+        .unwrap();
+    let used_ids = store.used_call_ids(&session).unwrap();
+    assert!(used_ids.contains("write_1"));
+    assert!(used_ids.contains("write_1__r2"));
     let requests = server.mock.requests.lock().unwrap();
     let context = requests[0]["messages"].as_array().unwrap();
     assert!(
@@ -2720,9 +2729,11 @@ async fn failed_compaction_never_changes_context_or_dispatches_summary_tools() {
     let session = store
         .create("compact failure", "local", home.path(), "system")
         .unwrap();
+    let mut profile = server.profile.clone();
+    profile.pipeline.completion_gate = false;
     let agent = Agent::new(
-        Endpoint::new(server.profile.clone()).unwrap(),
-        server.profile.clone(),
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
         Workspace::unenforced(home.path()).unwrap(),
         session.clone(),
         ApprovalMode::Trust,
@@ -2939,9 +2950,11 @@ async fn compaction_retains_denied_actions_verbatim_even_if_summary_omits_them()
     let session = store
         .create("denial summary", "local", home.path(), "system")
         .unwrap();
+    let mut profile = server.profile.clone();
+    profile.pipeline.completion_gate = false;
     let agent = Agent::new(
-        Endpoint::new(server.profile.clone()).unwrap(),
-        server.profile.clone(),
+        Endpoint::new(profile.clone()).unwrap(),
+        profile,
         Workspace::unenforced(home.path()).unwrap(),
         session.clone(),
         ApprovalMode::Trust,
@@ -3573,9 +3586,11 @@ async fn recovery_restricts_broad_discovery_and_answers_unknown_tools() {
             .create("decision", "local", home.path(), "system")
             .unwrap();
         seed_investigation(&mut store, &session);
+        let mut profile = server.profile.clone();
+        profile.pipeline.completion_gate = false;
         let agent = Agent::new(
-            Endpoint::new(server.profile.clone()).unwrap(),
-            server.profile.clone(),
+            Endpoint::new(profile.clone()).unwrap(),
+            profile,
             Workspace::unenforced(home.path()).unwrap(),
             session.clone(),
             ApprovalMode::Trust,

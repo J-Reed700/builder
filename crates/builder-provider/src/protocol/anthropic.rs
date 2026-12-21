@@ -1,8 +1,8 @@
 //! Anthropic Messages API (`/messages`), selected by `api = "anthropic"`.
 //! Authenticates with an API key sent as `x-api-key`.
 use super::{
-    Descriptor, Options, Progress, Request, in_stream_error, read_events, resolve_credential,
-    sensitive, split_system, tool_parts,
+    Descriptor, Options, Progress, Request, in_stream_error, normalize_tool_calls, read_events,
+    resolve_credential, sensitive, split_system, tool_parts,
 };
 use crate::{
     Activity, Event, OutputLimit,
@@ -136,6 +136,32 @@ fn apply_rolling_history_cache_breakpoint(wire: &mut [Value]) {
     }
 }
 
+/// Optional exact interleaved block sequence stored alongside signed thinking
+/// blocks so interleaved thinking replays in its original position.
+fn interleaved_sequence<'a>(
+    message: &'a Message,
+    runtime: &SessionRuntimeConfig,
+) -> Option<&'a [Value]> {
+    message
+        .provider_state_for(Api::Anthropic, &runtime.model, &runtime.endpoint)
+        .and_then(|data| data["sequence"].as_array())
+        .map(Vec::as_slice)
+        .filter(|seq| !seq.is_empty())
+}
+
+fn encode_tool_use(call: &ToolCall) -> Value {
+    let input: Value = serde_json::from_str(&call.function.arguments)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    json!({
+        "type": "tool_use",
+        "id": tool_id(&call.id),
+        "name": call.function.name,
+        "input": input,
+    })
+}
+
 /// The signed thinking blocks stored with an assistant turn made by `model`,
 /// in the order the model produced them. Empty for a turn without any, one
 /// from before they were kept, or one another model made: its signatures are
@@ -192,7 +218,14 @@ fn thinking_for(
             .thinking?
         }
     };
-    let current_turn = || messages.iter().rev().take_while(|m| m.role != Role::User);
+    let current_turn = || {
+        messages.iter().rev().take_while(|m| {
+            m.role != Role::User
+                || m.content
+                    .as_deref()
+                    .is_some_and(builder_core::domain::markers::is_non_turn_user_marker)
+        })
+    };
     let mid_tool_loop = current_turn()
         .find(|m| m.role == Role::Assistant)
         .is_some_and(|m| !m.tool_calls.is_empty());
@@ -250,25 +283,50 @@ pub(super) fn encode(
                 push(&mut wire, "user", blocks);
             }
             Role::Assistant => {
-                // The thinking blocks come first, as the model made them.
-                let mut blocks: Vec<Value> = if thinking_on {
-                    thinking_blocks(message, runtime).to_vec()
-                } else {
-                    Vec::new()
-                };
-                blocks.extend(text.map(text_block));
-                for call in &message.tool_calls {
-                    let input: Value = serde_json::from_str(&call.function.arguments)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| json!({}));
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": tool_id(&call.id),
-                        "name": call.function.name,
-                        "input": input,
-                    }));
-                }
+                let stored_thinking = thinking_blocks(message, runtime);
+                let blocks: Vec<Value> =
+                    if thinking_on && let Some(sequence) = interleaved_sequence(message, runtime) {
+                        let mut out = Vec::with_capacity(sequence.len());
+                        for entry in sequence {
+                            match entry["type"].as_str() {
+                                Some("thinking") => {
+                                    if let Some(idx) = entry["idx"].as_u64()
+                                        && let Some(block) = stored_thinking.get(idx as usize)
+                                    {
+                                        out.push(block.clone());
+                                    }
+                                }
+                                Some("text") => {
+                                    if let Some(t) =
+                                        entry["text"].as_str().filter(|t| !t.trim().is_empty())
+                                    {
+                                        out.push(text_block(t));
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    if let Some(idx) = entry["idx"].as_u64()
+                                        && let Some(call) = message.tool_calls.get(idx as usize)
+                                    {
+                                        out.push(encode_tool_use(call));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        out
+                    } else {
+                        // The thinking blocks come first, as the model made them.
+                        let mut out: Vec<Value> = if thinking_on {
+                            stored_thinking.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        out.extend(text.map(text_block));
+                        for call in &message.tool_calls {
+                            out.push(encode_tool_use(call));
+                        }
+                        out
+                    };
                 push(&mut wire, "assistant", blocks);
             }
             Role::Tool => {
@@ -409,37 +467,90 @@ fn check_stop(reason: Option<&str>) -> std::result::Result<(), Failure> {
     }
 }
 
+/// Ordered content-block marker recorded while decoding an assistant reply so
+/// interleaved thinking replays in its exact original block order.
+#[derive(Debug, Clone)]
+enum OrderedBlock {
+    Thinking,
+    Text(String),
+    ToolUse,
+}
+
 /// The thinking blocks of a reply, as the API needs them back: a thinking
 /// block with its signature, or a redacted one with its data. A block
-/// without either cannot be replayed and is not kept.
-fn replayable(blocks: BTreeMap<u64, Value>, interleaved: bool) -> Option<ProviderState> {
-    // Only thinking that leads the reply is replayed in its place (thinking
-    // goes first in what is sent back); with thinking between other blocks
-    // the order cannot be kept, so none is stored.
-    if interleaved {
-        return None;
-    }
-    let blocks: Vec<Value> = blocks
-        .into_values()
-        .filter(|block| match block["type"].as_str() {
+/// without either cannot be replayed and is not kept. Interleaved thinking
+/// blocks are preserved together with their exact block ordering (`sequence`).
+fn replayable(
+    blocks: BTreeMap<u64, Value>,
+    ordered: &BTreeMap<u64, OrderedBlock>,
+    interleaved: bool,
+) -> Option<ProviderState> {
+    let mut valid_blocks = Vec::with_capacity(blocks.len());
+    let mut thinking_pos = std::collections::HashMap::with_capacity(blocks.len());
+    for (index, block) in blocks {
+        let keep = match block["type"].as_str() {
             Some("thinking") => block["signature"].as_str().is_some_and(|s| !s.is_empty()),
             Some("redacted_thinking") => block["data"].as_str().is_some_and(|s| !s.is_empty()),
             _ => false,
-        })
-        .collect();
-    (!blocks.is_empty()).then(|| ProviderState {
+        };
+        if keep {
+            thinking_pos.insert(index, valid_blocks.len());
+            valid_blocks.push(block);
+        }
+    }
+    if valid_blocks.is_empty() {
+        return None;
+    }
+    let data = if interleaved {
+        let mut sequence = Vec::with_capacity(ordered.len());
+        let mut call_idx = 0usize;
+        for (&index, entry) in ordered {
+            match entry {
+                OrderedBlock::Thinking => {
+                    if let Some(&idx) = thinking_pos.get(&index) {
+                        sequence.push(json!({"type": "thinking", "idx": idx}));
+                    }
+                }
+                OrderedBlock::Text(text) => {
+                    if !text.trim().is_empty() {
+                        sequence.push(json!({"type": "text", "text": text}));
+                    }
+                }
+                OrderedBlock::ToolUse => {
+                    sequence.push(json!({"type": "tool_use", "idx": call_idx}));
+                    call_idx += 1;
+                }
+            }
+        }
+        // Anthropic requires thinking-enabled assistant turns to begin with a
+        // signed thinking/redacted_thinking block; if an unsigned leading
+        // block was dropped leaving text/tool_use first, do not store an
+        // unreplayable sequence.
+        if sequence.first().and_then(|item| item["type"].as_str()) != Some("thinking") {
+            return None;
+        }
+        json!({"blocks": valid_blocks, "sequence": sequence})
+    } else {
+        json!({"blocks": valid_blocks})
+    };
+    Some(ProviderState {
         api: Api::Anthropic,
         model: None,
         endpoint: None,
-        data: json!({"blocks": blocks}),
+        data,
     })
+}
+
+struct CompletedBlocks {
+    calls: BTreeMap<u64, ToolCall>,
+    blocks: BTreeMap<u64, Value>,
+    ordered: BTreeMap<u64, OrderedBlock>,
+    interleaved: bool,
 }
 
 fn finish(
     mut message: Message,
-    calls: BTreeMap<u64, ToolCall>,
-    blocks: BTreeMap<u64, Value>,
-    interleaved: bool,
+    parts: CompletedBlocks,
     reason: Option<&str>,
     usage: Option<Usage>,
     emit: &mut dyn FnMut(Event),
@@ -450,21 +561,15 @@ fn finish(
         emit(Event::Usage(u.clone()));
     }
     check_stop(reason)?;
-    message.tool_calls = calls
-        .into_values()
-        .map(|mut call| {
-            if call.function.arguments.trim().is_empty() {
-                call.function.arguments = "{}".into();
-            }
-            call
-        })
-        .collect();
+    let mut tool_calls: Vec<ToolCall> = parts.calls.into_values().collect();
+    normalize_tool_calls(&mut tool_calls);
+    message.tool_calls = tool_calls;
     let thinking = message
         .reasoning
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
     validate(&message, thinking).map_err(Failure::validation)?;
-    message.provider_state = replayable(blocks, interleaved);
+    message.provider_state = replayable(parts.blocks, &parts.ordered, parts.interleaved);
     Ok(Reply { message, usage })
 }
 
@@ -487,6 +592,7 @@ pub(super) fn parse(
     let mut message = Message::text(Role::Assistant, "");
     let mut calls = BTreeMap::new();
     let mut blocks = BTreeMap::new();
+    let mut ordered = BTreeMap::new();
     let (mut content_seen, mut interleaved) = (false, false);
     for (index, block) in value["content"]
         .as_array()
@@ -494,6 +600,7 @@ pub(super) fn parse(
         .flatten()
         .enumerate()
     {
+        let idx = index as u64;
         match block["type"].as_str() {
             Some("text") => {
                 content_seen = true;
@@ -502,6 +609,7 @@ pub(super) fn parse(
                     .content
                     .get_or_insert_with(String::new)
                     .push_str(text);
+                ordered.insert(idx, OrderedBlock::Text(text.to_owned()));
                 emit(Event::Delta(text.into()));
             }
             Some("thinking") => {
@@ -513,23 +621,26 @@ pub(super) fn parse(
                     .push_str(text);
                 emit(Event::Reasoning(text.into()));
                 blocks.insert(
-                    index as u64,
+                    idx,
                     json!({
                         "type": "thinking",
                         "thinking": text,
                         "signature": block["signature"],
                     }),
                 );
+                ordered.insert(idx, OrderedBlock::Thinking);
             }
             Some("redacted_thinking") => {
                 interleaved |= content_seen;
-                blocks.insert(index as u64, block.clone());
+                blocks.insert(idx, block.clone());
+                ordered.insert(idx, OrderedBlock::Thinking);
             }
             Some("tool_use") => {
                 content_seen = true;
                 let mut call = new_call(block);
                 call.function.arguments = block["input"].to_string();
-                calls.insert(index as u64, call);
+                calls.insert(idx, call);
+                ordered.insert(idx, OrderedBlock::ToolUse);
             }
             _ => {}
         }
@@ -537,9 +648,12 @@ pub(super) fn parse(
     let usage = parse_usage(&value["usage"]);
     finish(
         message,
-        calls,
-        blocks,
-        interleaved,
+        CompletedBlocks {
+            calls,
+            blocks,
+            ordered,
+            interleaved,
+        },
         value["stop_reason"].as_str(),
         usage,
         emit,
@@ -551,6 +665,8 @@ struct StreamState {
     calls: BTreeMap<u64, ToolCall>,
     /// The thinking blocks, by content index, for the turn's provider state.
     blocks: BTreeMap<u64, Value>,
+    /// All content blocks, by content index, so interleaved thinking keeps order.
+    ordered: BTreeMap<u64, OrderedBlock>,
     /// Text or a call has started, so thinking after it is interleaved.
     content_seen: bool,
     interleaved: bool,
@@ -566,6 +682,7 @@ impl StreamState {
             message: Message::text(Role::Assistant, ""),
             calls: BTreeMap::new(),
             blocks: BTreeMap::new(),
+            ordered: BTreeMap::new(),
             content_seen: false,
             interleaved: false,
             stop: None,
@@ -593,7 +710,11 @@ impl StreamState {
                 let index = value["index"].as_u64().unwrap_or_default();
                 let block = &value["content_block"];
                 match block["type"].as_str() {
-                    Some("text") => self.content_seen = true,
+                    Some("text") => {
+                        self.content_seen = true;
+                        let initial = block["text"].as_str().unwrap_or_default().to_owned();
+                        self.ordered.insert(index, OrderedBlock::Text(initial));
+                    }
                     Some("tool_use") => {
                         self.content_seen = true;
                         if index >= 128 {
@@ -604,6 +725,7 @@ impl StreamState {
                             emit(Event::Activity(Activity::PreparingTools));
                         }
                         self.calls.insert(index, new_call(block));
+                        self.ordered.insert(index, OrderedBlock::ToolUse);
                     }
                     Some(kind @ ("thinking" | "redacted_thinking")) => {
                         self.interleaved |= self.content_seen;
@@ -615,6 +737,7 @@ impl StreamState {
                                 json!({"type": "thinking", "thinking": "", "signature": ""}),
                             );
                         }
+                        self.ordered.insert(index, OrderedBlock::Thinking);
                         if !self.thinking {
                             self.thinking = true;
                             emit(Event::Activity(Activity::Thinking));
@@ -633,6 +756,13 @@ impl StreamState {
                                 .content
                                 .get_or_insert_with(String::new)
                                 .push_str(text);
+                            if let Some(OrderedBlock::Text(existing)) = self.ordered.get_mut(&index)
+                            {
+                                existing.push_str(text);
+                            } else {
+                                self.ordered
+                                    .insert(index, OrderedBlock::Text(text.to_owned()));
+                            }
                             emit(Event::Delta(text.into()));
                         }
                     }
@@ -710,9 +840,12 @@ pub(super) async fn stream(
     if progress >= Progress::Finished {
         finish(
             state.message,
-            state.calls,
-            state.blocks,
-            state.interleaved,
+            CompletedBlocks {
+                calls: state.calls,
+                blocks: state.blocks,
+                ordered: state.ordered,
+                interleaved: state.interleaved,
+            },
             state.stop.as_deref(),
             usage,
             emit,
@@ -1354,9 +1487,12 @@ mod tests {
         }
         let reply = finish(
             state.message,
-            state.calls,
-            state.blocks,
-            state.interleaved,
+            CompletedBlocks {
+                calls: state.calls,
+                blocks: state.blocks,
+                ordered: state.ordered,
+                interleaved: state.interleaved,
+            },
             state.stop.as_deref(),
             None,
             &mut |_| {},
@@ -1513,28 +1649,72 @@ mod tests {
         assert!(other.get("thinking").is_none() && !other.to_string().contains("SIG-1"));
     }
 
-    /// Thinking between other blocks cannot be replayed in its place, so none
-    /// is stored for such a reply.
+    /// Interleaved thinking blocks are preserved and replayed in their exact
+    /// original order relative to text and tool_use blocks when the turn begins
+    /// with a signed thinking block; an interleaved reply missing a valid
+    /// leading thinking block returns `None` rather than an invalid sequence.
     #[test]
-    fn interleaved_thinking_is_not_stored() {
+    fn interleaved_thinking_is_stored_and_replayed_in_exact_order() {
         let reply = json!({"stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": "first", "signature": "SIG-1"},
             {"type": "text", "text": "Reading."},
             {"type": "thinking", "thinking": "more", "signature": "SIG-2"},
-            {"type": "tool_use", "id": "c1", "name": "read_file", "input": {}}
+            {"type": "tool_use", "id": "c1", "name": "read_file", "input": {"path": "a.rs"}}
         ]});
+        let mut parsed = parse(&reply, &mut |_| {}).unwrap().message;
+        let state = parsed
+            .provider_state
+            .as_ref()
+            .expect("valid interleaved thinking must be stored");
+        assert_eq!(state.data["blocks"][0]["signature"], "SIG-1");
+        assert_eq!(state.data["blocks"][1]["signature"], "SIG-2");
+        assert!(state.data["sequence"].is_array());
+
+        let runtime = sonnet();
+        crate::protocol::stamp_state(&mut parsed, &runtime);
+        let messages = [
+            Message::text(Role::User, "go"),
+            parsed,
+            Message::tool("c1", "contents".into()),
+        ];
+        let encoded = encode(&runtime, &messages, &[], &thinking_options(16_384))
+            .unwrap()
+            .body;
+        let assistant_blocks = encoded["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks.len(), 4);
+        assert_eq!(assistant_blocks[0]["type"], "thinking");
+        assert_eq!(assistant_blocks[0]["signature"], "SIG-1");
+        assert_eq!(assistant_blocks[1]["type"], "text");
+        assert_eq!(assistant_blocks[1]["text"], "Reading.");
+        assert_eq!(assistant_blocks[2]["type"], "thinking");
+        assert_eq!(assistant_blocks[2]["signature"], "SIG-2");
+        assert_eq!(assistant_blocks[3]["type"], "tool_use");
+        assert_eq!(assistant_blocks[3]["id"], "c1");
+
+        // An unsigned leading thinking block dropped before text leaves text
+        // first, which Anthropic rejects -> replayable() must return None.
+        let invalid_leading = json!({"stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "unsigned", "signature": ""},
+            {"type": "text", "text": "Hi"},
+            {"type": "thinking", "thinking": "late", "signature": "SIG-3"}
+        ]});
+        let parsed_invalid = parse(&invalid_leading, &mut |_| {}).unwrap().message;
         assert!(
-            parse(&reply, &mut |_| {})
-                .unwrap()
-                .message
-                .provider_state
-                .is_none()
+            parsed_invalid.provider_state.is_none(),
+            "interleaved sequence not starting with signed thinking must return None"
         );
+
+        // Streamed valid interleaved thinking: thinking -> text -> thinking.
         let mut state = StreamState::new();
         for event in [
-            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}}),
-            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}}),
-            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "signature_delta", "signature": "SIG-3"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "first"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIG-A"}}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hi"}}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "thinking", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "thinking_delta", "thinking": "plan"}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "signature_delta", "signature": "SIG-B"}}),
             json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
         ] {
             state
@@ -1543,16 +1723,61 @@ mod tests {
         }
         let message = finish(
             state.message,
-            state.calls,
-            state.blocks,
-            state.interleaved,
+            CompletedBlocks {
+                calls: state.calls,
+                blocks: state.blocks,
+                ordered: state.ordered,
+                interleaved: state.interleaved,
+            },
             state.stop.as_deref(),
             None,
             &mut |_| {},
         )
         .unwrap()
         .message;
-        assert!(message.provider_state.is_none());
+        let streamed_state = message
+            .provider_state
+            .expect("streamed interleaved thinking must be stored");
+        assert_eq!(streamed_state.data["blocks"][0]["signature"], "SIG-A");
+        assert_eq!(streamed_state.data["blocks"][1]["signature"], "SIG-B");
+        assert_eq!(
+            streamed_state.data["sequence"],
+            json!([
+                {"type": "thinking", "idx": 0},
+                {"type": "text", "text": "Hi"},
+                {"type": "thinking", "idx": 1}
+            ])
+        );
+    }
+
+    #[test]
+    fn mid_tool_loop_ignores_trailing_runtime_user_packets() {
+        let runtime = sonnet();
+        let mut unsigned_call = Message::text(Role::Assistant, "");
+        unsigned_call.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
+            },
+        });
+        // Even with a trailing ephemeral `[Builder runtime...` user packet,
+        // `thinking_for` must still recognize the unsigned active tool loop and
+        // suppress thinking rather than sending an invalid thinking request.
+        let messages = [
+            Message::text(Role::User, "go"),
+            unsigned_call,
+            Message::tool("c1", "contents".into()),
+            Message::text(
+                Role::User,
+                "[Builder runtime context, not a user request]\npacket",
+            ),
+        ];
+        assert!(
+            thinking_for(&runtime, &messages, &thinking_options(16_384)).is_none(),
+            "trailing runtime packet must not mask unsigned mid_tool_loop"
+        );
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub(super) struct RequestContext<'a> {
     pub remaining: Option<usize>,
     pub phase: &'a Phase,
     pub guidance: Option<Message>,
+    pub stagnation_notice: Option<Message>,
+    pub completion_gate_notice: Option<Message>,
     pub continuation: Option<Message>,
     pub todo_packet: Option<Message>,
     pub effective_context_tokens: usize,
@@ -50,6 +52,8 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 struct RuntimeBlock {
     plan_notice: Option<Message>,
     guidance: Option<Message>,
+    stagnation_notice: Option<Message>,
+    completion_gate_notice: Option<Message>,
     /// The `/review` under way: its checklist ids and the calls it may cite.
     /// Never omitted: the report cannot be written without it.
     review_packet: Option<Message>,
@@ -70,6 +74,8 @@ impl RuntimeBlock {
         let text: Vec<&str> = [
             &self.plan_notice,
             &self.guidance,
+            &self.stagnation_notice,
+            &self.completion_gate_notice,
             &self.review_packet,
             &self.attachment_packet,
             &self.instruction_packet,
@@ -105,6 +111,8 @@ struct RuntimeBlockInputs<'a> {
     remaining: Option<usize>,
     phase: &'a Phase,
     guidance: Option<Message>,
+    stagnation_notice: Option<Message>,
+    completion_gate_notice: Option<Message>,
     todo_packet: Option<Message>,
     plan_mode: bool,
     reported_warnings: &'a mut ReportedWarnings,
@@ -129,6 +137,8 @@ impl<P: Provider> Agent<P> {
             remaining,
             phase,
             guidance,
+            stagnation_notice,
+            completion_gate_notice,
             todo_packet,
             plan_mode,
             reported_warnings,
@@ -210,6 +220,8 @@ impl<P: Provider> Agent<P> {
         Ok(RuntimeBlock {
             plan_notice,
             guidance,
+            stagnation_notice,
+            completion_gate_notice,
             review_packet,
             attachment_packet,
             instruction_packet,
@@ -246,6 +258,8 @@ impl<P: Provider> Agent<P> {
             remaining,
             phase,
             guidance,
+            stagnation_notice,
+            completion_gate_notice,
             continuation,
             todo_packet,
             effective_context_tokens,
@@ -255,6 +269,16 @@ impl<P: Provider> Agent<P> {
         // Pictures are chosen before anything is measured, so the budget and
         // the calibration only ever see the ones that are sent.
         self.load_images(store, &mut messages, emit)?;
+        // Replay any already-pinned discrete observation masks BEFORE measuring
+        // prompt size so previously masked prefixes remain 100% byte-identical
+        // across turns (preserving KV prefix caches).
+        if self.profile.auto_compact {
+            let mut watermark = self
+                .mask_watermark
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            watermark.apply(&mut messages);
+        }
         let mut block = self
             .assemble_runtime_block(
                 store,
@@ -264,6 +288,8 @@ impl<P: Provider> Agent<P> {
                     remaining,
                     phase,
                     guidance,
+                    stagnation_notice,
+                    completion_gate_notice,
                     todo_packet,
                     plan_mode,
                     reported_warnings,
@@ -304,12 +330,11 @@ impl<P: Provider> Agent<P> {
             self.trim_reported.store(false, Ordering::Relaxed);
         }
         if self.profile.auto_compact && current_size.total() + output_budget >= threshold {
-            // Budget-aware, oldest-first micro-compaction: shed only enough
-            // tokens to restore headroom below the threshold while preserving
-            // active-turn evidence verbatim. If the active turn itself still
-            // exceeds `threshold`, fall through to full LLM checkpoint
-            // compaction below.
-            let target = super::micro_compact::outbound_target_tokens(
+            // Discrete watermark observation masking: commit ONE batch targeting
+            // ~45–50% of the window and pin those exact masked replacements in
+            // `mask_watermark` so subsequent rounds keep a byte-identical KV
+            // prefix until context crosses `compact_at_percent` again.
+            let target = super::micro_compact::watermark_target_tokens(
                 effective_context_tokens,
                 self.profile.compact_at_percent,
             );
@@ -322,16 +347,14 @@ impl<P: Provider> Agent<P> {
             } else {
                 HashMap::new()
             };
-            let (micro_messages, stats) = super::micro_compact::micro_compact_messages_with_policy(
-                &messages,
-                &tool_seqs,
-                outcomes,
-                super::micro_compact::MicroCompactPolicy::outbound(raw_to_shed),
-            );
+            let stats = {
+                let mut watermark = self
+                    .mask_watermark
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                watermark.plan_and_pin_batch(&mut messages, &tool_seqs, outcomes, raw_to_shed)
+            };
             let trimmed = stats.changed() && stats.after_tokens < stats.before_tokens;
-            if trimmed {
-                messages = micro_messages;
-            }
             let size = counted(&messages, block_tokens);
             if trimmed && !self.trim_reported.swap(true, Ordering::Relaxed) {
                 emit(AgentEvent::ContextTrimmed {
@@ -361,6 +384,10 @@ impl<P: Provider> Agent<P> {
                 {
                     Ok(_) => {
                         self.checkpoint_failed.store(false, Ordering::Relaxed);
+                        self.mask_watermark
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
                         messages = store.messages(&self.session)?;
                         self.load_images(store, &mut messages, emit)?;
                     }

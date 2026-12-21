@@ -582,6 +582,7 @@ mod tests {
                 path: "existing.txt".into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .unwrap();
         let recorded = workspace
@@ -590,6 +591,9 @@ mod tests {
                     path: "existing.txt".into(),
                     old: "v0".into(),
                     new: "v1".into(),
+                    replace_all: None,
+                    start_anchor: None,
+                    end_anchor: None,
                 },
                 None,
             )
@@ -617,6 +621,9 @@ mod tests {
                     path: "existing.txt".into(),
                     old: "v1".into(),
                     new: "v2".into(),
+                    replace_all: None,
+                    start_anchor: None,
+                    end_anchor: None,
                 },
                 None,
             )
@@ -677,11 +684,17 @@ mod tests {
                 path: "existing.txt".into(),
                 old: "v2".into(),
                 new: "v3".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
             Action::EditFile {
                 path: "nested/new_a.txt".into(),
                 old: "created in turn 1".into(),
                 new: "edited in turn 2".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
         ] {
             let recorded = workspace.execute_recorded(&edit, None).await;
@@ -761,6 +774,7 @@ mod tests {
                 path: "app.txt".into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .unwrap();
         let recorded = workspace
@@ -769,6 +783,9 @@ mod tests {
                     path: "app.txt".into(),
                     old: "before".into(),
                     new: "after".into(),
+                    replace_all: None,
+                    start_anchor: None,
+                    end_anchor: None,
                 },
                 None,
             )
@@ -857,6 +874,7 @@ mod tests {
                 path: path.into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .unwrap();
         let recorded = workspace
@@ -865,6 +883,9 @@ mod tests {
                     path: path.into(),
                     old: old.into(),
                     new: new.into(),
+                    replace_all: None,
+                    start_anchor: None,
+                    end_anchor: None,
                 },
                 None,
             )
