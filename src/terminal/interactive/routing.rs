@@ -2,17 +2,30 @@
 //! and a front end to the `routing.*` settings; every change goes through the
 //! same override set and unset `/set routing.*` uses, so there is no second
 //! write path, and the refusals shown are the router's own admission.
-use super::{TerminalSession, model_menu, overrides::split_args};
+//!
+//! With no arguments in a terminal it opens one screen over every role
+//! ([`builder::terminal::input::routing`]) that stays open while the user
+//! changes them; each change is applied as it is made and the screen is drawn
+//! again from the router's table.
+use super::{
+    TerminalSession,
+    model_menu::{self, Probed},
+    overrides::split_args,
+};
 use anyhow::{Result, bail, ensure};
 use builder::terminal::{
-    input::model::{Current, ModelPick},
+    input::{
+        menu::Screen,
+        model::{Current, Framing, ModelPick},
+        routing::{Command, Resolved, RoleLine, RoutingMenu, RoutingView, role_label},
+    },
     ui,
 };
 use builder_app::{agent::Agent, session};
 use builder_config::{ROUTING_KEYS, ROUTING_ROLES};
-use builder_provider::Endpoint;
+use builder_provider::{Endpoint, ModelCatalog};
 use builder_store::Store;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 
 const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
 
@@ -28,6 +41,7 @@ fn key_of(role: &str) -> Result<String> {
 
 pub(super) async fn handle_routing_command(
     arg_str: &str,
+    plain: bool,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
@@ -40,31 +54,36 @@ pub(super) async fn handle_routing_command(
         .collect::<Vec<_>>()
         .as_slice()
     {
+        [] if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            edit(agent, store, state).await
+        }
         [] => {
             print_table(state);
-            if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                pick(agent, store, state).await?;
-            }
             Ok(())
         }
         ["reset"] => {
-            let mut candidate = state.overrides().clone();
-            let mut any = false;
-            for key in ROUTING_KEYS {
-                any |= candidate.reset_key(key)?;
-            }
-            if !any {
+            if !reset(agent, store, state).await? {
                 println!("No routing overrides to reset.");
                 return Ok(());
             }
-            state
-                .apply_override_candidate(candidate, agent, store)
-                .await?;
             println!("Reset the routing overrides to config.toml.");
             print_table(state);
             Ok(())
         }
-        ["save"] => save(agent, store, state).await,
+        ["save"] => {
+            match save(agent, store, state).await? {
+                Saved::Nothing => println!("No routing overrides to save."),
+                Saved::Written(warning) => {
+                    crate::commands::config::report_unflushed(warning);
+                    println!(
+                        "Saved the routing for '{}' to config.toml and cleared it from the session.",
+                        ui::safe(&state.profile_name)
+                    );
+                    print_table(state);
+                }
+            }
+            Ok(())
+        }
         ["stall", flag @ ("on" | "off")] => {
             let value = if *flag == "on" { "true" } else { "false" };
             let set = [format!("routing.escalate_on_stall={value}")];
@@ -91,6 +110,19 @@ async fn apply(
     store: &mut Store,
     state: &mut session::Session,
 ) -> Result<()> {
+    change(set, unset, agent, store, state).await?;
+    print_table(state);
+    Ok(())
+}
+
+/// Set or unset routing keys on the session.
+async fn change(
+    set: &[String],
+    unset: &[String],
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut session::Session,
+) -> Result<()> {
     let mut candidate = state.overrides().clone();
     for key in unset {
         candidate.unset_field(key)?;
@@ -98,9 +130,33 @@ async fn apply(
     candidate.apply_assignments(set)?;
     state
         .apply_override_candidate(candidate, agent, store)
-        .await?;
-    print_table(state);
-    Ok(())
+        .await
+}
+
+/// Drop the session's routing overrides; false when there were none.
+async fn reset(
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut session::Session,
+) -> Result<bool> {
+    let mut candidate = state.overrides().clone();
+    let mut any = false;
+    for key in ROUTING_KEYS {
+        any |= candidate.reset_key(key)?;
+    }
+    if any {
+        state
+            .apply_override_candidate(candidate, agent, store)
+            .await?;
+    }
+    Ok(any)
+}
+
+enum Saved {
+    /// The session set no routing.
+    Nothing,
+    /// Written, with the warning config.toml's update gave, if any.
+    Written(Option<String>),
 }
 
 /// Write the session's routing overrides, and only those, to config.toml and
@@ -109,7 +165,7 @@ async fn save(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
-) -> Result<()> {
+) -> Result<Saved> {
     let mut snapshot = state.overrides().clone();
     let others: Vec<String> = snapshot
         .iter()
@@ -120,23 +176,26 @@ async fn save(
         snapshot.reset_key(key)?;
     }
     if snapshot.is_empty() {
-        println!("No routing overrides to save.");
-        return Ok(());
+        return Ok(Saved::Nothing);
     }
     let warning = state.save_to_config(agent, store, snapshot).await?;
-    crate::commands::config::report_unflushed(warning);
-    println!(
-        "Saved the routing for '{}' to config.toml and cleared it from the session.",
-        ui::safe(&state.profile_name)
-    );
-    print_table(state);
-    Ok(())
+    Ok(Saved::Written(warning))
+}
+
+/// The routing keys the session set for itself.
+fn session_keys(state: &session::Session) -> Vec<String> {
+    state
+        .overrides()
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| ROUTING_KEYS.contains(&key.as_str()))
+        .collect()
 }
 
 /// The role table, as the router sees the session's roles.
 fn print_table(state: &session::Session) {
     let table = state.router.role_table();
-    let session: Vec<String> = state.overrides().iter().map(|(key, _)| key).collect();
+    let session = session_keys(state);
     let origin = |key: &str| {
         if session.iter().any(|set| set == key) {
             " [session]"
@@ -239,88 +298,224 @@ fn row_line(row: &builder_app::agent::RoleRow, marker: &str) -> String {
     }
 }
 
-fn prompt(text: &str) -> Result<String> {
-    print!("{text}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_owned())
+/// The routing screen's view of the session, from the router's own table.
+fn view_of(state: &session::Session) -> RoutingView {
+    let table = state.router.role_table();
+    let session = session_keys(state);
+    let set = |key: &str| session.iter().any(|k| k == key);
+    RoutingView {
+        profile: state.profile_name.clone(),
+        roles: table
+            .rows
+            .into_iter()
+            .map(|row| RoleLine {
+                session: set(&format!("routing.{}", row.role)),
+                role: row.role.to_owned(),
+                target: row.target,
+                resolved: row.resolved.map(|resolved| Resolved {
+                    profile: resolved.profile,
+                    model: resolved.model,
+                    base_url: resolved.base_url,
+                }),
+                refusal: row.refusal,
+            })
+            .collect(),
+        stall: table.escalate_on_stall,
+        stall_session: set("routing.escalate_on_stall"),
+        cycles: table.max_review_cycles,
+        cycles_session: set("routing.max_review_cycles"),
+        session_changes: session.len(),
+    }
 }
 
-/// Pick a role, then its target from the model menu over every configured
-/// profile.
-async fn pick(
+/// What the screen's footer says after a command, and whether it alerts.
+type Report = (String, bool);
+
+fn said(note: impl Into<String>) -> Report {
+    (note.into(), false)
+}
+
+/// The routing screen: every role on one screen, changed in place until the
+/// user leaves it, then the table printed where the conversation goes on.
+async fn edit(
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
 ) -> Result<()> {
-    let answer = prompt(
-        "  Change which role? 1 planner, 2 implementer, 3 reviewer, 4 small, 5 stall, 6 cycles (enter to leave): ",
-    )?;
-    let key = match answer.as_str() {
-        "" => return Ok(()),
-        "5" | "stall" => {
-            let on = state.router.role_table().escalate_on_stall;
-            let set = [format!("routing.escalate_on_stall={}", !on)];
-            return apply(&set, &[], agent, store, state).await;
-        }
-        "6" | "cycles" => {
-            let val = prompt("  Max automated review cycles (1..=10, enter to cancel): ")?;
-            if val.is_empty() {
-                return Ok(());
+    let screen = Screen::enter()?;
+    let mut menu = RoutingMenu::default();
+    // Asked for once, the first time a role's model is chosen; the other
+    // profiles' servers once each, the first time the user asks one.
+    let mut models = Models::default();
+    loop {
+        let command = menu.next(&view_of(state))?;
+        let outcome = match command {
+            Command::Done => break,
+            Command::Choose(role) => {
+                choose(&role, &mut menu, &mut models, agent, store, state).await
             }
-            let set = [format!("routing.max_review_cycles={val}")];
-            return apply(&set, &[], agent, store, state).await;
+            Command::Unset(role) => change(&[], &[key_of(&role)?], agent, store, state)
+                .await
+                .map(|()| said(format!("{} unset.", role_label(&role)))),
+            Command::Stall(on) => {
+                let set = [format!("routing.escalate_on_stall={on}")];
+                change(&set, &[], agent, store, state).await.map(|()| {
+                    said(format!(
+                        "Stall escalation {}.",
+                        if on { "on" } else { "off" }
+                    ))
+                })
+            }
+            Command::Cycles(cycles) => {
+                let set = [format!("routing.max_review_cycles={cycles}")];
+                change(&set, &[], agent, store, state)
+                    .await
+                    .map(|()| said(format!("Up to {cycles} review cycles.")))
+            }
+            Command::Save => save(agent, store, state).await.map(|saved| match saved {
+                Saved::Nothing => said("Nothing set in this session to save."),
+                Saved::Written(warning) => {
+                    let saved = format!(
+                        "Saved the routing for '{}' to config.toml.",
+                        state.profile_name
+                    );
+                    // Written, but perhaps not to the disk: that is worth
+                    // the alert.
+                    match warning {
+                        Some(warning) => (format!("{saved} {warning}"), true),
+                        None => said(saved),
+                    }
+                }
+            }),
+            Command::Reset => reset(agent, store, state).await.map(|any| {
+                said(if any {
+                    "Routing reset to config.toml."
+                } else {
+                    "Nothing set in this session to reset."
+                })
+            }),
+        };
+        match outcome {
+            Ok((note, alert)) => menu.report(note, alert),
+            Err(error) => menu.report(format!("{error:#}"), true),
         }
-        number => match number
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| ROUTING_ROLES.get(n.wrapping_sub(1)))
-        {
-            Some(role) => key_of(role)?,
-            None => key_of(number)?,
-        },
-    };
-    let unset = prompt(&format!(
-        "  Target for {key}: enter to choose from the menu, or 'unset': "
-    ))?;
-    if unset.eq_ignore_ascii_case("unset") {
-        return apply(&[], &[key], agent, store, state).await;
     }
-    // The menu lists the session's own profile, whichever profile a role has
-    // the agent on, and credits what it finds to that profile.
-    let catalog = if state.router.is_away_from_home() {
-        Endpoint::new(state.home_profile()?)?
-            .discover_models()
-            .await?
-    } else {
-        agent.provider.discover_models().await?
+    drop(screen);
+    print_table(state);
+    Ok(())
+}
+
+/// What the model menu lists, kept while the routing screen is open.
+#[derive(Default)]
+struct Models {
+    /// The session's own profile's server catalog.
+    home: Option<ModelCatalog>,
+    /// The other profiles' servers the user has asked.
+    probed: Probed,
+}
+
+/// Choose `role`'s target from the model menu over every configured profile,
+/// opened on the role's current target.
+async fn choose(
+    role: &str,
+    menu: &mut RoutingMenu,
+    models: &mut Models,
+    agent: &mut Agent<Endpoint>,
+    store: &mut Store,
+    state: &mut session::Session,
+) -> Result<Report> {
+    let key = key_of(role)?;
+    let label = role_label(role);
+    let catalog = match &mut models.home {
+        Some(listed) => listed,
+        None => {
+            menu.busy(
+                &view_of(state),
+                &format!("Asking '{}' which models it serves…", state.profile_name),
+            )?;
+            // The menu lists the session's own profile, whichever profile a
+            // role has the agent on, and credits what it finds to that profile.
+            models.home.insert(if state.router.is_away_from_home() {
+                Endpoint::new(state.home_profile()?)?
+                    .discover_models()
+                    .await?
+            } else {
+                agent.provider.discover_models().await?
+            })
+        }
     };
-    let current = Current {
-        profile: &state.profile_name,
-        model: state.session_model(),
+    let resolved = state
+        .router
+        .role_table()
+        .rows
+        .into_iter()
+        .find(|row| row.role == role)
+        .and_then(|row| row.resolved);
+    let (current, current_note) = match &resolved {
+        Some(resolved) => (
+            Current {
+                profile: &resolved.profile,
+                model: &resolved.model,
+            },
+            format!("{label}'s current target"),
+        ),
+        None => (
+            Current {
+                profile: &state.profile_name,
+                model: state.session_model(),
+            },
+            format!(
+                "The session's model ({} is unset)",
+                label.to_ascii_lowercase()
+            ),
+        ),
     };
-    match model_menu::pick(
+    let title = format!("Model for {}", label.to_ascii_lowercase());
+    let framing = Framing {
+        title: &title,
+        current: &current_note,
+        notice: None,
+    };
+    let picked = model_menu::pick_with(
         state.stack.config(),
         &state.profile_name,
-        &catalog,
+        catalog,
         current,
         None,
+        framing,
+        &mut models.probed,
     )
-    .await?
-    {
-        ModelPick::Selected { profile, model } => {
-            let target = if profile == state.profile_name {
-                model
-            } else {
-                format!("{profile}/{model}")
-            };
-            apply(&[format!("{key}={target}")], &[], agent, store, state).await
-        }
-        ModelPick::ResetToConfig | ModelPick::Cancelled => {
-            println!("Routing unchanged.");
-            Ok(())
-        }
+    .await?;
+    let ModelPick::Selected { profile, model } = picked else {
+        return Ok(said(format!("{label} unchanged.")));
+    };
+    let target = if profile == state.profile_name {
+        model
+    } else {
+        format!("{profile}/{model}")
+    };
+    change(&[format!("{key}={target}")], &[], agent, store, state).await?;
+    Ok(chosen(role, &target, state))
+}
+
+/// The report for `role` set to `target`. A target the router refuses is
+/// still set, as `/set` would leave it, so the report alerts with the
+/// router's reason rather than reading as done.
+fn chosen(role: &str, target: &str, state: &session::Session) -> Report {
+    let label = role_label(role);
+    let refusal = state
+        .router
+        .role_table()
+        .rows
+        .into_iter()
+        .find(|row| row.role == role)
+        .and_then(|row| row.refusal);
+    match refusal {
+        Some(reason) => (
+            format!("{label} → {target}, which the router refuses: {reason}"),
+            true,
+        ),
+        None => said(format!("{label} → {target}.")),
     }
 }
 
@@ -384,7 +579,7 @@ mod tests {
     }
 
     async fn run(f: &mut Fixture, args: &str) -> Result<()> {
-        handle_routing_command(args, &mut f.agent, &mut f.store, &mut f.state).await
+        handle_routing_command(args, true, &mut f.agent, &mut f.store, &mut f.state).await
     }
 
     fn row(f: &Fixture, role: &str) -> builder_app::agent::RoleRow {
@@ -485,6 +680,44 @@ mod tests {
         run(&mut f, "small cloud/").await.unwrap();
         run(&mut f, "reset").await.unwrap();
         assert_eq!(f.agent.utility_profile().model, "local-model");
+    }
+
+    #[tokio::test]
+    async fn the_screen_shows_the_routers_table_and_counts_only_routing_changes() {
+        let mut f = fixture();
+        set(&mut f, "temperature=0.3").await;
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        run(&mut f, "planner ghost/").await.unwrap();
+        run(&mut f, "stall on").await.unwrap();
+        let view = view_of(&f.state);
+        let line = |role: &str| view.roles.iter().find(|line| line.role == role).unwrap();
+
+        assert_eq!(view.profile, "local");
+        // Three routing values; the temperature is not the screen's to save.
+        assert_eq!(view.session_changes, 3);
+        assert!(view.stall && view.stall_session);
+        assert!(!view.cycles_session);
+        let reviewer = line("reviewer");
+        assert!(reviewer.session && reviewer.refusal.is_none());
+        assert_eq!(reviewer.target.as_deref(), Some("cloud/"));
+        assert_eq!(reviewer.resolved.as_ref().unwrap().model, "cloud-model");
+        assert!(line("planner").refusal.as_ref().unwrap().contains("ghost"));
+        let implementer = line("implementer");
+        assert!(implementer.target.is_none() && !implementer.session);
+    }
+
+    #[tokio::test]
+    async fn a_chosen_target_the_router_refuses_is_reported_as_an_alert() {
+        let mut f = fixture();
+        run(&mut f, "planner ghost/").await.unwrap();
+        let (note, alert) = chosen("planner", "ghost/", &f.state);
+        assert!(alert, "{note}");
+        assert!(note.starts_with("Planner → ghost/") && note.contains("ghost"));
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        assert_eq!(
+            chosen("reviewer", "cloud/", &f.state),
+            ("Reviewer → cloud/.".to_owned(), false)
+        );
     }
 
     /// The fixture's session routed to its reviewer, `cloud`.
