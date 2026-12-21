@@ -842,6 +842,19 @@ mod tests {
         );
     }
 
+    /// git has no `contacts` command, so `git contacts` is an alias or an
+    /// external `git-contacts`, and `alias.contacts = push --force` would push
+    /// behind a `git push` rule.
+    #[test]
+    fn a_git_word_git_does_not_ship_asks_under_a_rule_for_git() {
+        let rules = rules_for(&["git push"], &[]);
+        all(
+            &["git contacts", "git contacts --force", "sudo git contacts"],
+            |command| asks(&rules, command),
+            "asked",
+        );
+    }
+
     /// The git subcommand names the resolver treats as built in are the ones
     /// this machine's git has, when it has one.
     #[test]

@@ -105,7 +105,7 @@
       "options": [
         {
           "term": "planner <target|unset>",
-          "description": "Route plan mode to a model, profile/, or profile/model (or unset); no args opens the picker"
+          "description": "Route plan mode to a model, profile/, or profile/model (or unset); no args opens the routing screen"
         },
         {
           "term": "implementer <target|unset>",

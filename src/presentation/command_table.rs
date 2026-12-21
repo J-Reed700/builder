@@ -296,7 +296,7 @@ pub const COMMANDS: &[Command] = &[
         &[
             opt(
                 "planner <target|unset>",
-                "Route plan mode to a model, profile/, or profile/model (or unset); no args opens the picker",
+                "Route plan mode to a model, profile/, or profile/model (or unset); no args opens the routing screen",
             ),
             opt(
                 "implementer <target|unset>",

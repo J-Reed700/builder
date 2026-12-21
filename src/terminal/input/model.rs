@@ -102,10 +102,10 @@ fn model_badges(entry: &ModelOption, current: Current, show_profile: bool) -> St
     }
 }
 
-fn entry_note(entry: &ModelOption, current: Current) -> String {
+fn entry_note(entry: &ModelOption, current: Current, current_note: &str) -> String {
     let mut details = Vec::new();
     if current.is(entry) {
-        details.push("Current session model".to_owned());
+        details.push(current_note.to_owned());
     }
     details.push(format!("profile: {}", entry.profile));
     if entry.active {
@@ -135,6 +135,7 @@ fn build_state(
     catalog: &ModelPickerCatalog,
     current: Current,
     config_model: Option<&str>,
+    current_note: &str,
 ) -> PickerState {
     let subtitle = catalog.subtitle.clone().unwrap_or_else(|| {
         format!(
@@ -187,7 +188,7 @@ fn build_state(
                 active_choice = Some(selectable.len());
             }
             selectable.push((row_index, ChoiceTarget::Model(idx)));
-            notes.push(entry_note(entry, current));
+            notes.push(entry_note(entry, current, current_note));
         }
         for (idx, profile) in catalog.unprobed.iter().enumerate() {
             let row_index = rows.len();
@@ -225,32 +226,57 @@ fn build_state(
     }
 }
 
+/// How the picker introduces itself: its title, what the [`Current`] entry
+/// is called in its note, and a notice shown in place of the highlighted
+/// row's note until the highlight moves (what asking a profile's server
+/// reported, say).
+#[derive(Debug, Clone, Copy)]
+pub struct Framing<'a> {
+    pub title: &'a str,
+    pub current: &'a str,
+    pub notice: Option<&'a str>,
+}
+
+impl Default for Framing<'_> {
+    fn default() -> Self {
+        Self {
+            title: "Select Model",
+            current: "Current session model",
+            notice: None,
+        }
+    }
+}
+
 /// Present a full-screen picker of discovered server models (and an optional
 /// reset-to-config action when `model` is currently overridden).
+///
+/// Choosing a profile's "list models" row leaves the picker drawn with a note
+/// saying its server is being asked; a caller that holds a [`Screen`] across
+/// calls keeps that on screen while it asks.
 pub fn choose(
     catalog: &ModelPickerCatalog,
     current: Current,
     config_model: Option<&str>,
+    framing: Framing,
 ) -> Result<Chosen> {
-    let state = build_state(catalog, current, config_model);
+    let state = build_state(catalog, current, config_model, framing.current);
     let _screen = Screen::enter()?;
     let mut selected = state.initial_selected;
     let mut scroll = 0;
+    let mut notice = framing.notice;
 
     loop {
         let (row_index, _) = &state.selectable[selected];
-        menu::draw(
-            &View {
-                title: "Select Model",
-                subtitle: &state.subtitle,
-                note: &state.notes[selected],
-                alert: false,
-                hint: "↑↓ choose · 1–9 jump · enter switch · esc cancel",
-                rows: &state.rows,
-                selected: *row_index,
-            },
-            &mut scroll,
-        )?;
+        let mut view = View {
+            title: framing.title,
+            subtitle: &state.subtitle,
+            note: notice.unwrap_or(&state.notes[selected]),
+            alert: notice.is_some(),
+            hint: "↑↓ choose · 1–9 jump · enter select · esc cancel",
+            rows: &state.rows,
+            selected: *row_index,
+        };
+        menu::draw(&view, &mut scroll)?;
 
         let Event::Key(key) = event::read()? else {
             continue;
@@ -262,15 +288,26 @@ pub fn choose(
             Action::Move(delta) => {
                 let len = state.selectable.len();
                 selected = (selected + len).saturating_add_signed(delta) % len;
+                notice = None;
             }
-            Action::Jump(index) => selected = index,
+            Action::Jump(index) => {
+                selected = index;
+                notice = None;
+            }
             Action::Accept => {
                 return Ok(match &state.selectable[selected].1 {
                     ChoiceTarget::Model(idx) => Chosen::Pick(ModelPick::Selected {
                         profile: catalog.models[*idx].profile.clone(),
                         model: catalog.models[*idx].id.clone(),
                     }),
-                    ChoiceTarget::Probe(idx) => Chosen::Probe(catalog.unprobed[*idx].clone()),
+                    ChoiceTarget::Probe(idx) => {
+                        let profile = &catalog.unprobed[*idx];
+                        let asking = format!("Asking '{profile}' which models it serves…");
+                        view.note = &asking;
+                        view.alert = false;
+                        menu::draw(&view, &mut scroll)?;
+                        Chosen::Probe(profile.clone())
+                    }
                     ChoiceTarget::Reset => Chosen::Pick(ModelPick::ResetToConfig),
                     ChoiceTarget::EmptyNotice => Chosen::Pick(ModelPick::Cancelled),
                 });
@@ -345,7 +382,12 @@ mod tests {
             model: "qwen4-35b-a3b-ud-q6_k_xl",
         };
 
-        let state = build_state(&catalog, current, Some("Qwen3.8-27B-Q5_K_S.gguf"));
+        let state = build_state(
+            &catalog,
+            current,
+            Some("Qwen3.8-27B-Q5_K_S.gguf"),
+            "Current",
+        );
         assert!(state.subtitle.contains("llama-gate"));
         assert!(state.subtitle.contains("active: qwen3.8-flash-next"));
         assert_eq!(state.initial_selected, 0);
@@ -383,8 +425,10 @@ mod tests {
             model_badges(&catalog.models[1], current, true),
             "[local] (current)"
         );
-        let state = build_state(&catalog, current, None);
+        let state = build_state(&catalog, current, None, "Reviewer's current target");
         assert_eq!(state.initial_selected, 1);
+        // The marked entry is described as the caller names it.
+        assert!(state.notes[1].starts_with("Reviewer's current target"));
         // Two models, then the row that asks the unasked profile's server.
         assert_eq!(state.selectable.len(), 3);
         assert!(matches!(state.selectable[2].1, ChoiceTarget::Probe(0)));
@@ -402,7 +446,7 @@ mod tests {
             profile: "local",
             model: "qwen3:8b",
         };
-        let state = build_state(&empty, current, None);
+        let state = build_state(&empty, current, None, "Current");
         assert_eq!(state.selectable.len(), 1);
         assert!(matches!(state.selectable[0].1, ChoiceTarget::EmptyNotice));
         assert_eq!(state.initial_selected, 0);

@@ -8,18 +8,17 @@
 use anyhow::Result;
 use builder::{
     presentation::format_gate_subtitle,
-    terminal::{
-        input::model::{Chosen, Current, ModelOption, ModelPick, ModelPickerCatalog, choose},
-        ui,
+    terminal::input::{
+        menu::Screen,
+        model::{Chosen, Current, Framing, ModelOption, ModelPick, ModelPickerCatalog, choose},
     },
 };
 use builder_config::{Config, Profile};
 use builder_provider::{ModelCatalog, ProfileModel, discover_profile_models};
-use console::style;
 use std::collections::BTreeMap;
 
 /// The models of the profiles the user has asked the server of, by profile.
-type Probed = BTreeMap<String, Vec<ProfileModel>>;
+pub(crate) type Probed = BTreeMap<String, Vec<ProfileModel>>;
 
 fn option(profile: &str, favorite: bool, model: &ProfileModel) -> ModelOption {
     ModelOption {
@@ -107,28 +106,61 @@ pub(crate) async fn pick(
     current: Current<'_>,
     config_model: Option<&str>,
 ) -> Result<ModelPick> {
+    let framing = Framing::default();
     let mut probed = Probed::new();
+    pick_with(
+        config,
+        active,
+        active_catalog,
+        current,
+        config_model,
+        framing,
+        &mut probed,
+    )
+    .await
+}
+
+/// [`pick`] framed by the caller, over `probed`: the profiles whose servers
+/// the user has already asked, which a caller that opens the menu several
+/// times (`/routing`, once per role) keeps so a server is asked only once.
+///
+/// The screen stays up while a server is asked, with a note saying so, and
+/// what the server reported is shown in the menu that follows.
+pub(crate) async fn pick_with(
+    config: &Config,
+    active: &str,
+    active_catalog: &ModelCatalog,
+    current: Current<'_>,
+    config_model: Option<&str>,
+    framing: Framing<'_>,
+    probed: &mut Probed,
+) -> Result<ModelPick> {
+    let _screen = Screen::enter()?;
+    let mut notice = None;
     loop {
-        let catalog = picker_catalog(config, active, active_catalog, &probed);
-        match choose(&catalog, current, config_model)? {
+        let catalog = picker_catalog(config, active, active_catalog, probed);
+        let framing = Framing {
+            notice: notice.as_deref(),
+            ..framing
+        };
+        match choose(&catalog, current, config_model, framing)? {
             Chosen::Probe(name) => {
                 let Some(profile) = config.profiles.get(&name) else {
                     continue;
                 };
-                probe(&name, profile, &mut probed).await;
+                notice = probe(&name, profile, probed).await;
             }
             Chosen::Pick(pick) => return Ok(pick),
         }
     }
 }
 
-async fn probe(name: &str, profile: &Profile, probed: &mut Probed) {
-    eprintln!("  Asking '{}' which models it serves...", ui::safe(name));
+/// List `name`'s models from its server; the value is what went wrong, if
+/// anything did.
+async fn probe(name: &str, profile: &Profile, probed: &mut Probed) -> Option<String> {
     let catalog = discover_profile_models(&[(name, profile)]).await;
-    for warning in &catalog.warnings {
-        eprintln!("  {} {}", style("!").yellow(), ui::safe(warning));
-    }
     probed.insert(name.to_owned(), catalog.models);
+    (!catalog.warnings.is_empty()).then(|| format!("! {}", catalog.warnings.join(" · ")))
 }
 
 #[cfg(test)]
