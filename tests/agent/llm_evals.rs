@@ -285,6 +285,7 @@ async fn seed(
             path: "rates.json".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await?;
     Ok(())
@@ -418,6 +419,9 @@ fn mutation_allowlist_covers_all_edit_tools_without_expanding_scope() {
                 path: path.into(),
                 old: "old".into(),
                 new: "new".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
             Action::WriteFile {
                 path: path.into(),

@@ -453,6 +453,9 @@ mod tests {
             path: path.into(),
             old: "a".into(),
             new: "b".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         }
     }
 
@@ -525,6 +528,7 @@ mod tests {
                     path: "src/lib.rs".into(),
                     start_line: None,
                     end_line: None,
+                    hashline: false,
                 }
             ),
             PolicyDecision::Allow
@@ -956,6 +960,9 @@ mod tests {
                 path: "a.rs".into(),
                 old: "a".into(),
                 new: "b".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             };
             policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
             assert!(policy.session_summary().is_some());
@@ -986,6 +993,9 @@ mod tests {
                 path: "b.rs".into(),
                 old: "a".into(),
                 new: "b".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             };
             policy.authorize_with(ApprovalMode::Ask, &edit, |_, _| ApprovalChoice::Always);
             assert!(policy.session_summary().is_some());

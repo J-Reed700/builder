@@ -48,6 +48,7 @@ async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
                 path: blocked.into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .await
             .unwrap_err()
@@ -66,6 +67,7 @@ async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
                     path: allowed.into(),
                     start_line: None,
                     end_line: None,
+                    hashline: false,
                 })
                 .await
                 .is_ok(),
@@ -278,6 +280,7 @@ async fn apply_patch_supports_unified_diff_and_line_edits_with_backups_and_occ()
             path: "app.rs".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -346,6 +349,7 @@ async fn large_shell_output_spills_to_disk_and_can_be_read_with_read_file() {
             path: rel_path,
             start_line: Some(195),
             end_line: Some(210),
+            hashline: false,
         })
         .await
         .unwrap();
@@ -360,6 +364,7 @@ async fn large_shell_output_spills_to_disk_and_can_be_read_with_read_file() {
                 path: ".builder/hooks.toml".into(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .await
             .is_err()
@@ -528,6 +533,7 @@ fn read(path: &str) -> Action {
         path: path.into(),
         start_line: None,
         end_line: None,
+        hashline: false,
     }
 }
 
@@ -592,6 +598,9 @@ async fn failed_edit_hints_do_not_quote_secrets() {
             path: "cfg.txt".into(),
             old: "name = a\nmissing".into(),
             new: "name = z".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         })
         .await
         .unwrap_err();
@@ -864,6 +873,7 @@ async fn file_tools_refuse_builders_config_directory_inside_the_workspace() {
             path: "custom/builder-home/config.toml".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap_err()
@@ -1116,6 +1126,9 @@ async fn file_tools_refuse_gated_and_git_paths_in_any_case() {
                     path: path.into(),
                     old: "[core]".into(),
                     new: "[core]\nfsmonitor = x".into(),
+                    replace_all: None,
+                    start_anchor: None,
+                    end_anchor: None,
                 })
                 .await;
             assert!(edit.is_err(), "edit_file {path} succeeded");

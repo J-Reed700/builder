@@ -1,8 +1,9 @@
 //! Model-round orchestration. Persist only complete, validated responses.
 use super::calibration::{Calibration, RequestSize};
+use super::completion_gate::{CompletionGatePolicy, GateDecision};
 use super::execution::{ToolRunPolicy, WorkflowHandoffSignal};
 use super::guard::{
-    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
+    AgentGuard, failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
 };
 use super::progress::{todo_continuation, todo_packet};
@@ -10,8 +11,8 @@ use super::routing::{MacroPhase, MacroPhaseRouter, RoundSignal, RouteProposal, T
 use super::usage;
 use super::workflow::{AutomatedPlanWorkflow, WorkflowDecision};
 use super::{
-    Agent, AgentEvent, Approval, CONTEXT_HEADROOM, Repositories, RunOptions, SubagentManager,
-    allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
+    Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, RunOptions,
+    SubagentManager, allowance::OutputAllowance, pending, request::RequestContext, subagent_slots,
 };
 use crate::agent::instructions::ReportedWarnings;
 use anyhow::{Result, bail, ensure};
@@ -143,6 +144,27 @@ struct LoopState {
     markup_rejections: usize,
     /// Final answers a `/review` sent back for having no accepted report.
     review_answers_rejected: usize,
+    /// Per-file SHA-256 history and thrash detector for the active turn.
+    agent_guard: AgentGuard,
+    /// Number of times [`CompletionGatePolicy`] has redirected a premature
+    /// final answer during this user turn (hard-capped at `MAX_GATE_PASSES`).
+    completion_gate_passes: usize,
+    /// Pending factual receipt from [`CompletionGatePolicy`] to inject on the
+    /// next round.
+    completion_gate_notice: Option<Message>,
+}
+
+/// Stable provider prompt-cache key derived from the durable session ID
+/// (capped at 64 ASCII characters for OpenAI Responses API compatibility).
+fn prompt_cache_key_for_session(session: &str) -> String {
+    let prefix = "builder-";
+    let max_suffix = 64 - prefix.len();
+    let suffix: String = session
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(max_suffix)
+        .collect();
+    format!("{prefix}{suffix}")
 }
 
 /// What a run derives from the agent's profile and keeps for its rounds.
@@ -178,8 +200,12 @@ impl RunSetup {
         {
             definitions.extend(extensions.all_extension_tool_definitions().await);
         }
+        let mut runtime = SessionRuntimeConfig::from_profile(&agent.profile);
+        if !agent.session.is_empty() {
+            runtime.prompt_cache_key = Some(prompt_cache_key_for_session(&agent.session));
+        }
         Self {
-            runtime: SessionRuntimeConfig::from_profile(&agent.profile),
+            runtime,
             definitions,
             parallel_notice: build_parallel_notice(&agent.profile, capacity),
         }
@@ -451,6 +477,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                         guidance,
                         continuation: round_plan.continuation.take(),
                         todo_packet: round_plan.todo_packet.take(),
+                        completion_gate_notice: self.state.completion_gate_notice.take(),
                         effective_context_tokens,
                         plan_mode: self.config.mode.plan,
                         reported_warnings: &mut self.reported_warnings,
@@ -476,6 +503,11 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                             attempt,
                             message,
                             definitions: &self.setup.definitions,
+                            history: &history,
+                            outcomes: &outcomes,
+                            plan_mode: self.config.mode.plan,
+                            budget_end: self.config.budget_end,
+                            remaining,
                         },
                         &mut self.state,
                         self.emit,
@@ -651,6 +683,9 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         history: &'m [Message],
         outcomes: &'m HashMap<String, ToolOutcome>,
     ) -> Result<(RoundFacts<'m>, RoundPlan)> {
+        self.state
+            .agent_guard
+            .sync_from_history(history, outcomes, &self.access.agent().workspace);
         let mut facts = RoundFacts::new(
             self.access.agent(),
             history,
@@ -1060,11 +1095,17 @@ enum ResponseOutcome {
 }
 
 /// A model's finished response and what it is judged against: the attempt it
-/// belongs to and the tools offered.
+/// belongs to, the tools offered, and the round facts needed by completion
+/// gates.
 struct Response<'a> {
     attempt: i64,
     message: Message,
     definitions: &'a [Value],
+    history: &'a [Message],
+    outcomes: &'a HashMap<String, ToolOutcome>,
+    plan_mode: bool,
+    budget_end: BudgetEnd,
+    remaining: Option<usize>,
 }
 
 fn validate_response_tool_calls<P: Provider>(
@@ -1108,11 +1149,16 @@ fn validate_response_tool_calls<P: Provider>(
             "Model used an empty or duplicate tool call ID {id:?} within one response. The entire batch was rejected before persistence or execution. Session remains pending; send a follow-up or /retry."
         );
     }
-    // Never accept reuse of a call ID from an earlier generation.
     let old_ids = store.used_call_ids(&agent.session)?;
-    if tool_calls.iter().any(|c| old_ids.contains(&c.id)) {
-        store.finish_attempt(attempt, AttemptOutcome::Failed, "Reused tool call ID")?;
-        bail!("Model reused a previous tool call ID; refusing ambiguous execution");
+    if tool_calls.iter().any(|call| old_ids.contains(&call.id)) {
+        store.finish_attempt(
+            attempt,
+            AttemptOutcome::Failed,
+            "Model reused a previous tool call ID",
+        )?;
+        bail!(
+            "Model reused a previous tool call ID; refusing ambiguous execution. Session remains pending; send a follow-up or /retry."
+        );
     }
     Ok(())
 }
@@ -1162,6 +1208,11 @@ fn handle_model_response<P: Provider>(
         attempt,
         message,
         definitions,
+        history,
+        outcomes,
+        plan_mode,
+        budget_end,
+        remaining,
     } = response;
     validate_response_tool_calls(agent, store, attempt, &message.tool_calls)?;
     // A call to a tool not offered in this phase is answered with a crisp
@@ -1253,6 +1304,30 @@ fn handle_model_response<P: Provider>(
                 },
                 emit,
             );
+        }
+        if agent.profile.pipeline.enabled
+            && agent.profile.pipeline.turn_completion_gate
+            && !plan_mode
+            && budget_end != BudgetEnd::Report
+            && agent.approval != ApprovalMode::ReadOnly
+            && agent.review.is_none()
+            && remaining != Some(1)
+            && let GateDecision::Block(receipt) = CompletionGatePolicy::evaluate(
+                history,
+                outcomes,
+                agent.profile.pipeline.todos,
+                state.completion_gate_passes,
+            )
+        {
+            store.finish_attempt(
+                attempt,
+                AttemptOutcome::Failed,
+                &format!("Completion gate blocked premature completion: {receipt}"),
+            )?;
+            state.completion_gate_passes += 1;
+            state.completion_gate_notice = Some(Message::text(Role::System, receipt.clone()));
+            emit(AgentEvent::MemoryNotice(receipt));
+            return Ok(ResponseOutcome::Continue);
         }
     }
     store.append(&agent.session, &message)?;
@@ -1411,5 +1486,19 @@ mod markup_tests {
         assert!(contains_tool_call_markup(
             "```\nexample\n```\n<function=shell>\n<parameter=command>ls</parameter>\n</function>"
         ));
+    }
+
+    #[test]
+    fn prompt_cache_key_for_session_is_stable_and_bounded() {
+        use super::prompt_cache_key_for_session;
+
+        let short = prompt_cache_key_for_session("2bc461f7-0000-4000-8000-000000000000");
+        assert_eq!(short, "builder-2bc461f7-0000-4000-8000-000000000000");
+        assert!(short.len() <= 64);
+
+        let long_id = "a".repeat(120);
+        let bounded = prompt_cache_key_for_session(&long_id);
+        assert_eq!(bounded.len(), 64);
+        assert!(bounded.starts_with("builder-"));
     }
 }

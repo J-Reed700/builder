@@ -87,13 +87,17 @@ impl FromStr for ReasoningEffort {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningHistory {
-    /// Return `reasoning_content` with each assistant turn. Token estimates,
+    /// Return `reasoning_content` with every assistant turn. Token estimates,
     /// and so automatic compaction, then count it.
     Send,
-    /// Keep the history to visible output. `auto`, the earlier default that
-    /// sent reasoning to llama.cpp, is read as this.
+    /// Replay `reasoning_content` for assistant turns inside the active user
+    /// turn (after the latest user message) and strip it for completed prior
+    /// turns. Preserves interleaved thinking across tool rounds and keeps the
+    /// active turn's KV prefix warm without bloating completed history.
     #[default]
-    #[serde(alias = "auto")]
+    #[serde(alias = "auto", alias = "current-turn")]
+    CurrentTurn,
+    /// Keep the history to visible output across all turns.
     Strip,
 }
 
@@ -184,6 +188,9 @@ pub struct SessionRuntimeConfig {
     /// Which server these requests go to ([`Profile::endpoint_key`]); stamped
     /// on the provider state a reply carries.
     pub endpoint: String,
+    /// Stable cache routing key (e.g. derived from session ID) sent on APIs
+    /// that support `prompt_cache_key` such as OpenAI Responses.
+    pub prompt_cache_key: Option<String>,
 }
 
 impl SessionRuntimeConfig {
@@ -201,6 +208,7 @@ impl SessionRuntimeConfig {
             extra_body: profile.extra_body.clone(),
             reasoning_effort: profile.reasoning_effort,
             endpoint: profile.endpoint_key(),
+            prompt_cache_key: None,
         }
     }
 

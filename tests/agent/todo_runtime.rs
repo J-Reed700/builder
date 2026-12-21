@@ -159,6 +159,7 @@ async fn a_recorded_list_is_shown_and_reminds_every_later_request() {
             path: "a.txt".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
@@ -342,4 +343,68 @@ async fn an_unfinished_list_supersedes_extracted_next_actions() {
     assert!(!active.contains("EXTRACTED-PROPOSAL"), "{active}");
     let disabled = packet(false).await.unwrap().content.unwrap();
     assert!(disabled.contains("EXTRACTED-PROPOSAL"), "{disabled}");
+}
+
+#[tokio::test]
+async fn completion_gate_enforces_todos_and_code_verification_and_allows_readonly_qa() {
+    let mut gated_profile = Profile::default();
+    gated_profile.pipeline.turn_completion_gate = true;
+
+    // 1. Read-only Q&A passes straight through with zero gate rounds even when opted in.
+    let mut qa = Fixture::new();
+    let qa_agent = qa.agent(
+        gated_profile.clone(),
+        vec![Message::text(Role::Assistant, "It does X.")],
+    );
+    run(&mut qa, &qa_agent).await;
+    assert_eq!(qa_agent.provider.requests.lock().unwrap().len(), 1);
+
+    // 2. Opt-in active pending todo + unverified `.rs` edit blocks premature Done once,
+    //    injects factual receipt, then allows completion once verified & completed.
+    let mut f = Fixture::new();
+    std::fs::write(f.root.path().join("lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+    let agent = f.agent(
+        gated_profile,
+        vec![
+            call("r1", "read_file", json!({"path": "lib.rs"})),
+            call("p1", "todo_write", plan("in_progress", "pending")),
+            call(
+                "e1",
+                "edit_file",
+                json!({"path": "lib.rs", "old": "1", "new": "2"}),
+            ),
+            // Premature Done -> CompletionGatePolicy blocks and injects factual receipt!
+            Message::text(Role::Assistant, "Prematurely done."),
+            // Agent runs verification + marks todos completed, then finishes.
+            call(
+                "v1",
+                "shell",
+                json!({"command": "pytest --version || true"}),
+            ),
+            call("p2", "todo_write", plan("completed", "completed")),
+            Message::text(Role::Assistant, "Verified and finished."),
+        ],
+    );
+    run(&mut f, &agent).await;
+    let requests = agent.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    // Request after the rejected premature Done must carry the factual gate receipt.
+    let gate_req_text = serde_json::to_string(&requests[4].0).unwrap();
+    assert!(
+        gate_req_text.contains("[Completion gate check 1/2]"),
+        "{gate_req_text}"
+    );
+    assert!(gate_req_text.contains("lib.rs"), "{gate_req_text}");
+    assert!(
+        gate_req_text.contains("Todo list: 2 pending/in-progress items remain"),
+        "{gate_req_text}"
+    );
+    assert_eq!(
+        f.store
+            .messages(&f.session)
+            .unwrap()
+            .last()
+            .and_then(|m| m.content.as_deref()),
+        Some("Verified and finished.")
+    );
 }

@@ -996,6 +996,9 @@ mod tests {
             path: "a".into(),
             old: "a".into(),
             new: "b".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
         };
         assert_eq!(rules.verdict(&edit), Verdict::Pass);
     }
@@ -1010,6 +1013,7 @@ mod tests {
             path: "a".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         };
         assert!(matches!(rules.verdict(&read), Verdict::Deny(_)));
     }

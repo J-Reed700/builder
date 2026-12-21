@@ -16,7 +16,9 @@ use std::{
 
 mod backups;
 mod bg_shell;
+pub mod diagnostics;
 mod edit;
+pub mod hashline;
 mod patch;
 mod paths;
 mod policy;
@@ -37,7 +39,7 @@ pub use shell::{ShellFailure, ShellFailureKind};
 pub(crate) use spill::maybe_spill;
 pub use spill::{SPILL_THRESHOLD_BYTES, SpilledOutput};
 
-use edit::{format_patch_receipt, replace};
+use edit::{format_patch_receipt, replace_with_note};
 use paths::verify_no_symlink_ancestors;
 
 /// Largest file the file tools write, edit, back up or restore (reads stream
@@ -667,18 +669,58 @@ impl Workspace {
             Action::WriteFile { path, content } => {
                 let resolved = self.resolve(path)?;
                 let expected = self.observed_hash(&resolved);
-                self.record_write(&resolved, content, expected.as_deref(), mutations)?
+                let before_muts = mutations.len();
+                let receipt =
+                    self.record_write(&resolved, content, expected.as_deref(), mutations)?;
+                self.append_post_edit_diagnostics(
+                    receipt,
+                    &resolved,
+                    content,
+                    mutations.len() > before_muts,
+                )
+                .await
             }
-            Action::EditFile { path, old, new } => {
+            Action::EditFile {
+                path,
+                old,
+                new,
+                replace_all,
+                start_anchor,
+                end_anchor,
+            } => {
                 let path = self.resolve(path)?;
                 let expected = self.observed_hash(&path);
                 let content = self.read_bounded(&path, Some(MAX_FILE))?;
-                self.record_write(
+                let (updated, match_note) = if start_anchor.is_some() || end_anchor.is_some() {
+                    let file_edit = FileEdit {
+                        start_anchor: start_anchor.clone(),
+                        end_anchor: end_anchor.clone(),
+                        old: (!old.is_empty()).then_some(old.clone()),
+                        new: new.clone(),
+                        replace_all: replace_all.unwrap_or(false),
+                        ..FileEdit::default()
+                    };
+                    (patch::apply_edits(&content, &[file_edit])?.content, None)
+                } else {
+                    let outcome =
+                        replace_with_note(&content, old, new, replace_all.unwrap_or(false))?;
+                    (outcome.content, outcome.match_note)
+                };
+                let before_muts = mutations.len();
+                let mut receipt =
+                    self.record_write(&path, &updated, expected.as_deref(), mutations)?;
+                if mutations.len() > before_muts
+                    && let Some(note) = match_note
+                {
+                    receipt.push_str(&format!(" ({note})"));
+                }
+                self.append_post_edit_diagnostics(
+                    receipt,
                     &path,
-                    &replace(&content, old, new, false)?,
-                    expected.as_deref(),
-                    mutations,
-                )?
+                    &updated,
+                    mutations.len() > before_muts,
+                )
+                .await
             }
             Action::MultiEdit { path, edits } => {
                 ensure!(
@@ -690,7 +732,15 @@ impl Workspace {
                 let expected = self.observed_hash(&path);
                 let content =
                     patch::apply_edits(&self.read_bounded(&path, Some(MAX_FILE))?, edits)?.content;
-                self.record_write(&path, &content, expected.as_deref(), mutations)?
+                let before_muts = mutations.len();
+                let receipt = self.record_write(&path, &content, expected.as_deref(), mutations)?;
+                self.append_post_edit_diagnostics(
+                    receipt,
+                    &path,
+                    &content,
+                    mutations.len() > before_muts,
+                )
+                .await
             }
             Action::ApplyPatch { path, patch, edits } => match (patch.as_deref(), edits.as_deref())
             {
@@ -699,26 +749,42 @@ impl Workspace {
                     let content = self.read_bounded(&resolved, Some(MAX_FILE))?;
                     let outcome = patch::apply_unified_diff(&content, diff)?;
                     let expected = self.observed_hash(&resolved);
+                    let before_muts = mutations.len();
                     let receipt = self.record_write(
                         &resolved,
                         &outcome.content,
                         expected.as_deref(),
                         mutations,
                     )?;
-                    format_patch_receipt(receipt, &outcome)
+                    let receipt = format_patch_receipt(receipt, &outcome);
+                    self.append_post_edit_diagnostics(
+                        receipt,
+                        &resolved,
+                        &outcome.content,
+                        mutations.len() > before_muts,
+                    )
+                    .await
                 }
                 (None, Some(line_edits)) => {
                     let resolved = self.resolve(path)?;
                     let content = self.read_bounded(&resolved, Some(MAX_FILE))?;
                     let outcome = patch::apply_edits(&content, line_edits)?;
                     let expected = self.observed_hash(&resolved);
+                    let before_muts = mutations.len();
                     let receipt = self.record_write(
                         &resolved,
                         &outcome.content,
                         expected.as_deref(),
                         mutations,
                     )?;
-                    format_patch_receipt(receipt, &outcome)
+                    let receipt = format_patch_receipt(receipt, &outcome);
+                    self.append_post_edit_diagnostics(
+                        receipt,
+                        &resolved,
+                        &outcome.content,
+                        mutations.len() > before_muts,
+                    )
+                    .await
                 }
                 (Some(_), Some(_)) => {
                     bail!("apply_patch accepts either `patch` or `edits`, not both")
@@ -754,6 +820,22 @@ impl Workspace {
             }
         };
         Ok(truncate(output, MAX_OUTPUT))
+    }
+
+    async fn append_post_edit_diagnostics(
+        &self,
+        receipt: String,
+        resolved: &Path,
+        content: &str,
+        changed: bool,
+    ) -> String {
+        if !changed {
+            return receipt;
+        }
+        match diagnostics::collect_post_edit_diagnostics(&self.root, resolved, content).await {
+            Some(diag) => format!("{receipt}\n\n{diag}"),
+            None => receipt,
+        }
     }
 }
 

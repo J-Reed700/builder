@@ -47,6 +47,7 @@ async fn read(store: &mut Store, session: &str, workspace: &Workspace, id: &str)
             path: "rates.json".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();

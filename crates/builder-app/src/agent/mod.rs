@@ -3,6 +3,7 @@ mod allowance;
 mod calibration;
 mod compaction;
 pub mod completion;
+pub mod completion_gate;
 mod context_memory;
 mod events;
 mod execution;
@@ -10,6 +11,7 @@ pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
 pub(crate) use guard::implementation_started;
+pub use guard::{AgentGuard, FileOscillation};
 mod images;
 pub mod instructions;
 pub mod mcp_bridge;
@@ -50,8 +52,8 @@ use builder_tools::Workspace;
 pub use events::{AgentEvent, SubagentActivity, SummaryStage};
 pub use micro_compact::{
     ActiveTurnProtection, CompactionBudget, MICRO_COMPACT_BULKY_BYTES, MICRO_COMPACT_RECENT_ROUNDS,
-    MicroCompactPolicy, MicroCompactStats, micro_compact_messages_with_policy,
-    micro_compact_messages_with_seqs,
+    MaskWatermark, MicroCompactPolicy, MicroCompactStats, OUTBOUND_MASK_TARGET_PERCENT,
+    micro_compact_messages_with_policy, micro_compact_messages_with_seqs, watermark_target_tokens,
 };
 pub use routing::{
     MacroPhase, MacroPhaseRouter, RoleResolved, RoleRow, RoleTable, RoundSignal, RouteProposal,
@@ -242,6 +244,8 @@ pub struct Agent<P> {
     /// threshold. It is redone every round from the saved history, so it is
     /// reported once until the request falls below the threshold again.
     pub trim_reported: std::sync::atomic::AtomicBool,
+    /// KV-cache-safe discrete watermark of pinned outbound observation masks.
+    pub mask_watermark: std::sync::Mutex<micro_compact::MaskWatermark>,
 }
 
 impl<P> Agent<P> {
@@ -274,6 +278,7 @@ impl<P> Agent<P> {
             checkpoint_failed: Default::default(),
             review: None,
             trim_reported: Default::default(),
+            mask_watermark: Default::default(),
         }
     }
 
@@ -671,16 +676,34 @@ pub fn estimate_image_tokens(messages: &[Message], api: builder_config::Api) -> 
 /// reasoning counts too when the profile sends it back, as the request does.
 /// Pictures are not text and are counted by [`estimate_image_tokens`].
 pub fn estimate_history_text_tokens(messages: &[Message], profile: &Profile) -> usize {
-    let reasoning = if profile.sends_reasoning() {
-        messages
+    let reasoning = match profile.reasoning_history {
+        builder_config::ReasoningHistory::Strip => 0,
+        builder_config::ReasoningHistory::Send => messages
             .iter()
             .filter(|m| m.role == Role::Assistant)
             .filter_map(|m| m.reasoning.as_deref())
             .filter(|text| !text.trim().is_empty())
             .map(|text| text.len().div_ceil(2) + 8)
-            .sum()
-    } else {
-        0
+            .sum(),
+        builder_config::ReasoningHistory::CurrentTurn => {
+            let turn_start = messages
+                .iter()
+                .rposition(|m| {
+                    m.role == Role::User
+                        && !m
+                            .content
+                            .as_deref()
+                            .is_some_and(builder_core::domain::markers::is_non_turn_user_marker)
+                })
+                .map_or(0, |idx| idx + 1);
+            messages[turn_start..]
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .filter_map(|m| m.reasoning.as_deref())
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| text.len().div_ceil(2) + 8)
+                .sum()
+        }
     };
     estimate_tokens(messages) + reasoning
 }

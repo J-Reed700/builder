@@ -47,6 +47,14 @@ pub struct DetectedServer {
     pub language: &'static str,
 }
 
+/// One error-severity diagnostic returned by an already-warm LSP session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmDiagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LspKey {
     workspace_root: PathBuf,
@@ -66,8 +74,15 @@ struct LspSession {
     _group: crate::workspace::ProcessGroup,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    /// Persistent unread-byte buffer for cancel-safe JSON-RPC framing so a
+    /// timed-out diagnostic read never corrupts stdout or forces a session kill.
+    read_buf: Vec<u8>,
     next_id: u64,
     documents: HashMap<String, DocumentState>,
+    /// Latest `textDocument/publishDiagnostics` payload cached per URI with its
+    /// optional document version.
+    published_diagnostics: HashMap<String, (Option<i64>, Value)>,
+    languages: std::collections::HashSet<String>,
     last_used: Instant,
 }
 
@@ -140,7 +155,17 @@ impl LspSession {
             }),
         )
         .await?;
-        let initialized = response(&mut stdin, &mut stdout, 1, None).await?;
+        let mut read_buf = Vec::new();
+        let mut published_diagnostics = HashMap::new();
+        let initialized = response(
+            &mut stdin,
+            &mut stdout,
+            &mut read_buf,
+            &mut published_diagnostics,
+            1,
+            None,
+        )
+        .await?;
         ensure!(
             initialized.get("error").is_none(),
             "Language server rejected initialization"
@@ -164,8 +189,11 @@ impl LspSession {
             _group: group,
             stdin,
             stdout,
+            read_buf,
             next_id: 2,
             documents: HashMap::new(),
+            published_diagnostics,
+            languages: std::collections::HashSet::new(),
             last_used: Instant::now(),
         })
     }
@@ -174,9 +202,10 @@ impl LspSession {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    async fn sync_document(&mut self, uri: &str, language: &str, source: &str) -> Result<()> {
+    async fn sync_document(&mut self, uri: &str, language: &str, source: &str) -> Result<i64> {
+        self.languages.insert(language.to_owned());
         let hash = builder_core::domain::memory::digest(source.as_bytes());
-        match self.documents.get_mut(uri) {
+        let version = match self.documents.get_mut(uri) {
             None => {
                 send(
                     &mut self.stdin,
@@ -196,6 +225,7 @@ impl LspSession {
                 .await?;
                 self.documents
                     .insert(uri.to_owned(), DocumentState { version: 1, hash });
+                1
             }
             Some(state) if state.hash != hash => {
                 state.version += 1;
@@ -216,14 +246,16 @@ impl LspSession {
                     }),
                 )
                 .await?;
+                version
             }
-            Some(_) => {}
-        }
-        Ok(())
+            Some(state) => state.version,
+        };
+        Ok(version)
     }
 
     async fn run_feature(&mut self, params: QueryParams<'_>) -> Result<Value> {
-        self.sync_document(params.uri, params.language, params.source)
+        let doc_version = self
+            .sync_document(params.uri, params.language, params.source)
             .await?;
         let id = self.next_id;
         self.next_id += 1;
@@ -232,7 +264,14 @@ impl LspSession {
             SymbolFeature::Diagnostics => {
                 match tokio::time::timeout(
                     Duration::from_secs(params.diagnostic_wait_secs),
-                    response(&mut self.stdin, &mut self.stdout, id, Some(params.uri)),
+                    response(
+                        &mut self.stdin,
+                        &mut self.stdout,
+                        &mut self.read_buf,
+                        &mut self.published_diagnostics,
+                        id,
+                        Some((params.uri, Some(doc_version))),
+                    ),
                 )
                 .await
                 {
@@ -262,7 +301,15 @@ impl LspSession {
                     }),
                 )
                 .await?;
-                response(&mut self.stdin, &mut self.stdout, id, None).await?
+                response(
+                    &mut self.stdin,
+                    &mut self.stdout,
+                    &mut self.read_buf,
+                    &mut self.published_diagnostics,
+                    id,
+                    None,
+                )
+                .await?
             }
         };
         self.last_used = Instant::now();
@@ -277,7 +324,15 @@ impl LspSession {
                 json!({"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": Value::Null}),
             )
             .await;
-            let _ = response(&mut self.stdin, &mut self.stdout, id, None).await;
+            let _ = response(
+                &mut self.stdin,
+                &mut self.stdout,
+                &mut self.read_buf,
+                &mut self.published_diagnostics,
+                id,
+                None,
+            )
+            .await;
             let _ = send(
                 &mut self.stdin,
                 json!({"jsonrpc": "2.0", "method": "exit", "params": Value::Null}),
@@ -449,6 +504,105 @@ impl LspPool {
         let mut outstanding =
             std::mem::take(&mut *self.shutdowns.lock().unwrap_or_else(|e| e.into_inner()));
         while outstanding.join_next().await.is_some() {}
+    }
+
+    /// Query fresh Error-severity diagnostics from an ALREADY-WARM running LSP
+    /// session for `(workspace_root, resolved_path)` without EVER spawning a
+    /// new language server. Returns `None` immediately if no warm session is
+    /// running for that workspace/language, if its slot is currently busy, or
+    /// if no diagnostics arrive within `timeout`.
+    pub async fn warm_error_diagnostics(
+        &self,
+        workspace_root: &Path,
+        resolved_path: &Path,
+        source: &str,
+        timeout: Duration,
+    ) -> Option<Vec<WarmDiagnostic>> {
+        let language = language_id_for_path(resolved_path);
+        if language == "plaintext" {
+            return None;
+        }
+        let candidates: Vec<(String, SessionSlot)> = {
+            let map = self.slots.lock().await;
+            map.iter()
+                .filter(|(key, _)| key.workspace_root == workspace_root)
+                .map(|(key, slot)| (key.server.clone(), Arc::clone(slot)))
+                .collect()
+        };
+        let mut chosen = None;
+        for (server, slot) in candidates {
+            let Ok(mut guard) = slot.try_lock_owned() else {
+                continue;
+            };
+            let matches = guard.as_mut().is_some_and(|session| {
+                session.is_alive()
+                    && (server_matches_language(&server, language)
+                        || session.languages.contains(language))
+            });
+            if matches {
+                chosen = Some(guard);
+                break;
+            }
+        }
+        let uri = url::Url::from_file_path(resolved_path).ok()?.to_string();
+        let mut guard = chosen?;
+        let mut session = guard.take()?;
+        let id = session.next_id;
+        session.next_id += 1;
+        let started = Instant::now();
+        // Sync document inside the bounded timeout. A write error or stalled
+        // stdin pipe drops the session (cannot safely recover half-written stdin).
+        let doc_version = match tokio::time::timeout(
+            timeout,
+            session.sync_document(&uri, language, source),
+        )
+        .await
+        {
+            Ok(Ok(version)) => version,
+            Ok(Err(_)) | Err(_) => return None,
+        };
+        // Fast path: if the server already published diagnostics for this exact
+        // document version, return them immediately without blocking.
+        if let Some((Some(cached_ver), cached_payload)) = session.published_diagnostics.get(&uri)
+            && *cached_ver == doc_version
+        {
+            let payload = cached_payload.clone();
+            session.last_used = Instant::now();
+            *guard = Some(session);
+            return extract_warm_error_diagnostics(&payload);
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let read_result = tokio::time::timeout(
+            remaining,
+            response(
+                &mut session.stdin,
+                &mut session.stdout,
+                &mut session.read_buf,
+                &mut session.published_diagnostics,
+                id,
+                Some((&uri, Some(doc_version))),
+            ),
+        )
+        .await;
+        let payload = match read_result {
+            Ok(Ok(val)) => {
+                session.last_used = Instant::now();
+                *guard = Some(session);
+                val
+            }
+            // Cancel-safe buffered reader keeps partial stdout frames intact in
+            // `session.read_buf`, so a read timeout NEVER kills a warm LSP server!
+            Err(_) => {
+                if session.is_alive() {
+                    session.last_used = Instant::now();
+                    *guard = Some(session);
+                }
+                return None;
+            }
+            // Protocol/EOF error: drop the broken session.
+            Ok(Err(_)) => return None,
+        };
+        extract_warm_error_diagnostics(&payload)
     }
 
     /// Execute a semantic query using a warm pooled server (spawning or
@@ -776,6 +930,22 @@ fn command_on_path(name: &str) -> bool {
     false
 }
 
+fn server_matches_language(server: &str, language: &str) -> bool {
+    let lower = Path::new(server)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(server)
+        .to_ascii_lowercase();
+    match language {
+        "rust" => lower.contains("rust-analyzer"),
+        "python" => lower.contains("pyright") || lower.contains("pylsp") || lower.contains("ruff"),
+        "typescript" | "javascript" => lower.contains("typescript") || lower.contains("vtsls"),
+        "go" => lower.contains("gopls"),
+        "c" | "cpp" => lower.contains("clangd"),
+        _ => false,
+    }
+}
+
 fn language_id_for_path(path: &Path) -> &'static str {
     match path.extension().and_then(|s| s.to_str()) {
         Some("rs") => "rust",
@@ -834,41 +1004,96 @@ async fn send(input: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()>
     Ok(())
 }
 
-async fn receive(output: &mut (impl AsyncRead + Unpin)) -> Result<Value> {
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") {
-        ensure!(header.len() < 8192, "LSP headers exceed limit");
-        header.push(output.read_u8().await?);
+fn extract_warm_error_diagnostics(payload: &Value) -> Option<Vec<WarmDiagnostic>> {
+    let diags: Vec<WarmDiagnostic> = payload["diagnostics"]
+        .as_array()?
+        .iter()
+        .filter(|d| d["severity"].as_u64() == Some(1))
+        .take(10)
+        .filter_map(|d| {
+            let start = &d["range"]["start"];
+            let line = usize::try_from(start["line"].as_u64()?).ok()? + 1;
+            let col = usize::try_from(start["character"].as_u64()?).ok()? + 1;
+            let raw = d["message"].as_str()?;
+            let message = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!message.is_empty()).then_some(WarmDiagnostic { line, col, message })
+        })
+        .collect();
+    Some(diags)
+}
+
+/// Cancel-safe JSON-RPC frame reader backed by a persistent byte buffer.
+/// If dropped mid-await (e.g. on a bounded timeout), all bytes already read
+/// remain intact in `buf` so subsequent reads resume cleanly on the exact
+/// frame boundary without desynchronizing or killing the warm language server.
+async fn receive(output: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Result<Value> {
+    const MAX_HEADER_BYTES: usize = 8192;
+    const MAX_BODY_BYTES: usize = 1024 * 1024;
+    loop {
+        if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            ensure!(
+                header_end + 4 <= MAX_HEADER_BYTES,
+                "LSP headers exceed limit"
+            );
+            let header = std::str::from_utf8(&buf[..header_end + 4])?;
+            let mut lengths = header
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .map(|(_, value)| value.trim().parse::<usize>());
+            let length = lengths.next().context("Missing LSP content length")??;
+            ensure!(
+                lengths.next().is_none() && length <= MAX_BODY_BYTES,
+                "Duplicate or oversized LSP content length"
+            );
+            let frame_len = header_end + 4 + length;
+            if buf.len() >= frame_len {
+                let body = buf[header_end + 4..frame_len].to_vec();
+                buf.drain(..frame_len);
+                return Ok(serde_json::from_slice(&body)?);
+            }
+        } else {
+            ensure!(buf.len() < MAX_HEADER_BYTES, "LSP headers exceed limit");
+        }
+        let mut tmp = [0u8; 4096];
+        let n = output.read(&mut tmp).await?;
+        ensure!(n > 0, "Language server closed stdout unexpectedly");
+        buf.extend_from_slice(&tmp[..n]);
     }
-    let header = std::str::from_utf8(&header)?;
-    let mut lengths = header
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| value.trim().parse::<usize>());
-    let length = lengths.next().context("Missing LSP content length")??;
-    ensure!(
-        lengths.next().is_none() && length <= 1024 * 1024,
-        "Duplicate or oversized LSP content length"
-    );
-    let mut body = vec![0; length];
-    output.read_exact(&mut body).await?;
-    Ok(serde_json::from_slice(&body)?)
 }
 
 async fn response(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncRead + Unpin),
+    read_buf: &mut Vec<u8>,
+    published_diagnostics: &mut HashMap<String, (Option<i64>, Value)>,
     id: u64,
-    diagnostics: Option<&str>,
+    diagnostics: Option<(&str, Option<i64>)>,
 ) -> Result<Value> {
     for _ in 0..128 {
-        let message = receive(output).await?;
-        if diagnostics.is_some_and(|uri| {
-            message["method"] == "textDocument/publishDiagnostics"
-                && message["params"]["uri"] == uri
-        }) {
-            return Ok(message["params"].clone());
+        let message = receive(output, read_buf).await?;
+        if message["method"] == "textDocument/publishDiagnostics"
+            && let Some(uri) = message["params"]["uri"].as_str()
+        {
+            let version = message["params"].get("version").and_then(Value::as_i64);
+            published_diagnostics.insert(uri.to_owned(), (version, message["params"].clone()));
+            if let Some((target_uri, expected_version)) = diagnostics
+                && uri == target_uri
+            {
+                let version_matches = match expected_version {
+                    Some(expected) => version == Some(expected),
+                    None => true,
+                };
+                if version_matches {
+                    return Ok(message["params"].clone());
+                }
+            }
+            continue;
         }
         if message.get("method").is_none() && message["id"] == id {
             return Ok(message);
@@ -1366,5 +1591,123 @@ while True:
         let events = std::fs::read_to_string(&mock.events_log).unwrap();
         assert!(events.contains("shutdown"), "{events}");
         assert!(pool.shutdowns.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_error_diagnostics_preserves_live_session_on_bad_uri_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(&file, "fn alpha() {}\n").unwrap();
+        let mock = write_mock_lsp();
+        let workspace = Workspace::unenforced(dir.path()).unwrap();
+        let pool = LspPool::new(Duration::from_secs(60), 4);
+        let settings = builder_config::PipelineSettings::default();
+
+        // Warm the pool with a normal query.
+        pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
+            .await
+            .unwrap();
+        assert_eq!(pool.slots.lock().await.len(), 1);
+        let initial_spawns = std::fs::read_to_string(&mock.events_log)
+            .unwrap()
+            .lines()
+            .filter(|l| *l == "initialize")
+            .count();
+        assert_eq!(initial_spawns, 1);
+
+        // A relative path fails Url::from_file_path, and MUST NOT take or drop the live warm session.
+        let bad = pool
+            .warm_error_diagnostics(
+                workspace.root(),
+                Path::new("relative/lib.rs"),
+                "fn alpha() {}\n",
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(bad.is_none());
+        let slot = Arc::clone(pool.slots.lock().await.values().next().unwrap());
+        assert!(
+            slot.lock().await.is_some(),
+            "bad URI must not drop the live warm LSP session"
+        );
+
+        // On diagnostic read timeout, the cancel-safe buffered reader MUST keep
+        // the live warm session alive (never killing rust-analyzer on a 500ms edit timeout!).
+        let timed_out = pool
+            .warm_error_diagnostics(
+                workspace.root(),
+                &file,
+                "fn alpha() {}\n",
+                Duration::from_millis(5),
+            )
+            .await;
+        assert!(timed_out.is_none());
+        assert!(
+            slot.lock().await.is_some(),
+            "timed-out diagnostic read must preserve the live warm LSP session"
+        );
+
+        // A subsequent normal query MUST reuse the exact same warm session without respawning.
+        pool.query_with_settings(&workspace, &definition_request(&mock), &settings)
+            .await
+            .unwrap();
+        let after_spawns = std::fs::read_to_string(&mock.events_log)
+            .unwrap()
+            .lines()
+            .filter(|l| *l == "initialize")
+            .count();
+        assert_eq!(after_spawns, 1, "warm session must not have been restarted");
+        pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn response_ignores_stale_publish_diagnostics_versions() {
+        let stale = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///a.rs",
+                "version": 1,
+                "diagnostics": [{"severity": 1, "range": {"start": {"line": 0, "character": 0}}, "message": "stale"}]
+            }
+        });
+        let fresh = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///a.rs",
+                "version": 2,
+                "diagnostics": [{"severity": 1, "range": {"start": {"line": 2, "character": 4}}, "message": "fresh"}]
+            }
+        });
+        let frame = |v: &Value| {
+            let body = serde_json::to_vec(v).unwrap();
+            let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+            out.extend_from_slice(&body);
+            out
+        };
+        let mut wire = frame(&stale);
+        wire.extend_from_slice(&frame(&fresh));
+
+        let mut sink = Vec::new();
+        let mut cursor = std::io::Cursor::new(wire);
+        let mut read_buf = Vec::new();
+        let mut published = HashMap::new();
+        let payload = response(
+            &mut sink,
+            &mut cursor,
+            &mut read_buf,
+            &mut published,
+            99,
+            Some(("file:///a.rs", Some(2))),
+        )
+        .await
+        .unwrap();
+        let diags = extract_warm_error_diagnostics(&payload).unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "fresh");
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].col, 5);
     }
 }

@@ -21,15 +21,40 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Reasoning items to send back, from the turn's stored state.
-fn reasoning_items<'a>(
-    message: &'a Message,
-    runtime: &SessionRuntimeConfig,
-) -> impl Iterator<Item = &'a Value> {
+fn reasoning_items<'a>(message: &'a Message, runtime: &SessionRuntimeConfig) -> &'a [Value] {
     message
         .provider_state_for(Api::OpenAiResponses, &runtime.model, &runtime.endpoint)
         .and_then(|data| data["reasoning"].as_array())
-        .into_iter()
-        .flatten()
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Optional exact interleaved item order stored alongside encrypted reasoning.
+fn replay_sequence<'a>(
+    message: &'a Message,
+    runtime: &SessionRuntimeConfig,
+) -> Option<&'a [Value]> {
+    message
+        .provider_state_for(Api::OpenAiResponses, &runtime.model, &runtime.endpoint)
+        .and_then(|data| data["sequence"].as_array())
+        .map(Vec::as_slice)
+        .filter(|seq| !seq.is_empty())
+}
+
+fn encode_function_call(call: &ToolCall) -> Value {
+    json!({
+        "type": "function_call",
+        "call_id": call.id,
+        "name": call.function.name,
+        "arguments": call.function.arguments,
+    })
+}
+
+fn encode_assistant_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    })
 }
 
 pub(super) fn encode(
@@ -60,21 +85,41 @@ pub(super) fn encode(
                 input.push(item);
             }
             Role::Assistant => {
-                input.extend(reasoning_items(message, runtime).cloned());
-                if let Some(text) = message.content.as_deref().filter(|t| !t.is_empty()) {
-                    input.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}],
-                    }));
-                }
-                for call in &message.tool_calls {
-                    input.push(json!({
-                        "type": "function_call",
-                        "call_id": call.id,
-                        "name": call.function.name,
-                        "arguments": call.function.arguments,
-                    }));
+                let reasoning = reasoning_items(message, runtime);
+                if let Some(sequence) = replay_sequence(message, runtime) {
+                    for entry in sequence {
+                        match entry["type"].as_str() {
+                            Some("reasoning") => {
+                                if let Some(idx) = entry["idx"].as_u64()
+                                    && let Some(item) = reasoning.get(idx as usize)
+                                {
+                                    input.push(item.clone());
+                                }
+                            }
+                            Some("message") => {
+                                if let Some(text) = entry["text"].as_str().filter(|t| !t.is_empty())
+                                {
+                                    input.push(encode_assistant_message(text));
+                                }
+                            }
+                            Some("function_call") => {
+                                if let Some(idx) = entry["idx"].as_u64()
+                                    && let Some(call) = message.tool_calls.get(idx as usize)
+                                {
+                                    input.push(encode_function_call(call));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    input.extend(reasoning.iter().cloned());
+                    if let Some(text) = message.content.as_deref().filter(|t| !t.is_empty()) {
+                        input.push(encode_assistant_message(text));
+                    }
+                    for call in &message.tool_calls {
+                        input.push(encode_function_call(call));
+                    }
                 }
             }
             Role::Tool => {
@@ -99,6 +144,13 @@ pub(super) fn encode(
         // A coding agent's conversation is not kept on the server.
         "store": false,
     });
+    if let Some(cache_key) = runtime
+        .prompt_cache_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
+        body["prompt_cache_key"] = Value::String(cache_key.to_owned());
+    }
     if let Some(instructions) = instructions {
         body["instructions"] = Value::String(instructions);
     }
@@ -232,8 +284,11 @@ fn function_call(item: &Value) -> std::result::Result<ToolCall, Failure> {
 struct Parts {
     content: String,
     reasoning: String,
-    /// Encrypted reasoning items to send back with the turn.
-    items: Vec<Value>,
+    /// Encrypted reasoning items keyed by `output_index` to preserve exact
+    /// interleaved order alongside messages and tool calls.
+    items: BTreeMap<u64, Value>,
+    /// Assistant message text keyed by `output_index`.
+    messages: BTreeMap<u64, String>,
     calls: BTreeMap<u64, ToolCall>,
     thinking: bool,
     usage: Option<Usage>,
@@ -251,8 +306,52 @@ impl Parts {
         if let Some(failure) = self.incomplete {
             return Err(failure);
         }
-        let mut tool_calls: Vec<ToolCall> = std::mem::take(&mut self.calls).into_values().collect();
+        let mut reasoning_vec = Vec::with_capacity(self.items.len());
+        let mut reasoning_pos = HashMap::with_capacity(self.items.len());
+        for (out_idx, item) in std::mem::take(&mut self.items) {
+            reasoning_pos.insert(out_idx, reasoning_vec.len());
+            reasoning_vec.push(item);
+        }
+        let mut tool_calls = Vec::with_capacity(self.calls.len());
+        let mut call_pos = HashMap::with_capacity(self.calls.len());
+        for (out_idx, call) in std::mem::take(&mut self.calls) {
+            call_pos.insert(out_idx, tool_calls.len());
+            tool_calls.push(call);
+        }
         normalize_tool_calls(&mut tool_calls);
+
+        let mut all_indices: Vec<u64> = reasoning_pos
+            .keys()
+            .chain(self.messages.keys())
+            .chain(call_pos.keys())
+            .copied()
+            .collect();
+        all_indices.sort_unstable();
+        all_indices.dedup();
+        let mut sequence = Vec::with_capacity(all_indices.len());
+        for out_idx in all_indices {
+            if let Some(&idx) = reasoning_pos.get(&out_idx) {
+                sequence.push(json!({"type": "reasoning", "idx": idx}));
+            }
+            if let Some(text) = self.messages.get(&out_idx)
+                && !text.is_empty()
+            {
+                sequence.push(json!({"type": "message", "text": text}));
+            }
+            if let Some(&idx) = call_pos.get(&out_idx) {
+                sequence.push(json!({"type": "function_call", "idx": idx}));
+            }
+        }
+        if self.messages.is_empty() && !self.content.is_empty() {
+            sequence.push(json!({"type": "message", "text": self.content}));
+        }
+
+        let provider_state = (!reasoning_vec.is_empty()).then(|| ProviderState {
+            api: Api::OpenAiResponses,
+            model: None,
+            endpoint: None,
+            data: json!({"reasoning": reasoning_vec, "sequence": sequence}),
+        });
         let message = Message {
             images: vec![],
             role: Role::Assistant,
@@ -260,12 +359,7 @@ impl Parts {
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             tool_calls,
             tool_call_id: None,
-            provider_state: (!self.items.is_empty()).then(|| ProviderState {
-                api: Api::OpenAiResponses,
-                model: None,
-                endpoint: None,
-                data: json!({"reasoning": self.items}),
-            }),
+            provider_state,
         };
         validate(&message, self.thinking).map_err(Failure::validation)?;
         Ok(Reply {
@@ -295,6 +389,7 @@ pub(super) fn parse(
         _ => {}
     }
     for (index, item) in value["output"].as_array().into_iter().flatten().enumerate() {
+        let out_idx = index as u64;
         match item["type"].as_str() {
             Some("reasoning") => {
                 parts.thinking = true;
@@ -304,9 +399,10 @@ pub(super) fn parse(
                     emit(Event::Reasoning(text.clone()));
                     parts.reasoning.push_str(&text);
                 }
-                parts.items.push(item.clone());
+                parts.items.insert(out_idx, item.clone());
             }
             Some("message") => {
+                let mut msg_text = String::new();
                 for part in item["content"].as_array().into_iter().flatten() {
                     let text = match part["type"].as_str() {
                         Some("output_text") => part["text"].as_str(),
@@ -316,11 +412,15 @@ pub(super) fn parse(
                     if let Some(text) = text.filter(|t| !t.is_empty()) {
                         emit(Event::Delta(text.to_owned()));
                         parts.content.push_str(text);
+                        msg_text.push_str(text);
                     }
+                }
+                if !msg_text.is_empty() {
+                    parts.messages.insert(out_idx, msg_text);
                 }
             }
             Some("function_call") => {
-                parts.calls.insert(index as u64, function_call(item)?);
+                parts.calls.insert(out_idx, function_call(item)?);
             }
             _ => {}
         }
@@ -442,6 +542,13 @@ impl StreamState {
             Some("response.output_text.delta") => {
                 if let Some(delta) = value["delta"].as_str().filter(|d| !d.is_empty()) {
                     self.streamed.insert(Self::key(&value));
+                    if let Ok(index) = self.index(&value) {
+                        self.parts
+                            .messages
+                            .entry(index)
+                            .or_default()
+                            .push_str(delta);
+                    }
                     self.parts.content.push_str(delta);
                     emit(Event::Delta(delta.to_owned()));
                 }
@@ -450,6 +557,9 @@ impl StreamState {
                 if let Some(text) = value["text"].as_str()
                     && !self.streamed.contains(&Self::key(&value))
                 {
+                    if let Ok(index) = self.index(&value) {
+                        self.parts.messages.entry(index).or_default().push_str(text);
+                    }
                     self.parts.content.push_str(text);
                     emit(Event::Delta(text.to_owned()));
                 }
@@ -477,7 +587,18 @@ impl StreamState {
             Some("response.output_item.done") => {
                 let item = &value["item"];
                 match item["type"].as_str() {
-                    Some("reasoning") => self.parts.items.push(item.clone()),
+                    Some("reasoning") => {
+                        let fallback = self
+                            .parts
+                            .items
+                            .keys()
+                            .chain(self.parts.messages.keys())
+                            .chain(self.parts.calls.keys())
+                            .max()
+                            .map_or(0, |max_idx| max_idx.saturating_add(1));
+                        let index = self.index(&value).unwrap_or(fallback);
+                        self.parts.items.insert(index, item.clone());
+                    }
                     Some("function_call") => {
                         let index = self.index(&value)?;
                         *self.call(index, emit) = function_call(item)?;
@@ -1084,5 +1205,101 @@ mod tests {
             let (reply, _) = stream_events(std::slice::from_ref(&event));
             assert_eq!(reply.unwrap_err().retry, retry, "{event}");
         }
+    }
+
+    #[test]
+    fn prompt_cache_key_is_forwarded_when_present() {
+        let mut config = runtime("o3", Some(ReasoningEffort::High));
+        assert!(
+            body(&config, &user(), &[])
+                .get("prompt_cache_key")
+                .is_none()
+        );
+        config.prompt_cache_key = Some("builder-session-123".into());
+        assert_eq!(
+            body(&config, &user(), &[])["prompt_cache_key"],
+            "builder-session-123"
+        );
+    }
+
+    #[test]
+    fn interleaved_reasoning_message_and_function_call_order_is_preserved() {
+        let response = json!({
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC_1", "summary": [{"type": "summary_text", "text": "first "}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking file."}]},
+                {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"},
+                {"type": "reasoning", "id": "rs_2", "encrypted_content": "ENC_2", "summary": [{"type": "summary_text", "text": "second"}]},
+                {"type": "function_call", "call_id": "call_2", "name": "read_file", "arguments": "{\"path\":\"b.rs\"}"}
+            ]
+        });
+        let mut msg = parse(&response, &mut |_| {}).unwrap().message;
+        let config = runtime("o3", Some(ReasoningEffort::High));
+        crate::protocol::stamp_state(&mut msg, &config);
+        let history = [
+            Message::text(Role::User, "go"),
+            msg,
+            Message::tool("call_1", "a".into()),
+            Message::tool("call_2", "b".into()),
+        ];
+        let encoded = body(&config, &history, &[]);
+        let input = encoded["input"].as_array().unwrap();
+        let types: Vec<&str> = input[1..6]
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "reasoning",
+                "message",
+                "function_call",
+                "reasoning",
+                "function_call"
+            ]
+        );
+        assert_eq!(input[1]["id"], "rs_1");
+        assert_eq!(input[3]["call_id"], "call_1");
+        assert_eq!(input[4]["id"], "rs_2");
+        assert_eq!(input[5]["call_id"], "call_2");
+    }
+
+    #[test]
+    fn streamed_unindexed_reasoning_and_text_never_collide_or_drop_items() {
+        // Case 1: output_text.delta at index 0, function_call at index 1, then
+        // reasoning done WITHOUT output_index -> fallback must use max+1 (2),
+        // never colliding at 0 and dropping the message.
+        let events = [
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "Checking."}),
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": ""}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}),
+            json!({"type": "response.output_item.done", "item": {"type": "reasoning", "id": "rs_late", "encrypted_content": "ENC"}}),
+            json!({"type": "response.completed", "response": {}}),
+        ];
+        let (reply, _) = stream_events(&events);
+        let msg = reply.unwrap().message;
+        let seq = msg.provider_state.as_ref().unwrap().data["sequence"]
+            .as_array()
+            .unwrap();
+        let types: Vec<&str> = seq.iter().map(|s| s["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["message", "function_call", "reasoning"]);
+
+        // Case 2: unindexed text delta (no output_index) alongside reasoning ->
+        // fallback message entry must still appear in sequence.
+        let unindexed_text_events = [
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_0", "encrypted_content": "ENC"}}),
+            json!({"type": "response.output_text.delta", "delta": "Unindexed hello."}),
+            json!({"type": "response.completed", "response": {}}),
+        ];
+        let (reply2, _) = stream_events(&unindexed_text_events);
+        let msg2 = reply2.unwrap().message;
+        let seq2 = msg2.provider_state.as_ref().unwrap().data["sequence"]
+            .as_array()
+            .unwrap();
+        assert_eq!(seq2.len(), 2);
+        assert_eq!(seq2[0]["type"], "reasoning");
+        assert_eq!(seq2[1]["type"], "message");
+        assert_eq!(seq2[1]["text"], "Unindexed hello.");
     }
 }

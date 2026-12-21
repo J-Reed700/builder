@@ -1328,14 +1328,19 @@ async fn chats_open_in_folders_under_the_root_and_never_outside() {
 }
 
 #[tokio::test]
-async fn reasoning_and_explanations_reach_the_browser_but_reasoning_is_not_sent_back() {
+async fn reasoning_and_explanations_reach_the_browser_and_replay_within_active_turn_only() {
     // A thinking model explains itself, calls a tool, then answers. The browser
-    // gets the explanation and the reasoning; the next model request gets the
-    // explanation only.
+    // gets the explanation and the reasoning. Under default `CurrentTurn`,
+    // reasoning replays inside the active tool turn (request 2) and is stripped
+    // once the next user turn starts (request 3).
     let mut call = write_call();
     call["content"] = json!("I will write the result file first.");
     call["reasoning_content"] = json!("The user wants the file; write it before answering.");
-    let host = Host::new(vec![call, answer("Done")], ApprovalMode::Trust).await;
+    let host = Host::new(
+        vec![call, answer("Done"), answer("Follow-up done")],
+        ApprovalMode::Trust,
+    )
+    .await;
     let response = host.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":null,"operation":{"action":"message","prompt":"Do the fixture task"}})).await;
     assert_eq!(response.status(), 202);
     let run: Value = response.json().await.unwrap();
@@ -1354,17 +1359,37 @@ async fn reasoning_and_explanations_reach_the_browser_but_reasoning_is_not_sent_
         assistant["reasoning"],
         "The user wants the file; write it before answering."
     );
+    // Start a second user turn so we also verify prior-turn reasoning is stripped.
+    let followup = host.post("run", json!({"request_id":uuid::Uuid::new_v4().to_string(),"session":id,"operation":{"action":"message","prompt":"Next question"}})).await;
+    assert_eq!(followup.status(), 202);
+    host.phase(&["complete"]).await;
+
     let requests = host.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
+    // Active turn (request 2): reasoning_content replays for the active tool loop.
     let second = requests[1]["messages"].as_array().unwrap();
-    let echoed = second
+    let active_echoed = second
         .iter()
         .find(|m| m["role"] == "assistant")
         .expect("assistant turn is replayed to the model");
-    assert_eq!(echoed["content"], "I will write the result file first.");
-    // Reasoning stays in the transcript, not the prompt: on llama.cpp too, it
-    // would be most of a long run's prompt and buys no cache reuse.
-    assert!(echoed.get("reasoning_content").is_none() && echoed.get("reasoning").is_none());
+    assert_eq!(
+        active_echoed["content"],
+        "I will write the result file first."
+    );
+    assert_eq!(
+        active_echoed["reasoning_content"],
+        "The user wants the file; write it before answering."
+    );
+    assert!(active_echoed.get("reasoning").is_none());
+    // Next user turn (request 3): completed prior turn's reasoning is stripped.
+    let third = requests[2]["messages"].as_array().unwrap();
+    let prior_echoed = third
+        .iter()
+        .find(|m| m["role"] == "assistant" && m["content"] == "I will write the result file first.")
+        .expect("prior assistant turn is present");
+    assert!(
+        prior_echoed.get("reasoning_content").is_none() && prior_echoed.get("reasoning").is_none()
+    );
 }
 
 #[tokio::test]

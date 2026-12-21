@@ -401,7 +401,7 @@ impl<P: Provider> Agent<P> {
     /// Whether a decoded call is guaranteed not to change the workspace.
     fn side_effect_free(&self, action: &Result<Action>) -> bool {
         match action {
-            Ok(action) if action.is_inspection() => true,
+            Ok(action) if action.is_parallel_safe_read() => true,
             Ok(Action::Subagent {
                 isolation,
                 apply_patch,
@@ -866,6 +866,64 @@ impl<P: Provider> Agent<P> {
                     Err(error) => Err(error.into()),
                 },
                 Ok(Action::ReadSkill { name, file }) => self.read_skill(name, file.as_deref()),
+                Ok(Action::ShellLogs { id, tail_lines }) => {
+                    self.workspace.bg_shells().logs(id, *tail_lines)
+                }
+                Ok(Action::CodeSearch { query, limit }) => match store.reopen() {
+                    Ok(mut reopened) => {
+                        crate::code_index::search(
+                            &mut reopened,
+                            &self.session,
+                            &self.workspace,
+                            self.memory.as_ref().map(|memory| memory.embeddings()),
+                            &self.profile.pipeline,
+                            query,
+                            *limit,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                },
+                Ok(action @ (Action::MemorySearch { .. } | Action::MemoryGet { .. })) => {
+                    match (&self.memory, store.reopen()) {
+                        (Some(memory), Ok(mut reopened)) => {
+                            memory
+                                .execute_with_settings(
+                                    &mut reopened,
+                                    &self.session,
+                                    &self.workspace,
+                                    action,
+                                    Some(&self.profile.pipeline),
+                                )
+                                .await
+                        }
+                        (None, _) => Err(anyhow::anyhow!("Memory is disabled")),
+                        (_, Err(error)) => Err(error),
+                    }
+                }
+                Ok(Action::Research { request }) => {
+                    if self.memory.is_none()
+                        && matches!(
+                            request,
+                            builder_core::domain::research::Request::Recall { .. }
+                        )
+                    {
+                        Err(anyhow::anyhow!(
+                            "Memory is disabled; procedural learning/recall is unavailable"
+                        ))
+                    } else {
+                        crate::research::execute_with_settings(
+                            &self.provider,
+                            store,
+                            &self.session,
+                            &self.workspace,
+                            request,
+                            self.effective_context().await,
+                            &self.profile.pipeline,
+                        )
+                        .await
+                    }
+                }
                 Ok(action) => {
                     let workspace = self.workspace.clone();
                     let cloned = action.clone();

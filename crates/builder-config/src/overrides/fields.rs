@@ -250,7 +250,7 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
     scalar_spec!("connect_timeout_secs", Host, "HTTP connect timeout in seconds", connect_timeout_secs, parse_int::<u64>),
     scalar_spec!("idle_timeout_secs", Host, "HTTP stream/read idle timeout in seconds", idle_timeout_secs, parse_int::<u64>),
     scalar_spec!("request_timeout_secs", Host, "Total HTTP request timeout in seconds", request_timeout_secs, parse_int::<u64>),
-    scalar_spec!("reasoning_history", Model, "Include prior assistant reasoning in prompts: send or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
+    scalar_spec!("reasoning_history", Model, "Include prior assistant reasoning in prompts: current_turn, send, or strip", reasoning_history, parse_reasoning_history, format_reasoning_history),
     opt_field_spec!("reasoning_effort", Model, Scalar, "Reasoning effort: none, minimal, low, medium, high, xhigh or max (or unset for the model's default); /effort shows what a level sends", reasoning_effort,
         parse: parse_reasoning_effort, format: ReasoningEffort::to_string, clears: is_unset_or_auto,
         read: |p| p.reasoning_effort, write: |p, v| p.reasoning_effort = v),
@@ -508,14 +508,16 @@ fn format_api(api: &Api) -> String {
 fn parse_reasoning_history(_: &str, s: &str) -> Result<ReasoningHistory> {
     match s.to_ascii_lowercase().as_str() {
         "send" => Ok(ReasoningHistory::Send),
+        "current_turn" | "current-turn" => Ok(ReasoningHistory::CurrentTurn),
         "strip" => Ok(ReasoningHistory::Strip),
-        _ => bail!("reasoning_history must be 'send' or 'strip'"),
+        _ => bail!("reasoning_history must be 'current_turn', 'send', or 'strip'"),
     }
 }
 
 fn format_reasoning_history(h: &ReasoningHistory) -> String {
     match h {
         ReasoningHistory::Send => "send",
+        ReasoningHistory::CurrentTurn => "current_turn",
         ReasoningHistory::Strip => "strip",
     }
     .into()

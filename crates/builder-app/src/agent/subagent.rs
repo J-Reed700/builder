@@ -684,12 +684,21 @@ impl<P: Provider> Agent<P> {
         allowance: &mut OutputAllowance,
     ) -> Result<String> {
         store.interrupt_turn(&self.session, Some(CONCLUDE))?;
-        let messages = store.messages(&self.session)?;
+        let raw_messages = store.messages(&self.session)?;
         let runtime = SessionRuntimeConfig::from_profile(&self.profile);
         let context_tokens = self.effective_context().await;
         // The report is a new response, even after a run that stopped on a
         // retried one.
         allowance.next_response();
+        allowance.fit_to(context_tokens);
+        // Trim oversized middle tool rounds if the child's history grew right
+        // up to the context ceiling so `report()` never deadlocks on overflow.
+        let max_input = context_tokens
+            .saturating_sub(allowance.tokens().saturating_add(CONTEXT_HEADROOM))
+            .max(1024);
+        let messages = trim_messages_for_report(&raw_messages, max_input, |slice| {
+            self.tool_free_tokens(store, slice)
+        });
         let (attempt, message) = loop {
             let attempt = store.begin_attempt(&self.session)?;
             let mut tally = usage::Tally::default();
@@ -736,6 +745,69 @@ impl<P: Provider> Agent<P> {
             .filter(|text| !text.trim().is_empty())
             .context("Subagent returned an empty report")
     }
+}
+
+/// Drop the oldest middle rounds (preserving leading system messages, the
+/// initial delegated user prompt, and the trailing conclusion request plus as
+/// many recent rounds as fit) when a subagent's report request would otherwise
+/// exceed `max_input_tokens`.
+///
+/// The omission notice is placed strictly in the leading `Role::System` prefix
+/// (never after `Role::User`), keeping strict-alternation Jinja templates on
+/// `llama.cpp`/vLLM valid.
+fn trim_messages_for_report(
+    messages: &[Message],
+    max_input_tokens: usize,
+    measure: impl Fn(&[Message]) -> usize,
+) -> Vec<Message> {
+    if measure(messages) <= max_input_tokens || messages.len() <= 3 {
+        return messages.to_vec();
+    }
+    let system_end = messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let head_end = (system_end + 1).min(messages.len().saturating_sub(1));
+    let tail_start = messages.len() - 1;
+    if head_end >= tail_start {
+        return messages.to_vec();
+    }
+    let middle = &messages[head_end..tail_start];
+    let mut keep_from = 0usize;
+    while keep_from < middle.len() {
+        keep_from += 1;
+        // Advance past orphan tool results so the retained tail starts cleanly
+        // on an assistant/user boundary.
+        while keep_from < middle.len() && middle[keep_from].role == Role::Tool {
+            keep_from += 1;
+        }
+        let mut candidate = Vec::with_capacity(head_end + 1 + (middle.len() - keep_from) + 1);
+        candidate.extend_from_slice(&messages[..system_end]);
+        candidate.push(Message::text(
+            Role::System,
+            format!(
+                "[Builder runtime: omitted {keep_from} earlier tool/assistant message(s) so this final report fits the context window.]"
+            ),
+        ));
+        candidate.extend_from_slice(&messages[system_end..head_end]);
+        candidate.extend_from_slice(&middle[keep_from..]);
+        candidate.push(messages[tail_start].clone());
+        if measure(&candidate) <= max_input_tokens {
+            return candidate;
+        }
+    }
+    let mut minimal = Vec::with_capacity(head_end + 2);
+    minimal.extend_from_slice(&messages[..system_end]);
+    minimal.push(Message::text(
+        Role::System,
+        format!(
+            "[Builder runtime: omitted {} earlier tool/assistant message(s) so this final report fits the context window.]",
+            middle.len()
+        ),
+    ));
+    minimal.extend_from_slice(&messages[system_end..head_end]);
+    minimal.push(messages[tail_start].clone());
+    minimal
 }
 
 /// Produce a child agent's final report text after `run_until` finishes.
@@ -2215,6 +2287,56 @@ mod child_model_tests {
         assert_eq!(
             agent.provider.asked.lock().unwrap().as_slice(),
             [("big".to_owned(), 5_000)]
+        );
+    }
+
+    #[test]
+    fn trim_messages_for_report_never_places_system_message_after_user() {
+        let big = "x".repeat(4_000);
+        let mut messages = vec![
+            Message::text(Role::System, "You are a subagent."),
+            Message::text(Role::User, "Investigate parser"),
+        ];
+        for i in 0..4 {
+            let mut call = Message::text(Role::Assistant, "");
+            call.tool_calls.push(ToolCall {
+                id: format!("c{i}"),
+                kind: "function".into(),
+                function: Function {
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            });
+            messages.push(call);
+            messages.push(Message::tool(&format!("c{i}"), big.clone()));
+        }
+        messages.push(Message::text(Role::User, CONCLUDE));
+
+        let trimmed = trim_messages_for_report(&messages, 3_000, |slice| {
+            crate::agent::estimate_tokens(slice)
+        });
+        assert!(trimmed.len() < messages.len());
+        assert_eq!(trimmed.last().unwrap().content.as_deref(), Some(CONCLUDE));
+        // Every System message must precede the first User message (strict Jinja templates).
+        let first_user = trimmed
+            .iter()
+            .position(|m| m.role == Role::User)
+            .expect("initial user prompt preserved");
+        assert!(
+            trimmed[..first_user].iter().all(|m| m.role == Role::System),
+            "prefix before first user must be System"
+        );
+        assert!(
+            trimmed[first_user..].iter().all(|m| m.role != Role::System),
+            "no mid-conversation System message may appear after Role::User"
+        );
+        assert!(
+            trimmed[..first_user].iter().any(|m| m
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("omitted")),
+            "omission notice should appear in leading System prefix"
         );
     }
 }

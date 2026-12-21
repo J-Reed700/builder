@@ -254,6 +254,7 @@ async fn episodic_extraction_learns_from_user_corrections_shell_fixes_and_ranks_
             path: "build.rs".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();
