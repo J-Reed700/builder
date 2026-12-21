@@ -402,7 +402,14 @@ impl<'a> Chat<'a> {
             _ if let Some(args) = arguments(line, "/routing") => {
                 self.pause_upkeep().await;
                 reported(
-                    handle_routing_command(args, self.agent, self.store, &mut self.state).await,
+                    handle_routing_command(
+                        args,
+                        self.plain,
+                        self.agent,
+                        self.store,
+                        &mut self.state,
+                    )
+                    .await,
                 );
             }
             _ if arguments(line, "/rewind").is_some() => {
