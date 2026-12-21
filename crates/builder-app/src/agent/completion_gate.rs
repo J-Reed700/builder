@@ -61,13 +61,16 @@ pub struct CompletionGatePolicy;
 impl CompletionGatePolicy {
     /// Collect deterministic facts from the active user turn (everything after
     /// the latest real `Role::User` message).
+    ///
+    /// When `check_todos` is true, pending `todo_write` items are scoped
+    /// strictly to todos created or updated within this active turn (never
+    /// stale prior-turn lists). Denied or uncertain calls are excluded strictly
+    /// by stored [`ToolOutcome::Denied`] / [`ToolOutcome::Uncertain`].
     pub fn collect_facts(
         history: &[Message],
         outcomes: &HashMap<String, ToolOutcome>,
-        todos: Option<&TodoList>,
+        check_todos: bool,
     ) -> CompletionGateFacts {
-        let pending_todos =
-            todos.map_or(0, |list| list.items.len().saturating_sub(list.completed()));
         let turn_start = history
             .iter()
             .rposition(|m| {
@@ -79,6 +82,12 @@ impl CompletionGatePolicy {
             })
             .map_or(0, |idx| idx + 1);
         let slice = &history[turn_start..];
+        let pending_todos = if check_todos {
+            TodoList::latest(slice, outcomes)
+                .map_or(0, |list| list.items.len().saturating_sub(list.completed()))
+        } else {
+            0
+        };
         let results: HashMap<&str, &str> = slice
             .iter()
             .filter(|m| m.role == Role::Tool)
@@ -102,15 +111,7 @@ impl CompletionGatePolicy {
                 let Some(&outcome) = outcomes.get(&call.id) else {
                     continue;
                 };
-                if results.get(call.id.as_str()).is_some_and(|text| {
-                    text.starts_with(super::PLAN_MODE_REFUSAL_PREFIX)
-                        || text.starts_with("NOT RUN:")
-                        || text.contains("DENIED:")
-                        || text.contains("NEEDS APPROVAL:")
-                        || text.contains("Blocked by")
-                        || text.contains("disabled by pipeline configuration")
-                        || super::handed_off(text)
-                }) {
+                if matches!(outcome, ToolOutcome::Denied | ToolOutcome::Uncertain) {
                     continue;
                 }
                 let Ok(action) = Action::from_call(call) else {
@@ -194,13 +195,13 @@ impl CompletionGatePolicy {
     pub fn evaluate(
         history: &[Message],
         outcomes: &HashMap<String, ToolOutcome>,
-        todos: Option<&TodoList>,
+        check_todos: bool,
         passes_used: usize,
     ) -> GateDecision {
         if passes_used >= MAX_GATE_PASSES {
             return GateDecision::Allow;
         }
-        let facts = Self::collect_facts(history, outcomes, todos);
+        let facts = Self::collect_facts(history, outcomes, check_todos);
         if facts.is_clean() {
             return GateDecision::Allow;
         }
@@ -266,8 +267,10 @@ pub(super) fn is_verification_call(call: &ToolCall) -> bool {
     }
 }
 
-/// Recognize standard verification/test/build/typecheck/lint shell invocations
-/// across Rust, Python, JS/TS, Go, .NET, Java, C/C++, Ruby, Elixir, and Zig.
+/// Recognize standard verification/test/typecheck/lint shell invocations using
+/// exact tokenized word matching across Rust, Python, JS/TS, Go, .NET, Java,
+/// C/C++, Ruby, Elixir, and Zig. Plain formatters and plain builds (`cargo fmt`,
+/// `cargo build`, `make build`) do not count as verification.
 pub fn is_verification_shell_command(command: &str) -> bool {
     for segment in split_shell_segments(command) {
         let tokens: Vec<&str> = segment
@@ -281,34 +284,45 @@ pub fn is_verification_shell_command(command: &str) -> bool {
         let second = tokens.get(1).copied().unwrap_or("");
         let third = tokens.get(2).copied().unwrap_or("");
         let is_verify = match bin {
-            "cargo" => matches!(
-                second,
-                "test" | "check" | "clippy" | "nextest" | "build" | "fmt"
-            ),
+            "cargo" => {
+                // Support optional `+toolchain` selector (e.g. `cargo +nightly test`).
+                let subcmd = if second.starts_with('+') {
+                    third
+                } else {
+                    second
+                };
+                matches!(subcmd, "test" | "check" | "clippy" | "nextest")
+            }
             "pytest" | "py.test" | "unittest" | "vitest" | "jest" | "mocha" | "ctest" | "rspec"
-            | "tsc" | "mypy" | "pyright" | "basedpyright" | "eslint" | "flake8" | "run_tests" => {
-                true
-            }
+            | "tsc" | "mypy" | "pyright" | "basedpyright" | "eslint" | "flake8" | "run_tests"
+            | "run-tests" => true,
             "python" | "python3" | "py" => {
-                (second == "-m" && matches!(third, "pytest" | "unittest" | "mypy" | "py_compile"))
-                    || second.contains("test")
+                second == "-m" && matches!(third, "pytest" | "unittest" | "mypy" | "py_compile")
             }
-            "uv" => second == "run" && matches!(third, "pytest" | "mypy" | "ruff" | "pyright"),
-            "dotnet" => matches!(second, "test" | "build"),
+            "uv" | "poetry" => {
+                second == "run"
+                    && matches!(
+                        third,
+                        "pytest" | "unittest" | "mypy" | "ruff" | "pyright" | "basedpyright"
+                    )
+            }
+            "bundle" => {
+                second == "exec"
+                    && (third == "rspec"
+                        || (third == "rake" && tokens.get(3).copied() == Some("test")))
+            }
+            "dotnet" => second == "test",
             "npm" | "pnpm" | "yarn" | "bun" => {
                 matches!(second, "test" | "check" | "lint" | "typecheck")
-                    || (second == "run"
-                        && matches!(third, "test" | "check" | "lint" | "typecheck" | "build"))
+                    || (second == "run" && matches!(third, "test" | "check" | "lint" | "typecheck"))
             }
             "npx" => matches!(second, "vitest" | "jest" | "tsc" | "eslint"),
-            "go" => matches!(second, "test" | "vet" | "build"),
-            "make" | "just" => matches!(second, "test" | "check" | "lint" | "verify" | "build"),
-            "mvn" | "gradle" | "gradlew" | "./gradlew" => {
-                matches!(second, "test" | "check" | "verify" | "build")
-            }
-            "mix" | "zig" => matches!(second, "test" | "build" | "check"),
+            "go" => matches!(second, "test" | "vet"),
+            "make" | "just" => matches!(second, "test" | "check" | "lint" | "verify"),
+            "mvn" | "gradle" | "gradlew" => matches!(second, "test" | "check" | "verify"),
+            "mix" | "zig" => matches!(second, "test" | "check"),
             "ruff" => second == "check",
-            _ => bin.ends_with("run_tests") || bin.ends_with("run-tests"),
+            _ => false,
         };
         if is_verify {
             return true;
@@ -469,10 +483,7 @@ pub fn is_verifiable_code_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::{
-        protocol::Function,
-        todo::{Item, Status},
-    };
+    use builder_core::domain::protocol::Function;
     use serde_json::json;
 
     fn call_msg(id: &str, name: &str, args: serde_json::Value) -> Message {
@@ -497,15 +508,24 @@ mod tests {
         ];
         let outcomes = HashMap::from([("r1".into(), ToolOutcome::Succeeded)]);
         assert_eq!(
-            CompletionGatePolicy::evaluate(&history, &outcomes, None, 0),
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0),
             GateDecision::Allow
         );
     }
 
     #[test]
-    fn blocks_on_pending_todos_unverified_edits_and_failed_verifications() {
+    fn blocks_on_current_turn_todos_unverified_edits_and_failed_verifications() {
         let history = vec![
             Message::text(Role::User, "Fix the parser"),
+            call_msg(
+                "td1",
+                "todo_write",
+                json!({"todos": [
+                    {"content": "edit parser", "status": "completed"},
+                    {"content": "run tests", "status": "in_progress"}
+                ]}),
+            ),
+            Message::tool("td1", "ok".into()),
             call_msg(
                 "e1",
                 "edit_file",
@@ -513,22 +533,13 @@ mod tests {
             ),
             Message::tool("e1", "Wrote 10 bytes".into()),
         ];
-        let outcomes = HashMap::from([("e1".into(), ToolOutcome::Changed)]);
-        let todos = TodoList {
-            items: vec![
-                Item {
-                    content: "edit parser".into(),
-                    status: Status::Completed,
-                },
-                Item {
-                    content: "run tests".into(),
-                    status: Status::InProgress,
-                },
-            ],
-        };
+        let outcomes = HashMap::from([
+            ("td1".into(), ToolOutcome::Succeeded),
+            ("e1".into(), ToolOutcome::Changed),
+        ]);
 
-        // Unverified edit + pending todo -> Block.
-        let decision = CompletionGatePolicy::evaluate(&history, &outcomes, Some(&todos), 0);
+        // Unverified edit + pending current-turn todo -> Block.
+        let decision = CompletionGatePolicy::evaluate(&history, &outcomes, true, 0);
         let GateDecision::Block(receipt) = decision else {
             panic!("expected Block, got {decision:?}");
         };
@@ -537,7 +548,7 @@ mod tests {
 
         // Hard-capped at MAX_GATE_PASSES.
         assert_eq!(
-            CompletionGatePolicy::evaluate(&history, &outcomes, Some(&todos), MAX_GATE_PASSES),
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, MAX_GATE_PASSES),
             GateDecision::Allow
         );
 
@@ -549,17 +560,27 @@ mod tests {
             json!({"command": "CARGO_BUILD_JOBS=6 cargo test"}),
         ));
         verified_history.push(Message::tool("t1", "ok".into()));
+        verified_history.push(call_msg(
+            "td2",
+            "todo_write",
+            json!({"todos": [
+                {"content": "edit parser", "status": "completed"},
+                {"content": "run tests", "status": "completed"}
+            ]}),
+        ));
+        verified_history.push(Message::tool("td2", "ok".into()));
         let mut verified_outcomes = outcomes;
         verified_outcomes.insert("t1".into(), ToolOutcome::Succeeded);
+        verified_outcomes.insert("td2".into(), ToolOutcome::Succeeded);
         assert_eq!(
-            CompletionGatePolicy::evaluate(&verified_history, &verified_outcomes, None, 0),
+            CompletionGatePolicy::evaluate(&verified_history, &verified_outcomes, true, 0),
             GateDecision::Allow
         );
 
         // Failed verification blocks until a later verification passes.
         verified_outcomes.insert("t1".into(), ToolOutcome::Failed);
         let GateDecision::Block(failed_receipt) =
-            CompletionGatePolicy::evaluate(&verified_history, &verified_outcomes, None, 0)
+            CompletionGatePolicy::evaluate(&verified_history, &verified_outcomes, true, 0)
         else {
             panic!("expected failed verification block");
         };
@@ -570,12 +591,61 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_polyglot_verification_shell_commands() {
+    fn stale_prior_turn_todos_and_denied_calls_do_not_block_current_turn() {
+        let history = vec![
+            Message::text(Role::User, "Turn 1"),
+            call_msg(
+                "td_old",
+                "todo_write",
+                json!({"todos": [{"content": "stale task", "status": "pending"}]}),
+            ),
+            Message::tool("td_old", "ok".into()),
+            Message::text(Role::Assistant, "done with turn 1"),
+            Message::text(Role::User, "Turn 2: read-only question"),
+            call_msg(
+                "denied_edit",
+                "edit_file",
+                json!({"path": "src/main.rs", "old": "a", "new": "b"}),
+            ),
+            // Stored ToolOutcome::Denied governs — output text is irrelevant.
+            Message::tool("denied_edit", "custom refusal without magic prefix".into()),
+        ];
+        let outcomes = HashMap::from([
+            ("td_old".into(), ToolOutcome::Succeeded),
+            ("denied_edit".into(), ToolOutcome::Denied),
+        ]);
+        assert_eq!(
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0),
+            GateDecision::Allow
+        );
+
+        // Even if a Failed tool output happens to quote "DENIED:", its stored
+        // ToolOutcome::Failed still counts (never suppressed by substring text).
+        let mut failed_outcomes = outcomes;
+        failed_outcomes.insert("denied_edit".into(), ToolOutcome::Failed);
+        let mut history_with_quoted_text = history;
+        history_with_quoted_text.last_mut().unwrap().content =
+            Some("error matching line: \"DENIED: invalid token\"".into());
+        assert!(matches!(
+            CompletionGatePolicy::evaluate(&history_with_quoted_text, &failed_outcomes, true, 0),
+            GateDecision::Block(_)
+        ));
+    }
+
+    #[test]
+    fn recognizes_polyglot_verification_shell_commands_by_exact_tokens() {
         for cmd in [
             "cargo test --workspace",
+            "cargo +nightly test --lib",
             "CARGO_BUILD_JOBS=6 cargo clippy -- -D warnings",
+            "cargo check",
             "cd repo && pytest -q",
+            "poetry run pytest",
+            "uv run pytest -q",
             "python3 -m unittest discover",
+            "python -m pytest",
+            "bundle exec rspec",
+            "bundle exec rake test",
             "dotnet test",
             "npm test",
             "pnpm run typecheck",
@@ -584,10 +654,24 @@ mod tests {
             "make test",
             "jest",
             "./run_tests",
+            "./gradlew test",
         ] {
             assert!(is_verification_shell_command(cmd), "expected verify: {cmd}");
         }
-        for cmd in ["ls -la", "git status", "cat src/main.rs", "echo hello"] {
+        for cmd in [
+            "ls -la",
+            "git status",
+            "cat src/main.rs",
+            "echo hello",
+            "python latest.py",
+            "python3 contest.py",
+            "cargo fmt --check",
+            "cargo build --release",
+            "make build",
+            "go build ./...",
+            "dotnet build",
+            "npm run build",
+        ] {
             assert!(
                 !is_verification_shell_command(cmd),
                 "expected non-verify: {cmd}"
@@ -608,7 +692,7 @@ mod tests {
         ];
         let outcomes = HashMap::from([("w1".into(), ToolOutcome::Changed)]);
         assert_eq!(
-            CompletionGatePolicy::evaluate(&history, &outcomes, None, 0),
+            CompletionGatePolicy::evaluate(&history, &outcomes, true, 0),
             GateDecision::Allow
         );
         assert!(is_verifiable_code_path("src/lib.rs"));

@@ -118,13 +118,11 @@ async fn run_call(
     if let Some(hooks) = hooks {
         workspace = workspace.with_hooks(hooks);
     }
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
     let agent = Agent::new(
         Scripted(Mutex::new(
             [call(&command), Message::text(Role::Assistant, "done")].into(),
         )),
-        profile,
+        Profile::default(),
         workspace,
         session.clone(),
         approval,

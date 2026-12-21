@@ -1028,7 +1028,7 @@ async fn hashline_read_anchor_edit_and_post_edit_syntax_diagnostics_work_end_to_
     .unwrap();
     let workspace = Workspace::unenforced(dir.path()).unwrap();
 
-    // 1. Opt-in hashline read emits line:hh|source anchors.
+    // 1. Opt-in hashline read emits line:hhhh|source 16-bit anchors.
     let read_out = workspace
         .execute(&Action::ReadFile {
             path: "demo.rs".into(),
@@ -1044,7 +1044,7 @@ async fn hashline_read_anchor_edit_and_post_edit_syntax_diagnostics_work_end_to_
         .unwrap();
     let anchor2 = line2.trim_start().split_once('|').unwrap().0.to_owned();
     assert!(anchor2.starts_with("2:"), "{anchor2}");
-    assert_eq!(anchor2.split_once(':').unwrap().1.len(), 2);
+    assert_eq!(anchor2.split_once(':').unwrap().1.len(), 4);
 
     // 2. Stale anchor is rejected cleanly without mutating the file.
     let stale_err = workspace
@@ -1053,8 +1053,8 @@ async fn hashline_read_anchor_edit_and_post_edit_syntax_diagnostics_work_end_to_
             old: String::new(),
             new: "    let x = 2;".into(),
             replace_all: None,
-            start_anchor: Some("2:00".into()),
-            end_anchor: Some("2:00".into()),
+            start_anchor: Some("2:0000".into()),
+            end_anchor: Some("2:0000".into()),
         })
         .await
         .unwrap_err()
@@ -1101,5 +1101,70 @@ async fn hashline_read_anchor_edit_and_post_edit_syntax_diagnostics_work_end_to_
     assert!(
         broken_receipt.contains("Post-edit diagnostics") && broken_receipt.contains("syntax error"),
         "{broken_receipt}"
+    );
+
+    // 5. Fuzzy match tier is explicitly reported in the edit receipt.
+    std::fs::write(&path, "fn main() {   \n    let x = 2;  \n}\n").unwrap();
+    let _ = workspace
+        .execute(&Action::ReadFile {
+            path: "demo.rs".into(),
+            start_line: None,
+            end_line: None,
+            hashline: false,
+        })
+        .await
+        .unwrap();
+    let fuzzy_receipt = workspace
+        .execute(&Action::EditFile {
+            path: "demo.rs".into(),
+            old: "fn main() {\n    let x = 2;\n}".into(),
+            new: "fn main() {\n    let x = 3;\n}".into(),
+            replace_all: None,
+            start_anchor: None,
+            end_anchor: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        fuzzy_receipt.contains("matched via trailing-whitespace tolerance"),
+        "{fuzzy_receipt}"
+    );
+
+    // 6. Redacted secret lines emit `line:----|...` and cleanly reject anchor edits
+    // instead of causing an infinite stale-hash loop.
+    let secret_path = dir.path().join("secrets.rs");
+    std::fs::write(
+        &secret_path,
+        "const OK: &str = \"hello\";\nconst KEY: &str = \"sk-ant-api03-1234567890abcdef1234567890abcdef\";\n",
+    )
+    .unwrap();
+    let secret_read = workspace
+        .execute(&Action::ReadFile {
+            path: "secrets.rs".into(),
+            start_line: None,
+            end_line: None,
+            hashline: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        secret_read.contains("2:----|"),
+        "redacted line must carry ---- placeholder anchor: {secret_read}"
+    );
+    let redacted_edit_err = workspace
+        .execute(&Action::EditFile {
+            path: "secrets.rs".into(),
+            old: String::new(),
+            new: "const KEY: &str = \"\";".into(),
+            replace_all: None,
+            start_anchor: Some("2:----".into()),
+            end_anchor: Some("2:----".into()),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        redacted_edit_err.contains("redacted secret"),
+        "{redacted_edit_err}"
     );
 }

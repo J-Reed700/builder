@@ -344,9 +344,7 @@ async fn worktree_subagent_isolates_edits_captures_diff_and_cleans_up_with_zero_
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -445,9 +443,7 @@ async fn worktree_subagent_apply_patch_applies_clean_changes_and_marks_changed()
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -511,9 +507,7 @@ async fn a_crlf_checkout_of_the_baseline_is_not_drift_and_takes_the_change() {
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -577,9 +571,7 @@ async fn worktree_apply_patch_refuses_drifted_parent_and_still_cleans_up() {
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -629,9 +621,7 @@ async fn non_git_workspace_returns_graceful_error_without_corrupting_workspace()
         vec![],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -1088,9 +1078,7 @@ async fn undo_reverts_worktree_applied_modified_added_and_deleted_files() {
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -1288,9 +1276,7 @@ async fn an_oversize_file_refuses_the_whole_apply_and_keeps_the_report_and_diff(
         Some("head -c 3145728 /dev/zero > z_big.bin"),
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -1348,9 +1334,7 @@ async fn a_child_that_never_reported_is_not_applied() {
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await
@@ -1385,9 +1369,7 @@ async fn an_io_failure_midway_reports_the_files_applied_and_keeps_their_undo_rec
         return;
     }
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     let run = agent.run(&mut f.store, &mut |_| {}, &mut |_| true).await;
     fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
     run.unwrap();
@@ -1472,9 +1454,7 @@ async fn a_cleanup_failure_after_apply_is_a_warning_and_keeps_the_checkpoints() 
         )],
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     let run = agent.run(&mut f.store, &mut |_| {}, &mut |_| true).await;
     // Let the temporary directory be removed whatever the assertions find.
     let unlock = || {
@@ -1531,9 +1511,7 @@ async fn an_unrecordable_checkpoint_is_reported_instead_of_swallowed() {
         Vec::new(),
     );
 
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
-    let agent = f.agent(ApprovalMode::Trust, profile, router);
+    let agent = f.agent(ApprovalMode::Trust, Profile::default(), router);
     agent
         .run(&mut f.store, &mut |_| {}, &mut |_| true)
         .await

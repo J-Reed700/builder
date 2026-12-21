@@ -171,14 +171,12 @@ impl Fixture {
         replies: Vec<Message>,
         router: Option<&mut MacroPhaseRouter>,
     ) -> (Vec<Request>, Vec<AgentEvent>) {
-        let mut profile = Profile::default();
-        profile.pipeline.completion_gate = false;
         let mut agent = Agent::new(
             Replies {
                 replies: Mutex::new(replies),
                 requests: Mutex::new(Vec::new()),
             },
-            profile,
+            Profile::default(),
             Workspace::unenforced(self.root.path()).unwrap(),
             self.session.clone(),
             approval,

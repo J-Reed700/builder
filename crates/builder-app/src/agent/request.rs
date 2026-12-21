@@ -32,7 +32,6 @@ pub(super) struct RequestContext<'a> {
     pub remaining: Option<usize>,
     pub phase: &'a Phase,
     pub guidance: Option<Message>,
-    pub stagnation_notice: Option<Message>,
     pub completion_gate_notice: Option<Message>,
     pub continuation: Option<Message>,
     pub todo_packet: Option<Message>,
@@ -52,7 +51,6 @@ type Slot = fn(&mut RuntimeBlock) -> &mut Option<Message>;
 struct RuntimeBlock {
     plan_notice: Option<Message>,
     guidance: Option<Message>,
-    stagnation_notice: Option<Message>,
     completion_gate_notice: Option<Message>,
     /// The `/review` under way: its checklist ids and the calls it may cite.
     /// Never omitted: the report cannot be written without it.
@@ -70,11 +68,13 @@ struct RuntimeBlock {
 
 impl RuntimeBlock {
     /// Policy comes first, then the packets, then the budget.
+    /// Returns `None` when every slot is empty so no spurious trailing
+    /// `Role::User` message is emitted (preserving clean `CurrentTurn`
+    /// reasoning boundaries and strict-alternation chat templates).
     fn message(&self) -> Option<Message> {
         let text: Vec<&str> = [
             &self.plan_notice,
             &self.guidance,
-            &self.stagnation_notice,
             &self.completion_gate_notice,
             &self.review_packet,
             &self.attachment_packet,
@@ -111,7 +111,6 @@ struct RuntimeBlockInputs<'a> {
     remaining: Option<usize>,
     phase: &'a Phase,
     guidance: Option<Message>,
-    stagnation_notice: Option<Message>,
     completion_gate_notice: Option<Message>,
     todo_packet: Option<Message>,
     plan_mode: bool,
@@ -137,7 +136,6 @@ impl<P: Provider> Agent<P> {
             remaining,
             phase,
             guidance,
-            stagnation_notice,
             completion_gate_notice,
             todo_packet,
             plan_mode,
@@ -220,7 +218,6 @@ impl<P: Provider> Agent<P> {
         Ok(RuntimeBlock {
             plan_notice,
             guidance,
-            stagnation_notice,
             completion_gate_notice,
             review_packet,
             attachment_packet,
@@ -258,7 +255,6 @@ impl<P: Provider> Agent<P> {
             remaining,
             phase,
             guidance,
-            stagnation_notice,
             completion_gate_notice,
             continuation,
             todo_packet,
@@ -269,6 +265,10 @@ impl<P: Provider> Agent<P> {
         // Pictures are chosen before anything is measured, so the budget and
         // the calibration only ever see the ones that are sent.
         self.load_images(store, &mut messages, emit)?;
+        // Keep an unmasked copy when `auto_compact` is enabled so any new
+        // watermark batch plans covering/superseded reads against full unmasked
+        // line ranges even after earlier batches already masked older results.
+        let unmasked_messages = self.profile.auto_compact.then(|| messages.clone());
         // Replay any already-pinned discrete observation masks BEFORE measuring
         // prompt size so previously masked prefixes remain 100% byte-identical
         // across turns (preserving KV prefix caches).
@@ -288,7 +288,6 @@ impl<P: Provider> Agent<P> {
                     remaining,
                     phase,
                     guidance,
-                    stagnation_notice,
                     completion_gate_notice,
                     todo_packet,
                     plan_mode,
@@ -352,7 +351,16 @@ impl<P: Provider> Agent<P> {
                     .mask_watermark
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                watermark.plan_and_pin_batch(&mut messages, &tool_seqs, outcomes, raw_to_shed)
+                let raw_messages = unmasked_messages
+                    .as_deref()
+                    .expect("unmasked_messages is always captured when auto_compact is enabled");
+                watermark.plan_and_pin_batch(
+                    raw_messages,
+                    &mut messages,
+                    &tool_seqs,
+                    outcomes,
+                    raw_to_shed,
+                )
             };
             let trimmed = stats.changed() && stats.after_tokens < stats.before_tokens;
             let size = counted(&messages, block_tokens);

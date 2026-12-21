@@ -59,6 +59,12 @@ const FIELDS: &[Field] = &[
         "Research workflow",
     ),
     (
+        "turn_completion_gate",
+        "Turn completion gate",
+        "Opt-in pre-completion gate checking active-turn todos and code-file verification (off by default).",
+        "Research workflow",
+    ),
+    (
         "analysis",
         "Source analysis",
         "Run bounded independent source analyses and synthesis.",

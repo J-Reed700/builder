@@ -6,58 +6,36 @@ use builder_core::{
 };
 use builder_tools::{Action, Risk};
 
-/// Minimum edits to the same file since the last passing verification before
-/// flagging single-file high-churn thrashing.
-pub(super) const HIGH_CHURN_EDIT_THRESHOLD: usize = 4;
-
-/// Structured edit-thrashing signal detected by [`AgentGuard`].
+/// Observational signal recorded when a file returns to an earlier SHA-256
+/// content digest in the same turn without an intervening passing verification
+/// (A→B→A oscillation). Pure telemetry: never enforces a call-count cap or
+/// injects a per-round runtime nudge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum EditThrashSignal {
-    /// A file returned to a SHA-256 content hash it previously held in this
-    /// turn without an intervening passing verification (A→B→A oscillation).
-    Oscillation { path: String },
-    /// A single file was edited `>= HIGH_CHURN_EDIT_THRESHOLD` times since the
-    /// last passing verification.
-    HighChurn { path: String, edits: usize },
+pub struct FileOscillation {
+    pub path: String,
 }
 
-impl EditThrashSignal {
-    pub(super) fn diagnostic_message(&self) -> String {
-        match self {
-            Self::Oscillation { path } => format!(
-                "[Edit-thrash diagnostic] File `{path}` oscillated back to an earlier content state (A->B->A) without passing verification. Stop toggling edits; inspect the root cause and failing output before modifying `{path}` again."
-            ),
-            Self::HighChurn { path, edits } => format!(
-                "[Edit-thrash diagnostic] File `{path}` has been modified {edits} times since the last passing verification. Run a targeted test or inspect diagnostics before making further edits to `{path}`."
-            ),
-        }
-    }
-}
-
-/// Stateful per-run edit-churn & A→B→A SHA-256 oscillation guard.
+/// Stateful per-run SHA-256 A→B→A file-oscillation tracker.
 ///
-/// Tracks per-file SHA-256 snapshots across rounds of the active user turn and
-/// resets churn counters whenever a verification command passes or a new user
-/// turn starts.
+/// Tracks per-file SHA-256 snapshots across and within rounds of the active
+/// user turn and resets whenever a verification command passes or a new user
+/// turn starts. Purely observational (zero call-count caps or runtime nudges).
 #[derive(Debug, Default)]
-pub(super) struct AgentGuard {
+pub struct AgentGuard {
     /// Number of journal messages already ingested into this guard.
     ingested_len: usize,
     /// Per-file chronological SHA-256 digests since latest user message or
     /// passing verification.
     file_hashes: std::collections::HashMap<String, Vec<String>>,
-    /// Per-file `ToolOutcome::Changed` edit count since latest user message or
-    /// passing verification.
-    file_edits: std::collections::HashMap<String, usize>,
-    /// Most recent thrash signal detected (cleared on passing verification or
-    /// new user turn).
-    active_thrash: Option<EditThrashSignal>,
+    /// Most recent A→B→A oscillation observed (cleared on passing verification
+    /// or new user turn).
+    active_oscillation: Option<FileOscillation>,
 }
 
 impl AgentGuard {
     /// Record an observed baseline hash (e.g. from `read_file`) for `path` if
     /// no hashes are recorded yet or the latest hash differs.
-    pub(super) fn record_baseline(&mut self, path: &str, hash: &str) {
+    pub fn record_baseline(&mut self, path: &str, hash: &str) {
         let norm = super::micro_compact::normalize_tool_path(path);
         let entry = self.file_hashes.entry(norm).or_default();
         if entry.last().map(String::as_str) != Some(hash) {
@@ -66,66 +44,64 @@ impl AgentGuard {
     }
 
     /// Record a `ToolOutcome::Changed` mutation to `path` with its resulting
-    /// `after_sha256` (or a deterministic fallback fingerprint when the file is
-    /// unavailable). Returns any edit-thrash signal triggered by this edit.
-    pub(super) fn record_edit(
+    /// `after_sha256`. Returns `Some(FileOscillation)` when the file returns to
+    /// an earlier hash from the same turn (A→B→A oscillation).
+    pub fn record_edit(&mut self, path: &str, after_sha256: &str) -> Option<FileOscillation> {
+        self.record_edit_batch(path, after_sha256, 1)
+    }
+
+    /// Record `batch_edits` (`>= 1`) `ToolOutcome::Changed` mutations to `path`
+    /// observed in a single sync window ending at `after_sha256`. Handles both
+    /// cross-round oscillation (hash matches an earlier snapshot before the
+    /// latest) and single-round multi-edit oscillation (`batch_edits >= 2`
+    /// returning to the pre-round hash, e.g. A→B→A within one tool batch).
+    fn record_edit_batch(
         &mut self,
         path: &str,
         after_sha256: &str,
-    ) -> Option<EditThrashSignal> {
+        batch_edits: usize,
+    ) -> Option<FileOscillation> {
         let norm = super::micro_compact::normalize_tool_path(path);
-        let edits = self.file_edits.entry(norm.clone()).or_default();
-        *edits += 1;
-        let edit_count = *edits;
-
         let hashes = self.file_hashes.entry(norm.clone()).or_default();
-        let oscillated = hashes.len() >= 2
+        let cross_round_oscillation = hashes.len() >= 2
             && hashes.last().map(String::as_str) != Some(after_sha256)
             && hashes[..hashes.len() - 1]
                 .iter()
                 .any(|prev| prev == after_sha256);
+        let single_round_oscillation =
+            batch_edits >= 2 && hashes.iter().any(|prev| prev == after_sha256);
         if hashes.last().map(String::as_str) != Some(after_sha256) {
             hashes.push(after_sha256.to_owned());
         }
-
-        let signal = if oscillated {
-            Some(EditThrashSignal::Oscillation { path: norm })
-        } else if edit_count >= HIGH_CHURN_EDIT_THRESHOLD {
-            Some(EditThrashSignal::HighChurn {
-                path: norm,
-                edits: edit_count,
-            })
-        } else {
-            None
-        };
-        if signal.is_some() {
-            self.active_thrash = signal.clone();
+        if cross_round_oscillation || single_round_oscillation {
+            let signal = FileOscillation { path: norm };
+            self.active_oscillation = Some(signal.clone());
+            return Some(signal);
         }
-        signal
+        None
     }
 
-    /// Clear edit-thrash counters after a verification command/check passes.
-    pub(super) fn record_verification_passed(&mut self) {
-        self.file_edits.clear();
+    /// Clear oscillation state after a verification command/check passes.
+    pub fn record_verification_passed(&mut self) {
         for hashes in self.file_hashes.values_mut() {
             if let Some(latest) = hashes.pop() {
                 hashes.clear();
                 hashes.push(latest);
             }
         }
-        self.active_thrash = None;
+        self.active_oscillation = None;
     }
 
     /// Reset all per-turn state when a new user turn begins.
-    pub(super) fn reset_for_turn(&mut self) {
+    pub fn reset_for_turn(&mut self) {
         self.file_hashes.clear();
-        self.file_edits.clear();
-        self.active_thrash = None;
+        self.active_oscillation = None;
     }
 
     /// Advance this guard over any newly committed messages in `history`,
     /// reading live SHA-256 digests from `workspace` when files change.
-    pub(super) fn sync_from_history(
+    /// Tracks both cross-round and single-round multi-edit A→B→A oscillations.
+    pub fn sync_from_history(
         &mut self,
         history: &[Message],
         outcomes: &std::collections::HashMap<String, ToolOutcome>,
@@ -144,6 +120,21 @@ impl AgentGuard {
             .map(|c| (c.id.as_str(), c))
             .collect();
 
+        // Track edits accumulated in this sync window per normalized path so
+        // multiple `Changed` edits to the same file in a single round (A→B→A)
+        // are recognized when the on-disk hash equals the pre-round hash.
+        let mut pending_edits: std::collections::HashMap<String, (usize, String)> =
+            std::collections::HashMap::new();
+        let flush_edits =
+            |guard: &mut Self, pending: &mut std::collections::HashMap<String, (usize, String)>| {
+                for (path, (count, fallback_args)) in pending.drain() {
+                    let hash = workspace.source_hash(&path).unwrap_or_else(|_| {
+                        builder_core::domain::memory::digest(fallback_args.as_bytes())
+                    });
+                    let _ = guard.record_edit_batch(&path, &hash, count);
+                }
+            };
+
         for message in &history[self.ingested_len..] {
             if message.role == Role::User
                 && !message
@@ -151,6 +142,7 @@ impl AgentGuard {
                     .as_deref()
                     .is_some_and(builder_core::domain::markers::is_runtime_synthesized)
             {
+                pending_edits.clear();
                 self.reset_for_turn();
                 continue;
             }
@@ -174,16 +166,22 @@ impl AgentGuard {
                         .as_deref()
                         .and_then(super::micro_compact::parse_source_hash)
                 {
+                    let norm = super::micro_compact::normalize_tool_path(path);
+                    if pending_edits.contains_key(&norm) {
+                        flush_edits(self, &mut pending_edits);
+                    }
                     self.record_baseline(path, hash);
                 }
                 continue;
             }
             if action.is_file_mutation() && outcome == ToolOutcome::Changed {
                 if let Some(path) = action.target_path() {
-                    let hash = workspace.source_hash(path).unwrap_or_else(|_| {
-                        builder_core::domain::memory::digest(call.function.arguments.as_bytes())
-                    });
-                    self.record_edit(path, &hash);
+                    let norm = super::micro_compact::normalize_tool_path(path);
+                    let entry = pending_edits
+                        .entry(norm)
+                        .or_insert_with(|| (0, String::new()));
+                    entry.0 += 1;
+                    entry.1 = call.function.arguments.clone();
                 }
                 continue;
             }
@@ -196,15 +194,17 @@ impl AgentGuard {
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
                     .is_some_and(|v| v["passed"] == false || v["verdict"] == "needs_work");
                 if !failed_payload {
+                    pending_edits.clear();
                     self.record_verification_passed();
                 }
             }
         }
+        flush_edits(self, &mut pending_edits);
         self.ingested_len = history.len();
     }
 
-    pub(super) fn active_thrash(&self) -> Option<&EditThrashSignal> {
-        self.active_thrash.as_ref()
+    pub fn active_oscillation(&self) -> Option<&FileOscillation> {
+        self.active_oscillation.as_ref()
     }
 }
 
@@ -684,30 +684,77 @@ mod tests {
     }
 
     #[test]
-    fn agent_guard_detects_aba_oscillation_and_high_churn_and_resets_on_verification() {
+    fn agent_guard_detects_cross_round_and_single_round_aba_oscillation_without_call_caps() {
         let mut guard = AgentGuard::default();
         guard.record_baseline("src/lib.rs", "hash_A");
         assert_eq!(guard.record_edit("src/lib.rs", "hash_B"), None);
         // Reverting back to hash_A triggers A->B->A oscillation immediately.
         assert_eq!(
             guard.record_edit("src/lib.rs", "hash_A"),
-            Some(EditThrashSignal::Oscillation {
+            Some(FileOscillation {
                 path: "src/lib.rs".into()
             })
         );
-        // Passing verification clears active thrash and churn counters.
+        // Passing verification clears active oscillation.
         guard.record_verification_passed();
-        assert!(guard.active_thrash().is_none());
+        assert!(guard.active_oscillation().is_none());
 
-        // High-churn >= 4 distinct edits without passing verification triggers HighChurn.
-        assert_eq!(guard.record_edit("src/lib.rs", "h1"), None);
-        assert_eq!(guard.record_edit("src/lib.rs", "h2"), None);
-        assert_eq!(guard.record_edit("src/lib.rs", "h3"), None);
+        // Distinct forward edits NEVER trigger a call-count cap (no HighChurn).
+        for i in 1..=10 {
+            assert_eq!(guard.record_edit("src/lib.rs", &format!("h{i}")), None);
+        }
+        assert!(guard.active_oscillation().is_none());
+
+        // Single-round A->B->A oscillation (two Changed edits in one sync batch
+        // ending back on the pre-round on-disk hash) is also detected cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn a() {}\n").unwrap();
+        let workspace = builder_tools::Workspace::unenforced(dir.path()).unwrap();
+        let initial_hash = workspace.source_hash("lib.rs").unwrap();
+        let mut sync_guard = AgentGuard::default();
+
+        let mut read_msg = Message::text(Role::Assistant, "");
+        read_msg.tool_calls.push(ToolCall {
+            id: "r0".into(),
+            kind: "function".into(),
+            function: Function {
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "lib.rs"}).to_string(),
+            },
+        });
+        let read_output = format!(
+            "File: \"lib.rs\" · 1 total lines · 10 bytes\nSource-SHA256: {initial_hash}\nLine format: number|source.\n    1|fn a() {{}}"
+        );
+        let mut msg = Message::text(Role::Assistant, "");
+        for id in ["e1", "e2"] {
+            msg.tool_calls.push(ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: Function {
+                    name: "edit_file".into(),
+                    arguments: serde_json::json!({"path": "lib.rs", "old": "a", "new": "b"})
+                        .to_string(),
+                },
+            });
+        }
+        let history = vec![
+            Message::text(Role::User, "edit"),
+            read_msg,
+            Message::tool("r0", read_output),
+            msg,
+            Message::tool("e1", "Wrote 10 bytes".into()),
+            Message::tool("e2", "Wrote 10 bytes".into()),
+        ];
+        let outcomes = std::collections::HashMap::from([
+            ("r0".into(), ToolOutcome::Succeeded),
+            ("e1".into(), ToolOutcome::Changed),
+            ("e2".into(), ToolOutcome::Changed),
+        ]);
+        sync_guard.sync_from_history(&history, &outcomes, &workspace);
         assert_eq!(
-            guard.record_edit("src/lib.rs", "h4"),
-            Some(EditThrashSignal::HighChurn {
-                path: "src/lib.rs".into(),
-                edits: 4
+            sync_guard.active_oscillation(),
+            Some(&FileOscillation {
+                path: "lib.rs".into()
             })
         );
     }

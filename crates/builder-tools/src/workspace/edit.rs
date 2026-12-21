@@ -220,16 +220,29 @@ impl Workspace {
     }
 }
 
+/// Updated file content plus an optional note when a non-exact fuzzy matching
+/// tier (Tier 2–4) was used so the tool receipt reports it transparently.
+pub(super) struct ReplaceOutcome {
+    pub(super) content: String,
+    pub(super) match_note: Option<&'static str>,
+}
+
 /// Replace text using a strict, deterministic 4-tier matching cascade:
 /// 1. Exact byte match (unique unless `all`).
-/// 2. CRLF↔LF normalized match, preserving the file's dominant line ending.
+/// 2. CRLF↔LF normalized match, preserving each untouched line's original line
+///    ending byte-for-byte even in mixed-EOL files.
 /// 3. Trailing-whitespace-tolerant line-window match (unique unless `all`).
 /// 4. Unique trimmed-line indentation-realignment fallback (strictly unique
 ///    only, re-indenting `new` to match the file's actual leading whitespace).
 ///
 /// Ambiguous multi-match hits at any tier fail with a diagnostic rather than
 /// falling through to a looser tier.
-pub(super) fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<String> {
+pub(super) fn replace_with_note(
+    content: &str,
+    old: &str,
+    new: &str,
+    all: bool,
+) -> Result<ReplaceOutcome> {
     ensure!(!old.is_empty(), "Old text cannot be empty");
     ensure!(
         old != new,
@@ -238,42 +251,45 @@ pub(super) fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<
     // Tier 1: Exact byte match.
     let matches = content.matches(old).count();
     if all && matches > 0 {
-        return Ok(content.replace(old, new));
+        return Ok(ReplaceOutcome {
+            content: content.replace(old, new),
+            match_note: None,
+        });
     }
     if matches == 1 {
-        return Ok(content.replacen(old, new, 1));
+        return Ok(ReplaceOutcome {
+            content: content.replacen(old, new, 1),
+            match_note: None,
+        });
     }
     if matches > 1 {
         return Err(mismatch_error(content, old, matches, all));
     }
 
-    // Tier 2: CRLF↔LF normalization (when file and search text differ in EOL).
+    // Tier 2: CRLF↔LF normalization preserving untouched lines' exact EOLs.
     if content.contains('\r') || old.contains('\r') {
-        let content_lf = content.replace("\r\n", "\n");
-        let old_lf = old.replace("\r\n", "\n");
-        let new_lf = new.replace("\r\n", "\n");
-        let lf_matches = content_lf.matches(&old_lf).count();
-        if (all && lf_matches > 0) || lf_matches == 1 {
-            let replaced_lf = if all {
-                content_lf.replace(&old_lf, &new_lf)
-            } else {
-                content_lf.replacen(&old_lf, &new_lf, 1)
-            };
-            let dominant_crlf = content.matches("\r\n").count() * 2 > content.matches('\n').count();
-            return Ok(if dominant_crlf {
-                replaced_lf.replace('\n', "\r\n")
-            } else {
-                replaced_lf
-            });
-        }
-        if lf_matches > 1 {
-            return Err(mismatch_error(content, old, lf_matches, all));
+        match replace_preserving_mixed_eol(content, old, new, all) {
+            LineWindowOutcome::Applied(updated) => {
+                return Ok(ReplaceOutcome {
+                    content: updated,
+                    match_note: Some("matched via line-ending normalization"),
+                });
+            }
+            LineWindowOutcome::Ambiguous(count) => {
+                return Err(mismatch_error(content, old, count, all));
+            }
+            LineWindowOutcome::NoMatch => {}
         }
     }
 
     // Tier 3: Trailing-whitespace-tolerant line-window match.
     match replace_by_line_window(content, old, new, all, LineMatchMode::TrimEnd)? {
-        LineWindowOutcome::Applied(updated) => return Ok(updated),
+        LineWindowOutcome::Applied(updated) => {
+            return Ok(ReplaceOutcome {
+                content: updated,
+                match_note: Some("matched via trailing-whitespace tolerance"),
+            });
+        }
         LineWindowOutcome::Ambiguous(count) => {
             return Err(mismatch_error(content, old, count, all));
         }
@@ -283,7 +299,12 @@ pub(super) fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<
     // Tier 4: Unique trimmed-line indentation-realignment fallback.
     if !all {
         match replace_by_line_window(content, old, new, false, LineMatchMode::TrimmedReindent)? {
-            LineWindowOutcome::Applied(updated) => return Ok(updated),
+            LineWindowOutcome::Applied(updated) => {
+                return Ok(ReplaceOutcome {
+                    content: updated,
+                    match_note: Some("matched via indentation realignment"),
+                });
+            }
             LineWindowOutcome::Ambiguous(count) => {
                 return Err(mismatch_error(content, old, count, false));
             }
@@ -292,6 +313,85 @@ pub(super) fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<
     }
 
     Err(mismatch_error(content, old, 0, all))
+}
+
+pub(super) fn replace(content: &str, old: &str, new: &str, all: bool) -> Result<String> {
+    replace_with_note(content, old, new, all).map(|outcome| outcome.content)
+}
+
+/// Match `old` against `content` with CRLF↔LF normalized while copying every
+/// untouched byte of `content` verbatim so mixed CRLF/LF files keep their
+/// original per-line endings outside the replaced span(s).
+fn replace_preserving_mixed_eol(
+    content: &str,
+    old: &str,
+    new: &str,
+    all: bool,
+) -> LineWindowOutcome {
+    let mut content_lf = String::with_capacity(content.len());
+    // `lf_to_orig[i]` is the byte index in `content` corresponding to byte `i`
+    // in `content_lf`. For `\r\n`, the `\r` is omitted from `content_lf` and
+    // the `\n` maps to the `\r` start so spans end cleanly after `\r\n` when
+    // the match includes `\n` and end cleanly before `\r\n` when the match
+    // stops right before the line ending.
+    let mut lf_to_orig = Vec::with_capacity(content.len() + 1);
+    let bytes = content.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+            lf_to_orig.push(idx);
+            content_lf.push('\n');
+            idx += 2;
+        } else {
+            lf_to_orig.push(idx);
+            let ch = content[idx..].chars().next().expect("valid utf-8 char");
+            for _ in 1..ch.len_utf8() {
+                lf_to_orig.push(idx);
+            }
+            content_lf.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    lf_to_orig.push(content.len());
+
+    let old_lf = old.replace("\r\n", "\n");
+    let new_lf = new.replace("\r\n", "\n");
+    let hits: Vec<(usize, usize)> = content_lf
+        .match_indices(&old_lf)
+        .map(|(start, m)| (start, start + m.len()))
+        .collect();
+    if hits.is_empty() {
+        return LineWindowOutcome::NoMatch;
+    }
+    if hits.len() > 1 && !all {
+        return LineWindowOutcome::Ambiguous(hits.len());
+    }
+
+    let dominant_crlf = content.matches("\r\n").count() * 2 > content.matches('\n').count();
+    let fallback_eol = if dominant_crlf { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(content.len() + new.len());
+    let mut orig_cursor = 0usize;
+    for (start_lf, end_lf) in hits {
+        let orig_start = lf_to_orig[start_lf];
+        let orig_end = lf_to_orig[end_lf];
+        out.push_str(&content[orig_cursor..orig_start]);
+        let matched_slice = &content[orig_start..orig_end];
+        let span_eol = if matched_slice.contains("\r\n") {
+            "\r\n"
+        } else if matched_slice.contains('\n') {
+            "\n"
+        } else {
+            fallback_eol
+        };
+        if span_eol == "\r\n" {
+            out.push_str(&new_lf.replace('\n', "\r\n"));
+        } else {
+            out.push_str(&new_lf);
+        }
+        orig_cursor = orig_end;
+    }
+    out.push_str(&content[orig_cursor..]);
+    LineWindowOutcome::Applied(out)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -553,29 +653,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replace_normalizes_crlf_and_preserves_dominant_line_endings() {
+    fn replace_normalizes_crlf_and_preserves_mixed_line_endings_on_untouched_lines() {
         let content = "line1\r\nline2\r\nline3\r\n";
-        let updated = replace(content, "line2\nline3", "LINE2\nLINE3", false).unwrap();
-        assert_eq!(updated, "line1\r\nLINE2\r\nLINE3\r\n");
+        let outcome = replace_with_note(content, "line2\nline3", "LINE2\nLINE3", false).unwrap();
+        assert_eq!(outcome.content, "line1\r\nLINE2\r\nLINE3\r\n");
+        assert_eq!(
+            outcome.match_note,
+            Some("matched via line-ending normalization")
+        );
+
+        // Mixed-EOL file: untouched LF lines stay LF and untouched CRLF lines stay CRLF!
+        let mixed = "lf_head\nmid_a\r\nmid_b\r\nlf_tail\n";
+        let mixed_out = replace_with_note(mixed, "mid_a\nmid_b", "MID_A\nMID_B", false).unwrap();
+        assert_eq!(mixed_out.content, "lf_head\nMID_A\r\nMID_B\r\nlf_tail\n");
     }
 
     #[test]
     fn replace_tolerates_trailing_whitespace_on_unique_line_match() {
         let content = "fn a() {   \n    let x = 1;  \n}\n";
-        let updated = replace(
+        let outcome = replace_with_note(
             content,
             "fn a() {\n    let x = 1;\n}",
             "fn a() {\n    let x = 2;\n}",
             false,
         )
         .unwrap();
-        assert_eq!(updated, "fn a() {\n    let x = 2;\n}\n");
+        assert_eq!(outcome.content, "fn a() {\n    let x = 2;\n}\n");
+        assert_eq!(
+            outcome.match_note,
+            Some("matched via trailing-whitespace tolerance")
+        );
     }
 
     #[test]
     fn replace_realigns_indentation_on_unique_trimmed_block_and_rejects_ambiguous() {
         let content = "mod m {\n    fn target() {\n        let x = 1;\n    }\n}\n";
-        let updated = replace(
+        let outcome = replace_with_note(
             content,
             "fn target() {\n    let x = 1;\n}",
             "fn target() {\n    let x = 42;\n}",
@@ -583,8 +696,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            updated,
+            outcome.content,
             "mod m {\n    fn target() {\n        let x = 42;\n    }\n}\n"
+        );
+        assert_eq!(
+            outcome.match_note,
+            Some("matched via indentation realignment")
         );
 
         // Ambiguous trimmed match must still fail.

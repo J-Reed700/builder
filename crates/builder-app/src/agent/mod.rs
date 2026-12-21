@@ -11,6 +11,7 @@ pub(crate) mod usage;
 pub use execution::Approval;
 mod guard;
 pub(crate) use guard::implementation_started;
+pub use guard::{AgentGuard, FileOscillation};
 mod images;
 pub mod instructions;
 pub mod mcp_bridge;

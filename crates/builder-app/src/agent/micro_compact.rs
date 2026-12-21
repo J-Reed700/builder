@@ -202,20 +202,27 @@ impl MaskWatermark {
         applied
     }
 
-    /// Commit one discrete batch of new observation masks onto `messages`
-    /// (which should already have [`Self::apply`] called on it), skipping any
-    /// tool call IDs already pinned. Newly masked `(tool_call_id, replacement)`
-    /// entries are pinned so subsequent rounds replay the exact same bytes.
+    /// Commit one discrete batch of new observation masks onto
+    /// `outbound_messages` (which should already have [`Self::apply`] called on
+    /// it), planning candidates against the **unmasked** `unmasked_messages` so
+    /// covering-read line ranges and superseded-read detection stay accurate on
+    /// batch 2+. Tool call IDs already pinned are skipped so earlier masked
+    /// prefixes remain 100% byte-identical; newly selected masks are pinned and
+    /// applied to `outbound_messages`.
     pub fn plan_and_pin_batch(
         &mut self,
-        messages: &mut [Message],
+        unmasked_messages: &[Message],
+        outbound_messages: &mut [Message],
         tool_seqs: &HashMap<String, i64>,
         outcomes: &HashMap<String, ToolOutcome>,
         target_shed_tokens: usize,
     ) -> MicroCompactStats {
-        let before_tokens = estimate_tokens(messages);
+        let before_tokens = estimate_tokens(outbound_messages);
         let policy = MicroCompactPolicy::outbound(target_shed_tokens);
-        if messages.is_empty() || policy.budget.is_met(0) {
+        if outbound_messages.is_empty()
+            || unmasked_messages.len() != outbound_messages.len()
+            || policy.budget.is_met(0)
+        {
             return MicroCompactStats {
                 before_tokens,
                 after_tokens: before_tokens,
@@ -223,10 +230,10 @@ impl MaskWatermark {
             };
         }
         let candidates: Vec<EvictionCandidate> =
-            plan_evictions(messages, tool_seqs, outcomes, policy)
+            plan_evictions(unmasked_messages, tool_seqs, outcomes, policy)
                 .into_iter()
                 .filter(|candidate| {
-                    messages[candidate.msg_idx]
+                    outbound_messages[candidate.msg_idx]
                         .tool_call_id
                         .as_deref()
                         .is_some_and(|id| !self.pinned.contains_key(id))
@@ -242,7 +249,7 @@ impl MaskWatermark {
             if policy.budget.is_met(shed_tokens) {
                 break;
             }
-            let msg = &mut messages[candidate.msg_idx];
+            let msg = &mut outbound_messages[candidate.msg_idx];
             let before_msg = estimate_tokens(std::slice::from_ref(msg));
             if let Some(id) = msg.tool_call_id.clone() {
                 self.pinned.insert(id, candidate.replacement.clone());
@@ -259,7 +266,7 @@ impl MaskWatermark {
                 }
             }
         }
-        stats.after_tokens = estimate_tokens(messages);
+        stats.after_tokens = estimate_tokens(outbound_messages);
         stats
     }
 
@@ -652,13 +659,17 @@ pub(super) fn parse_source_hash(content: &str) -> Option<&str> {
 }
 
 /// The first and last line number a `read_file` result returned, from its
-/// `{number:>5}|source` or `{number:>5}:{hash}|source` body lines. `None` when
-/// it has no numbered line.
+/// `{number:>5}|source`, `{number:>5}:{4-hex}|source`, or redacted
+/// `{number:>5}:----|source` body lines. `None` when it has no numbered line.
 pub(super) fn parse_returned_line_range(content: &str) -> Option<(usize, usize)> {
     let mut lines = content.lines().filter_map(|line| {
         let (prefix, _) = line.trim_start().split_once('|')?;
         let number = match prefix.split_once(':') {
-            Some((num, hash)) if hash.len() == 2 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some((num, hash))
+                if hash == "----"
+                    || ((hash.len() == 4 || hash.len() == 2)
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit())) =>
+            {
                 num
             }
             Some(_) => return None,
@@ -1023,7 +1034,7 @@ mod tests {
 
         // Cross threshold once: pin a discrete batch shedding ~5_000 tokens.
         let mut batch1 = messages.clone();
-        let stats = watermark.plan_and_pin_batch(&mut batch1, &seqs, &outcomes, 5_000);
+        let stats = watermark.plan_and_pin_batch(&messages, &mut batch1, &seqs, &outcomes, 5_000);
         assert!(stats.changed());
         assert!(!watermark.is_empty());
         let pinned_count = watermark.len();
@@ -1050,5 +1061,80 @@ mod tests {
         // Clearing watermark on checkpoint resets all pinned entries.
         watermark.clear();
         assert!(watermark.is_empty());
+    }
+
+    #[test]
+    fn mask_watermark_second_batch_detects_covering_read_against_unmasked_messages() {
+        let mut watermark = MaskWatermark::default();
+        let mut messages = vec![Message::text(Role::User, "turn 1")];
+        let narrow = numbered_range("src/a.rs", 10, 60);
+        let wide = numbered_range("src/a.rs", 1, 100);
+        let big_log = "verbose-log-line\n".repeat(400);
+        round(&mut messages, "log1", "run_command", json!({}), big_log);
+        round(
+            &mut messages,
+            "r_narrow",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            narrow.clone(),
+        );
+        // Batch 1 occurs before `r_wide` exists; `r_narrow` is prior-turn bulky
+        // (and could be folded if budget were huge), while `log1` is folded first
+        // under a modest budget.
+        messages.push(Message::text(Role::User, "turn 2"));
+        round(&mut messages, "t1", "run_command", json!({}), "ok".into());
+        round(&mut messages, "t2", "run_command", json!({}), "ok".into());
+        round(&mut messages, "t3", "run_command", json!({}), "ok".into());
+        round(&mut messages, "t4", "run_command", json!({}), "ok".into());
+        round(&mut messages, "t5", "run_command", json!({}), "ok".into());
+
+        let outcomes1 = stored_outcomes(&messages);
+        let mut out1 = messages.clone();
+        // Batch 1 folds `log1` only (modest budget stops before `r_narrow`).
+        let stats1 =
+            watermark.plan_and_pin_batch(&messages, &mut out1, &HashMap::new(), &outcomes1, 2_000);
+        assert_eq!(stats1.folded_outputs, 1);
+        assert!(result(&out1, "log1").contains(FOLD_MARKER));
+        assert_eq!(result(&out1, "r_narrow"), narrow.as_str());
+
+        // Later, a second read covers `src/a.rs` lines 1..100 and ages past the
+        // recent window (so batch 2 crosses threshold again). Even if an earlier
+        // read in `out2` were folded, planning against UNMASKED `messages` still
+        // sees `r_narrow` (lines 10-60) covered by `r_wide` (lines 1-100) and
+        // collapses `r_narrow` as a SupersededRead while keeping `log1` byte-identical!
+        round(
+            &mut messages,
+            "r_wide",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            wide.clone(),
+        );
+        for n in 6..=10 {
+            round(
+                &mut messages,
+                &format!("t{n}"),
+                "run_command",
+                json!({}),
+                "ok".into(),
+            );
+        }
+        let outcomes2 = stored_outcomes(&messages);
+        let mut out2 = messages.clone();
+        watermark.apply(&mut out2);
+        let log1_after_batch1 = result(&out1, "log1").to_owned();
+        let stats2 =
+            watermark.plan_and_pin_batch(&messages, &mut out2, &HashMap::new(), &outcomes2, 2_000);
+        assert_eq!(stats2.superseded_reads, 1);
+        assert!(
+            result(&out2, "r_narrow").starts_with("[superseded read of src/a.rs (lines 10-60)"),
+            "{}",
+            result(&out2, "r_narrow")
+        );
+        assert_eq!(result(&out2, "r_wide"), wide.as_str());
+        assert_eq!(
+            result(&out2, "log1"),
+            log1_after_batch1.as_str(),
+            "previously pinned mask must remain byte-identical across batch 2"
+        );
     }
 }

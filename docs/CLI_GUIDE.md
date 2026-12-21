@@ -302,23 +302,22 @@ max_attempts = 5
 connect_timeout_secs = 10
 idle_timeout_secs = 300
 request_timeout_secs = 900
-# "strip" (default) | "send" — see below
-reasoning_history = "strip"
+# "current_turn" (default) | "strip" | "send" — see below
+reasoning_history = "current_turn"
 ```
 
-These are the built-in defaults. `context_tokens` has none: left out, the window is what the server reports for the model it has loaded, or 65,536 tokens when it reports nothing (see [Context window and progress guards](#context-window-and-progress-guards)). Earlier versions defaulted to `context_tokens = 32768`, `max_output_tokens = 4096` and `idle_timeout_secs = 90`; a profile that omits a field now gets the values shown, while a value written in `config.toml` is always kept.
+These are the built-in defaults. `context_tokens` has none: left out, the window is what the server reports for the model it has loaded, or 65,536 tokens when it reports nothing (see [Context window and progress guards](#context-window-and-progress-guards)). Earlier versions defaulted to `context_tokens = 32768`, `max_output_tokens = 4096` and `idle_timeout_secs = 300`; a profile that omits a field now gets the values shown, while a value written in `config.toml` is always kept.
 
 `reasoning_history` decides whether an assistant turn's reasoning
 (`reasoning_content`) goes back to the server with the history. Thinking stays
-on either way; this only controls what earlier turns carry. `strip`, the
-default, sends visible output only. Reasoning is still saved in the transcript
-and shown in the browser. With thinking on, a long run produces several times
-more reasoning than visible output, and sending it back gains no prompt-cache
-reuse: Builder's per-request context trails the saved history, so the server
-re-processes the newest turn whether or not it carries its reasoning. `send`
-returns it on every turn, and token estimates, the status percentage and
-automatic compaction then count it. A saved `"auto"`, the earlier default that
-sent reasoning to llama.cpp, is read as `strip`. Memory extraction requests
+on either way; this only controls what earlier turns carry. `current_turn`, the
+default, replays `reasoning_content` for assistant tool-loop rounds belonging to
+the active user turn (so interleaved thinking stays coherent across multi-step
+tool calls) and strips it once a new real user turn begins. `strip` removes
+visible reasoning from every prior assistant message. Reasoning is still saved
+in the transcript and shown in the browser. `send` returns it on every turn,
+and token estimates, the status percentage and automatic compaction then count
+it. A saved `"auto"` or `"current-turn"` is read as `current_turn`. Memory extraction requests
 always run with thinking switched off on llama.cpp servers.
 
 On a template with Qwen's `preserve_thinking` switch, a stripped history still

@@ -969,8 +969,8 @@ mod tests {
     #[test]
     fn hashline_anchors_verify_lines_and_reject_stale_hashes() {
         let original = "fn one() {}\nfn two() {\n    1\n}\n";
-        let h2 = super::super::hashline::line_hash_str("fn two() {");
-        let h4 = super::super::hashline::line_hash_str("}");
+        let h2 = super::super::hashline::line_hash_str(2, "fn two() {");
+        let h4 = super::super::hashline::line_hash_str(4, "}");
         let edit = FileEdit {
             start_anchor: Some(format!("2:{h2}")),
             end_anchor: Some(format!("4:{h4}")),

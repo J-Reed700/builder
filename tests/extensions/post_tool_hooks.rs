@@ -265,11 +265,9 @@ async fn post_tool_use_runs_once_for_every_tool_family() {
     );
     let mut store = Store::open(home.path()).unwrap();
     let session = session(&mut store, work.path());
-    let mut profile = Profile::default();
-    profile.pipeline.completion_gate = false;
     Agent::new(
         provider,
-        profile,
+        Profile::default(),
         workspace,
         session.clone(),
         ApprovalMode::Trust,

@@ -140,16 +140,35 @@ pub fn format_diagnostics(
     Some(out)
 }
 
+/// Tight bounded wait for offloaded `tree-sitter` syntax parsing so pathological
+/// files can never block or stall the async executor.
+pub const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Run automatic post-edit diagnostics for a freshly written file:
-/// 1. Synchronous `<5ms` `tree-sitter` syntax validation for bundled grammars.
-/// 2. Optional error diagnostics from an already-warm running LSP session in
-///    `LspPool` (bounded to [`WARM_LSP_DIAGNOSTICS_TIMEOUT`]; never cold-starts).
+/// 1. Bounded `tree-sitter` syntax validation for bundled grammars, offloaded
+///    via `tokio::task::spawn_blocking` so parsing never blocks the async executor.
+/// 2. Optional version-matched error diagnostics from an already-warm running
+///    LSP session in `LspPool` (bounded to [`WARM_LSP_DIAGNOSTICS_TIMEOUT`];
+///    never cold-starts and never kills warm sessions on timeout).
 pub async fn collect_post_edit_diagnostics(
     workspace_root: &Path,
     resolved_path: &Path,
     source: &str,
 ) -> Option<String> {
-    let syntax = syntax_errors(resolved_path, source);
+    let syntax = if grammar_for_path(resolved_path).is_some() {
+        let path_owned = resolved_path.to_path_buf();
+        let source_owned = source.to_owned();
+        tokio::time::timeout(
+            SYNTAX_CHECK_TIMEOUT,
+            tokio::task::spawn_blocking(move || syntax_errors(&path_owned, &source_owned)),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let lsp = semantic::global_pool()
         .warm_error_diagnostics(
             workspace_root,
