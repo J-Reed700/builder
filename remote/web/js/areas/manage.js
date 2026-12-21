@@ -18,20 +18,20 @@ export function showDialog(action, title, description, confirm) {
   $('keep-files-option').hidden = action !== 'rewind' || !dialog.restores; $('keep-files').checked = false;
   $('manage-dialog').showModal(); if (action === 'rename') $('chat-name').select();
 }
-$('rename').onclick = () => showDialog('rename', 'Name this chat', 'Choose a name that makes this conversation easy to find.', 'Save name');
+$('rename').onclick = () => showDialog('rename', 'Name this chat', 'Give this chat a new name.', 'Save name');
 // Files are restored only where runs may write: not on a read-only host, nor
 // in a chat started read-only.
 const restoresFiles = () => !app.readOnlyHost && !app.info?.approval_locked;
-const rewound = 'The latest user turn and its replies are archived, and its prompt returns to the composer, replacing any unsent draft in this chat.';
+const rewound = 'Archive the last turn and put its prompt back in the composer?';
 $('rewind').onclick = () => !restoresFiles()
-  ? showDialog('rewind', 'Rewind the last turn?', `${rewound} This ${app.readOnlyHost ? 'host' : 'chat'} is read-only, so the files it changed are not restored.`, 'Rewind turn')
-  : showDialog('rewind', 'Rewind the last turn and restore files?', `${rewound} The files it changed are restored from checkpoints; the host may ask you to confirm the list first.`, 'Rewind turn');
+  ? showDialog('rewind', 'Rewind the last turn?', `${rewound} Read-only: files will not be restored.`, 'Rewind turn')
+  : showDialog('rewind', 'Rewind the last turn and restore files?', `${rewound} Files it changed will be restored.`, 'Rewind turn');
 $('undo').onclick = () => !restoresFiles()
-  ? showDialog('undo', 'Undo the last turn?', `The latest user turn is archived. This ${app.readOnlyHost ? 'host' : 'chat'} is read-only, so the files it changed are not restored.`, 'Undo turn')
-  : showDialog('undo', 'Undo the last turn and restore files?', 'The latest user turn is archived and the files it changed are restored from checkpoints. The host may ask you to confirm the list first.', 'Undo turn');
-$('clear-chat').onclick = () => showDialog('clear', 'Clear this conversation?', 'Its messages are archived and a fresh conversation starts in this chat, on the same profile and settings; approvals granted in it end. Archived messages stay in the transcript. Files and commands already executed are not undone.', 'Clear conversation');
-$('cancel-turn').onclick = () => showDialog('cancel', 'Cancel the saved turn?', 'Close this unfinished turn without replaying tools. Completed effects remain; uncertain tool execution still requires inspection on the host.', 'Cancel turn');
-$('compact').onclick = () => showDialog('compact', 'Compact context?', 'Builder will summarize older context for this chat. The complete original transcript stays saved and exportable.', 'Compact');
+  ? showDialog('undo', 'Undo the last turn?', 'Archive the last turn? Read-only: files will not be restored.', 'Undo turn')
+  : showDialog('undo', 'Undo the last turn and restore files?', 'Archive the last turn and restore the files it changed?', 'Undo turn');
+$('clear-chat').onclick = () => showDialog('clear', 'Clear this conversation?', 'Archive messages and start fresh in this chat? Approvals reset; workspace files stay as-is.', 'Clear conversation');
+$('cancel-turn').onclick = () => showDialog('cancel', 'Cancel the saved turn?', 'Stop this unfinished turn without replaying tools? Completed changes stay.', 'Cancel turn');
+$('compact').onclick = () => showDialog('compact', 'Compact context?', 'Summarize older messages to free context? Full history stays saved.', 'Compact');
 $('dialog-cancel').onclick = () => $('manage-dialog').close();
 // The host lists the files an undo or rewind would restore or delete and
 // waits. The request is sent again with `confirm: true` only when the person

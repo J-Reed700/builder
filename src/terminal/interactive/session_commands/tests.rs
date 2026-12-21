@@ -788,7 +788,7 @@ fn approval_changes_the_mode_unless_the_session_started_read_only() {
     agent.approval = ApprovalMode::ReadOnly;
     for text in ["ask", "trust"] {
         let error = handle_approval_command(text, &mut agent, &state).unwrap_err();
-        assert!(error.to_string().contains("cannot lift"), "{error}");
+        assert!(error.to_string().contains("locked read-only"), "{error}");
         assert_eq!(agent.approval, ApprovalMode::ReadOnly);
     }
     handle_approval_command("read-only", &mut agent, &state).unwrap();
@@ -1997,11 +1997,7 @@ fn plan_transition_notice_explains_current_state_and_toggle_direction() {
         reason: TransitionReason::PlanModeExited,
     };
     let toggle_off = super::modes::plan_transition_notice(true, false, true, &to_implementer);
-    assert!(
-        toggle_off.contains("Plan mode is currently ON"),
-        "{toggle_off}"
-    );
-    assert!(toggle_off.contains("toggles it OFF"), "{toggle_off}");
+    assert!(toggle_off.contains("Plan mode ON → OFF"), "{toggle_off}");
     assert!(toggle_off.contains("impl-model"), "{toggle_off}");
     assert!(
         toggle_off.contains("Ctrl+C keeps plan mode ON"),
@@ -2010,7 +2006,7 @@ fn plan_transition_notice_explains_current_state_and_toggle_direction() {
 
     let explicit_off = super::modes::plan_transition_notice(true, false, false, &to_implementer);
     assert!(
-        explicit_off.contains("Plan mode: ON → OFF"),
+        explicit_off.contains("Plan mode ON → OFF"),
         "{explicit_off}"
     );
     assert!(explicit_off.contains("impl-model"), "{explicit_off}");
@@ -2027,15 +2023,11 @@ fn plan_transition_notice_explains_current_state_and_toggle_direction() {
         reason: TransitionReason::PlanModeEntered,
     };
     let toggle_on = super::modes::plan_transition_notice(false, true, true, &to_planner);
-    assert!(
-        toggle_on.contains("Plan mode is currently OFF"),
-        "{toggle_on}"
-    );
-    assert!(toggle_on.contains("toggles it ON"), "{toggle_on}");
+    assert!(toggle_on.contains("Plan mode OFF → ON"), "{toggle_on}");
     assert!(toggle_on.contains("planner-model"), "{toggle_on}");
 
     let stay_on = super::modes::plan_transition_notice(true, true, false, &to_planner);
-    assert!(stay_on.contains("Plan mode is ON"), "{stay_on}");
+    assert!(stay_on.contains("Plan mode ON"), "{stay_on}");
     assert!(stay_on.contains("planner-model"), "{stay_on}");
 }
 

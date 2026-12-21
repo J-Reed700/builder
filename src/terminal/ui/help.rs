@@ -90,43 +90,25 @@ pub fn help(width: usize) -> String {
         );
     }
     rows.push(panel::note(
-        "For a command's full options, run /help <command> or append help, --help, or -h to any command.",
+        "Run /help <command> or `<command> --help` for full options.",
     ));
     rows.extend([
         panel::section("Editing"),
-        panel::field("enter", "Send the message"),
-        panel::field("alt+enter", "Insert a new line; ctrl+j does the same"),
-        panel::field("ctrl+v", "Paste directly from the clipboard (macOS)"),
-        panel::field("ctrl+z ctrl+y", "Undo and redo"),
-        panel::field(
-            "ctrl+w ctrl+u",
-            "Delete the previous word, or clear the draft",
-        ),
-        panel::section("Moving around"),
-        panel::field(
-            "up down",
-            "Move between draft lines; browse history from an empty draft",
-        ),
-        panel::field("ctrl+p ctrl+n", "Browse history from any draft"),
-        panel::field(
-            "/",
-            "Open the command menu; tab or enter completes, esc closes",
-        ),
-        panel::field(
-            "ctrl+c",
-            "Pause a streaming response; a follow-up redirects it",
-        ),
-        panel::section("Good to know"),
-        panel::note(
-            "Edits and commands require approval unless --auto or --approval trust is set.",
-        ),
-        panel::note("Large pastes fold into one block; the full text is sent on enter."),
-        panel::note(
-            "Every message is saved automatically, and rewound turns stay in /history archived.",
-        ),
-        panel::note(
-            "While context is compacting, enter the next message to queue it for sending when compaction finishes.",
-        ),
+        panel::field("enter", "Send message"),
+        panel::field("alt+enter", "New line (or ctrl+j)"),
+        panel::field("ctrl+v", "Paste from clipboard (macOS)"),
+        panel::field("ctrl+z ctrl+y", "Undo / redo"),
+        panel::field("ctrl+w ctrl+u", "Delete word / clear draft"),
+        panel::section("Navigation"),
+        panel::field("up down", "Move lines, or browse history when empty"),
+        panel::field("ctrl+p ctrl+n", "Browse history"),
+        panel::field("/", "Command menu (tab/enter picks, esc closes)"),
+        panel::field("ctrl+c", "Pause response (send a follow-up to redirect)"),
+        panel::section("Notes"),
+        panel::note("Edits and commands ask for approval unless --auto is set."),
+        panel::note("Large pastes fold in the box; full text is sent on enter."),
+        panel::note("All messages save automatically; rewound turns stay in /history archived."),
+        panel::note("You can send a message while compacting to queue it."),
     ]);
     panel::render(
         concat!("builder ", env!("CARGO_PKG_VERSION")),

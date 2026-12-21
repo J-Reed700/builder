@@ -26,27 +26,27 @@ const CHOICES: &[(Choice, &str, &str)] = &[
     (
         Choice::Setting(Setting::Local),
         "Local embeddings",
-        "Semantic and keyword recall on this machine. One-time ~91 MB model download, then fully offline.",
+        "Semantic + keyword recall offline (~91 MB one-time model download).",
     ),
     (
         Choice::Setting(Setting::Lexical),
         "Keyword-only memory",
-        "Keyword recall with no embedding model. Nothing is downloaded and no vectors are stored.",
+        "Keyword recall only — no model download.",
     ),
     (
         Choice::Setting(Setting::Disabled),
         "Memory off",
-        "Stop recalling and recording findings. Stored records are retained and return if you re-enable memory.",
+        "Pause recall and saving (existing notes are kept).",
     ),
     (
         Choice::Browse,
         "Browse & manage memories",
-        "Open the memory manager to inspect, filter, pin, add or forget notes.",
+        "Inspect, filter, pin, add, or forget notes.",
     ),
     (
         Choice::Consolidate,
         "Consolidate project notes",
-        "Merge near-duplicate project notes and prune stale ones. Pinned notes are kept.",
+        "Merge duplicate project notes and prune stale ones (keeps pins).",
     ),
 ];
 

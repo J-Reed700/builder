@@ -34,7 +34,7 @@ max_output_tokens = 1024
             terminal.send("/")
             terminal.expect("› /help", mark)
             terminal.send(b"\x1b[B\x1b[B\x1b[B")
-            terminal.expect("Pipeline features and budgets", mark)
+            terminal.expect("Pipeline features and limits", mark)
             terminal.send(b"\r")
             terminal.expect("/settings", mark)
             terminal.send(b"\r")
@@ -122,7 +122,7 @@ max_output_tokens = 1024
             assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["enabled"]
             assert tomllib.loads(path.read_text())["profiles"]["local"]["pipeline"]["progress_check_calls"] == 25
             plain.send("/status\r")
-            plain.expect_row("Stall", "escalation (when routing asks for it) after 25 tool calls", mark)
+            plain.expect_row("Stall", "after 25 calls without progress", mark)
             plain.send("/exit\r")
             plain.expect("Saved. Continue with", mark)
             print("PASS: numbered settings menu in plain terminals")

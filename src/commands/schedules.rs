@@ -12,7 +12,7 @@ use std::path::Path;
 
 #[derive(Debug, Args)]
 pub struct ScheduleArgs {
-    /// Emit structured records for scripts.
+    /// Output JSON.
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -20,21 +20,21 @@ pub struct ScheduleArgs {
 }
 #[derive(Debug, Subcommand)]
 pub enum ScheduleCommand {
-    /// Create a durable task. Execution requires builder daemon.
+    /// Create a scheduled task (runs via `builder daemon`).
     Add(Add),
-    /// List saved schedules and whether a runner is connected.
+    /// List saved schedules and daemon status.
     List,
-    /// Inspect a schedule, its prompt, and its most recent runs.
+    /// Show a schedule and its recent runs.
     Show { id: String },
-    /// Pause future occurrences; an already-running task finishes normally.
+    /// Pause future runs.
     Pause { id: String },
-    /// Resume future occurrences after inspecting any failed execution.
+    /// Resume a paused schedule.
     Resume { id: String },
-    /// Cancel future occurrences, retaining execution history.
+    /// Delete a schedule (keeps run history).
     Delete { id: String },
-    /// Queue one execution now, including for paused schedules.
+    /// Queue a run immediately.
     Run { id: String },
-    /// Show execution history, including saved conversation IDs.
+    /// Show past runs and session IDs.
     History {
         id: String,
         #[arg(long, default_value_t=20, value_parser=clap::value_parser!(u16).range(1..=100))]
@@ -48,23 +48,22 @@ pub struct Add {
     pub prompt: String,
     #[arg(long)]
     pub name: Option<String>,
-    /// Exact fixed interval: 5m, 2h, 1d. Minimum one minute.
+    /// Repeat interval (e.g. 5m, 2h, 1d; min 1m).
     #[arg(long)]
     pub every: Option<String>,
-    /// One-time RFC3339 timestamp, including its UTC offset.
+    /// One-time RFC3339 timestamp with UTC offset.
     #[arg(long)]
     pub at: Option<String>,
-    /// One-time delay: 20m, 2h.
+    /// One-time delay (e.g. 20m, 2h).
     #[arg(long = "in")]
     pub after: Option<String>,
-    /// Five-field calendar expression, interpreted in --timezone.
+    /// 5-field cron expression (uses --timezone).
     #[arg(long)]
     pub cron: Option<String>,
-    /// IANA timezone for --cron; defaults explicitly to UTC.
+    /// IANA timezone for --cron (default: UTC).
     #[arg(long, default_value = "UTC")]
     pub timezone: String,
-    /// Authorize all ordinary agent tools, including shell commands and edits.
-    /// This is stored with the schedule; invocation-wide --auto is not inherited.
+    /// Allow file edits and shell commands (default: read-only).
     #[arg(long)]
     pub allow_writes: bool,
     #[arg(long, default_value_t=1800, value_parser=clap::value_parser!(u64).range(1..=86400))]

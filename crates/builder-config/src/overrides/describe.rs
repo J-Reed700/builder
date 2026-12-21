@@ -21,7 +21,7 @@ pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
             if spec.group.is_sampling() && !inserted_shortcut {
                 keys.push((
                     "completion",
-                    "Shortcut: completion=auto|unset|none clears all 6 numeric sampling fields",
+                    "Set to auto/unset/none to clear all sampling overrides",
                 ));
                 inserted_shortcut = true;
             }
@@ -30,19 +30,19 @@ pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
         keys.extend_from_slice(&[
             (
                 "headers.<Header-Name>",
-                "Custom HTTP request header: a literal, or an environment reference: env:NAME or ${NAME} inside the value (shown redacted; use unset to remove)",
+                "Custom HTTP header (literal, env:NAME, or ${NAME}; redacted)",
             ),
             (
                 "env_headers.<Header-Name>",
-                "Custom HTTP request header read from the environment variable named (use unset to remove)",
+                "Custom HTTP header read from an env var",
             ),
             (
                 "extra_body.<key>",
-                "Custom JSON request body field (use unset to remove; \"none\" stays a string)",
+                "Extra JSON field on requests (unset to remove)",
             ),
             (
                 "pipeline.<key>",
-                "Research pipeline boolean or integer setting (e.g. pipeline.enabled=false)",
+                "Pipeline setting (e.g. pipeline.enabled=false)",
             ),
         ]);
         keys

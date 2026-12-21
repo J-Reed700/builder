@@ -224,17 +224,17 @@ max_output_tokens = 1024
             mark = len(terminal.output)
             terminal.send("\r")
             terminal.expect("enter run", mark)
-            assert b"tool schemas are counted" not in terminal.output[mark:], "Choosing a command executed it"
+            assert b"output tokens" not in terminal.output[mark:], "Choosing a command executed it"
             assert len(Endpoint.requests) == 1, "Browsing commands contacted the model"
             terminal.send("\x15")
             terminal.send("/sta\t\r")
-            after = terminal.expect("tool schemas are counted separately", mark)
+            after = terminal.expect("output tokens", mark)
             terminal.expect("Ask Builder", after)
             # Per-command help: `<command> help|--help|-h` and `/help <name>` render
             # every documented option, flag, and dynamic catalog from the command table.
             mark = len(terminal.output)
             terminal.send("/history help\r")
-            terminal.expect("Show the saved conversation", mark)
+            terminal.expect("Show saved messages", mark)
             terminal.expect("archived", mark)
             assert len(Endpoint.requests) == 1, "A help request ran the command"
             terminal.expect("Ask Builder", mark)
@@ -254,7 +254,7 @@ max_output_tokens = 1024
             # /clear wipes the visible screen, not just the stored context.
             mark = len(terminal.output)
             terminal.send("/clear\r")
-            after = terminal.expect("Conversation cleared", mark)
+            after = terminal.expect("Cleared (", mark)
             assert b"\x1b[2J" in terminal.output[mark:], \
                 "/clear did not clear the visible screen"
             terminal.expect("Ask Builder", after)

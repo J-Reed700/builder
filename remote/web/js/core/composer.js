@@ -53,9 +53,9 @@ export function controls() {
   }
   approvalSelect.disabled = !!app.readOnlyHost || chatLocked;
   const keepsFiles = app.readOnlyHost || chatLocked;
-  $('undo').textContent = keepsFiles ? 'Undo last turn (files are not restored)' : 'Undo last turn and restore files';
-  $('rewind').textContent = keepsFiles ? 'Rewind last turn (files are not restored)' : 'Rewind last turn and restore files';
-  approvalSelect.title = chatLocked ? 'This chat was started with --approval read-only, so every run stays read-only' : app.approvalTitle || '';
+  $('undo').textContent = keepsFiles ? 'Undo last turn (read-only)' : 'Undo last turn and restore files';
+  $('rewind').textContent = keepsFiles ? 'Rewind last turn (read-only)' : 'Rewind last turn and restore files';
+  approvalSelect.title = chatLocked ? 'Started with --approval read-only' : app.approvalTitle || '';
   $('profile').disabled = !!app.selected || pending;
   $('model').disabled = pending || busy() || !!archived;
   $('folder').disabled = !!app.selected || pending;
