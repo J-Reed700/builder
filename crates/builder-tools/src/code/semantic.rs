@@ -1086,7 +1086,10 @@ async fn response(
                 && uri == target_uri
             {
                 let version_matches = match expected_version {
-                    Some(expected) => version == Some(expected),
+                    // Per LSP spec, `PublishDiagnosticsParams.version` is optional:
+                    // accept unversioned notifications and matching versions, and
+                    // reject only explicit stale versions (`Some(v)` where `v != expected`).
+                    Some(expected) => version.is_none() || version == Some(expected),
                     None => true,
                 };
                 if version_matches {
@@ -1709,5 +1712,37 @@ while True:
         assert_eq!(diags[0].message, "fresh");
         assert_eq!(diags[0].line, 3);
         assert_eq!(diags[0].col, 5);
+
+        // Per LSP spec, `PublishDiagnosticsParams.version` is optional: an
+        // unversioned notification still matches while explicit stale versions
+        // continue to be ignored.
+        let unversioned = json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///a.rs",
+                "diagnostics": [{"severity": 1, "range": {"start": {"line": 4, "character": 1}}, "message": "from unversioned server"}]
+            }
+        });
+        let mut wire2 = frame(&stale);
+        wire2.extend_from_slice(&frame(&unversioned));
+        let mut cursor2 = std::io::Cursor::new(wire2);
+        let mut read_buf2 = Vec::new();
+        let mut published2 = HashMap::new();
+        let payload2 = response(
+            &mut sink,
+            &mut cursor2,
+            &mut read_buf2,
+            &mut published2,
+            100,
+            Some(("file:///a.rs", Some(2))),
+        )
+        .await
+        .unwrap();
+        let diags2 = extract_warm_error_diagnostics(&payload2).unwrap();
+        assert_eq!(diags2.len(), 1);
+        assert_eq!(diags2[0].message, "from unversioned server");
+        assert_eq!(diags2[0].line, 5);
+        assert_eq!(diags2[0].col, 2);
     }
 }

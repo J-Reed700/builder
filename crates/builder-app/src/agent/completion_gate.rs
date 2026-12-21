@@ -9,7 +9,7 @@
 
 use builder_core::domain::{
     execution::ToolOutcome,
-    protocol::{Message, Role, ToolCall},
+    protocol::{Message, Role},
     todo::List as TodoList,
 };
 use builder_tools::Action;
@@ -255,18 +255,6 @@ fn classify_verification(
     }
 }
 
-/// Whether `call` invokes a verification command or research check.
-pub(super) fn is_verification_call(call: &ToolCall) -> bool {
-    let Ok(action) = Action::from_call(call) else {
-        return false;
-    };
-    match action {
-        Action::Research { request } => request.is_verification(),
-        Action::Shell { command, .. } => is_verification_shell_command(&command),
-        _ => false,
-    }
-}
-
 /// Recognize standard verification/test/typecheck/lint shell invocations using
 /// exact tokenized word matching across Rust, Python, JS/TS, Go, .NET, Java,
 /// C/C++, Ruby, Elixir, and Zig. Plain formatters and plain builds (`cargo fmt`,
@@ -483,7 +471,7 @@ pub fn is_verifiable_code_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use builder_core::domain::protocol::Function;
+    use builder_core::domain::protocol::{Function, ToolCall};
     use serde_json::json;
 
     fn call_msg(id: &str, name: &str, args: serde_json::Value) -> Message {
