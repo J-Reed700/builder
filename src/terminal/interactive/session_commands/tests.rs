@@ -110,6 +110,9 @@ fn grant_edits(state: &mut session::Session) {
         path: "a.rs".into(),
         old: "a".into(),
         new: "b".into(),
+        replace_all: None,
+        start_anchor: None,
+        end_anchor: None,
     };
     state
         .permissions
@@ -674,6 +677,9 @@ async fn typed_model_text_moves_to_a_named_profile_or_stays_on_this_one() {
         path: "a.rs".into(),
         old: "a".into(),
         new: "b".into(),
+        replace_all: None,
+        start_anchor: None,
+        end_anchor: None,
     };
     state
         .permissions
@@ -871,6 +877,7 @@ async fn rewind_restores_files_by_default_and_keep_files_preserves_disk() {
             path: "note.txt".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .unwrap();
     let recorded = workspace
@@ -879,6 +886,9 @@ async fn rewind_restores_files_by_default_and_keep_files_preserves_disk() {
                 path: "note.txt".into(),
                 old: "original".into(),
                 new: "turn1".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
             None,
         )
@@ -912,6 +922,9 @@ async fn rewind_restores_files_by_default_and_keep_files_preserves_disk() {
                 path: "note.txt".into(),
                 old: "turn1".into(),
                 new: "turn2".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
             None,
         )

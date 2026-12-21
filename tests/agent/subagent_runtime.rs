@@ -374,6 +374,7 @@ async fn child_read_does_not_refresh_the_parents_stale_write_observation() {
             path: "notes.txt".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .await
         .unwrap();

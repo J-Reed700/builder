@@ -456,6 +456,7 @@ pub async fn apply_patches(workspace: &Workspace, patches: &[Patch]) -> Result<(
                 path: patch.path.clone(),
                 start_line: None,
                 end_line: None,
+                hashline: false,
             })
             .await?;
         ensure!(
@@ -467,6 +468,9 @@ pub async fn apply_patches(workspace: &Workspace, patches: &[Patch]) -> Result<(
                 path: patch.path.clone(),
                 old: patch.old.clone(),
                 new: patch.new.clone(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             })
             .await?;
     }

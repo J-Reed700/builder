@@ -274,13 +274,101 @@ fn resolve_credential_in(
 }
 
 /// Empty tool-call arguments mean "no arguments": a zero-argument tool then
-/// validates the same whichever protocol produced the call.
+/// validates the same whichever protocol produced the call. When arguments fail
+/// strict JSON parsing, attempt lightweight deterministic repair (escaping raw
+/// unescaped newlines/tabs inside JSON strings and stripping trailing commas)
+/// before validation rejects the call.
 pub(super) fn normalize_tool_calls(calls: &mut [ToolCall]) {
     for call in calls {
         if call.function.arguments.trim().is_empty() {
             call.function.arguments = "{}".into();
+            continue;
+        }
+        if serde_json::from_str::<Value>(&call.function.arguments).is_err()
+            && let Some(repaired) = repair_json_arguments(&call.function.arguments)
+        {
+            call.function.arguments = repaired;
         }
     }
+}
+
+/// Deterministic, zero-guessing JSON repair for common local-model tool-call
+/// formatting slips: raw unescaped `\n`/`\r`/`\t` inside JSON string literals
+/// and trailing commas before `}` or `]`. Returns `Some(repaired)` only when
+/// the repaired text parses as a valid JSON object.
+pub(crate) fn repair_json_arguments(raw: &str) -> Option<String> {
+    let escaped = escape_raw_string_controls(raw);
+    let cleaned = strip_trailing_commas(&escaped);
+    let parsed: Value = serde_json::from_str(&cleaned).ok()?;
+    parsed.is_object().then_some(cleaned)
+}
+
+fn escape_raw_string_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                out.push(ch);
+            }
+            '"' => {
+                in_string = false;
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn strip_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let next_non_ws = chars[idx + 1..].iter().find(|c| !c.is_whitespace());
+            if matches!(next_non_ws, Some('}' | ']')) {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Split off the text of the leading system messages, which Anthropic, the
@@ -807,5 +895,23 @@ mod tests {
         );
         let reply = decode(ANTHROPIC, &anthropic).await.unwrap();
         assert_eq!(reply.message.content.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn repair_json_arguments_fixes_trailing_commas_and_raw_newlines() {
+        let trailing = r#"{"path": "src/lib.rs", "lines": [1, 2,],}"#;
+        let fixed = repair_json_arguments(trailing).expect("trailing commas repaired");
+        let parsed: Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(parsed["path"], "src/lib.rs");
+        assert_eq!(parsed["lines"], json!([1, 2]));
+
+        let raw_newline = "{\"path\":\"a.rs\",\"new\":\"line1\nline2\tindent\"}";
+        let fixed = repair_json_arguments(raw_newline).expect("raw newline repaired");
+        let parsed: Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(parsed["new"], "line1\nline2\tindent");
+
+        // Non-object JSON and truly broken JSON stay rejected.
+        assert!(repair_json_arguments("[1, 2,]").is_none());
+        assert!(repair_json_arguments("{\"path\": \"unterminated").is_none());
     }
 }

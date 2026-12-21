@@ -34,17 +34,34 @@ fn history_estimate_counts_reasoning_only_when_it_is_sent() {
     let plain = Message::text(Role::Assistant, "answer");
     let mut thinking = plain.clone();
     thinking.reasoning = Some("private reasoning ".repeat(10_000));
-    let history = [Message::text(Role::User, "go"), thinking];
+    let active_turn = [Message::text(Role::User, "go"), thinking.clone()];
+    let completed_turn = [
+        Message::text(Role::User, "go"),
+        thinking,
+        Message::text(Role::User, "follow-up"),
+    ];
     let mut profile = Profile::default();
+    // CurrentTurn (default): counts active-turn reasoning, strips prior turns.
+    assert!(
+        estimate_history_tokens(&active_turn, &profile) >= estimate_tokens(&active_turn) + 90_000,
+        "current_turn sends reasoning inside the active turn"
+    );
     assert_eq!(
-        estimate_history_tokens(&history, &profile),
-        estimate_tokens(&history),
-        "stripped by default, so it costs nothing"
+        estimate_history_tokens(&completed_turn, &profile),
+        estimate_tokens(&completed_turn),
+        "current_turn strips completed prior turns"
+    );
+    profile.reasoning_history = builder_config::ReasoningHistory::Strip;
+    assert_eq!(
+        estimate_history_tokens(&active_turn, &profile),
+        estimate_tokens(&active_turn),
+        "strip excludes reasoning even in the active turn"
     );
     profile.reasoning_history = builder_config::ReasoningHistory::Send;
     assert!(
-        estimate_history_tokens(&history, &profile) >= estimate_tokens(&history) + 90_000,
-        "sent back, it is part of the request and of the compaction threshold"
+        estimate_history_tokens(&completed_turn, &profile)
+            >= estimate_tokens(&completed_turn) + 90_000,
+        "send retains reasoning across all turns"
     );
 }
 

@@ -32,8 +32,13 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "read_file",
-            "Read a UTF-8 file with line numbers: at most 500 lines and 12288 output bytes per call. Files up to 200 lines are returned whole. A rangeless read of a larger file returns an outline of its declarations with line numbers plus its opening lines; choose the next range from that outline, code-index candidates, code_search, or file-scoped search, then pass start_line (end_line optional; omitting it reads the next chunk, omitting start_line reads the chunk ending at end_line). A range that exceeds a limit returns the part that fits and the exact start_line to continue with. Read many files or ranges in one batch; reads run in parallel. Do not page through whole files or bypass limits with shell. Re-read only a needed range when exact text or freshness matters.",
-            json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
+            "Read a UTF-8 file with line numbers (max 500 lines, 12288 bytes). Files <=200 lines return whole; larger rangeless reads return a declaration outline plus opening lines. Pass start_line/end_line for targeted ranges, or hashline=true for line:hash|source anchors. Batch parallel reads.",
+            json!({
+                "path":{"type":"string"},
+                "start_line":{"type":"integer","minimum":1},
+                "end_line":{"type":"integer","minimum":1},
+                "hashline":{"type":"boolean"}
+            }),
             &["path"],
         ),
         schema(
@@ -56,9 +61,16 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "edit_file",
-            "Replace exactly one occurrence of old text with new text. Requires approval; original is backed up.",
-            json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}}),
-            &["path", "old", "new"],
+            "Replace one unique occurrence of old with new (or all with replace_all=true), or replace a verified start_anchor/end_anchor line range (\"42:a3\" from read_file hashline=true). Requires approval; original is backed up.",
+            json!({
+                "path":{"type":"string"},
+                "old":{"type":"string"},
+                "new":{"type":"string"},
+                "replace_all":{"type":"boolean"},
+                "start_anchor":{"type":"string"},
+                "end_anchor":{"type":"string"}
+            }),
+            &["path", "new"],
         ),
         schema(
             "multi_edit",
@@ -177,6 +189,8 @@ fn edits(max: usize) -> Value {
                 "new":{"type":"string"},
                 "start_line":{"type":"integer","minimum":1},
                 "end_line":{"type":"integer","minimum":1},
+                "start_anchor":{"type":"string"},
+                "end_anchor":{"type":"string"},
                 "replace_all":{"type":"boolean"}
             },
             "required":["new"],

@@ -109,6 +109,7 @@ impl Fixture {
             path: path.into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         };
         let result = self.agent.workspace.inspect(&action).unwrap();
         self.store

@@ -509,6 +509,9 @@ mod tests {
                 path: "a.rs".into(),
                 old: "a".into(),
                 new: "b".into(),
+                replace_all: None,
+                start_anchor: None,
+                end_anchor: None,
             },
             |_, _| crate::agent::permissions::ApprovalChoice::Always,
         );

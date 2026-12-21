@@ -887,3 +887,246 @@ fn micro_compact_folds_aged_bulky_outputs_preserves_recent_rounds_safety_and_sql
         Some(bulky_aged.as_str())
     );
 }
+
+#[test]
+fn failed_inventory_and_git_status_snapshot_capture_deterministic_context() {
+    use super::working_set::{failed_inventory, git_status_snapshot};
+    use builder_core::domain::protocol::{Message, Role};
+    use serde_json::json;
+
+    let mut history = vec![Message::text(Role::User, "fix build")];
+    round(
+        &mut history,
+        "f1",
+        "shell",
+        json!({"command": "cargo test"}),
+        "error[E0308]: mismatched types\n  --> src/lib.rs:12:5".into(),
+    );
+    round(
+        &mut history,
+        "r1",
+        "edit_file",
+        json!({"path": "src/lib.rs", "old": "a", "new": "b"}),
+        "NOT RUN: plan mode active".into(),
+    );
+    let outcomes = HashMap::from([
+        ("f1".to_owned(), ToolOutcome::Failed),
+        ("r1".to_owned(), ToolOutcome::Failed),
+    ]);
+    let failed = failed_inventory(&history, &outcomes);
+    assert!(failed.contains("[Recent failed tool calls"), "{failed}");
+    assert!(failed.contains("mismatched types"), "{failed}");
+    assert!(
+        !failed.contains("NOT RUN:"),
+        "mode refusals should not pollute failed inventory: {failed}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = builder_tools::Workspace::unenforced(dir.path()).unwrap();
+    assert!(
+        git_status_snapshot(&ws).is_empty(),
+        "non-git workspace should return empty snapshot"
+    );
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    git(&["init"]);
+    std::fs::write(dir.path().join("tracked.rs"), "fn main() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    std::fs::write(
+        dir.path().join("tracked.rs"),
+        "fn main() { println!(\"hi\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("new_file.rs"), "// new\n").unwrap();
+
+    let snap = git_status_snapshot(&ws);
+    assert!(snap.contains("tracked.rs"), "{snap}");
+    assert!(snap.contains("new_file.rs"), "{snap}");
+}
+
+#[test]
+fn checkpoint_assembly_never_emits_consecutive_assistant_messages() {
+    use super::checkpoint::CheckpointParts;
+    use builder_core::domain::protocol::{Message, Role};
+    use serde_json::json;
+
+    let original = vec![
+        Message::text(Role::System, "sys"),
+        Message::text(Role::User, "do work"),
+        Message::text(Role::Assistant, "tail plain reply"),
+    ];
+    let mut restored_call = Message::text(
+        Role::Assistant,
+        "[Restored successful file mutation. Exact historical call and result.]",
+    );
+    restored_call.tool_calls = tool_call_msg(
+        "e1",
+        "edit_file",
+        json!({"path": "src/a.rs", "old": "a", "new": "b"}),
+    )
+    .tool_calls;
+    let edits = vec![restored_call, Message::tool("e1", "Wrote src/a.rs".into())];
+    let handoff = Message::text(Role::Assistant, "[Compacted handoff]\nsummary");
+
+    let assembled = CheckpointParts {
+        systems: vec![original[0].clone()],
+        protected_users: &[],
+        handoff,
+        edits,
+        working: vec![],
+    }
+    .assemble(&original, 1, 2);
+
+    for pair in assembled.windows(2) {
+        assert!(
+            !(pair[0].role == Role::Assistant && pair[1].role == Role::Assistant),
+            "found consecutive assistant messages: {assembled:?}"
+        );
+    }
+    // Restored edit keeps its exact prefix intact.
+    assert!(
+        assembled.iter().any(|m| {
+            m.role == Role::Assistant
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("[Restored successful file mutation."))
+        }),
+        "restored edit prefix was altered: {assembled:?}"
+    );
+    // Synthetic bridge starts with RUNTIME_PREFIX so turn trackers ignore it.
+    assert!(
+        assembled.iter().any(|m| {
+            m.role == Role::User
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(builder_core::domain::markers::RUNTIME_PREFIX))
+        }),
+        "expected RUNTIME_PREFIX bridge: {assembled:?}"
+    );
+}
+
+#[test]
+fn checkpoint_never_merges_verbatim_tail_assistant_into_handoff() {
+    use super::checkpoint::CheckpointParts;
+    use builder_core::domain::protocol::{Message, Role};
+
+    let mut tail_reply = assistant_with_state();
+    tail_reply.content = Some("verbatim tail reply".into());
+    let original = vec![
+        Message::text(Role::System, "sys"),
+        Message::text(Role::User, "do work"),
+        tail_reply.clone(),
+    ];
+    let handoff = Message::text(Role::Assistant, "[Compacted handoff]\nsummary");
+    let assembled = CheckpointParts {
+        systems: vec![original[0].clone()],
+        protected_users: &[],
+        handoff,
+        edits: vec![],
+        working: vec![],
+    }
+    .assemble(&original, 1, 2);
+
+    // Zero consecutive assistants, AND verbatim tail message keeps its exact
+    // content, reasoning, and provider_state untouched!
+    for pair in assembled.windows(2) {
+        assert!(!(pair[0].role == Role::Assistant && pair[1].role == Role::Assistant));
+    }
+    assert!(
+        assembled.iter().any(|m| m == &tail_reply),
+        "verbatim tail assistant was altered or merged: {assembled:?}"
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_clears_pinned_mask_watermark() {
+    use crate::agent::{Agent, ApprovalMode};
+    use builder_config::Profile;
+    use builder_core::domain::protocol::{Message, Role};
+    use builder_provider::{Event, Provider};
+    use builder_store::Store;
+
+    struct DummySummarizer;
+    impl Provider for DummySummarizer {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[serde_json::Value],
+            _: &mut dyn FnMut(Event),
+        ) -> anyhow::Result<Message> {
+            Ok(Message::text(Role::Assistant, "Compacted handoff summary."))
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let session = store
+        .create("wm", "local", home.path(), "system prompt")
+        .unwrap();
+    store
+        .append(&session, &Message::text(Role::User, "turn 1"))
+        .unwrap();
+    for i in 1..=6 {
+        let id = format!("c{i}");
+        store
+            .append(
+                &session,
+                &tool_call_msg(&id, "shell", serde_json::json!({"command": "echo hi"})),
+            )
+            .unwrap();
+        store.claim_tool(&session, &id).unwrap();
+        store
+            .complete_tool_with_outcome(
+                &session,
+                &id,
+                &"log-line\n".repeat(400),
+                ToolOutcome::Succeeded,
+            )
+            .unwrap();
+    }
+    store
+        .append(&session, &Message::text(Role::User, "turn 2"))
+        .unwrap();
+
+    let agent = Agent::new(
+        DummySummarizer,
+        Profile {
+            context_tokens: Some(32_768),
+            max_output_tokens: 2_048,
+            ..Profile::default()
+        },
+        builder_tools::Workspace::unenforced(home.path()).unwrap(),
+        session.clone(),
+        ApprovalMode::ReadOnly,
+        None,
+    );
+
+    // Pin a watermark batch directly, then run manual `agent.compact(...)`.
+    let mut msgs = store.messages(&session).unwrap();
+    let seqs = store.tool_result_seqs(&session).unwrap();
+    let outcomes = store.tool_outcomes(&session).unwrap();
+    {
+        let mut wm = agent.mask_watermark.lock().unwrap();
+        let stats = wm.plan_and_pin_batch(&mut msgs, &seqs, &outcomes, 4_000);
+        assert!(stats.changed());
+        assert!(!wm.is_empty());
+    }
+
+    assert!(agent.compact(&mut store, &mut |_| {}).await.unwrap());
+    assert!(
+        agent.mask_watermark.lock().unwrap().is_empty(),
+        "manual /compact must clear pinned mask watermark after checkpointing"
+    );
+}

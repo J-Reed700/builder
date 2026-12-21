@@ -31,6 +31,13 @@ pub struct FileEdit {
     pub start_line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<usize>,
+    /// Optional content-hash line anchor (`"42:a3"`) verified against the
+    /// file's current line hash before applying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_anchor: Option<String>,
+    /// Optional inclusive end content-hash line anchor (`"58:f1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_anchor: Option<String>,
     /// Also read as `old_text`, `old_string` and `expected_old`, the names
     /// other edit tools give it.
     #[serde(
@@ -69,7 +76,10 @@ impl FileEdit {
     }
 
     pub fn by_line(&self) -> bool {
-        self.start_line.is_some() || self.end_line.is_some()
+        self.start_line.is_some()
+            || self.end_line.is_some()
+            || self.start_anchor.is_some()
+            || self.end_anchor.is_some()
     }
 
     /// `old` as the text a line edit checks, without at most one trailing line
@@ -96,7 +106,19 @@ impl FileEdit {
             .expected()
             .as_ref()
             .map_or(1, |old| old.split('\n').count());
-        match (self.start_line, self.end_line) {
+        let start = self.start_line.or_else(|| {
+            self.start_anchor
+                .as_deref()
+                .and_then(|raw| super::hashline::parse_anchor(raw).ok())
+                .map(|a| a.line)
+        });
+        let end = self.end_line.or_else(|| {
+            self.end_anchor
+                .as_deref()
+                .and_then(|raw| super::hashline::parse_anchor(raw).ok())
+                .map(|a| a.line)
+        });
+        match (start, end) {
             (Some(start), Some(end)) => Some((start, end)),
             (Some(start), None) => Some((start, start.saturating_add(spanned - 1))),
             (None, Some(end)) => Some((end.saturating_sub(spanned - 1), end)),
@@ -326,12 +348,52 @@ fn apply_line_edits(original: &str, edits: &[FileEdit]) -> Result<String> {
     let layout = Layout::detect(original, &lines);
     let total_lines = lines.len();
 
+    let line_texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
     // Resolve and validate every range first, then reject overlaps.
     let mut spans = Vec::new();
     for (index, edit) in edits.iter().enumerate().filter(|(_, e)| e.by_line()) {
         let expected = edit.expected();
-        let (start, end) = edit.line_range().expect("a line edit names a line");
         let number = index + 1;
+        let anchor_start = match edit.start_anchor.as_deref() {
+            Some(raw) => {
+                let parsed = super::hashline::parse_anchor(raw)?;
+                super::hashline::verify_anchor(&line_texts, &parsed)?;
+                if let Some(explicit) = edit.start_line {
+                    ensure!(
+                        explicit == parsed.line,
+                        "Edit {number} has conflicting start_line {explicit} and start_anchor {}",
+                        parsed.display()
+                    );
+                }
+                Some(parsed.line)
+            }
+            None => None,
+        };
+        let anchor_end = match edit.end_anchor.as_deref() {
+            Some(raw) => {
+                let parsed = super::hashline::parse_anchor(raw)?;
+                super::hashline::verify_anchor(&line_texts, &parsed)?;
+                if let Some(explicit) = edit.end_line {
+                    ensure!(
+                        explicit == parsed.line,
+                        "Edit {number} has conflicting end_line {explicit} and end_anchor {}",
+                        parsed.display()
+                    );
+                }
+                Some(parsed.line)
+            }
+            None => None,
+        };
+        let spanned = expected.as_ref().map_or(1, |old| old.split('\n').count());
+        let (start, end) = match (
+            edit.start_line.or(anchor_start),
+            edit.end_line.or(anchor_end),
+        ) {
+            (Some(start), Some(end)) => (start, end),
+            (Some(start), None) => (start, start.saturating_add(spanned - 1)),
+            (None, Some(end)) => (end.saturating_sub(spanned - 1), end),
+            (None, None) => unreachable!("a line edit names a line or anchor"),
+        };
         ensure!(
             start >= 1,
             "Edit {number} has invalid start_line {start} (must be >= 1)"
@@ -871,7 +933,7 @@ mod tests {
             end_line: Some(1),
             old: Some("\n".into()),
             new: "filled".into(),
-            replace_all: false,
+            ..FileEdit::default()
         };
         assert!(apply_edits("not blank\n", std::slice::from_ref(&check_blank)).is_err());
         assert_eq!(
@@ -885,7 +947,7 @@ mod tests {
             end_line: None,
             old: Some("a\n\n".into()),
             new: "A\nB".into(),
-            replace_all: false,
+            ..FileEdit::default()
         };
         assert_eq!(two_lines.line_range(), Some((1, 2)));
         assert_eq!(
@@ -899,9 +961,35 @@ mod tests {
             end_line: None,
             old: Some("a\nb".into()),
             new: "x".into(),
-            replace_all: false,
+            ..FileEdit::default()
         };
         assert!(apply_edits("a\nb\n", &[huge]).is_err());
+    }
+
+    #[test]
+    fn hashline_anchors_verify_lines_and_reject_stale_hashes() {
+        let original = "fn one() {}\nfn two() {\n    1\n}\n";
+        let h2 = super::super::hashline::line_hash_str("fn two() {");
+        let h4 = super::super::hashline::line_hash_str("}");
+        let edit = FileEdit {
+            start_anchor: Some(format!("2:{h2}")),
+            end_anchor: Some(format!("4:{h4}")),
+            new: "fn two() {\n    2\n}".into(),
+            ..FileEdit::default()
+        };
+        let out = apply_edits(original, &[edit]).unwrap();
+        assert_eq!(out.content, "fn one() {}\nfn two() {\n    2\n}\n");
+
+        // Stale hash fails atomically without modifying anything.
+        let stale_byte = if h2.starts_with('0') { "1" } else { "0" };
+        let stale = FileEdit {
+            start_anchor: Some(format!("2:{stale_byte}{}", &h2[1..])),
+            end_anchor: Some(format!("4:{h4}")),
+            new: "fn broken() {}".into(),
+            ..FileEdit::default()
+        };
+        let err = apply_edits(original, &[stale]).unwrap_err().to_string();
+        assert!(err.contains("Stale line anchor"), "{err}");
     }
 
     #[test]

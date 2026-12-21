@@ -29,6 +29,8 @@ pub enum Action {
         start_line: Option<usize>,
         #[serde(default)]
         end_line: Option<usize>,
+        #[serde(default)]
+        hashline: bool,
     },
     Search {
         query: String,
@@ -53,12 +55,19 @@ pub enum Action {
     EditFile {
         path: String,
         /// Also read as `old_text` or `old_string`, the names other tools
-        /// and agents give it.
-        #[serde(alias = "old_text", alias = "old_string")]
+        /// and agents give it. May be omitted when `start_anchor` / `end_anchor`
+        /// identify the target line range.
+        #[serde(default, alias = "old_text", alias = "old_string")]
         old: String,
         /// Also read as `new_text` (`apply_patch`'s name) or `new_string`.
         #[serde(alias = "new_text", alias = "new_string")]
         new: String,
+        #[serde(default)]
+        replace_all: Option<bool>,
+        #[serde(default)]
+        start_anchor: Option<String>,
+        #[serde(default)]
+        end_anchor: Option<String>,
     },
     /// Its edits and `apply_patch`'s are the same [`FileEdit`]: by text or
     /// by line, whichever the model sends (see [`place_edits`]).
@@ -240,9 +249,11 @@ fn place_research_operation(arguments: &mut Value) -> Result<()> {
 }
 
 /// The argument names a [`FileEdit`] reads.
-const EDIT_FIELDS: [&str; 10] = [
+const EDIT_FIELDS: [&str; 12] = [
     "start_line",
     "end_line",
+    "start_anchor",
+    "end_anchor",
     "old",
     "old_text",
     "old_string",
@@ -418,6 +429,33 @@ impl Action {
         )
     }
 
+    /// Whether this action is a pure read-only tool call (including code-index
+    /// search, memory reads, background shell logs, and read-only research ops)
+    /// that can safely execute concurrently alongside other parallel-safe reads.
+    pub fn is_parallel_safe_read(&self) -> bool {
+        self.is_inspection()
+            || matches!(
+                self,
+                Self::CodeSearch { .. }
+                    | Self::MemorySearch { .. }
+                    | Self::MemoryGet { .. }
+                    | Self::ShellLogs { .. }
+            )
+            || matches!(
+                self,
+                Self::Research { request }
+                    if matches!(
+                        request,
+                        builder_core::domain::research::Request::Observe { .. }
+                            | builder_core::domain::research::Request::Symbols { .. }
+                            | builder_core::domain::research::Request::HistorySearch { .. }
+                            | builder_core::domain::research::Request::HistoryRead { .. }
+                            | builder_core::domain::research::Request::Status
+                            | builder_core::domain::research::Request::Recall { .. }
+                    )
+            )
+    }
+
     /// Whether this action checks work rather than reads or changes it: a
     /// research verification, recheck, review or finish.
     pub fn is_verification(&self) -> bool {
@@ -532,8 +570,26 @@ impl Action {
             Self::WriteFile { path, content } => {
                 format!("write · {path} ({} bytes)\n{content}", content.len())
             }
-            Self::EditFile { path, old, new } => {
-                format!("edit · {path}\n--- old\n{old}\n+++ new\n{new}")
+            Self::EditFile {
+                path,
+                old,
+                new,
+                replace_all,
+                start_anchor,
+                end_anchor,
+            } => {
+                let all = if *replace_all == Some(true) {
+                    " (every match)"
+                } else {
+                    ""
+                };
+                let anchors = match (start_anchor.as_deref(), end_anchor.as_deref()) {
+                    (Some(s), Some(e)) => format!(" [{s}..={e}]"),
+                    (Some(s), None) => format!(" [{s}]"),
+                    (None, Some(e)) => format!(" [..={e}]"),
+                    (None, None) => String::new(),
+                };
+                format!("edit · {path}{anchors}{all}\n--- old\n{old}\n+++ new\n{new}")
             }
             Self::MultiEdit { path, edits } => {
                 format!(

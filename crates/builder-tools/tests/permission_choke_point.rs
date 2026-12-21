@@ -265,6 +265,7 @@ async fn an_ask_about_a_read_is_not_put_to_anyone_but_a_deny_refuses_it() {
         path: "a.txt".into(),
         start_line: None,
         end_line: None,
+        hashline: false,
     };
     let asking = workspace(
         dir.path(),
@@ -302,6 +303,7 @@ fn a_deny_refuses_an_inspection_made_directly() {
             path: "a.txt".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         },
         Action::ListFiles { glob: None },
         Action::Search {
@@ -321,6 +323,7 @@ fn a_deny_refuses_an_inspection_made_directly() {
             path: "a.txt".into(),
             start_line: None,
             end_line: None,
+            hashline: false,
         })
         .unwrap();
 }

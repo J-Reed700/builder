@@ -5,6 +5,8 @@
 use crate::agent::{
     Agent, AgentEvent, Approval, ApprovalMode, CONTEXT_HEADROOM, Repositories, SubagentActivity,
     allowance::OutputAllowance,
+    estimate_tokens,
+    micro_compact::{MicroCompactPolicy, micro_compact_messages_with_policy},
     run::BudgetEnd,
     usage,
     worktree::{ApplyOutcome, ChangedFile, IsolatedWorktree, WorktreeFileCheckpoint},
@@ -28,6 +30,7 @@ use serde_json::Value;
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
+    collections::HashMap,
     future::Future,
     mem::Discriminant,
     pin::Pin,
@@ -58,6 +61,9 @@ pub(super) const MAX_REPORT_BYTES: usize = 16 * 1024;
 const MAX_WORKTREE_DIFF_BYTES: usize = 12 * 1024;
 pub(super) const MAX_WORKTREE_REPORT_BYTES: usize = 24 * 1024;
 const CONCLUDE: &str = "[Builder runtime, not a new request] Stop investigating: tools are no longer available. Write your final report now from what you already found. Answer the delegated question as far as the evidence allows, cite paths with line numbers, and state what remains unknown.";
+/// Default upper bound on model rounds for a subagent run so a child can
+/// never spin indefinitely before producing its report.
+pub(super) const DEFAULT_SUBAGENT_MAX_ROUNDS: usize = 50;
 /// Longest request summary in an evidence report.
 const EVIDENCE_REQUEST_BYTES: usize = 200;
 /// Streamed model data reaches the parent at most this often.
@@ -467,8 +473,8 @@ impl<P: Provider> Agent<P> {
                 workspace,
                 session.clone(),
                 approval,
-                // It investigates until it answers or its context is full; then it reports.
-                None,
+                // Bounded by DEFAULT_SUBAGENT_MAX_ROUNDS or a full context; then it reports.
+                Some(DEFAULT_SUBAGENT_MAX_ROUNDS),
             );
 
             let context_window = child.effective_context().await;
@@ -679,12 +685,17 @@ impl<P: Provider> Agent<P> {
         allowance: &mut OutputAllowance,
     ) -> Result<String> {
         store.interrupt_turn(&self.session, Some(CONCLUDE))?;
-        let messages = store.messages(&self.session)?;
         let runtime = SessionRuntimeConfig::from_profile(&self.profile);
         let context_tokens = self.effective_context().await;
+        allowance.fit_to(context_tokens);
         // The report is a new response, even after a run that stopped on a
         // retried one.
         allowance.next_response();
+        let outcomes = store.tool_outcomes(&self.session).unwrap_or_default();
+        let max_prompt_tokens =
+            context_tokens.saturating_sub(allowance.tokens().saturating_add(CONTEXT_HEADROOM));
+        let messages =
+            trim_messages_for_report(store.messages(&self.session)?, &outcomes, max_prompt_tokens);
         let (attempt, message) = loop {
             let attempt = store.begin_attempt(&self.session)?;
             let mut tally = usage::Tally::default();
@@ -731,6 +742,101 @@ impl<P: Provider> Agent<P> {
             .filter(|text| !text.trim().is_empty())
             .context("Subagent returned an empty report")
     }
+}
+
+/// Fit a subagent transcript within `max_prompt_tokens` before its final
+/// tool-free `report()` call so a child that reached its round or context
+/// limit never deadlocks on context overflow.
+///
+/// 1. Returns untouched when already within budget.
+/// 2. First folds bulky/superseded older tool results deterministically.
+/// 3. If still oversized, drops oldest middle assistant+tool exchange groups
+///    while preserving leading system messages, the initial user task, and the
+///    trailing conclusion prompt.
+pub(super) fn trim_messages_for_report(
+    messages: Vec<Message>,
+    outcomes: &HashMap<String, ToolOutcome>,
+    max_prompt_tokens: usize,
+) -> Vec<Message> {
+    if estimate_tokens(&messages) <= max_prompt_tokens || messages.len() <= 3 {
+        return messages;
+    }
+    let (compacted, _) = micro_compact_messages_with_policy(
+        &messages,
+        &HashMap::new(),
+        outcomes,
+        MicroCompactPolicy::unbounded(2, 1024),
+    );
+    if estimate_tokens(&compacted) <= max_prompt_tokens {
+        return compacted;
+    }
+
+    // Preserve leading system messages + initial user prompt as prefix, and the
+    // trailing conclusion user prompt as suffix. Any omission notice goes with
+    // the leading system messages (never after Role::User, which strict Jinja
+    // templates on llama.cpp/vLLM reject).
+    let mut system_end = 0;
+    while system_end < compacted.len() && compacted[system_end].role == Role::System {
+        system_end += 1;
+    }
+    let mut prefix_end = system_end;
+    if prefix_end < compacted.len() && compacted[prefix_end].role == Role::User {
+        prefix_end += 1;
+    }
+    let suffix_start =
+        if compacted.len() > prefix_end && compacted.last().is_some_and(|m| m.role == Role::User) {
+            compacted.len() - 1
+        } else {
+            compacted.len()
+        };
+    if prefix_end >= suffix_start {
+        return compacted;
+    }
+
+    let systems = &compacted[..system_end];
+    let initial_user = &compacted[system_end..prefix_end];
+    let suffix = &compacted[suffix_start..];
+    let mut groups: Vec<&[Message]> = Vec::new();
+    let mut i = prefix_end;
+    while i < suffix_start {
+        let start = i;
+        i += 1;
+        if compacted[start].role == Role::Assistant {
+            while i < suffix_start && compacted[i].role == Role::Tool {
+                i += 1;
+            }
+        }
+        groups.push(&compacted[start..i]);
+    }
+
+    let note = Message::text(
+        Role::System,
+        "[Earlier subagent tool rounds were omitted to fit the final report within the context window.]",
+    );
+    let mut drop_count = 0usize;
+    while drop_count < groups.len() {
+        let mut candidate = Vec::with_capacity(compacted.len() + 1);
+        candidate.extend(systems.iter().cloned());
+        if drop_count > 0 {
+            candidate.push(note.clone());
+        }
+        candidate.extend(initial_user.iter().cloned());
+        for group in &groups[drop_count..] {
+            candidate.extend(group.iter().cloned());
+        }
+        candidate.extend(suffix.iter().cloned());
+        if estimate_tokens(&candidate) <= max_prompt_tokens {
+            return candidate;
+        }
+        drop_count += 1;
+    }
+
+    let mut minimal = Vec::with_capacity(systems.len() + initial_user.len() + suffix.len() + 1);
+    minimal.extend(systems.iter().cloned());
+    minimal.push(note);
+    minimal.extend(initial_user.iter().cloned());
+    minimal.extend(suffix.iter().cloned());
+    minimal
 }
 
 /// Produce a child agent's final report text after `run_until` finishes:
@@ -1622,6 +1728,63 @@ mod child_model_tests {
         assert_eq!(
             agent.provider.asked.lock().unwrap().as_slice(),
             [("big".to_owned(), 5_000)]
+        );
+    }
+
+    #[test]
+    fn trim_messages_for_report_compacts_and_drops_old_rounds_without_losing_task_or_conclude() {
+        let mut messages = vec![
+            Message::text(Role::System, SYSTEM),
+            Message::text(Role::User, "find the bug in auth.rs"),
+        ];
+        let mut outcomes = HashMap::new();
+        for idx in 1..=8 {
+            let id = format!("c{idx}");
+            let mut call_msg = Message::text(Role::Assistant, "");
+            call_msg.tool_calls.push(ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: Function {
+                    name: "read_file".into(),
+                    arguments: format!("{{\"path\":\"src/f{idx}.rs\"}}"),
+                },
+            });
+            messages.push(call_msg);
+            messages.push(Message::tool(&id, "x".repeat(4_000)));
+            outcomes.insert(id, ToolOutcome::Succeeded);
+        }
+        messages.push(Message::text(Role::User, CONCLUDE));
+
+        let trimmed = trim_messages_for_report(messages, &outcomes, 1_500);
+        assert!(
+            estimate_tokens(&trimmed) <= 1_500,
+            "{}",
+            estimate_tokens(&trimmed)
+        );
+        assert_eq!(trimmed[0].role, Role::System);
+        assert_eq!(trimmed[1].role, Role::System);
+        assert!(
+            trimmed[1]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("omitted to fit")),
+            "omission marker must be placed in leading system block"
+        );
+        assert_eq!(
+            trimmed[2].content.as_deref(),
+            Some("find the bug in auth.rs")
+        );
+        assert_eq!(trimmed.last().unwrap().content.as_deref(), Some(CONCLUDE));
+        // Strict Jinja templates forbid Role::System after any non-system message.
+        let first_non_system = trimmed
+            .iter()
+            .position(|m| m.role != Role::System)
+            .unwrap_or(trimmed.len());
+        assert!(
+            trimmed[first_non_system..]
+                .iter()
+                .all(|m| m.role != Role::System),
+            "found mid-conversation Role::System message: {trimmed:?}"
         );
     }
 }

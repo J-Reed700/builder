@@ -551,6 +551,7 @@ async fn mcp_round_trip_handshake_pagination_redaction_spill_and_content_length(
             path: spilled_rel.clone(),
             start_line: Some(1),
             end_line: Some(5),
+            hashline: false,
         })
         .await
         .unwrap();

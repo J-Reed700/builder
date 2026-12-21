@@ -119,7 +119,7 @@ impl Default for Profile {
             connect_timeout_secs: 10,
             idle_timeout_secs: 300,
             request_timeout_secs: 900,
-            reasoning_history: ReasoningHistory::Strip,
+            reasoning_history: ReasoningHistory::CurrentTurn,
         }
     }
 }

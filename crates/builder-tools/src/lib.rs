@@ -27,6 +27,6 @@ pub use workspace::{
     BACKUPS_REL_DIR, BackupPruneStats, BackupRetentionPolicy, BgJobInfo, BgJobStatus,
     BgShellManager, DEFAULT_MAX_BACKUP_BYTES, DEFAULT_MAX_BACKUP_COUNT, FileEdit,
     FileMutationRecord, MAX_FILE, MAX_PATCH_EDITS, Recorded, SPILL_THRESHOLD_BYTES, ShellFailure,
-    ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, is_sensitive_path,
-    validate_backup_path,
+    ShellFailureKind, SpilledOutput, Workspace, WorkspacePolicy, diagnostics, hashline,
+    is_sensitive_path, validate_backup_path,
 };
