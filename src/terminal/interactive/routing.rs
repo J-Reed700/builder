@@ -7,12 +7,16 @@
 //! ([`builder::terminal::input::routing`]) that stays open while the user
 //! changes them; each change is applied as it is made and the screen is drawn
 //! again from the router's table.
-use super::{TerminalSession, model_menu, overrides::split_args};
+use super::{
+    TerminalSession,
+    model_menu::{self, Probed},
+    overrides::split_args,
+};
 use anyhow::{Result, bail, ensure};
 use builder::terminal::{
     input::{
         menu::Screen,
-        model::{Current, ModelPick},
+        model::{Current, Framing, ModelPick},
         routing::{Command, Resolved, RoleLine, RoutingMenu, RoutingView, role_label},
     },
     ui,
@@ -324,6 +328,13 @@ fn view_of(state: &session::Session) -> RoutingView {
     }
 }
 
+/// What the screen's footer says after a command, and whether it alerts.
+type Report = (String, bool);
+
+fn said(note: impl Into<String>) -> Report {
+    (note.into(), false)
+}
+
 /// The routing screen: every role on one screen, changed in place until the
 /// user leaves it, then the table printed where the conversation goes on.
 async fn edit(
@@ -333,53 +344,59 @@ async fn edit(
 ) -> Result<()> {
     let screen = Screen::enter()?;
     let mut menu = RoutingMenu::default();
-    // Asked for once, the first time a role's model is chosen.
-    let mut catalog = None;
+    // Asked for once, the first time a role's model is chosen; the other
+    // profiles' servers once each, the first time the user asks one.
+    let mut models = Models::default();
     loop {
         let command = menu.next(&view_of(state))?;
         let outcome = match command {
             Command::Done => break,
             Command::Choose(role) => {
-                choose(&role, &mut menu, &mut catalog, agent, store, state).await
+                choose(&role, &mut menu, &mut models, agent, store, state).await
             }
             Command::Unset(role) => change(&[], &[key_of(&role)?], agent, store, state)
                 .await
-                .map(|()| format!("{} unset.", role_label(&role))),
+                .map(|()| said(format!("{} unset.", role_label(&role)))),
             Command::Stall(on) => {
                 let set = [format!("routing.escalate_on_stall={on}")];
-                change(&set, &[], agent, store, state)
-                    .await
-                    .map(|()| format!("Stall escalation {}.", if on { "on" } else { "off" }))
+                change(&set, &[], agent, store, state).await.map(|()| {
+                    said(format!(
+                        "Stall escalation {}.",
+                        if on { "on" } else { "off" }
+                    ))
+                })
             }
             Command::Cycles(cycles) => {
                 let set = [format!("routing.max_review_cycles={cycles}")];
                 change(&set, &[], agent, store, state)
                     .await
-                    .map(|()| format!("Up to {cycles} review cycles."))
+                    .map(|()| said(format!("Up to {cycles} review cycles.")))
             }
             Command::Save => save(agent, store, state).await.map(|saved| match saved {
-                Saved::Nothing => "Nothing set in this session to save.".to_owned(),
+                Saved::Nothing => said("Nothing set in this session to save."),
                 Saved::Written(warning) => {
                     let saved = format!(
                         "Saved the routing for '{}' to config.toml.",
                         state.profile_name
                     );
+                    // Written, but perhaps not to the disk: that is worth
+                    // the alert.
                     match warning {
-                        Some(warning) => format!("{saved} {warning}"),
-                        None => saved,
+                        Some(warning) => (format!("{saved} {warning}"), true),
+                        None => said(saved),
                     }
                 }
             }),
             Command::Reset => reset(agent, store, state).await.map(|any| {
-                if any {
-                    "Routing reset to config.toml.".to_owned()
+                said(if any {
+                    "Routing reset to config.toml."
                 } else {
-                    "Nothing set in this session to reset.".to_owned()
-                }
+                    "Nothing set in this session to reset."
+                })
             }),
         };
         match outcome {
-            Ok(note) => menu.report(note, false),
+            Ok((note, alert)) => menu.report(note, alert),
             Err(error) => menu.report(format!("{error:#}"), true),
         }
     }
@@ -388,19 +405,28 @@ async fn edit(
     Ok(())
 }
 
+/// What the model menu lists, kept while the routing screen is open.
+#[derive(Default)]
+struct Models {
+    /// The session's own profile's server catalog.
+    home: Option<ModelCatalog>,
+    /// The other profiles' servers the user has asked.
+    probed: Probed,
+}
+
 /// Choose `role`'s target from the model menu over every configured profile,
-/// opened on the role's current target. The value is the screen's report.
+/// opened on the role's current target.
 async fn choose(
     role: &str,
     menu: &mut RoutingMenu,
-    catalog: &mut Option<ModelCatalog>,
+    models: &mut Models,
     agent: &mut Agent<Endpoint>,
     store: &mut Store,
     state: &mut session::Session,
-) -> Result<String> {
+) -> Result<Report> {
     let key = key_of(role)?;
     let label = role_label(role);
-    let catalog = match catalog {
+    let catalog = match &mut models.home {
         Some(listed) => listed,
         None => {
             menu.busy(
@@ -409,7 +435,7 @@ async fn choose(
             )?;
             // The menu lists the session's own profile, whichever profile a
             // role has the agent on, and credits what it finds to that profile.
-            catalog.insert(if state.router.is_away_from_home() {
+            models.home.insert(if state.router.is_away_from_home() {
                 Endpoint::new(state.home_profile()?)?
                     .discover_models()
                     .await?
@@ -425,27 +451,43 @@ async fn choose(
         .into_iter()
         .find(|row| row.role == role)
         .and_then(|row| row.resolved);
-    let current = match &resolved {
-        Some(resolved) => Current {
-            profile: &resolved.profile,
-            model: &resolved.model,
-        },
-        None => Current {
-            profile: &state.profile_name,
-            model: state.session_model(),
-        },
+    let (current, current_note) = match &resolved {
+        Some(resolved) => (
+            Current {
+                profile: &resolved.profile,
+                model: &resolved.model,
+            },
+            format!("{label}'s current target"),
+        ),
+        None => (
+            Current {
+                profile: &state.profile_name,
+                model: state.session_model(),
+            },
+            format!(
+                "The session's model ({} is unset)",
+                label.to_ascii_lowercase()
+            ),
+        ),
     };
-    let picked = model_menu::pick(
+    let title = format!("Model for {}", label.to_ascii_lowercase());
+    let framing = Framing {
+        title: &title,
+        current: &current_note,
+        notice: None,
+    };
+    let picked = model_menu::pick_with(
         state.stack.config(),
         &state.profile_name,
         catalog,
         current,
         None,
-        &format!("Model for {}", label.to_ascii_lowercase()),
+        framing,
+        &mut models.probed,
     )
     .await?;
     let ModelPick::Selected { profile, model } = picked else {
-        return Ok(format!("{label} unchanged."));
+        return Ok(said(format!("{label} unchanged.")));
     };
     let target = if profile == state.profile_name {
         model
@@ -453,7 +495,28 @@ async fn choose(
         format!("{profile}/{model}")
     };
     change(&[format!("{key}={target}")], &[], agent, store, state).await?;
-    Ok(format!("{label} → {target}."))
+    Ok(chosen(role, &target, state))
+}
+
+/// The report for `role` set to `target`. A target the router refuses is
+/// still set, as `/set` would leave it, so the report alerts with the
+/// router's reason rather than reading as done.
+fn chosen(role: &str, target: &str, state: &session::Session) -> Report {
+    let label = role_label(role);
+    let refusal = state
+        .router
+        .role_table()
+        .rows
+        .into_iter()
+        .find(|row| row.role == role)
+        .and_then(|row| row.refusal);
+    match refusal {
+        Some(reason) => (
+            format!("{label} → {target}, which the router refuses: {reason}"),
+            true,
+        ),
+        None => said(format!("{label} → {target}.")),
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +680,44 @@ mod tests {
         run(&mut f, "small cloud/").await.unwrap();
         run(&mut f, "reset").await.unwrap();
         assert_eq!(f.agent.utility_profile().model, "local-model");
+    }
+
+    #[tokio::test]
+    async fn the_screen_shows_the_routers_table_and_counts_only_routing_changes() {
+        let mut f = fixture();
+        set(&mut f, "temperature=0.3").await;
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        run(&mut f, "planner ghost/").await.unwrap();
+        run(&mut f, "stall on").await.unwrap();
+        let view = view_of(&f.state);
+        let line = |role: &str| view.roles.iter().find(|line| line.role == role).unwrap();
+
+        assert_eq!(view.profile, "local");
+        // Three routing values; the temperature is not the screen's to save.
+        assert_eq!(view.session_changes, 3);
+        assert!(view.stall && view.stall_session);
+        assert!(!view.cycles_session);
+        let reviewer = line("reviewer");
+        assert!(reviewer.session && reviewer.refusal.is_none());
+        assert_eq!(reviewer.target.as_deref(), Some("cloud/"));
+        assert_eq!(reviewer.resolved.as_ref().unwrap().model, "cloud-model");
+        assert!(line("planner").refusal.as_ref().unwrap().contains("ghost"));
+        let implementer = line("implementer");
+        assert!(implementer.target.is_none() && !implementer.session);
+    }
+
+    #[tokio::test]
+    async fn a_chosen_target_the_router_refuses_is_reported_as_an_alert() {
+        let mut f = fixture();
+        run(&mut f, "planner ghost/").await.unwrap();
+        let (note, alert) = chosen("planner", "ghost/", &f.state);
+        assert!(alert, "{note}");
+        assert!(note.starts_with("Planner → ghost/") && note.contains("ghost"));
+        run(&mut f, "reviewer cloud/").await.unwrap();
+        assert_eq!(
+            chosen("reviewer", "cloud/", &f.state),
+            ("Reviewer → cloud/.".to_owned(), false)
+        );
     }
 
     /// The fixture's session routed to its reviewer, `cloud`.

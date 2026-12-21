@@ -328,6 +328,14 @@ impl RoutingMenu {
         {
             return Some(Command::Done);
         }
+        // The letter keys are bare: Ctrl+R or Alt+S is not a reset or a save.
+        if matches!(key.code, KeyCode::Char(_))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
         let entry = self.entry(view);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => Some(Command::Done),
@@ -593,6 +601,27 @@ mod tests {
                 &view
             ),
             Some(Command::Done)
+        );
+        // Only the bare letters act: Ctrl+R, Ctrl+S, Alt+U and Ctrl+Q do nothing.
+        for (c, modifiers) in [
+            ('r', KeyModifiers::CONTROL),
+            ('s', KeyModifiers::CONTROL),
+            ('u', KeyModifiers::ALT),
+            ('q', KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(
+                menu.key(KeyEvent::new(KeyCode::Char(c), modifiers), &view),
+                None
+            );
+        }
+        // Shift is how `+` is typed, not a modifier to refuse: on a role it
+        // opens the model menu, as → does.
+        assert_eq!(
+            menu.key(
+                KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT),
+                &view
+            ),
+            Some(Command::Choose("planner".into()))
         );
         // The list wraps both ways, and End lands on Done.
         menu.key(key(KeyCode::Up), &view);
