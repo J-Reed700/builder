@@ -3,7 +3,7 @@ use super::calibration::{Calibration, RequestSize};
 use super::completion_gate::{CompletionGatePolicy, GateDecision};
 use super::execution::{ToolRunPolicy, WorkflowHandoffSignal};
 use super::guard::{
-    AgentGuard, failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
+    failed_tool_streak, invalid_tool_call_id, no_progress_streak, round_changed_files,
     structurally_valid_tool_call, tool_guard_state, tool_phase,
 };
 use super::progress::{todo_continuation, todo_packet};
@@ -144,8 +144,6 @@ struct LoopState {
     markup_rejections: usize,
     /// Final answers a `/review` sent back for having no accepted report.
     review_answers_rejected: usize,
-    /// Per-file SHA-256 history and thrash detector for the active turn.
-    agent_guard: AgentGuard,
     /// Number of times [`CompletionGatePolicy`] has redirected a premature
     /// final answer during this user turn (hard-capped at `MAX_GATE_PASSES`).
     completion_gate_passes: usize,
@@ -683,9 +681,6 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         history: &'m [Message],
         outcomes: &'m HashMap<String, ToolOutcome>,
     ) -> Result<(RoundFacts<'m>, RoundPlan)> {
-        self.state
-            .agent_guard
-            .sync_from_history(history, outcomes, &self.access.agent().workspace);
         let mut facts = RoundFacts::new(
             self.access.agent(),
             history,
