@@ -185,6 +185,7 @@ pub struct SessionRuntimeConfig {
     pub completion: CompletionOptions,
     pub extra_body: BTreeMap<String, serde_json::Value>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_budget_tokens: Option<usize>,
     /// Which server these requests go to ([`Profile::endpoint_key`]); stamped
     /// on the provider state a reply carries.
     pub endpoint: String,
@@ -207,6 +208,7 @@ impl SessionRuntimeConfig {
             completion: profile.completion.clone(),
             extra_body: profile.extra_body.clone(),
             reasoning_effort: profile.reasoning_effort,
+            reasoning_budget_tokens: profile.reasoning_budget_tokens,
             endpoint: profile.endpoint_key(),
             prompt_cache_key: None,
         }

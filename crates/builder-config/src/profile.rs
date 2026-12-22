@@ -57,6 +57,11 @@ pub struct Profile {
     /// [`ReasoningEffort`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional per-turn cap on hidden thinking tokens (`reasoning_budget_tokens`
+    /// on llama.cpp/Strata, `budget_tokens` on Anthropic manual thinking, and
+    /// `thinkingBudget` on Gemini 2.5). `None` leaves reasoning unrestricted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget_tokens: Option<usize>,
     /// HTTP proxy and extra CA certificate for this profile's requests.
     #[serde(skip_serializing_if = "TransportOptions::is_empty")]
     pub transport: TransportOptions,
@@ -107,6 +112,7 @@ impl Default for Profile {
             extra_body: BTreeMap::new(),
             models: BTreeMap::new(),
             reasoning_effort: None,
+            reasoning_budget_tokens: None,
             transport: TransportOptions::default(),
             stream: true,
             stream_usage: true,
@@ -279,6 +285,10 @@ impl Profile {
         ensure!(
             self.max_output_tokens > 0,
             "The output budget must be positive"
+        );
+        ensure!(
+            self.reasoning_budget_tokens != Some(0),
+            "Reasoning budget must be positive"
         );
         // A window only the server knows is fitted when it is known (see
         // `fit_output`); one set here must leave the prompt room.

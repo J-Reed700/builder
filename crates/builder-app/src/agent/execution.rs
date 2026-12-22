@@ -272,12 +272,15 @@ impl<P: Provider> Agent<P> {
             };
             self.post_hooks(&mut admitted, &results).await;
             for (entry, (result, outcome)) in admitted.into_iter().zip(results.drain(..)) {
-                if outcome == ToolOutcome::Changed
-                    && let Ok(action) = &entry.action
-                    && action.is_file_mutation()
-                    && let Some(path) = action.target_path()
-                {
-                    read_deduper.record_mutation(path);
+                if let Ok(action) = &entry.action {
+                    if outcome == ToolOutcome::Changed
+                        && action.is_file_mutation()
+                        && let Some(path) = action.target_path()
+                    {
+                        read_deduper.record_mutation(path);
+                    } else if matches!(action, Action::Shell { .. }) {
+                        read_deduper.record_shell_execution();
+                    }
                 }
                 self.commit(store, entry, result, outcome, emit)?;
             }
@@ -1508,6 +1511,7 @@ struct BatchReadDeduper<'a> {
     messages: &'a [Message],
     index: Option<super::read_dedup::TurnReadIndex>,
     pending_mutations: Vec<String>,
+    pending_clear_queries: bool,
     tool_seqs: Option<std::collections::HashMap<String, i64>>,
     offers_history_read: bool,
 }
@@ -1518,6 +1522,7 @@ impl<'a> BatchReadDeduper<'a> {
             messages,
             index: None,
             pending_mutations: Vec::new(),
+            pending_clear_queries: false,
             tool_seqs: None,
             offers_history_read,
         }
@@ -1528,6 +1533,15 @@ impl<'a> BatchReadDeduper<'a> {
             index.record_mutation(path);
         } else {
             self.pending_mutations.push(path.to_owned());
+            self.pending_clear_queries = true;
+        }
+    }
+
+    fn record_shell_execution(&mut self) {
+        if let Some(index) = self.index.as_mut() {
+            index.clear_queries();
+        } else {
+            self.pending_clear_queries = true;
         }
     }
 
@@ -1539,22 +1553,26 @@ impl<'a> BatchReadDeduper<'a> {
         admitted: &[Admitted<'_>],
         results: &mut [(String, ToolOutcome)],
     ) {
-        let has_succeeded_read =
-            admitted
-                .iter()
-                .zip(results.iter())
-                .any(|(entry, (_, outcome))| {
-                    entry.refusal.is_none()
-                        && *outcome == ToolOutcome::Succeeded
-                        && matches!(&entry.action, Ok(Action::ReadFile { .. }))
-                });
-        if !has_succeeded_read {
+        let has_dedupable = admitted
+            .iter()
+            .zip(results.iter())
+            .any(|(entry, (_, outcome))| {
+                entry.refusal.is_none()
+                    && *outcome == ToolOutcome::Succeeded
+                    && (matches!(&entry.action, Ok(Action::ReadFile { .. }))
+                        || super::read_dedup::is_dedupable_query_tool(&entry.call.function.name))
+            });
+        if !has_dedupable {
             return;
         }
         let index = self.index.get_or_insert_with(|| {
             let mut idx = super::read_dedup::TurnReadIndex::from_messages(self.messages, outcomes);
             for path in self.pending_mutations.drain(..) {
                 idx.record_mutation(&path);
+            }
+            if self.pending_clear_queries {
+                idx.clear_queries();
+                self.pending_clear_queries = false;
             }
             idx
         });
@@ -1563,27 +1581,56 @@ impl<'a> BatchReadDeduper<'a> {
             if entry.refusal.is_some() || *outcome != ToolOutcome::Succeeded {
                 continue;
             }
-            let Ok(Action::ReadFile { path, .. }) = &entry.action else {
-                continue;
-            };
-            if result.len() >= super::read_dedup::READ_DEDUP_MIN_BYTES
-                && let Some(hit) = index.find_duplicate(path, result)
-            {
-                let earlier_seq = if self.offers_history_read {
-                    let seqs = self
-                        .tool_seqs
-                        .get_or_insert_with(|| store.tool_result_seqs(session).unwrap_or_default());
-                    seqs.get(&hit.earlier_call_id).copied()
-                } else {
-                    None
-                };
-                let pointer = hit.format_pointer(earlier_seq);
-                if pointer.len() < result.len() {
-                    *result = pointer;
-                    continue;
+            if let Ok(Action::ReadFile { path, .. }) = &entry.action {
+                if result.len() >= super::read_dedup::READ_DEDUP_MIN_BYTES
+                    && let Some(hit) = index.find_duplicate(path, result)
+                {
+                    let earlier_seq = if self.offers_history_read {
+                        let seqs = self.tool_seqs.get_or_insert_with(|| {
+                            store.tool_result_seqs(session).unwrap_or_default()
+                        });
+                        seqs.get(&hit.earlier_call_id).copied()
+                    } else {
+                        None
+                    };
+                    let pointer = hit.format_pointer(earlier_seq);
+                    if pointer.len() < result.len() {
+                        *result = pointer;
+                        continue;
+                    }
                 }
+                index.record_read(&entry.call.id, path, result);
+                continue;
             }
-            index.record_read(&entry.call.id, path, result);
+            if super::read_dedup::is_dedupable_query_tool(&entry.call.function.name) {
+                if result.len() >= super::read_dedup::QUERY_DEDUP_MIN_BYTES
+                    && let Some(hit) = index.find_duplicate_query(
+                        &entry.call.function.name,
+                        &entry.call.function.arguments,
+                        result,
+                    )
+                {
+                    let earlier_seq = if self.offers_history_read {
+                        let seqs = self.tool_seqs.get_or_insert_with(|| {
+                            store.tool_result_seqs(session).unwrap_or_default()
+                        });
+                        seqs.get(&hit.earlier_call_id).copied()
+                    } else {
+                        None
+                    };
+                    let pointer = hit.format_pointer(earlier_seq);
+                    if pointer.len() < result.len() {
+                        *result = pointer;
+                        continue;
+                    }
+                }
+                index.record_query(
+                    &entry.call.id,
+                    &entry.call.function.name,
+                    &entry.call.function.arguments,
+                    result,
+                );
+            }
         }
     }
 }

@@ -738,6 +738,29 @@ pub(crate) fn anthropic_budget(
         .flatten()
 }
 
+/// An explicit per-turn thinking token cap from `runtime`, suppressed when
+/// thinking is turned off (`suppress_thinking` or `reasoning_effort = none`).
+pub(crate) fn explicit_budget(
+    runtime: &SessionRuntimeConfig,
+    suppress_thinking: bool,
+) -> Option<usize> {
+    if suppress_thinking || runtime.reasoning_effort == Some(ReasoningEffort::None) {
+        return None;
+    }
+    runtime.reasoning_budget_tokens.filter(|&budget| budget > 0)
+}
+
+/// An Anthropic manual-thinking block clamped to `max_tokens - OUTPUT_RESERVE`
+/// for an explicit `wanted` token cap, or `None` when the model does not take a
+/// numeric budget or `max_tokens` leaves no room for the 1024-token minimum.
+pub(crate) fn claude_budget(model: &str, wanted: usize, max_tokens: usize) -> Option<Value> {
+    if !matches!(claude_mode(model), ClaudeMode::Budget { .. }) {
+        return None;
+    }
+    let budget = wanted.min(max_tokens.saturating_sub(OUTPUT_RESERVE));
+    (budget >= 1024).then(|| json!({"type": "enabled", "budget_tokens": budget}))
+}
+
 /// Whether thinking is on for a request on `model` carrying `thinking` (the
 /// block it sends, if any): sent and not disabled, or the always-on
 /// generation, which thinks whatever is sent.
@@ -856,6 +879,19 @@ pub(crate) fn gemini(model: &str, effort: ReasoningEffort, max_output: usize) ->
                     .clamp(min, max),
             ))
         }
+    }
+}
+
+/// Explicit numeric thinking cap for Gemini 2.5 budget-based models, clamped to
+/// the model's valid range and kept `OUTPUT_RESERVE` below `max_output`.
+pub(crate) fn gemini_budget(model: &str, wanted: usize, max_output: usize) -> Option<Thinking> {
+    match family(model) {
+        Family::Budget { min, max, .. } => Some(Thinking::Budget(
+            wanted
+                .min(max_output.saturating_sub(OUTPUT_RESERVE))
+                .clamp(min, max),
+        )),
+        Family::None | Family::Level { .. } => None,
     }
 }
 
@@ -1395,5 +1431,31 @@ mod tests {
             responses("gpt-4o", Some(High), false),
             Responses::NotReasoning
         );
+    }
+
+    #[test]
+    fn claude_budget_and_gemini_budget_clamp_to_valid_ranges() {
+        assert_eq!(
+            claude_budget("claude-sonnet-4-5-20250929", 3072, 16384),
+            Some(json!({"type": "enabled", "budget_tokens": 3072}))
+        );
+        assert_eq!(
+            claude_budget("claude-sonnet-4-5-20250929", 20_000, 4096),
+            Some(json!({"type": "enabled", "budget_tokens": 3072}))
+        );
+        assert_eq!(
+            claude_budget("claude-sonnet-4-5-20250929", 512, 16384),
+            None
+        );
+
+        assert_eq!(
+            gemini_budget("gemini-2.5-pro", 3072, 16384),
+            Some(Thinking::Budget(3072))
+        );
+        assert_eq!(
+            gemini_budget("gemini-2.5-pro", 64, 16384),
+            Some(Thinking::Budget(128))
+        );
+        assert_eq!(gemini_budget("gemini-3-pro-preview", 3072, 16384), None);
     }
 }

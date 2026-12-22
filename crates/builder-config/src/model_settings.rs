@@ -22,6 +22,8 @@ pub struct ModelSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<bool>,
@@ -44,6 +46,10 @@ impl ModelSettings {
             self.max_output_tokens != Some(0),
             "models.\"{model}\".max_output_tokens must be positive"
         );
+        ensure!(
+            self.reasoning_budget_tokens != Some(0),
+            "models.\"{model}\".reasoning_budget_tokens must be positive"
+        );
         self.completion.validate()?;
         self.extra_body
             .keys()
@@ -59,6 +65,10 @@ impl ModelSettings {
             ("max_output_tokens", self.max_output_tokens.is_some()),
             ("reasoning_history", self.reasoning_history.is_some()),
             ("reasoning_effort", self.reasoning_effort.is_some()),
+            (
+                "reasoning_budget_tokens",
+                self.reasoning_budget_tokens.is_some(),
+            ),
             ("stream", self.stream.is_some()),
             ("tools", self.tools.is_some()),
             (
@@ -103,6 +113,9 @@ impl ModelSettings {
         }
         if let Some(value) = self.reasoning_effort {
             profile.reasoning_effort = Some(value);
+        }
+        if let Some(value) = self.reasoning_budget_tokens {
+            profile.reasoning_budget_tokens = Some(value);
         }
         if let Some(value) = self.stream {
             profile.stream = value;
@@ -199,6 +212,10 @@ added = true
         for bad in [
             ModelSettings {
                 context_tokens: Some(0),
+                ..ModelSettings::default()
+            },
+            ModelSettings {
+                reasoning_budget_tokens: Some(0),
                 ..ModelSettings::default()
             },
             ModelSettings {

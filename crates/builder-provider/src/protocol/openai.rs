@@ -154,6 +154,9 @@ pub(super) fn encode(
             effort::Chat::TemplateOff => switch_thinking_off(&mut body),
         }
     }
+    if let Some(budget) = effort::explicit_budget(runtime, options.suppress_thinking) {
+        body["reasoning_budget_tokens"] = json!(budget);
+    }
     if runtime.stream && options.llama_cpp {
         // Prompt processing can take minutes on a local model with nothing
         // else on the stream; its progress shows the request is being worked
@@ -1318,6 +1321,29 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
         // Sampling is untouched: thinking is off.
         assert_eq!(body["temperature"], 0.6);
+    }
+
+    #[test]
+    fn reasoning_budget_tokens_is_sent_and_respects_suppression_and_extra_body() {
+        use builder_config::ReasoningEffort::{High, None as Off};
+        let body = effort_body("mistral-5-nano", Some(High), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+        });
+        assert_eq!(body["reasoning_budget_tokens"], 3072);
+
+        // Disabled reasoning suppresses the numeric budget.
+        let off = effort_body("mistral-5-nano", Some(Off), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+        });
+        assert!(off.get("reasoning_budget_tokens").is_none());
+
+        // An explicit extra_body entry still wins.
+        let overridden = effort_body("mistral-5-nano", Some(High), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+            rt.extra_body
+                .insert("reasoning_budget_tokens".into(), json!(1024));
+        });
+        assert_eq!(overridden["reasoning_budget_tokens"], 1024);
     }
 
     #[test]

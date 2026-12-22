@@ -209,14 +209,18 @@ fn thinking_for(
     }
     let wanted = match runtime.extra_body.get("thinking") {
         Some(thinking) => thinking.clone(),
-        None => {
-            effort::claude_request(
-                &runtime.model,
-                runtime.reasoning_effort?,
-                options.max_output_tokens,
-            )
-            .thinking?
-        }
+        None => effort::explicit_budget(runtime, options.suppress_thinking)
+            .and_then(|budget| {
+                effort::claude_budget(&runtime.model, budget, options.max_output_tokens)
+            })
+            .or_else(|| {
+                effort::claude_request(
+                    &runtime.model,
+                    runtime.reasoning_effort?,
+                    options.max_output_tokens,
+                )
+                .thinking
+            })?,
     };
     let current_turn = || {
         messages.iter().rev().take_while(|m| {
