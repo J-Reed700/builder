@@ -8,20 +8,20 @@
     },
     {
       "name": "/model",
-      "summary": "Switch model or view server models",
+      "summary": "Switch model or browse server models",
       "usage": "/model [name|profile/model] [--no-switch|--lazy] [--save] | reset | save",
       "options": [
         {
           "term": "name",
-          "description": "Model ID or alias on the current profile; with no argument, opens the picker menu"
+          "description": "Model ID or alias (omit to open picker)"
         },
         {
           "term": "profile/model",
-          "description": "Switch to another configured profile and model in one step"
+          "description": "Switch profile and model together"
         },
         {
           "term": "--no-switch",
-          "description": "Select the model without pre-warming llama-gate immediately"
+          "description": "Select without pre-warming llama-gate"
         },
         {
           "term": "--lazy",
@@ -29,57 +29,57 @@
         },
         {
           "term": "--save",
-          "description": "Persist the chosen model to config.toml (current profile only)"
+          "description": "Save the chosen model to config.toml"
         },
         {
           "term": "reset",
-          "description": "Drop the session model override and return to config.toml (alone)"
+          "description": "Revert session model to config.toml"
         },
         {
           "term": "save",
-          "description": "Write the active model to config.toml (alone)"
+          "description": "Save the active model to config.toml"
         }
       ]
     },
     {
       "name": "/profile",
-      "summary": "List or switch profiles mid-session",
+      "summary": "List or switch profiles",
       "usage": "/profile [name]",
       "options": [
         {
           "term": "name",
-          "description": "Switch to that profile mid-session (or reload the active one); with none, list profiles"
+          "description": "Switch to or reload this profile (omit to list)"
         }
       ]
     },
     {
       "name": "/plan",
-      "summary": "Toggle plan mode (or run `/plan execute --auto` for automated implement/review)",
+      "summary": "Toggle plan mode or auto-execute a plan",
       "usage": "/plan [on|off|execute [--auto [--max-cycles N] [instructions]]|status]",
       "options": [
         {
           "term": "on",
-          "description": "Turn plan mode on (blocks writes and shell execution; switches to routing.planner)"
+          "description": "Enter read-only plan mode (uses routing.planner)"
         },
         {
           "term": "off",
-          "description": "Turn plan mode off and enter implementation mode"
+          "description": "Leave plan mode and allow edits"
         },
         {
           "term": "execute",
-          "description": "Leave plan mode and enter implementation mode (same as off)"
+          "description": "Leave plan mode and start implementing"
         },
         {
           "term": "--auto",
-          "description": "With execute: run automated implementer/reviewer cycles until approved"
+          "description": "With execute: run automated implement/review cycles"
         },
         {
           "term": "--max-cycles N",
-          "description": "With execute --auto: override max review cycles (1–10; --max-cycles=N also accepted)"
+          "description": "With execute --auto: max review cycles (1–10)"
         },
         {
           "term": "instructions",
-          "description": "With execute --auto: extra prompt text appended to the execution instruction"
+          "description": "With execute --auto: extra prompt text"
         },
         {
           "term": "status",
@@ -89,82 +89,82 @@
     },
     {
       "name": "/escalate",
-      "summary": "Ask the reviewer profile, or one by name, for a review; the implementer makes the changes it asks for",
+      "summary": "Hand off to the reviewer (or named profile)",
       "usage": "/escalate [profile]",
       "options": [
         {
           "term": "profile",
-          "description": "Review on that named profile; with no argument, on routing.reviewer"
+          "description": "Profile to review on (defaults to routing.reviewer)"
         }
       ]
     },
     {
       "name": "/routing",
-      "summary": "Choose the model or profile for each role (planner, implementer, reviewer, small)",
+      "summary": "Assign models or profiles to roles",
       "usage": "/routing [role <target|unset>|stall on|off|cycles N|reset|save]",
       "options": [
         {
           "term": "planner <target|unset>",
-          "description": "Route plan mode to a model, profile/, or profile/model (or unset); no args opens the routing screen"
+          "description": "Model or profile/model for plan mode (omit args for menu)"
         },
         {
           "term": "implementer <target|unset>",
-          "description": "Route implementation turns to a model, profile/, or profile/model (or unset)"
+          "description": "Model or profile/model for implementation"
         },
         {
           "term": "reviewer <target|unset>",
-          "description": "Route /escalate, stall escalation, and automated review passes (or unset)"
+          "description": "Model or profile/model for reviews and escalation"
         },
         {
           "term": "small <target|unset>",
-          "description": "Route utility calls such as compaction and memory extraction (or unset)"
+          "description": "Model or profile/model for compaction and memory"
         },
         {
           "term": "stall on|off",
-          "description": "Escalate to the reviewer when stall recovery keeps triggering"
+          "description": "Escalate to reviewer on repeated stalls"
         },
         {
           "term": "cycles N",
-          "description": "Maximum automated implement/review cycles for /plan execute --auto (1–10)"
+          "description": "Max review cycles for /plan execute --auto (1–10)"
         },
         {
           "term": "reset",
-          "description": "Drop all session routing overrides back to config.toml"
+          "description": "Revert session routing to config.toml"
         },
         {
           "term": "save",
-          "description": "Write only the session's routing overrides to config.toml"
+          "description": "Save session routing to config.toml"
         }
       ]
     },
     {
       "name": "/schedule",
-      "summary": "Persistent automations and execution history",
+      "summary": "Manage scheduled tasks and run history",
       "usage": "/schedule [--json] [every|in|at|add|list|show|pause|resume|delete|run|history]",
       "options": [
         {
           "term": "every <interval> <prompt>",
-          "description": "Shortcut for a recurring schedule (e.g. 5m, 2h, 1d; min 1m); prompt kept verbatim"
+          "description": "Recurring schedule (e.g. 5m, 2h, 1d; min 1m)"
         },
         {
           "term": "in <delay> <prompt>",
-          "description": "Shortcut for a one-time schedule after a delay (e.g. 20m, 2h); prompt kept verbatim"
+          "description": "One-time schedule after a delay (e.g. 20m, 2h)"
         },
         {
           "term": "at <rfc3339> <prompt>",
-          "description": "Shortcut for a one-time schedule at an RFC3339 timestamp with UTC offset"
+          "description": "One-time schedule at an RFC3339 timestamp"
         },
         {
           "term": "add <prompt>",
-          "description": "Create a schedule with explicit flags (requires one of --every, --at, --in, or --cron)"
+          "description": "Create with explicit flags (--every/--at/--in/--cron)"
         },
         {
           "term": "--every <duration>",
-          "description": "With add: exact fixed interval (5m, 2h, 1d; minimum 1m)"
+          "description": "With add: repeat interval (5m, 2h, 1d; min 1m)"
         },
         {
           "term": "--at <rfc3339>",
-          "description": "With add: one-time RFC3339 timestamp including its UTC offset"
+          "description": "With add: one-time RFC3339 timestamp with offset"
         },
         {
           "term": "--in <delay>",
@@ -172,187 +172,187 @@
         },
         {
           "term": "--cron <expr>",
-          "description": "With add: five-field cron expression interpreted in --timezone"
+          "description": "With add: 5-field cron expression"
         },
         {
           "term": "--timezone <iana>",
-          "description": "With add --cron: IANA timezone name (default UTC)"
+          "description": "With add --cron: IANA timezone (default: UTC)"
         },
         {
           "term": "--name <name>",
-          "description": "With add: display name (defaults to first 40 characters of prompt)"
+          "description": "With add: display name"
         },
         {
           "term": "--allow-writes",
-          "description": "With add: authorize edits and shell commands (default read-only)"
+          "description": "With add: allow edits and commands (default: read-only)"
         },
         {
           "term": "--timeout <secs>",
-          "description": "With add: per-run timeout in seconds (1–86400; default 1800)"
+          "description": "With add: run timeout in seconds (1–86400; default: 1800)"
         },
         {
           "term": "list",
-          "description": "List saved schedules and daemon status (default with no argument)"
+          "description": "List schedules and daemon status (default)"
         },
         {
           "term": "show <id>",
-          "description": "Inspect one schedule, its settings, and its 5 most recent runs"
+          "description": "Show a schedule and its 5 most recent runs"
         },
         {
           "term": "pause <id>",
-          "description": "Pause future occurrences; a running execution finishes normally"
+          "description": "Pause future runs"
         },
         {
           "term": "resume <id>",
-          "description": "Resume future occurrences of a paused schedule"
+          "description": "Resume a paused schedule"
         },
         {
           "term": "delete <id>",
-          "description": "Cancel future occurrences while keeping execution history"
+          "description": "Delete future runs (keeps history)"
         },
         {
           "term": "run <id>",
-          "description": "Queue one execution immediately (works even when paused)"
+          "description": "Queue one run immediately"
         },
         {
           "term": "history <id>",
-          "description": "Show execution history and saved session IDs"
+          "description": "Show run history and session IDs"
         },
         {
           "term": "--limit <N>",
-          "description": "With history: maximum runs to show (1–100; default 20)"
+          "description": "With history: max runs to show (1–100; default: 20)"
         },
         {
           "term": "--json",
-          "description": "Global flag (before or after any subcommand): emit structured JSON"
+          "description": "Output JSON"
         }
       ]
     },
     {
       "name": "/memory",
-      "summary": "Local memory settings, stored notes and the memory manager",
+      "summary": "Memory settings, notes, and manager",
       "usage": "/memory [--json] [status|list|get|search|remember|forget|pin|unpin|consolidate|browse]",
       "options": [
         {
           "term": "status",
-          "description": "Show memory settings and note counts; with no argument, open the settings menu"
+          "description": "Show settings and note counts (omit arg for menu)"
         },
         {
           "term": "list",
-          "description": "List stored project notes (pass --user for @user preferences)"
+          "description": "List project notes (--user for preferences)"
         },
         {
           "term": "get <key>",
-          "description": "Show one memory and its revision history (accepts --revision N and --user)"
+          "description": "Show one memory and revision (--revision N, --user)"
         },
         {
           "term": "search <query...>",
-          "description": "Search stored memories matching the query"
+          "description": "Search stored memories"
         },
         {
           "term": "remember <key> <text...>",
-          "description": "Save a @user preference under key; reusing a key revises it"
+          "description": "Save or update a @user preference"
         },
         {
           "term": "forget <key>",
-          "description": "Remove a memory from retrieval while keeping audit history (pass --user for a preference)"
+          "description": "Forget a memory, keeping history (--user for preference)"
         },
         {
           "term": "pin <key>",
-          "description": "Keep a memory through consolidation and decay (pass --user for a preference)"
+          "description": "Keep a memory through consolidation (--user for preference)"
         },
         {
           "term": "unpin <key>",
-          "description": "Let a pinned memory consolidate and decay again (pass --user for a preference)"
+          "description": "Unpin a memory (--user for preference)"
         },
         {
           "term": "consolidate",
-          "description": "Merge near-duplicate project notes and prune stale ones; pins are kept"
+          "description": "Merge duplicate project notes and prune stale ones"
         },
         {
           "term": "browse",
-          "description": "Open the interactive memory manager directly"
+          "description": "Open the memory manager"
         },
         {
           "term": "--user",
-          "description": "With list, get, forget, pin, or unpin: target @user preferences instead of project notes"
+          "description": "Target @user preferences instead of project notes"
         },
         {
           "term": "--revision <N>",
-          "description": "With get: inspect a specific historical revision number"
+          "description": "With get: view a specific revision"
         },
         {
           "term": "--json",
-          "description": "Global flag (before or after any subcommand): emit structured JSON"
+          "description": "Output JSON"
         }
       ]
     },
     {
       "name": "/todo",
-      "summary": "Show the agent's current todo list",
+      "summary": "Show the current todo list",
       "usage": "/todo",
       "options": []
     },
     {
       "name": "/retry",
-      "summary": "Continue an unfinished turn",
+      "summary": "Continue a paused turn",
       "usage": "/retry",
       "options": []
     },
     {
       "name": "/compact",
-      "summary": "Summarize context; preserve original history",
+      "summary": "Summarize older context",
       "usage": "/compact",
       "options": []
     },
     {
       "name": "/cancel",
-      "summary": "Cancel pending work and keep the conversation",
+      "summary": "Cancel a paused turn",
       "usage": "/cancel",
       "options": []
     },
     {
       "name": "/undo",
-      "summary": "Undo the last turn(s) and restore workspace files",
+      "summary": "Undo recent turn(s) and restore files",
       "usage": "/undo [N]",
       "options": [
         {
           "term": "N",
-          "description": "How many turns to undo (a positive integer; default 1)"
+          "description": "Turns to undo (default: 1)"
         }
       ]
     },
     {
       "name": "/rewind",
-      "summary": "Edit the previous message and restore its files (--keep-files to keep)",
+      "summary": "Edit last message and restore its files",
       "usage": "/rewind [--keep-files]",
       "options": [
         {
           "term": "--keep-files",
-          "description": "Keep the workspace files the rewound turn changed"
+          "description": "Keep file edits from the rewound turn"
         }
       ]
     },
     {
       "name": "/clear",
-      "summary": "Start a fresh conversation; archive the current one",
+      "summary": "Archive this chat and start fresh",
       "usage": "/clear",
       "options": []
     },
     {
       "name": "/attach",
-      "summary": "Attach a file from this workspace",
+      "summary": "Attach a workspace file",
       "usage": "/attach PATH",
       "options": [
         {
           "term": "PATH",
-          "description": "A file in the workspace; its content is sent"
+          "description": "Workspace file to send"
         }
       ]
     },
     {
       "name": "/tasks",
-      "summary": "List running and finished subagents and inspect their transcripts",
+      "summary": "List subagents and inspect transcripts",
       "usage": "/tasks",
       "options": []
     }

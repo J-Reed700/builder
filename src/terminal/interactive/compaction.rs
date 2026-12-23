@@ -63,7 +63,7 @@ pub(super) fn start_compaction(
     config: &Config,
 ) -> Result<CompactionTask> {
     let state = std::sync::Arc::new(CompactionState {
-        status: std::sync::Mutex::new("Compacting context · enter a message to queue it".into()),
+        status: std::sync::Mutex::new("Compacting · type a message to queue it".into()),
         result: std::sync::Mutex::new(None),
     });
     let worker_state = state.clone();
@@ -128,15 +128,9 @@ pub(super) fn start_compaction(
                 )),
             };
             let status = match &outcome {
-                Ok(true) => {
-                    "Context compacted · originals searchable · enter a message to queue it"
-                        .to_owned()
-                }
-                Ok(false) => "No older context to compact · enter a message to queue it".to_owned(),
-                Err(_) => {
-                    "Compaction failed · original context intact · enter a message to queue it"
-                        .to_owned()
-                }
+                Ok(true) => "Compacted · type a message to continue".to_owned(),
+                Ok(false) => "Nothing to compact · type a message to continue".to_owned(),
+                Err(_) => "Compaction failed · original context kept".to_owned(),
             };
             if let Ok(mut current) = worker_state.status.lock() {
                 *current = status;
@@ -154,25 +148,19 @@ pub(super) fn start_compaction(
 
 fn compaction_event_status(event: &AgentEvent) -> Option<String> {
     match event {
-        AgentEvent::Compacting { .. } => {
-            Some("Compacting context · enter a message to queue it".into())
-        }
+        AgentEvent::Compacting { .. } => Some("Compacting · type a message to queue it".into()),
         AgentEvent::CompactionProgress { fraction, .. } => Some(format!(
-            "Compacting context · {:.0}% · enter a message to queue it",
+            "Compacting · {:.0}% · type a message to queue it",
             (fraction.clamp(0.0, 1.0) * 100.0).round()
         )),
         AgentEvent::SummaryRecovery { .. } => {
-            Some("Tightening context summary · enter a message to queue it".into())
+            Some("Tightening summary · type a message to queue it".into())
         }
         AgentEvent::OutputRecovery { .. } => {
-            Some("Retrying context summary · enter a message to queue it".into())
+            Some("Retrying summary · type a message to queue it".into())
         }
-        AgentEvent::MemoryNotice(note) => {
-            Some(format!("Compacting context · {}", one_line(note, 120)))
-        }
-        AgentEvent::Compacted { .. } => {
-            Some("Context compacted · originals searchable · enter a message to queue it".into())
-        }
+        AgentEvent::MemoryNotice(note) => Some(format!("Compacting · {}", one_line(note, 120))),
+        AgentEvent::Compacted { .. } => Some("Compacted · type a message to continue".into()),
         _ => None,
     }
 }
@@ -273,16 +261,9 @@ mod tests {
             .unwrap()
             .len();
         let task = start_compaction(&agent, home.path(), &Config::default()).unwrap();
-        assert!(
-            task.status().starts_with("Compacting context"),
-            "{}",
-            task.status()
-        );
+        assert!(task.status().starts_with("Compacting"), "{}", task.status());
         settled(&task).await;
-        assert_eq!(
-            task.status(),
-            "Context compacted · originals searchable · enter a message to queue it"
-        );
+        assert_eq!(task.status(), "Compacted · type a message to continue");
         let mut slot = Some(task);
         assert!(wait_for_compaction(&mut slot).await.unwrap());
         assert!(slot.is_none());
@@ -309,7 +290,7 @@ mod tests {
         settled(&task).await;
         assert_eq!(
             task.status(),
-            "No older context to compact · enter a message to queue it"
+            "Nothing to compact · type a message to continue"
         );
         let mut slot = Some(task);
         assert!(!wait_for_compaction(&mut slot).await.unwrap());
@@ -329,10 +310,7 @@ mod tests {
         task.cancel();
         task.cancel();
         settled(&task).await;
-        assert_eq!(
-            task.status(),
-            "Compaction failed · original context intact · enter a message to queue it"
-        );
+        assert_eq!(task.status(), "Compaction failed · original context kept");
         let error = task.finish().unwrap_err().to_string();
         assert!(error.contains("Compaction interrupted"), "{error}");
         let after = Store::open(home.path())
@@ -357,7 +335,7 @@ mod tests {
                 context_tokens: 2
             })
             .as_deref(),
-            Some("Compacting context · enter a message to queue it")
+            Some("Compacting · type a message to queue it")
         );
         assert_eq!(
             status(AgentEvent::CompactionProgress {
@@ -366,7 +344,7 @@ mod tests {
                 stage: SummaryStage::Waiting
             })
             .as_deref(),
-            Some("Compacting context · 46% · enter a message to queue it")
+            Some("Compacting · 46% · type a message to queue it")
         );
         assert_eq!(
             status(AgentEvent::CompactionProgress {
@@ -375,23 +353,23 @@ mod tests {
                 stage: SummaryStage::Waiting
             })
             .as_deref(),
-            Some("Compacting context · 100% · enter a message to queue it")
+            Some("Compacting · 100% · type a message to queue it")
         );
         assert_eq!(
             status(AgentEvent::SummaryRecovery { size: 2, limit: 1 }).as_deref(),
-            Some("Tightening context summary · enter a message to queue it")
+            Some("Tightening summary · type a message to queue it")
         );
         assert_eq!(
             status(AgentEvent::OutputRecovery { budget: 1 }).as_deref(),
-            Some("Retrying context summary · enter a message to queue it")
+            Some("Retrying summary · type a message to queue it")
         );
         assert_eq!(
             status(AgentEvent::MemoryNotice("line one\nline two".into())).as_deref(),
-            Some("Compacting context · line one line two")
+            Some("Compacting · line one line two")
         );
         let long = status(AgentEvent::MemoryNotice("x".repeat(200))).unwrap();
         assert!(long.ends_with('…'), "{long}");
-        assert!(long.len() <= "Compacting context · ".len() + 120 + '…'.len_utf8());
+        assert!(long.len() <= "Compacting · ".len() + 120 + '…'.len_utf8());
         assert_eq!(
             status(AgentEvent::Compacted {
                 before: 2,
@@ -399,7 +377,7 @@ mod tests {
                 context_tokens: 4
             })
             .as_deref(),
-            Some("Context compacted · originals searchable · enter a message to queue it")
+            Some("Compacted · type a message to continue")
         );
         assert_eq!(
             status(AgentEvent::ToolStarted {

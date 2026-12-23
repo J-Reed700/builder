@@ -68,7 +68,7 @@ const PRESETS: &[ProviderPreset] = &[
         model: "o3",
         context_tokens: Some(200_000),
         max_output_tokens: 32_768,
-        description: "OpenAI Responses API; reasoning round-trips and nothing is stored server-side (o3, GPT-5)",
+        description: "OpenAI Responses API (o3, GPT-5)",
     },
     ProviderPreset {
         id: "anthropic",
@@ -156,7 +156,7 @@ const PRESETS: &[ProviderPreset] = &[
         model: "default",
         context_tokens: None,
         max_output_tokens: 16_384,
-        description: "llama-gate / llama.cpp server with slot and model-swap control",
+        description: "Local llama-gate / llama.cpp server",
     },
     ProviderPreset {
         id: "lmstudio",

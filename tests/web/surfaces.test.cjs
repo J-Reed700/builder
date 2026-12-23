@@ -262,7 +262,7 @@ describe('a chat started read-only', () => {
     const select = app.get('approval-mode');
     expect([select.value, select.disabled]).toEqual(['read-only', true]);
     expect(select.title).toContain('--approval read-only');
-    expect(text('undo')).toBe('Undo last turn (files are not restored)');
+    expect(text('undo')).toBe('Undo last turn (read-only)');
     route('/api/run', { session: 'one' }, 202, 'POST');
     await app.type('prompt', 'look only'); await app.submit('composer');
     expect(post('/api/run').approval).toBe('read-only');
@@ -432,14 +432,14 @@ describe('undo and its confirmation', () => {
   test.each([['host', { status: { approval_locked: true } }], ['chat', {}]])('a read-only %s undoes the turn without asking to restore files', async (scope, options) => {
     await ready(options);
     if (scope === 'chat') { app.details.get('one').approval_locked = true; await app.open(); }
-    expect(text('undo')).toBe('Undo last turn (files are not restored)');
-    expect(text('rewind')).toBe('Rewind last turn (files are not restored)');
+    expect(text('undo')).toBe('Undo last turn (read-only)');
+    expect(text('rewind')).toBe('Rewind last turn (read-only)');
     await app.click('rewind');
     expect(app.get('keep-files-option').hidden).toBe(true);
     await app.click('dialog-cancel');
     await app.click('undo');
     expect(text('dialog-title')).toBe('Undo the last turn?');
-    expect(text('dialog-description')).toContain(`This ${scope} is read-only, so the files it changed are not restored.`);
+    expect(text('dialog-description')).toContain('Read-only: files will not be restored.');
     route('/api/sessions/one', { ...fixture('undo'), restored: [] }, 200, 'POST');
     await app.submit('manage-form');
     expect(post('/api/sessions/one')).toEqual({ action: 'undo', expected_tip: 2, turns: 1, restore_files: false });
@@ -669,7 +669,7 @@ describe('memory dialog', () => {
     expect(app.calls.findLast(c => c.path === '/api/memories').query.get('workspace')).toBe('pkg');
     route('/api/memories', { report: fixture('memories_post').consolidate.report }, 200, 'POST'); await app.click('memory-consolidate');
     expect(post('/api/memories')).toEqual({ action: 'consolidate', workspace: 'pkg' });
-    expect(text('memory-status')).toBe('Consolidated 1 notes: merged 0 duplicates, pruned 0 stale and 0 over capacity, kept 1 pinned.');
+    expect(text('memory-status')).toBe('Consolidated 1 notes: 0 merged, 0 pruned, 1 pinned kept.');
     route('/api/memories', { error: 'Memory changes are not allowed' }, 403, 'POST'); await app.click('memory-consolidate');
     expect(text('error')).toContain('not allowed');
     route('/api/memories', { error: 'boom' }, 500); await app.click('memory-open');

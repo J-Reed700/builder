@@ -67,9 +67,8 @@ pub fn context_trimmed_line(
         count(after as u64)
     );
     if !shed.is_empty() {
-        line.push_str(&format!(" · folded {}", shed.join(" and ")));
+        line.push_str(&format!(" ({})", shed.join(", ")));
     }
-    line.push_str(" · saved history keeps the originals");
     line
 }
 
@@ -83,7 +82,7 @@ fn plural(n: usize, noun: &str) -> String {
 /// The line for a retried model request: why, and when it goes again.
 pub fn retry_line(reason: &str, delay_ms: u64) -> String {
     format!(
-        "Reconnecting: {reason} · retry in {:.1}s, partial output discarded, conversation preserved",
+        "Reconnecting ({reason}) · retrying in {:.1}s",
         delay_ms as f64 / 1000.0
     )
 }

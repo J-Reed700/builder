@@ -85,25 +85,21 @@ fn entries(view: &RoutingView) -> Vec<Entry> {
 /// A role's menu label, what it routes, and what happens while it is unset.
 fn describe(role: &str) -> (&str, &str, &str) {
     match role {
-        "planner" => (
-            "Planner",
-            "Plan mode and a run's plan phase.",
-            "Unset: runs start implementing and /plan stays on the session's model.",
-        ),
+        "planner" => ("Planner", "Plan mode.", "Unset: uses the session model."),
         "implementer" => (
             "Implementer",
-            "Implementation turns, and the changes a review asks for.",
-            "Unset: the session's own model implements.",
+            "Implementation and review fixes.",
+            "Unset: uses the session model.",
         ),
         "reviewer" => (
             "Reviewer",
-            "/escalate, stall escalation and automated review passes.",
-            "Unset: /escalate needs a profile named.",
+            "/escalate, stall escalation, and auto-reviews.",
+            "Unset: /escalate requires a profile name.",
         ),
         "small" => (
             "Small (utility)",
-            "Utility calls: compaction and memory extraction.",
-            "Unset: the session's model answers them.",
+            "Compaction and memory extraction.",
+            "Unset: uses the session model.",
         ),
         other => (other, "", ""),
     }
@@ -283,24 +279,22 @@ impl RoutingMenu {
                     (Some(target), None) => format!("{target} does not resolve. {routes}"),
                 }
             }
-            Entry::Stall => "Bring in the reviewer when stall recovery keeps triggering.".into(),
+            Entry::Stall => "Escalate to reviewer on repeated stalls.".into(),
             Entry::Cycles => format!(
-                "Most implement/review cycles /plan execute --auto runs (1–{MAX_REVIEW_CYCLES_LIMIT})."
+                "Max implement/review cycles for /plan execute --auto (1–{MAX_REVIEW_CYCLES_LIMIT})."
             ),
             Entry::Save if n > 0 => format!(
-                "Write the {n} routing value{} set in this session to '{}' in config.toml.",
+                "Save {n} routing change{} to '{}' in config.toml.",
                 plural(n),
                 view.profile
             ),
-            Entry::Save => "Nothing set in this session; the routing is config.toml's.".into(),
+            Entry::Save => "No session changes to save.".into(),
             Entry::Reset if n > 0 => format!(
-                "Drop the {n} routing value{} set in this session and go back to config.toml.",
+                "Drop {n} routing change{} and revert to config.toml.",
                 plural(n)
             ),
-            Entry::Reset => "Nothing set in this session to drop.".into(),
-            Entry::Done => {
-                "Close. Changes made here apply to this session now; save keeps them.".into()
-            }
+            Entry::Reset => "No session changes to reset.".into(),
+            Entry::Done => "Close (changes apply now; save to keep in config.toml).".into(),
         };
         (text, false)
     }

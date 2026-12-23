@@ -13,45 +13,41 @@ pub struct Cli {
         long,
         global = true,
         env = "BUILDER_HOME",
-        help = "Configuration and session storage directory"
+        help = "Config and session storage directory"
     )]
     pub home: Option<PathBuf>,
-    #[arg(short, long, global = true, help = "Endpoint profile")]
+    #[arg(short, long, global = true, help = "Profile name")]
     pub profile: Option<String>,
-    /// Override the configured model for this run without modifying config.toml.
+    /// Override the model for this run.
     #[arg(short = 'm', long, global = true)]
     pub model: Option<String>,
-    /// Query the server for available models and choose one interactively before starting.
+    /// Pick a model from the server interactively before starting.
     #[arg(long, global = true)]
     pub pick_model: bool,
-    /// Override the configured API base URL for this run without modifying config.toml.
+    /// Override the API base URL for this run.
     #[arg(long, global = true, value_name = "URL")]
     pub base_url: Option<String>,
-    /// Reasoning effort for this run: none, minimal, low, medium, high, xhigh
-    /// or max. `/effort` in a session shows what a level sends.
+    /// Reasoning effort: none, minimal, low, medium, high, xhigh, or max.
     #[arg(long, global = true, value_name = "LEVEL")]
     pub effort: Option<builder_config::ReasoningEffort>,
-    /// Override a profile, completion, extra_body, or pipeline setting for this run.
+    /// Override a setting for this run (KEY=VALUE; repeatable).
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     pub set: Vec<String>,
-    /// Override a pipeline setting for this invocation; repeat for multiple settings.
+    /// Override a pipeline setting (KEY=VALUE; repeatable).
     #[arg(long = "pipeline", global = true, value_name = "KEY=VALUE")]
     pub pipeline: Vec<String>,
     #[arg(short = 'C', long, global = true, default_value = ".")]
     pub workspace: PathBuf,
-    /// How actions that need approval are treated (default: ask). A resumed
-    /// session keeps the mode it was left in unless this is given, except
-    /// trust, which it never resumes unasked.
+    /// Approval mode: ask, read-only, or trust (default: ask).
     #[arg(long, global = true, value_enum)]
     pub approval: Option<Approval>,
-    /// Automatically approve file edits and shell commands (same as --approval trust).
+    /// Approve all edits and commands (same as --approval trust).
     #[arg(long = "auto", global = true, conflicts_with = "approval")]
     pub auto: bool,
-    /// Use a simple line prompt for terminals without cursor/paste support.
+    /// Use a plain line prompt.
     #[arg(long, global = true)]
     pub plain: bool,
-    /// Stop after this many model rounds. By default a run continues until
-    /// its work is done; loop guards still stop a run that stalls.
+    /// Stop after this many model rounds.
     #[arg(long, global=true, value_parser=clap::value_parser!(u16).range(1..=1000))]
     pub max_rounds: Option<u16>,
     #[command(subcommand)]
@@ -92,86 +88,80 @@ mod approval_tests {
 }
 #[derive(Subcommand)]
 pub enum Command {
-    /// Create and manage persistent local automations.
+    /// Manage scheduled tasks.
     Schedule(crate::commands::schedules::ScheduleArgs),
-    /// Run saved automations independently of any terminal conversation.
+    /// Run scheduled tasks in the background.
     Daemon {
-        /// Execute at most one due or queued job, then exit.
+        /// Run at most one due job, then exit.
         #[arg(long)]
         once: bool,
-        /// Print a service definition for installation with the OS service manager.
+        /// Print a service config for systemd or launchd.
         #[arg(long, value_enum, conflicts_with = "once")]
         service: Option<crate::commands::service::ServiceFormat>,
     },
-    /// Control this workspace from a browser directly or through Builder Gateway.
+    /// Serve this workspace in a browser or connect to Builder Gateway.
     Remote {
         #[command(subcommand)]
         command: Option<RemoteCommand>,
         #[arg(long, default_value = "127.0.0.1:7432")]
         listen: std::net::SocketAddr,
-        /// Exact browser origin, e.g. https://builder.example.com (no trailing slash).
+        /// Allowed browser origin (e.g. https://builder.example.com).
         #[arg(long)]
         origin: Option<String>,
     },
-    /// Start interactive chat (also the default command).
+    /// Start interactive chat (default).
     Chat {
         prompt: Option<String>,
-        /// Attach an image file to the first prompt; repeatable.
+        /// Attach an image to the first prompt (repeatable).
         #[arg(long = "image", value_name = "PATH", requires = "prompt")]
         images: Vec<String>,
     },
-    /// Run one task. Use '-' to read the prompt from stdin.
+    /// Run a single task ('-' reads prompt from stdin).
     Run {
         prompt: String,
         #[arg(long)]
         session: Option<String>,
-        /// Attach an image file; repeatable. Paths written in the prompt are
-        /// never attached on their own.
+        /// Attach an image file (repeatable).
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<String>,
     },
-    /// Reopen a saved session and retry any unfinished turn. Without SESSION,
-    /// pick one from a list (the most recent when not run at a terminal).
+    /// Reopen a saved session (opens a picker if SESSION is omitted).
     Resume { session: Option<String> },
-    /// List durable sessions.
+    /// List saved sessions.
     Sessions,
-    /// Export a complete conversation as JSON or Markdown.
+    /// Export a session as JSON or Markdown.
     Export {
         session: String,
         #[arg(long)]
         json: bool,
     },
-    /// Manage local and hosted endpoint profiles.
+    /// Manage endpoint profiles and settings.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Inspect, enable, update, or forget persistent memory.
+    /// Manage saved project and user memory.
     Memory {
-        /// Print JSON even on a terminal (output that is not a terminal is always JSON).
+        /// Print JSON output (always JSON when piped).
         #[arg(long, global = true)]
         json: bool,
         #[command(subcommand)]
         command: MemoryCommand,
     },
-    /// Trust a workspace's own hooks, MCP servers and project settings,
-    /// pinned to the files as they are now (default: the current workspace).
-    /// Shows what they would do and asks first.
+    /// Trust a workspace's hooks, MCP servers, and project settings.
     Trust {
         path: Option<PathBuf>,
-        /// Trust without the review and the question, for scripts. Read the
-        /// files first: this pins them as they are.
+        /// Skip review prompt (for scripts).
         #[arg(long)]
         yes: bool,
     },
-    /// Stop trusting a workspace (default: the current workspace).
+    /// Revoke trust for a workspace.
     Untrust { path: Option<PathBuf> },
-    /// Check configuration, storage, and endpoint model discovery.
+    /// Check config, storage, and endpoint connectivity.
     Doctor,
-    /// List models advertised by the active endpoint.
+    /// List models available on the endpoint.
     Models {
-        /// Ask every chat profile's server, not only the active one. Each
-        /// profile's credentials are sent to its own endpoint.
+        /// Query every chat profile's server.
         #[arg(long)]
         all: bool,
     },
@@ -179,28 +169,28 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum RemoteCommand {
-    /// Connect this workspace to a Builder Gateway over an outbound WebSocket.
+    /// Pair and connect this workspace to a Builder Gateway.
     Connect {
-        /// Exact public gateway origin, e.g. https://builder.example.com.
+        /// Gateway origin (e.g. https://builder.example.com).
         gateway: String,
-        /// Single-use code generated by the authenticated gateway dashboard.
+        /// One-time pairing code from the gateway dashboard.
         #[arg(long)]
         code: Option<String>,
-        /// Pair successfully and exit; intended for background-service installers.
+        /// Pair and exit (for service installers).
         #[arg(long)]
         pair_only: bool,
     },
 }
 #[derive(Subcommand)]
 pub enum ConfigCommand {
-    /// Inspect or configure the selected profile's research pipeline.
+    /// Manage the selected profile's pipeline settings.
     Pipeline {
         #[command(subcommand)]
         command: PipelineCommand,
     },
-    /// Create a default config if one does not exist.
+    /// Create a default config if none exists.
     Init,
-    /// Import custom endpoint models from Continue YAML or OpenCode JSON/JSONC.
+    /// Import profiles from Continue YAML or OpenCode JSON/JSONC.
     Import {
         path: PathBuf,
         #[arg(long, value_enum)]
@@ -208,60 +198,50 @@ pub enum ConfigCommand {
         /// Replace profiles with matching names.
         #[arg(long)]
         replace: bool,
-        /// Select the imported chat model as the default.
+        /// Set the imported chat profile as default.
         #[arg(long)]
         activate: bool,
     },
-    /// Update the selected profile's server model ID, preserving all other settings.
+    /// Change the selected profile's model ID.
     Model {
         #[arg(id = "profile_model", value_name = "MODEL")]
         model: String,
     },
-    /// Print configuration with API keys and header values redacted. With
-    /// `--effective`, print the profile a session would run instead.
+    /// Print configuration (secrets redacted).
     Show {
-        /// Print the effective profile and where each setting came from: your
-        /// profile, the trusted project's files, and this command's flags.
+        /// Show the resolved profile with project files and flags applied.
         #[arg(long)]
         effective: bool,
     },
-    /// Check the whole configuration, project files included, for settings
-    /// that name profiles that do not exist, invalid values and unset
-    /// credential variables.
+    /// Check config and project files for errors.
     Validate,
-    /// Save one or more KEY=VALUE settings (the keys `--set` takes) into the
-    /// selected profile in config.toml.
+    /// Save KEY=VALUE settings to the selected profile.
     Set {
         #[arg(required = true, value_name = "KEY=VALUE")]
         assignments: Vec<String>,
     },
-    /// Remove a profile, unless it is the default or something still uses it.
+    /// Remove an unused, non-default profile.
     Remove { name: String },
-    /// List the built-in provider presets `connect` takes.
+    /// List built-in provider presets.
     Presets,
-    /// Add a profile from a built-in provider preset (see `presets`); an
-    /// existing profile is never replaced.
+    /// Add a profile from a built-in preset.
     Connect {
-        /// A preset id or alias.
+        /// Preset ID or alias.
         preset: String,
-        /// Profile name; defaults to the preset's id.
+        /// Profile name (defaults to preset ID).
         #[arg(long)]
         name: Option<String>,
-        /// Make the new profile the default.
+        /// Set as default profile.
         #[arg(long)]
         default: bool,
     },
-    /// Add a profile; an existing one is never replaced. URL includes /v1 if
-    /// required by your server.
-    /// `--api anthropic` talks to Claude directly (base URL defaults to
-    /// https://api.anthropic.com/v1).
+    /// Add a new profile.
     Add {
         name: String,
-        /// Wire protocol: openai (any OpenAI-compatible server), openai-responses,
-        /// anthropic (Claude) or gemini.
+        /// Protocol: openai, openai-responses, anthropic, or gemini.
         #[arg(long, value_enum, default_value_t = ApiArg::Openai)]
         api: ApiArg,
-        /// Required except for anthropic profiles, which default to Anthropic.
+        /// API base URL (optional for anthropic).
         #[arg(long)]
         base_url: Option<String>,
         #[arg(long)]
@@ -272,20 +252,17 @@ pub enum ConfigCommand {
         no_stream: bool,
         #[arg(long)]
         no_tools: bool,
-        /// The most context a request may fill. Left out, it is what the
-        /// server reports for its loaded model (65536 when it reports none).
+        /// Context window cap (defaults to server limit, or 65536).
         #[arg(long)]
         context_tokens: Option<usize>,
         #[arg(long, default_value_t = 16384)]
         max_output_tokens: usize,
     },
-    /// Choose the default endpoint profile.
+    /// Set the default profile.
     Use { name: String },
-    /// Store a credential override on the selected profile (read from stdin,
-    /// never from argv), such as a Claude API key (sk-ant-api…). Overrides
-    /// ANTHROPIC_API_KEY and any api_key_env.
+    /// Store an API key on the selected profile (read from stdin).
     Token {
-        /// Remove the stored override and fall back to environment variables.
+        /// Clear the stored key and use env vars instead.
         #[arg(long)]
         clear: bool,
     },
@@ -517,7 +494,7 @@ mod tests {
 
 #[derive(Subcommand)]
 pub enum MemoryCommand {
-    /// Enable local memory; download the local model once, or explicitly opt into a remote profile.
+    /// Enable memory (local embeddings by default, or --lexical / --embedding-profile).
     Enable {
         #[arg(long, conflicts_with_all = ["embedding_profile", "lexical"])]
         local: bool,
@@ -549,55 +526,55 @@ pub enum MemoryCommand {
         #[arg(required = true, num_args = 1..)]
         query: Vec<String>,
     },
-    /// Save an explicit user preference. Use the same key to revise it.
+    /// Save a @user preference (reusing a key updates it).
     Remember {
         key: String,
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Remove a memory from retrieval, retaining audit history.
+    /// Forget a memory (keeps audit history).
     Forget {
         key: String,
-        /// The key names an `@user` preference, not a project note.
+        /// Target a @user preference instead of a project note.
         #[arg(long)]
         user: bool,
     },
-    /// Keep a memory through consolidation and decay.
+    /// Pin a memory so it won't decay or merge.
     Pin {
         key: String,
         #[arg(long)]
         user: bool,
     },
-    /// Let a pinned memory be consolidated and decay again.
+    /// Unpin a memory.
     Unpin {
         key: String,
         #[arg(long)]
         user: bool,
     },
-    /// Merge near-duplicate project notes and prune stale ones; pins are kept.
+    /// Merge duplicate project notes and prune stale ones (keeps pins).
     Consolidate,
-    /// Open the interactive memory manager.
+    /// Open the memory manager.
     Browse,
     Task {
         session: String,
     },
-    /// Extract fresh findings from a saved session's durable source reads.
+    /// Extract findings from a saved session.
     Refresh {
         session: String,
     },
-    /// Index up to two pending findings; safe to repeat or interrupt.
+    /// Index up to two pending findings.
     Index,
 }
 
 #[derive(Subcommand)]
 pub enum PipelineCommand {
-    /// Show all saved settings and effective enabled operations (applies --pipeline overrides).
+    /// Show saved and effective pipeline settings.
     Show,
-    /// Persist one or more KEY=VALUE settings atomically for the selected profile.
+    /// Save KEY=VALUE pipeline settings to the selected profile.
     Set {
         #[arg(required=true, num_args=1.., value_name="KEY=VALUE")]
         settings: Vec<String>,
     },
-    /// Restore the selected profile's pipeline defaults.
+    /// Reset pipeline settings to defaults.
     Reset,
 }

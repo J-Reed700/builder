@@ -327,9 +327,7 @@ impl<'a> Chat<'a> {
             "/history archived" => self.history(true)?,
             "/todo" => match self.store.todos(&self.agent.session)? {
                 Some(list) => ui::print_todos(&list),
-                None => println!(
-                    "No todo list yet. The agent writes one when it is ready to implement multi-step work."
-                ),
+                None => println!("No todo list yet."),
             },
             "/cancel" => self.cancel().await,
             "/compact" => self.compact().await,
@@ -657,7 +655,7 @@ impl<'a> Chat<'a> {
         self.pause_upkeep().await;
         let cancelled = self.store.interrupt_turn(&self.agent.session, None);
         if let Ok(uncertain) = &cancelled {
-            println!("Pending response cancelled. Send your next instruction when ready.");
+            println!("Pending turn cancelled.");
             if *uncertain > 0 {
                 eprintln!("{UNCERTAIN_TOOL}");
             }
@@ -707,7 +705,7 @@ impl<'a> Chat<'a> {
             let _ = execute!(io::stdout(), cursor::MoveTo(0, 0), Clear(ClearType::All));
         }
         println!(
-            "Conversation cleared ({archived} messages archived); starting fresh. The transcript remains in /history archived. Workspace changes are not undone."
+            "Cleared ({archived} messages archived in /history archived). Workspace files unchanged."
         );
         if uncertain > 0 {
             eprintln!("{UNCERTAIN_TOOL}");

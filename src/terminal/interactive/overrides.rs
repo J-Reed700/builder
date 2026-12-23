@@ -135,7 +135,7 @@ pub(crate) async fn await_gate_swap<T>(
     swap: impl Future<Output = T>,
 ) -> Result<Option<T>> {
     eprintln!(
-        "  Switching llama-gate to {} (this can take ~1-2 min; Ctrl+C to skip)...",
+        "  Switching llama-gate to {} (~1–2 min; Ctrl+C to skip)…",
         ui::safe(model)
     );
     tokio::select! {
@@ -189,7 +189,7 @@ pub(crate) async fn prewarm_gate_if_needed(
         }
         None => {
             println!(
-                "  Pre-warm cancelled; {} is selected for this session (llama-gate will switch on next request).",
+                "  Skipped pre-warm; {} will load on next request.",
                 ui::safe(chosen)
             );
             Ok(())

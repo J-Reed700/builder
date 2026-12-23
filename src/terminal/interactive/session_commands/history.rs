@@ -79,16 +79,12 @@ pub(in crate::interactive) fn handle_rewind_command(
     )?;
     editor.set_draft(&outcome.prompt)?;
     if keep_files {
-        println!(
-            "Last turn archived; previous message restored for editing. Enter sends it. Workspace changes were kept (--keep-files). View originals with /history archived."
-        );
+        println!("Rewound last turn (files kept). Edit and press Enter to resend.");
     } else if outcome.files.is_empty() {
-        println!(
-            "Last turn archived; previous message restored for editing. Enter sends it. View originals with /history archived."
-        );
+        println!("Rewound last turn. Edit and press Enter to resend.");
     } else {
         println!(
-            "Last turn archived; previous message restored for editing. Enter sends it. {} View originals with /history archived.",
+            "Rewound last turn. {} Edit and press Enter to resend.",
             outcome.files.format_summary()
         );
     }
@@ -98,7 +94,7 @@ pub(in crate::interactive) fn handle_rewind_command(
     }
     if outcome.uncertain > 0 {
         eprintln!(
-            "An interrupted tool has an uncertain outcome. Inspect the workspace before sending the revised message."
+            "An interrupted tool had an uncertain outcome — check the workspace before resending."
         );
     }
     Ok(())
@@ -119,10 +115,7 @@ pub(in crate::interactive) fn handle_undo_command(
     } else {
         format!("last {} turns", outcome.turns_undone)
     };
-    println!(
-        "Undid {label}. {} View originals with /history archived.",
-        outcome.files.format_summary()
-    );
+    println!("Undid {label}. {}", outcome.files.format_summary());
     name_pictures(&outcome.pictures);
     for warning in &outcome.files.warnings {
         eprintln!("  Warning: {}", ui::safe(warning));

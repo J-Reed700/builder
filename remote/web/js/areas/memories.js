@@ -42,6 +42,6 @@ $('memory-close').onclick = () => $('memory-dialog').close();
 $('memory-search').oninput = () => { clearTimeout(memoryTimer); memoryTimer = setTimeout(guard(() => loadMemories()), 250); };
 $('memory-consolidate').onclick = guard(async () => {
   const { report } = await api('memories', { action: 'consolidate', ...(folderOf() ? { workspace: folderOf() } : {}) });
-  status('memory-status', `Consolidated ${report.scanned} notes: merged ${report.merged_duplicates} duplicates, pruned ${report.pruned_stale} stale and ${report.pruned_capacity} over capacity, kept ${report.preserved_pins} pinned.`);
+  status('memory-status', `Consolidated ${report.scanned} notes: ${report.merged_duplicates} merged, ${report.pruned_stale + report.pruned_capacity} pruned, ${report.preserved_pins} pinned kept.`);
   await loadMemories();
 });

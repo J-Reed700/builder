@@ -29,7 +29,7 @@
 <button id="copy-connect" class="quiet">Copy command</button>
 </div>
 </div>
-<p class="hint">The gateway stores a hashed device credential. Your workspace, model credentials, conversations, and tools stay on this computer.</p>
+<p class="hint">The gateway stores only a hashed device token. Your files, keys, and chats stay on your computer.</p>
 </section>
 <section id="login" class="login" hidden>
 <div class="brand">
@@ -52,7 +52,7 @@
 </svg>
 </button>
 </form>
-<p class="hint">Find the token in the file printed by <code>builder remote</code>. When remembered, it is kept in this browser’s local storage and reconnects automatically; Disconnect forgets it. Otherwise it stays in this tab’s memory until you disconnect or reload.</p>
+<p class="hint">Find the token in the file printed by <code>builder remote</code>. Remembered tokens stay in this browser until you disconnect.</p>
 </section>
 <div id="app" class="shell" hidden>
 <aside id="side" data-open="false">
@@ -198,7 +198,7 @@
 <h2>Allow this action on your host?</h2>
 <pre id="action">
 </pre>
-<p>Allow once applies to this action only. Unanswered requests are denied after two minutes.</p>
+<p>Allow once applies to this action only. Requests expire after 2 minutes.</p>
 <div class="approval-actions">
 <button id="deny" class="quiet" type="button">Deny</button>
 <button id="allow-grant" type="button" hidden>
@@ -218,7 +218,7 @@
 <button id="retry" class="quiet" hidden>Retry saved turn</button>
 </div>
 <div id="plan-banner" hidden>
-<span>Plan mode: runs in this tab may read but not write or run commands.</span>
+<span>Plan mode — read-only.</span>
 <button id="auto-execute-plan" class="quiet" type="button" title="Implement and review automatically across configured roles">Auto-execute plan</button>
 <button id="execute-plan" class="quiet" type="button">Leave plan mode</button>
 </div>
@@ -262,7 +262,7 @@
 </div>
 </section>
 <p class="hint">
-<span class="desktop-only">Enter to send · Shift + Enter for a new line. </span>While context is compacting, Send queues this message until the summary is saved. Runs continue when you close this tab.</p>
+<span class="desktop-only">Enter sends · Shift + Enter for newline · </span>Runs continue if you close this tab.</p>
 </footer>
 </main>
 <aside id="inspector" aria-label="Activity and steps" hidden>
@@ -302,7 +302,7 @@
 </dialog>
 <dialog id="folder-dialog" aria-labelledby="folder-title">
 <h2 id="folder-title">Choose a folder</h2>
-<p>New chats work inside this folder on your host. Only directories under the host workspace can be chosen.</p>
+<p>New chats run inside this workspace folder.</p>
 <div class="folder-bar">
 <button id="folder-up" class="quiet" type="button">↑ Up</button>
 <span id="folder-path">
@@ -317,7 +317,7 @@
 </dialog>
 <dialog id="export-dialog" aria-labelledby="export-title">
 <h2 id="export-title">Transcript ready</h2>
-<p>Your saved messages are ready as JSON. If your browser does not support downloads, copy the text below.</p>
+<p>Download as JSON or copy the text below.</p>
 <a id="download-transcript">Download JSON ↓</a>
 <details>
 <summary>Text version</summary>
@@ -338,7 +338,7 @@
 </dialog>
 <dialog id="file-dialog" aria-labelledby="file-title">
 <h2 id="file-title">Attach workspace files</h2>
-<p>Chosen files are sent as context with your next message. Hidden and sensitive files are not listed.</p>
+<p>Selected files are sent with your next message.</p>
 <div class="folder-bar">
 <button id="file-up" class="quiet" type="button">↑ Up</button>
 <span id="file-path">
@@ -363,7 +363,7 @@
 </div>
 <div id="session-settings">
 <div class="section-label">PROFILE</div>
-<p>Switching profile takes the new profile whole: this chat's overrides and approval grants are cleared.</p>
+<p>Switching profiles clears this chat's overrides and approvals.</p>
 <div class="row">
 <label class="sr-only" for="settings-profile">Profile</label>
 <select id="settings-profile">
@@ -373,7 +373,7 @@
 </div>
 <div id="routing-section">
 <div class="section-label">ROLE ROUTING</div>
-<p>Send a phase of this chat to another configured profile or model. This chat only; the host's config.toml is not changed.</p>
+<p>Assign a profile or model to each phase (this chat only).</p>
 <div id="routing-roles" class="cards">
 </div>
 <label class="row" for="routing-stall">

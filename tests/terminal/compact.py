@@ -58,8 +58,8 @@ max_output_tokens = 4096
         try:
             terminal.expect("Ask Builder")
             terminal.send("/status\r")
-            terminal.expect_row("Compaction", "automatic at 75%")
-            terminal.expect("Ask Builder", terminal.output.find(b"automatic at 75%"))
+            terminal.expect_row("Compaction", "auto at 75%")
+            terminal.expect("Ask Builder", terminal.output.find(b"auto at 75%"))
             mark = len(terminal.output)
             terminal.send("inspect source\r")
             after = terminal.expect("evidence evidence", mark)
@@ -67,10 +67,10 @@ max_output_tokens = 4096
             mark = len(terminal.output)
             terminal.send("continue inspection\r")
             terminal.expect("Summarizing", mark)
-            terminal.expect("Context summary needed more room", mark)
+            terminal.expect("Summary hit output limit", mark)
             terminal.expect("retrying with 8.0k tokens", mark)
-            terminal.expect("Tightening context summary", mark)
-            after = terminal.expect("Context compacted ·", mark)
+            terminal.expect("Summary over target", mark)
+            after = terminal.expect("Compacted ·", mark)
             summary_requests = [r for r in Endpoint.requests if r["messages"][0]["content"].startswith("Write a concise factual handoff")]
             # The first allowance is a quarter of the 16k window, below the
             # profile's 4096; the retry doubles it, within the context the
@@ -84,7 +84,7 @@ max_output_tokens = 4096
             terminal.expect("Ask Builder", after)
             mark = len(terminal.output)
             terminal.send("/compact\r")
-            after = terminal.expect("Context compacted ·", mark)
+            after = terminal.expect("Compacted ·", mark)
             terminal.expect("Ask Builder", after)
             assert Endpoint.normal == 2, "Manual compaction executed the task"
             mark = len(terminal.output)
