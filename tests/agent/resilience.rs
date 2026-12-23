@@ -3454,6 +3454,77 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
 }
 
 #[tokio::test]
+async fn reasoning_only_retry_does_not_skew_calibration_with_ephemeral_note() {
+    use builder_core::domain::usage::UsageRepository;
+
+    for first_reports_usage in [true, false] {
+        let long_thought = "analyze edge case. ".repeat(200);
+        let mut first = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "reasoning_content": long_thought},
+                "finish_reason": "stop"
+            }]
+        });
+        if first_reports_usage {
+            first["usage"] = json!({"prompt_tokens": 120, "completion_tokens": 80});
+        }
+        let second = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Done"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 920, "completion_tokens": 10}
+        });
+        let mut server = server(vec![
+            (StatusCode::OK, first.to_string()),
+            (StatusCode::OK, second.to_string()),
+        ])
+        .await;
+        server.profile.stream = false;
+        server.profile.tools = false;
+        server.profile.max_attempts = 2;
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("calib-retry", "local", home.path(), "system")
+            .unwrap();
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(4),
+        );
+        agent.submit(&mut store, "answer briefly").unwrap();
+        agent
+            .run(&mut store, &mut |_| {}, &mut |_| panic!("no tool"))
+            .await
+            .unwrap();
+
+        let source = builder_core::domain::memory::digest(
+            json!([
+                server.profile.api.as_str(),
+                server.profile.base_url,
+                server.profile.model
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        let sample = store.usage_sample(&session, &source).unwrap();
+        if first_reports_usage {
+            let sample = sample.expect("first attempt usage should calibrate");
+            assert_eq!(sample.accepted, 120);
+        } else {
+            assert!(
+                sample.is_none(),
+                "retry with appended note must not calibrate raw prompt: {sample:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn failed_model_request_during_progress_recovery_preserves_full_context() {
     for reply in [(StatusCode::BAD_REQUEST, "rejected".into())] {
         let server = server(vec![reply]).await;

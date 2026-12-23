@@ -23,8 +23,8 @@ pub(crate) enum MissingResponse {
 }
 
 /// How much of a discarded reply's reasoning the retry carries: its end is
-/// where the model settled what to do next. Small enough to fit the context
-/// headroom the agent keeps free beyond the prompt it measured.
+/// where the model settled what to do next, capped so the ephemeral retry note
+/// adds only modest overhead to the prompt.
 const REASONING_TAIL: usize = 3_000;
 
 /// The last [`REASONING_TAIL`] bytes of `text`, on a character boundary.

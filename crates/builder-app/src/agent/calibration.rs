@@ -244,16 +244,23 @@ impl<P: Provider> Agent<P> {
 
     /// How much of the window the saved conversation takes as the next request
     /// would carry it, for the status line and `/status`: tool output already
-    /// folded counts as folded, and the server's own count replaces the byte
-    /// estimate, which is about twice the real size, once there is one.
+    /// folded counts as folded when `auto_compact` is on, and the server's own
+    /// count replaces the byte estimate, which is about twice the real size,
+    /// once there is one.
     pub fn context_used(&self, store: &dyn UsageRepository, messages: &[Message]) -> usize {
-        let mut messages = messages.to_vec();
-        self.mask_watermark
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .apply(&mut messages);
-        self.tool_free_tokens(store, &messages)
+        if self.profile.auto_compact {
+            let watermark = self
+                .mask_watermark
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !watermark.is_empty() {
+                let mut masked = messages.to_vec();
+                watermark.apply_readonly(&mut masked);
+                drop(watermark);
+                return self.tool_free_tokens(store, &masked);
+            }
+        }
+        self.tool_free_tokens(store, messages)
     }
 
     /// Record that the server counted `reported` prompt tokens for a request
@@ -651,6 +658,12 @@ mod tests {
         assert_ne!(outbound, messages, "one result was folded");
         let folded = agent.context_used(&store, &messages);
         assert!(folded < counted * 2 / 3, "{folded} of {counted}");
+
+        // Turning auto_compact off sends unmasked history, so context_used stops
+        // counting previously pinned folds as folded.
+        let mut agent = agent;
+        agent.profile.auto_compact = false;
+        assert_eq!(agent.context_used(&store, &messages), counted);
     }
 
     #[test]

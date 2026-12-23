@@ -701,6 +701,7 @@ impl Endpoint {
         // Every attempt sends the same body, except after a reply that was
         // nothing but reasoning. Partial output never enters the durable
         // conversation and can never dispatch a tool.
+        let mut last_reasoning = String::new();
         for number in 1..=runtime.max_attempts {
             emit(Event::Attempt {
                 number,
@@ -755,12 +756,18 @@ impl Endpoint {
                         // minutes and stops the same way. Tell it to act on
                         // what it worked out, and turn thinking off for the
                         // rest of this response where the server has a switch.
+                        if !tail.is_empty() {
+                            last_reasoning = tail;
+                        }
                         reason.push_str(". Asking it to act on that reasoning");
                         options.suppress_thinking = true;
                         options.llama_cpp = options.llama_cpp
                             || self.props_for_model(&runtime.model).await.is_some();
+                        let can_call_tools = runtime.tools
+                            && !tools.is_empty()
+                            && runtime.tool_choice != ToolChoice::None;
                         let mut nudged = messages.to_vec();
-                        nudged.push(act_on_reasoning(&tail, !tools.is_empty()));
+                        nudged.push(act_on_reasoning(&last_reasoning, can_call_tools));
                         request = self
                             .transport
                             .protocol

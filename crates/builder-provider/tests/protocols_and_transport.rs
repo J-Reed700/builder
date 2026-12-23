@@ -779,6 +779,48 @@ async fn a_reply_of_only_reasoning_is_not_asked_for_again_unchanged() {
     );
 }
 
+#[tokio::test]
+async fn reasoning_only_retry_omits_tool_prompt_when_tools_disabled_or_none() {
+    for (tools_enabled, tool_choice) in [(false, ToolChoice::Auto), (true, ToolChoice::None)] {
+        let server = Server::start(|request| {
+            let body = request.json();
+            let first = body["messages"].as_array().is_some_and(|m| m.len() == 1);
+            let delta = if first {
+                json!({"reasoning_content": "settled on final answer"})
+            } else {
+                json!({"content": "final answer"})
+            };
+            Reply::sse(&[
+                json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            ])
+        })
+        .await;
+        let mut profile = profile(Api::OpenAi, &server, "/v1", "qwen", "sk-test");
+        profile.max_attempts = 2;
+        profile.tools = tools_enabled;
+        let endpoint = Endpoint::new(profile.clone()).unwrap();
+        let mut runtime = builder_config::SessionRuntimeConfig::from_profile(&profile);
+        runtime.tool_choice = tool_choice;
+
+        let reply = endpoint
+            .complete_with_runtime(&runtime, &[user("summarize")], &tools(), 512, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some("final answer"));
+        let bodies: Vec<Value> = server
+            .requests()
+            .iter()
+            .filter(|request| request.target.ends_with("/chat/completions"))
+            .map(|request| request.json())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        let note = bodies[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(note.contains("give your answer"), "{note}");
+        assert!(!note.contains("make the next tool call"), "{note}");
+    }
+}
+
 fn with_picture() -> Message {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     png.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
