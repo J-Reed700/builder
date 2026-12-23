@@ -48,7 +48,7 @@ pub(in crate::interactive) fn handle_approval_command(
         .map_err(|_| anyhow::anyhow!("Unknown approval mode '{arg}'. {usage}"))?;
     agent.approval = session::admit_approval(mode, state.approval_ceiling).map_err(|_| {
         anyhow::anyhow!(
-            "This session is locked read-only: it was started with --approval read-only, which /approval cannot lift. Resume it with --approval ask or trust to change the mode."
+            "Session is locked read-only (--approval read-only). Resume with --approval ask or trust to change it."
         )
     })?;
     println!(
@@ -186,7 +186,7 @@ pub(in crate::interactive) async fn handle_plan_command(
         let has_reviewer = reviewer_target.is_some();
         if let Some(reviewer) = reviewer_target {
             println!(
-                "\n  Plan execute --auto — implementer ({} · {}) → reviewer ({}), up to {max_cycles} review cycle{}.\n",
+                "\n  Auto-executing plan: {} · {} → reviewer {}, max {max_cycles} cycle{}.\n",
                 ui::safe(&state.profile_name),
                 ui::safe(&agent.profile.model),
                 ui::safe(&reviewer.to_string()),
@@ -194,7 +194,7 @@ pub(in crate::interactive) async fn handle_plan_command(
             );
         } else {
             println!(
-                "\n  Plan execute --auto — implementer ({} · {}); routing.reviewer is unset so no automatic review pass will run.\n",
+                "\n  Auto-executing plan: {} · {} (no reviewer configured).\n",
                 ui::safe(&state.profile_name),
                 ui::safe(&agent.profile.model),
             );
@@ -215,13 +215,13 @@ pub(in crate::interactive) async fn handle_plan_command(
 
     if state.router.plan_mode() {
         println!(
-            "\n  Plan mode ON — writes and shell execution are blocked until /plan off ({} · {}).\n",
+            "\n  Plan mode ON — read-only until /plan off ({} · {}).\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
         );
     } else {
         println!(
-            "\n  Plan mode OFF — implementation mode active; edits and commands enabled ({} · {}).\n",
+            "\n  Plan mode OFF — edits and commands enabled ({} · {}).\n",
             ui::safe(&state.profile_name),
             ui::safe(&agent.profile.model),
         );
@@ -275,17 +275,15 @@ pub(super) fn plan_transition_notice(
     );
     match (was_enabled, next_enabled, toggled) {
         (true, false, true) => format!(
-            "Plan mode is currently ON — `/plan` toggles it OFF to enter implementation mode (switching to implementer: {target}; Ctrl+C keeps plan mode ON)."
+            "Plan mode ON → OFF · switching to implementer ({target}; Ctrl+C keeps plan mode ON)."
         ),
         (true, false, false) => {
-            format!("Plan mode: ON → OFF — switching to implementer ({target}).")
+            format!("Plan mode ON → OFF · switching to implementer ({target}).")
         }
-        (false, true, true) => format!(
-            "Plan mode is currently OFF — `/plan` toggles it ON (switching to planner: {target})."
-        ),
-        (false, true, false) => format!("Plan mode: OFF → ON — switching to planner ({target})."),
-        (true, true, _) => format!("Plan mode is ON — switching to planner ({target})."),
-        (false, false, _) => format!("Plan mode is OFF — switching to implementer ({target})."),
+        (false, true, true) => format!("Plan mode OFF → ON · switching to planner ({target})."),
+        (false, true, false) => format!("Plan mode OFF → ON · switching to planner ({target})."),
+        (true, true, _) => format!("Plan mode ON · switching to planner ({target})."),
+        (false, false, _) => format!("Plan mode OFF · switching to implementer ({target})."),
     }
 }
 
@@ -299,20 +297,18 @@ pub(super) fn cancelled_gate_message(
     let from = ui::safe(&transition.from_model);
     match (transition.reason, plan_mode_before) {
         (TransitionReason::PlanModeExited, true) => format!(
-            "Cancelled; plan mode is still ON (staying on {from}; run `/plan off` to leave plan mode). llama-gate will load that model again before the next request"
+            "Cancelled · plan mode is still ON (staying on {from}; run `/plan off` to leave)."
         ),
         (TransitionReason::PlanModeEntered, true) => format!(
-            "Cancelled; plan mode is still ON (staying on {from}; run `/plan on` to retry switching to planner). llama-gate will load that model again before the next request"
+            "Cancelled · plan mode is still ON (staying on {from}; run `/plan on` to retry)."
         ),
         (TransitionReason::PlanModeEntered, false) => format!(
-            "Cancelled; plan mode is still OFF (staying on {from}; run `/plan on` to retry). llama-gate will load that model again before the next request"
+            "Cancelled · plan mode is still OFF (staying on {from}; run `/plan on` to retry)."
         ),
-        (TransitionReason::PlanModeExited, false) => format!(
-            "Cancelled; plan mode is still OFF (staying on {from}). llama-gate will load that model again before the next request"
-        ),
-        _ => format!(
-            "Cancelled; staying on {from}. llama-gate will load that model again before the next request"
-        ),
+        (TransitionReason::PlanModeExited, false) => {
+            format!("Cancelled · plan mode is still OFF (staying on {from}).")
+        }
+        _ => format!("Cancelled · staying on {from}."),
     }
 }
 

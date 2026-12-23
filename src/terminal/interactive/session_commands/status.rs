@@ -58,19 +58,16 @@ pub(in crate::interactive) async fn print_status_panel(
         ui::panel::field(
             "Reserved",
             format!(
-                "{} output tokens; tool schemas are counted separately",
+                "{} output tokens",
                 ui::panel::count(agent.fitted_output(limit))
             ),
         ),
         ui::panel::field(
             "Compaction",
             if agent.profile.auto_compact {
-                format!(
-                    "automatic at {}% · originals retained",
-                    agent.profile.compact_at_percent
-                )
+                format!("auto at {}%", agent.profile.compact_at_percent)
             } else {
-                "off · /compact summarizes on request".into()
+                "manual (/compact)".into()
             },
         ),
         ui::panel::field(
@@ -221,21 +218,21 @@ pub(in crate::interactive) async fn print_status_panel(
         ui::panel::field(
             "Stall",
             format!(
-                "escalation (when routing asks for it) after {} tool calls without new evidence",
+                "after {} calls without progress",
                 pipeline.progress_check_calls
             ),
         ),
         ui::panel::field(
             "Failures",
             format!(
-                "recovery guidance after {} consecutive failures",
+                "recovery after {} consecutive failures",
                 pipeline.failure_check_calls
             ),
         ),
         ui::panel::field(
             "Tool limits",
             format!(
-                "{} per response; {} completed identical shell calls",
+                "{} per response · {} identical shell calls",
                 pipeline.tool_calls_per_response, pipeline.identical_shell_calls
             ),
         ),

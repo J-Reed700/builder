@@ -88,7 +88,7 @@ max_output_tokens = 1024
 
             mark = len(terminal.output)
             terminal.send("/rewind\r")
-            terminal.expect("previous message restored for editing", mark)
+            terminal.expect("Rewound last turn", mark)
             terminal.expect("write a document instead", mark)
             # Change the restored prompt, without auto-sending it.
             assert len(Endpoint.requests) == 3
@@ -124,7 +124,7 @@ max_output_tokens = 1024
             assert count == len(Endpoint.requests), "Resume restarted cancelled generation"
             mark = len(terminal.output)
             terminal.send("/cancel\r")
-            after = terminal.expect("Pending response cancelled", mark)
+            after = terminal.expect("Pending turn cancelled", mark)
             terminal.expect("Ask Builder", after)
             mark = len(terminal.output)
             terminal.send("/retry\r")
@@ -132,7 +132,7 @@ max_output_tokens = 1024
             assert count == len(Endpoint.requests), "Cancelled turn retried itself"
             mark = len(terminal.output)
             terminal.send("/rewind\r")
-            terminal.expect("previous message restored for editing", mark)
+            terminal.expect("Rewound last turn", mark)
             terminal.expect("cancel this", mark)
             terminal.send(b"\x15/exit\r")
             terminal.expect("Saved. Continue with", mark)

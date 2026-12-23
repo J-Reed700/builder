@@ -192,13 +192,10 @@ fn build_state(
         }
         for (idx, profile) in catalog.unprobed.iter().enumerate() {
             let row_index = rows.len();
-            rows.push(menu::item(
-                format!("{profile}: list models from its server"),
-                Value::Action,
-            ));
+            rows.push(menu::item(format!("{profile}: load models"), Value::Action));
             selectable.push((row_index, ChoiceTarget::Probe(idx)));
             notes.push(format!(
-                "Ask profile '{profile}' which models it serves (sends its credentials to its endpoint)"
+                "Query '{profile}' for its models (uses its saved credentials)"
             ));
         }
     }
@@ -211,9 +208,7 @@ fn build_state(
             Value::Text(base.to_owned()),
         ));
         selectable.push((row_index, ChoiceTarget::Reset));
-        notes.push(format!(
-            "Clear dynamic model override and revert to '{base}' from config.toml"
-        ));
+        notes.push(format!("Revert to '{base}' from config.toml"));
     }
 
     let initial_selected = current_choice.or(active_choice).unwrap_or(0);

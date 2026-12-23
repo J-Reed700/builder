@@ -32,7 +32,7 @@ test('a message over 65,536 UTF-8 bytes is refused before sending and stays in t
   await ready(); const prompt = '🦀'.repeat(16385);
   await app.type('prompt', prompt); await app.submit('composer');
   expect(app.posts()).toHaveLength(0);
-  expect(app.get('error').textContent).toContain('over the 65,536-byte limit');
+  expect(app.get('error').textContent).toContain('limit: 65,536');
   expect(app.get('prompt').value).toBe(prompt);
 });
 

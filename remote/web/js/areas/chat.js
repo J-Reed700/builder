@@ -14,7 +14,7 @@ export async function run(action, options = {}) {
   // The textarea's maxlength counts UTF-16 units; the host limits bytes.
   if (action.action === 'message') {
     const bytes = new Blob([submittedDraft]).size;
-    if (bytes > 65536) { error(`This message is ${bytes.toLocaleString()} bytes in UTF-8, over the 65,536-byte limit (non-ASCII characters take 2 to 4 bytes each). Shorten it before sending.`); return; }
+    if (bytes > 65536) { error(`Message is ${bytes.toLocaleString()} bytes (limit: 65,536). Shorten it before sending.`); return; }
   }
   if (compacting(state()) && action.action === 'message') {
     if (!submittedDraft.trim() || !saveDraft()) return;

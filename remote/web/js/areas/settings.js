@@ -18,7 +18,7 @@ function renderSettings() {
   if (!app.selected || !app.info) return;
   $('settings-profile').value = app.info.profile;
   const rows = app.info.overrides.map(o => card(`${o.key} = ${o.value}`, [], [button('Remove', guard(() => setOverrides({ unset: [o.key] }, `Removed ${o.key}.`)), 'quiet')]));
-  $('overrides-list').replaceChildren(...(rows.length ? rows : [empty('No overrides: this chat uses its profile as configured.')]));
+  $('overrides-list').replaceChildren(...(rows.length ? rows : [empty('No overrides.')]));
 }
 // Role routing: each role's target is an override of this chat, set through set_overrides.
 const routingStatus = (message, refused) => { const node = $('routing-status'); node.textContent = message; node.hidden = !message; if (refused) node.setAttribute('data-tone', 'refused'); else node.removeAttribute('data-tone'); };

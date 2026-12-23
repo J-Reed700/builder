@@ -59,7 +59,7 @@ const SPINNER_CHROME: usize = 14;
 /// of " · ", then the label.
 const ACTIVITY_CHROME: usize = 3 + WAITING.len();
 /// The status while compacting, when a request's size would be stale or absent.
-const SUMMARIZING: &str = "Summarizing context · originals retained · ctrl+c cancel";
+const SUMMARIZING: &str = "Summarizing context · ctrl+c cancel";
 
 #[derive(Clone)]
 struct ModelActivity(Arc<AtomicU64>);
@@ -143,7 +143,7 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::muted(&format!(
-                        "Context {percent}% full · compacting {} conversation + {} tools + {} response reserve",
+                        "Context {percent}% full · compacting ({} chat + {} tools + {} reserve)",
                         token_count(conversation),
                         token_count(overhead),
                         token_count(reserved)
@@ -179,7 +179,7 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::muted(&format!(
-                        "Summarizing {} conversation · originals stay searchable · ctrl+c cancel",
+                        "Summarizing {} · ctrl+c cancel",
                         token_count(before)
                     ))
                 );
@@ -195,7 +195,7 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::success(&format!(
-                        "Context compacted · {} → {} · originals searchable",
+                        "Compacted · {} → {}",
                         token_count(before),
                         token_count(after)
                     ))
@@ -256,7 +256,7 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::warning(&format!(
-                        "Tightening context summary · {} exceeded the {} target",
+                        "Summary over target ({} > {}) · tightening",
                         token_count(size),
                         token_count(limit)
                     ))
@@ -272,23 +272,21 @@ impl Renderer {
                 self.clear_spinner();
                 eprintln!(
                     "\n  {}",
-                    theme::muted(&format!(
-                        "Recovering after {calls} failed actions · context preserved"
-                    ))
+                    theme::muted(&format!("Recovering after {calls} failed calls"))
                 );
             }
             AgentEvent::OutputRecovery { budget } => {
                 self.finish_stream();
                 self.clear_spinner();
                 let operation = if self.compacting {
-                    "Context summary"
+                    "Summary"
                 } else {
                     "Response"
                 };
                 eprintln!(
                     "\n  {}",
                     theme::warning(&format!(
-                        "{operation} needed more room · retrying with {} · incomplete draft discarded",
+                        "{operation} hit output limit · retrying with {}",
                         token_count(budget)
                     ))
                 );
@@ -299,7 +297,7 @@ impl Renderer {
                 eprintln!(
                     "\n  {}",
                     theme::warning(&format!(
-                        "↺ the model has repeated the same {} call {count} times · asking it to change approach · stopped at {limit}",
+                        "↺ repeated {} {count}x · nudging model (limit {limit})",
                         tool_label(&name).to_lowercase()
                     ))
                 );
