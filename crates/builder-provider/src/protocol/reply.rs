@@ -28,7 +28,7 @@ pub(crate) enum MissingResponse {
 const REASONING_TAIL: usize = 3_000;
 
 /// The last [`REASONING_TAIL`] bytes of `text`, on a character boundary.
-fn reasoning_tail(text: &str) -> String {
+pub(crate) fn reasoning_tail(text: &str) -> String {
     let text = text.trim();
     let start = text.ceil_char_boundary(text.len().saturating_sub(REASONING_TAIL));
     text[start..].to_owned()
