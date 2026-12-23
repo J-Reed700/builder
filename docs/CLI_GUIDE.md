@@ -337,7 +337,11 @@ and asked for again within `max_attempts`. The retry ends with a short note that
 tells the model to act and quotes the end of the discarded reasoning (whatever
 `reasoning_history` says), and turns thinking off for that response where the
 server has a switch for it (llama.cpp, or a `chat_template_kwargs` entry in
-`extra_body`). The note is never saved.
+`extra_body`). The note is never saved. While tools are offered, a reply whose
+whole text is an API error body, such as `{"message":"Too many tokens"}`, is
+asked about once in the same way: a model cut off in the middle of its reasoning
+can write one, and it would otherwise end the turn as the answer. If the model
+repeats it, it is taken as the answer.
 
 `stream_usage = true`, the default, asks streamed Chat Completions responses
 (`api = "openai"`) to include token usage (`stream_options.include_usage`),

@@ -1,5 +1,6 @@
 use crate::OutputLimit;
-use crate::protocol::reply::{MalformedToolCall, MissingResponse};
+use crate::protocol::reply::{MalformedToolCall, MissingResponse, reasoning_tail};
+use builder_core::domain::protocol::Message;
 use builder_core::text::{ELLIPSIS, clip_marked};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
@@ -14,9 +15,17 @@ pub(crate) struct Failure {
     pub(crate) output_limit: bool,
     /// The HTTP status of the response that failed, when there was one.
     pub(crate) status: Option<u16>,
-    /// The end of the reasoning of a reply that was nothing but reasoning. The
-    /// same request tends to end the same way, so the next attempt is changed.
-    pub(crate) reasoning_only: Option<String>,
+    /// Set when the reply arrived whole but does nothing for the task. The same
+    /// request tends to end the same way, so the next attempt is changed.
+    pub(crate) unusable: Option<Unusable>,
+}
+/// A whole reply that neither answers nor acts.
+#[derive(Debug)]
+pub(crate) struct Unusable {
+    /// What the reply was, to complete "Your last reply was ...".
+    pub(crate) was: String,
+    /// The end of its reasoning, which no later request carries.
+    pub(crate) reasoning: String,
 }
 /// Whether an HTTP status, or the same number inside a streamed error, is
 /// worth another attempt: timeouts, rate limits, and server-side failures.
@@ -71,13 +80,34 @@ impl Failure {
         let reason = error.to_string();
         match error.downcast::<MissingResponse>() {
             Ok(MissingResponse::ReasoningOnly(tail)) => Self {
-                reasoning_only: Some(tail),
+                unusable: Some(Unusable {
+                    was: "only reasoning, with no answer and no tool call".into(),
+                    reasoning: tail,
+                }),
                 ..Self::transient(reason)
             },
             Ok(MissingResponse::Empty) => Self::transient(reason),
             Err(error) if error.is::<MalformedToolCall>() => Self::transient(reason),
             Err(_) => Self::permanent(reason),
         }
+    }
+    /// A reply whose whole text is an error message, `None` for any other. A
+    /// model cut off in the middle of its reasoning can write one as if it were
+    /// the server, and taken as the answer it ends the turn with the work half
+    /// done.
+    pub(crate) fn error_as_answer(message: &Message) -> Option<Self> {
+        let detail = error_body(message)?;
+        Some(Self {
+            unusable: Some(Unusable {
+                was: format!(
+                    "only an error message ({detail}) even though the request succeeded, with no tool call"
+                ),
+                reasoning: reasoning_tail(message.reasoning.as_deref().unwrap_or_default()),
+            }),
+            ..Self::transient(format!(
+                "Model replied with an error message instead of an answer: {detail}"
+            ))
+        })
     }
     /// A response whose finish/stop reason rules out using it.
     pub(crate) fn finish(error: anyhow::Error) -> Self {
@@ -103,7 +133,7 @@ impl Failure {
             retry_after,
             output_limit: false,
             status: Some(status.as_u16()),
-            reasoning_only: None,
+            unusable: None,
         }
     }
     /// A definitive rejection of the request itself (400 Bad Request, 422
@@ -162,7 +192,7 @@ impl Failure {
             retry_after: None,
             output_limit: false,
             status: None,
-            reasoning_only: None,
+            unusable: None,
         }
     }
     pub(crate) fn permanent(reason: impl Into<String>) -> Self {
@@ -172,7 +202,7 @@ impl Failure {
             retry_after: None,
             output_limit: false,
             status: None,
-            reasoning_only: None,
+            unusable: None,
         }
     }
 }
@@ -211,15 +241,47 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<u64> {
     parse_retry_after_at(raw, Utc::now())
 }
 
+/// What the error says when the whole text of `message` is an API error body
+/// (`{"message": "..."}`, `{"detail": "..."}`, `{"error": {...}}`) and it calls
+/// no tool. An answer that shows such a body among prose or in a code block is
+/// not one.
+fn error_body(message: &Message) -> Option<String> {
+    const FIELDS: [&str; 8] = [
+        "error",
+        "message",
+        "detail",
+        "code",
+        "type",
+        "status",
+        "param",
+        "request_id",
+    ];
+    if !message.tool_calls.is_empty() {
+        return None;
+    }
+    let text = message.content.as_deref()?.trim();
+    let value: Value = serde_json::from_str(text).ok()?;
+    let body = value.as_object()?;
+    if !body.keys().all(|key| FIELDS.contains(&key.as_str())) {
+        return None;
+    }
+    extract_error_detail(&value)
+}
+
 /// Extract a sanitized diagnostic message from a structured JSON error payload
 /// without leaking raw proxy bodies or headers.
 pub(crate) fn extract_http_error_detail(bytes: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
+    extract_error_detail(&value)
+}
+
+fn extract_error_detail(value: &Value) -> Option<String> {
     let raw = value
         .pointer("/error/message")
         .and_then(Value::as_str)
         .or_else(|| value.get("error").and_then(Value::as_str))
         .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("detail").and_then(Value::as_str))
         .or_else(|| value.pointer("/error/type").and_then(Value::as_str))?;
     let cleaned: String = raw
         .chars()
@@ -240,6 +302,7 @@ pub(crate) fn extract_http_error_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use builder_core::domain::protocol::Role;
     use chrono::TimeZone;
 
     fn status(code: u16, detail: &str) -> Failure {
@@ -248,6 +311,30 @@ mod tests {
             None,
             Some(detail.into()),
         )
+    }
+
+    #[test]
+    fn only_a_bare_error_body_is_an_error_as_the_answer() {
+        let detail = |text: &str| error_body(&Message::text(Role::Assistant, text));
+        for body in [
+            r#"{"message":"too large"}"#,
+            r#"{"detail":"too large"}"#,
+            r#" {"error":{"message":"too large","type":"invalid"}} "#,
+            r#"{"error":"too large","code":413}"#,
+        ] {
+            assert_eq!(detail(body).as_deref(), Some("too large"), "{body}");
+        }
+        for answer in [
+            "The server said {\"message\":\"too large\"}",
+            "```json\n{\"message\":\"too large\"}\n```",
+            r#"{"message":"hi","name":"Ada"}"#,
+            r#"{"code":413}"#,
+            r#"["message"]"#,
+            "Done.",
+            "",
+        ] {
+            assert_eq!(detail(answer), None, "{answer}");
+        }
     }
 
     #[test]

@@ -821,6 +821,72 @@ async fn reasoning_only_retry_omits_tool_prompt_when_tools_disabled_or_none() {
     }
 }
 
+/// A model whose reasoning was cut off answered with an error body it made up,
+/// and the turn ended as complete with most of its work undone.
+#[tokio::test]
+async fn an_error_message_as_the_answer_is_questioned_once() {
+    const ERROR: &str =
+        r#"{"message":"Too many tokens per request, please reduce the task size."}"#;
+    for repeats in [false, true] {
+        let server = Server::start(move |request| {
+            let asked_again = request
+                .json()
+                .to_string()
+                .contains("only an error message (Too many tokens per request");
+            let delta = if asked_again && !repeats {
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]})
+            } else {
+                json!({"reasoning_content": "Next, write checks.py.", "content": ERROR})
+            };
+            Reply::sse(&[
+                json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            ])
+        })
+        .await;
+        let mut profile = profile(Api::OpenAi, &server, "/v1", "qwen", "sk-test");
+        profile.max_attempts = 5;
+        let endpoint = Endpoint::new(profile).unwrap();
+        let chats = || -> Vec<Value> {
+            let requests = server.requests();
+            let chats = requests
+                .iter()
+                .filter(|request| request.target.ends_with("/chat/completions"));
+            chats.map(|request| request.json()).collect()
+        };
+
+        let (reply, events) = complete(&endpoint, &[user("implement")]).await;
+        let sent = chats();
+        assert_eq!(sent.len(), 2, "asked about once, never more");
+        let note = sent[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(note.ends_with("Next, write checks.py."), "{note}");
+        assert!(events.iter().any(|event| matches!(event,
+            Event::Retry { reason, .. } if reason.contains("error message instead of an answer"))));
+        if repeats {
+            assert_eq!(reply.content.as_deref(), Some(ERROR));
+        } else {
+            assert_eq!(reply.tool_calls[0].function.name, "read_file");
+        }
+
+        // Without tools there is no work to carry on with: it is the answer.
+        let reply = endpoint
+            .complete(&[user("show the body")], &[], &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some(ERROR));
+        assert_eq!(chats().len(), 3);
+
+        // Structured JSON mode and tool_choice=none also accept it unchanged.
+        let reply = endpoint
+            .complete_json(&[user("show the body")], 512, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some(ERROR));
+        assert_eq!(chats().len(), 4);
+    }
+}
+
 fn with_picture() -> Message {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     png.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
