@@ -246,7 +246,7 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
     scalar_spec!("max_output_tokens", Model, "Max tokens reserved for each reply", max_output_tokens, parse_int::<usize>),
     scalar_spec!("auto_compact", Host, "Auto-compact history near context limit (true/false)", auto_compact, parse_bool),
     scalar_spec!("compact_at_percent", Host, "Auto-compact trigger percent (50–90)", compact_at_percent, parse_int::<u8>),
-    scalar_spec!("max_attempts", Host, "Retry attempts on transient errors (1–20)", max_attempts, parse_int::<u32>),
+    scalar_spec!("max_attempts", Host, "Max attempts per request on transient errors (1–20)", max_attempts, parse_int::<u32>),
     scalar_spec!("connect_timeout_secs", Host, "HTTP connect timeout (seconds)", connect_timeout_secs, parse_int::<u64>),
     scalar_spec!("idle_timeout_secs", Host, "Stream idle timeout (seconds)", idle_timeout_secs, parse_int::<u64>),
     scalar_spec!("request_timeout_secs", Host, "Total request timeout (seconds)", request_timeout_secs, parse_int::<u64>),

@@ -21,7 +21,7 @@ pub fn supported_keys() -> &'static [(&'static str, &'static str)] {
             if spec.group.is_sampling() && !inserted_shortcut {
                 keys.push((
                     "completion",
-                    "Set to auto/unset/none to clear all sampling overrides",
+                    "Set to auto/unset/none to clear numeric sampling (keeps stop)",
                 ));
                 inserted_shortcut = true;
             }

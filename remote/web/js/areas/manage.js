@@ -22,7 +22,7 @@ $('rename').onclick = () => showDialog('rename', 'Name this chat', 'Give this ch
 // Files are restored only where runs may write: not on a read-only host, nor
 // in a chat started read-only.
 const restoresFiles = () => !app.readOnlyHost && !app.info?.approval_locked;
-const rewound = 'Archive the last turn and put its prompt back in the composer?';
+const rewound = 'Archive the last turn and put its prompt back in the composer? This replaces any unsent draft.';
 $('rewind').onclick = () => !restoresFiles()
   ? showDialog('rewind', 'Rewind the last turn?', `${rewound} Read-only: files will not be restored.`, 'Rewind turn')
   : showDialog('rewind', 'Rewind the last turn and restore files?', `${rewound} Files it changed will be restored.`, 'Rewind turn');
