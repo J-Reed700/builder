@@ -1,7 +1,7 @@
 //! What the profile asks of a request that will not reach the model, said once.
 //!
 //! `builder_provider::request_notes` computes the lines (sampling fields an
-//! API rejects, a reasoning effort a model ignores) from the same predicates
+//! API rejects, a reasoning effort or budget a model ignores) from the same predicates
 //! the encoders use. This module is where a session that starts, or switches
 //! to, a profile shows them: through the notice every other warning uses, once
 //! per (server, model, line), whoever asks and however often.
@@ -17,6 +17,7 @@ pub fn notes_for(profile: &Profile, window: usize) -> Vec<String> {
         profile.api,
         &profile.model,
         profile.reasoning_effort,
+        profile.reasoning_budget_tokens,
         super::allowance::fit_output(window, profile.max_output_tokens),
         &profile.completion,
         &profile.extra_body,

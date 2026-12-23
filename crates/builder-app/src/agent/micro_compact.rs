@@ -175,6 +175,11 @@ pub struct MaskWatermark {
 }
 
 impl MaskWatermark {
+    /// The tool results the model currently sees shortened.
+    pub(super) fn folded_ids(&self) -> HashSet<String> {
+        self.pinned.keys().cloned().collect()
+    }
+
     /// Apply all previously pinned masks onto `messages`, pruning any call IDs
     /// that no longer appear in `messages` (e.g. after full checkpoint
     /// compaction or `/undo`). Returns the number of messages masked.

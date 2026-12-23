@@ -572,6 +572,14 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
             .then(|| effort::ignored(level, "this model has no thinking control"))
     },
     describe: describe_effort,
+    budget: |model, budget, max_output_tokens, _| match effort::gemini_budget(
+        model,
+        budget,
+        max_output_tokens,
+    ) {
+        Some(effort::Thinking::Budget(budget)) => Ok(format!("thinkingBudget={budget}")),
+        _ => Err("this model takes no token budget".into()),
+    },
 };
 
 fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String {

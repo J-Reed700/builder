@@ -229,7 +229,12 @@ impl<P: Provider> Agent<P> {
                 self.profile.pipeline.tool_calls_per_response
             );
         }
-        let mut read_deduper = BatchReadDeduper::new(&messages, self.offers_history_read());
+        let folded = self
+            .mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .folded_ids();
+        let mut read_deduper = BatchReadDeduper::new(&messages, folded, self.offers_history_read());
         let mut handoff_signal: Option<WorkflowHandoffSignal> = None;
         let mut next = 0;
         while next < unresolved.len() {
@@ -272,15 +277,15 @@ impl<P: Provider> Agent<P> {
             };
             self.post_hooks(&mut admitted, &results).await;
             for (entry, (result, outcome)) in admitted.into_iter().zip(results.drain(..)) {
-                if let Ok(action) = &entry.action {
-                    if outcome == ToolOutcome::Changed
-                        && action.is_file_mutation()
-                        && let Some(path) = action.target_path()
-                    {
-                        read_deduper.record_mutation(path);
-                    } else if matches!(action, Action::Shell { .. }) {
-                        read_deduper.record_shell_execution();
-                    }
+                let changed = outcome == ToolOutcome::Changed;
+                if changed
+                    && let Ok(action) = &entry.action
+                    && action.is_file_mutation()
+                    && let Some(path) = action.target_path()
+                {
+                    read_deduper.record_mutation(path);
+                } else if changed || matches!(entry.action, Ok(Action::Shell { .. })) {
+                    read_deduper.clear_queries();
                 }
                 self.commit(store, entry, result, outcome, emit)?;
             }
@@ -1509,6 +1514,8 @@ fn refusal(violation: &ToolGuardViolation<'_>) -> String {
 /// querying `tool_result_seqs` only if a duplicate is actually hit.
 struct BatchReadDeduper<'a> {
     messages: &'a [Message],
+    /// Results the model saw shortened in the request it is answering.
+    folded: std::collections::HashSet<String>,
     index: Option<super::read_dedup::TurnReadIndex>,
     pending_mutations: Vec<String>,
     pending_clear_queries: bool,
@@ -1517,9 +1524,14 @@ struct BatchReadDeduper<'a> {
 }
 
 impl<'a> BatchReadDeduper<'a> {
-    fn new(messages: &'a [Message], offers_history_read: bool) -> Self {
+    fn new(
+        messages: &'a [Message],
+        folded: std::collections::HashSet<String>,
+        offers_history_read: bool,
+    ) -> Self {
         Self {
             messages,
+            folded,
             index: None,
             pending_mutations: Vec::new(),
             pending_clear_queries: false,
@@ -1537,7 +1549,7 @@ impl<'a> BatchReadDeduper<'a> {
         }
     }
 
-    fn record_shell_execution(&mut self) {
+    fn clear_queries(&mut self) {
         if let Some(index) = self.index.as_mut() {
             index.clear_queries();
         } else {
@@ -1566,7 +1578,11 @@ impl<'a> BatchReadDeduper<'a> {
             return;
         }
         let index = self.index.get_or_insert_with(|| {
-            let mut idx = super::read_dedup::TurnReadIndex::from_messages(self.messages, outcomes);
+            let mut idx = super::read_dedup::TurnReadIndex::from_messages(
+                self.messages,
+                outcomes,
+                &self.folded,
+            );
             for path in self.pending_mutations.drain(..) {
                 idx.record_mutation(&path);
             }

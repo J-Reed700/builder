@@ -21,12 +21,15 @@ use builder_core::domain::{
     protocol::{Message, Role, ToolCall},
 };
 use builder_tools::Action;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Minimum fresh `read_file` response size eligible for in-context
 /// deduplication. Avoids replacing tiny snippets where the pointer would be as
 /// large as the content itself.
 pub(super) const READ_DEDUP_MIN_BYTES: usize = 1024;
+
+/// Opens every pointer that stands in for a repeated result.
+pub(super) const POINTER_PREFIX: &str = "[Already in context: ";
 
 /// Minimum fresh read-only query (`search` / `code_search` / `list_files`)
 /// response size eligible for exact in-context deduplication.
@@ -90,7 +93,7 @@ impl DuplicateQuery {
             }
         };
         format!(
-            "[Already in context: identical `{}` query returned the exact same result earlier in this turn with no workspace changes since.{}]",
+            "{POINTER_PREFIX}identical `{}` query returned the exact same result earlier in this turn.{}]",
             self.tool_name, retrieval
         )
     }
@@ -184,7 +187,7 @@ impl DuplicateRead {
             }
         };
         format!(
-            "[Already in context: {}{} is unchanged since an earlier read in this turn.{}]",
+            "{POINTER_PREFIX}{}{} is unchanged since an earlier read in this turn.{}]",
             self.path, range_note, retrieval
         )
     }
@@ -207,7 +210,7 @@ impl DuplicateRead {
 pub(super) struct TurnReadIndex {
     by_path: HashMap<String, Vec<IndexedRead>>,
     /// Active-turn exact query cache keyed by `(tool_name, canonical_args)` ->
-    /// `(call_id, exact_output)`. Cleared on any file mutation or shell call.
+    /// `(call_id, exact_output)`. Cleared on any workspace change or shell call.
     exact_queries: HashMap<(String, String), (String, String)>,
 }
 
@@ -215,9 +218,14 @@ impl TurnReadIndex {
     /// Build the index once from the already-loaded active session messages and
     /// tool outcomes, including hash-verified restored `working_reads` placed
     /// immediately before the latest user message by compaction.
+    ///
+    /// `messages` is the saved history, but the model saw it with the results
+    /// in `folded` shortened. Those are left out: a pointer to one would send
+    /// the model back to text it no longer has.
     pub(super) fn from_messages(
         messages: &[Message],
         outcomes: &HashMap<String, ToolOutcome>,
+        folded: &HashSet<String>,
     ) -> Self {
         let current_turn_start = messages
             .iter()
@@ -249,6 +257,9 @@ impl TurnReadIndex {
                 let Some(call_id) = msg.tool_call_id.as_deref() else {
                     continue;
                 };
+                if folded.contains(call_id) {
+                    continue;
+                }
                 let Some(call) = restored_calls.get(call_id) else {
                     continue;
                 };
@@ -279,38 +290,41 @@ impl TurnReadIndex {
             let Some(call) = calls.get(call_id) else {
                 continue;
             };
+            let outcome = outcomes.get(call_id);
             if is_dedupable_query_tool(&call.function.name)
-                && outcomes.get(call_id) == Some(&ToolOutcome::Succeeded)
+                && outcome == Some(&ToolOutcome::Succeeded)
                 && let Some(content) = msg.content.as_deref()
             {
-                index.record_query(
-                    call_id,
-                    &call.function.name,
-                    &call.function.arguments,
-                    content,
-                );
+                if !folded.contains(call_id) {
+                    index.record_query(
+                        call_id,
+                        &call.function.name,
+                        &call.function.arguments,
+                        content,
+                    );
+                }
                 continue;
             }
 
-            let Ok(action) = Action::from_call(call) else {
-                continue;
-            };
-
-            if action.is_file_mutation()
-                && outcomes.get(call_id) == Some(&ToolOutcome::Changed)
+            let action = Action::from_call(call);
+            let changed = outcome == Some(&ToolOutcome::Changed);
+            if changed
+                && let Ok(action) = &action
+                && action.is_file_mutation()
                 && let Some(path) = action.target_path()
             {
                 index.record_mutation(path);
                 continue;
             }
 
-            if matches!(action, Action::Shell { .. }) {
+            if changed || matches!(action, Ok(Action::Shell { .. })) {
                 index.clear_queries();
                 continue;
             }
 
-            if let Action::ReadFile { path, .. } = action
-                && outcomes.get(call_id) == Some(&ToolOutcome::Succeeded)
+            if let Ok(Action::ReadFile { path, .. }) = action
+                && outcome == Some(&ToolOutcome::Succeeded)
+                && !folded.contains(call_id)
                 && let Some(content) = msg.content.as_deref()
             {
                 index.record_read(call_id, &path, content);
@@ -335,7 +349,9 @@ impl TurnReadIndex {
         raw_args: &str,
         content: &str,
     ) {
-        if content.len() < QUERY_DEDUP_MIN_BYTES {
+        // A pointer is not the result: indexing it would hide the result it
+        // stands for from the next repeat.
+        if content.len() < QUERY_DEDUP_MIN_BYTES || content.starts_with(POINTER_PREFIX) {
             return;
         }
         let key = (tool_name.to_owned(), canonical_args(raw_args));
@@ -350,8 +366,8 @@ impl TurnReadIndex {
         self.exact_queries.clear();
     }
 
-    /// Clear cached workspace queries after a shell command that may have
-    /// mutated files on disk.
+    /// Clear cached workspace queries after a call that changed, or as a shell
+    /// command may have changed, files on disk.
     pub(super) fn clear_queries(&mut self) {
         self.exact_queries.clear();
     }
@@ -409,7 +425,7 @@ fn deduplicate_current_turn_read(
     path: &str,
     fresh_content: &str,
 ) -> Option<String> {
-    let index = TurnReadIndex::from_messages(messages, outcomes);
+    let index = TurnReadIndex::from_messages(messages, outcomes, &HashSet::new());
     let duplicate = index.find_duplicate(path, fresh_content)?;
     let pointer = duplicate.format_pointer(tool_seqs.get(&duplicate.earlier_call_id).copied());
     (pointer.len() < fresh_content.len()).then_some(pointer)
@@ -582,7 +598,7 @@ mod tests {
             numbered_file("src/a.rs", "hash-v1", 1, 120),
         );
         let outcomes = outcomes_for(&messages);
-        let index = TurnReadIndex::from_messages(&messages, &outcomes);
+        let index = TurnReadIndex::from_messages(&messages, &outcomes, &HashSet::new());
         let sub = numbered_file("src/a.rs", "hash-v1", 15, 55);
         let dup = index
             .find_duplicate("src/a.rs", &sub)
@@ -595,7 +611,7 @@ mod tests {
     #[test]
     fn incremental_index_tracks_same_batch_reads_and_invalidates_on_mutation() {
         let messages = vec![Message::text(Role::User, "inspect")];
-        let mut index = TurnReadIndex::from_messages(&messages, &HashMap::new());
+        let mut index = TurnReadIndex::from_messages(&messages, &HashMap::new(), &HashSet::new());
         let wide = numbered_file("src/a.rs", "hash-v1", 1, 100);
         let sub = numbered_file("src/a.rs", "hash-v1", 20, 60);
 
@@ -660,7 +676,7 @@ mod tests {
             result.clone(),
         );
         let outcomes = outcomes_for(&messages);
-        let mut index = TurnReadIndex::from_messages(&messages, &outcomes);
+        let mut index = TurnReadIndex::from_messages(&messages, &outcomes, &HashSet::new());
 
         // Same query with different JSON key order hits exact dedup.
         let dup = index
@@ -690,5 +706,60 @@ mod tests {
                 .find_duplicate_query("search", r#"{"path":"src","pattern":"handle_a"}"#, &result)
                 .is_none()
         );
+    }
+
+    /// The saved history still holds a folded result whole, but the model does
+    /// not: when it asks again it gets the text, not a pointer to it.
+    #[test]
+    fn a_result_folded_out_of_the_prompt_is_never_pointed_at() {
+        let mut messages = vec![Message::text(Role::User, "find handlers")];
+        let hits = "a.rs:10: fn handle_a()\n".repeat(200);
+        let file = numbered_file("src/a.rs", "hash-v1", 1, 120);
+        let args = json!({"pattern": "handle_a"});
+        round(&mut messages, "s1", "search", args.clone(), hits.clone());
+        round(
+            &mut messages,
+            "r1",
+            "read_file",
+            json!({"path": "src/a.rs"}),
+            file.clone(),
+        );
+        let outcomes = outcomes_for(&messages);
+        let index = |folded: &[&str]| {
+            let folded = folded.iter().map(|id| (*id).to_owned()).collect();
+            TurnReadIndex::from_messages(&messages, &outcomes, &folded)
+        };
+        let query = |index: &TurnReadIndex| {
+            index
+                .find_duplicate_query("search", &args.to_string(), &hits)
+                .is_some()
+        };
+        let read = |index: &TurnReadIndex| index.find_duplicate("src/a.rs", &file).is_some();
+        let visible = index(&[]);
+        assert!(query(&visible) && read(&visible));
+        let folded = index(&["s1", "r1"]);
+        assert!(!query(&folded) && !read(&folded));
+    }
+
+    /// A pointer that names a saved result is longer than
+    /// [`QUERY_DEDUP_MIN_BYTES`], so it must not be taken for the result.
+    #[test]
+    fn a_pointer_does_not_replace_the_result_it_stands_for() {
+        let mut messages = vec![Message::text(Role::User, "find handlers")];
+        let result = "a.rs:10: fn handle_a()\n".repeat(40);
+        let args = json!({"pattern": "handle_a"});
+        round(&mut messages, "s1", "search", args.clone(), result.clone());
+        let pointer = DuplicateQuery {
+            tool_name: "search".into(),
+            earlier_call_id: "s1".into(),
+        }
+        .format_pointer(Some(7));
+        assert!(pointer.len() >= QUERY_DEDUP_MIN_BYTES);
+        round(&mut messages, "s2", "search", args.clone(), pointer);
+        let outcomes = outcomes_for(&messages);
+        let dup = TurnReadIndex::from_messages(&messages, &outcomes, &HashSet::new())
+            .find_duplicate_query("search", &args.to_string(), &result)
+            .expect("the third identical query still finds the first");
+        assert_eq!(dup.earlier_call_id, "s1");
     }
 }

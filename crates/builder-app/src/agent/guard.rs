@@ -98,7 +98,11 @@ fn fresh_inspection_evidence(
     result: &str,
     outcome: Option<&ToolOutcome>,
 ) -> Option<InspectionEvidence> {
-    if outcome != Some(&ToolOutcome::Succeeded) || result.trim().is_empty() {
+    // A pointer to an earlier result is a repeat, whatever its text.
+    if outcome != Some(&ToolOutcome::Succeeded)
+        || result.trim().is_empty()
+        || result.starts_with(super::read_dedup::POINTER_PREFIX)
+    {
         return None;
     }
     let action = Action::from_call(call).ok()?;

@@ -68,6 +68,9 @@ struct DocumentState {
     hash: String,
 }
 
+/// How long to look for notifications sent before an edit is announced.
+const LEFTOVER_WAIT: Duration = Duration::from_millis(10);
+
 struct LspSession {
     child: Child,
     #[cfg(unix)]
@@ -228,6 +231,15 @@ impl LspSession {
                 1
             }
             Some(state) if state.hash != hash => {
+                // Diagnostics may carry no version, so read what the server
+                // already published for the old text before sending the new.
+                read_leftovers(
+                    &mut self.stdin,
+                    &mut self.stdout,
+                    &mut self.read_buf,
+                    &mut self.published_diagnostics,
+                )
+                .await?;
                 state.version += 1;
                 let version = state.version;
                 state.hash = hash;
@@ -1067,6 +1079,48 @@ async fn receive(output: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Re
     }
 }
 
+/// Take in what the server has already sent, up to a pause of
+/// [`LEFTOVER_WAIT`]. Only the reads are timed: they can be cut off safely, but
+/// a reply cut off midway would break the stream.
+async fn read_leftovers(
+    input: &mut (impl AsyncWrite + Unpin),
+    output: &mut (impl AsyncRead + Unpin),
+    read_buf: &mut Vec<u8>,
+    published_diagnostics: &mut HashMap<String, (Option<i64>, Value)>,
+) -> Result<()> {
+    for _ in 0..128 {
+        // A closed stream is left for the request that follows to report.
+        let Ok(Ok(message)) = tokio::time::timeout(LEFTOVER_WAIT, receive(output, read_buf)).await
+        else {
+            break;
+        };
+        if message["method"] == "textDocument/publishDiagnostics"
+            && let Some(uri) = message["params"]["uri"].as_str()
+        {
+            let version = message["params"].get("version").and_then(Value::as_i64);
+            published_diagnostics.insert(uri.to_owned(), (version, message["params"].clone()));
+        }
+        answer_server_request(input, &message).await?;
+    }
+    Ok(())
+}
+
+/// Answer a request the server makes of the client; anything else is ignored.
+async fn answer_server_request(
+    input: &mut (impl AsyncWrite + Unpin),
+    message: &Value,
+) -> Result<()> {
+    if message.get("method").is_some() && message.get("id").is_some() {
+        let result = if message["method"] == "workspace/configuration" {
+            json!({"jsonrpc":"2.0","id":message["id"],"result":message["params"]["items"].as_array().map(|a|vec![Value::Null;a.len().min(128)])})
+        } else {
+            json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Client does not execute server requests"}})
+        };
+        send(input, result).await?;
+    }
+    Ok(())
+}
+
 async fn response(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncRead + Unpin),
@@ -1101,14 +1155,7 @@ async fn response(
         if message.get("method").is_none() && message["id"] == id {
             return Ok(message);
         }
-        if message.get("method").is_some() && message.get("id").is_some() {
-            let result = if message["method"] == "workspace/configuration" {
-                json!({"jsonrpc":"2.0","id":message["id"],"result":message["params"]["items"].as_array().map(|a|vec![Value::Null;a.len().min(128)])})
-            } else {
-                json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Client does not execute server requests"}})
-            };
-            send(input, result).await?;
-        }
+        answer_server_request(input, &message).await?;
     }
     bail!("LSP notification budget exceeded")
 }
@@ -1662,6 +1709,46 @@ while True:
             .count();
         assert_eq!(after_spawns, 1, "warm session must not have been restarted");
         pool.shutdown_all().await;
+    }
+
+    /// A server that sends no versions gives no way to tell old diagnostics
+    /// from new, so the old ones are read before the edit is announced.
+    #[tokio::test]
+    async fn unversioned_diagnostics_from_before_an_edit_are_not_taken_for_new_ones() {
+        let frame = |text: &str| {
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": "file:///a.rs",
+                    "diagnostics": [{"severity": 1, "range": {"start": {"line": 0, "character": 0}}, "message": text}]
+                }
+            }))
+            .unwrap();
+            let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+            out.extend_from_slice(&body);
+            out
+        };
+        let (mut server, mut client) = tokio::io::duplex(8192);
+        let (mut sink, mut read_buf, mut published) = (Vec::new(), Vec::new(), HashMap::new());
+        server.write_all(&frame("before one")).await.unwrap();
+        server.write_all(&frame("before two")).await.unwrap();
+        read_leftovers(&mut sink, &mut client, &mut read_buf, &mut published)
+            .await
+            .unwrap();
+        server.write_all(&frame("after")).await.unwrap();
+        let payload = response(
+            &mut sink,
+            &mut client,
+            &mut read_buf,
+            &mut published,
+            1,
+            Some(("file:///a.rs", Some(2))),
+        )
+        .await
+        .unwrap();
+        let found = extract_warm_error_diagnostics(&payload).unwrap();
+        assert_eq!(found[0].message, "after");
     }
 
     #[tokio::test]

@@ -66,6 +66,15 @@ pub(crate) struct Options {
     pub llama_cpp: bool,
 }
 
+/// How a protocol sends an explicit thinking budget: the field in words, or why
+/// it is not sent.
+type BudgetSent = fn(
+    model: &str,
+    budget: usize,
+    max_output_tokens: usize,
+    extra_body: &BTreeMap<String, Value>,
+) -> Result<String, String>;
+
 /// What the reasoning-effort tables (`effort.rs`) need to know about one
 /// protocol: how it carries a level, which sampling fields it takes, and how
 /// both read to the user. Each protocol file defines its own `DESCRIPTOR`, and
@@ -97,6 +106,9 @@ pub(crate) struct Descriptor {
     ) -> Option<String>,
     /// What `effort` does for `model`, in words.
     pub describe: fn(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String,
+    /// The field an explicit `reasoning_budget_tokens` sends, in words, or
+    /// why it is not sent.
+    pub budget: BudgetSent,
 }
 
 /// The [`Descriptor`] of `api`'s protocol.

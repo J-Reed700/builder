@@ -154,7 +154,11 @@ pub(super) fn encode(
             effort::Chat::TemplateOff => switch_thinking_off(&mut body),
         }
     }
-    if let Some(budget) = effort::explicit_budget(runtime, options.suppress_thinking) {
+    // OpenAI refuses a request with a field it does not know, so its own
+    // reasoning models are not sent this one.
+    if let Some(budget) = effort::explicit_budget(runtime, options.suppress_thinking)
+        && !effort::is_reasoning_family(&runtime.model)
+    {
         body["reasoning_budget_tokens"] = json!(budget);
     }
     if runtime.stream && options.llama_cpp {
@@ -761,6 +765,15 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     },
     effort_note: |_, _, _| None,
     describe: describe_effort,
+    budget: |model, budget, _, extra_body| {
+        if extra_body.contains_key("reasoning_budget_tokens") {
+            Err("extra_body.reasoning_budget_tokens is sent instead".into())
+        } else if effort::is_reasoning_family(model) {
+            Err("OpenAI's models take an effort, not a token budget".into())
+        } else {
+            Ok(format!("reasoning_budget_tokens={budget}"))
+        }
+    },
 };
 
 fn describe_effort(model: &str, effort: ReasoningEffort, _max_output_tokens: usize) -> String {
@@ -1344,6 +1357,12 @@ mod tests {
                 .insert("reasoning_budget_tokens".into(), json!(1024));
         });
         assert_eq!(overridden["reasoning_budget_tokens"], 1024);
+
+        // OpenAI's own reasoning models have no such field.
+        let hosted = effort_body("o3", Some(High), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+        });
+        assert!(hosted.get("reasoning_budget_tokens").is_none());
     }
 
     #[test]

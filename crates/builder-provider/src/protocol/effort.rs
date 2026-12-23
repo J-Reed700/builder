@@ -269,10 +269,30 @@ fn reasoning_is_on(
     api: Api,
     model: &str,
     effort: Option<ReasoningEffort>,
+    budget: Option<usize>,
     max_output_tokens: usize,
     extra_body: &BTreeMap<String, Value>,
 ) -> bool {
     (descriptor(api).reasoning_on)(model, effort, max_output_tokens, extra_body)
+        || budget.is_some_and(|budget| {
+            budget_sent(api, model, effort, budget, max_output_tokens, extra_body).is_ok()
+        })
+}
+
+/// The field an explicit `reasoning_budget_tokens` sends, in words, or why it
+/// is not sent.
+fn budget_sent(
+    api: Api,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    budget: usize,
+    max_output_tokens: usize,
+    extra_body: &BTreeMap<String, Value>,
+) -> Result<String, String> {
+    if effort == Some(ReasoningEffort::None) {
+        return Err("reasoning_effort is none".into());
+    }
+    (descriptor(api).budget)(model, budget, max_output_tokens, extra_body)
 }
 
 const ALL_SAMPLING: [&str; 5] = [
@@ -319,13 +339,14 @@ pub(crate) fn enforce_sampling(body: &mut Value, api: Api, model: &str, reasonin
 
 /// What a request configuration asks that will not reach the model, one line
 /// each, from the predicates the encoders use: sampling fields not sent, and
-/// a reasoning effort that is ignored. Computed by whoever starts or switches
+/// a reasoning effort or budget that is ignored. Computed by whoever starts or switches
 /// a profile and shown once through the app's notice path, in `/effort`,
 /// `/status` and `config validate`; never printed by the provider itself.
 pub fn request_notes(
     api: Api,
     model: &str,
     effort: Option<ReasoningEffort>,
+    budget: Option<usize>,
     max_output_tokens: usize,
     completion: &CompletionOptions,
     extra_body: &BTreeMap<String, Value>,
@@ -335,11 +356,19 @@ pub fn request_notes(
         api,
         model,
         effort,
+        budget,
         max_output_tokens,
         completion,
         extra_body,
     ));
     notes.extend(effort_note(api, model, effort, extra_body));
+    if let Some(budget) = budget
+        && let Err(why) = budget_sent(api, model, effort, budget, max_output_tokens, extra_body)
+    {
+        notes.push(format!(
+            "reasoning_budget_tokens {budget} is ignored: {why}"
+        ));
+    }
     notes
 }
 
@@ -364,6 +393,7 @@ fn sampling_note(
     api: Api,
     model: &str,
     effort: Option<ReasoningEffort>,
+    budget: Option<usize>,
     max_output_tokens: usize,
     completion: &CompletionOptions,
     extra_body: &BTreeMap<String, Value>,
@@ -376,7 +406,7 @@ fn sampling_note(
         ("presence_penalty", completion.presence_penalty.is_some()),
         ("frequency_penalty", completion.frequency_penalty.is_some()),
     ];
-    let on = reasoning_is_on(api, model, effort, max_output_tokens, extra_body);
+    let on = reasoning_is_on(api, model, effort, budget, max_output_tokens, extra_body);
     let rejected = rejected_sampling(api, model, on);
     let unsupported = descriptor(api).unsupported_sampling;
     let names = |list: &[&str]| -> Vec<&'static str> {
@@ -752,12 +782,16 @@ pub(crate) fn explicit_budget(
 
 /// An Anthropic manual-thinking block clamped to `max_tokens - OUTPUT_RESERVE`
 /// for an explicit `wanted` token cap, or `None` when the model does not take a
-/// numeric budget or `max_tokens` leaves no room for the 1024-token minimum.
+/// numeric budget or `max_tokens` leaves no room for the 1024-token minimum. A
+/// smaller cap is sent as that minimum: falling back to the effort level's
+/// budget would think many times longer than was asked for.
 pub(crate) fn claude_budget(model: &str, wanted: usize, max_tokens: usize) -> Option<Value> {
     if !matches!(claude_mode(model), ClaudeMode::Budget { .. }) {
         return None;
     }
-    let budget = wanted.min(max_tokens.saturating_sub(OUTPUT_RESERVE));
+    let budget = wanted
+        .max(1024)
+        .min(max_tokens.saturating_sub(OUTPUT_RESERVE));
     (budget >= 1024).then(|| json!({"type": "enabled", "budget_tokens": budget}))
 }
 
@@ -913,6 +947,39 @@ pub fn describe(
         return format!("replaced by your extra_body.{replaced}, which is sent as written");
     }
     (descriptor.describe)(model, effort, max_output_tokens)
+}
+
+/// What the profile's level and explicit budget send together, in words. On
+/// Anthropic and Gemini the budget takes the place of the level's own; on Chat
+/// Completions it is a second field.
+pub fn describe_reasoning(
+    api: Api,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    budget: Option<usize>,
+    max_output_tokens: usize,
+    extra_body: &BTreeMap<String, Value>,
+) -> String {
+    let level = effort.map(|level| {
+        (
+            level,
+            describe(api, model, level, max_output_tokens, extra_body),
+        )
+    });
+    let budget = budget.and_then(|budget| {
+        budget_sent(api, model, effort, budget, max_output_tokens, extra_body).ok()
+    });
+    match (level, budget) {
+        (Some((level, text)), None) => format!("{level}: {text}"),
+        (Some((level, text)), Some(sent)) if api == Api::OpenAi => {
+            format!("{level}: {text}; also sends {sent}")
+        }
+        (Some((level, _)), Some(sent)) => {
+            format!("{level}: {sent}, from reasoning_budget_tokens instead of the level")
+        }
+        (None, Some(sent)) => format!("unset: sends {sent}, from reasoning_budget_tokens"),
+        (None, None) => "unset: the model's own default applies".into(),
+    }
 }
 
 pub(crate) fn clamped(asked: ReasoningEffort, sent: &str) -> String {
@@ -1199,8 +1266,9 @@ mod tests {
             min_p: Some(0.05),
             ..CompletionOptions::default()
         };
-        let note =
-            |api, model, effort| sampling_note(api, model, effort, 8192, &completion, &NO_BODY);
+        let note = |api, model, effort| {
+            sampling_note(api, model, effort, None, 8192, &completion, &NO_BODY)
+        };
         let text = note(Api::Anthropic, "claude-sonnet-4-5", Some(High)).unwrap();
         assert!(
             text.contains("temperature, top_k not sent: extended thinking"),
@@ -1227,6 +1295,7 @@ mod tests {
                 Api::OpenAi,
                 "o3",
                 None,
+                None,
                 8192,
                 &CompletionOptions::default(),
                 &NO_BODY
@@ -1252,6 +1321,7 @@ mod tests {
             Api::Anthropic,
             "claude-sonnet-4-5",
             None,
+            None,
             8192,
             &completion,
             &body,
@@ -1264,6 +1334,7 @@ mod tests {
                 Api::Anthropic,
                 "claude-sonnet-4-5",
                 Some(High),
+                None,
                 8192,
                 &completion,
                 &body
@@ -1340,6 +1411,7 @@ mod tests {
             Api::Anthropic,
             "my-deployment",
             Some(High),
+            None,
             8192,
             &CompletionOptions::default(),
             &NO_BODY,
@@ -1361,6 +1433,7 @@ mod tests {
                 Api::Anthropic,
                 "my-deployment",
                 Some(High),
+                None,
                 8192,
                 &CompletionOptions::default(),
                 &body
@@ -1445,8 +1518,9 @@ mod tests {
         );
         assert_eq!(
             claude_budget("claude-sonnet-4-5-20250929", 512, 16384),
-            None
+            Some(json!({"type": "enabled", "budget_tokens": 1024}))
         );
+        assert_eq!(claude_budget("claude-sonnet-4-5-20250929", 512, 1500), None);
 
         assert_eq!(
             gemini_budget("gemini-2.5-pro", 3072, 16384),
@@ -1457,5 +1531,48 @@ mod tests {
             Some(Thinking::Budget(128))
         );
         assert_eq!(gemini_budget("gemini-3-pro-preview", 3072, 16384), None);
+    }
+
+    /// `/effort` and the notes say what the encoders do with a budget.
+    #[test]
+    fn a_budget_is_described_as_sent_or_noted_as_ignored() {
+        let describe = |api, model, effort| {
+            describe_reasoning(api, model, effort, Some(3072), 16_384, &NO_BODY)
+        };
+        let claude = describe(Api::Anthropic, "claude-sonnet-4-5", Some(High));
+        assert!(claude.contains("budget_tokens=3072"), "{claude}");
+        assert!(!claude.contains("budget_tokens=15360"), "{claude}");
+        let gemini = describe(Api::Gemini, "gemini-2.5-pro", None);
+        assert!(gemini.contains("thinkingBudget=3072"), "{gemini}");
+        let chat = describe(Api::OpenAi, "qwen3-32b", Some(High));
+        assert!(chat.contains("reasoning_effort=\"high\""), "{chat}");
+        assert!(chat.contains("reasoning_budget_tokens=3072"), "{chat}");
+
+        let sampling = CompletionOptions {
+            temperature: Some(0.3),
+            ..CompletionOptions::default()
+        };
+        let notes = |api, model, effort| {
+            request_notes(api, model, effort, Some(3072), 16_384, &sampling, &NO_BODY)
+        };
+        for (api, model, effort) in [
+            (Api::Anthropic, "claude-opus-4-7", None),
+            (Api::Anthropic, "claude-sonnet-4-5", Some(Off)),
+            (Api::Gemini, "gemini-3-pro-preview", None),
+            (Api::OpenAiResponses, "gpt-5", None),
+            (Api::OpenAi, "o3", None),
+        ] {
+            let notes = notes(api, model, effort);
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("reasoning_budget_tokens 3072 is ignored")),
+                "{model}: {notes:?}"
+            );
+        }
+        // The budget alone turns thinking on, which drops the temperature.
+        let notes = notes(Api::Anthropic, "claude-sonnet-4-5", None);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("temperature"), "{notes:?}");
     }
 }
