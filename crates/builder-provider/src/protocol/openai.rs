@@ -154,6 +154,13 @@ pub(super) fn encode(
             effort::Chat::TemplateOff => switch_thinking_off(&mut body),
         }
     }
+    // OpenAI refuses a request with a field it does not know, so its own
+    // reasoning models are not sent this one.
+    if let Some(budget) = effort::explicit_budget(runtime, options.suppress_thinking)
+        && !effort::is_reasoning_family(&runtime.model)
+    {
+        body["reasoning_budget_tokens"] = json!(budget);
+    }
     if runtime.stream && options.llama_cpp {
         // Prompt processing can take minutes on a local model with nothing
         // else on the stream; its progress shows the request is being worked
@@ -758,6 +765,15 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     },
     effort_note: |_, _, _| None,
     describe: describe_effort,
+    budget: |model, budget, _, extra_body| {
+        if extra_body.contains_key("reasoning_budget_tokens") {
+            Err("extra_body.reasoning_budget_tokens is sent instead".into())
+        } else if effort::is_reasoning_family(model) {
+            Err("OpenAI's models take an effort, not a token budget".into())
+        } else {
+            Ok(format!("reasoning_budget_tokens={budget}"))
+        }
+    },
 };
 
 fn describe_effort(model: &str, effort: ReasoningEffort, _max_output_tokens: usize) -> String {
@@ -1318,6 +1334,35 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
         // Sampling is untouched: thinking is off.
         assert_eq!(body["temperature"], 0.6);
+    }
+
+    #[test]
+    fn reasoning_budget_tokens_is_sent_and_respects_suppression_and_extra_body() {
+        use builder_config::ReasoningEffort::{High, None as Off};
+        let body = effort_body("mistral-5-nano", Some(High), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+        });
+        assert_eq!(body["reasoning_budget_tokens"], 3072);
+
+        // Disabled reasoning suppresses the numeric budget.
+        let off = effort_body("mistral-5-nano", Some(Off), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+        });
+        assert!(off.get("reasoning_budget_tokens").is_none());
+
+        // An explicit extra_body entry still wins.
+        let overridden = effort_body("mistral-5-nano", Some(High), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+            rt.extra_body
+                .insert("reasoning_budget_tokens".into(), json!(1024));
+        });
+        assert_eq!(overridden["reasoning_budget_tokens"], 1024);
+
+        // OpenAI's own reasoning models have no such field.
+        let hosted = effort_body("o3", Some(High), true, |rt| {
+            rt.reasoning_budget_tokens = Some(3072);
+        });
+        assert!(hosted.get("reasoning_budget_tokens").is_none());
     }
 
     #[test]

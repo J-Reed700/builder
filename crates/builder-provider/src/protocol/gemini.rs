@@ -286,8 +286,11 @@ pub(super) fn encode(
         builder_core::text::json_byte_len(&contents)? + system.as_deref().map_or(0, str::len);
 
     let level = effort::requested(runtime, options.suppress_thinking);
-    let thinking =
-        level.and_then(|level| effort::gemini(&runtime.model, level, options.max_output_tokens));
+    let thinking = effort::explicit_budget(runtime, options.suppress_thinking)
+        .and_then(|budget| effort::gemini_budget(&runtime.model, budget, options.max_output_tokens))
+        .or_else(|| {
+            level.and_then(|level| effort::gemini(&runtime.model, level, options.max_output_tokens))
+        });
     let mut generation = Map::new();
     generation.insert("maxOutputTokens".into(), json!(options.max_output_tokens));
     if let Some(thinking) = &thinking {
@@ -569,6 +572,14 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
             .then(|| effort::ignored(level, "this model has no thinking control"))
     },
     describe: describe_effort,
+    budget: |model, budget, max_output_tokens, _| match effort::gemini_budget(
+        model,
+        budget,
+        max_output_tokens,
+    ) {
+        Some(effort::Thinking::Budget(budget)) => Ok(format!("thinkingBudget={budget}")),
+        _ => Err("this model takes no token budget".into()),
+    },
 };
 
 fn describe_effort(model: &str, effort: ReasoningEffort, max_output_tokens: usize) -> String {

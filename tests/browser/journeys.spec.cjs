@@ -123,7 +123,7 @@ test('rename, search, archive and restore operate on the persisted chat', async 
 test('rewind restores the prompt while retaining exportable archived history', async ({ page, host }) => {
   await login(page, host); await send(page, 'original instruction'); await finished(page);
   await option(page, 'Rewind last turn and restore files');
-  await expect(page.getByRole('dialog')).toContainText('The files it changed are restored from checkpoints');
+  await expect(page.getByRole('dialog')).toContainText('Files it changed will be restored.');
   await page.getByRole('button', { name: 'Rewind turn', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Message Builder' })).toHaveValue('original instruction');
   await page.getByText('Conversation options', { exact: true }).click();

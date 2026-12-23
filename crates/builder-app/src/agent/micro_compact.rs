@@ -175,6 +175,11 @@ pub struct MaskWatermark {
 }
 
 impl MaskWatermark {
+    /// The tool results the model currently sees shortened.
+    pub(super) fn folded_ids(&self) -> HashSet<String> {
+        self.pinned.keys().cloned().collect()
+    }
+
     /// Apply all previously pinned masks onto `messages`, pruning any call IDs
     /// that no longer appear in `messages` (e.g. after full checkpoint
     /// compaction or `/undo`). Returns the number of messages masked.
@@ -443,6 +448,20 @@ fn plan_evictions(
         .iter()
         .rposition(|m| m.role == Role::User)
         .unwrap_or(0);
+    // Compaction places hash-verified restored working reads right before the
+    // latest user message (`CheckpointParts::assemble`). Protect them verbatim
+    // under `PreserveActiveTurnReads` just like active-turn reads so
+    // micro-compaction never folds them back into stubs and triggers re-reads.
+    let restored_call_ids: HashSet<&str> = messages[..current_turn_start]
+        .iter()
+        .filter(|m| {
+            m.role == Role::Assistant
+                && m.content.as_deref().is_some_and(|c| {
+                    c.starts_with(super::compaction::working_set::RESTORED_READ_PREFIX)
+                })
+        })
+        .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
+        .collect();
 
     let mut candidates = Vec::new();
     for (idx, msg) in messages.iter().enumerate() {
@@ -478,7 +497,8 @@ fn plan_evictions(
             continue;
         }
 
-        let in_active_turn = idx >= current_turn_start;
+        let in_active_turn =
+            idx >= current_turn_start || call_id.is_some_and(|id| restored_call_ids.contains(id));
         let is_read = read_indices.contains(&idx);
         let tier = if in_active_turn {
             match (policy.active_turn, is_read) {

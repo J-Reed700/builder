@@ -254,6 +254,9 @@ pub(super) const FIELD_SPECS: &[FieldSpec] = &[
     opt_field_spec!("reasoning_effort", Model, Scalar, "Reasoning effort: none, minimal, low, medium, high, xhigh, max, or unset", reasoning_effort,
         parse: parse_reasoning_effort, format: ReasoningEffort::to_string, clears: is_unset_or_auto,
         read: |p| p.reasoning_effort, write: |p, v| p.reasoning_effort = v),
+    opt_field_spec!("reasoning_budget_tokens", Model, Scalar, "Max thinking tokens per reply (or unset)", reasoning_budget_tokens,
+        parse: parse_int::<usize>, format: ToString::to_string, clears: is_unset_or_auto,
+        read: |p| p.reasoning_budget_tokens, write: |p, v| p.reasoning_budget_tokens = v),
     opt_field_spec!("api_key_env", Destination, Scalar, "Env var holding the API key (or unset)", api_key_env,
         parse: parse_env_var_name, format: Clone::clone, clears: is_unset_or_none,
         read: |p| p.api_key_env.clone(), write: |p, v| {

@@ -228,6 +228,10 @@ pub(super) fn working_edits(
     pairs.into_iter().rev().flatten().collect()
 }
 
+/// Marker prefix on synthetic assistant tool-call wrappers for hash-verified
+/// verbatim reads restored into context at compaction.
+pub(crate) const RESTORED_READ_PREFIX: &str = "[Restored read result:";
+
 /// Keep exact, still-current read results, not model-reconstructed source.
 /// Rebuild from originals on every checkpoint; the summary cannot erase this
 /// working set. Complete call/result pairs preserve provider protocol validity.

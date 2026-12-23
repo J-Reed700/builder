@@ -15,7 +15,7 @@ use builder_config::{
     describe_profile_setting, displayed_keys, supported_keys,
 };
 use builder_provider::{
-    Endpoint, GateStatus, GateSwitchError, ModelCatalog, Provider, describe_effort,
+    Endpoint, GateStatus, GateSwitchError, ModelCatalog, Provider, describe_reasoning,
 };
 use builder_store::Store;
 use console::style;
@@ -259,23 +259,19 @@ async fn print_effort(agent: &Agent<Endpoint>) {
     // The window requests are sized to: the server's when it reports less. A
     // run's allowance can grow after an output-limit cut-off.
     let allowance = agent.fitted_output(agent.effective_context().await);
-    let effect = match profile.reasoning_effort {
-        Some(level) => format!(
-            "{level}: {}",
-            describe_effort(
-                profile.api,
-                &profile.model,
-                level,
-                allowance,
-                &profile.extra_body
-            )
-        ),
-        None => "unset: the model's own default applies".into(),
-    };
+    let effect = describe_reasoning(
+        profile.api,
+        &profile.model,
+        profile.reasoning_effort,
+        profile.reasoning_budget_tokens,
+        allowance,
+        &profile.extra_body,
+    );
     let notes: String = builder_provider::request_notes(
         profile.api,
         &profile.model,
         profile.reasoning_effort,
+        profile.reasoning_budget_tokens,
         allowance,
         &profile.completion,
         &profile.extra_body,

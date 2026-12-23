@@ -647,6 +647,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
             .then(|| effort::ignored(level, "this model does not reason"))
     },
     describe: describe_effort,
+    budget: |_, _, _, _| Err("the Responses API takes an effort, not a token budget".into()),
 };
 
 fn describe_effort(model: &str, effort: ReasoningEffort, _max_output_tokens: usize) -> String {

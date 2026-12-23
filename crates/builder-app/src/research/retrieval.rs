@@ -190,7 +190,7 @@ pub fn packet_with_settings_for_phase(
     if settings.guidance {
         guidance.push("Use enabled operations to gather current evidence and report remaining uncertainty. Source and contract freshness is mandatory; model interpretations are not proof.");
         if settings.planning {
-            guidance.push("For implementation, first record acceptance criteria with plan.");
+            guidance.push("For implementation, first record acceptance criteria with plan, then work through criteria incrementally (edit and verify one issue at a time rather than holding all edits until every file is read).");
         }
         if settings.hypotheses {
             guidance.push("State a falsifiable hypothesis supported by fresh observed evidence before exploring alternatives.");

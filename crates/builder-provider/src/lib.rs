@@ -14,7 +14,7 @@ pub use endpoint::models::{
     ModelCatalog, ModelEntry, ProfileCatalog, ProfileModel, merge_model_catalog,
 };
 pub use endpoint::{Endpoint, discover_profile_models};
-pub use protocol::effort::{describe as describe_effort, request_notes};
+pub use protocol::effort::{describe_reasoning, request_notes};
 pub use protocol::refuse_subscription_token;
 pub use protocol::reply::Reply;
 pub use protocol::sse::SseDecoder;

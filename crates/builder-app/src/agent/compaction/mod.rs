@@ -3,7 +3,7 @@
 
 mod checkpoint;
 mod progress;
-mod working_set;
+pub(super) mod working_set;
 
 #[cfg(test)]
 use super::micro_compact::{

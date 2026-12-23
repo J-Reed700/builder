@@ -209,14 +209,18 @@ fn thinking_for(
     }
     let wanted = match runtime.extra_body.get("thinking") {
         Some(thinking) => thinking.clone(),
-        None => {
-            effort::claude_request(
-                &runtime.model,
-                runtime.reasoning_effort?,
-                options.max_output_tokens,
-            )
-            .thinking?
-        }
+        None => effort::explicit_budget(runtime, options.suppress_thinking)
+            .and_then(|budget| {
+                effort::claude_budget(&runtime.model, budget, options.max_output_tokens)
+            })
+            .or_else(|| {
+                effort::claude_request(
+                    &runtime.model,
+                    runtime.reasoning_effort?,
+                    options.max_output_tokens,
+                )
+                .thinking
+            })?,
     };
     let current_turn = || {
         messages.iter().rev().take_while(|m| {
@@ -913,6 +917,26 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
         })
     },
     describe: describe_effort,
+    budget: |model, budget, max_output_tokens, extra_body| {
+        if extra_body.contains_key("thinking") {
+            return Err("extra_body.thinking is sent instead".into());
+        }
+        match effort::claude_budget(model, budget, max_output_tokens) {
+            Some(thinking) => Ok(format!("budget_tokens={}", thinking["budget_tokens"])),
+            None => Err(match effort::claude_mode(model) {
+                effort::ClaudeMode::Budget { .. } => format!(
+                    "max_tokens ({max_output_tokens}) leaves no room for the 1024-token minimum"
+                ),
+                effort::ClaudeMode::Adaptive { .. } => {
+                    "this model takes an effort, not a token budget".into()
+                }
+                effort::ClaudeMode::Off => "this model has no extended thinking".into(),
+                effort::ClaudeMode::Unknown => {
+                    "the model id is not one Builder can tell has extended thinking".into()
+                }
+            }),
+        }
+    },
 };
 
 /// `temperature`, `top_p` and `top_k` are a 400 at any value on this model.
