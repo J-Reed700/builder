@@ -180,6 +180,27 @@ impl MaskWatermark {
         self.pinned.keys().cloned().collect()
     }
 
+    /// Apply all previously pinned masks onto `messages` without mutating
+    /// `self.pinned`. Used for read-only size inspection (status line, `/status`).
+    pub fn apply_readonly(&self, messages: &mut [Message]) -> usize {
+        if self.pinned.is_empty() {
+            return 0;
+        }
+        let mut applied = 0usize;
+        for msg in messages.iter_mut() {
+            if msg.role != Role::Tool {
+                continue;
+            }
+            if let Some(id) = msg.tool_call_id.as_deref()
+                && let Some(replacement) = self.pinned.get(id)
+            {
+                msg.content = Some(replacement.clone());
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     /// Apply all previously pinned masks onto `messages`, pruning any call IDs
     /// that no longer appear in `messages` (e.g. after full checkpoint
     /// compaction or `/undo`). Returns the number of messages masked.

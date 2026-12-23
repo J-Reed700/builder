@@ -4,7 +4,7 @@ use anyhow::Result;
 use builder::terminal::ui;
 use builder_app::maintenance::{IdleWorker, configured_index_update_mode};
 use builder_app::{
-    agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
+    agent::{Agent, ApprovalMode, pending},
     session,
 };
 use builder_core::domain::session::JournalRepository;
@@ -39,7 +39,7 @@ pub(in crate::interactive) async fn print_status_panel(
                 "disabled".into()
             }
         });
-    let used = estimate_history_tokens(&messages, &agent.profile);
+    let used = agent.context_used(store, &messages);
     let limit = agent.effective_context().await;
     let percent = used.saturating_mul(100) / limit.max(1);
     let pipeline = &agent.profile.pipeline;

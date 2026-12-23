@@ -785,6 +785,8 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
     /// when it is then rejected or cut off.
     async fn complete(&mut self, request: &[Message]) -> (Result<Message>, Option<usize>) {
         let mut reported = None;
+        let mut initial_prompt_bytes: Option<usize> = None;
+        let mut current_prompt_bytes: Option<usize> = None;
         let mut tally = usage::Tally::default();
         let emit = &mut *self.emit;
         let result = self
@@ -798,9 +800,18 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                 self.allowance.tokens(),
                 &mut |event| {
                     tally.observe(&event);
+                    if let Event::Prompt { bytes } = event {
+                        initial_prompt_bytes.get_or_insert(bytes);
+                        current_prompt_bytes = Some(bytes);
+                    }
+                    // Calibrate only from attempts whose prompt matches the
+                    // `raw` request measured before the call: a retry that
+                    // appended an ephemeral note (e.g. after a reasoning-only
+                    // reply) sends more bytes and would skew density upward.
                     // A later report without prompt tokens, such as an
                     // output-only delta, must not erase an earlier count.
-                    if let Event::Usage(usage) = &event
+                    if current_prompt_bytes == initial_prompt_bytes
+                        && let Event::Usage(usage) = &event
                         && let Some(tokens) = usage.effective_prompt_tokens()
                     {
                         reported = Some(usize::try_from(tokens).unwrap_or(usize::MAX));

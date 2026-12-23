@@ -13,7 +13,8 @@ use builder_config::{
 };
 use builder_core::domain::{
     embedding::{BoxedEmbedding, Embedder},
-    protocol::Message,
+    markers::RUNTIME_PREFIX,
+    protocol::{Message, Role},
 };
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -329,6 +330,25 @@ struct Shape {
 enum StateReplay {
     Sent,
     Stripped,
+}
+
+/// The note a retry ends with after a reply that was nothing but reasoning.
+/// `tail` is the end of that reasoning, which no other request carries. The
+/// note is for this response only and is never saved.
+fn act_on_reasoning(tail: &str, tools: bool) -> Message {
+    let act = if tools {
+        "make the next tool call, or give your answer if the work is done. A tool call written inside the reasoning does not run"
+    } else {
+        "give your answer"
+    };
+    let mut text = format!(
+        "{RUNTIME_PREFIX}, not a new request] Your last reply was only reasoning, with no answer and no tool call, so it was discarded. Do not work it out again. Act on it now: {act}."
+    );
+    if !tail.is_empty() {
+        text.push_str("\n\nThe discarded reasoning ended with:\n");
+        text.push_str(tail);
+    }
+    Message::text(Role::User, text)
 }
 
 /// `messages` with every turn's provider state removed.
@@ -658,7 +678,7 @@ impl Endpoint {
         emit: &mut dyn FnMut(Event),
     ) -> Result<Reply> {
         let Shape { json_mode, state } = shape;
-        let options = Options {
+        let mut options = Options {
             max_output_tokens,
             json_mode,
             suppress_thinking: self.suppress_thinking,
@@ -670,7 +690,7 @@ impl Endpoint {
                 || runtime.reasoning_effort == Some(ReasoningEffort::None))
                 && self.props_for_model(&runtime.model).await.is_some(),
         };
-        let request = self
+        let mut request = self
             .transport
             .protocol
             .encode(runtime, messages, tools, &options)?;
@@ -678,8 +698,10 @@ impl Endpoint {
         emit(Event::Prompt {
             bytes: request.prompt_bytes,
         });
-        // Identical immutable request body on every attempt. Partial output never
-        // enters the durable conversation and can never dispatch a tool.
+        // Every attempt sends the same body, except after a reply that was
+        // nothing but reasoning. Partial output never enters the durable
+        // conversation and can never dispatch a tool.
+        let mut last_reasoning = String::new();
         for number in 1..=runtime.max_attempts {
             emit(Event::Attempt {
                 number,
@@ -728,10 +750,33 @@ impl Endpoint {
                         .retry_after
                         .map(|s| s.saturating_mul(1000).min(300_000))
                         .unwrap_or(jitter);
-                    emit(Event::Retry {
-                        delay_ms,
-                        reason: failure.reason,
-                    });
+                    let mut reason = failure.reason;
+                    if let Some(tail) = failure.reasoning_only {
+                        // Asked again unchanged, a local model thinks for
+                        // minutes and stops the same way. Tell it to act on
+                        // what it worked out, and turn thinking off for the
+                        // rest of this response where the server has a switch.
+                        if !tail.is_empty() {
+                            last_reasoning = tail;
+                        }
+                        reason.push_str(". Asking it to act on that reasoning");
+                        options.suppress_thinking = true;
+                        options.llama_cpp = options.llama_cpp
+                            || self.props_for_model(&runtime.model).await.is_some();
+                        let can_call_tools = runtime.tools
+                            && !tools.is_empty()
+                            && runtime.tool_choice != ToolChoice::None;
+                        let mut nudged = messages.to_vec();
+                        nudged.push(act_on_reasoning(&last_reasoning, can_call_tools));
+                        request = self
+                            .transport
+                            .protocol
+                            .encode(runtime, &nudged, tools, &options)?;
+                        emit(Event::Prompt {
+                            bytes: request.prompt_bytes,
+                        });
+                    }
+                    emit(Event::Retry { delay_ms, reason });
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }

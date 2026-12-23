@@ -25,10 +25,7 @@ use builder::terminal::{
     ui,
 };
 use builder_app::{
-    agent::{
-        Agent, SubagentManager, estimate_history_tokens, format_subagent_completion_prompt,
-        in_journal, pending,
-    },
+    agent::{Agent, SubagentManager, format_subagent_completion_prompt, in_journal, pending},
     maintenance::{self, IdleWorker},
     session,
 };
@@ -269,9 +266,11 @@ impl<'a> Chat<'a> {
                 self.idle_work = start_idle_work(self.agent, &self.state);
             }
             let window = self.agent.effective_context().await;
+            let used = self.agent.context_used(&*self.store, &messages);
             let status = composer_status(
                 self.agent,
                 &self.state,
+                used,
                 window,
                 &messages,
                 self.compaction.as_ref(),
@@ -289,7 +288,7 @@ impl<'a> Chat<'a> {
             }
             let mut poll = InteractivePoll {
                 parent_session: session.clone(),
-                main_context_used: estimate_history_tokens(&messages, &self.agent.profile),
+                main_context_used: used,
                 main_context_window: window,
                 compaction: self.compaction.as_ref(),
                 subagents: Arc::clone(&self.subagents),

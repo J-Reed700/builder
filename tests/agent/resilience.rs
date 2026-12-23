@@ -3283,8 +3283,26 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
     );
 }
 
+/// An empty reply is asked for again unchanged. One that was only reasoning is
+/// asked for again with the same history and one trailing runtime note, which
+/// tells the model to act and carries the end of what it worked out.
+fn assert_retry_of_missing_response(first: &Value, second: &Value, reasoning: Option<&str>) {
+    let Some(reasoning) = reasoning else {
+        assert_eq!(first, second);
+        return;
+    };
+    let sent = first["messages"].as_array().unwrap();
+    let (note, history) = second["messages"].as_array().unwrap().split_last().unwrap();
+    assert_eq!(history, sent.as_slice());
+    assert_eq!(note["role"], "user");
+    let note = note["content"].as_str().unwrap();
+    assert!(note.starts_with(builder_core::domain::markers::RUNTIME_PREFIX));
+    assert!(note.contains("was only reasoning"), "{note}");
+    assert!(note.ends_with(reasoning), "{note}");
+}
+
 #[tokio::test]
-async fn missing_response_retries_identical_input_and_commits_only_completed_answer() {
+async fn missing_response_is_retried_and_commits_only_completed_answer() {
     for stream in [true, false] {
         for reasoning in [None, Some("reasoning_content"), Some("reasoning")] {
             let mut payload = json!({"role":"assistant", "content":null});
@@ -3347,11 +3365,10 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
             assert!(!pending(&messages));
             let requests = server.mock.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0], requests[1]);
-            assert!(
-                !requests[1]
-                    .to_string()
-                    .contains("discarded private reasoning")
+            assert_retry_of_missing_response(
+                &requests[0],
+                &requests[1],
+                reasoning.map(|_| "discarded private reasoning"),
             );
         }
     }
@@ -3423,10 +3440,85 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
             assert!(pending(&store.messages(&session).unwrap()));
             let requests = server.mock.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0], requests[1]);
+            assert_retry_of_missing_response(
+                &requests[0],
+                &requests[1],
+                reasoning.map(|_| "private reasoning"),
+            );
             assert_eq!(
                 requests[0]["chat_template_kwargs"]["enable_thinking"],
                 false
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reasoning_only_retry_does_not_skew_calibration_with_ephemeral_note() {
+    use builder_core::domain::usage::UsageRepository;
+
+    for first_reports_usage in [true, false] {
+        let long_thought = "analyze edge case. ".repeat(200);
+        let mut first = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": null, "reasoning_content": long_thought},
+                "finish_reason": "stop"
+            }]
+        });
+        if first_reports_usage {
+            first["usage"] = json!({"prompt_tokens": 120, "completion_tokens": 80});
+        }
+        let second = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Done"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 920, "completion_tokens": 10}
+        });
+        let mut server = server(vec![
+            (StatusCode::OK, first.to_string()),
+            (StatusCode::OK, second.to_string()),
+        ])
+        .await;
+        server.profile.stream = false;
+        server.profile.tools = false;
+        server.profile.max_attempts = 2;
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store
+            .create("calib-retry", "local", home.path(), "system")
+            .unwrap();
+        let agent = Agent::new(
+            Endpoint::new(server.profile.clone()).unwrap(),
+            server.profile.clone(),
+            Workspace::unenforced(home.path()).unwrap(),
+            session.clone(),
+            ApprovalMode::Trust,
+            Some(4),
+        );
+        agent.submit(&mut store, "answer briefly").unwrap();
+        agent
+            .run(&mut store, &mut |_| {}, &mut |_| panic!("no tool"))
+            .await
+            .unwrap();
+
+        let source = builder_core::domain::memory::digest(
+            json!([
+                server.profile.api.as_str(),
+                server.profile.base_url,
+                server.profile.model
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        let sample = store.usage_sample(&session, &source).unwrap();
+        if first_reports_usage {
+            let sample = sample.expect("first attempt usage should calibrate");
+            assert_eq!(sample.accepted, 120);
+        } else {
+            assert!(
+                sample.is_none(),
+                "retry with appended note must not calibrate raw prompt: {sample:?}"
             );
         }
     }

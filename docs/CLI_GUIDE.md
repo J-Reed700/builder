@@ -323,7 +323,21 @@ always run with thinking switched off on llama.cpp servers.
 On a template with Qwen's `preserve_thinking` switch, a stripped history still
 renders an empty think block for every earlier turn. Add `preserve_thinking =
 false` to the profile's `extra_body.chat_template_kwargs` to render earlier
-turns as visible output only.
+turns as visible output only. With `current_turn` or `send`, set it to `true`:
+Builder ends each request with a note of its own, sent as a user message, and
+such a template otherwise drops the reasoning of every turn before it.
+
+`strip` makes a local model work out a long task again after every tool call,
+since it cannot see what it decided the round before. If each round thinks for
+minutes about the same design, use `current_turn`, and cap a single response's
+thinking with `reasoning_budget_tokens`.
+
+A reply that is only reasoning, with no answer and no tool call, is discarded
+and asked for again within `max_attempts`. The retry ends with a short note that
+tells the model to act and quotes the end of the discarded reasoning (whatever
+`reasoning_history` says), and turns thinking off for that response where the
+server has a switch for it (llama.cpp, or a `chat_template_kwargs` entry in
+`extra_body`). The note is never saved.
 
 `stream_usage = true`, the default, asks streamed Chat Completions responses
 (`api = "openai"`) to include token usage (`stream_options.include_usage`),

@@ -509,10 +509,10 @@ pub(super) fn parse(
     }
 
     let has_reasoning = reasoning.as_deref().is_some_and(|s| !s.trim().is_empty());
+    message.reasoning = reasoning;
     validate(&message, has_reasoning).map_err(Failure::validation)?;
-    if let Some(text) = reasoning {
+    if let Some(text) = &message.reasoning {
         emit(Event::Reasoning(text.clone()));
-        message.reasoning = Some(text);
     }
     if let Some(content) = &message.content
         && !content.is_empty()

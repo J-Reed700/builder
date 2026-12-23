@@ -14,6 +14,9 @@ pub(crate) struct Failure {
     pub(crate) output_limit: bool,
     /// The HTTP status of the response that failed, when there was one.
     pub(crate) status: Option<u16>,
+    /// The end of the reasoning of a reply that was nothing but reasoning. The
+    /// same request tends to end the same way, so the next attempt is changed.
+    pub(crate) reasoning_only: Option<String>,
 }
 /// Whether an HTTP status, or the same number inside a streamed error, is
 /// worth another attempt: timeouts, rate limits, and server-side failures.
@@ -65,10 +68,15 @@ impl Failure {
     /// malformed tool-call JSON are retryable so a single stray token does not
     /// abort a whole turn.
     pub(crate) fn validation(error: anyhow::Error) -> Self {
-        if error.is::<MissingResponse>() || error.is::<MalformedToolCall>() {
-            Self::transient(error.to_string())
-        } else {
-            Self::permanent(error.to_string())
+        let reason = error.to_string();
+        match error.downcast::<MissingResponse>() {
+            Ok(MissingResponse::ReasoningOnly(tail)) => Self {
+                reasoning_only: Some(tail),
+                ..Self::transient(reason)
+            },
+            Ok(MissingResponse::Empty) => Self::transient(reason),
+            Err(error) if error.is::<MalformedToolCall>() => Self::transient(reason),
+            Err(_) => Self::permanent(reason),
         }
     }
     /// A response whose finish/stop reason rules out using it.
@@ -95,6 +103,7 @@ impl Failure {
             retry_after,
             output_limit: false,
             status: Some(status.as_u16()),
+            reasoning_only: None,
         }
     }
     /// A definitive rejection of the request itself (400 Bad Request, 422
@@ -153,6 +162,7 @@ impl Failure {
             retry_after: None,
             output_limit: false,
             status: None,
+            reasoning_only: None,
         }
     }
     pub(crate) fn permanent(reason: impl Into<String>) -> Self {
@@ -162,6 +172,7 @@ impl Failure {
             retry_after: None,
             output_limit: false,
             status: None,
+            reasoning_only: None,
         }
     }
 }
