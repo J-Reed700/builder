@@ -89,7 +89,7 @@
     },
     {
       "name": "/escalate",
-      "summary": "Hand off to the reviewer (or named profile)",
+      "summary": "Ask the reviewer (or a named profile) for a review",
       "usage": "/escalate [profile]",
       "options": [
         {

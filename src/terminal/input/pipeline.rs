@@ -109,7 +109,7 @@ const FIELDS: &[Field] = &[
     (
         "code_index_telemetry",
         "Retrieval telemetry",
-        "Record search timing and counts (never stores code or responses).",
+        "Record search queries, result paths and timing locally (never code or responses).",
         "Code intelligence",
     ),
     (

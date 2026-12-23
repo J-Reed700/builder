@@ -234,7 +234,7 @@ pub const COMMANDS: &[Command] = &[
     row(
         "/escalate",
         Configuration,
-        "Hand off to the reviewer (or named profile)",
+        "Ask the reviewer (or a named profile) for a review",
         "/escalate [profile]",
         true,
         &[opt(

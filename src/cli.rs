@@ -38,7 +38,8 @@ pub struct Cli {
     pub pipeline: Vec<String>,
     #[arg(short = 'C', long, global = true, default_value = ".")]
     pub workspace: PathBuf,
-    /// Approval mode: ask, read-only, or trust (default: ask).
+    /// Approval mode: ask, read-only, or trust (default: ask; a resumed
+    /// session keeps its own, except trust).
     #[arg(long, global = true, value_enum)]
     pub approval: Option<Approval>,
     /// Approve all edits and commands (same as --approval trust).
@@ -148,10 +149,11 @@ pub enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
-    /// Trust a workspace's hooks, MCP servers, and project settings.
+    /// Review and trust a workspace's hooks, MCP servers, and project
+    /// settings as they are now.
     Trust {
         path: Option<PathBuf>,
-        /// Skip review prompt (for scripts).
+        /// Trust without the review prompt, for scripts (read the files first).
         #[arg(long)]
         yes: bool,
     },
@@ -161,7 +163,7 @@ pub enum Command {
     Doctor,
     /// List models available on the endpoint.
     Models {
-        /// Query every chat profile's server.
+        /// Query every chat profile's server (sends each its own credentials).
         #[arg(long)]
         all: bool,
     },
