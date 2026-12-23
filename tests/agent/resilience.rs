@@ -3283,8 +3283,26 @@ async fn compaction_shortens_from_original_evidence_and_can_recover_output_limit
     );
 }
 
+/// An empty reply is asked for again unchanged. One that was only reasoning is
+/// asked for again with the same history and one trailing runtime note, which
+/// tells the model to act and carries the end of what it worked out.
+fn assert_retry_of_missing_response(first: &Value, second: &Value, reasoning: Option<&str>) {
+    let Some(reasoning) = reasoning else {
+        assert_eq!(first, second);
+        return;
+    };
+    let sent = first["messages"].as_array().unwrap();
+    let (note, history) = second["messages"].as_array().unwrap().split_last().unwrap();
+    assert_eq!(history, sent.as_slice());
+    assert_eq!(note["role"], "user");
+    let note = note["content"].as_str().unwrap();
+    assert!(note.starts_with(builder_core::domain::markers::RUNTIME_PREFIX));
+    assert!(note.contains("was only reasoning"), "{note}");
+    assert!(note.ends_with(reasoning), "{note}");
+}
+
 #[tokio::test]
-async fn missing_response_retries_identical_input_and_commits_only_completed_answer() {
+async fn missing_response_is_retried_and_commits_only_completed_answer() {
     for stream in [true, false] {
         for reasoning in [None, Some("reasoning_content"), Some("reasoning")] {
             let mut payload = json!({"role":"assistant", "content":null});
@@ -3347,11 +3365,10 @@ async fn missing_response_retries_identical_input_and_commits_only_completed_ans
             assert!(!pending(&messages));
             let requests = server.mock.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0], requests[1]);
-            assert!(
-                !requests[1]
-                    .to_string()
-                    .contains("discarded private reasoning")
+            assert_retry_of_missing_response(
+                &requests[0],
+                &requests[1],
+                reasoning.map(|_| "discarded private reasoning"),
             );
         }
     }
@@ -3423,7 +3440,11 @@ async fn empty_and_reasoning_only_responses_preserve_pending_turn_after_configur
             assert!(pending(&store.messages(&session).unwrap()));
             let requests = server.mock.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0], requests[1]);
+            assert_retry_of_missing_response(
+                &requests[0],
+                &requests[1],
+                reasoning.map(|_| "private reasoning"),
+            );
             assert_eq!(
                 requests[0]["chat_template_kwargs"]["enable_thinking"],
                 false

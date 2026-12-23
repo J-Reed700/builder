@@ -25,7 +25,7 @@ use anyhow::{Context, Result, ensure};
 use builder::terminal::ui;
 use builder_app::maintenance::{self, IdleWorker};
 use builder_app::{
-    agent::{Agent, ApprovalMode, estimate_history_tokens, pending},
+    agent::{Agent, ApprovalMode, pending},
     session::{self, Notice},
 };
 use builder_config::{self as config, Config, ProfileOverrides, Stack, TypedFlags};
@@ -105,6 +105,7 @@ fn start_idle_work(agent: &Agent<Endpoint>, state: &session::Session) -> Option<
 fn composer_status(
     agent: &Agent<Endpoint>,
     state: &session::Session,
+    used: usize,
     window: usize,
     messages: &[Message],
     compaction_task: Option<&CompactionTask>,
@@ -112,7 +113,6 @@ fn composer_status(
     if let Some(task) = compaction_task {
         return task.status();
     }
-    let used = estimate_history_tokens(messages, &agent.profile);
     let percent = used.saturating_mul(100) / window.max(1);
     let state_label = if pending(messages) {
         "Paused: send a follow-up or /retry"

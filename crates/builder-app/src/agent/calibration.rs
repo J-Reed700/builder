@@ -242,6 +242,20 @@ impl<P: Provider> Agent<P> {
             + estimate_image_tokens(messages, self.profile.api)
     }
 
+    /// How much of the window the saved conversation takes as the next request
+    /// would carry it, for the status line and `/status`: tool output already
+    /// folded counts as folded, and the server's own count replaces the byte
+    /// estimate, which is about twice the real size, once there is one.
+    pub fn context_used(&self, store: &dyn UsageRepository, messages: &[Message]) -> usize {
+        let mut messages = messages.to_vec();
+        self.mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .apply(&mut messages);
+        self.tool_free_tokens(store, &messages)
+    }
+
     /// Record that the server counted `reported` prompt tokens for a request
     /// estimated at `raw`, and return the calibration now in effect.
     ///
@@ -297,12 +311,18 @@ impl<P: Provider> Agent<P> {
 #[cfg(test)]
 mod tests {
     use super::{Calibration, RequestSize, source};
-    use crate::agent::{Agent, AgentEvent, ApprovalMode};
+    use crate::agent::{Agent, AgentEvent, ApprovalMode, estimate_history_tokens};
     use builder_config::{Api, Profile};
-    use builder_core::domain::{memory::digest, session::SessionRepository};
+    use builder_core::domain::{
+        execution::ToolOutcome,
+        memory::digest,
+        protocol::{Message, Role},
+        session::SessionRepository,
+    };
     use builder_provider::Endpoint;
     use builder_store::{Store, UsageSample};
     use builder_tools::Workspace;
+    use std::collections::HashMap;
 
     fn agent_for(profile: &Profile, home: &std::path::Path, session: &str) -> Agent<Endpoint> {
         Agent::new(
@@ -586,6 +606,51 @@ mod tests {
             on(Api::OpenAi),
             digest(br#"["openai","https://api.example.com/v1","m"]"#)
         );
+    }
+
+    #[test]
+    fn the_status_line_counts_what_the_next_request_would_carry() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let session = store.create("a", "test", home.path(), "system").unwrap();
+        let agent = agent_for(&Profile::default(), home.path(), &session);
+        let big = "x".repeat(40_000);
+        // Folding leaves the last four rounds alone, so only `old` can fold.
+        let results = [
+            ("old", &*big),
+            ("new", &*big),
+            ("c", "ok"),
+            ("d", "ok"),
+            ("e", "ok"),
+        ];
+        let mut messages = vec![Message::text(Role::User, "run them")];
+        for (id, result) in results {
+            messages.push(Message::text(Role::Assistant, "next"));
+            messages.push(Message::tool(id, result.to_owned()));
+        }
+        let outcomes = results.map(|(id, _)| (id.to_owned(), ToolOutcome::Succeeded));
+        let raw = estimate_history_tokens(&messages, &agent.profile);
+        assert_eq!(agent.context_used(&store, &messages), raw);
+
+        // The server counts half of what the bytes suggest.
+        agent
+            .record_usage(&mut store, size(90_000, 10_000), 50_000)
+            .unwrap();
+        let counted = agent.context_used(&store, &messages);
+        assert!(counted.abs_diff(raw / 2) <= 1, "{counted} of {raw}");
+
+        // A folded result counts as the model sees it, not as it is stored.
+        let mut outbound = messages.clone();
+        agent.mask_watermark.lock().unwrap().plan_and_pin_batch(
+            &messages,
+            &mut outbound,
+            &HashMap::new(),
+            &HashMap::from(outcomes),
+            1,
+        );
+        assert_ne!(outbound, messages, "one result was folded");
+        let folded = agent.context_used(&store, &messages);
+        assert!(folded < counted * 2 / 3, "{folded} of {counted}");
     }
 
     #[test]

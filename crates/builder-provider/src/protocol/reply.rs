@@ -16,13 +16,30 @@ pub struct Reply {
 #[derive(Debug)]
 pub(crate) enum MissingResponse {
     Empty,
-    ReasoningOnly,
+    /// The end of the reasoning the reply stopped after, at most
+    /// [`REASONING_TAIL`] bytes. Empty when the server says the model reasoned
+    /// but not what.
+    ReasoningOnly(String),
+}
+
+/// How much of a discarded reply's reasoning the retry carries: its end is
+/// where the model settled what to do next. Small enough to fit the context
+/// headroom the agent keeps free beyond the prompt it measured.
+const REASONING_TAIL: usize = 3_000;
+
+/// The last [`REASONING_TAIL`] bytes of `text`, on a character boundary.
+fn reasoning_tail(text: &str) -> String {
+    let text = text.trim();
+    let start = text.ceil_char_boundary(text.len().saturating_sub(REASONING_TAIL));
+    text[start..].to_owned()
 }
 impl std::fmt::Display for MissingResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let reason = match self {
             Self::Empty => "Empty model response: endpoint finished without an answer or tool call",
-            Self::ReasoningOnly => "Model returned only reasoning, without an answer or tool call",
+            Self::ReasoningOnly(_) => {
+                "Model returned only reasoning, without an answer or tool call"
+            }
         };
         write!(f, "{reason}. No response was committed")
     }
@@ -40,6 +57,8 @@ impl std::fmt::Display for MalformedToolCall {
 }
 impl std::error::Error for MalformedToolCall {}
 
+/// `thinking` is whether the reply reasoned. Its text, when the server gave it,
+/// is read from `message.reasoning`, so set that first.
 pub(crate) fn validate(message: &Message, thinking: bool) -> Result<()> {
     ensure!(message.role == Role::Assistant, "Expected assistant role");
     ensure!(
@@ -49,7 +68,9 @@ pub(crate) fn validate(message: &Message, thinking: bool) -> Result<()> {
             .is_some_and(|s| !s.trim().is_empty())
             || !message.tool_calls.is_empty(),
         if thinking {
-            MissingResponse::ReasoningOnly
+            MissingResponse::ReasoningOnly(reasoning_tail(
+                message.reasoning.as_deref().unwrap_or_default(),
+            ))
         } else {
             MissingResponse::Empty
         }

@@ -81,10 +81,7 @@ fn plural(n: usize, noun: &str) -> String {
 
 /// The line for a retried model request: why, and when it goes again.
 pub fn retry_line(reason: &str, delay_ms: u64) -> String {
-    format!(
-        "Reconnecting ({reason}) · retrying in {:.1}s",
-        delay_ms as f64 / 1000.0
-    )
+    format!("Retrying ({reason}) in {:.1}s", delay_ms as f64 / 1000.0)
 }
 
 /// The line for a later attempt at one model request.

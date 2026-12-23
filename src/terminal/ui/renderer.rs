@@ -774,7 +774,7 @@ impl Renderer {
             Event::Retry { delay_ms, reason } => {
                 self.finish_stream();
                 self.clear_spinner();
-                eprintln!("\n  {} {}", style("↻ reconnecting").yellow(), safe(&reason));
+                eprintln!("\n  {} {}", style("↻ retrying").yellow(), safe(&reason));
                 eprintln!(
                     "  {}",
                     style(format!(

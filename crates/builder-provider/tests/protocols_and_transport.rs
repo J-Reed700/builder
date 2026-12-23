@@ -705,6 +705,80 @@ async fn only_a_failure_another_attempt_could_cure_is_transient_once_attempts_ru
     }
 }
 
+/// A local reasoning model that thinks and stops, with no answer and no tool
+/// call, does the same again when asked the same way: a session lost its turn
+/// to five such replies in a row. The retry tells it to act on what it worked
+/// out, with thinking off for that response only.
+#[tokio::test]
+async fn a_reply_of_only_reasoning_is_not_asked_for_again_unchanged() {
+    let thought = format!("{}Now write judge.rs.", "é long design. ".repeat(600));
+    let sent = thought.clone();
+    let server = Server::start(move |request| {
+        if request.target.starts_with("/props") {
+            return Reply::json(
+                &json!({"total_slots": 1, "default_generation_settings": {"n_ctx": 32768}}),
+            );
+        }
+        let body = request.json();
+        let delta = if body["chat_template_kwargs"]["enable_thinking"] == json!(false) {
+            json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]})
+        } else {
+            json!({"reasoning_content": sent})
+        };
+        Reply::sse(&[
+            json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        ])
+    })
+    .await;
+    let mut profile = profile(Api::OpenAi, &server, "/v1", "qwen", "sk-test");
+    profile.max_attempts = 5;
+    profile.extra_body.insert(
+        "chat_template_kwargs".into(),
+        json!({"enable_thinking": true, "preserve_thinking": false}),
+    );
+    let endpoint = Endpoint::new(profile).unwrap();
+
+    let history = [user("implement")];
+    let (reply, events) = complete(&endpoint, &history).await;
+    assert_eq!(reply.tool_calls[0].function.name, "read_file");
+    let retries: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Retry { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    assert!(retries[0].contains("only reasoning"), "{retries:?}");
+
+    // The next response starts from the profile again: thinking is on.
+    complete(&endpoint, &history).await;
+    let bodies: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|request| request.target.ends_with("/chat/completions"))
+        .map(|request| request.json())
+        .collect();
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies[0], bodies[2]);
+    assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(
+        bodies[1]["chat_template_kwargs"]["preserve_thinking"],
+        false
+    );
+    assert_eq!(bodies[1]["tools"], bodies[0]["tools"]);
+    let note = bodies[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(note.contains("make the next tool call"), "{note}");
+    assert!(note.ends_with("Now write judge.rs."), "{note}");
+    assert!(
+        note.len() < 4_000,
+        "only the end is carried: {}",
+        note.len()
+    );
+}
+
 fn with_picture() -> Message {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     png.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
