@@ -81,6 +81,12 @@ pub enum Input {
 /// Live background callbacks polled by [`Composer::read_interactive`] while
 /// the user is at the prompt.
 pub trait ComposerPoll {
+    /// Finished lines of background work, each given once. The composer prints
+    /// them above the draft: anything else writing to the terminal while it is
+    /// up would land on the text being typed.
+    fn notices(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     fn status_update(&mut self) -> Option<String> {
         None
     }
@@ -241,7 +247,11 @@ impl Composer {
                 screen.clear()?;
                 return Ok(Input::SubagentCompleted);
             }
-            let mut dirty = false;
+            let notices = poll.notices();
+            let mut dirty = !notices.is_empty();
+            if dirty {
+                screen.print_above(&notices)?;
+            }
             if let Some(updated) = poll.status_update()
                 && updated != current_status
             {

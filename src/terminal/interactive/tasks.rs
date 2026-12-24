@@ -33,6 +33,12 @@ pub(super) struct InteractivePoll<'a> {
 }
 
 impl ComposerPoll for InteractivePoll<'_> {
+    fn notices(&mut self) -> Vec<String> {
+        self.compaction
+            .map(CompactionTask::take_notices)
+            .unwrap_or_default()
+    }
+
     fn status_update(&mut self) -> Option<String> {
         self.compaction.map(CompactionTask::status)
     }

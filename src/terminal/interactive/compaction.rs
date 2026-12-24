@@ -1,14 +1,24 @@
 use anyhow::{Context, Result};
 use builder::terminal::ui;
-use builder_app::agent::{Agent, AgentEvent};
+use builder_app::agent::{Agent, AgentEvent, SummaryStage};
 use builder_config::Config;
 use builder_core::domain::execution::ExecutionRepository;
-use builder_core::text::one_line;
 use builder_provider::Endpoint;
 use builder_store::Store;
 
+/// How far the summary has got: the fields of `AgentEvent::CompactionProgress`.
+#[derive(Clone, Copy, PartialEq)]
+struct Progress {
+    fraction: f64,
+    fragment: usize,
+    stage: SummaryStage,
+}
+
+/// What the worker has to say. It never writes to the terminal while the
+/// composer is up: whoever owns the screen shows this.
 struct CompactionState {
-    status: std::sync::Mutex<String>,
+    progress: std::sync::Mutex<Progress>,
+    notices: std::sync::Mutex<Vec<String>>,
     result: std::sync::Mutex<Option<std::result::Result<bool, String>>>,
 }
 
@@ -19,15 +29,44 @@ pub(super) struct CompactionTask {
 }
 
 impl CompactionTask {
+    /// The composer's status line.
     pub(super) fn status(&self) -> String {
-        self.state
-            .status
-            .lock()
-            .map(|status| status.clone())
-            .unwrap_or_else(|_| "Compaction status unavailable".into())
+        if let Ok(result) = self.state.result.lock()
+            && let Some(result) = result.as_ref()
+        {
+            return match result {
+                Ok(true) => "Compacted · type a message to continue",
+                Ok(false) => "Nothing to compact · type a message to continue",
+                Err(_) => "Compaction failed · original context kept",
+            }
+            .into();
+        }
+        self.progress().map_or_else(
+            || "Compaction status unavailable".into(),
+            |progress| {
+                format!(
+                    "Compacting · {:.0}% · {} · ctrl+c cancel",
+                    (progress.fraction.clamp(0.0, 1.0) * 100.0).round(),
+                    ui::summary_stage(progress.fragment, progress.stage)
+                )
+            },
+        )
     }
 
-    fn finished(&self) -> bool {
+    fn progress(&self) -> Option<Progress> {
+        self.state.progress.lock().ok().map(|progress| *progress)
+    }
+
+    /// The finished lines not shown yet.
+    pub(super) fn take_notices(&self) -> Vec<String> {
+        self.state
+            .notices
+            .lock()
+            .map(|mut notices| std::mem::take(&mut *notices))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn finished(&self) -> bool {
         self.state
             .result
             .lock()
@@ -57,13 +96,21 @@ impl CompactionTask {
     }
 }
 
+/// Compact `agent`'s session on a worker thread. A `plain` prompt cannot be
+/// redrawn, so there the worker prints its finished lines itself.
 pub(super) fn start_compaction(
     agent: &Agent<Endpoint>,
     home: &std::path::Path,
     config: &Config,
+    plain: bool,
 ) -> Result<CompactionTask> {
     let state = std::sync::Arc::new(CompactionState {
-        status: std::sync::Mutex::new("Compacting · type a message to queue it".into()),
+        progress: std::sync::Mutex::new(Progress {
+            fraction: 0.0,
+            fragment: 1,
+            stage: SummaryStage::Waiting,
+        }),
+        notices: std::sync::Mutex::default(),
         result: std::sync::Mutex::new(None),
     });
     let worker_state = state.clone();
@@ -96,15 +143,28 @@ pub(super) fn start_compaction(
                 compact_agent.route_utility_to(utility)?;
                 let event_state = worker_state.clone();
                 let session_for_interrupt = compact_agent.session.clone();
-                let mut renderer = ui::Renderer::new(true);
                 let result = runtime.block_on(async {
                     let mut emit = |event| {
-                        if let Some(status) = compaction_event_status(&event)
-                            && let Ok(mut current) = event_state.status.lock()
-                        {
-                            *current = status;
+                        if let Some(notice) = ui::compaction_notice(&event) {
+                            if plain {
+                                eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
+                            } else if let Ok(mut notices) = event_state.notices.lock() {
+                                notices.push(notice);
+                            }
                         }
-                        renderer.event(event);
+                        if let AgentEvent::CompactionProgress {
+                            fraction,
+                            fragment,
+                            stage,
+                        } = event
+                            && let Ok(mut progress) = event_state.progress.lock()
+                        {
+                            *progress = Progress {
+                                fraction,
+                                fragment,
+                                stage,
+                            };
+                        }
                     };
                     let compact = compact_agent.compact(&mut store, &mut emit);
                     tokio::pin!(compact);
@@ -115,7 +175,6 @@ pub(super) fn start_compaction(
                         )),
                     }
                 });
-                renderer.finish();
                 if result.is_err() {
                     let _ = store.interrupt_attempts(&session_for_interrupt);
                 }
@@ -127,14 +186,6 @@ pub(super) fn start_compaction(
                     "Compaction worker panicked; original context is intact"
                 )),
             };
-            let status = match &outcome {
-                Ok(true) => "Compacted · type a message to continue".to_owned(),
-                Ok(false) => "Nothing to compact · type a message to continue".to_owned(),
-                Err(_) => "Compaction failed · original context kept".to_owned(),
-            };
-            if let Ok(mut current) = worker_state.status.lock() {
-                *current = status;
-            }
             if let Ok(mut result) = worker_state.result.lock() {
                 *result = Some(outcome.map_err(|error| error.to_string()));
             }
@@ -146,39 +197,57 @@ pub(super) fn start_compaction(
     })
 }
 
-fn compaction_event_status(event: &AgentEvent) -> Option<String> {
-    match event {
-        AgentEvent::Compacting { .. } => Some("Compacting · type a message to queue it".into()),
-        AgentEvent::CompactionProgress { fraction, .. } => Some(format!(
-            "Compacting · {:.0}% · type a message to queue it",
-            (fraction.clamp(0.0, 1.0) * 100.0).round()
-        )),
-        AgentEvent::SummaryRecovery { .. } => {
-            Some("Tightening summary · type a message to queue it".into())
-        }
-        AgentEvent::OutputRecovery { .. } => {
-            Some("Retrying summary · type a message to queue it".into())
-        }
-        AgentEvent::MemoryNotice(note) => Some(format!("Compacting · {}", one_line(note, 120))),
-        AgentEvent::Compacted { .. } => Some("Compacted · type a message to continue".into()),
-        _ => None,
-    }
-}
-
+/// Wait for a compaction with the composer gone, so its progress bar has the
+/// terminal to itself. Ctrl+C stops the compaction, as the bar says.
 pub(super) async fn wait_for_compaction(task: &mut Option<CompactionTask>) -> Result<bool> {
-    while task.as_ref().is_some_and(|task| !task.finished()) {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let mut task = task
+        .take()
+        .context("Compaction task disappeared before it finished")?;
+    if !task.finished() {
+        let mut renderer = ui::Renderer::new(true);
+        let mut shown = None;
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
+        let mut listening = true;
+        while !task.finished() {
+            let progress = task.progress();
+            if progress != shown
+                && let Some(Progress {
+                    fraction,
+                    fragment,
+                    stage,
+                }) = progress
+            {
+                renderer.event(AgentEvent::CompactionProgress {
+                    fraction,
+                    fragment,
+                    stage,
+                });
+                shown = progress;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                signal = &mut interrupt, if listening => {
+                    listening = false;
+                    if signal.is_ok() {
+                        task.cancel();
+                    }
+                }
+            }
+        }
+        renderer.finish();
     }
-    task.take()
-        .context("Compaction task disappeared before it finished")?
-        .finish()
+    for notice in task.take_notices() {
+        eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
+    }
+    task.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
-    use builder_app::agent::{ApprovalMode, SummaryStage};
+    use builder_app::agent::ApprovalMode;
     use builder_config::Profile;
     use builder_core::domain::protocol::{Message, Role};
     use builder_core::domain::session::JournalRepository;
@@ -260,7 +329,7 @@ mod tests {
             .messages(&agent.session)
             .unwrap()
             .len();
-        let task = start_compaction(&agent, home.path(), &Config::default()).unwrap();
+        let task = start_compaction(&agent, home.path(), &Config::default(), false).unwrap();
         assert!(task.status().starts_with("Compacting"), "{}", task.status());
         settled(&task).await;
         assert_eq!(task.status(), "Compacted · type a message to continue");
@@ -286,7 +355,7 @@ mod tests {
         let (url, server) = summary_server(Duration::ZERO).await;
         let home = tempfile::tempdir().unwrap();
         let agent = agent(home.path(), &url, 0);
-        let task = start_compaction(&agent, home.path(), &Config::default()).unwrap();
+        let task = start_compaction(&agent, home.path(), &Config::default(), false).unwrap();
         settled(&task).await;
         assert_eq!(
             task.status(),
@@ -306,7 +375,7 @@ mod tests {
             .unwrap()
             .messages(&agent.session)
             .unwrap();
-        let mut task = start_compaction(&agent, home.path(), &Config::default()).unwrap();
+        let mut task = start_compaction(&agent, home.path(), &Config::default(), false).unwrap();
         task.cancel();
         task.cancel();
         settled(&task).await;
@@ -327,62 +396,74 @@ mod tests {
     }
 
     #[test]
-    fn status_lines_follow_compaction_events() {
-        let status = |event| compaction_event_status(&event);
+    fn the_status_line_shows_the_detail_and_finished_lines_are_given_once() {
+        let task = CompactionTask {
+            state: std::sync::Arc::new(CompactionState {
+                progress: std::sync::Mutex::new(Progress {
+                    fraction: 0.456,
+                    fragment: 2,
+                    stage: SummaryStage::Reading {
+                        processed: 26_900,
+                        total: 93_700,
+                    },
+                }),
+                notices: std::sync::Mutex::new(vec![
+                    "Compacted · 94.0k tokens → 12.0k tokens".into(),
+                ]),
+                result: std::sync::Mutex::new(None),
+            }),
+            cancel: None,
+            worker: None,
+        };
         assert_eq!(
-            status(AgentEvent::Compacting {
-                before: 1,
-                context_tokens: 2
+            task.status(),
+            "Compacting · 46% · part 2 · reading 26.9k of 93.7k prompt tokens · ctrl+c cancel"
+        );
+        assert_eq!(task.take_notices().len(), 1);
+        assert!(task.take_notices().is_empty());
+    }
+
+    #[test]
+    fn a_compaction_leaves_lines_for_what_happened_and_none_for_progress() {
+        let notice = |event| ui::compaction_notice(&event);
+        assert_eq!(
+            notice(AgentEvent::Compacted {
+                before: 94_000,
+                after: 12_000,
+                context_tokens: 200_000
             })
             .as_deref(),
-            Some("Compacting · type a message to queue it")
+            Some("Compacted · 94.0k tokens → 12.0k tokens")
         );
         assert_eq!(
-            status(AgentEvent::CompactionProgress {
-                fraction: 0.456,
+            notice(AgentEvent::SummaryRecovery {
+                size: 2_000,
+                limit: 1_000
+            })
+            .as_deref(),
+            Some("Summary over target (2.0k tokens > 1.0k tokens) · tightening")
+        );
+        assert_eq!(
+            notice(AgentEvent::OutputRecovery { budget: 8_000 }).as_deref(),
+            Some("Summary hit output limit · retrying with 8.0k tokens")
+        );
+        assert_eq!(
+            notice(AgentEvent::MemoryNotice("kept".into())).as_deref(),
+            Some("kept")
+        );
+        assert_eq!(
+            notice(AgentEvent::Model(builder_provider::Event::Retry {
+                delay_ms: 1500,
+                reason: "overloaded".into()
+            }))
+            .as_deref(),
+            Some("Retrying (overloaded) in 1.5s")
+        );
+        assert_eq!(
+            notice(AgentEvent::CompactionProgress {
+                fraction: 0.5,
                 fragment: 1,
                 stage: SummaryStage::Waiting
-            })
-            .as_deref(),
-            Some("Compacting · 46% · type a message to queue it")
-        );
-        assert_eq!(
-            status(AgentEvent::CompactionProgress {
-                fraction: 2.0,
-                fragment: 1,
-                stage: SummaryStage::Waiting
-            })
-            .as_deref(),
-            Some("Compacting · 100% · type a message to queue it")
-        );
-        assert_eq!(
-            status(AgentEvent::SummaryRecovery { size: 2, limit: 1 }).as_deref(),
-            Some("Tightening summary · type a message to queue it")
-        );
-        assert_eq!(
-            status(AgentEvent::OutputRecovery { budget: 1 }).as_deref(),
-            Some("Retrying summary · type a message to queue it")
-        );
-        assert_eq!(
-            status(AgentEvent::MemoryNotice("line one\nline two".into())).as_deref(),
-            Some("Compacting · line one line two")
-        );
-        let long = status(AgentEvent::MemoryNotice("x".repeat(200))).unwrap();
-        assert!(long.ends_with('…'), "{long}");
-        assert!(long.len() <= "Compacting · ".len() + 120 + '…'.len_utf8());
-        assert_eq!(
-            status(AgentEvent::Compacted {
-                before: 2,
-                after: 1,
-                context_tokens: 4
-            })
-            .as_deref(),
-            Some("Compacted · type a message to continue")
-        );
-        assert_eq!(
-            status(AgentEvent::ToolStarted {
-                name: "shell".into(),
-                detail: "ls".into()
             }),
             None
         );

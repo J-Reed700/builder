@@ -192,14 +192,7 @@ impl Renderer {
             } => {
                 self.clear_spinner();
                 self.compacting = false;
-                eprintln!(
-                    "\n  {}",
-                    theme::success(&format!(
-                        "Compacted · {} → {}",
-                        token_count(before),
-                        token_count(after)
-                    ))
-                );
+                eprintln!("\n  {}", theme::success(&compacted_line(before, after)));
                 let _ = context_tokens;
             }
             AgentEvent::CompactionProgress {
@@ -214,53 +207,15 @@ impl Renderer {
                     self.clear_spinner();
                     self.start_summary_bar();
                 }
-                let part = if fragment > 1 {
-                    format!("part {fragment} · ")
-                } else {
-                    String::new()
-                };
-                let detail = match stage {
-                    SummaryStage::Waiting => "waiting for the model".to_owned(),
-                    SummaryStage::Reading { processed, total } => format!(
-                        "reading {} of {} prompt tokens",
-                        compact_count(processed),
-                        compact_count(total)
-                    ),
-                    // Reasoning before any handoff text is not yet writing.
-                    SummaryStage::Writing {
-                        summary_bytes: 0,
-                        reasoning_bytes,
-                        ..
-                    } => format!(
-                        "thinking · {} reasoning",
-                        crate::terminal::input::buffer::size(reasoning_bytes)
-                    ),
-                    SummaryStage::Writing {
-                        summary_bytes,
-                        expected,
-                        ..
-                    } => format!(
-                        "writing the summary · {} of ~{}",
-                        crate::terminal::input::buffer::size(summary_bytes),
-                        crate::terminal::input::buffer::size(expected)
-                    ),
-                };
                 if let Some(bar) = &self.spinner {
                     bar.set_position((fraction.clamp(0.0, 1.0) * 1000.0) as u64);
-                    bar.set_message(format!("{part}{detail}"));
+                    bar.set_message(summary_stage(fragment, stage));
                 }
             }
             AgentEvent::SummaryRecovery { size, limit } => {
                 self.finish_stream();
                 self.clear_spinner();
-                eprintln!(
-                    "\n  {}",
-                    theme::warning(&format!(
-                        "Summary over target ({} > {}) · tightening",
-                        token_count(size),
-                        token_count(limit)
-                    ))
-                );
+                eprintln!("\n  {}", theme::warning(&over_target_line(size, limit)));
             }
             AgentEvent::MemoryNotice(note) => {
                 self.finish_stream();
@@ -285,10 +240,7 @@ impl Renderer {
                 };
                 eprintln!(
                     "\n  {}",
-                    theme::warning(&format!(
-                        "{operation} hit output limit · retrying with {}",
-                        token_count(budget)
-                    ))
+                    theme::warning(&output_limit_line(operation, budget))
                 );
             }
             AgentEvent::RepetitionNotice { name, count, limit } => {
@@ -844,6 +796,78 @@ impl Renderer {
 
 fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// What a summary is doing now, beside its percentage.
+pub fn summary_stage(fragment: usize, stage: SummaryStage) -> String {
+    use crate::terminal::input::buffer::size;
+    let part = if fragment > 1 {
+        format!("part {fragment} · ")
+    } else {
+        String::new()
+    };
+    let detail = match stage {
+        SummaryStage::Waiting => "waiting for the model".to_owned(),
+        SummaryStage::Reading { processed, total } => format!(
+            "reading {} of {} prompt tokens",
+            compact_count(processed),
+            compact_count(total)
+        ),
+        // Reasoning before any handoff text is not yet writing.
+        SummaryStage::Writing {
+            summary_bytes: 0,
+            reasoning_bytes,
+            ..
+        } => format!("thinking · {} reasoning", size(reasoning_bytes)),
+        SummaryStage::Writing {
+            summary_bytes,
+            expected,
+            ..
+        } => format!(
+            "writing the summary · {} of ~{}",
+            size(summary_bytes),
+            size(expected)
+        ),
+    };
+    format!("{part}{detail}")
+}
+
+/// The line an event of a background compaction leaves in the transcript, for
+/// whoever owns the terminal to print; `None` for live progress.
+pub fn compaction_notice(event: &AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::Compacted { before, after, .. } => Some(compacted_line(*before, *after)),
+        AgentEvent::SummaryRecovery { size, limit } => Some(over_target_line(*size, *limit)),
+        AgentEvent::OutputRecovery { budget } => Some(output_limit_line("Summary", *budget)),
+        AgentEvent::MemoryNotice(note) => Some(note.clone()),
+        AgentEvent::Model(Event::Retry { delay_ms, reason }) => {
+            Some(crate::presentation::retry_line(reason, *delay_ms))
+        }
+        _ => None,
+    }
+}
+
+fn compacted_line(before: usize, after: usize) -> String {
+    format!(
+        "Compacted · {} → {}",
+        token_count(before),
+        token_count(after)
+    )
+}
+
+fn over_target_line(size: usize, limit: usize) -> String {
+    format!(
+        "Summary over target ({} > {}) · tightening",
+        token_count(size),
+        token_count(limit)
+    )
+}
+
+fn output_limit_line(operation: &str, budget: usize) -> String {
+    format!(
+        "{operation} hit output limit · retrying with {}",
+        token_count(budget)
+    )
 }
 
 fn token_count(tokens: usize) -> String {
