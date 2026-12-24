@@ -587,9 +587,16 @@ impl MacroPhaseRouter {
         &self.active_profile_name
     }
 
-    /// Whether the agent is on another profile than the session's own, which
-    /// a role's target put it on: the agent's profile is that one's, not what
-    /// the session's base and overrides build.
+    /// The profile whose roles route the session: the one the user chose,
+    /// which a routed move to another profile leaves as it is.
+    pub fn home_profile_name(&self) -> &str {
+        &self.home_profile_name
+    }
+
+    /// Whether a role's target has the agent on another profile than
+    /// [`Self::home_profile_name`]. The session follows such a move
+    /// ([`crate::session::Session::move_to`]), so its own profile may be the
+    /// one the agent is on.
     pub fn is_away_from_home(&self) -> bool {
         self.active_profile_name != self.home_profile_name
     }
@@ -598,8 +605,8 @@ impl MacroPhaseRouter {
         &self.active_model
     }
 
-    /// The model the session's own profile runs, which is not the active
-    /// model while a role's target has the agent on another profile.
+    /// The model [`Self::home_profile_name`] runs, which is not the active
+    /// model while a role's target has the agent on another one.
     pub fn home_model(&self) -> &str {
         &self.home_profile.model
     }

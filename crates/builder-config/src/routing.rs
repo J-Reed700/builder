@@ -199,6 +199,21 @@ impl RoleRouting {
             _ => None,
         }
     }
+    /// Take the setting `key`, one of [`ROUTING_KEYS`], from `other`.
+    ///
+    /// [`ROUTING_KEYS`]: crate::ROUTING_KEYS
+    pub fn copy_setting(&mut self, key: &str, other: &Self) {
+        match key {
+            "routing.planner" => self.planner.clone_from(&other.planner),
+            "routing.implementer" => self.implementer.clone_from(&other.implementer),
+            "routing.reviewer" => self.reviewer.clone_from(&other.reviewer),
+            "routing.small" => self.small.clone_from(&other.small),
+            "routing.escalate_on_stall" => self.escalate_on_stall = other.escalate_on_stall,
+            "routing.max_review_cycles" => self.max_review_cycles = other.max_review_cycles,
+            _ => {}
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.planner.is_none()
             && self.implementer.is_none()

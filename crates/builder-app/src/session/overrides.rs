@@ -47,7 +47,11 @@ impl Session {
                 self.session_model().to_owned()
             };
         let effective = effective_profile(self.stack.base(), &candidate, &routed_model)?;
+        let roles = self.roles_with(&candidate, &effective.routing);
         self.refresh_agent(agent, effective).await?;
+        if let Some(roles) = roles {
+            self.router.sync_external_routing(&roles);
+        }
         *self.overrides_mut() = candidate;
         self.save_record(store, &agent.session)
     }
@@ -109,10 +113,10 @@ impl Session {
     }
 
     /// The model the session's own profile runs: the one routing has put the
-    /// agent on, or while a role has the agent on another profile, the model
-    /// of the profile it left.
+    /// agent on, or while a role has the agent on another profile than the
+    /// session's, the model of the profile it left.
     pub fn session_model(&self) -> &str {
-        if self.router.is_away_from_home() {
+        if self.agent_is_elsewhere() {
             self.router.home_model()
         } else {
             self.router.active_model()
@@ -125,9 +129,49 @@ impl Session {
         effective_profile(self.stack.base(), self.overrides(), self.session_model())
     }
 
+    /// The roles the router routes by once the session's overrides are
+    /// `candidate`, which give its own profile `effective`, after a routed
+    /// move the session followed to another profile. The router keeps the
+    /// roles of the profile the session came from, so only those the change
+    /// touches move: one it sets or unsets is as it says, and one whose
+    /// override ends is as that profile has it. `None` where the router takes
+    /// its roles from the session's own profile instead.
+    fn roles_with(
+        &self,
+        candidate: &ProfileOverrides,
+        effective: &builder_config::RoleRouting,
+    ) -> Option<builder_config::RoleRouting> {
+        if !self.router.is_away_from_home() || self.agent_is_elsewhere() {
+            return None;
+        }
+        let mut roles = self.router.routing().clone();
+        for key in builder_config::ROUTING_KEYS {
+            let set = candidate.get(key);
+            if set == self.overrides().get(key) {
+                continue;
+            }
+            if set.is_some() {
+                roles.copy_setting(key, effective);
+            } else if let Ok(home) =
+                self.derive_switch(self.router.home_profile_name(), None, false)
+            {
+                roles.copy_setting(key, &home.profile.routing);
+            }
+        }
+        Some(roles)
+    }
+
+    /// Whether routing has the agent on another profile than the session's
+    /// own. A session follows a routed move to another profile
+    /// ([`Self::move_to`]), and is then on the agent's profile although the
+    /// router is away from home.
+    fn agent_is_elsewhere(&self) -> bool {
+        self.router.active_profile_name() != self.profile_name
+    }
+
     /// [`Self::switch_agent`] for a change of the session's settings (`/set`,
-    /// `/routing`). While a role's target has the agent on another profile, the
-    /// agent stays on the profile it is on: rebuilding it from the session's
+    /// `/routing`). While a role's target has the agent on another profile than
+    /// the session's, the agent stays on the profile it is on: rebuilding it from the session's
     /// own base would put that profile's model name on this profile's server.
     /// The router takes the settings for the session's own profile, and the
     /// agent takes them where it returns to it.
@@ -136,7 +180,7 @@ impl Session {
         agent: &mut Agent<Endpoint>,
         profile: Profile,
     ) -> Result<()> {
-        if !self.router.is_away_from_home() {
+        if !self.agent_is_elsewhere() {
             return self.switch_agent(agent, profile).await;
         }
         profile.validate()?;
