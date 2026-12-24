@@ -29,6 +29,9 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
     pub outcome: Outcome,
+    /// The checks and edits that make it [`Outcome::Failed`], named like
+    /// [`Self::failed_calls`].
+    pub failed_work: Vec<String>,
     /// Calls since the latest user message that failed and were not run
     /// again successfully, other than the checks and edits that decide
     /// [`Outcome::Failed`]: a command that exited nonzero, a read of a file
@@ -49,20 +52,44 @@ impl Assessment {
         self.outcome.requires_attention() || (!attended && !self.failed_calls.is_empty())
     }
 
-    /// One line naming [`Self::failed_calls`], if there are any.
+    /// One line naming [`Self::failed_work`] and then [`Self::failed_calls`],
+    /// if there are any.
     pub fn note(&self) -> Option<String> {
-        let (first, rest) = self.failed_calls.split_first()?;
-        let calls = rest.iter().fold(format!("`{first}`"), |list, call| {
-            format!("{list}, `{call}`")
+        let work = named(&self.failed_work).map(|names| match self.failed_work.len() {
+            1 => format!("1 edit or check failed and was not redone: {names}"),
+            count => format!("{count} edits or checks failed and were not redone: {names}"),
         });
-        Some(match rest.len() {
-            0 => format!("1 call failed and was not rerun successfully: {calls}"),
-            more => format!(
-                "{} calls failed and were not rerun successfully: {calls}",
-                more + 1
-            ),
-        })
+        let calls = named(&self.failed_calls).map(|names| match self.failed_calls.len() {
+            1 => format!("1 call failed and was not rerun successfully: {names}"),
+            count => format!("{count} calls failed and were not rerun successfully: {names}"),
+        });
+        match (work, calls) {
+            (Some(work), Some(calls)) => Some(format!("{work}. {calls}")),
+            (work, calls) => work.or(calls),
+        }
     }
+}
+
+/// The calls as a list, each distinct name once with how often it failed: a
+/// script retried under the same first line is one thing to look at.
+fn named(calls: &[String]) -> Option<String> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for call in calls {
+        match counts.iter_mut().find(|(name, _)| name == call) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((call, 1)),
+        }
+    }
+    (!counts.is_empty()).then(|| {
+        counts
+            .into_iter()
+            .map(|(name, count)| match count {
+                1 => format!("`{name}`"),
+                count => format!("`{name}` ×{count}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 /// What a failure of the call means for the task.
@@ -94,7 +121,9 @@ pub fn assess(
 ///   whether a verify or a recheck ran it, or a review asked for more work and
 ///   no identical review passed since, or an edit failed and the file was not
 ///   changed since. A verified finish recorded after the failure
-///   clears it.
+///   clears it. An edit of a path outside the workspace is no such edit: the
+///   file tools never write there, so nothing of the task was left half done
+///   and no later edit could redo it. It is named with the other calls.
 /// - [`Outcome::Verified`]: a valid verified research finish, and no failed
 ///   call after it.
 /// - [`Outcome::Unverified`]: otherwise. A final answer proves only that
@@ -109,6 +138,7 @@ pub fn assess_in_detail(
     if crate::agent::pending(&history) {
         return Ok(Assessment {
             outcome: Outcome::Pending,
+            failed_work: Vec::new(),
             failed_calls: Vec::new(),
         });
     }
@@ -196,11 +226,11 @@ pub fn assess_in_detail(
             // seldom repeats the failed one's arguments.
             let key = match action.as_ref().filter(|action| action.is_file_mutation()) {
                 Some(edit) => {
-                    weight = Weight::Edit;
-                    (
-                        "file edit".to_owned(),
-                        edit.target_path().unwrap_or_default().to_owned(),
-                    )
+                    let path = edit.target_path().unwrap_or_default();
+                    if !workspace.is_outside(path) {
+                        weight = Weight::Edit;
+                    }
+                    ("file edit".to_owned(), path.to_owned())
                 }
                 None => {
                     let mut arguments =
@@ -230,6 +260,7 @@ pub fn assess_in_detail(
     if blocked {
         return Ok(Assessment {
             outcome: Outcome::Blocked,
+            failed_work: Vec::new(),
             failed_calls: Vec::new(),
         });
     }
@@ -237,6 +268,7 @@ pub fn assess_in_detail(
     if research["finish_valid"] == true && research["outcome"] == "blocked" {
         return Ok(Assessment {
             outcome: Outcome::Blocked,
+            failed_work: Vec::new(),
             failed_calls: Vec::new(),
         });
     }
@@ -250,15 +282,17 @@ pub fn assess_in_detail(
         })
         .collect::<Vec<_>>();
     failures.sort_by_key(|(_, _, position, _)| *position);
-    let failed = failures
-        .iter()
-        .any(|(weight, ..)| matches!(weight, Weight::Check | Weight::Edit));
-    let failed_calls = failures
+    let (judged, said): (Vec<_>, Vec<_>) = failures
         .into_iter()
-        .filter(|(weight, ..)| *weight == Weight::Other)
-        .map(|(.., label)| label)
-        .collect::<Vec<_>>();
-    let outcome = if failed {
+        .partition(|(weight, ..)| matches!(weight, Weight::Check | Weight::Edit));
+    let labels = |calls: Vec<(Weight, ToolOutcome, usize, String)>| {
+        calls
+            .into_iter()
+            .map(|(.., label)| label)
+            .collect::<Vec<_>>()
+    };
+    let (failed_work, failed_calls) = (labels(judged), labels(said));
+    let outcome = if !failed_work.is_empty() {
         Outcome::Failed
     } else if verified && failed_calls.is_empty() {
         Outcome::Verified
@@ -267,12 +301,11 @@ pub fn assess_in_detail(
     };
     Ok(Assessment {
         outcome,
+        failed_work,
         failed_calls,
     })
 }
 
-/// A failed call as the user would recognize it: a command by its first line,
-/// a file tool by its path, a research step by its operation.
 /// Arguments that shape how a call runs or what it shows, not what it is
 /// for. A call rerun with only these changed is the same call run again: a
 /// search refused for its `context_lines` and rerun with fewer, or a read
@@ -287,6 +320,9 @@ fn shaping_options(tool: &str) -> &'static [&'static str] {
     }
 }
 
+/// A failed call as the user would recognize it: a command by its first line,
+/// a file tool by its path, a search by its query, a research step by its
+/// operation.
 fn label(name: &str, action: Option<&builder_tools::Action>) -> String {
     const LIMIT: usize = 80;
     let detail = match action {
@@ -295,6 +331,10 @@ fn label(name: &str, action: Option<&builder_tools::Action>) -> String {
             return clip(command.lines().next().unwrap_or_default().trim(), LIMIT);
         }
         Some(builder_tools::Action::Research { request }) => Some(request.operation()),
+        Some(
+            builder_tools::Action::Search { query, .. }
+            | builder_tools::Action::CodeSearch { query, .. },
+        ) => query.lines().next(),
         Some(action) => action.target_path(),
         None => None,
     };

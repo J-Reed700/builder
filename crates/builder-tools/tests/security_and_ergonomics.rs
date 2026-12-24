@@ -106,7 +106,7 @@ async fn sensitive_secret_files_are_blocked_on_read_list_search_and_snapshot() {
         .await
         .unwrap();
     assert!(
-        search.is_empty(),
+        search.starts_with("No matches for `PRIVATE`"),
         "search should not see secret files: {search}"
     );
 

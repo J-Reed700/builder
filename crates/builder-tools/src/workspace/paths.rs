@@ -53,6 +53,12 @@ impl Workspace {
         Ok(resolved)
     }
 
+    /// Whether `path` leads out of the workspace, where [`Self::resolve`]
+    /// refuses it and no file tool ever writes.
+    pub fn is_outside(&self, path: &str) -> bool {
+        !canonicalize_existing_prefix(&self.root.join(path)).starts_with(&self.root)
+    }
+
     /// Whether the workspace-relative `relative` is a secret or credential
     /// file, or inside Builder's configuration directory, so that whole-tree
     /// walks (search, listing, indexing, snapshots) skip it as [`Self::resolve`]

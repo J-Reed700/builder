@@ -93,17 +93,27 @@ impl<P: Provider> Agent<P> {
         let Some(latest_user) = original.iter().rposition(|m| m.role == Role::User) else {
             return Ok(false);
         };
+        // The history as the model has been reading it, with superseded reads
+        // and old bulky output already shortened. It is what this replaces, so
+        // it is what is measured and summarized: the full text would cost a
+        // summary several times longer over file contents a later read or edit
+        // replaced. The saved history keeps every original.
+        let mut visible = original.clone();
+        self.mask_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_readonly(&mut visible);
         // Measured as sent: the retained tail goes back with its reasoning
         // when the profile sends reasoning.
         let sent = |messages: &[Message]| estimate_history_tokens(messages, &self.profile);
-        let before = sent(&original);
+        let before = sent(&visible);
         // The same server count the request budget uses, so these notices
         // agree with the automatic-compaction trigger that precedes them.
         let calibration = self.load_calibration(store);
         let boundary = find_tail_boundary(&original, &self.profile, context_tokens, before);
 
         // Do not shrink a single new user prompt or silently shorten instructions.
-        let older: Vec<_> = original[..boundary]
+        let older: Vec<_> = visible[..boundary]
             .iter()
             .enumerate()
             .filter(|(i, m)| m.role != Role::System && *i != latest_user)
@@ -243,10 +253,9 @@ impl<P: Provider> Agent<P> {
             summary_byte_limit,
             ..
         } = budget;
-        // Preserve every byte of `older` verbatim for summarization ("No prefix
-        // is discarded: every byte is either summarized or retained"); format as
-        // one JSON message per line so multi-chunk fragment slicing aligns on
-        // clean message boundaries.
+        // Every byte of `older` is summarized; format as one JSON message per
+        // line so multi-chunk fragment slicing aligns on clean message
+        // boundaries.
         let view = summarizer_view(older);
         let mut serialized = String::from("[\n");
         for (idx, message) in view.iter().enumerate() {

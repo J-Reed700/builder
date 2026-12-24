@@ -24,10 +24,18 @@ pub(super) fn fit_output(context: usize, budget: usize) -> usize {
 /// local reasoning model is minutes of generation. So the allowance doubles
 /// once per response, and the larger value is kept afterwards: a model that
 /// needed the room once usually needs it again.
+///
+/// What is kept is what a response *may* use when the window has it to spare.
+/// It is not set aside on every request: compaction starts by the configured
+/// budget ([`Self::reserve`]), or one long answer would shrink the
+/// conversation the window holds for the rest of the turn.
 #[derive(Debug)]
 pub(super) struct OutputAllowance {
     tokens: usize,
     retried: bool,
+    /// The response was cut off with less than `tokens` because the prompt
+    /// left no more, so its retry needs that room made.
+    short_of_room: bool,
 }
 
 impl OutputAllowance {
@@ -35,6 +43,7 @@ impl OutputAllowance {
         Self {
             tokens,
             retried: false,
+            short_of_room: false,
         }
     }
 
@@ -46,6 +55,26 @@ impl OutputAllowance {
     /// Tokens the next request may generate.
     pub(super) fn tokens(&self) -> usize {
         self.tokens
+    }
+
+    /// The output the next request sets aside when deciding whether the
+    /// conversation must be compacted: the `configured` budget, or the whole
+    /// allowance for the retry of a response the prompt left too little room.
+    pub(super) fn reserve(&self, configured: usize) -> usize {
+        if self.short_of_room {
+            self.tokens.max(configured)
+        } else {
+            configured
+        }
+    }
+
+    /// The output limit to send with a prompt that leaves `room` tokens of the
+    /// window: the allowance as far as it fits, never less than `configured`,
+    /// which the request was sized for.
+    pub(super) fn limit(&self, room: usize, configured: usize) -> usize {
+        self.tokens
+            .min(room.saturating_sub(CONTEXT_HEADROOM))
+            .max(configured)
     }
 
     /// The most output the current response may need, for reserving room
@@ -81,6 +110,20 @@ impl OutputAllowance {
         Some(larger)
     }
 
+    /// After an `OutputLimit` on a request that could carry only `sent`
+    /// tokens of a larger allowance: the retry gets the whole allowance, and
+    /// [`Self::reserve`] makes the room for it. Returns the allowance, or
+    /// `None` when the request already had all of it or this response already
+    /// retried.
+    pub(super) fn make_room(&mut self, sent: usize) -> Option<usize> {
+        if self.retried || sent >= self.tokens {
+            return None;
+        }
+        self.retried = true;
+        self.short_of_room = true;
+        Some(self.tokens)
+    }
+
     /// Ends the current response and re-arms its one retry, at the allowance
     /// kept so far. A response spans its retries, which loop back to the
     /// request, so this is called once when a response completes, whether it
@@ -89,6 +132,7 @@ impl OutputAllowance {
     /// allow unbounded growth.
     pub(super) fn next_response(&mut self) {
         self.retried = false;
+        self.short_of_room = false;
     }
 }
 
@@ -185,6 +229,33 @@ mod tests {
         assert_eq!(allowance.grow(0), None);
         assert_eq!(allowance.tokens(), 4096);
         assert_eq!(allowance.grow(ROOM), Some(8192));
+    }
+
+    #[test]
+    fn a_grown_allowance_is_used_where_it_fits_and_not_reserved() {
+        let mut allowance = OutputAllowance::new(4096);
+        assert_eq!(allowance.limit(ROOM, 4096), 4096);
+        allowance.grow(ROOM);
+        allowance.next_response();
+        assert_eq!(allowance.reserve(4096), 4096, "a long answer costs no room");
+        assert_eq!(allowance.limit(ROOM, 4096), 8192);
+        assert_eq!(allowance.limit(6000 + CONTEXT_HEADROOM, 4096), 6000);
+        assert_eq!(allowance.limit(4096, 4096), 4096, "never below the budget");
+    }
+
+    #[test]
+    fn a_response_cut_off_for_lack_of_room_has_it_made_once() {
+        let mut allowance = OutputAllowance::new(4096);
+        assert_eq!(allowance.make_room(4096), None, "it had the allowance");
+        allowance.grow(ROOM);
+        assert_eq!(allowance.make_room(6000), None, "already retried");
+        allowance.next_response();
+        assert_eq!(allowance.make_room(6000), Some(8192));
+        assert_eq!(allowance.reserve(4096), 8192);
+        assert_eq!(allowance.make_room(6000), None, "once per response");
+        assert_eq!(allowance.grow(ROOM), None, "that was the retry");
+        allowance.next_response();
+        assert_eq!(allowance.reserve(4096), 4096);
     }
 
     #[test]

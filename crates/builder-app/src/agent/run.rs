@@ -459,7 +459,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                 .filter(|wf| !wf.is_finished())
                 .map(AutomatedPlanWorkflow::runtime_guidance);
             let guidance = combine_guidance(workflow_guidance, round_plan.guidance.take());
-            let (request_messages, raw) = self
+            let prepared = self
                 .access
                 .agent()
                 .prepare_request(
@@ -480,12 +480,14 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                         plan_mode: self.config.mode.plan,
                         reported_warnings: &mut self.reported_warnings,
                     },
-                    self.allowance.tokens(),
+                    self.allowance,
                     self.emit,
                 )
                 .await?;
+            let raw = prepared.size;
+            let sent_output = prepared.max_output_tokens;
             let attempt = self.store.begin_attempt(&self.access.agent().session)?;
-            let (result, reported) = self.complete(&request_messages).await;
+            let (result, reported) = self.complete(&prepared.messages, sent_output).await;
             let recorded = self.calibrate(raw, reported);
 
             match result {
@@ -520,8 +522,15 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                     }
                 }
                 Err(error) => {
-                    self.retry(error, attempt, raw, recorded, effective_context_tokens)
-                        .await?;
+                    self.retry(
+                        error,
+                        attempt,
+                        raw,
+                        recorded,
+                        effective_context_tokens,
+                        sent_output,
+                    )
+                    .await?;
                 }
             }
         }
@@ -783,7 +792,11 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
     /// Send the round's request and stream its response, with the prompt
     /// size the server reported. What the response used is recorded even
     /// when it is then rejected or cut off.
-    async fn complete(&mut self, request: &[Message]) -> (Result<Message>, Option<usize>) {
+    async fn complete(
+        &mut self,
+        request: &[Message],
+        max_output_tokens: usize,
+    ) -> (Result<Message>, Option<usize>) {
         let mut reported = None;
         let mut initial_prompt_bytes: Option<usize> = None;
         let mut current_prompt_bytes: Option<usize> = None;
@@ -797,7 +810,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                 &self.setup.runtime,
                 request,
                 &self.setup.definitions,
-                self.allowance.tokens(),
+                max_output_tokens,
                 &mut |event| {
                     tally.observe(&event);
                     if let Event::Prompt { bytes } = event {
@@ -879,6 +892,7 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
         raw: RequestSize,
         recorded: Option<Calibration>,
         effective_context_tokens: usize,
+        sent_output: usize,
     ) -> Result<()> {
         self.store
             .finish_attempt(attempt, AttemptOutcome::Failed, &error.to_string())?;
@@ -900,10 +914,18 @@ impl<P: Provider, S: Repositories> Turn<'_, '_, P, S> {
                 .count(raw)
                 .total()
                 .saturating_add(CONTEXT_HEADROOM);
-            if let Some(budget) = self
-                .allowance
-                .grow(effective_context_tokens.saturating_sub(used))
-            {
+            // Cut off by a full window rather than by the allowance: the next
+            // round compacts to give the retry the room. Otherwise more room
+            // is what the window still has free.
+            let mut larger = None;
+            if self.access.agent().profile.auto_compact {
+                larger = self.allowance.make_room(sent_output);
+            }
+            let larger = larger.or_else(|| {
+                self.allowance
+                    .grow(effective_context_tokens.saturating_sub(used))
+            });
+            if let Some(budget) = larger {
                 (self.emit)(AgentEvent::OutputRecovery { budget });
                 return Ok(());
             }

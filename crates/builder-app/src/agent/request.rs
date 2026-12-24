@@ -3,7 +3,7 @@ use super::calibration::RequestSize;
 use super::{
     Agent, AgentEvent, estimate_history_text_tokens, estimate_image_tokens, estimate_tokens,
 };
-use crate::agent::instructions::ReportedWarnings;
+use crate::agent::{allowance::OutputAllowance, instructions::ReportedWarnings};
 use anyhow::{Result, ensure};
 use builder_core::{
     domain::code_index::CodeIndexRepository,
@@ -39,6 +39,15 @@ pub(super) struct RequestContext<'a> {
     pub plan_mode: bool,
     /// Instruction warnings this run has already emitted.
     pub reported_warnings: &'a mut ReportedWarnings,
+}
+
+/// A request ready to send.
+pub(super) struct PreparedRequest {
+    pub messages: Vec<Message>,
+    /// Its raw size, which the server's usage report can anchor.
+    pub size: RequestSize,
+    /// The output limit to send with it.
+    pub max_output_tokens: usize,
 }
 
 /// Picks one optional packet out of a [`RuntimeBlock`].
@@ -243,9 +252,9 @@ impl<P: Provider> Agent<P> {
                  + CodeIndexRepository
              ),
         context: RequestContext<'_>,
-        output_budget: usize,
+        allowance: &OutputAllowance,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(Vec<Message>, RequestSize)> {
+    ) -> Result<PreparedRequest> {
         let RequestContext {
             mut messages,
             history: journal,
@@ -262,6 +271,11 @@ impl<P: Provider> Agent<P> {
             plan_mode,
             reported_warnings,
         } = context;
+        // The request must leave room for the configured output, and that is
+        // what decides when to compact. An allowance grown past it is used
+        // where the window has the room, not set aside on every request.
+        let output_budget = self.fitted_output(effective_context_tokens);
+        let reserved = allowance.reserve(output_budget);
         // Pictures are chosen before anything is measured, so the budget and
         // the calibration only ever see the ones that are sent.
         self.load_images(store, &mut messages, emit)?;
@@ -324,11 +338,11 @@ impl<P: Provider> Agent<P> {
         // Below the threshold no checkpoint is due, so one that failed earlier
         // is tried again as soon as the request next crosses it, whatever
         // brought it down: a manual /compact, /undo, a larger model.
-        if current_size.total() + output_budget < threshold {
+        if current_size.total() + reserved < threshold {
             self.checkpoint_failed.store(false, Ordering::Relaxed);
             self.trim_reported.store(false, Ordering::Relaxed);
         }
-        if self.profile.auto_compact && current_size.total() + output_budget >= threshold {
+        if self.profile.auto_compact && current_size.total() + reserved >= threshold {
             // Discrete watermark observation masking: commit ONE batch targeting
             // ~45–50% of the window and pin those exact masked replacements in
             // `mask_watermark` so subsequent rounds keep a byte-identical KV
@@ -337,7 +351,7 @@ impl<P: Provider> Agent<P> {
                 effective_context_tokens,
                 self.profile.compact_at_percent,
             );
-            let calibrated_excess = (current_size.total() + output_budget).saturating_sub(target);
+            let calibrated_excess = (current_size.total() + reserved).saturating_sub(target);
             let raw_to_shed = calibration
                 .raw_reduction_for(raw(&messages, block_tokens).conversation, calibrated_excess)
                 .max(1);
@@ -378,11 +392,11 @@ impl<P: Provider> Agent<P> {
             // request no longer fits, rather than summarizing again every round.
             let fits = size.total() + output_budget <= effective_context_tokens;
             let deferred = fits && self.checkpoint_failed.load(Ordering::Relaxed);
-            if size.total() + output_budget >= threshold && !deferred {
+            if size.total() + reserved >= threshold && !deferred {
                 emit(AgentEvent::AutoCompact {
                     conversation: size.conversation,
                     overhead: size.overhead,
-                    reserved: output_budget,
+                    reserved,
                     threshold,
                     context_tokens: effective_context_tokens,
                 });
@@ -467,6 +481,13 @@ impl<P: Provider> Agent<P> {
         messages.extend(block.message());
         messages.extend(continuation);
         emit(AgentEvent::PromptSize { tokens: sending });
-        Ok((messages, estimate))
+        Ok(PreparedRequest {
+            messages,
+            size: estimate,
+            max_output_tokens: allowance.limit(
+                effective_context_tokens.saturating_sub(sending),
+                output_budget,
+            ),
+        })
     }
 }

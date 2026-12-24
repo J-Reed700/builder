@@ -74,7 +74,12 @@ fn only_a_failed_check_or_an_edit_never_redone_fails_the_task() {
         edit("stale"),
         ("ERROR: old text not found", ToolOutcome::Failed),
     );
-    assert_eq!(outcome(&store), Outcome::Failed);
+    let failing = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(failing.outcome, Outcome::Failed);
+    assert_eq!(
+        failing.note().as_deref(),
+        Some("1 edit or check failed and was not redone: `edit_file a.txt`")
+    );
     record(
         &mut store,
         &session,
@@ -208,7 +213,7 @@ fn a_call_rerun_with_only_its_options_changed_is_a_rerun() {
             ToolOutcome::Failed,
         ),
     );
-    assert_eq!(failed_calls(&store), ["search"]);
+    assert_eq!(failed_calls(&store), ["search fn refresh_config_from_disk"]);
     record(
         &mut store,
         &session,
@@ -255,7 +260,64 @@ fn a_call_rerun_with_only_its_options_changed_is_a_rerun() {
         serde_json::json!({"query": "fn other"}),
         ("3 lines", ToolOutcome::Succeeded),
     );
-    assert_eq!(failed_calls(&store), ["search"]);
+    assert_eq!(failed_calls(&store), ["search ("]);
+}
+
+#[test]
+fn an_edit_refused_outside_the_workspace_is_named_and_does_not_fail_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let workspace = Workspace::unenforced(dir.path()).unwrap();
+    let session = store.create("test", "local", dir.path(), "system").unwrap();
+    let settings = PipelineSettings::default();
+    store
+        .append(&session, &Message::text(Role::User, "fix it"))
+        .unwrap();
+    // A scratch script the model tried to write beside its temporary files,
+    // then ran from the shell instead, over several tries.
+    let script = outside.path().join("smoke.py").display().to_string();
+    record(
+        &mut store,
+        &session,
+        "scratch",
+        "write_file",
+        serde_json::json!({"path": script, "content": "print(1)"}),
+        ("ERROR: Path escapes the workspace", ToolOutcome::Failed),
+    );
+    for (id, body) in [("first", "import x"), ("second", "import y")] {
+        record(
+            &mut store,
+            &session,
+            id,
+            "shell",
+            serde_json::json!({"command": format!("python3 - <<'EOF'\n{body}\nEOF")}),
+            ("exit: 1", ToolOutcome::Failed),
+        );
+    }
+    let assessment = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(assessment.outcome, Outcome::Unverified);
+    assert!(!assessment.requires_attention(true));
+    assert!(
+        assessment.requires_attention(false),
+        "nobody reads the note"
+    );
+    let note = assessment.note().unwrap();
+    assert!(note.starts_with("3 calls failed"), "{note}");
+    assert!(note.ends_with("`python3 - <<'EOF'` ×2"), "{note}");
+
+    // The same refusal inside the workspace is an edit the task still needs.
+    record(
+        &mut store,
+        &session,
+        "inside",
+        "write_file",
+        serde_json::json!({"path": "new/smoke.py", "content": "print(1)"}),
+        ("ERROR: disk full", ToolOutcome::Failed),
+    );
+    let assessment = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(assessment.outcome, Outcome::Failed);
+    assert_eq!(assessment.failed_work, ["write_file new/smoke.py"]);
 }
 
 #[test]
@@ -290,6 +352,7 @@ fn completion_requires_evidence_and_tracks_recovery_without_prose_heuristics() {
     // judged: a search that finds nothing exits nonzero too.
     let failing = Assessment {
         outcome: Outcome::Unverified,
+        failed_work: Vec::new(),
         failed_calls: vec!["cargo test".into()],
     };
     assert_eq!(
@@ -519,6 +582,7 @@ async fn verified_finish_requires_fresh_proof_and_cannot_hide_a_later_failure() 
         assess_in_detail(&store, &session, &workspace, &settings).unwrap(),
         Assessment {
             outcome: Outcome::Unverified,
+            failed_work: Vec::new(),
             failed_calls: vec!["failed final check".into()],
         },
         "a failure after the finish keeps it from counting as verified"

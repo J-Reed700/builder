@@ -43,7 +43,7 @@ pub fn definitions_with_pipeline_and_phase(
         ),
         schema(
             "search",
-            "Search text in workspace files, respecting ignore files. Literal by default; set regex=true for regular expressions, case_insensitive=true for case-insensitive matching, and context_lines (0–10) for surrounding lines. At most 30 matches inline (large outputs spill to .builder/tool-outputs/). Narrow glob to the relevant file; use returned line numbers for focused read_file calls.",
+            "Search text in workspace files, respecting ignore files. Literal by default; set regex=true for regular expressions, with | between alternatives, case_insensitive=true for case-insensitive matching, and context_lines (0–10) for surrounding lines. At most 30 matches inline (large outputs spill to .builder/tool-outputs/). Narrow glob to the relevant file; use returned line numbers for focused read_file calls.",
             json!({
                 "query":{"type":"string"},
                 "glob":{"type":"string"},

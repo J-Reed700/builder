@@ -2,7 +2,9 @@
 //! runtime settings, invalidatable capability probes, and the retry policy.
 //! The wire format is delegated to the profile's [`Protocol`], so every API
 //! shares the same guarantees.
-use crate::endpoint::failure::{Failure, extract_http_error_detail, parse_retry_after};
+use crate::endpoint::failure::{
+    Failure, extract_http_error_detail, parse_retry_after, retry_after_delay_ms,
+};
 use crate::endpoint::gate::{SWITCH_READ_TIMEOUT_SECS, SWITCH_REQUEST_TIMEOUT_SECS};
 use crate::protocol::reply::Reply;
 use crate::protocol::{Options, Protocol};
@@ -769,7 +771,7 @@ impl Endpoint {
                     let jitter = rand::random_range(ceiling / 2..=ceiling);
                     let delay_ms = failure
                         .retry_after
-                        .map(|s| s.saturating_mul(1000).min(300_000))
+                        .map(|seconds| retry_after_delay_ms(seconds, 300))
                         .unwrap_or(jitter);
                     let mut reason = failure.reason;
                     if let Some(reply) = failure.unusable {

@@ -241,6 +241,17 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<u64> {
     parse_retry_after_at(raw, Utc::now())
 }
 
+/// How long to wait for a server that asked for `seconds`, at most `most`.
+/// `Retry-After` is in whole seconds, and a server that rounds 29.9 down to 29
+/// refuses a request sent at 29.0, so the wait runs a second longer. Zero
+/// means now.
+pub(crate) fn retry_after_delay_ms(seconds: u64, most: u64) -> u64 {
+    match seconds {
+        0 => 0,
+        seconds => seconds.min(most).saturating_mul(1000).saturating_add(1000),
+    }
+}
+
 /// What the error says when the whole text of `message` is an API error body
 /// (`{"message": "..."}`, `{"detail": "..."}`, `{"error": {...}}`) and it calls
 /// no tool. An answer that shows such a body among prose or in a code block is
@@ -412,6 +423,13 @@ mod tests {
         assert!(!busy.retries(true));
         assert!(busy.retries(false), "no pictures sent: nothing to drop");
         assert!(status(503, "overloaded").retries(true));
+    }
+
+    #[test]
+    fn a_requested_wait_outlasts_the_part_second_the_header_drops() {
+        assert_eq!(retry_after_delay_ms(0, 300), 0);
+        assert_eq!(retry_after_delay_ms(29, 300), 30_000);
+        assert_eq!(retry_after_delay_ms(9_000, 300), 301_000);
     }
 
     #[test]

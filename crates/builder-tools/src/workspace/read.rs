@@ -22,6 +22,13 @@ const MAX_SEARCH_OUTPUT: usize = 8 * 1024;
 const MAX_SEARCH_MATCHES: usize = 30;
 const MAX_SEARCH_SPILL_MATCHES: usize = 500;
 const MAX_SEARCH_CONTEXT_LINES: usize = 10;
+/// Opens the answer of a search that went through files and found nothing.
+pub(crate) const NO_MATCHES: &str = "No matches for ";
+/// Opens the answer of a search or listing whose glob named no file.
+pub(crate) const NO_FILES: &str = "No files matched glob ";
+/// Most entries looked at to say whether a glob that named no file names an
+/// ignored one.
+const MAX_IGNORED_WALK: usize = 100_000;
 /// Room kept for range notes after the numbered lines.
 const READ_NOTE_RESERVE: usize = 640;
 const OUTLINE_ENTRIES: usize = 80;
@@ -46,7 +53,7 @@ fn build_search_matcher(
                 .case_insensitive(case_insensitive)
                 .size_limit(1 << 20)
                 .build()
-                .context("Invalid search regex")?,
+                .context("Invalid search regex. Put \\ before ( ) [ ] { } . * + ? | ^ $ to match them as text, or leave out regex to search for the exact text")?,
         ))
     } else if case_insensitive {
         Ok(Some(
@@ -59,6 +66,36 @@ fn build_search_matcher(
     } else {
         Ok(None)
     }
+}
+
+/// The pattern a literal `query` that was found nowhere was probably meant as,
+/// when it is written like one: an escape such as `\.` or `\b`, `.*`, or words
+/// joined by `|`. `\|` is grep's spelling of `|`. A pattern that matches an
+/// empty line would match every line, so it is not one to try.
+fn pattern_meant(query: &str, case_insensitive: bool) -> Option<regex::Regex> {
+    const SIGNS: [&str; 15] = [
+        ".*", ".+", r"\.", r"\(", r"\)", r"\[", r"\]", r"\{", r"\}", r"\|", r"\b", r"\s", r"\w",
+        r"\d", r"\S",
+    ];
+    let chars: Vec<char> = query.chars().collect();
+    let joined = chars.windows(3).any(|around| {
+        let beside = |c: char| !c.is_whitespace() && c != '|';
+        around[1] == '|' && beside(around[0]) && beside(around[2])
+    });
+    if !joined && !SIGNS.iter().any(|sign| query.contains(sign)) {
+        return None;
+    }
+    build_search_matcher(&query.replace(r"\|", "|"), true, case_insensitive)
+        .ok()
+        .flatten()
+        .filter(|pattern| !pattern.is_match(""))
+}
+
+/// What one pass over the files found.
+struct SearchPass {
+    output: String,
+    matches: usize,
+    files: usize,
 }
 
 /// Regular text file opened once, sniffed for images/binary bytes, and ready
@@ -447,20 +484,85 @@ impl Workspace {
         ensure!(!query.is_empty(), "Search query cannot be empty");
         // Too much context is a request for the most there is, not an error
         // worth a retry: it is served at the cap, and the result says so.
-        // With no match the result stays empty, as a search that found
-        // nothing reads.
         let capped = context_lines > MAX_SEARCH_CONTEXT_LINES;
         let context_lines = context_lines.min(MAX_SEARCH_CONTEXT_LINES);
-        let noted = |output: String| {
-            if capped && !output.is_empty() {
-                format!("{output}\n[context_lines capped at {MAX_SEARCH_CONTEXT_LINES}]")
-            } else {
-                output
-            }
-        };
-
         let matcher = build_search_matcher(query, is_regex, case_insensitive)?;
+        let mut found = self.search_pass(query, matcher.as_ref(), glob, context_lines)?;
+        // A pattern sent without regex=true finds nothing as text, and that
+        // reads as proof the code is not there. Try it as the pattern it is.
+        let pattern = (found.matches == 0 && found.files > 0 && !is_regex)
+            .then(|| pattern_meant(query, case_insensitive))
+            .flatten();
+        if let Some(pattern) = &pattern {
+            found = self.search_pass(query, Some(pattern), glob, context_lines)?;
+        }
+        if found.matches == 0 {
+            return Ok(match glob {
+                Some(glob) if found.files == 0 => self.no_files_note(glob),
+                _ => no_matches_note(query, glob, found.files, is_regex, pattern.is_some()),
+            });
+        }
+        let mut output = found.output;
+        if pattern.is_some() {
+            output.push_str(
+                "\n[not found as literal text; these lines match it as a regular expression. Set regex=true for a pattern]",
+            );
+        }
+        if capped {
+            output.push_str(&format!(
+                "\n[context_lines capped at {MAX_SEARCH_CONTEXT_LINES}]"
+            ));
+        }
+        Ok(output)
+    }
 
+    /// The answer when `glob` names no file the walk goes through. A file it
+    /// leaves out (ignored or hidden) that the glob does name is pointed to:
+    /// it exists, and nothing was learned about what is in it.
+    fn no_files_note(&self, glob: &str) -> String {
+        let mut note = format!(
+            "{NO_FILES}`{}`, so nothing was searched.",
+            clip_marked(glob, 200, ELLIPSIS)
+        );
+        if let Some(left_out) = self.ignored_match(glob) {
+            note.push_str(&format!(
+                " It does match files left out as ignored or hidden, such as {}. Read those by path with read_file, or search them with shell.",
+                left_out.display()
+            ));
+        }
+        note
+    }
+
+    /// The first file `glob` names among those the walk leaves out, protected
+    /// files excepted.
+    fn ignored_match(&self, glob: &str) -> Option<PathBuf> {
+        let matcher = Glob::new(glob).ok()?.compile_matcher();
+        WalkBuilder::new(&self.root)
+            .standard_filters(false)
+            .follow_links(false)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(|entry| entry.file_name() != ".git" && entry.file_name() != ".builder")
+            .build()
+            .take(MAX_IGNORED_WALK)
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+            .filter_map(|entry| {
+                let relative = entry.path().strip_prefix(&self.root).ok()?;
+                Some(relative.to_path_buf())
+            })
+            .find(|relative| matcher.is_match(relative) && !self.is_protected(relative))
+    }
+
+    /// One pass over the files `glob` names for lines that match `matcher`,
+    /// or hold `query` when there is none.
+    fn search_pass(
+        &self,
+        query: &str,
+        matcher: Option<&regex::Regex>,
+        glob: Option<&str>,
+        context_lines: usize,
+    ) -> Result<SearchPass> {
+        let mut files = 0usize;
         let mut all_rows: Vec<String> = Vec::new();
         let mut inline_rows: Vec<String> = Vec::new();
         let mut match_count = 0usize;
@@ -474,6 +576,7 @@ impl Workspace {
         let mut raw = Vec::new();
 
         'files: for relative in self.walk_files(glob)? {
+            files += 1;
             let Ok(mut file) = OpenedTextFile::open(&self.root.join(&relative), None) else {
                 continue;
             };
@@ -524,7 +627,7 @@ impl Workspace {
                 let is_match = if hit_spill_cap {
                     false
                 } else {
-                    match &matcher {
+                    match matcher {
                         Some(re) => re.is_match(&shown),
                         None => shown.contains(query),
                     }
@@ -576,7 +679,11 @@ impl Workspace {
                 MAX_SEARCH_OUTPUT,
             )
         {
-            return Ok(noted(spilled.excerpt));
+            return Ok(SearchPass {
+                output: spilled.excerpt,
+                matches: match_count,
+                files,
+            });
         }
 
         if match_count > MAX_SEARCH_MATCHES {
@@ -584,7 +691,11 @@ impl Workspace {
                 "[limited to {MAX_SEARCH_MATCHES} matches ({match_count} found); narrow the query or glob]"
             ));
         }
-        Ok(noted(truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT)))
+        Ok(SearchPass {
+            output: truncate(inline_rows.join("\n"), MAX_SEARCH_OUTPUT),
+            matches: match_count,
+            files,
+        })
     }
 
     /// Side-effect-free inspection, judged against the `[permissions]` rules
@@ -608,6 +719,11 @@ impl Workspace {
                     }
                 }
                 let mut out = shown.join("\n");
+                if total == 0
+                    && let Some(glob) = glob
+                {
+                    out = self.no_files_note(glob);
+                }
                 if total > 1000 {
                     out.push_str(&format!(
                         "\n[showing the first 1000 of {total} files; narrow the glob]"
@@ -638,6 +754,36 @@ impl Workspace {
         };
         Ok(truncate(output, MAX_OUTPUT))
     }
+}
+
+/// The answer of a search that went through `files` files and found nothing:
+/// what was looked for and how, so that it is not read as more than it shows.
+fn no_matches_note(
+    query: &str,
+    glob: Option<&str>,
+    files: usize,
+    is_regex: bool,
+    tried_as_regex: bool,
+) -> String {
+    let mut note = format!(
+        "{NO_MATCHES}`{}` as {} in {files} file{}{}. Ignored and hidden files are not searched.",
+        clip_marked(query, 200, ELLIPSIS),
+        match (is_regex, tried_as_regex) {
+            (true, _) => "a regular expression",
+            (false, true) => "literal text or as a regular expression",
+            (false, false) => "literal text",
+        },
+        if files == 1 { "" } else { "s" },
+        glob.map(|glob| format!(" matching `{}`", clip_marked(glob, 200, ELLIPSIS)))
+            .unwrap_or_default(),
+    );
+    if is_regex && query.contains(r"\|") {
+        note.push_str(r" Here \| is a literal |; write | between alternatives.");
+    }
+    if query.contains('\n') {
+        note.push_str(" A search matches within one line, and this query spans several.");
+    }
+    note
 }
 
 /// Declarations with line numbers for a file too large to read whole. Rows
@@ -693,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn too_much_search_context_is_served_at_the_cap_and_no_match_stays_empty() {
+    fn too_much_search_context_is_served_at_the_cap() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
         let workspace = Workspace::unenforced(temp.path()).unwrap();
@@ -707,11 +853,74 @@ mod tests {
             )),
             "{found}"
         );
-        // An empty result is how a search that found nothing reads.
-        let none = workspace
-            .search_files("absent", None, false, false, MAX_SEARCH_CONTEXT_LINES + 1)
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_says_what_was_searched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("a.py"), "from collections import Counter\n").unwrap();
+        std::fs::write(root.join("b.py"), "groups = defaultdict(list)\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "out/\n").unwrap();
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::fs::write(root.join("out/problem.json"), "{}\n").unwrap();
+        std::fs::write(root.join("out/.env"), "KEY=1\n").unwrap();
+        let workspace = Workspace::unenforced(root).unwrap();
+        let search = |query: &str, glob: Option<&str>, regex: bool| {
+            workspace
+                .search_files(query, glob, regex, false, 0)
+                .unwrap()
+        };
+
+        assert_eq!(
+            search("deque", Some("*.py"), false),
+            "No matches for `deque` as literal text in 2 files matching `*.py`. Ignored and hidden files are not searched."
+        );
+        // A pattern sent as text is tried as the pattern, and the result says so.
+        for query in ["Counter|defaultdict", r"Counter\|defaultdict"] {
+            let found = search(query, None, false);
+            assert!(
+                found.contains("a.py:1:") && found.contains("b.py:1:"),
+                "{found}"
+            );
+            assert!(found.contains("Set regex=true"), "{found}");
+        }
+        assert!(search(r"\.absent\(", None, false).contains("or as a regular expression in"));
+        // Text that only looks a little like a pattern is not one.
+        for text in ["a || b", "x |", "list[int]", "a | b"] {
+            assert!(pattern_meant(text, false).is_none(), "{text}");
+        }
+        assert!(pattern_meant(r"\s*|x", false).is_none(), "matches any line");
+        assert!(search(r"Counter\|deque", None, true).contains("write | between"));
+        assert!(search("one\ntwo", None, false).contains("within one line"));
+
+        // A glob that names no searched file is not a search that found nothing.
+        assert_eq!(
+            search("anything", Some("**/*.rs"), false),
+            "No files matched glob `**/*.rs`, so nothing was searched."
+        );
+        let ignored = search("anything", Some("**/problem.json"), false);
+        assert!(
+            ignored.contains("nothing was searched")
+                && ignored.contains(&Path::new("out/problem.json").display().to_string()),
+            "{ignored}"
+        );
+        // A protected file is not named.
+        assert!(!search("KEY", Some("**/.env"), false).contains("such as"));
+        let listed = workspace
+            .inspect(&Action::ListFiles {
+                glob: Some("**/problem.json".into()),
+            })
             .unwrap();
-        assert_eq!(none, "");
+        assert_eq!(listed, ignored);
+
+        let error = workspace
+            .search_files("run(", None, true, false, 0)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("leave out regex"),
+            "{error:#}"
+        );
     }
 
     #[test]
