@@ -148,15 +148,15 @@ const PRESETS: &[ProviderPreset] = &[
         description: "Local or LAN vLLM inference server",
     },
     ProviderPreset {
-        id: "llama-gate",
-        aliases: &["llamacpp", "llama.cpp", "llama_gate"],
-        display_name: "llama-gate / llama.cpp",
+        id: "llama-cpp",
+        aliases: &["llamacpp", "llama.cpp", "llama_cpp"],
+        display_name: "llama.cpp (Local)",
         api: Api::OpenAi,
         base_url: "http://127.0.0.1:8080/v1",
         model: "default",
         context_tokens: None,
         max_output_tokens: 16_384,
-        description: "Local llama-gate / llama.cpp server",
+        description: "Local llama.cpp server (llama-server)",
     },
     ProviderPreset {
         id: "lmstudio",
@@ -318,7 +318,7 @@ mod tests {
             .filter(|p| p.is_local())
             .map(|p| p.id)
             .collect();
-        assert_eq!(local, ["ollama", "vllm", "llama-gate", "lmstudio"]);
+        assert_eq!(local, ["ollama", "vllm", "llama-cpp", "lmstudio"]);
     }
 
     #[test]
@@ -333,7 +333,7 @@ mod tests {
             ("xai", &["XAI_API_KEY"]),
             ("ollama", &[]),
             ("vllm", &[]),
-            ("llama-gate", &[]),
+            ("llama-cpp", &[]),
             ("lmstudio", &[]),
         ] {
             let preset = find_preset(id).unwrap();

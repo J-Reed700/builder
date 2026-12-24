@@ -662,7 +662,7 @@ Builder knows eleven ready-made profiles. `builder config presets` lists them, a
 | `xai` (`grok`) | `openai` | `https://api.x.ai/v1` | `grok-3` | `XAI_API_KEY` |
 | `ollama` | `openai` | `http://localhost:11434/v1` | `qwen3:8b` | none |
 | `vllm` | `openai` | `http://127.0.0.1:8000/v1` | `default` | none |
-| `llama-gate` (`llama.cpp`) | `openai` | `http://127.0.0.1:8080/v1` | `default` | none |
+| `llama-cpp` (`llama.cpp`) | `openai` | `http://127.0.0.1:8080/v1` | `default` | none |
 | `lmstudio` | `openai` | `http://127.0.0.1:1234/v1` | `local-model` | none |
 
 A preset also sets its models' context and output sizes (200,000 and up for the hosted ones, 1,000,000 for Gemini; 65,536 and 16,384 for the local ones, except that the llama.cpp preset leaves the window to the server). A preset is "local" when its URL is: loopback, a private or link-local address, `localhost`, or a `.local` or `.internal` name. That one test also decides whether a profile is listed as local in model discovery.
