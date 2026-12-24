@@ -17,17 +17,18 @@ use builder::terminal::{
     input::{
         menu::Screen,
         model::{Current, Framing, ModelPick},
+        model_settings::{self, EditOutcome, ModelSettingsMenu},
         routing::{Command, Resolved, RoleLine, RoutingMenu, RoutingView, role_label},
     },
     ui,
 };
 use builder_app::{agent::Agent, session};
-use builder_config::{ROUTING_KEYS, ROUTING_ROLES};
+use builder_config::{ModelSettings, ROUTING_KEYS, ROUTING_ROLES};
 use builder_provider::{Endpoint, ModelCatalog};
 use builder_store::Store;
 use std::io::{self, IsTerminal};
 
-const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
+const USAGE: &str = "Usage: /routing [<role> <target>|<role> unset|tune [role]|stall on|off|cycles <1-10>|reset|save] (roles: planner, implementer, reviewer, small)";
 
 fn key_of(role: &str) -> Result<String> {
     let role = role.to_ascii_lowercase();
@@ -92,6 +93,11 @@ pub(super) async fn handle_routing_command(
         ["cycles", value] => {
             let set = [format!("routing.max_review_cycles={value}")];
             apply(&set, &[], agent, store, state).await
+        }
+        ["tune"] => tune_standalone(None, plain, agent, state).await,
+        ["tune", role] => {
+            let _ = key_of(role)?;
+            tune_standalone(Some(role), plain, agent, state).await
         }
         [role, "unset"] => apply(&[], &[key_of(role)?], agent, store, state).await,
         [role, target] => {
@@ -211,6 +217,11 @@ fn print_table(state: &session::Session) {
         );
         if let Some(reason) = &row.refusal {
             println!("    {:<12} refused: {}", "", ui::safe(reason));
+        } else if let Some(resolved) = &row.resolved
+            && let Some(summary) = model_settings_for(state, &resolved.profile, &resolved.model)
+                .and_then(|s| model_settings::summarize(&s))
+        {
+            println!("    {:<12} tuned: {}", "", ui::safe(&summary));
         }
     }
     println!(
@@ -308,16 +319,26 @@ fn view_of(state: &session::Session) -> RoutingView {
         roles: table
             .rows
             .into_iter()
-            .map(|row| RoleLine {
-                session: set(&format!("routing.{}", row.role)),
-                role: row.role.to_owned(),
-                target: row.target,
-                resolved: row.resolved.map(|resolved| Resolved {
-                    profile: resolved.profile,
-                    model: resolved.model,
-                    base_url: resolved.base_url,
-                }),
-                refusal: row.refusal,
+            .map(|row| {
+                let settings = row
+                    .resolved
+                    .as_ref()
+                    .and_then(|r| model_settings_for(state, &r.profile, &r.model));
+                let tuned_count = settings.as_ref().map_or(0, |s| s.set_keys().len());
+                let tuned = settings.as_ref().and_then(model_settings::summarize);
+                RoleLine {
+                    session: set(&format!("routing.{}", row.role)),
+                    role: row.role.to_owned(),
+                    target: row.target,
+                    resolved: row.resolved.map(|resolved| Resolved {
+                        profile: resolved.profile,
+                        model: resolved.model,
+                        base_url: resolved.base_url,
+                    }),
+                    refusal: row.refusal,
+                    tuned_count,
+                    tuned,
+                }
             })
             .collect(),
         stall: table.escalate_on_stall,
@@ -326,6 +347,19 @@ fn view_of(state: &session::Session) -> RoutingView {
         cycles_session: set("routing.max_review_cycles"),
         session_changes: session.len(),
     }
+}
+
+fn model_settings_for(
+    state: &session::Session,
+    profile_name: &str,
+    model: &str,
+) -> Option<ModelSettings> {
+    let profile = if profile_name == state.profile_name {
+        state.stack.base()
+    } else {
+        state.config.profiles.get(profile_name)?
+    };
+    profile.models.get(model).cloned()
 }
 
 /// What the screen's footer says after a command, and whether it alerts.
@@ -354,6 +388,7 @@ async fn edit(
             Command::Choose(role) => {
                 choose(&role, &mut menu, &mut models, agent, store, state).await
             }
+            Command::Tune(role) => tune_role(&role, agent, state).await,
             Command::Unset(role) => change(&[], &[key_of(&role)?], agent, store, state)
                 .await
                 .map(|()| said(format!("{} unset.", role_label(&role)))),
@@ -496,6 +531,121 @@ async fn choose(
     };
     change(&[format!("{key}={target}")], &[], agent, store, state).await?;
     Ok(chosen(role, &target, state))
+}
+
+/// Resolve which `(profile, model)` to open in the per-model settings editor.
+/// A routed role opens its resolved target; an unset role (or `/routing tune`
+/// with no role) opens the session's own active model.
+fn resolve_tune_target(role: Option<&str>, state: &session::Session) -> Result<(String, String)> {
+    let Some(role) = role else {
+        return Ok((state.profile_name.clone(), state.session_model().to_owned()));
+    };
+    let row = state
+        .router
+        .role_table()
+        .rows
+        .into_iter()
+        .find(|row| row.role == role);
+    match row {
+        Some(row) if row.resolved.is_some() => {
+            let resolved = row.resolved.expect("checked is_some");
+            Ok((resolved.profile, resolved.model))
+        }
+        Some(row) if row.target.is_some() => {
+            let target = row.target.expect("checked is_some");
+            bail!(
+                "{}'s target '{}' does not resolve; choose a model first.",
+                role_label(role),
+                target
+            );
+        }
+        _ => Ok((state.profile_name.clone(), state.session_model().to_owned())),
+    }
+}
+
+/// Open the interactive per-model settings editor from inside `/routing` and
+/// persist any saved change to `config.toml` immediately.
+async fn tune_role(
+    role: &str,
+    agent: &mut Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<Report> {
+    let (profile_name, model) = resolve_tune_target(Some(role), state)?;
+    run_tune_editor(&profile_name, &model, agent, state).await
+}
+
+/// Handle `/routing tune [role]` directly from chat.
+async fn tune_standalone(
+    role: Option<&str>,
+    plain: bool,
+    agent: &mut Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<()> {
+    let (profile_name, model) = resolve_tune_target(role, state)?;
+    if plain || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let current = model_settings_for(state, &profile_name, &model).unwrap_or_default();
+        match model_settings::summarize(&current) {
+            Some(summary) => println!(
+                "\n  Model settings for '{}' on '{}': {}\n",
+                ui::safe(&model),
+                ui::safe(&profile_name),
+                ui::safe(&summary)
+            ),
+            None => println!(
+                "\n  Model '{}' on '{}' inherits all profile defaults (open `/routing` in an interactive terminal to tune).\n",
+                ui::safe(&model),
+                ui::safe(&profile_name)
+            ),
+        }
+        return Ok(());
+    }
+    let (note, alert) = run_tune_editor(&profile_name, &model, agent, state).await?;
+    if alert {
+        println!("\n  Warning: {note}\n");
+    } else {
+        println!("\n  {note}\n");
+    }
+    print_table(state);
+    Ok(())
+}
+
+async fn run_tune_editor(
+    profile_name: &str,
+    model: &str,
+    agent: &mut Agent<Endpoint>,
+    state: &mut session::Session,
+) -> Result<Report> {
+    let base = if profile_name == state.profile_name {
+        state.stack.base().clone()
+    } else {
+        state
+            .config
+            .profiles
+            .get(profile_name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Profile '{profile_name}' not found in config.toml"))?
+    };
+    let current = base.models.get(model).cloned().unwrap_or_default();
+    let mut editor = ModelSettingsMenu::new(profile_name, model, &base, current);
+    let EditOutcome::Save(next) = editor.run()? else {
+        return Ok(said(format!("Settings for '{model}' unchanged.")));
+    };
+    let cleared = next.is_empty();
+    let summary = model_settings::summarize(&next);
+    let warning = state
+        .save_model_settings(profile_name, model, next, agent)
+        .await?;
+    let base_note = if cleared {
+        format!("Cleared tuned settings for '{model}' on '{profile_name}' (now inherits profile).")
+    } else if let Some(summary) = summary {
+        format!("Saved settings for '{model}' on '{profile_name}': {summary}.")
+    } else {
+        format!("Saved settings for '{model}' on '{profile_name}'.")
+    };
+    Ok(match warning {
+        Some(warning) => (format!("{base_note} {warning}"), true),
+        None => said(base_note),
+    })
 }
 
 /// The report for `role` set to `target`. A target the router refuses is
@@ -930,5 +1080,70 @@ mod tests {
         assert!(note.contains("planner-model"), "{note}");
         assert!(!note.contains("next turn"), "{note}");
         assert!(note.contains("run `/plan on`"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn saving_and_clearing_per_model_settings_persists_and_surfaces_in_routing_view() {
+        let mut f = fixture();
+        run(&mut f, "reviewer nemochonk-ultra").await.unwrap();
+
+        let (profile, model) = resolve_tune_target(Some("reviewer"), &f.state).unwrap();
+        assert_eq!(profile, "local");
+        assert_eq!(model, "nemochonk-ultra");
+
+        // Unset role falls back to the session's active model.
+        let (unset_prof, unset_model) = resolve_tune_target(Some("planner"), &f.state).unwrap();
+        assert_eq!(unset_prof, "local");
+        assert_eq!(unset_model, "local-model");
+
+        let mut tuned = ModelSettings {
+            reasoning_effort: Some(builder_config::ReasoningEffort::High),
+            reasoning_history: Some(builder_config::ReasoningHistory::Strip),
+            reasoning_budget_tokens: Some(2560),
+            ..ModelSettings::default()
+        };
+        tuned.completion.temperature = Some(1.0);
+        tuned.completion.min_p = Some(0.005);
+
+        f.state
+            .save_model_settings("local", "nemochonk-ultra", tuned.clone(), &mut f.agent)
+            .await
+            .unwrap();
+
+        let view = view_of(&f.state);
+        let reviewer = view.roles.iter().find(|r| r.role == "reviewer").unwrap();
+        assert_eq!(reviewer.tuned_count, 5);
+        let summary = reviewer.tuned.as_deref().expect("tuned summary");
+        assert!(summary.contains("history=strip"), "{summary}");
+        assert!(summary.contains("budget=2560"), "{summary}");
+        assert!(summary.contains("min_p=0.005"), "{summary}");
+
+        // Persisted to disk cleanly.
+        let on_disk = Config::load(&f.state.config_home).unwrap();
+        assert_eq!(
+            on_disk.profiles["local"].models.get("nemochonk-ultra"),
+            Some(&tuned)
+        );
+
+        // Clearing removes the entry from config.toml completely.
+        f.state
+            .save_model_settings(
+                "local",
+                "nemochonk-ultra",
+                ModelSettings::default(),
+                &mut f.agent,
+            )
+            .await
+            .unwrap();
+        let cleared = Config::load(&f.state.config_home).unwrap();
+        assert!(
+            !cleared.profiles["local"]
+                .models
+                .contains_key("nemochonk-ultra")
+        );
+        let after = view_of(&f.state);
+        let reviewer_after = after.roles.iter().find(|r| r.role == "reviewer").unwrap();
+        assert_eq!(reviewer_after.tuned_count, 0);
+        assert!(reviewer_after.tuned.is_none());
     }
 }

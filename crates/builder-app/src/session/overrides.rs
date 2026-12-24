@@ -1,11 +1,11 @@
 //! The session's own settings: its overrides as the agent runs them, saving
 //! them to the session profile in config.toml, and the pipeline.
 
-use super::Session;
+use super::{Session, targets};
 use crate::agent::Agent;
 use anyhow::{Context, Result, ensure};
 use builder_config::{
-    Config, PipelineSettings, Profile, ProfileOverrides, SessionProfileRepository,
+    Config, ModelSettings, PipelineSettings, Profile, ProfileOverrides, SessionProfileRepository,
 };
 use builder_provider::Endpoint;
 use std::path::Path;
@@ -20,11 +20,12 @@ pub fn effective_profile(
     overrides: &ProfileOverrides,
     routed_model: &str,
 ) -> Result<Profile> {
-    let mut profile = overrides.apply_to(base)?;
-    if overrides.get("model").is_none() {
-        profile.model = routed_model.to_owned();
+    if overrides.get("model").is_none() && routed_model != base.model {
+        let mut routed_base = base.clone();
+        routed_base.model = routed_model.to_owned();
+        return overrides.apply_to(&routed_base);
     }
-    Ok(profile)
+    overrides.apply_to(base)
 }
 
 impl Session {
@@ -105,6 +106,65 @@ impl Session {
             },
         )?;
         self.stack = self.stack.clone().with_base(base);
+        Ok(warning)
+    }
+
+    /// Save per-model tuned settings (`[profiles.<profile_name>.models."<model>"]`)
+    /// to `config.toml` and refresh the session's config, router, and live agent.
+    /// An empty `settings` removes the model's entry so it inherits cleanly from
+    /// its profile.
+    pub async fn save_model_settings(
+        &mut self,
+        profile_name: &str,
+        model: &str,
+        settings: ModelSettings,
+        agent: &mut Agent<Endpoint>,
+    ) -> Result<Option<String>> {
+        ensure!(!model.trim().is_empty(), "Model name cannot be empty");
+        let warning = if profile_name == self.profile_name {
+            let mut base = self.stack.base().clone();
+            let warning = persist_profile_update(
+                &self.config_home,
+                &self.profile_name,
+                &mut self.config,
+                &mut base,
+                |profile| apply_model_settings_entry(profile, model, &settings),
+            )?;
+            self.stack = self.stack.clone().with_base(base);
+            warning
+        } else {
+            let ((), warning) = self.config.update(&self.config_home, None, |latest| {
+                let profile = latest
+                    .profiles
+                    .get_mut(profile_name)
+                    .with_context(|| format!("Profile '{profile_name}' no longer exists"))?;
+                apply_model_settings_entry(profile, model, &settings)?;
+                profile.validate()?;
+                Ok(())
+            })?;
+            warning
+        };
+
+        let admission = targets::admission(
+            &self.stack,
+            &self.config,
+            self.inputs.clone(),
+            self.fixed.as_deref(),
+        );
+        self.router.refresh_profiles(self.config.profiles.clone());
+        self.router.set_admission(admission);
+
+        if profile_name == self.profile_name {
+            let effective = self.home_profile()?;
+            self.refresh_agent(agent, effective).await?;
+        } else if self.router.is_away_from_home()
+            && self.router.active_profile_name() == profile_name
+            && self.router.active_model() == model
+            && let Some(active) = self.config.profiles.get(profile_name)
+        {
+            let effective = active.effective_for_model(model);
+            self.switch_agent(agent, effective).await?;
+        }
         Ok(warning)
     }
 
@@ -214,6 +274,22 @@ impl Session {
         self.save_record(store, &agent.session)
             .context("Session overrides could not be saved")
     }
+}
+
+/// Insert or remove `[profiles.<name>.models."<model>"]` on `profile`,
+/// validating the entry against the profile's API before storing it.
+fn apply_model_settings_entry(
+    profile: &mut Profile,
+    model: &str,
+    settings: &ModelSettings,
+) -> Result<()> {
+    if settings.is_empty() {
+        profile.models.remove(model);
+    } else {
+        settings.validate(model, profile.api)?;
+        profile.models.insert(model.to_owned(), settings.clone());
+    }
+    Ok(())
 }
 
 /// Apply `update` to the profile `profile_name` in `config.toml`, refusing
