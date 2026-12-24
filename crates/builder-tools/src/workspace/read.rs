@@ -1008,7 +1008,7 @@ mod tests {
         let ignored = search("anything", Some("**/problem.json"), false);
         assert!(
             ignored.contains("nothing was searched")
-                && ignored.contains(&Path::new("out/problem.json").display().to_string()),
+                && ignored.contains(&Path::new("out").join("problem.json").display().to_string()),
             "{ignored}"
         );
         // A protected or gated file is not named.
