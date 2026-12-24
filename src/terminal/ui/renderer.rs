@@ -771,6 +771,11 @@ impl Renderer {
         let _ = out.flush();
         self.started = true;
     }
+    /// Print a muted status line without leaving an active progress bar behind.
+    pub fn notice(&mut self, line: &str) {
+        self.clear_spinner();
+        eprintln!("\n  {}", theme::muted(&safe(line)));
+    }
     pub fn finish(&mut self) {
         self.finish_stream();
         self.clear_spinner();

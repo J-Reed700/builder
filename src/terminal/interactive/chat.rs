@@ -220,9 +220,14 @@ impl<'a> Chat<'a> {
                     self.cancel_compaction().await;
                     return Ok(None);
                 }
-                // An interrupt stops a compaction, or else leaves.
+                // An interrupt stops a running compaction, or else leaves.
                 Input::Interrupt => {
-                    if self.compaction.is_none() {
+                    if self
+                        .compaction
+                        .as_ref()
+                        .is_none_or(CompactionTask::finished)
+                    {
+                        self.cancel_compaction().await;
                         return Ok(None);
                     }
                     self.cancel_compaction().await;
@@ -259,7 +264,10 @@ impl<'a> Chat<'a> {
             let session = &self.agent.session;
             let messages = self.store.messages(session)?;
             if self.idle_work.is_none()
-                && self.compaction.is_none()
+                && self
+                    .compaction
+                    .as_ref()
+                    .is_none_or(CompactionTask::finished)
                 && self.subagents.active_count(Some(session)) == 0
                 && !pending(&messages)
             {
@@ -290,7 +298,7 @@ impl<'a> Chat<'a> {
                 parent_session: session.clone(),
                 main_context_used: used,
                 main_context_window: window,
-                compaction: self.compaction.as_ref(),
+                compaction: self.compaction.as_mut(),
                 subagents: Arc::clone(&self.subagents),
                 deliver,
             };
@@ -552,7 +560,7 @@ impl<'a> Chat<'a> {
             return;
         };
         task.cancel();
-        if let Err(error) = wait_for_compaction(&mut self.compaction).await {
+        if let Err(error) = wait_for_compaction(&mut self.compaction, self.plain).await {
             report(&error);
         }
     }
@@ -566,13 +574,15 @@ impl<'a> Chat<'a> {
         if queued {
             println!("\n  Message queued until context compaction finishes.");
         }
-        match wait_for_compaction(&mut self.compaction).await {
+        match wait_for_compaction(&mut self.compaction, self.plain).await {
             Ok(_) if !queued => {}
             Ok(true) => println!("  Context compacted · sending queued message."),
             Ok(false) => println!("  Compaction finished · sending queued message."),
             Err(error) => {
                 report(&error);
-                eprintln!("  Sending the queued message with the original context.");
+                if queued {
+                    eprintln!("  Sending the queued message with the original context.");
+                }
             }
         }
     }

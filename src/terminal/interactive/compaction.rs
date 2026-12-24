@@ -25,6 +25,7 @@ struct CompactionState {
 pub(super) struct CompactionTask {
     state: std::sync::Arc<CompactionState>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    cancelled: bool,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -37,9 +38,13 @@ impl CompactionTask {
             return match result {
                 Ok(true) => "Compacted · type a message to continue",
                 Ok(false) => "Nothing to compact · type a message to continue",
+                Err(_) if self.cancelled => "Compaction cancelled · original context kept",
                 Err(_) => "Compaction failed · original context kept",
             }
             .into();
+        }
+        if self.cancelled {
+            return "Cancelling compaction…".into();
         }
         self.progress().map_or_else(
             || "Compaction status unavailable".into(),
@@ -74,6 +79,7 @@ impl CompactionTask {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.cancelled = true;
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
@@ -193,37 +199,50 @@ pub(super) fn start_compaction(
     Ok(CompactionTask {
         state,
         cancel: Some(cancel),
+        cancelled: false,
         worker: Some(worker),
     })
 }
 
 /// Wait for a compaction with the composer gone, so its progress bar has the
 /// terminal to itself. Ctrl+C stops the compaction, as the bar says.
-pub(super) async fn wait_for_compaction(task: &mut Option<CompactionTask>) -> Result<bool> {
+pub(super) async fn wait_for_compaction(
+    task: &mut Option<CompactionTask>,
+    plain: bool,
+) -> Result<bool> {
     let mut task = task
         .take()
         .context("Compaction task disappeared before it finished")?;
     if !task.finished() {
-        let mut renderer = ui::Renderer::new(true);
+        let mut renderer = (!plain).then(|| ui::Renderer::new(true));
         let mut shown = None;
         let interrupt = tokio::signal::ctrl_c();
         tokio::pin!(interrupt);
         let mut listening = true;
         while !task.finished() {
-            let progress = task.progress();
-            if progress != shown
-                && let Some(Progress {
-                    fraction,
-                    fragment,
-                    stage,
-                }) = progress
-            {
-                renderer.event(AgentEvent::CompactionProgress {
-                    fraction,
-                    fragment,
-                    stage,
-                });
-                shown = progress;
+            if let Some(renderer) = renderer.as_mut() {
+                let notices = task.take_notices();
+                if !notices.is_empty() {
+                    for notice in notices {
+                        renderer.notice(&notice);
+                    }
+                    shown = None;
+                }
+                let progress = task.progress();
+                if progress != shown
+                    && let Some(Progress {
+                        fraction,
+                        fragment,
+                        stage,
+                    }) = progress
+                {
+                    renderer.event(AgentEvent::CompactionProgress {
+                        fraction,
+                        fragment,
+                        stage,
+                    });
+                    shown = progress;
+                }
             }
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
@@ -235,7 +254,9 @@ pub(super) async fn wait_for_compaction(task: &mut Option<CompactionTask>) -> Re
                 }
             }
         }
-        renderer.finish();
+        if let Some(renderer) = renderer.as_mut() {
+            renderer.finish();
+        }
     }
     for notice in task.take_notices() {
         eprintln!("\n  {}", ui::theme::muted(&ui::safe(&notice)));
@@ -334,7 +355,7 @@ mod tests {
         settled(&task).await;
         assert_eq!(task.status(), "Compacted · type a message to continue");
         let mut slot = Some(task);
-        assert!(wait_for_compaction(&mut slot).await.unwrap());
+        assert!(wait_for_compaction(&mut slot, false).await.unwrap());
         assert!(slot.is_none());
         let messages = Store::open(home.path())
             .unwrap()
@@ -362,7 +383,7 @@ mod tests {
             "Nothing to compact · type a message to continue"
         );
         let mut slot = Some(task);
-        assert!(!wait_for_compaction(&mut slot).await.unwrap());
+        assert!(!wait_for_compaction(&mut slot, false).await.unwrap());
         server.abort();
     }
 
@@ -379,7 +400,10 @@ mod tests {
         task.cancel();
         task.cancel();
         settled(&task).await;
-        assert_eq!(task.status(), "Compaction failed · original context kept");
+        assert_eq!(
+            task.status(),
+            "Compaction cancelled · original context kept"
+        );
         let error = task.finish().unwrap_err().to_string();
         assert!(error.contains("Compaction interrupted"), "{error}");
         let after = Store::open(home.path())
@@ -391,7 +415,7 @@ mod tests {
             serde_json::to_value(&before).unwrap()
         );
         let mut empty = None;
-        assert!(wait_for_compaction(&mut empty).await.is_err());
+        assert!(wait_for_compaction(&mut empty, false).await.is_err());
         server.abort();
     }
 
@@ -413,6 +437,7 @@ mod tests {
                 result: std::sync::Mutex::new(None),
             }),
             cancel: None,
+            cancelled: false,
             worker: None,
         };
         assert_eq!(

@@ -257,15 +257,19 @@ pub fn assess_in_detail(
             let entry = (weight, outcome, position, label);
             // The newest review stands for the work, whichever checks it
             // cites, as it does for a verified finish. One that ended without
-            // a verdict replaces none.
+            // a verdict never erases an active objection, while still recording
+            // its own failure after an earlier pass.
             if let Some(builder_tools::Action::Research {
                 request: builder_core::domain::research::Request::Review { .. },
             }) = &action
             {
                 let key = ("research review".to_owned(), String::new());
-                if matches!(entry.0, Weight::Other) && outcome == ToolOutcome::Failed {
-                    latest.entry(key).or_insert(entry);
-                } else {
+                let keeps_objection = matches!(entry.0, Weight::Other)
+                    && outcome == ToolOutcome::Failed
+                    && latest.get(&key).is_some_and(|(w, o, ..)| {
+                        matches!(w, Weight::Check) && *o == ToolOutcome::Failed
+                    });
+                if !keeps_objection {
                     latest.insert(key, entry);
                 }
                 continue;

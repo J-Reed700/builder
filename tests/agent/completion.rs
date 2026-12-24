@@ -166,6 +166,31 @@ fn only_a_failed_check_or_an_edit_never_redone_fails_the_task() {
     );
     assert_eq!(outcome(&store), Outcome::Unverified);
 
+    // A later review that fails without a verdict is still reported as a failed
+    // call (not swallowed by the earlier pass), until a newer pass clears it.
+    record(
+        &mut store,
+        &session,
+        "stale_after_pass",
+        "research",
+        citing(&["e"]),
+        ("ERROR: recheck stale ones first", ToolOutcome::Failed),
+    );
+    let assessment = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(assessment.failed_work, Vec::<String>::new());
+    assert_eq!(assessment.failed_calls, ["research review"]);
+    record(
+        &mut store,
+        &session,
+        "pass_after_stale",
+        "research",
+        citing(&["a", "b", "c", "e"]),
+        (r#"{"verdict":"adequate"}"#, ToolOutcome::Succeeded),
+    );
+    let assessment = assess_in_detail(&store, &session, &workspace, &settings).unwrap();
+    assert_eq!(assessment.failed_work, Vec::<String>::new());
+    assert_eq!(assessment.failed_calls, Vec::<String>::new());
+
     // A failed read or command is named, not judged: an investigation that
     // hit a dead end and routed around it has not failed.
     record(
