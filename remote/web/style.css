@@ -342,7 +342,8 @@ pre { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overfl
 
 #approval {
   background: var(--amber-soft); border: 1px solid var(--amber-line);
-  border-radius: 14px; padding: 20px; margin-top: 22px; box-shadow: var(--shadow-sm);
+  border-radius: 14px; padding: 20px; width: min(888px, calc(100% - 72px));
+  margin: 8px auto 0; flex-shrink: 0; box-shadow: var(--shadow-sm);
 }
 #approval .eyebrow { color: var(--amber); }
 #approval h2 { margin-top: 8px; font-size: 19px; color: var(--ink); }
@@ -538,6 +539,7 @@ dialog.wide { width: min(740px, 94%); }
   .shell { height: 100vh; height: 100dvh; overflow: hidden; }
   main, #side, #inspector { height: 100vh; height: 100dvh; }
   .conversation { overflow: auto; min-height: 0; }
+  #approval { max-height: 45vh; overflow: auto; }
   footer, header { flex-shrink: 0; }
   * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 }
@@ -548,6 +550,7 @@ dialog.wide { width: min(740px, 94%); }
   #side { padding-inline: 12px; }
   .conversation { padding: 10px 24px 24px; }
   .conversation-header { padding: 18px 24px 8px; }
+  #approval { width: min(912px, calc(100% - 48px)); }
   footer { padding: 8px 24px 16px; }
   header { padding-inline: 24px; }
 }
@@ -556,6 +559,7 @@ dialog.wide { width: min(740px, 94%); }
   #side .brand .brand-tag { display: none; }
   .conversation { padding: 10px 18px 20px; }
   .conversation-header { padding-inline: 18px; }
+  #approval { width: min(924px, calc(100% - 36px)); }
   footer { padding-inline: 18px; }
   header { padding: 12px 18px; flex-wrap: wrap; gap: 10px; }
   header > div:first-child { flex-basis: 100%; }
@@ -593,6 +597,7 @@ dialog.wide { width: min(740px, 94%); }
   .suggestions button > .icon { position: absolute; left: 15px; top: 16px; }
   .message { padding: 16px 0; }
   .message.user { padding: 14px 15px; margin: 12px 0 4px 10px; }
+  #approval { width: calc(100% - 28px); margin: 0 auto 12px; }
   footer { padding: 0 14px max(16px, env(safe-area-inset-bottom)); }
   #composer { padding: 12px; border-radius: 16px; overflow: hidden; }
   textarea, input, select { font-size: 16px; }
